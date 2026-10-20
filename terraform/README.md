@@ -407,9 +407,11 @@ output "main_key" {
 - A `Memory` key the plan keeps (eg. an imported one) plans without `key`. Adding `key` to it replaces it: with
   `create_before_destroy` the new key takes over every reference while Core still has the old one loaded, which
   moves the data off a key whose material nobody holds.
-- Terraform does not keep the generated key an `External` key's create response carries either (its
-  disaster-recovery copy for Initialize): set `key` on a `Barbican`, `Vault` (used when the KV secret does not
-  exist yet) or `Cicada` provider to hold one; `OvhKms` keys are generated inside the KMS.
+- The generated key an `External` key's create response carries (its disaster-recovery copy for Initialize) is
+  kept only on request: `keep_generated_key = true` puts it in the state as the sensitive `generated_key`, so
+  protect the state accordingly. Alternatively set `key` on a `Barbican`, `Vault` (used when the KV secret does
+  not exist yet) or `Cicada` provider to hold one; `OvhKms` keys are generated inside the KMS, so there
+  `keep_generated_key` is the only way to a backup.
 
 ## Rotating encryption keys
 

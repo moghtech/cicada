@@ -158,11 +158,14 @@ type DeviceMount struct {
 }
 
 type EncryptionKey struct {
-	Id     string  `json:"id"`
-	Name   string  `json:"name"`
-	Kind   string  `json:"kind"`
-	Cipher string  `json:"cipher"`
-	Path   *string `json:"path"`
+	Id     string `json:"id"`
+	Name   string `json:"name"`
+	Kind   string `json:"kind"`
+	Cipher string `json:"cipher"`
+	// The master key (base64url): only the CreateEncryptionKey
+	// response carries it, once; reads never return it.
+	Key  *string `json:"key"`
+	Path *string `json:"path"`
 	// External kind: the key provider holding the KMS connection.
 	Provider    *string `json:"provider"`
 	KeyId       *string `json:"key_id"`

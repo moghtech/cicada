@@ -391,3 +391,84 @@ func TestInferredKindKeptOnUpdate(t *testing.T) {
 		t.Errorf("rename: replaced for %v, planned kind %v", out.replace, out.model.Kind)
 	}
 }
+
+// TestGeneratedKeyKept checks the master key Core generates at creation
+// lands in the state as `generated_key` only when asked
+// (`keep_generated_key`), never when `key` is configured, and that
+// a read leaves the kept copy alone (Core never returns it again).
+func TestGeneratedKeyKept(t *testing.T) {
+	entity := encryptionKeyEntity()
+	entity.Kind = "Database"
+	record := map[string]any{
+		"id": "enckey_1", "name": "main", "kind": "Database", "cipher": "XChaCha20Poly1305",
+		"key": testMasterKey, "created_at": testTime, "updated_at": testTime,
+	}
+	_, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/CreateEncryptionKey": respond(record),
+		"/read/GetEncryptionKey":     respond(entity),
+	})
+	r := &encryptionKeyResource{baseResource{client: c}}
+	for _, tc := range []struct {
+		name string
+		keep bool
+		key  types.String
+		want types.String
+	}{
+		{"kept when asked", true, types.StringNull(), types.StringValue(testMasterKey)},
+		{"not kept by default", false, types.StringNull(), types.StringNull()},
+		{"configured key is not a generated one", true, types.StringValue(testMasterKey), types.StringNull()},
+	} {
+		planned := plannedNewKey(false)
+		planned.Kind, planned.Key = types.StringValue("Database"), tc.key
+		if tc.keep {
+			planned.KeepGeneratedKey = types.BoolValue(true)
+		}
+		out, stored, diags := runCreate(t, r, planned)
+		if diags.HasError() || !stored {
+			t.Fatalf("%s: stored=%v diags=%v", tc.name, stored, diags)
+		}
+		if !out.GeneratedKey.Equal(tc.want) {
+			t.Errorf("%s: generated_key %v, want %v", tc.name, out.GeneratedKey, tc.want)
+		}
+	}
+}
+
+// TestGeneratedKeyPlan checks `generated_key` is planned unknown only
+// on a create that asks for the copy of a key Core generates, null on
+// every other create, and kept as the state has it (null included) on
+// an update: Core never returns the key again, so an update must not
+// plan it as known after apply.
+func TestGeneratedKeyPlan(t *testing.T) {
+	r := &encryptionKeyResource{}
+	database := func(set map[string]tftypes.Value) map[string]tftypes.Value {
+		return merge(map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Database")}, set)
+	}
+	for name, c := range map[string]struct {
+		set     map[string]tftypes.Value
+		unknown bool
+	}{
+		"kept":       {database(map[string]tftypes.Value{"keep_generated_key": tfBool(true)}), true},
+		"not asked":  {database(nil), false},
+		"declined":   {database(map[string]tftypes.Value{"keep_generated_key": tfBool(false)}), false},
+		"configured": {database(map[string]tftypes.Value{"keep_generated_key": tfBool(true), "key": tfString(testMasterKey)}), false},
+	} {
+		out := planResourceChange[encryptionKeyModel](t, "cicada_encryption_key", r, nil, c.set)
+		if errs := out.errors(); len(errs) != 0 {
+			t.Fatalf("create %s: %v", name, errs)
+		}
+		if got := out.model.GeneratedKey; got.IsUnknown() != c.unknown || (!c.unknown && !got.IsNull()) {
+			t.Errorf("create %s: planned generated_key %v, want unknown=%v", name, got, c.unknown)
+		}
+	}
+	prior := encryptionKeyValue("Database")
+	for name, kept := range map[string]types.String{"null": types.StringNull(), "kept": types.StringValue(testMasterKey)} {
+		prior.GeneratedKey = kept
+		out := planResourceChange(t, "cicada_encryption_key", r, &prior, database(map[string]tftypes.Value{"name": tfString("renamed")}))
+		if errs := out.errors(); len(errs) != 0 {
+			t.Fatalf("rename with %s copy: %v", name, errs)
+		}
+		if !out.model.GeneratedKey.Equal(kept) {
+			t.Errorf("rename with %s copy: planned generated_key %v, want the state's", name, out.model.GeneratedKey)
+		}
+	}
+}

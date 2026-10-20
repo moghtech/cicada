@@ -39,6 +39,8 @@ type encryptionKeyModel struct {
 	Cipher              types.String `tfsdk:"cipher"`
 	Key                 types.String `tfsdk:"key"`
 	Path                types.String `tfsdk:"path"`
+	KeepGeneratedKey    types.Bool   `tfsdk:"keep_generated_key"`
+	GeneratedKey        types.String `tfsdk:"generated_key"`
 	KeyProvider         types.String `tfsdk:"key_provider"`
 	KeyId               types.String `tfsdk:"key_id"`
 	Default             types.Bool   `tfsdk:"default"`
@@ -241,13 +243,29 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"provider, it is only used when the key file / KV secret does not exist yet; on a " +
 					"`Barbican` or `Cicada` provider it is stored / wrapped as is. " +
 					"Refused for `External` keys on an `OvhKms` provider (the key is generated inside the KMS; " +
-					"migrate existing data with key rotation instead). The key is never read back from the API, " +
-					"and Terraform does not keep the copy of a generated key Core returns at creation (an " +
-					"`External` key's disaster-recovery copy): set `key` to hold one.",
+					"migrate existing data with key rotation instead). The key is never read back from the API. " +
+					"The copy of a generated key Core returns once at creation (an `External` key's " +
+					"disaster-recovery copy) is kept in the state only with `keep_generated_key`.",
 				Optional:      true,
 				Sensitive:     true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:    []validator.String{masterKey{}},
+			},
+			"keep_generated_key": schema.BoolAttribute{
+				MarkdownDescription: "Keep the master key Core generates at creation in the state, as `generated_key` " +
+					"(sensitive). It is the disaster-recovery copy of an `External` key, which Core returns once and " +
+					"never again, to submit through Initialize should the KMS go away. Off by default, so key " +
+					"material only reaches the state when asked; protect the state when you turn it on. Read at " +
+					"creation only (setting it on an existing key keeps nothing: Core never returns the key " +
+					"again), and nothing is generated when `key` is configured.",
+				Optional: true,
+			},
+			"generated_key": schema.StringAttribute{
+				MarkdownDescription: "The master key Core generated at creation (base64url), kept when " +
+					"`keep_generated_key` is set and `key` is not. Null otherwise, and on imported keys.",
+				Computed:      true,
+				Sensitive:     true,
+				PlanModifiers: []planmodifier.String{generatedKey{}},
 			},
 			"path": schema.StringAttribute{
 				MarkdownDescription: "`Disk` kind: the base64 encoded key file. Omitted, Core names it after " +
@@ -462,6 +480,41 @@ func memoryKeyWithoutMaterial(kind, key types.String) bool {
 // is never read back. The kind is read from the configuration, since
 // the inferred `kind` of an `External` key may not be planned yet; an
 // unknown kind leaves the path unknown.
+// generatedKey plans `generated_key`: unknown on a create that asks
+// for the copy of a key Core generates, null on every other create,
+// and the state's value (null included) on every update, since Core
+// never returns the key again. UseStateForUnknown would leave a null
+// state value unknown on every update, a perpetual "known after
+// apply".
+type generatedKey struct{}
+
+func (generatedKey) Description(context.Context) string {
+	return "Keeps the generated key a create put into the state; it is only ever known at creation."
+}
+
+func (generatedKey) MarkdownDescription(context.Context) string {
+	return "Keeps the generated key a create put into the state; it is only ever known at creation."
+}
+
+func (generatedKey) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
+	if !req.State.Raw.IsNull() {
+		res.PlanValue = req.StateValue
+		return
+	}
+	var keep types.Bool
+	var key types.String
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("keep_generated_key"), &keep)...)
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("key"), &key)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	if keep.IsUnknown() || (keep.ValueBool() && (key.IsUnknown() || key.IsNull())) {
+		res.PlanValue = types.StringUnknown()
+		return
+	}
+	res.PlanValue = types.StringNull()
+}
+
 type diskKeyPath struct{}
 
 func (diskKeyPath) Description(context.Context) string {
@@ -632,6 +685,12 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 	// an accurate value. The read decodes into `key`, so keep the
 	// created record apart: a failed read must not clobber it.
 	created := key
+	// The generated key is kept only when asked, and only when Core
+	// generated one (a configured `key` is the configuration's own).
+	plan.GeneratedKey = types.StringNull()
+	if plan.KeepGeneratedKey.ValueBool() && plan.Key.IsNull() && created.Key != nil && *created.Key != "" {
+		plan.GeneratedKey = types.StringValue(*created.Key)
+	}
 	if err := r.client.Read(ctx, "GetEncryptionKey", map[string]any{"id": created.Id}, &key); err != nil {
 		res.Diagnostics.AddError("Failed to read created encryption key", err.Error())
 		// The key exists: track it (tainted) rather than leave an
@@ -759,6 +818,11 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	}
 	if setsApp {
 		warnUnmovedAppSecrets(&key, &res.Diagnostics)
+	}
+	// The kept copy is the state's: Core never returns it again
+	// (generatedKey plans it so; this covers a plan from before it).
+	if plan.GeneratedKey.IsUnknown() {
+		plan.GeneratedKey = state.GeneratedKey
 	}
 	plan.fromApi(&key)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
