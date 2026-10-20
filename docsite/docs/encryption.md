@@ -224,7 +224,7 @@ Deleting or deactivating the service key in the OVHcloud KMS makes the wrapped m
 
 ### OpenStack Key Manager (Barbican) keys
 
-External keys on a Barbican provider store the master key as a secret in an [OpenStack Key Manager](https://docs.openstack.org/barbican/latest/). No key material touches Cicada's database, which holds only the secret ref. On first use after each restart, the key is fetched through the Key Manager REST API, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to your OpenStack project.
+External keys on a Barbican provider store the master key as a secret in an [OpenStack Key Manager](https://docs.openstack.org/barbican/latest/). On first use after each restart, the key is fetched through the Key Manager REST API, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to your OpenStack project.
 
 #### Settings
 
@@ -287,7 +287,7 @@ Deleting the secret in the Key Manager (or losing the OpenStack project holding 
 
 ### Vault / OpenBao keys
 
-External keys on a Vault provider store the master key as a KV version 2 secret in [HashiCorp Vault](https://www.vaultproject.io/) or [OpenBao](https://openbao.org/) (identical API). No key material touches Cicada's database, which holds only the KV location. On first use after each restart, the key is fetched through the Vault REST API, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to your Vault.
+External keys on a Vault provider store the master key as a KV version 2 secret in [HashiCorp Vault](https://www.vaultproject.io/) or [OpenBao](https://openbao.org/) (identical API). On first use after each restart, the key is fetched through the Vault REST API, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to your Vault.
 
 #### Settings
 
@@ -375,7 +375,7 @@ Deleting the KV secret (or the token losing read access to it) makes the key unr
 
 ### Cicada keys
 
-External keys on a Cicada provider anchor to an encryption key on **another Cicada Core**, which acts as the KMS through its [WrapKey / UnwrapKey API](#cicada-as-a-kms). At creation, the master key is wrapped by that remote key, and Cicada stores only the wrapped blob, as on OVH KMS. On first use after each restart, the blob is unwrapped at the remote Core, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to the remote Core.
+External keys on a Cicada provider anchor to an encryption key on **another Cicada Core**, which acts as the KMS through its [WrapKey / UnwrapKey API](#cicada-as-a-kms). At creation, the master key is wrapped by that remote key, and Cicada stores only the wrapped blob, like with [OVH KMS](#ovh-kms-keys). On first use after each restart, the blob is unwrapped at the remote Core, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to the remote Core.
 
 ```mermaid
 sequenceDiagram
@@ -400,7 +400,7 @@ sequenceDiagram
 
 #### Authentication methods
 
-Three authentication methods fit a remote Core. A workload identity stores nothing, a trusted issuer rule on the remote names the user. A signing key of that user never leaves this Core. An API key of that user stores its secret in Cicada.
+Three authentication methods fit a remote Core. A **workload identity** stores nothing: a trusted issuer rule on the remote names the user. A **signing key** of that user never leaves this Core. An **API key** of that user is transmitted in request headers.
 
 | Method                | Attributes                                   | Meaning                                                                                                                                                                                                                                                                                                                                                   |
 | --------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -471,44 +471,9 @@ Prefer `https://`. Over plain `http://` the **key material crosses the network u
 Deleting the wrapping key on the remote Core, or unsetting its `kms` flag there, makes this key unloadable. Without the backed up create-response key it is unrecoverable. Archiving the remote key only pauses wrap and unwrap (`409`) until it is restored. Archiving or deleting the key here never touches the remote one. Treat the remote key's lifecycle as part of your [backup story](./setup/backup.md).
 :::
 
-<details>
-<summary>Moving to another provider, chained Cores and loops</summary>
-
-- **Moving providers.** The blob only unwraps at the remote key that wrapped it. The key can therefore move to another Cicada provider only when that provider reaches the **same remote Core**, say as another user or through another address.
-- **Chains and loops.** Cores can chain, with the remote key being External on a third Core in turn. A wrap or unwrap that comes back to a Core it passed through, or crosses more than 8 Cores, is refused like a [secret mapping loop](./environments.md#cicada-secrets). Cores keying each other in a cycle fail fast instead of recursing.
-
-</details>
-
-### Verifying, updating and deleting a provider
-
-Creating a Vault, Barbican or Cicada provider verifies the credential first. **Test Provider** (`TestKeyProvider`) re-checks it at any time. For OVH KMS the test unwraps one of the provider's keys, so it needs a key. Provider changes apply the next time a key loads. Keys already cached keep working until Core restarts or they are **uninitialized**.
-
-- Changing the `endpoint` (or a Barbican provider's `auth_endpoint`, or a Cicada provider's `credential_id`) needs the credential again in the same update. Core never sends a stored credential to a new endpoint. See [Changing a provider's endpoint](./access-control.md#changing-a-providers-endpoint). A provider on a workload identity needs its `jwt_path` again, which only a super admin sends.
-- Once an encryption key lives on a provider (archived ones included), changing its connection or credential takes a super admin. An admin gets `403`. This covers the `endpoint`, a Barbican provider's `auth_endpoint`, the `credential_id`, the inline credential and certificate parts, and the credential file paths. Every load of those keys goes through the endpoint, which is handed their location on the KMS (or their wrapped material), so a provider pointed elsewhere could capture them. Renaming the provider and moving its stored credential to another bootstrap key stay open to any admin.
-- Moving a key to another provider (`provider` on `UpdateEncryptionKey`) takes a super admin for the same reason.
-- A provider that the app key loads through takes a super admin for every change but a rename. The same goes for a provider that another key [guarding the login providers' client secrets](#app-secrets) loads through.
-- Deleting a provider is refused while any _active_ encryption key lives on it, so delete the keys first. Deleting moves it to the [archive](./checkpoints.md#archive), from which it can be restored or permanently deleted.
-
-<details>
-<summary>Partial updates, concurrent edits, and archived keys on a provider</summary>
-
-`UpdateKeyProvider` changes only the fields it sends.
-
-- A new `credential` switches the provider to database storage, under `encryption_key` when given, else its current bootstrap key. A file path set by a super admin switches it to files, and a `jwt_path` to the workload identity, clearing the stored credential, the file paths and `credential_id`.
-- An empty string clears a credential file path or one part of the stored credential. An OvhKms provider can drop its token and keep its certificate (or the other way round), or drop a separate private key file once the certificate PEM holds the key. Any admin may clear a path.
-- What remains must still hold a credential for the kind, or a workload identity. OvhKms needs a token or a certificate, Barbican and Vault a token, and Cicada the API secret or signing key. A workload identity needs its companions, the Vault `role` or Barbican's `federation_idp` and `project_id`. A certificate key path also needs its certificate path. Breaking either rule is `400`, also when two concurrent updates break it together.
-- An update keeping a stored credential part is refused with `409` when the stored credential changed after the update read it. A concurrent credential change is therefore never silently reverted. Retry it.
-- With the endpoint moving, send the credential inline. For OvhKms that means a complete credential on its own, the token or a `certificate` with its private key. Add a bootstrap `encryption_key` when the provider was on files. The OvhKms parts sent then replace the stored credential, so a token sent alone drops a stored certificate. Or, as a super admin, send every stored path (`token_path`, `certificate_path`, `certificate_key_path`) again or clear it with an empty string. A path left out would still be read and sent to the new endpoint. Anything else is `400`, without naming the missing path.
-- An OvhKms update that sends the `endpoint` while keeping a stored part is refused with `409` when a concurrent update moved the endpoint after it read the provider. The kept part would otherwise reach an endpoint it was never entered for. Retry it.
-- A Cicada provider's `credential_id` chooses its auth mode, so any change to it needs the credential again. Every update changing its endpoint, credential or `credential_id` is verified against the remote before it is stored, as for [Cicada secret providers](./environments.md#cicada-secrets). Sending the stored endpoint or `credential_id` back (compared trimmed) is no change.
-
-Archived keys keep referencing their provider. They cannot be restored while it is archived, and it cannot be permanently deleted until they are purged.
-
-</details>
-
 ## Cicada as a KMS
 
-This is the other side of a [Cicada key](#cicada-keys). Any Core serves as a KMS with an encryption key holding the **`kms` flag**, wrapping other Cores' master keys so only wrapped blobs rest on them. A **super admin** sets the flag (`kms` on `CreateEncryptionKey` / `UpdateEncryptionKey`). Unsetting it is a super admin's move too, since it cuts off every Core wrapped under the key, whose keys then stop loading. The same goes for uninitializing, archiving and permanently deleting a flagged key, with `403` for an admin. Any number of keys can hold the flag. Nothing on this Core lists what rests under one, since the [audit trail](./audit-logs.md) is where its use shows. Unset it as deliberately as you set it.
+This is the other side of a [Cicada key](#cicada-keys). Any Cicada instance serves as a KMS for encryption keys holding the **`kms` flag**. Any number of keys can hold the flag.
 
 ```bash
 # WrapKey: plaintext is standard base64 decoding to 1 to 512 bytes (key
@@ -528,15 +493,6 @@ curl -X POST https://cicada.example.com/read/UnwrapKey \
 ```
 
 **The flag is the whole grant.** Any enabled user may call both [read requests](./ecosystem/api.md#other-requests-worth-knowing) against a flagged key, with `key` taking the id or the name. Policies play no part. Every call is recorded in the [audit trail](./audit-logs.md) against the key, refused ones included, by id or by name exactly as the request referenced it. The plaintext is never stored here. The blob is the caller's to keep, and only the same context unwraps it.
-
-| Request                      | Answer                                                                                                                                                                                 |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Key without the `kms` flag   | `403`                                                                                                                                                                                  |
-| Key awaiting initialization  | `409`                                                                                                                                                                                  |
-| Archived key, by id          | `409`. The flag survives the archive, unlike _Default_ and _App Key_. Wrap and unwrap resume on restore, so archiving pauses the Cores wrapped under the key without cutting them off. |
-| Archived key, by name        | `404`, since names address active keys                                                                                                                                                 |
-| Oversized or malformed input | `400`, naming the field or limit                                                                                                                                                       |
-| A blob that does not unwrap  | `400` ("wrong key, blob or context", deliberately no more specific)                                                                                                                    |
 
 :::tip
 Dedicate a key to the purpose. Serving other Cores from the [app key](#app-secrets) or a key your own data rests under ties their fate together. A dedicated key can be archived, rotated or retired on its own terms. As with the other Cicada provider kinds, give each consuming Core a [remote user of its own](./access-control.md#remote-cicada-identities) with an API key or signing key and a [source IP whitelist](./access-control.md#source-ip-whitelists). One Core can then be rotated or cut off without touching another, and the audit trail says which Core wrapped what.
