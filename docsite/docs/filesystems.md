@@ -186,17 +186,23 @@ A git provider's endpoint is the host's base URL, and each attached filesystem n
 
 #### Settings
 
-| Setting                                       | On         | Meaning                                                                                                                                                                                                                                                                                 |
-| --------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Endpoint** (`endpoint`)                     | provider   | The host's base URL, eg. `https://gitlab.example.com`, without a trailing slash. Plain `http://` is refused with `400`. An endpoint that is not an `https://` URL (eg. a local path or a `file://` URL of a directory of repositories on the Core host) takes a **super admin** to set. |
-| **Https Token** (`credential` / `token_path`) | provider   | Optional, a public repository needs none. Supplied inline (encrypted under an encryption key) or as a file path on the **Core host**.                                                                                                                                                   |
-| **Repository** (`repo`)                       | filesystem | The repository path on the host, eg. `org/configs`, appended to the endpoint to form the clone URL, `https://gitlab.example.com/org/configs`.                                                                                                                                           |
-| **Ref** (`git_ref`)                           | filesystem | Optional. The branch or tag synced from. Omitted, the remote HEAD.                                                                                                                                                                                                                      |
-| **Subpath** (`subpath`)                       | filesystem | Optional. A folder of the repository, or a single file, which becomes the only file at the filesystem root. Empty means the repository root.                                                                                                                                            |
+| Setting                   | On         | Meaning                                                                                                                                                                                                                                                                                 |
+| ------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Endpoint** (`endpoint`) | provider   | The host's base URL, eg. `https://gitlab.example.com`, without a trailing slash. Plain `http://` is refused with `400`. An endpoint that is not an `https://` URL (eg. a local path or a `file://` URL of a directory of repositories on the Core host) takes a **super admin** to set. |
+| **Repository** (`repo`)   | filesystem | The repository path on the host, eg. `org/configs`, appended to the endpoint to form the clone URL, `https://gitlab.example.com/org/configs`.                                                                                                                                           |
+| **Ref** (`git_ref`)       | filesystem | Optional. The branch or tag synced from. Omitted, the remote HEAD.                                                                                                                                                                                                                      |
+| **Subpath** (`subpath`)   | filesystem | Optional. A folder of the repository, or a single file, which becomes the only file at the filesystem root. Empty means the repository root.                                                                                                                                            |
 
-#### Terraform example
+#### Authentication methods
 
 A git host takes an https token, or none for public repositories. Store the token in Cicada, or point at a file an agent renews on the Core host, such as a GitHub App installation token a sidecar mints.
+
+| Method          | Attributes                  | Meaning                                                                                                              |
+| --------------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| **Https token** | `credential` / `token_path` | A token with read access to the repositories, stored in Cicada or read from a file an agent renews on the Core host. |
+| **None**        |                             | Public repositories need no credential.                                                                              |
+
+#### Terraform example
 
 ```hcl
 # A self-hosted host with its token in a file on the Core host, polled
@@ -241,19 +247,27 @@ A Cicada provider can sync the filesystems of another Cicada Core, read through 
 
 #### Settings
 
-| Setting                                                         | On         | Meaning                                                                                                                                                                                                                                                                                   |
-| --------------------------------------------------------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Cicada Core Address** (`endpoint`)                            | provider   | The remote Core's base URL, `http://` or `https://` (prefer https, see the warning below), eg. `https://cicada.example.com`, without a query or fragment, and never a local path. It must be another Core: an address reaching this Core itself is refused with `400`.                    |
-| **Auth** (`credential_id`)                                      | provider   | Chooses how the provider authenticates, in the same modes as a Cicada secret provider (see [Auth modes](./environments.md#auth-modes)). **API Key** mode sets the remote **API Key** (`K_…_K`), **Workload Identity** mode sets `jwt_path` instead, **Signing Key** mode leaves it empty. |
-| **API Secret** or **Signing Key** (`credential` / `token_path`) | provider   | The API key's secret (`S_…_S`), or the signing key's private key, supplied inline (encrypted under an encryption key) or as a file path on the **Core host**. A Cicada provider always needs one.                                                                                         |
-| **Remote Filesystem** (`repo`)                                  | filesystem | One filesystem on the remote, by id (`fs_…`) or name. Prefer the id, which survives renames.                                                                                                                                                                                              |
-| **Remote Path** (`subpath`)                                     | filesystem | A folder of the remote filesystem, or a single file, which becomes the only file at the filesystem root. Empty means the whole filesystem.                                                                                                                                                |
-| **Remote Environments** (`source_environments`)                 | filesystem | Empty by default (raw contents). Listing remote environments makes the remote render the files, see [Raw or rendered contents](#raw-or-rendered-contents).                                                                                                                                |
-| `git_ref`                                                       | filesystem | Does not apply, a Cicada source has no ref: setting it is refused with `400`.                                                                                                                                                                                                             |
+| Setting                                         | On         | Meaning                                                                                                                                                                                                                                                                |
+| ----------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Cicada Core Address** (`endpoint`)            | provider   | The remote Core's base URL, `http://` or `https://` (prefer https, see the warning below), eg. `https://cicada.example.com`, without a query or fragment, and never a local path. It must be another Core: an address reaching this Core itself is refused with `400`. |
+| **Remote Filesystem** (`repo`)                  | filesystem | One filesystem on the remote, by id (`fs_…`) or name. Prefer the id, which survives renames.                                                                                                                                                                           |
+| **Remote Path** (`subpath`)                     | filesystem | A folder of the remote filesystem, or a single file, which becomes the only file at the filesystem root. Empty means the whole filesystem.                                                                                                                             |
+| **Remote Environments** (`source_environments`) | filesystem | Empty by default (raw contents). Listing remote environments makes the remote render the files, see [Raw or rendered contents](#raw-or-rendered-contents).                                                                                                             |
+| `git_ref`                                       | filesystem | Does not apply, a Cicada source has no ref: setting it is refused with `400`.                                                                                                                                                                                          |
+
+#### Authentication methods
+
+Three authentication methods fit a remote Core. A workload identity stores nothing, a trusted issuer rule on the remote names the user. A signing key of that user never leaves this Core. An API key of that user stores its secret in Cicada. A Cicada provider always needs one of them.
+
+| Method                | Attributes                                   | Meaning                                                                                                                                                                                                                                                                                                                                                   |
+| --------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Workload identity** | `jwt_path`                                   | A token file the platform issues and rotates, such as a projected Kubernetes service account token. It is exchanged at the remote's `/auth/token` for a short-lived Cicada token, and a [trusted issuer](./setup/authentication.mdx#trusted-issuers) rule on the remote names the workload user. Nothing is stored. Setting the path takes a super admin. |
+| **Signing key**       | `credential` / `token_path`                  | The private key of one of the remote user's [signing keys](./ecosystem/api.md#signing-keys), with `credential_id` empty. Each request is signed for the host of the remote Core's address, and the private key never leaves this Core.                                                                                                                    |
+| **API key**           | `credential_id`, `credential` / `token_path` | The API key (`K_…_K`) of the remote user, with its secret (`S_…_S`) as the credential. The secret is sent only to the remote's `CreateApiToken` endpoint, which returns a one hour [API token](./ecosystem/api.md#short-lived-api-tokens) used for subsequent requests.                                                                                   |
+
+The methods are the ones every [Cicada secret provider](./environments.md#cicada-secrets) has. See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user and its keys.
 
 #### Terraform example
-
-Three logins fit a remote Core. A workload identity stores nothing, a trusted issuer rule on the remote names the user. A signing key of that user never leaves this Core. An API key of that user stores its secret in Cicada.
 
 ```hcl
 # A workload identity: the projected service account token, exchanged at
@@ -294,18 +308,6 @@ resource "cicada_filesystem" "app" {
 :::warning
 Over plain `http://`, the file contents cross the network unencrypted, and anyone on the network path can forge responses. In API key mode, the API secret and the tokens travel in cleartext as well. A signing key keeps the credential off the wire, but not the values. **In any case, use https wherever possible**. Core logs a warning for any Cicada provider on `http://`, and the UI shows an alert indicator as well.
 :::
-
-#### Auth modes
-
-The provider acts on the remote Cicada as a user, using either a signing key or an api key to authenticate.
-
-| Mode              | `credential_id`      | Credential                                                                                                                | Exposure                                                                                                                                                                                                                                                     |
-| ----------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Signing key       | _empty_              | the private key of one of the remote user's [signing keys](./ecosystem/api.md#signing-keys)                               | Each request is signed for the host of the remote Core's address, and the private key never leaves the local Core.                                                                                                                                           |
-| API key           | The API key, `K_…_K` | The API secret, `S_…_S`                                                                                                   | The secret is sent only to the remote's `CreateApiToken` endpoint, which returns a one hour [API token](./ecosystem/api.md#short-lived-api-tokens) used for subsequent requests.                                                                             |
-| Workload identity | _empty_              | none: `jwt_path` names a token file the platform issues and rotates, such as a projected Kubernetes service account token | The token is exchanged at the remote's `/auth/token` for a short-lived Cicada token, and a [trusted issuer](./setup/authentication.mdx#trusted-issuers) rule on the remote names the workload user. Nothing is stored. Setting the path takes a super admin. |
-
-See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user and its keys.
 
 #### Changing or rotating the credential
 
