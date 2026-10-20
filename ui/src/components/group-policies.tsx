@@ -8,9 +8,10 @@ import { useMemo } from "react";
 
 /**
  * A row of the access table: a policy applied through the groups,
- * or the read access one of the groups implies by its name (the
- * environment at the group's path, the filesystem of the group's
- * name).
+ * or the access one of the groups implies by its name (read access
+ * to the environment at the group's path and the filesystem of the
+ * group's name, and for a user the WrapKey / UnwrapKey api of the
+ * encryption key of the group's name).
  */
 type AccessRow =
   | { kind: "Policy"; policy: Types.PolicyRecord }
@@ -42,6 +43,10 @@ export function GroupPoliciesSection({
   // devices alone: the entity's own kind decides.
   const implied =
     entity === "user" ? impliedGroupAccess.users : impliedGroupAccess.devices;
+  // The WrapKey / UnwrapKey api refuses devices, so the encryption
+  // keys a policy grants, or a group implies by its name, only
+  // reach a user.
+  const kms = entity === "user";
   const { data: policies } = useRead("ListPolicies", { limit: 0 });
   // Core leaves out the groups' implied targets while implied group
   // access is off for users and devices alike, and lists them while
@@ -59,11 +64,15 @@ export function GroupPoliciesSection({
         .filter(
           (group) =>
             groups.includes(group.name) &&
-            !!(group.environment || group.filesystem),
+            !!(
+              group.environment ||
+              group.filesystem ||
+              (kms && group.encryption_key)
+            ),
         )
         .map((group): AccessRow => ({ kind: "Implied", group })),
     ],
-    [policies, groupEntities, groups, implied],
+    [policies, groupEntities, groups, implied, kms],
   );
   return (
     <Section
@@ -73,8 +82,14 @@ export function GroupPoliciesSection({
         description ??
         (implied
           ? rows.length
-            ? `The access this ${entity} gets through its groups: their policies (only enabled ones grant access), and read access to the environment and filesystem named like each group.`
-            : `This ${entity} gets no access through its groups. Add it to a group with a policy, or to a group named like an environment or filesystem.`
+            ? `The access this ${entity} gets through its groups: their policies (only enabled ones grant access), and read access to the environment and filesystem named like each group${
+                kms
+                  ? ", plus the WrapKey / UnwrapKey API of the encryption key named like it"
+                  : ""
+              }.`
+            : `This ${entity} gets no access through its groups. Add it to a group with a policy, or to a group named like an environment${
+                kms ? ", filesystem or encryption key" : " or filesystem"
+              }.`
           : rows.length
             ? `All the policies applied to this ${entity} through its groups. Only enabled policies grant access.`
             : `No policies apply to this ${entity}. Add it to a group with a policy.`)
@@ -114,7 +129,11 @@ export function GroupPoliciesSection({
                 ) : (
                   <Group gap="xs" wrap="nowrap">
                     <Tooltip
-                      label="The group reads the environment and filesystem named like it, without a policy."
+                      label={`The group reads the environment and filesystem named like it${
+                        kms
+                          ? ", and uses the encryption key named like it through the WrapKey / UnwrapKey API"
+                          : ""
+                      }, without a policy.`}
                       multiline
                       maw={300}
                     >
@@ -159,6 +178,13 @@ export function GroupPoliciesSection({
               id: "environments",
               cell: ({ row: { original: row } }) => (
                 <RowEnvironments row={row} />
+              ),
+            },
+            kms && {
+              header: "Encryption Keys",
+              id: "encryption_keys",
+              cell: ({ row: { original: row } }) => (
+                <RowEncryptionKeys row={row} />
               ),
             },
           ]}
@@ -241,6 +267,71 @@ function RowEnvironments({ row }: { row: AccessRow }) {
         <AccessBadge write={policy.secret_write} />
       )}
     </Group>
+  );
+}
+
+/**
+ * The encryption keys a row grants the use of through the WrapKey /
+ * UnwrapKey api, each while it holds the kms flag: a key without
+ * the flag is marked, since the api refuses it until a super admin
+ * flags it.
+ */
+function RowEncryptionKeys({ row }: { row: AccessRow }) {
+  if (row.kind === "Implied") {
+    const { encryption_key } = row.group;
+    return encryption_key ? (
+      <Group>
+        {/* The key whose name is the group's name. */}
+        <KeyLink id={encryption_key} />
+        <KmsBadge />
+      </Group>
+    ) : (
+      <Text c="dimmed">None</Text>
+    );
+  }
+  const { policy } = row;
+  return (
+    <Group>
+      {policy.all_encryption_keys ? (
+        <Text>All encryption keys</Text>
+      ) : policy.encryption_keys.length ? (
+        policy.encryption_keys.map((id) => <KeyLink key={id} id={id} />)
+      ) : (
+        <Text c="dimmed">None</Text>
+      )}
+      {(policy.all_encryption_keys || policy.encryption_keys.length > 0) && (
+        <KmsBadge />
+      )}
+    </Group>
+  );
+}
+
+/**
+ * A granted key's link, fetched as the key links of the list pages
+ * are (its state colors the icon), marked while the key lacks the
+ * kms flag. The read is the link's own, shared through the query
+ * cache: one request per key.
+ */
+function KeyLink({ id }: { id: string }) {
+  const key = useRead("GetEncryptionKey", { id }).data;
+  return (
+    <Group gap="xs" wrap="nowrap">
+      <ResourceLink type="EncryptionKey" id={id} />
+      {key && !key.kms && (
+        <Text c="dimmed" fz="xs">
+          No KMS flag
+        </Text>
+      )}
+    </Group>
+  );
+}
+
+/** The access a key grant gives: the WrapKey / UnwrapKey api. */
+function KmsBadge() {
+  return (
+    <Badge variant="outline" color="gray" size="xs" w="fit-content">
+      Wrap / Unwrap
+    </Badge>
   );
 }
 

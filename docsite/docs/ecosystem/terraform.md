@@ -187,9 +187,10 @@ resource "cicada_policy" "operators" {
 }
 ```
 
-- `filesystems` / `environments` are sets of ids. `all_filesystems` / `all_environments` grant every one, current and future, and keep the sets for when the toggle goes back off.
+- `filesystems` / `environments` / `encryption_keys` are sets of ids. `all_filesystems` / `all_environments` / `all_encryption_keys` grant every one, current and future, and keep the sets for when the toggle goes back off.
+- `encryption_keys` grants the WrapKey / UnwrapKey api of keys holding the [kms flag](../encryption.md#cicada-as-a-kms), this Core acting as a KMS for others. A group uses the flagged key of its name without a policy.
 - Grants flow up the environment tree. Granting `app/prod` also grants what it inherits from `app`, while granting `app` grants nothing below it (see [Policies](../access-control.md#policies)).
-- The data source also exposes `filesystem_names` / `environment_names`, resolved on every read so they follow renames.
+- The data source also exposes `filesystem_names` / `environment_names` / `encryption_key_names`, resolved on every read so they follow renames.
 
 ### Environment tree
 
@@ -600,7 +601,7 @@ resource "cicada_encryption_key" "wrapped" {
 - A `Cicada` provider's `endpoint` is the remote Core's address, `http://` or `https://`. Prefer https, see the [warnings](../environments.md#cicada-secrets). `http://` is accepted with a plan warning. `auth_endpoint`, and on a key provider `kms_id` and the certificate fields, do not apply. A Cicada filesystem or key provider always needs a credential. Changing `credential_id` sends the credential along, as an endpoint change does, so with `token_path` it needs a super admin key too.
 - A `cicada_secret_mapping` on a Cicada provider takes `Map` mode (the default) and no `field`, with the remote environment's id (preferred) or path as `path`.
 - A `cicada_filesystem` sourced from one names the remote filesystem's id (preferred) or name as `repo`, and takes no `git_ref`. It lists remote environments in `source_environments` for [rendered contents](../filesystems.md#raw-or-rendered-contents). Those hold the remote secrets, so anyone granted the filesystem reads them.
-- An `External` `cicada_encryption_key` on a Cicada key provider names the remote encryption key as `key_id`. That key must hold the [kms flag](../encryption.md#cicada-as-a-kms) there. The key may bring its own `key` (wrapped as it is), and takes no `path`.
+- An `External` `cicada_encryption_key` on a Cicada key provider names the remote encryption key as `key_id`. That key must hold the [kms flag](../encryption.md#cicada-as-a-kms) there, and the remote user must be granted it (a `cicada_policy` listing it under `encryption_keys`, or a group of the key's name). The key may bring its own `key` (wrapped as it is), and takes no `path`.
 
 </details>
 

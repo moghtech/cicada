@@ -260,7 +260,7 @@ export default function UserPage() {
                             ? "The groups of a workload user are set by its workload identity rule, on the trusted issuer."
                             : "Add the user to a group to inherit its filesystem and secret access policies." +
                               (impliedGroupAccess.users
-                                ? " A group also reads the environment and filesystem named like it."
+                                ? " A group also reads the environment and filesystem named like it, and uses the encryption key named like it through the WrapKey / UnwrapKey API."
                                 : "")
                         }
                       >

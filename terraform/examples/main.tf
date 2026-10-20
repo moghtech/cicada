@@ -497,6 +497,7 @@ resource "cicada_policy" "app_readers" {
   groups       = ["app-servers"]
   filesystems  = [cicada_filesystem.app.id]
   environments = [cicada_secret.db_password.environment]
+  # encryption_keys = [cicada_encryption_key.dev.id] # the WrapKey / UnwrapKey api, once the key holds `kms`
 }
 
 resource "cicada_onboarding_key" "app" {

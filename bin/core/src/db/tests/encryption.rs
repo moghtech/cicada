@@ -867,6 +867,8 @@ pub(super) async fn fingerprint_suite(
   // Grants flow up: a client granted the child alone fingerprints
   // what it inherits too, the same material an admin gets.
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     all_filesystems: false,
     all_environments: false,
     name: String::from("fp-scoped"),
@@ -902,6 +904,8 @@ pub(super) async fn fingerprint_suite(
   // ...never down: granted the parent alone, the child is
   // FORBIDDEN.
   query::policy::update_policy(UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
@@ -1226,6 +1230,8 @@ pub(super) async fn env_file_suite() {
   // (the usual device grant) reads what it inherits, in both
   // exports, while the parent itself stays FORBIDDEN...
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     all_filesystems: false,
     all_environments: false,
     name: String::from("envfile-scoped"),
@@ -1290,6 +1296,8 @@ pub(super) async fn env_file_suite() {
   assert_eq!(err.status, StatusCode::NOT_FOUND);
   // Never down: granted the parent alone, the child is FORBIDDEN.
   query::policy::update_policy(UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
@@ -1367,6 +1375,8 @@ pub(super) async fn env_file_suite() {
   // A writer granted the environment by policy writes by path
   // too...
   let writer_policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     all_filesystems: false,
     all_environments: false,
     name: String::from("envfile-writer"),
@@ -1401,6 +1411,8 @@ pub(super) async fn env_file_suite() {
     .unwrap_err();
   assert_eq!(err.status, StatusCode::NOT_FOUND);
   query::policy::update_policy(UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: writer_policy.id.clone(),
     name: None,
     enabled: None,

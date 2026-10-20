@@ -167,6 +167,8 @@ pub(super) async fn ws_interest_suite() {
   let env_a = environment("ws-interest-env-a").await;
   let env_b = environment("ws-interest-env-b").await;
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("ws-interest-policy"),
     enabled: true,
     groups: Some(vec![String::from("ws-interest-group")]),
@@ -227,6 +229,8 @@ pub(super) async fn ws_interest_suite() {
   // — the wildcard then matches any environment.
   let set_all = |enabled: Option<bool>, all: Option<bool>| {
     query::policy::update_policy(UpdatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled,
@@ -279,6 +283,8 @@ pub(super) async fn ws_interest_suite() {
     .await
     .unwrap();
   query::policy::update_policy(UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
@@ -316,6 +322,8 @@ pub(super) async fn ws_interest_suite() {
   .await;
   assert!(interest.environments.is_empty());
   query::policy::update_policy(UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
@@ -347,6 +355,8 @@ pub(super) async fn ws_interest_suite() {
   .await;
   assert_eq!(interest.environments, set(&[&env_a.0]));
   query::policy::update_policy(UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
@@ -641,6 +651,8 @@ async fn ws_policy_change_suite() {
 
   // A policy granting device a's mounts: device a only.
   dispatch(WriteRequest::CreatePolicy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("ws-pc-policy"),
     enabled: true,
     groups: Some(vec![String::from("ws-pc-group-a")]),
@@ -666,6 +678,8 @@ async fn ws_policy_change_suite() {
 
   let update = |change: fn(&mut UpdatePolicy)| {
     let mut update = UpdatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled: None,
@@ -685,6 +699,8 @@ async fn ws_policy_change_suite() {
   // access: its mounts are served the same, so nothing is sent
   // (the stored interest still picks the new grant up).
   let mut grant = UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
@@ -728,6 +744,8 @@ async fn ws_policy_change_suite() {
   // A second policy for device b granting nothing it mounts, and
   // its delete: nothing.
   dispatch(WriteRequest::CreatePolicy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("ws-pc-unrelated"),
     enabled: true,
     groups: Some(vec![String::from("ws-pc-group-b")]),
@@ -764,6 +782,8 @@ async fn ws_policy_change_suite() {
   // write, and its publish, with a connect or a repeat Hello in
   // between.
   let with_filesystems = |filesystems| UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,

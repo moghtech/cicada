@@ -324,6 +324,8 @@ pub(crate) async fn environment_list_suite() {
   )
   .await;
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("rlist-scoped"),
     enabled: true,
     groups: Some(vec![String::from("rlist-scoped")]),
@@ -824,6 +826,8 @@ pub(crate) async fn grant_resolution_suite() {
     .await
     .unwrap();
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("rgrants"),
     enabled: true,
     groups: Some(vec![String::from("rgrants")]),
@@ -939,6 +943,8 @@ pub(crate) async fn node_info_suite() {
   .await
   .unwrap();
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("rinfo"),
     enabled: true,
     groups: Some(vec![String::from("rinfo")]),

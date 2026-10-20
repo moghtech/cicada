@@ -451,7 +451,7 @@ function EncryptionKeyConfig({
                 label: "KMS (WrapKey / UnwrapKey)",
                 type: "boolean",
                 description:
-                  "Other Cicada Cores can wrap their keys under this key. Any enabled user may call the wrap / unwrap api against it. Requires super admin to change.",
+                  "Other Cicada Cores can wrap their keys under this key. The users a policy grants the key, or a group of the key's name, may call the WrapKey / UnwrapKey API against it. Requires super admin to change.",
                 disabled: !superAdmin,
               },
             },

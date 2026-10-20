@@ -159,7 +159,7 @@ describe("UserPage groups", () => {
     await coreInfoRead();
     expect(
       await screen.findByText(
-        `${POLICIES_ONLY} A group also reads the environment and filesystem named like it.`,
+        `${POLICIES_ONLY} A group also reads the environment and filesystem named like it, and uses the encryption key named like it through the WrapKey / UnwrapKey API.`,
       ),
     ).toBeInTheDocument();
   });

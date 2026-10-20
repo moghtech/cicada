@@ -994,6 +994,8 @@ pub(super) async fn batch_gate_queries_suite() {
   let env_granted = keyed_environment("bgq-env-granted").await;
   let env_denied = keyed_environment("bgq-env-denied").await;
   query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("bgq-policy"),
     enabled: true,
     groups: Some(vec![String::from("bgq-group")]),
@@ -2059,6 +2061,8 @@ pub(super) async fn batch_answer_order_suite() {
   for name in ["bao-policy-a", "bao-policy-b", "bao-policy-c"] {
     policies.push(
       query::policy::create_policy(CreatePolicy {
+        encryption_keys: None,
+        all_encryption_keys: false,
         name: String::from(name),
         enabled: true,
         groups: None,

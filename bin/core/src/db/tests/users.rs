@@ -786,16 +786,22 @@ pub(super) async fn groups_suite() {
   assert_eq!(admins.users.len(), 1);
   assert!(!groups.iter().any(|g| g.name == "devs"));
   assert!(
-    admins.environment.is_none() && admins.filesystem.is_none()
+    admins.environment.is_none()
+      && admins.filesystem.is_none()
+      && admins.encryption_key.is_none()
   );
 
   // A group carries its implied targets: the active environment at
-  // its path and the active filesystem of its name (none with
-  // implied access off, or once archived).
+  // its path, the active filesystem of its name and the active
+  // encryption key of its name (none with implied access off, or
+  // once archived).
   let env = environment("grp-implied").await;
   let fs = filesystem("grp-implied").await;
+  let key = seeded_memory_key("grp-implied", 124).await;
   let policy = query::policy::create_policy(
     cicada_client::api::write::CreatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: false,
       name: String::from("grp-implied"),
       enabled: true,
       groups: Some(vec![String::from("grp-implied")]),
@@ -823,17 +829,27 @@ pub(super) async fn groups_suite() {
     (
       group.environment.map(|id| id.0),
       group.filesystem.map(|id| id.0),
+      group.encryption_key.map(|id| id.0),
     )
   };
   assert_eq!(
     implied(true).await,
-    (Some(env.0.clone()), Some(fs.id.0.clone()))
+    (
+      Some(env.0.clone()),
+      Some(fs.id.0.clone()),
+      Some(key.id.0.clone())
+    )
   );
-  assert_eq!(implied(false).await, (None, None));
+  assert_eq!(implied(false).await, (None, None, None));
   query::filesystem::delete_filesystem(fs.id.clone())
     .await
     .unwrap();
-  assert_eq!(implied(true).await, (Some(env.0.clone()), None));
+  assert_eq!(
+    implied(true).await,
+    (Some(env.0.clone()), None, Some(key.id.0.clone()))
+  );
+  purge_key(&key.id).await;
+  assert_eq!(implied(true).await, (Some(env.0.clone()), None, None));
 
   query::policy::delete_policy(policy.id).await.unwrap();
   // Archived above: the second delete purges.

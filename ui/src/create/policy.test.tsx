@@ -51,6 +51,7 @@ describe("CreatePolicy switches", () => {
     "Write access to secrets",
     "All filesystems",
     "Write access to filesystems",
+    "All encryption keys",
   ])("%s: Enter flips it, keeping the focus, not submitting", async (label) => {
     await openForm();
     policySwitch(label).focus();
@@ -72,9 +73,12 @@ describe("CreatePolicy switches", () => {
     fireEvent.keyDown(policySwitch("Write access to filesystems"), {
       key: "Enter",
     });
+    fireEvent.keyDown(policySwitch("All encryption keys"), { key: "Enter" });
     // The form saw it (not only the input): the environments selector
-    // gives way to "All environments".
+    // gives way to "All environments", the keys one likewise.
     expect(screen.getByPlaceholderText("All environments")).toBeDisabled();
+    expect(screen.getByPlaceholderText("All encryption keys")).toBeDisabled();
+    expect(screen.getByPlaceholderText("Select filesystems")).toBeEnabled();
 
     const submit = screen
       .getAllByRole("button", { name: "Create Policy" })
@@ -89,6 +93,8 @@ describe("CreatePolicy switches", () => {
           secret_write: false,
           all_filesystems: false,
           filesystem_write: true,
+          encryption_keys: [],
+          all_encryption_keys: true,
         }),
       ),
     );

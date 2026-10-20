@@ -25,6 +25,8 @@ const EMPTY_DRAFT = {
   filesystems: [] as string[],
   all_filesystems: false,
   filesystem_write: false,
+  encryption_keys: [] as string[],
+  all_encryption_keys: false,
   enabled: true,
 };
 
@@ -52,7 +54,8 @@ function CreatePolicyForm({
   setDraft: (draft: PolicyDraft) => void;
 }) {
   const inv = useInvalidate();
-  const impliedSubjects = impliedGroupAccessSubjects(useImpliedGroupAccess());
+  const impliedGroupAccess = useImpliedGroupAccess();
+  const impliedSubjects = impliedGroupAccessSubjects(impliedGroupAccess);
   const { mutate, isPending } = useWrite("CreatePolicy", {
     onSuccess: ({}) => {
       notifications.show({
@@ -103,7 +106,7 @@ function CreatePolicyForm({
         description={
           "Select groups which gain access by this policy." +
           (impliedSubjects
-            ? ` ${impliedSubjects} in a group already read the environment and filesystem named like it.`
+            ? ` ${impliedSubjects} in a group already read the environment and filesystem named like it.${impliedGroupAccess.users ? " Users also use the encryption key named like it through the WrapKey / UnwrapKey API." : ""}`
             : "")
         }
         comboboxProps={{ withinPortal: false }}
@@ -153,7 +156,7 @@ function CreatePolicyForm({
         comboboxProps={{ withinPortal: false }}
         key={form.key("filesystems")}
       />
-      <Group justify="end" gap="lg">
+      <Group justify="end" gap="lg" mb="md">
         <EnableSwitch
           {...form.getInputProps("all_filesystems", { type: "checkbox" })}
           label="All filesystems"
@@ -164,6 +167,29 @@ function CreatePolicyForm({
           {...form.getInputProps("filesystem_write", { type: "checkbox" })}
           label="Write access to filesystems"
           key={form.key("filesystem_write")}
+          toggleOnEnter
+        />
+      </Group>
+
+      <IdMultiSelector
+        type="EncryptionKey"
+        {...form.getInputProps("encryption_keys")}
+        label="Encryption keys"
+        description="Select encryption keys the groups may use through the WrapKey / UnwrapKey API, while the key holds the KMS flag."
+        placeholder={
+          draft.all_encryption_keys
+            ? "All encryption keys"
+            : "Select encryption keys"
+        }
+        disabled={draft.all_encryption_keys}
+        comboboxProps={{ withinPortal: false }}
+        key={form.key("encryption_keys")}
+      />
+      <Group justify="end" gap="lg">
+        <EnableSwitch
+          {...form.getInputProps("all_encryption_keys", { type: "checkbox" })}
+          label="All encryption keys"
+          key={form.key("all_encryption_keys")}
           toggleOnEnter
         />
       </Group>

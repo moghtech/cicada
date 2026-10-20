@@ -657,6 +657,7 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, read_gate_suite());
   suite!(suites, app_key_gate_suite());
   suite!(suites, kms_flag_gate_suite());
+  suite!(suites, kms_grant_suite());
   suite!(suites, login_secret_gate_suite());
   suite!(suites, key_provider_gate_suite());
   suite!(suites, supporter_suite());

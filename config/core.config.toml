@@ -429,11 +429,13 @@ session_allow_cross_site = false
 ##########
 
 ## A group reads the environment whose path is the group's name and
-## the filesystem of the group's name, with no policy: users and
-## devices in group 'app1' read the environment 'app1' and the
-## filesystem 'app1'. Disable to take every grant from policies, eg.
-## when group names come from an OIDC provider's 'groups_claim' and
-## must not reach an environment or filesystem by matching its name.
+## the filesystem of the group's name, and uses the kms encryption
+## key of the group's name, with no policy: users and devices in
+## group 'app1' read the environment 'app1' and the filesystem
+## 'app1', and its users wrap under the key 'app1'. Disable to take
+## every grant from policies, eg. when group names come from an OIDC
+## provider's 'groups_claim' and must not reach an environment,
+## filesystem or key by matching its name.
 ## Env: CICADA_DISABLE_IMPLIED_GROUP_ACCESS
 ## Default: false
 disable_implied_group_access = false

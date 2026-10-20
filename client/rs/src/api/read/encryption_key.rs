@@ -247,10 +247,15 @@ pub fn wrap_key() {}
 /// rests on this Core, and the blob is only usable through
 /// [UnwrapKey] with the same key.
 ///
-/// Any enabled user may call this naming a flagged key (devices
-/// are refused, 403); a key without the flag is refused (403), an
-/// archived one too (409 by id; names address active keys, so its
-/// name is 404 — either way wrap / unwrap resume on restore).
+/// A user granted the key may call this naming a flagged key: an
+/// admin, a user whose policy lists the key (or grants every key
+/// with `all_encryption_keys`), or a member of a group of the
+/// key's name (implied access). Devices are refused (403), and so
+/// is a user without a grant (403, the same answer as for a key
+/// that does not exist); a key without the flag is refused (403),
+/// an archived one too (409 by id; names address active keys, so
+/// its name is that 403, or 404 to an admin or a user granted
+/// every key — either way wrap / unwrap resume on restore).
 /// Every call is audited against the key.
 /// Response: [WrapKeyResponse].
 #[typeshare]
@@ -311,8 +316,8 @@ pub fn unwrap_key() {}
 
 /// Unwrap a [WrapKey] blob back into the key material, under the
 /// same encryption key (and `context`) that wrapped it. The same
-/// gates as [WrapKey]: any enabled user (no device), the `kms`
-/// flag, active key, every call audited against the key.
+/// gates as [WrapKey]: a user granted the key (no device), the
+/// `kms` flag, active key, every call audited against the key.
 /// Response: [UnwrapKeyResponse].
 #[typeshare]
 #[derive(Clone, Serialize, Deserialize, Resolve)]

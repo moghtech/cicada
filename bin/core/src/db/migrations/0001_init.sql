@@ -1395,6 +1395,10 @@ CREATE TABLE policies (
   -- (secret reads, env file exports, Vault API reads,
   -- interpolation), but not change them.
   secret_write      BOOLEAN NOT NULL DEFAULT FALSE,
+  -- Likewise for encryption keys, over policy_encryption_keys
+  -- below: the groups may use the granted keys through the WrapKey
+  -- / UnwrapKey api (a key serves it while it holds is_kms).
+  all_encryption_keys BOOLEAN NOT NULL DEFAULT FALSE,
   created_at        TIMESTAMPTZ NOT NULL,
   updated_at        TIMESTAMPTZ NOT NULL
 );
@@ -1431,6 +1435,20 @@ CREATE TABLE policy_environments (
 -- Likewise, for the cascade on an environment delete.
 CREATE INDEX policy_environments_environment
   ON policy_environments (environment_id);
+
+-- Encryption keys the groups may use through the WrapKey /
+-- UnwrapKey api (Cicada as a KMS). The grant is only ever used
+-- while the key holds is_kms; it outlives the archive (a purge
+-- drops it) like the other grants.
+CREATE TABLE policy_encryption_keys (
+  policy_id          UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
+  encryption_key_id  UUID NOT NULL REFERENCES encryption_keys(id) ON DELETE CASCADE,
+  PRIMARY KEY (policy_id, encryption_key_id)
+);
+
+-- Likewise, for the cascade on an encryption key delete.
+CREATE INDEX policy_encryption_keys_encryption_key
+  ON policy_encryption_keys (encryption_key_id);
 
 -- Secret providers: external secret managers (Vault / OpenBao,
 -- OpenStack Barbican) resolved during file interpolation. A

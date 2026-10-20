@@ -5,11 +5,17 @@ import { useEffect, useState } from "react";
 import { SCROLLING_PILLS } from "@/lib/form";
 
 export type IdMultiSelectorType =
-  "Device" | "Environment" | "Filesystem" | "OnboardingKey" | "User";
+  | "Device"
+  | "EncryptionKey"
+  | "Environment"
+  | "Filesystem"
+  | "OnboardingKey"
+  | "User";
 
 /** The list item shape the selector renders as an option. */
 type Item =
   | Types.DeviceRecord
+  | Types.EncryptionKeyEntity
   | Types.EnvironmentRecord
   | Types.FilesystemRecord
   | Types.OnboardingKeyRecord
@@ -29,6 +35,12 @@ const RESOURCES: Record<IdMultiSelectorType, Resource> = {
     list: "ListDevices",
     placeholder: "Select devices",
     label: (item) => (item as Types.DeviceRecord).name,
+    inputWidth: 160,
+  },
+  EncryptionKey: {
+    list: "ListEncryptionKeys",
+    placeholder: "Select encryption keys",
+    label: (item) => (item as Types.EncryptionKeyEntity).name,
     inputWidth: 160,
   },
   Environment: {

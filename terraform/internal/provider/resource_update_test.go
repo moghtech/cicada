@@ -1626,6 +1626,7 @@ func TestPolicyUpdateBody(t *testing.T) {
 		Groups: mustSet(t), Filesystems: mustSet(t), AllFilesystems: types.BoolValue(false),
 		Environments: mustSet(t, "env_1"), AllEnvironments: types.BoolValue(false),
 		FilesystemWrite: types.BoolValue(false), SecretWrite: types.BoolValue(false),
+		EncryptionKeys: mustSet(t), AllEncryptionKeys: types.BoolValue(false),
 		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
 	}
 	planned := prior
@@ -1635,7 +1636,7 @@ func TestPolicyUpdateBody(t *testing.T) {
 		t.Fatal(diags)
 	}
 	body := fake.sent("/write/UpdatePolicy")
-	want := "all_environments,all_filesystems,enabled,environments,filesystem_write,filesystems,groups,id,name,secret_write"
+	want := "all_encryption_keys,all_environments,all_filesystems,enabled,encryption_keys,environments,filesystem_write,filesystems,groups,id,name,secret_write"
 	if keys := keysOf(body); keys != want {
 		t.Errorf("body keys %s, want %s", keys, want)
 	}

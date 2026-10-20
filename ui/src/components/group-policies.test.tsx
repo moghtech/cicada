@@ -1,6 +1,6 @@
 import { useRead } from "@/lib/hooks";
 import { installDomShims, renderApp } from "@/test/render";
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { GroupPoliciesSection } from "./group-policies";
@@ -32,6 +32,9 @@ const policy = (over: Partial<Types.PolicyRecord>): Types.PolicyRecord => ({
   filesystem_names: [],
   all_filesystems: false,
   filesystem_write: false,
+  encryption_keys: [],
+  encryption_key_names: [],
+  all_encryption_keys: false,
   created_at: "2026-10-08T10:00:00Z",
   updated_at: "2026-10-08T10:00:00Z",
   ...over,
@@ -57,6 +60,8 @@ const POLICIES = [
     environments: ["env-prod"],
     environment_names: ["app1/prod"],
     secret_write: true,
+    encryption_keys: ["key-kms"],
+    encryption_key_names: ["kms"],
   }),
   policy({
     id: "pol-old",
@@ -70,13 +75,28 @@ const POLICIES = [
 ];
 
 /** The groups as Core lists them with implied group access on: the
- * active environment at each group's path, the filesystem of its
- * name. */
+ * active environment at each group's path, the filesystem and the
+ * encryption key of its name. */
 const GROUPS = [
-  group("app1", { environment: "env-app1", filesystem: "fs-app1" }),
+  group("app1", {
+    environment: "env-app1",
+    filesystem: "fs-app1",
+    encryption_key: "key-app1",
+  }),
   group("logs", { filesystem: "fs-logs" }),
   group("ops"),
   group("other", { environment: "env-other", filesystem: "fs-other" }),
+  group("signer", { encryption_key: "key-signer" }),
+  group("plain", { encryption_key: "key-plain" }),
+];
+
+/** The encryption keys the links fetch (by id). `plain` lacks the
+ * kms flag: the api refuses it until a super admin flags it. */
+const KEYS = [
+  { id: "key-app1", name: "app1", initialized: true, kms: true },
+  { id: "key-signer", name: "signer", initialized: true, kms: true },
+  { id: "key-kms", name: "kms", initialized: true, kms: true },
+  { id: "key-plain", name: "plain", initialized: true, kms: false },
 ];
 
 /** Core's reads. With implied group access disabled for users and
@@ -93,8 +113,14 @@ function serve({
   devices?: boolean;
   policies?: Types.PolicyRecord[];
 } = {}) {
-  mocks.read.mockImplementation(async (type) => {
+  mocks.read.mockImplementation(async (type, params) => {
     switch (type) {
+      case "GetEncryptionKey": {
+        const { id } = params as { id: string };
+        const key = KEYS.find((key) => key.id === id);
+        if (!key) throw new Error(`unexpected key ${id}`);
+        return key;
+      }
       case "GetCoreInfo":
         return {
           title: "Cicada",
@@ -107,7 +133,9 @@ function serve({
       case "ListGroups":
         return users || devices
           ? GROUPS
-          : GROUPS.map(({ environment, filesystem, ...rest }) => rest);
+          : GROUPS.map(
+              ({ environment, filesystem, encryption_key, ...rest }) => rest,
+            );
       default:
         throw new Error(`unexpected read ${type}`);
     }
@@ -167,33 +195,83 @@ beforeAll(installDomShims);
 afterEach(() => vi.clearAllMocks());
 
 describe("GroupPoliciesSection implied access", () => {
-  it("lists the environment and filesystem a group reads by its name", async () => {
+  it("lists the environment, filesystem and encryption key a group reaches by its name", async () => {
     serve();
     await renderSection(["app1", "ops", "logs"]);
 
     const app1 = impliedRow("app1");
-    // Both named like the group, which labels the links.
+    // All named like the group, which labels the environment and
+    // filesystem links; the key link fetches its key.
+    await waitFor(() =>
+      expect(within(app1).getAllByRole("link", { name: "app1" })).toHaveLength(
+        3,
+      ),
+    );
     expect(
       within(app1)
         .getAllByRole("link", { name: "app1" })
         .map((link) => link.getAttribute("href")),
-    ).toEqual(["/filesystems/fs-app1", "/environments/env-app1"]);
+    ).toEqual([
+      "/filesystems/fs-app1",
+      "/environments/env-app1",
+      "/encryption-keys/key-app1",
+    ]);
     expect(within(app1).getAllByText("Read only")).toHaveLength(2);
+    expect(within(app1).getByText("Wrap / Unwrap")).toBeInTheDocument();
     expect(within(app1).getByText("by group name")).toBeInTheDocument();
 
-    // A filesystem alone: no environment at the group's path.
+    // A filesystem alone: no environment at the group's path, no
+    // key of its name.
     const logs = impliedRow("logs");
     expect(within(logs).getByRole("link", { name: "logs" })).toHaveAttribute(
       "href",
       "/filesystems/fs-logs",
     );
     expect(within(logs).getAllByText("Read only")).toHaveLength(1);
-    expect(within(logs).getByText("None")).toBeInTheDocument();
+    expect(within(logs).queryByText("Wrap / Unwrap")).not.toBeInTheDocument();
+    expect(within(logs).getAllByText("None")).toHaveLength(2);
 
-    // Labelled without reads of their own.
+    // The environment and filesystem are labelled without reads of
+    // their own.
     const reads = mocks.read.mock.calls.map(([type]) => type);
     expect(reads).not.toContain("GetEnvironment");
     expect(reads).not.toContain("GetFilesystem");
+  });
+
+  it("lists a group reaching an encryption key alone, for a user", async () => {
+    serve();
+    await renderSection(["signer"]);
+
+    const signer = impliedRow("signer");
+    expect(
+      await within(signer).findByRole("link", { name: "signer" }),
+    ).toHaveAttribute("href", "/encryption-keys/key-signer");
+    expect(within(signer).getByText("Wrap / Unwrap")).toBeInTheDocument();
+    // Fetched (named), and flagged.
+    expect(within(signer).queryByText("No KMS flag")).not.toBeInTheDocument();
+    expect(within(signer).getAllByText("None")).toHaveLength(2);
+    expect(screen.getByText("Encryption Keys")).toBeInTheDocument();
+  });
+
+  /** The WrapKey / UnwrapKey api refuses devices: the keys a group
+   * reaches by its name make no row, and no column. */
+  it("keeps the encryption keys off a device's access", async () => {
+    serve();
+    await renderSection(["app1", "signer"], { entity: "device" });
+
+    expect(screen.getAllByText("Implied")).toHaveLength(1);
+    expect(impliedRow("app1")).toBeInTheDocument();
+    expect(screen.queryByText("signer")).not.toBeInTheDocument();
+    expect(screen.queryByText("Encryption Keys")).not.toBeInTheDocument();
+    expect(screen.queryByText("Wrap / Unwrap")).not.toBeInTheDocument();
+    expect(
+      screen
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("href"))
+        .filter((href) => href?.startsWith("/encryption-keys/")),
+    ).toEqual([]);
+    const reads = mocks.read.mock.calls.map(([type]) => type);
+    expect(reads).not.toContain("GetEncryptionKey");
   });
 
   it("leaves out a group implying nothing, and the groups the entity is not in", async () => {
@@ -253,11 +331,20 @@ describe("GroupPoliciesSection implied access", () => {
 
     expect(screen.getByRole("link", { name: "deploy" })).toBeInTheDocument();
     const app1 = impliedRow("app1");
+    await waitFor(() =>
+      expect(within(app1).getAllByRole("link", { name: "app1" })).toHaveLength(
+        3,
+      ),
+    );
     expect(
       within(app1)
         .getAllByRole("link", { name: "app1" })
         .map((link) => link.getAttribute("href")),
-    ).toEqual(["/filesystems/fs-app1", "/environments/env-app1"]);
+    ).toEqual([
+      "/filesystems/fs-app1",
+      "/environments/env-app1",
+      "/encryption-keys/key-app1",
+    ]);
   });
 });
 
@@ -275,6 +362,14 @@ describe("GroupPoliciesSection policies", () => {
       within(deployRow).getByRole("link", { name: "app1/prod" }),
     ).toHaveAttribute("href", "/environments/env-prod");
     expect(within(deployRow).getByText("Read / Write")).toBeInTheDocument();
+    // The keys it grants the WrapKey / UnwrapKey api of.
+    expect(
+      await within(deployRow).findByRole("link", { name: "kms" }),
+    ).toHaveAttribute("href", "/encryption-keys/key-kms");
+    expect(within(deployRow).getByText("Wrap / Unwrap")).toBeInTheDocument();
+    expect(
+      within(deployRow).queryByText("No KMS flag"),
+    ).not.toBeInTheDocument();
 
     // Disabled, flagged: it grants nothing, but explains itself.
     const [oldRow] = rowsWith("old");
@@ -294,6 +389,68 @@ describe("GroupPoliciesSection policies", () => {
     expect(rows).toHaveLength(4);
     expect(within(rows[3]).getByText("Implied")).toBeInTheDocument();
   });
+
+  /** Core grants any active key of the name, and the selector lists
+   * every key, so a grant can name a key the api refuses. */
+  it("marks a granted key lacking the kms flag", async () => {
+    serve({
+      policies: [
+        policy({
+          id: "pol-signing",
+          name: "signing",
+          groups: ["ops"],
+          encryption_keys: ["key-kms", "key-plain"],
+          encryption_key_names: ["kms", "plain"],
+        }),
+      ],
+    });
+    await renderSection(["ops", "plain"]);
+
+    const [row] = rowsWith("signing");
+    const plain = await within(row).findByRole("link", { name: "plain" });
+    const kms = await within(row).findByRole("link", { name: "kms" });
+    expect(plain).toHaveAttribute("href", "/encryption-keys/key-plain");
+    // Next to the unflagged key alone; the row's badge stays.
+    expect(within(row).getAllByText("No KMS flag")).toHaveLength(1);
+    expect(
+      within(plain.parentElement!).getByText("No KMS flag"),
+    ).toBeInTheDocument();
+    expect(
+      within(kms.parentElement!).queryByText("No KMS flag"),
+    ).not.toBeInTheDocument();
+    expect(within(row).getByText("Wrap / Unwrap")).toBeInTheDocument();
+
+    // The key a group reaches by its name likewise.
+    const implied = impliedRow("plain");
+    await within(implied).findByRole("link", { name: "plain" });
+    expect(within(implied).getByText("No KMS flag")).toBeInTheDocument();
+    expect(within(implied).getByText("Wrap / Unwrap")).toBeInTheDocument();
+  });
+
+  it("shows a policy granting every encryption key", async () => {
+    serve({
+      policies: [
+        policy({
+          id: "pol-all-keys",
+          name: "all-keys",
+          groups: ["ops"],
+          all_encryption_keys: true,
+          encryption_keys: ["key-kms"],
+          encryption_key_names: ["kms"],
+        }),
+      ],
+    });
+    await renderSection(["ops"]);
+
+    const [row] = rowsWith("All encryption keys");
+    expect(within(row).getByText("Wrap / Unwrap")).toBeInTheDocument();
+    // The list is bypassed, so it is not shown.
+    expect(
+      within(row).queryByRole("link", { name: "kms" }),
+    ).not.toBeInTheDocument();
+    const reads = mocks.read.mock.calls.map(([type]) => type);
+    expect(reads).not.toContain("GetEncryptionKey");
+  });
 });
 
 describe("GroupPoliciesSection descriptions", () => {
@@ -308,16 +465,38 @@ describe("GroupPoliciesSection descriptions", () => {
     ).toBeInTheDocument();
   });
 
+  it("names the encryption key among a user's sources of access", async () => {
+    serve();
+    await renderSection(["app1", "ops"], { entity: "user" });
+
+    expect(
+      screen.getByText(
+        "The access this user gets through its groups: their policies (only enabled ones grant access), and read access to the environment and filesystem named like each group, plus the WrapKey / UnwrapKey API of the encryption key named like it.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("names both ways to grant access when there is none", async () => {
     serve({ policies: [] });
     await renderSection(["ops"]);
 
     expect(
       screen.getByText(
-        "This user gets no access through its groups. Add it to a group with a policy, or to a group named like an environment or filesystem.",
+        "This user gets no access through its groups. Add it to a group with a policy, or to a group named like an environment, filesystem or encryption key.",
       ),
     ).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("keeps a device's description to the environment and filesystem", async () => {
+    serve({ policies: [] });
+    await renderSection(["ops"], { entity: "device" });
+
+    expect(
+      screen.getByText(
+        "This device gets no access through its groups. Add it to a group with a policy, or to a group named like an environment or filesystem.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("keeps to the policies while implied group access is disabled", async () => {

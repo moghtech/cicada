@@ -284,12 +284,14 @@ pub struct CoreConfig {
   // ==========
   /// Turn off implied group access: every grant then comes from a
   /// policy. Otherwise a group reads the environment whose path is
-  /// the group's name and the filesystem of the group's name, with
-  /// no policy: users and devices in group `app1` read the
-  /// environment `app1` and the filesystem `app1`. Turn it off when
-  /// group names come from elsewhere, eg. an OIDC provider's
-  /// `groups_claim`, and must not reach an environment or
-  /// filesystem by matching its name (for users alone, see
+  /// the group's name and the filesystem of the group's name, and
+  /// uses the kms encryption key of the group's name, with no
+  /// policy: users and devices in group `app1` read the
+  /// environment `app1` and the filesystem `app1`, and its users
+  /// wrap under the key `app1`. Turn it off when group names come
+  /// from elsewhere, eg. an OIDC provider's `groups_claim`, and
+  /// must not reach an environment, filesystem or key by matching
+  /// its name (for users alone, see
   /// `disable_user_implied_group_access`).
   /// Default: false
   #[serde(default)]

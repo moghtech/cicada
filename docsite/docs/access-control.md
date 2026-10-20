@@ -166,7 +166,7 @@ A provider sends its stored credential to its endpoint. An admin allowed to edit
 
 A [Cicada secret provider](./environments.md#cicada-secrets), [filesystem provider](./filesystems.md#cicada-filesystems) or [key provider](./encryption.md#cicada-keys) acts on the remote Core as one of that Core's users, with exactly that user's grants there. Give it a user of its own, able to read what this Core sources and nothing else.
 
-1. **On the remote, create a dedicated user without admin**, in a group of its own. Give it a policy granting read only (no `secret_write` or `filesystem_write`) on the environments mapped from here, the filesystems sourced from here, and for a [rendered](./filesystems.md#raw-or-rendered-contents) source the environments it lists. A grant covers what the environments inherit, so their ancestors' values come along. A user needing only one environment, say `app/prod`, can be in the group `app/prod` instead, which reads it with no policy ([implied access](#implied-access)). Admins bypass policies, so a provider acting as one could read everything on the remote. Core logs a warning when it finds one. A user serving a [key provider](./encryption.md#cicada-keys) needs no policy at all, since the remote key's [`kms` flag](./encryption.md#cicada-as-a-kms) is itself the grant.
+1. **On the remote, create a dedicated user without admin**, in a group of its own. Give it a policy granting read only (no `secret_write` or `filesystem_write`) on the environments mapped from here, the filesystems sourced from here, for a [rendered](./filesystems.md#raw-or-rendered-contents) source the environments it lists, and for a [key provider](./encryption.md#cicada-keys) the encryption key it wraps under (`encryption_keys`, or a group named like the key). A grant covers what the environments inherit, so their ancestors' values come along. A user needing only one environment, say `app/prod`, can be in the group `app/prod` instead, which reads it with no policy ([implied access](#implied-access)). Admins bypass policies, so a provider acting as one could read everything on the remote. Core logs a warning when it finds one.
 2. **Pin both to this Core's egress IPs.** Set the user's [source IP whitelist](#source-ip-whitelists), and give the key below the same list.
 3. **Sign in to the remote as that user** (it needs a password, or a login provider, for this), open **Profile**, and create one key per provider, so each can be rotated or revoked on its own. An **API key**'s `K_…_K` is the provider's `credential_id` and its `S_…_S` the provider's credential. For a **signing key**, leave `credential_id` empty. Either paste the private key the remote shows once into the provider's credential, or, better, generate the pair on this Core's host and register only its public key on the remote. The private key then never crosses the network.
 
@@ -272,15 +272,15 @@ The whitelist is only as trustworthy as the client IP Core sees. Behind a revers
 
 ## Groups
 
-A group is just a name, with nothing to create. Assign the same name to users, devices, onboarding keys, and policies, and it connects them. A group also reads the environment and the filesystem named like it, with no policy ([implied access](#implied-access)).
+A group is just a name, with nothing to create. Assign the same name to users, devices, onboarding keys, and policies, and it connects them. A group also reads the environment and the filesystem named like it, and uses the encryption key named like it through the [KMS API](./encryption.md#cicada-as-a-kms), with no policy ([implied access](#implied-access)).
 
 - Names match exactly. Each group is stored trimmed, and empty or repeated groups are dropped.
-- The **Access** section of a user's or device's page lists the environment and filesystem each of its groups reads by name, and the policies reaching it through them. Disabled policies are flagged, since only enabled policies grant anything.
-- `ListGroups` (admins) returns every group in use with its users, devices, policies and onboarding keys, and the `environment` / `filesystem` it reads by name.
+- The **Access** section of a user's or device's page lists the environment and filesystem each of its groups reads by name, the encryption key it uses by name, and the policies reaching it through them. Disabled policies are flagged, since only enabled policies grant anything.
+- `ListGroups` (admins) returns every group in use with its users, devices, policies and onboarding keys, and the `environment` / `filesystem` it reads by name and the `encryption_key` it uses by name.
 
 ### Implied access
 
-A group reads the environment whose path is the group's name, and the filesystem of the group's name, without any policy. Users and devices in the group `app1` read the environment `app1` and the filesystem `app1`. An application whose group, environment and filesystem share one name therefore needs no policy to read them. The match is exact and case sensitive, and covers active environments and filesystems only.
+A group reads the environment whose path is the group's name, and the filesystem of the group's name, without any policy. Users and devices in the group `app1` read the environment `app1` and the filesystem `app1`. Its users also use the encryption key named `app1` through the [KMS API](./encryption.md#cicada-as-a-kms), once a super admin flags it. An application whose group, environment and filesystem share one name therefore needs no policy to read them. The match is exact and case sensitive, and covers active environments, filesystems and encryption keys only.
 
 ```hcl
 resource "cicada_environment" "app1" {
@@ -298,21 +298,22 @@ resource "cicada_onboarding_key" "app1" {
 }
 ```
 
-| Group                                         | Reads the environment                                    | Reads the filesystem                       |
-| --------------------------------------------- | -------------------------------------------------------- | ------------------------------------------ |
-| `app1`                                        | `app1` alone, nothing below it such as `app1/prod`       | `app1`                                     |
-| `app1/prod`                                   | `app1/prod`, and through it what it inherits from `app1` | None, since a filesystem name holds no `/` |
-| `App1`                                        | Not `app1`. The match is case sensitive                  | Not `app1`                                 |
-| `/app1/`, or the id of `app1` (`env_01m0...`) | Not `app1`. A group is never resolved like a reference   | Not `app1`                                 |
+| Group                                         | Reads the environment                                    | Reads the filesystem                       | Uses the encryption key               |
+| --------------------------------------------- | -------------------------------------------------------- | ------------------------------------------ | ------------------------------------- |
+| `app1`                                        | `app1` alone, nothing below it such as `app1/prod`       | `app1`                                     | `app1`, while it holds the `kms` flag |
+| `app1/prod`                                   | `app1/prod`, and through it what it inherits from `app1` | None, since a filesystem name holds no `/` | `app1/prod`, a key name may hold `/`  |
+| `App1`                                        | Not `app1`. The match is case sensitive                  | Not `app1`                                 | Not `app1`                            |
+| `/app1/`, or the id of `app1` (`env_01m0...`) | Not `app1`. A group is never resolved like a reference   | Not `app1`                                 | Not `app1`                            |
 
 - **Read only.** It is the read grant a policy's `environments` and `filesystems` lists give, [plaintext values](#a-read-grant-is-a-grant-of-plaintext-values) included. That covers secret reads, env file exports, Vault API reads and interpolation into files, and the filesystem's files. Writing takes a policy with `secret_write` / `filesystem_write`.
+- **The KMS API.** A group also uses the encryption key named like it through `WrapKey` / `UnwrapKey`, the grant a policy's `encryption_keys` list gives, while the key holds the [`kms` flag](./encryption.md#cicada-as-a-kms). Users only, since devices never call those reads.
 - **On top of policies.** A client holds the union of both. Admins hold everything anyway, and an `all_environments` / `all_filesystems` policy grants every one either way.
 - **Every client.** Users however they authenticate (sessions, API keys and tokens, the Vault API, workload and OIDC users alike), and devices, with the groups an onboarding key gave them.
 - **Pushed to devices.** An environment or filesystem create, rename, reparent or restore that moves a group's implied access re-resolves what each connected device is served. It sends the catch-all [change event](./mounts.md#when-hooks-run) to the devices it changes, as a policy write does.
 - **Redundant policies.** A policy that only repeats it (group `app1`, environment `app1`, filesystem `app1`, no write flag) adds nothing and can be deleted.
-- **In the API.** `ListGroups` entries carry the group's `environment` / `filesystem` ids, `null` when nothing is named like it. `GetCoreInfo` says who reads them, with `user_implied_group_access` and `device_implied_group_access`, and `implied_group_access` true when either is.
+- **In the API.** `ListGroups` entries carry the group's `environment` / `filesystem` / `encryption_key` ids, `null` when nothing is named like it. `GetCoreInfo` says who reads them, with `user_implied_group_access` and `device_implied_group_access`, and `implied_group_access` true when either is.
 
-Setting `disable_implied_group_access` in the Core config takes every grant from policies instead. `disable_user_implied_group_access` / `disable_device_implied_group_access` decide for users or devices alone, overriding it (see [Advanced Setup](./setup/advanced.mdx#implied-group-access)). While it is on for one kind, `ListGroups` keeps listing the targets, and the per kind fields of `GetCoreInfo` say whether a user or a device reads them. With it off for both, `ListGroups` returns `environment` / `filesystem` as `null`, and `GetCoreInfo` answers `implied_group_access: false`.
+Setting `disable_implied_group_access` in the Core config takes every grant from policies instead. `disable_user_implied_group_access` / `disable_device_implied_group_access` decide for users or devices alone, overriding it (see [Advanced Setup](./setup/advanced.mdx#implied-group-access)). While it is on for one kind, `ListGroups` keeps listing the targets, and the per kind fields of `GetCoreInfo` say whether a user or a device reads them. With it off for both, `ListGroups` returns `environment` / `filesystem` / `encryption_key` as `null`, and `GetCoreInfo` answers `implied_group_access: false`.
 
 ```toml title="core.config.toml"
 disable_implied_group_access = false        # CICADA_DISABLE_IMPLIED_GROUP_ACCESS, false by default
@@ -331,8 +332,8 @@ disable_user_implied_group_access = true    # users: policies only. Devices keep
 <details>
 <summary>Renames, restores and archived environments or filesystems</summary>
 
-- Policies grant by id, so a renamed environment keeps its policies. Implied access follows the name instead. Renaming or reparenting an environment (which moves the paths of its whole subtree), renaming a filesystem, or a restore that adds the ` (restored)` suffix changes which group reads it.
-- Creating an environment or filesystem named like a group grants that group at once.
+- Policies grant by id, so a renamed environment keeps its policies. Implied access follows the name instead. Renaming or reparenting an environment (which moves the paths of its whole subtree), renaming a filesystem or an encryption key, or a restore that adds the ` (restored)` suffix changes which group reads or uses it.
+- Creating an environment, filesystem or encryption key named like a group grants that group at once.
 - Only admins create environments and filesystems, rename them or move an environment. Only admins edit groups, apart from an OIDC provider's group mapping (above).
 - Archived environments and filesystems are not covered. Archiving one ends the access, and a restore brings it back under the name it is restored with. Meanwhile a client reading it only through its group treats it like any environment or filesystem it is not granted. That means `403` by id, where a policy grant answers the `404` of a missing one, and absence from that client's [Archive page](./checkpoints.md#the-archive-page).
 
@@ -342,14 +343,16 @@ disable_user_implied_group_access = true    # users: policies only. Devices keep
 
 A **policy** grants its groups access to resources. Policies are additive. Effective access is the union of a client's [implied access](#implied-access) and all enabled policies covering its groups. There are no deny rules, and disabling a policy instantly revokes what it granted. A read-only policy granting a group just the environment and the filesystem named like it repeats implied access, so it is not needed.
 
-| Field              | Grants                                                                                                                                                                                                                                                                                                           |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `filesystems`      | Read access to these filesystems' contents                                                                                                                                                                                                                                                                       |
-| `all_filesystems`  | Read access to _every_ filesystem, current and future, bypassing the `filesystems` list                                                                                                                                                                                                                          |
-| `filesystem_write` | Also create, edit, move, and delete (archive and restore) files in them, change the filesystems' modes, and archive and restore the filesystems themselves. Renaming a filesystem takes an admin, since devices mount it by name. So does deleting for good, the second delete of an archived file or filesystem |
-| `environments`     | Read secrets in these environments, values included, and what they inherit through the env file exports, Vault API reads and interpolation into files                                                                                                                                                            |
-| `all_environments` | Read secrets, values included, in _every_ environment, current and future, bypassing the `environments` list                                                                                                                                                                                                     |
-| `secret_write`     | Also create, update, and delete (archive and restore) secrets in them. Deleting an archived secret for good takes an admin, as does destroying versions through the [Vault API](./ecosystem/vault-api.md#versions-delete-undelete-destroy)                                                                       |
+| Field                 | Grants                                                                                                                                                                                                                                                                                                           |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `filesystems`         | Read access to these filesystems' contents                                                                                                                                                                                                                                                                       |
+| `all_filesystems`     | Read access to _every_ filesystem, current and future, bypassing the `filesystems` list                                                                                                                                                                                                                          |
+| `filesystem_write`    | Also create, edit, move, and delete (archive and restore) files in them, change the filesystems' modes, and archive and restore the filesystems themselves. Renaming a filesystem takes an admin, since devices mount it by name. So does deleting for good, the second delete of an archived file or filesystem |
+| `environments`        | Read secrets in these environments, values included, and what they inherit through the env file exports, Vault API reads and interpolation into files                                                                                                                                                            |
+| `all_environments`    | Read secrets, values included, in _every_ environment, current and future, bypassing the `environments` list                                                                                                                                                                                                     |
+| `secret_write`        | Also create, update, and delete (archive and restore) secrets in them. Deleting an archived secret for good takes an admin, as does destroying versions through the [Vault API](./ecosystem/vault-api.md#versions-delete-undelete-destroy)                                                                       |
+| `encryption_keys`     | Use these encryption keys through `WrapKey` / `UnwrapKey` ([Cicada as a KMS](./encryption.md#cicada-as-a-kms)), while the key holds the `kms` flag. A grant on an unflagged key waits for the flag                                                                                                               |
+| `all_encryption_keys` | Use _every_ flagged encryption key, current and future, bypassing the `encryption_keys` list                                                                                                                                                                                                                     |
 
 ```hcl
 resource "cicada_policy" "app_servers" {
@@ -359,10 +362,11 @@ resource "cicada_policy" "app_servers" {
   environments = [cicada_environment.prod.id]
   # filesystem_write = true  # also create, edit, move and delete files
   # secret_write     = true  # also create, update and delete secrets
+  # encryption_keys  = [cicada_encryption_key.kek.id] # the WrapKey / UnwrapKey api of a kms key
 }
 ```
 
-The `all_*` toggles keep the list they bypass, so switching one off restores the previous selection. `filesystem_write` / `secret_write` apply across an `all_*` grant as they do across a list. Neither grants the permanent delete.
+The `all_*` toggles keep the list they bypass, so switching one off restores the previous selection. `filesystem_write` / `secret_write` apply across an `all_*` grant as they do across a list. Neither grants the permanent delete. The key grant has no write side: wrapping and unwrapping are both reads, and a consuming Core needs both.
 
 <details>
 <summary>A policy writer's delete of something already archived</summary>
@@ -390,7 +394,7 @@ Environments form a [tree](./environments.md#environments). Grants, implied ones
 <details>
 <summary>Policy records and narrowed listings</summary>
 
-- Policy records read back `filesystem_names` and `environment_names` (the environments' paths) next to the id lists. They are index aligned and resolved at read time, so they follow renames. They are informational, since grants are written by id and the name lists are ignored on write.
+- Policy records read back `filesystem_names`, `environment_names` (the environments' paths) and `encryption_key_names` next to the id lists. They are index aligned and resolved at read time, so they follow renames. They are informational, since grants are written by id and the name lists are ignored on write.
 - An id listed twice in a grant list is stored once.
 - Access to secrets is scoped by environment on both axes. A group granted `environments: ["app/prod"]` without `secret_write` can read those secrets but never modify them. No policy combination gives it so much as a listing of secrets, or of environments, outside its grants.
 - `ListEnvironments`, `GetEnvironment`, `ListSecrets`, `GetSecretInfo`, `ListSecretMappings`, the archive listings, `GetCounts` and `Search` are narrowed to the granted environments for non-admins. Filesystem listings are narrowed to granted filesystems the same way.
@@ -411,7 +415,7 @@ Everything _not_ covered by policies is admin-only. That means users, devices, p
 | Rendered content                                                                           | Devices (Periphery)                                                 | Interpolated files, environment files, change fingerprints. Never provider topology, secret inventories, checkpoint history, usernames or groups, which are user-only. Devices and onboarding keys read no instance metadata at all                                                                                                                                                                                                                                                   |
 | A _granted_ sourced filesystem's record                                                    | Anyone granted that filesystem                                      | Its repo link (provider endpoint + repo path, or the remote Cicada filesystem's page). This is metadata of an entity the client was explicitly granted, never a credential                                                                                                                                                                                                                                                                                                            |
 
-One ability sits outside the tiers. An encryption key a super admin flags [`kms`](./encryption.md#cicada-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to **any enabled user**. Devices and onboarding keys still get a `403`. The flag is the whole grant, and no policy takes part or is needed. Every user or device call, refused ones included, lands in the [audit trail](./audit-logs.md) against the key. Setting and unsetting the flag is super admin only. Giving each consuming Core its own [remote identity](#remote-cicada-identities) keeps the trail saying which Core wrapped what.
+One ability is granted per key like the others. An encryption key a super admin flags [`kms`](./encryption.md#cicada-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to the **users granted the key**: admins, the groups a policy lists it for (`encryption_keys` / `all_encryption_keys`), and the group named like it. Anyone else gets a `403`, the same as for a key that does not exist. Devices and onboarding keys get a `403` either way. Every call, refused ones included, lands in the [audit trail](./audit-logs.md) against the key. Setting and unsetting the flag is super admin only. Giving each consuming Core its own [remote identity](#remote-cicada-identities) keeps the trail saying which Core wrapped what.
 
 ## Separating duties
 

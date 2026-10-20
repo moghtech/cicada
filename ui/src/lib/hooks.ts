@@ -444,8 +444,10 @@ export function useSetTitle(more?: string) {
 }
 
 /** Whether a group reads the environment and the filesystem named
- * like it without a policy (implied group access), which Core's
- * config can turn off for everyone, or for users / devices alone. */
+ * like it, and its users use the encryption key named like it
+ * through the WrapKey / UnwrapKey API, without a policy (implied
+ * group access), which Core's config can turn off for everyone, or
+ * for users / devices alone. */
 export interface ImpliedGroupAccess {
   /** For users. */
   users: boolean;

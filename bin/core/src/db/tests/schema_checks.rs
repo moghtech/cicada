@@ -1011,7 +1011,10 @@ async fn log_target_kinds_and_node_perms() {
 /// `refuse_archived_encryption_key` trigger, on insert and on an
 /// update of that column: a table (or key column) added without it
 /// would let its writes land on a key being archived (see the
-/// key_archive_races suite).
+/// key_archive_races suite). The one exception is the policy grant
+/// (`policy_encryption_keys`): it lands no ciphertext on the key and
+/// outlives the archive like the other grants, while the kms api
+/// refuses an archived key itself.
 async fn archived_key_guard_coverage() {
   let references: Vec<(String, String)> = sqlx::query_as(
     "SELECT c.conrelid::regclass::text, a.attname::text
@@ -1020,6 +1023,7 @@ async fn archived_key_guard_coverage() {
        ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
      WHERE c.contype = 'f'
        AND c.confrelid = 'encryption_keys'::regclass
+       AND c.conrelid <> 'policy_encryption_keys'::regclass
      ORDER BY 1, 2",
   )
   .fetch_all(crate::db::pool())

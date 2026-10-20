@@ -64,9 +64,10 @@ pub(super) fn super_admin_for(
 }
 
 /// [super_admin_for], with the kms flag's own rationale: the flag
-/// opens the key to every enabled user through WrapKey / UnwrapKey,
-/// and unsetting it (or unloading, archiving or purging the key)
-/// cuts off every Core wrapped under it.
+/// opens the key to the users granted it (by policy, or by a group
+/// of its name) through WrapKey / UnwrapKey, and unsetting it (or
+/// unloading, archiving or purging the key) cuts off every Core
+/// wrapped under it.
 pub(super) fn super_admin_for_kms(
   client: &crate::auth::middleware::Client,
   action: &str,
@@ -78,7 +79,7 @@ pub(super) fn super_admin_for_kms(
     Err(
       anyhow!(
         "Only a super admin can {action}: a flagged key serves \
-        every enabled user through WrapKey / UnwrapKey, and \
+        the users granted it through WrapKey / UnwrapKey, and \
         unsetting the flag (or unloading, archiving or deleting \
         the key) cuts off every Core wrapped under it"
       )
@@ -768,7 +769,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       _ => {}
     }
     // The kms flag follows the same pattern: `true` always takes a
-    // super admin (it opens the key to every enabled user through
+    // super admin (it opens the key to the users granted it through
     // WrapKey / UnwrapKey), `false` only when the key holds the
     // flag (unsetting cuts off the Cores wrapped under it); for
     // anyone else `false` is dropped, not passed on. No archived

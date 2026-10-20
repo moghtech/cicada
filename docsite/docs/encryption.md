@@ -365,14 +365,6 @@ resource "cicada_encryption_key" "vault" {
 Deleting the KV secret (or the token losing read access to it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the key in Cicada never touches the Vault secret, so clean it up in Vault when the key is permanently deleted.
 :::
 
-<details>
-<summary>Two creates racing for one location, and namespace / mount syntax</summary>
-
-- The write is create-only (KV v2 check-and-set). Of two creates racing for one location, the second loads the first's key. That is an adoption, so a super admin's.
-- The namespace and mounts follow the [secret providers'](./environments.md#vault--openbao-secrets) rules. No surrounding slashes or whitespace, `400` otherwise. An empty string clears one on an update.
-
-</details>
-
 ### Cicada keys
 
 External keys on a Cicada provider anchor to an encryption key on **another Cicada Core**, which acts as the KMS through its [WrapKey / UnwrapKey API](#cicada-as-a-kms). At creation, the master key is wrapped by that remote key, and Cicada stores only the wrapped blob, like with [OVH KMS](#ovh-kms-keys). On first use after each restart, the blob is unwrapped at the remote Core, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to the remote Core.
@@ -463,7 +455,7 @@ resource "cicada_encryption_key" "wrapped" {
 Prefer `https://`. Over plain `http://` the **key material crosses the network unencrypted on every wrap and unwrap**. A signing key does not change that. It keeps the credential off the wire, but here the payload itself is what is sensitive. Core logs a warning for a Cicada key provider on `http://`, and the UI shows one.
 :::
 
-- **A dedicated remote user.** The provider acts on the remote as one of that Core's users. Give it a user with a key per consuming Core and a [source IP whitelist](./access-control.md#source-ip-whitelists), as for any [remote Cicada identity](./access-control.md#remote-cicada-identities). The user needs **no policy grants**, since the remote key's `kms` flag is what opens its wrap / unwrap API. The credential is checked against its mode before anything is sent. Signing key mode's host, clock and proxy notes are the [secret provider's](./environments.md#cicada-secrets).
+- **A dedicated remote user.** The provider acts on the remote as one of that Core's users. Give it a user with a key per consuming Core and a [source IP whitelist](./access-control.md#source-ip-whitelists), as for any [remote Cicada identity](./access-control.md#remote-cicada-identities). The user needs a grant on the remote key: a [policy](./access-control.md#policies) listing it under `encryption_keys` (or granting every key), or membership of the group named like the key ([implied access](./access-control.md#implied-access)). No other grant, since the remote key's `kms` flag is what opens its wrap / unwrap API. The credential is checked against its mode before anything is sent. Signing key mode's host, clock and proxy notes are the [secret provider's](./environments.md#cicada-secrets).
 - **A pre-existing key round-trips exactly**, since the remote wraps whatever this Core sends. Either way the create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case the remote Core (or your access to it) goes away. Creating the key wraps it immediately, proving the config and credentials work before anything is encrypted under it.
 - **The remote sees each load.** Every wrap and unwrap lands in the remote's [audit trail](./audit-logs.md) against its key. Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore behave exactly as for [OVH KMS keys](#ovh-kms-keys).
 
@@ -492,10 +484,25 @@ curl -X POST https://cicada.example.com/read/UnwrapKey \
 # => { "plaintext": "<base64 key material>" }
 ```
 
-**The flag is the whole grant.** Any enabled user may call both [read requests](./ecosystem/api.md#other-requests-worth-knowing) against a flagged key, with `key` taking the id or the name. Policies play no part. Every call is recorded in the [audit trail](./audit-logs.md) against the key, refused ones included, by id or by name exactly as the request referenced it. The plaintext is never stored here. The blob is the caller's to keep, and only the same context unwraps it.
+**The flag opens the key, a grant names who may use it.** A super admin sets the flag on the key. The users who may call the two [read requests](./ecosystem/api.md#other-requests-worth-knowing) against it are the admins, the groups a [policy](./access-control.md#policies) grants the key (`encryption_keys`, or every flagged key with `all_encryption_keys`), and the group named exactly like the key ([implied access](./access-control.md#implied-access)). Everyone else gets a `403`, the same answer as for a key that does not exist. `key` takes the id or the name. Every call is recorded in the [audit trail](./audit-logs.md) against the key, refused ones included, by id or by name exactly as the request referenced it. The plaintext is never stored here. The blob is the caller's to keep, and only the same context unwraps it.
+
+```hcl
+# The remote user of a consuming Core uses the key through its group ...
+resource "cicada_user" "core_b" {
+  username = "core-b"
+  groups   = ["kek"] # the key's name: implied access, no policy needed
+}
+
+# ... or through a policy, for a key named otherwise.
+resource "cicada_policy" "core_b_kms" {
+  name            = "core-b-kms"
+  groups          = ["core-b"]
+  encryption_keys = [cicada_encryption_key.kek.id]
+}
+```
 
 :::tip
-Dedicate a key to the purpose. Serving other Cores from the [app key](#app-secrets) or a key your own data rests under ties their fate together. A dedicated key can be archived, rotated or retired on its own terms. As with the other Cicada provider kinds, give each consuming Core a [remote user of its own](./access-control.md#remote-cicada-identities) with an API key or signing key and a [source IP whitelist](./access-control.md#source-ip-whitelists). One Core can then be rotated or cut off without touching another, and the audit trail says which Core wrapped what.
+Dedicate a key to the purpose. Serving other Cores from the [app key](#app-secrets) or a key your own data rests under ties their fate together. A dedicated key can be archived, rotated or retired on its own terms. As with the other Cicada provider kinds, give each consuming Core a [remote user of its own](./access-control.md#remote-cicada-identities) with an API key or signing key, a [source IP whitelist](./access-control.md#source-ip-whitelists), and a grant on the key alone. One Core can then be rotated or cut off without touching another, and the audit trail says which Core wrapped what.
 :::
 
 ## App secrets

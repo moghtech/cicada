@@ -1577,6 +1577,15 @@ var filesystemId = stringvalidator.RegexMatches(
 		"or the `cicada_filesystem` data source's `id`",
 )
 
+// encryptionKeyId checks an attribute taking an encryption key id:
+// Core resolves only ids (`enckey_...`) there, so a name fails the
+// apply.
+var encryptionKeyId = stringvalidator.RegexMatches(
+	regexp.MustCompile(`^enckey_\S+$`),
+	"must be an encryption key id (`enckey_...`), not a name: reference `cicada_encryption_key.<name>.id` "+
+		"or the `cicada_encryption_key` data source's `id`",
+)
+
 // notBlank refuses a value Core would take for no value at all (empty
 // or whitespace only), where omitting it means something else; `omit`
 // says what.

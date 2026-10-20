@@ -788,6 +788,8 @@ pub(super) async fn node_writes_suite() {
   // the write must not have happened, since the request reports
   // failure (the audit record and change events follow it).
   let scoped_policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("copy-scoped-policy"),
     enabled: true,
     groups: Some(vec![String::from("copy-scoped-group")]),

@@ -1087,6 +1087,8 @@ pub(super) async fn batch_restore_families_suite() {
     ("brf-readers", "brf-readers", false),
   ] {
     query::policy::create_policy(CreatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: false,
       all_filesystems: false,
       all_environments: false,
       name: String::from(name),
@@ -1518,6 +1520,8 @@ pub(super) async fn batch_permission_filter_suite() {
   let granted = filesystem("bpf-granted").await;
   let denied = filesystem("bpf-denied").await;
   query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     all_filesystems: false,
     all_environments: false,
     name: String::from("bpf-policy"),
@@ -1971,6 +1975,8 @@ pub(super) async fn batch_delete_suite() {
   for name in ["bd-p1", "bd-p2"] {
     policies.push(
       query::policy::create_policy(CreatePolicy {
+        encryption_keys: None,
+        all_encryption_keys: false,
         all_filesystems: false,
         all_environments: false,
         name: String::from(name),
@@ -2443,6 +2449,8 @@ pub(super) async fn archive_visibility_suite() {
     );
   }
   query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     all_filesystems: false,
     all_environments: false,
     name: String::from("av-policy"),
@@ -2456,6 +2464,8 @@ pub(super) async fn archive_visibility_suite() {
   .await
   .unwrap();
   query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("av-all-policy"),
     enabled: true,
     groups: Some(vec![String::from("av-all-group")]),
@@ -3577,6 +3587,8 @@ pub(super) async fn purge_gate_suite() {
   let fs_b = filesystem("pgate-fs-b").await;
   let env = environment("pgate-env").await;
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("pgate-policy"),
     enabled: true,
     groups: Some(vec![String::from("pgate")]),

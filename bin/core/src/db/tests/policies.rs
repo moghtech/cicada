@@ -6,6 +6,8 @@ pub(super) async fn policies_suite(
   let base_env = environment("base").await;
   let prod_env = environment("prod").await;
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     all_filesystems: false,
     all_environments: false,
     name: String::from("dev-access"),
@@ -36,6 +38,8 @@ pub(super) async fn policies_suite(
 
   // A None filesystem list leaves the join table untouched
   let updated = query::policy::update_policy(UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     all_filesystems: None,
     all_environments: None,
     id: policy.id.clone(),
@@ -133,6 +137,8 @@ pub(super) async fn permissions_suite() {
   let env_b = environment("perm-env-b").await;
 
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     all_filesystems: false,
     all_environments: false,
     name: String::from("perm-policy"),
@@ -148,6 +154,8 @@ pub(super) async fn permissions_suite() {
   let set_policy = |enabled: Option<bool>,
                     secret_write: Option<bool>| {
     UpdatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: None,
       all_filesystems: None,
       all_environments: None,
       id: policy.id.clone(),
@@ -237,6 +245,8 @@ pub(super) async fn permissions_suite() {
                  all_environments: Option<bool>,
                  filesystem_write: Option<bool>| {
     UpdatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled: None,
@@ -435,6 +445,8 @@ pub(super) async fn permissions_suite() {
     .unwrap();
   let grant = |environments: Vec<EnvironmentId>| {
     query::policy::update_policy(UpdatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled: None,
@@ -1028,6 +1040,8 @@ pub(super) async fn permissions_suite() {
   // descending sort reverses, and the provider filter keeps the
   // sourced one.
   query::policy::update_policy(UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
@@ -1209,6 +1223,8 @@ pub(super) async fn filesystem_write_flag_suite() {
     ("wflag-writes", &writable, true),
   ] {
     query::policy::create_policy(CreatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: false,
       name: String::from(name),
       enabled: true,
       groups: Some(vec![String::from("wflag-group")]),
@@ -1640,6 +1656,8 @@ pub(super) async fn implied_access_suite() {
   // implied it, where a policy grant (by id, outliving the archive)
   // answers the NOT_FOUND of a missing environment.
   let archive_policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("implied-archive-grant"),
     enabled: true,
     groups: Some(vec![String::from("imp-archive-grant")]),
@@ -1678,6 +1696,8 @@ pub(super) async fn implied_access_suite() {
 
   // A policy adds write on top, and its removal leaves the read.
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("implied-writers"),
     enabled: true,
     groups: Some(vec![String::from("imp-app")]),
@@ -1732,4 +1752,421 @@ pub(super) async fn implied_access_suite() {
   }
   purge_fs(&fs.id).await;
   purge_fs(&other_fs.id).await;
+}
+
+/// The user side of the WrapKey / UnwrapKey grant
+/// ([crate::permission::client_kms_access]): a flagged key serves
+/// admins, the users a policy grants it (by list, or every key with
+/// `all_encryption_keys`) and the members of a group of its name
+/// (implied access), while everyone else is refused with 403 — the
+/// same 403 as for a key that does not exist, so a scoped user
+/// cannot probe the keys outside its grants (an unscoped one gets
+/// the 404). The key's own gates (the flag, the archive) come after
+/// the grant, a purge drops the grant, and `ListGroups` names the
+/// key a group implies.
+pub(super) async fn kms_grant_suite() {
+  use cicada_client::{
+    api::{
+      read::{UnwrapKey, WrapKey},
+      write::{
+        DeleteEncryptionKey, RestoreEncryptionKey,
+        UpdateEncryptionKey,
+      },
+    },
+    entities::encryption_key::EncryptionKeyId,
+  };
+  use mogh_error::StatusCode;
+  use mogh_resolver::Resolve as _;
+
+  use crate::{
+    auth::middleware::Client,
+    permission::{ImpliedGroupAccess, client_grants_with},
+  };
+
+  let super_admin = super_admin_client("kms-grant-super").await;
+  let admin = user_client("kms-grant-admin", true, Vec::new()).await;
+  // Seeded keys hold real material in the registry, so they wrap.
+  let kek = seeded_memory_key("kms-grant-kek", 121).await;
+  let other = seeded_memory_key("kms-grant-other", 122).await;
+  let unflagged = seeded_memory_key("kms-grant-unflagged", 123).await;
+  for key in [&kek, &other] {
+    set_kms_key(&key.id, true)
+      .resolve(&write_args(super_admin.clone()))
+      .await
+      .unwrap();
+  }
+  let policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("kms-grant-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("kms-grant-readers")]),
+    filesystems: None,
+    all_filesystems: false,
+    environments: None,
+    all_environments: false,
+    filesystem_write: false,
+    secret_write: false,
+    // A repeated id is stored once.
+    encryption_keys: Some(vec![kek.id.clone(), kek.id.clone()]),
+    all_encryption_keys: false,
+  })
+  .await
+  .unwrap();
+  assert_eq!(
+    policy
+      .encryption_keys
+      .iter()
+      .map(|k| &k.0)
+      .collect::<Vec<_>>(),
+    vec![&kek.id.0]
+  );
+  assert_eq!(policy.encryption_key_names, vec!["kms-grant-kek"]);
+  assert!(!policy.all_encryption_keys);
+  let granted = user_client(
+    "kms-grant-user",
+    false,
+    vec![String::from("kms-grant-readers")],
+  )
+  .await;
+  let stranger = user_client(
+    "kms-grant-stranger",
+    false,
+    vec![String::from("kms-grant-nobody")],
+  )
+  .await;
+  // Implied access: a group of the key's name.
+  let namesake = user_client(
+    "kms-grant-namesake",
+    false,
+    vec![String::from("kms-grant-other")],
+  )
+  .await;
+
+  let material = data_encoding::BASE64.encode(&[9u8; 32]);
+  let wrap = async |client: &Client, key: &str| {
+    WrapKey {
+      key: String::from(key),
+      plaintext: material.clone(),
+      context: String::from("kms-grant"),
+    }
+    .resolve(&read_args(client.clone()))
+    .await
+  };
+  let unwrap = async |client: &Client, key: &str, blob: &str| {
+    UnwrapKey {
+      key: String::from(key),
+      blob: String::from(blob),
+      context: String::from("kms-grant"),
+    }
+    .resolve(&read_args(client.clone()))
+    .await
+  };
+  fn status<T>(result: mogh_error::Result<T>) -> Option<StatusCode> {
+    result.err().map(|e| e.status)
+  }
+  let denied = Some(StatusCode::FORBIDDEN);
+
+  // The granted key wraps and unwraps, by name and by id.
+  let blob = wrap(&granted, "kms-grant-kek").await.unwrap().blob;
+  let back = unwrap(&granted, &kek.id.0, &blob).await.unwrap();
+  assert_eq!(back.plaintext, material);
+  // Admins need no grant.
+  wrap(&admin, &kek.id.0).await.unwrap();
+  wrap(&super_admin, "kms-grant-other").await.unwrap();
+
+  // Not granted: 403, flagged or not, by id or by name — and a key
+  // that does not exist is the same 403 to a scoped user (no
+  // existence oracle), the 404 to an unscoped one.
+  let missing_id = EncryptionKeyId::from_u128(1).0;
+  for key in [
+    other.id.0.as_str(),
+    "kms-grant-other",
+    unflagged.id.0.as_str(),
+    "kms-grant-unflagged",
+    "kms-grant-missing",
+    missing_id.as_str(),
+  ] {
+    assert_eq!(
+      status(wrap(&granted, key).await),
+      denied,
+      "wrap {key}"
+    );
+    assert_eq!(
+      status(unwrap(&granted, key, &blob).await),
+      denied,
+      "unwrap {key}"
+    );
+  }
+  for key in [kek.id.0.as_str(), "kms-grant-kek"] {
+    assert_eq!(status(wrap(&stranger, key).await), denied, "{key}");
+  }
+  let refused = wrap(&granted, &other.id.0).await.err().unwrap();
+  assert!(
+    format!("{:#}", refused.error).contains("Permission denied"),
+    "{:#}",
+    refused.error
+  );
+  assert_eq!(
+    status(wrap(&admin, "kms-grant-missing").await),
+    Some(StatusCode::NOT_FOUND)
+  );
+  assert_eq!(
+    status(wrap(&admin, &missing_id).await),
+    Some(StatusCode::NOT_FOUND)
+  );
+
+  // The grant comes first, the flag second: a granted key without
+  // the flag is the flag's 403, which may name the key.
+  let update = |enabled: Option<bool>,
+                encryption_keys: Option<Vec<EncryptionKeyId>>,
+                all: Option<bool>| UpdatePolicy {
+    id: policy.id.clone(),
+    name: None,
+    enabled,
+    groups: None,
+    filesystems: None,
+    all_filesystems: None,
+    environments: None,
+    all_environments: None,
+    filesystem_write: None,
+    secret_write: None,
+    encryption_keys,
+    all_encryption_keys: all,
+  };
+  let widened = query::policy::update_policy(update(
+    None,
+    Some(vec![unflagged.id.clone(), kek.id.clone()]),
+    None,
+  ))
+  .await
+  .unwrap();
+  // Names ordered, index aligned with the ids.
+  assert_eq!(
+    widened.encryption_key_names,
+    vec!["kms-grant-kek", "kms-grant-unflagged"]
+  );
+  assert_eq!(
+    widened
+      .encryption_keys
+      .iter()
+      .map(|k| &k.0)
+      .collect::<Vec<_>>(),
+    vec![&kek.id.0, &unflagged.id.0]
+  );
+  let unserved =
+    wrap(&granted, "kms-grant-unflagged").await.err().unwrap();
+  assert_eq!(unserved.status, StatusCode::FORBIDDEN);
+  assert!(
+    format!("{:#}", unserved.error).contains("does not serve"),
+    "{:#}",
+    unserved.error
+  );
+
+  // Implied access: the group of the key's name uses that key and
+  // nothing else, while implied access is on for users.
+  wrap(&namesake, "kms-grant-other").await.unwrap();
+  let implied_blob = wrap(&namesake, &other.id.0).await.unwrap().blob;
+  unwrap(&namesake, "kms-grant-other", &implied_blob)
+    .await
+    .unwrap();
+  assert_eq!(status(wrap(&namesake, "kms-grant-kek").await), denied);
+  assert_eq!(status(wrap(&namesake, &kek.id.0).await), denied);
+  let on = client_grants_with(
+    &namesake,
+    ImpliedGroupAccess {
+      users: true,
+      devices: true,
+    },
+  )
+  .await
+  .unwrap()
+  .kms_access();
+  assert!(on.can_use(&other.id) && !on.can_use(&kek.id));
+  let off = client_grants_with(
+    &namesake,
+    ImpliedGroupAccess {
+      users: false,
+      devices: true,
+    },
+  )
+  .await
+  .unwrap()
+  .kms_access();
+  assert!(!off.can_use(&other.id));
+  // The implied grant is read from the groups, so `ListGroups`
+  // names the key.
+  let groups = query::group::list_groups(
+    &[String::from("kms-grant-other")],
+    Page::ALL,
+    true,
+  )
+  .await
+  .unwrap();
+  let group = groups
+    .iter()
+    .find(|g| g.name == "kms-grant-other")
+    .expect("the namesake's group");
+  assert_eq!(
+    group.encryption_key.as_ref().map(|k| k.0.as_str()),
+    Some(other.id.0.as_str())
+  );
+
+  // `all_encryption_keys`: every key, current and future, the list
+  // kept for when it goes back off; the user is unscoped meanwhile
+  // (a missing key is its 404).
+  let all =
+    query::policy::update_policy(update(None, None, Some(true)))
+      .await
+      .unwrap();
+  assert!(all.all_encryption_keys);
+  assert_eq!(all.encryption_keys.len(), 2);
+  wrap(&granted, "kms-grant-other").await.unwrap();
+  assert_eq!(
+    status(wrap(&granted, "kms-grant-missing").await),
+    Some(StatusCode::NOT_FOUND)
+  );
+  assert_eq!(
+    status(wrap(&stranger, "kms-grant-other").await),
+    denied
+  );
+  let narrowed =
+    query::policy::update_policy(update(None, None, Some(false)))
+      .await
+      .unwrap();
+  assert!(!narrowed.all_encryption_keys);
+  assert_eq!(narrowed.encryption_keys.len(), 2);
+  assert_eq!(status(wrap(&granted, "kms-grant-other").await), denied);
+
+  // A disabled policy grants nothing.
+  query::policy::update_policy(update(Some(false), None, None))
+    .await
+    .unwrap();
+  assert_eq!(status(wrap(&granted, "kms-grant-kek").await), denied);
+  query::policy::update_policy(update(Some(true), None, None))
+    .await
+    .unwrap();
+  wrap(&granted, "kms-grant-kek").await.unwrap();
+
+  let archive = async |id: &EncryptionKeyId| {
+    DeleteEncryptionKey { id: id.clone() }
+      .resolve(&write_args(super_admin.clone()))
+      .await
+      .unwrap()
+  };
+  // Implied access covers active keys alone: the namesake loses
+  // its key while archived, by id and by name, and gets it back
+  // with the restore.
+  archive(&other.id).await;
+  assert_eq!(status(wrap(&namesake, &other.id.0).await), denied);
+  assert_eq!(
+    status(wrap(&namesake, "kms-grant-other").await),
+    denied
+  );
+  RestoreEncryptionKey {
+    id: other.id.clone(),
+  }
+  .resolve(&write_args(super_admin.clone()))
+  .await
+  .unwrap();
+  // The archive unloaded the Memory key; a restore does not load
+  // it back (Initialize would, with real material), so the seeded
+  // material goes back in by hand.
+  crate::encryption::encryption_keys().insert(
+    other.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [122u8; 32]),
+    Default::default(),
+  );
+  wrap(&namesake, &other.id.0).await.unwrap();
+
+  // A rename moves implied access (the group's name names no key
+  // any more, and `ListGroups` says so), while a policy grant
+  // follows the id and its read-back name follows the key.
+  let rename = async |id: &EncryptionKeyId, name: &str| {
+    UpdateEncryptionKey {
+      name: Some(String::from(name)),
+      default: None,
+      ..set_default_key(id, false)
+    }
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap()
+  };
+  rename(&other.id, "kms-grant-other-renamed").await;
+  assert_eq!(status(wrap(&namesake, &other.id.0).await), denied);
+  assert_eq!(
+    status(wrap(&namesake, "kms-grant-other-renamed").await),
+    denied
+  );
+  let groups = query::group::list_groups(
+    &[String::from("kms-grant-other")],
+    Page::ALL,
+    true,
+  )
+  .await
+  .unwrap();
+  assert!(
+    groups
+      .iter()
+      .find(|g| g.name == "kms-grant-other")
+      .expect("the namesake's group")
+      .encryption_key
+      .is_none()
+  );
+  rename(&kek.id, "kms-grant-kek-renamed").await;
+  wrap(&granted, "kms-grant-kek-renamed").await.unwrap();
+  wrap(&granted, &kek.id.0).await.unwrap();
+  let renamed = query::policy::get_policy(policy.id.0.clone())
+    .await
+    .unwrap();
+  assert_eq!(
+    renamed.encryption_key_names,
+    vec!["kms-grant-kek-renamed", "kms-grant-unflagged"]
+  );
+
+  // The grant outlives the archive: the archived key's id answers
+  // the archive's 409 to its grantee, while its name addresses
+  // nothing (the scoped 403, an admin's 404). A purge drops the
+  // grant with the key.
+  archive(&kek.id).await;
+  assert_eq!(
+    status(wrap(&granted, &kek.id.0).await),
+    Some(StatusCode::CONFLICT)
+  );
+  assert_eq!(
+    status(wrap(&granted, "kms-grant-kek-renamed").await),
+    denied
+  );
+  assert_eq!(
+    status(wrap(&admin, "kms-grant-kek-renamed").await),
+    Some(StatusCode::NOT_FOUND)
+  );
+  archive(&kek.id).await;
+  let purged = query::policy::get_policy(policy.id.0.clone())
+    .await
+    .unwrap();
+  assert_eq!(
+    purged
+      .encryption_keys
+      .iter()
+      .map(|k| &k.0)
+      .collect::<Vec<_>>(),
+    vec![&unflagged.id.0]
+  );
+  assert_eq!(
+    purged.encryption_key_names,
+    vec!["kms-grant-unflagged"]
+  );
+  assert_eq!(
+    status(wrap(&granted, &kek.id.0).await),
+    denied,
+    "a purged id is no grant"
+  );
+
+  // Cleanup: the policy, and the keys for good.
+  query::policy::delete_policy(policy.id.clone())
+    .await
+    .unwrap();
+  for key in [&other, &unflagged] {
+    archive(&key.id).await;
+    archive(&key.id).await;
+  }
 }

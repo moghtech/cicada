@@ -205,6 +205,8 @@ pub(super) async fn content_read_guard_suite() {
     .await;
 
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("cread-policy"),
     enabled: true,
     groups: Some(vec![String::from("cread-group")]),
@@ -219,6 +221,8 @@ pub(super) async fn content_read_guard_suite() {
   .unwrap();
   let grant_environments = |environments: Vec<EnvironmentId>| {
     query::policy::update_policy(UpdatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled: None,
@@ -1255,6 +1259,8 @@ pub(super) async fn archived_read_suite() {
 
   let policies = [
     query::policy::create_policy(CreatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: false,
       name: String::from("aread-policy"),
       enabled: true,
       groups: Some(vec![String::from("aread-group")]),
@@ -1268,6 +1274,8 @@ pub(super) async fn archived_read_suite() {
     .await
     .unwrap(),
     query::policy::create_policy(CreatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: false,
       name: String::from("aread-all-policy"),
       enabled: true,
       groups: Some(vec![String::from("aread-all-group")]),

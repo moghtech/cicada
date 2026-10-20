@@ -27,6 +27,8 @@ impl Resolve<WriteArgs> for CreatePolicy {
       all_environments = self.all_environments,
       filesystem_write = self.filesystem_write,
       secret_write = self.secret_write,
+      encryption_keys = super::span::opt_ids(&self.encryption_keys),
+      all_encryption_keys = self.all_encryption_keys,
     )
   )]
   async fn resolve(
@@ -68,6 +70,8 @@ impl Resolve<WriteArgs> for UpdatePolicy {
       all_environments = self.all_environments,
       filesystem_write = self.filesystem_write,
       secret_write = self.secret_write,
+      encryption_keys = super::span::opt_ids(&self.encryption_keys),
+      all_encryption_keys = self.all_encryption_keys,
     )
   )]
   async fn resolve(

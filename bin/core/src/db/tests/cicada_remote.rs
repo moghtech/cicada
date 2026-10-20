@@ -103,6 +103,8 @@ impl Grants {
 
   async fn update(&self) {
     query::policy::update_policy(UpdatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: None,
       id: self.policy.clone(),
       name: None,
       enabled: None,
@@ -659,6 +661,8 @@ pub(super) async fn cicada_remote_suite() {
   let signing_file =
     credential_file("signing", &signing.private.as_pem());
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("crs-remote-policy"),
     enabled: true,
     groups: Some(vec![String::from("crs-remote-group")]),
@@ -799,9 +803,9 @@ pub(super) async fn cicada_remote_suite() {
 }
 
 /// Cicada as a KMS: the WrapKey / UnwrapKey api against flagged
-/// keys (any enabled user, every call audited), and a Cicada key
-/// provider whose External keys wrap their master key at the
-/// remote and load by unwrapping it there.
+/// keys (the users granted the key, every call audited), and a
+/// Cicada key provider whose External keys wrap their master key
+/// at the remote and load by unwrapping it there.
 async fn remote_kms(
   admin: &WriteArgs,
   remote_client: &Client,
@@ -830,7 +834,7 @@ async fn remote_kms(
   .unwrap();
   assert!(kms_key.kms);
 
-  // ==== the api, resolver level (the remote user, no grants) ====
+  // ==== the api, resolver level (the remote user) ====
   let reader = read_args(remote_client.clone());
   let wrap = |key: &str, plaintext: &str, context: &str| WrapKey {
     key: String::from(key),
@@ -842,8 +846,33 @@ async fn remote_kms(
     blob: String::from(blob),
     context: String::from(context),
   };
-  // Wrap by name, unwrap by id: no grant needed, any enabled user.
   let material = data_encoding::BASE64.encode(&[7u8; 32]);
+  // The flag alone opens nothing: the remote user needs a grant on
+  // the key (a policy here; a group of the key's name would do).
+  let refused = wrap("crs-kms-key", &material, "")
+    .resolve(&reader)
+    .await
+    .expect_err("an ungranted user");
+  assert_eq!(refused.status, StatusCode::FORBIDDEN);
+  let Client::User(remote_user) = remote_client else {
+    panic!("the remote client is a user");
+  };
+  let kms_policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("crs-kms-policy"),
+    enabled: true,
+    groups: Some(remote_user.groups.clone()),
+    filesystems: None,
+    all_filesystems: false,
+    environments: None,
+    all_environments: false,
+    filesystem_write: false,
+    secret_write: false,
+    encryption_keys: Some(vec![kms_key.id.clone()]),
+    all_encryption_keys: false,
+  })
+  .await
+  .unwrap();
+  // Wrap by name, unwrap by id.
   let wrapped = wrap("crs-kms-key", &material, "")
     .resolve(&reader)
     .await
@@ -901,19 +930,57 @@ async fn remote_kms(
     "Not a WrapKey blob",
   );
 
-  // Gates: an unflagged key is 403, an unknown reference 404, an
-  // archived key 409 by id (and 404 by name: names address active
-  // keys) — and the restore resumes service.
+  // Gates: an unflagged key is 403 (a grant on it first: the remote
+  // user is scoped to its grants, so an ungranted key, flagged or
+  // not, is the same 403), an unknown reference is that 403 to the
+  // remote user and 404 to an admin (no existence oracle for a
+  // scoped user), an archived key 409 by id (and by name the same
+  // 403 / 404: names address active keys) — and the restore
+  // resumes service.
+  let admin_reader = read_args(admin.client.clone());
   let plain = seeded_memory_key("crs-kms-plain", 162).await;
+  // Granted too, so its refusals below are the flag's, not the
+  // grant's (the key provider part relies on that as well).
+  query::policy::update_policy(
+    cicada_client::api::write::UpdatePolicy {
+      id: kms_policy.id.clone(),
+      name: None,
+      enabled: None,
+      groups: None,
+      filesystems: None,
+      all_filesystems: None,
+      environments: None,
+      all_environments: None,
+      filesystem_write: None,
+      secret_write: None,
+      encryption_keys: Some(vec![
+        kms_key.id.clone(),
+        plain.id.clone(),
+      ]),
+      all_encryption_keys: None,
+    },
+  )
+  .await
+  .unwrap();
   let refused = wrap(&plain.id.0, &material, "")
     .resolve(&reader)
     .await
     .expect_err("an unflagged key");
   assert_eq!(refused.status, StatusCode::FORBIDDEN);
+  let refused = wrap(&plain.id.0, &material, "")
+    .resolve(&admin_reader)
+    .await
+    .expect_err("an unflagged key, admin");
+  assert_eq!(refused.status, StatusCode::FORBIDDEN);
   let refused = wrap("crs-kms-missing", &material, "")
     .resolve(&reader)
     .await
     .expect_err("an unknown key");
+  assert_eq!(refused.status, StatusCode::FORBIDDEN);
+  let refused = wrap("crs-kms-missing", &material, "")
+    .resolve(&admin_reader)
+    .await
+    .expect_err("an unknown key, admin");
   assert_eq!(refused.status, StatusCode::NOT_FOUND);
   // Archiving a flagged key is a super admin's (it pauses every
   // Core wrapped under it).
@@ -932,6 +999,11 @@ async fn remote_kms(
     .resolve(&reader)
     .await
     .expect_err("an archived key by name");
+  assert_eq!(refused.status, StatusCode::FORBIDDEN);
+  let refused = wrap("crs-kms-key", &material, "")
+    .resolve(&admin_reader)
+    .await
+    .expect_err("an archived key by name, admin");
   assert_eq!(refused.status, StatusCode::NOT_FOUND);
   RestoreEncryptionKey {
     id: kms_key.id.clone(),
@@ -1124,6 +1196,8 @@ async fn remote_kms(
     .get_or_insert(&ext.id.0)
     .await
     .unwrap();
+
+  query::policy::delete_policy(kms_policy.id).await.unwrap();
 }
 
 /// What the later cases reuse of [remote_secrets]: the api key

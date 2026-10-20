@@ -724,6 +724,8 @@ pub(crate) async fn vault_kv_suite() {
                 environments: Vec<EnvironmentId>,
                 secret_write: bool| {
     query::policy::create_policy(CreatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: false,
       name: String::from(name),
       enabled: true,
       groups: Some(vec![String::from(name)]),

@@ -330,6 +330,8 @@ pub(super) async fn auth_client_suite() {
     )
     .await;
     query::policy::create_policy(CreatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: false,
       name: String::from("auth-suite-all-policy"),
       enabled: true,
       groups: Some(vec![String::from("auth-suite-all")]),
@@ -921,6 +923,8 @@ pub(super) async fn metadata_read_suite() {
   .await
   .unwrap();
   query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     all_filesystems: false,
     all_environments: false,
     name: String::from("meta-policy"),
@@ -1533,6 +1537,8 @@ pub(super) async fn metadata_read_suite() {
     )
     .await;
     query::policy::create_policy(CreatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: false,
       name: String::from("meta-files-policy"),
       enabled: true,
       groups: Some(vec![String::from("meta-files-readers")]),

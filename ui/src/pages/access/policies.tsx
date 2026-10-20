@@ -132,6 +132,30 @@ export default function PoliciesPage() {
               <EnabledBadge enabled={row.original.filesystem_write} />
             ),
           },
+          {
+            header: "Encryption Keys",
+            accessorKey: "encryption_keys",
+            cell: ({ row }) => (
+              <NamePills
+                names={row.original.encryption_key_names}
+                all={
+                  row.original.all_encryption_keys
+                    ? "All encryption keys"
+                    : undefined
+                }
+              />
+            ),
+          },
+          {
+            // No server sort key: a sortable header would show an
+            // order the listing doesn't have.
+            header: "All Encryption Keys",
+            accessorKey: "all_encryption_keys",
+            enableSorting: false,
+            cell: ({ row }) => (
+              <EnabledBadge enabled={row.original.all_encryption_keys} />
+            ),
+          },
           ...timestampColumns<Types.PolicyRecord>(Types.PolicySortBy),
         ]}
       />

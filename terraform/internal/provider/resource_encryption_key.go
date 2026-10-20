@@ -373,9 +373,10 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"kms": schema.BoolAttribute{
 				MarkdownDescription: "Make this key serve the WrapKey / UnwrapKey api: other Cicada Cores " +
 					"(their `Cicada` kind `cicada_key_provider`s) wrap their `External` keys under it, this " +
-					"Core acting as their KMS. Any enabled user of this Core may call the api naming a " +
-					"flagged key (each call is audited), so flag dedicated keys, not the ones this Core's own " +
-					"data rests under. Any number of keys may hold the flag, and it survives the archive " +
+					"Core acting as their KMS. The users a `cicada_policy` grants the key (`encryption_keys` " +
+					"/ `all_encryption_keys`), or a group of the key's name, may call the api naming it " +
+					"(admins always; each call is audited), so flag dedicated keys, not the ones this Core's " +
+					"own data rests under. Any number of keys may hold the flag, and it survives the archive " +
 					"(wrap / unwrap refuse an archived key, and resume on restore). Unsetting it cuts the " +
 					"Cores wrapped under the key off: their keys stop loading. Changing it needs a " +
 					"**super-admin** key, so other updates leave it out, and so does destroying a flagged " +
@@ -767,7 +768,7 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 		body["app"] = plan.App.ValueBool()
 	}
 	// `kms` follows the same pattern: changing it needs a super admin
-	// (it opens the key to every enabled user through WrapKey /
+	// (it opens the key to the users granted it through WrapKey /
 	// UnwrapKey, or cuts wrapped Cores off).
 	if !plan.Kms.Equal(state.Kms) {
 		body["kms"] = plan.Kms.ValueBool()

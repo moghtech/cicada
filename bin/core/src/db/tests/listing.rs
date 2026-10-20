@@ -495,6 +495,8 @@ pub(super) async fn search_suite() {
   .await
   .unwrap();
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("srch-admin-policy"),
     enabled: true,
     groups: None,
@@ -881,6 +883,8 @@ pub(super) async fn sorting_suite() {
     ("sort-pol-c", true),
   ] {
     query::policy::create_policy(CreatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: false,
       all_filesystems: false,
       all_environments: false,
       name: String::from(name),

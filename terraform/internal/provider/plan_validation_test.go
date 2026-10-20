@@ -141,6 +141,8 @@ func TestPlanTimeChecks(t *testing.T) {
 		{"unknown kind with data", "cicada_node", &nodeResource{}, merge(fileData, map[string]tftypes.Value{"kind": tfUnknownString()}), true},
 		{"policy filesystem by id", "cicada_policy", &policyResource{}, map[string]tftypes.Value{"name": tfString("p"), "filesystems": tfStringSet("fs_01j9zq3v6sk2m8f4d0c7b5a3e1")}, true},
 		{"policy filesystem by name", "cicada_policy", &policyResource{}, map[string]tftypes.Value{"name": tfString("p"), "filesystems": tfStringSet("app")}, false},
+		{"policy encryption key by id", "cicada_policy", &policyResource{}, map[string]tftypes.Value{"name": tfString("p"), "encryption_keys": tfStringSet("enckey_01j9zq3v6sk2m8f4d0c7b5a3e1")}, true},
+		{"policy encryption key by name", "cicada_policy", &policyResource{}, map[string]tftypes.Value{"name": tfString("p"), "encryption_keys": tfStringSet("kek")}, false},
 		{"blank private key", "cicada_onboarding_key", &onboardingKeyResource{}, map[string]tftypes.Value{"name": tfString("k"), "private_key": tfString(" ")}, false},
 		{"empty private key", "cicada_onboarding_key", &onboardingKeyResource{}, map[string]tftypes.Value{"name": tfString("k"), "private_key": tfString("")}, false},
 		{"own short private key", "cicada_onboarding_key", &onboardingKeyResource{}, map[string]tftypes.Value{"name": tfString("k"), "private_key": tfString("O_mine_O")}, false},

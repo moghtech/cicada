@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::entities::{
-  device::DeviceId, environment::EnvironmentId,
-  filesystem::FilesystemId, onboarding_key::OnboardingKeyId,
-  policy::PolicyId, user::UserId,
+  device::DeviceId, encryption_key::EncryptionKeyId,
+  environment::EnvironmentId, filesystem::FilesystemId,
+  onboarding_key::OnboardingKeyId, policy::PolicyId, user::UserId,
 };
 
 /// Group entity produced by database query
@@ -38,4 +38,12 @@ pub struct GroupEntity {
   /// when the Core config turns implied group access off for users
   /// and devices alike.
   pub filesystem: Option<FilesystemId>,
+  /// The active encryption key named like the group, whether or
+  /// not it holds the `kms` flag yet: the group's users use it
+  /// through the WrapKey / UnwrapKey api without a policy (implied
+  /// access) once it does, while implied group access is on for
+  /// users (`GetCoreInfo.user_implied_group_access`). Null when
+  /// there is none, or when the Core config turns implied group
+  /// access off for users and devices alike.
+  pub encryption_key: Option<EncryptionKeyId>,
 }

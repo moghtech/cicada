@@ -28,18 +28,20 @@ func newPolicyResource() resource.Resource { return &policyResource{} }
 type policyResource struct{ baseResource }
 
 type policyModel struct {
-	Id              types.String `tfsdk:"id"`
-	Name            types.String `tfsdk:"name"`
-	Enabled         types.Bool   `tfsdk:"enabled"`
-	Groups          types.Set    `tfsdk:"groups"`
-	Filesystems     types.Set    `tfsdk:"filesystems"`
-	AllFilesystems  types.Bool   `tfsdk:"all_filesystems"`
-	Environments    types.Set    `tfsdk:"environments"`
-	AllEnvironments types.Bool   `tfsdk:"all_environments"`
-	FilesystemWrite types.Bool   `tfsdk:"filesystem_write"`
-	SecretWrite     types.Bool   `tfsdk:"secret_write"`
-	CreatedAt       types.String `tfsdk:"created_at"`
-	UpdatedAt       types.String `tfsdk:"updated_at"`
+	Id                types.String `tfsdk:"id"`
+	Name              types.String `tfsdk:"name"`
+	Enabled           types.Bool   `tfsdk:"enabled"`
+	Groups            types.Set    `tfsdk:"groups"`
+	Filesystems       types.Set    `tfsdk:"filesystems"`
+	AllFilesystems    types.Bool   `tfsdk:"all_filesystems"`
+	Environments      types.Set    `tfsdk:"environments"`
+	AllEnvironments   types.Bool   `tfsdk:"all_environments"`
+	FilesystemWrite   types.Bool   `tfsdk:"filesystem_write"`
+	SecretWrite       types.Bool   `tfsdk:"secret_write"`
+	EncryptionKeys    types.Set    `tfsdk:"encryption_keys"`
+	AllEncryptionKeys types.Bool   `tfsdk:"all_encryption_keys"`
+	CreatedAt         types.String `tfsdk:"created_at"`
+	UpdatedAt         types.String `tfsdk:"updated_at"`
 }
 
 func (m *policyModel) fromApi(ctx context.Context, p *client.Policy, diags *diag.Diagnostics) {
@@ -53,6 +55,8 @@ func (m *policyModel) fromApi(ctx context.Context, p *client.Policy, diags *diag
 	m.AllEnvironments = types.BoolValue(p.AllEnvironments)
 	m.FilesystemWrite = types.BoolValue(p.FilesystemWrite)
 	m.SecretWrite = types.BoolValue(p.SecretWrite)
+	m.EncryptionKeys = stringSetValue(ctx, p.EncryptionKeys, diags)
+	m.AllEncryptionKeys = types.BoolValue(p.AllEncryptionKeys)
 	m.CreatedAt = types.StringValue(p.CreatedAt)
 	m.UpdatedAt = types.StringValue(p.UpdatedAt)
 }
@@ -64,11 +68,12 @@ func (r *policyResource) Metadata(_ context.Context, req resource.MetadataReques
 func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada access policy. Policies grant groups (of users and devices) access to " +
-			"filesystems and to secret environments. A group already reads the environment whose `path` is " +
-			"its name and the filesystem of its name without a policy (implied group access, unless the Core " +
-			"config sets `disable_implied_group_access`, or `disable_user_implied_group_access` / " +
-			"`disable_device_implied_group_access` for users or devices alone): a policy grants write " +
-			"access, and access to anything named otherwise.\n\n" +
+			"filesystems, to secret environments, and to the WrapKey / UnwrapKey api of encryption keys " +
+			"holding the `kms` flag. A group already reads the environment whose `path` is its name and " +
+			"the filesystem of its name, and uses the kms key of its name, without a policy (implied group " +
+			"access, unless the Core config sets `disable_implied_group_access`, or " +
+			"`disable_user_implied_group_access` / `disable_device_implied_group_access` for users or " +
+			"devices alone): a policy grants write access, and access to anything named otherwise.\n\n" +
 			"~> An environment grant is a read grant on the secrets' **values**, not only their use in " +
 			"interpolation: the groups can read each secret through the secret reads, env file exports and " +
 			"the Vault compatible API. `secret_write` adds create / update / delete. Implied group access " +
@@ -145,6 +150,25 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 			},
+			"encryption_keys": schema.SetAttribute{
+				MarkdownDescription: "Encryption key ids (`enckey_...`) the groups may use through the WrapKey / " +
+					"UnwrapKey api (this Core as a KMS: other Cicada Cores wrap their keys under it). A key " +
+					"serves the api while it holds the `kms` flag, which a super admin sets on the " +
+					"`cicada_encryption_key`; a grant on an unflagged key waits for the flag. Ignored while " +
+					"`all_encryption_keys` is set.",
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Default:     setdefault.StaticValue(emptyStringSet()),
+				Validators:  []validator.Set{setvalidator.ValueStringsAre(encryptionKeyId)},
+			},
+			"all_encryption_keys": schema.BoolAttribute{
+				MarkdownDescription: "Grant every encryption key holding the `kms` flag, current and future, " +
+					"instead of `encryption_keys`. Defaults to `false`.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
@@ -153,15 +177,17 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 
 func (r *policyResource) body(ctx context.Context, m *policyModel, diags *diag.Diagnostics) map[string]any {
 	return map[string]any{
-		"name":             m.Name.ValueString(),
-		"enabled":          m.Enabled.ValueBool(),
-		"groups":           stringSetToSlice(ctx, m.Groups, diags),
-		"filesystems":      stringSetToSlice(ctx, m.Filesystems, diags),
-		"all_filesystems":  m.AllFilesystems.ValueBool(),
-		"environments":     stringSetToSlice(ctx, m.Environments, diags),
-		"all_environments": m.AllEnvironments.ValueBool(),
-		"filesystem_write": m.FilesystemWrite.ValueBool(),
-		"secret_write":     m.SecretWrite.ValueBool(),
+		"name":                m.Name.ValueString(),
+		"enabled":             m.Enabled.ValueBool(),
+		"groups":              stringSetToSlice(ctx, m.Groups, diags),
+		"filesystems":         stringSetToSlice(ctx, m.Filesystems, diags),
+		"all_filesystems":     m.AllFilesystems.ValueBool(),
+		"environments":        stringSetToSlice(ctx, m.Environments, diags),
+		"all_environments":    m.AllEnvironments.ValueBool(),
+		"filesystem_write":    m.FilesystemWrite.ValueBool(),
+		"secret_write":        m.SecretWrite.ValueBool(),
+		"encryption_keys":     stringSetToSlice(ctx, m.EncryptionKeys, diags),
+		"all_encryption_keys": m.AllEncryptionKeys.ValueBool(),
 	}
 }
 

@@ -98,8 +98,13 @@ type Policy struct {
 	AllEnvironments  bool     `json:"all_environments"`
 	FilesystemWrite  bool     `json:"filesystem_write"`
 	SecretWrite      bool     `json:"secret_write"`
-	CreatedAt        string   `json:"created_at"`
-	UpdatedAt        string   `json:"updated_at"`
+	// Encryption keys the groups may use through the WrapKey /
+	// UnwrapKey api, while the key holds the kms flag.
+	EncryptionKeys     []string `json:"encryption_keys"`
+	EncryptionKeyNames []string `json:"encryption_key_names"`
+	AllEncryptionKeys  bool     `json:"all_encryption_keys"`
+	CreatedAt          string   `json:"created_at"`
+	UpdatedAt          string   `json:"updated_at"`
 }
 
 // One of a device's public keys, any of which authenticates it.

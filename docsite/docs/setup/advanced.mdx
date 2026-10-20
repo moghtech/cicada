@@ -189,7 +189,7 @@ Both Core and Periphery log their sanitized resolved config on startup, useful f
 
 ## Implied group access
 
-Group members are able to read the environment and filesystem of the same name with no additional policy ([implied access](../access-control.md#implied-access)). Implied access is on by default, but can be disabled for either users, devices, or both.
+Group members are able to read the environment and filesystem of the same name, and to use the encryption key of the same name through the KMS API, with no additional policy ([implied access](../access-control.md#implied-access)). Implied access is on by default, but can be disabled for either users, devices, or both.
 
 ```toml title="core.config.toml"
 disable_implied_group_access = false          # CICADA_DISABLE_IMPLIED_GROUP_ACCESS

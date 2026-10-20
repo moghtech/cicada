@@ -408,10 +408,11 @@ impl ReadRequest {
         AuditTarget::id(Filesystem, &r.filesystem)
       }
       GetCheckpoint(r) => AuditTarget::id(Checkpoint, &r.id),
-      // Any enabled user may call the kms api against a flagged
-      // key, so every call is recorded against it (refused ones
-      // too: dispatch records the outcome after the resolver, its
-      // error included), by id when the reference is one, by name
+      // Any user granted a flagged key (by policy, or by a group of
+      // its name) may call the kms api against it, so every call is
+      // recorded against the key (refused ones too: dispatch
+      // records the outcome after the resolver, its error
+      // included), by id when the reference is one, by name
       // otherwise.
       WrapKey(r) => encryption_key_target(&r.key),
       UnwrapKey(r) => encryption_key_target(&r.key),

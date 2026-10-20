@@ -366,40 +366,46 @@ func (d *policyDataSource) Metadata(_ context.Context, req datasource.MetadataRe
 // resolved names of the granted filesystems / environments — derived
 // state, exposed on the data source only (a policy grants by id).
 type policyDataSourceModel struct {
-	Id               types.String `tfsdk:"id"`
-	Name             types.String `tfsdk:"name"`
-	Enabled          types.Bool   `tfsdk:"enabled"`
-	Groups           types.Set    `tfsdk:"groups"`
-	Filesystems      types.Set    `tfsdk:"filesystems"`
-	FilesystemNames  types.Set    `tfsdk:"filesystem_names"`
-	AllFilesystems   types.Bool   `tfsdk:"all_filesystems"`
-	Environments     types.Set    `tfsdk:"environments"`
-	EnvironmentNames types.Set    `tfsdk:"environment_names"`
-	AllEnvironments  types.Bool   `tfsdk:"all_environments"`
-	FilesystemWrite  types.Bool   `tfsdk:"filesystem_write"`
-	SecretWrite      types.Bool   `tfsdk:"secret_write"`
-	CreatedAt        types.String `tfsdk:"created_at"`
-	UpdatedAt        types.String `tfsdk:"updated_at"`
+	Id                 types.String `tfsdk:"id"`
+	Name               types.String `tfsdk:"name"`
+	Enabled            types.Bool   `tfsdk:"enabled"`
+	Groups             types.Set    `tfsdk:"groups"`
+	Filesystems        types.Set    `tfsdk:"filesystems"`
+	FilesystemNames    types.Set    `tfsdk:"filesystem_names"`
+	AllFilesystems     types.Bool   `tfsdk:"all_filesystems"`
+	Environments       types.Set    `tfsdk:"environments"`
+	EnvironmentNames   types.Set    `tfsdk:"environment_names"`
+	AllEnvironments    types.Bool   `tfsdk:"all_environments"`
+	FilesystemWrite    types.Bool   `tfsdk:"filesystem_write"`
+	SecretWrite        types.Bool   `tfsdk:"secret_write"`
+	EncryptionKeys     types.Set    `tfsdk:"encryption_keys"`
+	EncryptionKeyNames types.Set    `tfsdk:"encryption_key_names"`
+	AllEncryptionKeys  types.Bool   `tfsdk:"all_encryption_keys"`
+	CreatedAt          types.String `tfsdk:"created_at"`
+	UpdatedAt          types.String `tfsdk:"updated_at"`
 }
 
 func (d *policyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a policy by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":                lookupString("The policy id (`policy_...`)."),
-			"name":              lookupString("The policy name."),
-			"enabled":           computedBool("Whether the policy is active."),
-			"groups":            computedStringSet("The groups the policy applies to."),
-			"filesystems":       computedStringSet("Filesystem ids the groups can access (ignored while `all_filesystems` is set)."),
-			"filesystem_names":  computedStringSet("The current names of the granted filesystems, resolved when read so they follow renames."),
-			"all_filesystems":   computedBool("Whether the policy grants every filesystem."),
-			"environments":      computedStringSet("Secret environment ids (`env_...`) the groups may read secrets in, values included (secret reads, env file exports, Vault API reads, interpolation); ignored while `all_environments` is set."),
-			"environment_names": computedStringSet("The current paths of the granted secret environments (`app/prod`), resolved when read so they follow renames and reparenting."),
-			"all_environments":  computedBool("Whether the policy grants every secret environment."),
-			"filesystem_write":  computedBool("Whether filesystem access is read-write."),
-			"secret_write":      computedBool("Whether the groups may also create / update / delete secrets in the granted environments (reading their values needs no write access)."),
-			"created_at":        computedString("Creation time (ISO 8601)."),
-			"updated_at":        computedString("Last update time (ISO 8601)."),
+			"id":                   lookupString("The policy id (`policy_...`)."),
+			"name":                 lookupString("The policy name."),
+			"enabled":              computedBool("Whether the policy is active."),
+			"groups":               computedStringSet("The groups the policy applies to."),
+			"filesystems":          computedStringSet("Filesystem ids the groups can access (ignored while `all_filesystems` is set)."),
+			"filesystem_names":     computedStringSet("The current names of the granted filesystems, resolved when read so they follow renames."),
+			"all_filesystems":      computedBool("Whether the policy grants every filesystem."),
+			"environments":         computedStringSet("Secret environment ids (`env_...`) the groups may read secrets in, values included (secret reads, env file exports, Vault API reads, interpolation); ignored while `all_environments` is set."),
+			"environment_names":    computedStringSet("The current paths of the granted secret environments (`app/prod`), resolved when read so they follow renames and reparenting."),
+			"all_environments":     computedBool("Whether the policy grants every secret environment."),
+			"filesystem_write":     computedBool("Whether filesystem access is read-write."),
+			"secret_write":         computedBool("Whether the groups may also create / update / delete secrets in the granted environments (reading their values needs no write access)."),
+			"encryption_keys":      computedStringSet("Encryption key ids (`enckey_...`) the groups may use through the WrapKey / UnwrapKey api, while the key holds the `kms` flag; ignored while `all_encryption_keys` is set."),
+			"encryption_key_names": computedStringSet("The current names of the granted encryption keys, resolved when read so they follow renames."),
+			"all_encryption_keys":  computedBool("Whether the policy grants every encryption key holding the `kms` flag."),
+			"created_at":           computedString("Creation time (ISO 8601)."),
+			"updated_at":           computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -435,6 +441,9 @@ func (d *policyDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	m.AllEnvironments = types.BoolValue(policy.AllEnvironments)
 	m.FilesystemWrite = types.BoolValue(policy.FilesystemWrite)
 	m.SecretWrite = types.BoolValue(policy.SecretWrite)
+	m.EncryptionKeys = stringSetValue(ctx, policy.EncryptionKeys, &res.Diagnostics)
+	m.EncryptionKeyNames = stringSetValue(ctx, policy.EncryptionKeyNames, &res.Diagnostics)
+	m.AllEncryptionKeys = types.BoolValue(policy.AllEncryptionKeys)
 	m.CreatedAt = types.StringValue(policy.CreatedAt)
 	m.UpdatedAt = types.StringValue(policy.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
@@ -624,7 +633,7 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"key_id":                computedString("`External` kind on an `OvhKms` or `Cicada` key provider only: the service key id (UUID), or the remote encryption key (id or name), wrapping the master key."),
 			"default":               computedBool("Whether the key is the explicit default for newly encrypted data."),
 			"app":                   computedBool("Whether the key is the app key, the one every app secret (users' TOTP secrets, login providers' client secrets) rests under."),
-			"kms":                   computedBool("Whether the key serves the WrapKey / UnwrapKey api: other Cicada Cores (`Cicada` kind key providers) wrap their keys under it. Survives the archive."),
+			"kms":                   computedBool("Whether the key serves the WrapKey / UnwrapKey api to the users a policy grants it (`encryption_keys` / `all_encryption_keys`) or a group of its name: other Cicada Cores (`Cicada` kind key providers) wrap their keys under it. Survives the archive."),
 			"unrotated_app_secrets": computedInt64("On the app key: the number of app secrets still resting under another key. Nonzero marks an unfinished / failed move onto it; 0 on every other key."),
 			"initialized":           computedBool("Whether the key is currently loaded in Core memory (`Memory` keys need initialization after restart; `External` keys load themselves from the KMS on first use). Always true for `Disk` / `Database` keys."),
 			"self_loading":          computedBool("Whether the key loads by itself after a Core restart: false for a `Memory` key, and for an `External` key whose provider chain ends at a `Memory` key (or runs through an archived one), which wait for an admin to initialize them. The app key fallback only picks keys which do."),

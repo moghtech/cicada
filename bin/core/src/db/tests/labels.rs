@@ -43,6 +43,8 @@ pub(super) async fn labels_suite() {
     rule_id: None,
   };
   let policy_body = |name: &str| CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from(name),
     enabled: true,
     groups: None,
@@ -110,6 +112,8 @@ pub(super) async fn labels_suite() {
     rule_id: None,
   };
   let rename_policy = |name: &str| UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: policy.id.clone(),
     name: Some(String::from(name)),
     enabled: None,
@@ -238,6 +242,8 @@ pub(super) async fn labels_suite() {
   .unwrap();
   assert_eq!(regrouped.groups, clean);
   let grouped_policy = CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     groups: Some(messy()),
     ..policy_body("labels-grouped-policy")
   }
@@ -246,6 +252,8 @@ pub(super) async fn labels_suite() {
   .unwrap();
   assert_eq!(grouped_policy.groups, clean);
   let regrouped = UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: grouped_policy.id.clone(),
     name: None,
     enabled: None,

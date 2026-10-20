@@ -368,6 +368,8 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
 /// both directions.
 pub(super) async fn read_gate_suite() {
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: true,
     name: String::from("read-gate-all-policy"),
     enabled: true,
     groups: Some(vec![String::from("read-gate-group")]),
@@ -469,11 +471,17 @@ pub(super) async fn read_gate_suite() {
 fn api_docs_name_the_gated_reads() {
   let docs =
     include_str!("../../../../../docsite/docs/ecosystem/api.md");
+  // The label cell is padded to the column's width (prettier), so
+  // only the pipe after the padding tells the row.
   let row = |label: &str| {
-    let start = format!("| {label} |");
+    let start = format!("| {label}");
     docs
       .lines()
-      .find(|line| line.starts_with(&start))
+      .find(|line| {
+        line
+          .strip_prefix(&start)
+          .is_some_and(|rest| rest.trim_start().starts_with('|'))
+      })
       .unwrap_or_else(|| panic!("api.md has no '{label}' row"))
   };
   let admin = row("Admin only (reads)");

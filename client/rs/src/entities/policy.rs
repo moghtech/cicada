@@ -2,16 +2,18 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::entities::{
-  Iso8601Timestamp, environment::EnvironmentId,
-  filesystem::FilesystemId,
+  Iso8601Timestamp, encryption_key::EncryptionKeyId,
+  environment::EnvironmentId, filesystem::FilesystemId,
 };
 
-/// Give groups access to filesystems and nodes, and to the
-/// secrets of secret environments. A group also reads the
+/// Give groups access to filesystems and nodes, to the secrets of
+/// secret environments, and to the WrapKey / UnwrapKey api of
+/// encryption keys holding the `kms` flag. A group also reads the
 /// environment whose path is its name and the filesystem of its
-/// name without a policy (implied group access, unless the Core
-/// config sets `disable_implied_group_access`, for users or devices
-/// alone `disable_user_implied_group_access` /
+/// name, and uses the kms key of its name, without a policy
+/// (implied group access, unless the Core config sets
+/// `disable_implied_group_access`, for users or devices alone
+/// `disable_user_implied_group_access` /
 /// `disable_device_implied_group_access`): policies grant write
 /// access, and access to anything named otherwise.
 #[typeshare]
@@ -62,6 +64,19 @@ pub struct PolicyRecord {
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
   pub filesystem_write: bool,
+  /// Encryption keys the groups may use through the WrapKey /
+  /// UnwrapKey api (Cicada as a KMS), while the key holds the
+  /// `kms` flag. Bypassed by `all_encryption_keys`.
+  pub encryption_keys: Vec<EncryptionKeyId>,
+  /// The current names of `encryption_keys`, index aligned with
+  /// it. Resolved when read, so the list follows renames. Ignored
+  /// on write: keys are granted by id.
+  pub encryption_key_names: Vec<String>,
+  /// Grant every encryption key holding the `kms` flag, current
+  /// and future, instead of the `encryption_keys` list. The list
+  /// is kept (but ignored) while this is on, so turning it back
+  /// off restores it.
+  pub all_encryption_keys: bool,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,

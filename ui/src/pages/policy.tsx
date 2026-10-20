@@ -37,7 +37,8 @@ export default function PolicyPage() {
   );
 
   useSetTitle(policy ? policy.name + " | Policy" : undefined);
-  const impliedSubjects = impliedGroupAccessSubjects(useImpliedGroupAccess());
+  const impliedGroupAccess = useImpliedGroupAccess();
+  const impliedSubjects = impliedGroupAccessSubjects(impliedGroupAccess);
 
   const { mutateAsync: updatePolicy } = useWrite("UpdatePolicy", {
     onSuccess: () => {
@@ -67,6 +68,8 @@ export default function PolicyPage() {
   // follows the draft toggle, not just the saved one.
   const allFilesystems = update.all_filesystems ?? policy?.all_filesystems;
   const allEnvironments = update.all_environments ?? policy?.all_environments;
+  const allEncryptionKeys =
+    update.all_encryption_keys ?? policy?.all_encryption_keys;
 
   return (
     <PageGuard
@@ -89,7 +92,7 @@ export default function PolicyPage() {
                 note={
                   "The groups lose the access this policy granted." +
                   (impliedSubjects
-                    ? ` ${impliedSubjects} in a group still read the environment and filesystem named like it.`
+                    ? ` ${impliedSubjects} in a group still read the environment and filesystem named like it.${impliedGroupAccess.users ? " Users also use the encryption key named like it through the WrapKey / UnwrapKey API." : ""}`
                     : "") +
                   " This cannot be undone."
                 }
@@ -209,6 +212,38 @@ export default function PolicyPage() {
                       description:
                         "Let the groups create, edit and delete files in the filesystems. Otherwise access is read only.",
                     },
+                  },
+                },
+                {
+                  label: "Encryption Keys",
+                  labelHidden: true,
+                  fields: {
+                    all_encryption_keys: {
+                      label: "All Encryption Keys",
+                      description:
+                        "Grant every encryption key, current and future. The list below is kept but ignored while this is on.",
+                    },
+                    encryption_keys: (encryption_keys, set) => (
+                      <ConfigItem
+                        label="Encryption Keys"
+                        description="Keys the groups may use through the WrapKey / UnwrapKey API, while the key holds the KMS flag."
+                      >
+                        <IdMultiSelector
+                          type="EncryptionKey"
+                          value={encryption_keys}
+                          onChange={(encryption_keys) =>
+                            set({ encryption_keys })
+                          }
+                          disabled={allEncryptionKeys}
+                          placeholder={
+                            allEncryptionKeys
+                              ? "All encryption keys"
+                              : "Select encryption keys"
+                          }
+                          w={{ base: "100%", sm: "400" }}
+                        />
+                      </ConfigItem>
+                    ),
                   },
                 },
               ],

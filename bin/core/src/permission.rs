@@ -4,6 +4,7 @@ use axum::http::StatusCode;
 use cicada_client::entities::{
   checkpoint::CheckpointTarget,
   config::core::CoreConfig,
+  encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
   environment::{EnvironmentId, EnvironmentRecord},
   filesystem::{FilesystemId, FilesystemRecord, FilesystemSortBy},
   filesystem_provider::FilesystemProviderId,
@@ -196,6 +197,86 @@ pub async fn readable_filesystem(
   }
 }
 
+/// What a client may use through the WrapKey / UnwrapKey api (see
+/// [client_kms_access]): the encryption keys a policy grants it or
+/// its groups imply, `None` when unscoped (admin /
+/// `all_encryption_keys`). The key's own gates (the kms flag, the
+/// archive, its loading) come after this one, in the api.
+pub struct KmsAccess {
+  pub keys: Option<HashSet<String>>,
+}
+
+impl KmsAccess {
+  pub fn can_use(&self, key: &EncryptionKeyId) -> bool {
+    self.keys.as_ref().is_none_or(|keys| keys.contains(&key.0))
+  }
+  /// [FilesystemAccess::hides_missing] for the kms keys: a
+  /// reference resolving to no key is FORBIDDEN rather than
+  /// NOT_FOUND to a client scoped to specific keys, unless it is
+  /// the id of one it is granted. Keys are found by id while
+  /// archived (the api answers 409 then), so that only happens when
+  /// the key was purged between the grant resolution and the
+  /// lookup: the purge drops the grant.
+  pub fn hides_missing(&self, reference: &str) -> bool {
+    self.keys.is_some()
+      && !crate::db::sql::maybe_id::<EncryptionKeyId>(reference)
+        .is_some_and(|id| {
+          self.can_use(&EncryptionKeyId::from_u128(id.as_u128()))
+        })
+  }
+}
+
+/// The encryption key by id, or active key by name (see
+/// [crate::db::query::encryption_key::find_encryption_key]), the
+/// client may use through the WrapKey / UnwrapKey api, else
+/// FORBIDDEN. To a client scoped to specific keys, a key that does
+/// not exist is the same FORBIDDEN as one it is not granted, so it
+/// cannot probe which keys exist, or hold the kms flag, outside its
+/// grants (an archived key's name included; its id is found, and
+/// answers 409 to its grantees). Unscoped clients (admins,
+/// `all_encryption_keys`) get the 404. Like [readable_filesystem].
+pub async fn usable_kms_key(
+  access: &KmsAccess,
+  reference: &str,
+) -> mogh_error::Result<EncryptionKeyRecord> {
+  let denied = || {
+    mogh_error::anyhow::anyhow!("Permission denied")
+      .status_code(StatusCode::FORBIDDEN)
+  };
+  match crate::db::query::encryption_key::find_encryption_key(
+    reference,
+  )
+  .await
+  {
+    Ok(key) if access.can_use(&key.id) => Ok(key),
+    Ok(_) => Err(denied()),
+    Err(e)
+      if e.status == StatusCode::NOT_FOUND
+        && access.hides_missing(reference) =>
+    {
+      Err(denied())
+    }
+    Err(e) => Err(e),
+  }
+}
+
+/// Use of the WrapKey / UnwrapKey api is granted per encryption
+/// key. Admins have all access. Otherwise using a key needs an
+/// enabled policy granting it (by list, or `all_encryption_keys`)
+/// or a group of its name ([ImpliedGrants]). The key must hold the
+/// kms flag besides: that is the key's side of the grant, a super
+/// admin's, checked by the api itself.
+pub async fn client_kms_access(
+  client: &Client,
+) -> mogh_error::Result<KmsAccess> {
+  if let Client::User(user) = client
+    && user.admin
+  {
+    return Ok(KmsAccess { keys: None });
+  }
+  Ok(client_grants(client).await?.kms_access())
+}
+
 /// Filesystem access is granted per filesystem. Admins have all
 /// access. Otherwise, reading a filesystem needs an enabled policy
 /// granting it (by list, or `all_filesystems`) or a group of its
@@ -281,6 +362,17 @@ impl Grants {
         |p| &p.environments,
         |p| p.all_environments,
         &[],
+      ),
+    }
+  }
+
+  pub(crate) fn kms_access(&self) -> KmsAccess {
+    KmsAccess {
+      keys: granted_set(
+        self.policies.iter(),
+        |p| &p.encryption_keys,
+        |p| p.all_encryption_keys,
+        &self.implied.encryption_keys,
       ),
     }
   }

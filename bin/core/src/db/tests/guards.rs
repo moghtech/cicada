@@ -713,6 +713,8 @@ pub(super) async fn resolver_guards_suite() {
     .id;
   // Read-only on the filesystem and the environment to start.
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("guard-policy"),
     enabled: true,
     groups: Some(vec![String::from("guard-group")]),
@@ -727,6 +729,8 @@ pub(super) async fn resolver_guards_suite() {
   .unwrap();
   let set_policy = |filesystem_write: bool, secret_write: bool| {
     query::policy::update_policy(UpdatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled: None,
@@ -1208,6 +1212,8 @@ pub(super) async fn resolver_guards_suite() {
     StatusCode::CONFLICT
   );
   let err = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("guard-policy"),
     enabled: true,
     groups: None,
@@ -1255,6 +1261,8 @@ pub(super) async fn resolver_guards_suite() {
     };
 
     let err = query::policy::create_policy(CreatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: false,
       name: String::from("guard-policy-unknown-filesystem"),
       enabled: true,
       groups: None,

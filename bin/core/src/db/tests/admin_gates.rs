@@ -679,6 +679,8 @@ fn gate(method: WriteRequestMethod) -> Gate {
     // ==== POLICY ====
     // The worst case: a policy granting its own group everything.
     M::CreatePolicy => Admin(R::CreatePolicy(CreatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: false,
       name: name("policy"),
       enabled: true,
       groups: Some(vec![name("group")]),
@@ -690,6 +692,8 @@ fn gate(method: WriteRequestMethod) -> Gate {
       secret_write: true,
     })),
     M::UpdatePolicy => Admin(R::UpdatePolicy(UpdatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: None,
       id: policy(),
       name: None,
       enabled: Some(true),
@@ -730,6 +734,8 @@ pub(super) async fn admin_gate_suite() {
   // Scope must not stand in for admin: the refused clients hold a
   // policy granting everything, with write.
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("admin-gate-all-policy"),
     enabled: true,
     groups: Some(vec![String::from("admin-gate-group")]),
@@ -1299,6 +1305,8 @@ pub(super) async fn filesystem_update_gate_suite() {
   .await
   .unwrap();
   let policy = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from("fs-gate-policy"),
     enabled: true,
     groups: Some(vec![String::from("fs-gate-group")]),
@@ -1313,6 +1321,8 @@ pub(super) async fn filesystem_update_gate_suite() {
   .unwrap();
   let set_write = |filesystem_write: bool| {
     query::policy::update_policy(UpdatePolicy {
+      encryption_keys: None,
+      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled: None,

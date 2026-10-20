@@ -529,6 +529,8 @@ pub(super) async fn lookup_and_validation_suite() {
   );
 
   let policy_body = |name: &str| CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     name: String::from(name),
     enabled: true,
     groups: None,
@@ -569,6 +571,8 @@ pub(super) async fn lookup_and_validation_suite() {
   // ==== 6.9: duplicate grant ids are stored once ====
   let env = environment("fu-grant-env").await;
   let granted = query::policy::create_policy(CreatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: false,
     environments: Some(vec![env.clone(), env.clone()]),
     filesystems: Some(vec![fs.id.clone(), fs.id.clone()]),
     ..policy_body("fu-dup-policy")
@@ -578,6 +582,8 @@ pub(super) async fn lookup_and_validation_suite() {
   assert_eq!(granted.environments, std::slice::from_ref(&env));
   assert_eq!(granted.filesystems, std::slice::from_ref(&fs.id));
   let updated = query::policy::update_policy(UpdatePolicy {
+    encryption_keys: None,
+    all_encryption_keys: None,
     id: granted.id.clone(),
     name: None,
     enabled: None,

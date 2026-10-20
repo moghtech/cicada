@@ -1213,12 +1213,14 @@ export type BatchDeleteOnboardingKeysResponse = OnboardingKeyRecord[];
 export type PolicyId = string;
 
 /**
- * Give groups access to filesystems and nodes, and to the
- * secrets of secret environments. A group also reads the
+ * Give groups access to filesystems and nodes, to the secrets of
+ * secret environments, and to the WrapKey / UnwrapKey api of
+ * encryption keys holding the `kms` flag. A group also reads the
  * environment whose path is its name and the filesystem of its
- * name without a policy (implied group access, unless the Core
- * config sets `disable_implied_group_access`, for users or devices
- * alone `disable_user_implied_group_access` /
+ * name, and uses the kms key of its name, without a policy
+ * (implied group access, unless the Core config sets
+ * `disable_implied_group_access`, for users or devices alone
+ * `disable_user_implied_group_access` /
  * `disable_device_implied_group_access`): policies grant write
  * access, and access to anything named otherwise.
  */
@@ -1283,6 +1285,25 @@ export interface PolicyRecord {
 	 * Otherwise access is read only.
 	 */
 	filesystem_write: boolean;
+	/**
+	 * Encryption keys the groups may use through the WrapKey /
+	 * UnwrapKey api (Cicada as a KMS), while the key holds the
+	 * `kms` flag. Bypassed by `all_encryption_keys`.
+	 */
+	encryption_keys: EncryptionKeyId[];
+	/**
+	 * The current names of `encryption_keys`, index aligned with
+	 * it. Resolved when read, so the list follows renames. Ignored
+	 * on write: keys are granted by id.
+	 */
+	encryption_key_names: string[];
+	/**
+	 * Grant every encryption key holding the `kms` flag, current
+	 * and future, instead of the `encryption_keys` list. The list
+	 * is kept (but ignored) while this is on, so turning it back
+	 * off restores it.
+	 */
+	all_encryption_keys: boolean;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -2499,6 +2520,16 @@ export interface GroupEntity {
 	 * and devices alike.
 	 */
 	filesystem?: FilesystemId;
+	/**
+	 * The encryption key named like the group, which the group's
+	 * users use through the WrapKey / UnwrapKey api without a
+	 * policy (implied access) while it holds the `kms` flag and
+	 * implied group access is on for users
+	 * (`GetCoreInfo.user_implied_group_access`). Null when there
+	 * is none, or when the Core config turns implied group access
+	 * off for users and devices alike.
+	 */
+	encryption_key?: EncryptionKeyId;
 }
 
 /** Response for [ListGroups]. */
@@ -4438,6 +4469,17 @@ export interface CreatePolicy {
 	 * secrets, values included, but not change them.
 	 */
 	secret_write?: boolean;
+	/**
+	 * Encryption keys the groups may use through the WrapKey /
+	 * UnwrapKey api, while the key holds the `kms` flag. Duplicate
+	 * ids are ignored.
+	 */
+	encryption_keys?: EncryptionKeyId[];
+	/**
+	 * Grant every encryption key holding the `kms` flag, current
+	 * and future, bypassing `encryption_keys`.
+	 */
+	all_encryption_keys?: boolean;
 }
 
 /**
@@ -8037,8 +8079,8 @@ export interface UninitializeEncryptionKeyResponse {
 /**
  * Unwrap a [WrapKey] blob back into the key material, under the
  * same encryption key (and `context`) that wrapped it. The same
- * gates as [WrapKey]: any enabled user (no device), the `kms`
- * flag, active key, every call audited against the key.
+ * gates as [WrapKey]: a user granted the key (no device), the
+ * `kms` flag, active key, every call audited against the key.
  * Response: [UnwrapKeyResponse].
  */
 export interface UnwrapKey {
@@ -9109,6 +9151,17 @@ export interface UpdatePolicy {
 	 * secrets, values included, but not change them.
 	 */
 	secret_write?: boolean;
+	/**
+	 * Encryption keys the groups may use through the WrapKey /
+	 * UnwrapKey api, while the key holds the `kms` flag, replacing
+	 * the list. Duplicate ids are ignored.
+	 */
+	encryption_keys?: EncryptionKeyId[];
+	/**
+	 * Grant every encryption key holding the `kms` flag, current
+	 * and future, bypassing `encryption_keys`.
+	 */
+	all_encryption_keys?: boolean;
 }
 
 /**
@@ -9471,10 +9524,14 @@ export interface UpdateUser {
  * rests on this Core, and the blob is only usable through
  * [UnwrapKey] with the same key.
  * 
- * Any enabled user may call this naming a flagged key (devices
- * are refused, 403); a key without the flag is refused (403), an
- * archived one too (409 by id; names address active keys, so its
- * name is 404 — either way wrap / unwrap resume on restore).
+ * A user granted the key may call this naming a flagged key: an
+ * admin, a user whose policy lists the key (or grants every key
+ * with `all_encryption_keys`), or a member of a group of the
+ * key's name (implied access). Devices are refused (403), and so
+ * is a user without a grant (403, the same answer as for a key
+ * that does not exist); a key without the flag is refused (403),
+ * an archived one too (409 by id; names address active keys, so
+ * its name is 404 — either way wrap / unwrap resume on restore).
  * Every call is audited against the key.
  * Response: [WrapKeyResponse].
  */

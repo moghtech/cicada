@@ -969,6 +969,10 @@ pub fn policy_record(r: &PgRow) -> mogh_error::Result<PolicyRecord> {
     grant_pairs::<FilesystemId>(r, "policy_filesystems")?;
   let (environments, environment_names) =
     grant_pairs::<EnvironmentId>(r, "policy_environments")?;
+  let (encryption_keys, encryption_key_names) =
+    grant_pairs::<
+      cicada_client::entities::encryption_key::EncryptionKeyId,
+    >(r, "policy_encryption_keys")?;
   Ok(PolicyRecord {
     id: get_id::<PolicyId>(r, "id")?,
     name: r.try_get("name")?,
@@ -982,6 +986,9 @@ pub fn policy_record(r: &PgRow) -> mogh_error::Result<PolicyRecord> {
     all_environments: r.try_get("all_environments")?,
     filesystem_write: r.try_get("filesystem_write")?,
     secret_write: r.try_get("secret_write")?,
+    encryption_keys,
+    encryption_key_names,
+    all_encryption_keys: r.try_get("all_encryption_keys")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })

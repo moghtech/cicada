@@ -5,6 +5,7 @@ use typeshare::typeshare;
 use crate::{
   api::write::CicadaWriteRequest,
   entities::{
+    encryption_key::EncryptionKeyId,
     environment::EnvironmentId,
     filesystem::FilesystemId,
     policy::{PolicyId, PolicyRecord},
@@ -72,6 +73,14 @@ pub struct CreatePolicy {
   /// secrets, values included, but not change them.
   #[serde(default)]
   pub secret_write: bool,
+  /// Encryption keys the groups may use through the WrapKey /
+  /// UnwrapKey api, while the key holds the `kms` flag. Duplicate
+  /// ids are ignored.
+  pub encryption_keys: Option<Vec<EncryptionKeyId>>,
+  /// Grant every encryption key holding the `kms` flag, current
+  /// and future, bypassing `encryption_keys`.
+  #[serde(default)]
+  pub all_encryption_keys: bool,
 }
 
 fn default_enabled() -> bool {
@@ -147,6 +156,15 @@ pub struct UpdatePolicy {
   /// secrets, values included, but not change them.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub secret_write: Option<bool>,
+  /// Encryption keys the groups may use through the WrapKey /
+  /// UnwrapKey api, while the key holds the `kms` flag, replacing
+  /// the list. Duplicate ids are ignored.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub encryption_keys: Option<Vec<EncryptionKeyId>>,
+  /// Grant every encryption key holding the `kms` flag, current
+  /// and future, bypassing `encryption_keys`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub all_encryption_keys: Option<bool>,
 }
 
 /// Response for [UpdatePolicy].

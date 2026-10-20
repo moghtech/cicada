@@ -542,18 +542,18 @@ curl https://cicada.example.com/read/UnwrapKey \
 # => { "plaintext": "..." }   the same base64, under the same key and context only
 ```
 
-| Request                 | Who              | Notes                                                                                                                                                                                                                                                               |
-| ----------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GetEncryptionKeyUsage` | Admin            | Everything encrypted under the key (`id`), including archived items still holding ciphertext. Its `in_use` flag says whether any **active** item references the key. That is what keeps an active key from being [archived](../encryption.md#deleting-is-archiving) |
-| `WrapKey`               | Any enabled user | `key` is an encryption key holding the `kms` flag, by id or name. `plaintext` is standard base64 decoding to 1 to 512 bytes. `context` is optional, at most 256 bytes, and bound into the blob. Returns an opaque `blob` (`ck1:…`, at most 8 KiB)                   |
-| `UnwrapKey`             | Any enabled user | Takes `key`, `blob` and `context`, and returns the `plaintext`, under the same key and context only                                                                                                                                                                 |
+| Request                 | Who                   | Notes                                                                                                                                                                                                                                                                                                                                                                                   |
+| ----------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GetEncryptionKeyUsage` | Admin                 | Everything encrypted under the key (`id`), including archived items still holding ciphertext. Its `in_use` flag says whether any **active** item references the key. That is what keeps an active key from being [archived](../encryption.md#deleting-is-archiving)                                                                                                                     |
+| `WrapKey`               | Users granted the key | `key` is an encryption key holding the `kms` flag, by id or name, that a policy grants the user (`encryption_keys` / `all_encryption_keys`) or a group of the key's name implies; admins need no grant. `plaintext` is standard base64 decoding to 1 to 512 bytes. `context` is optional, at most 256 bytes, and bound into the blob. Returns an opaque `blob` (`ck1:…`, at most 8 KiB) |
+| `UnwrapKey`             | Users granted the key | Takes `key`, `blob` and `context`, and returns the `plaintext`, under the same key and context only                                                                                                                                                                                                                                                                                     |
 
-Every wrap and unwrap is audited against the key, refused ones included. Without the `kms` flag the call is a `403`.
+Every wrap and unwrap is audited against the key, refused ones included. Without a grant on the key the call is a `403`, and so is a key that does not exist to a user granted specific keys. Without the `kms` flag it is a `403` as well.
 
 <details>
 <summary>The other WrapKey and UnwrapKey refusals</summary>
 
-An archived key or one awaiting initialization is a `409`. An archived key's name is a `404`, since names address active keys. Oversized or malformed input is a `400` naming the field or limit. A blob that does not unwrap is a `400` as well ("wrong key, blob or context", deliberately no more specific).
+An archived key or one awaiting initialization is a `409`. An archived key's name addresses nothing, since names address active keys: a `404` to an admin or a user granted every key, the grant's `403` to anyone else. Oversized or malformed input is a `400` naming the field or limit. A blob that does not unwrap is a `400` as well ("wrong key, blob or context", deliberately no more specific).
 
 </details>
 
@@ -615,7 +615,7 @@ curl https://cicada.example.com/auth/manage/CreateTrustedIssuer \
 
 ### Groups
 
-`ListGroups` returns every group in use with what it connects: the users, devices, policies and onboarding keys naming it, and the environment and filesystem it reads by [implied access](../access-control.md#implied-access). It is admin only, like the users, devices and policies it joins.
+`ListGroups` returns every group in use with what it connects: the users, devices, policies and onboarding keys naming it, and the environment and filesystem it reads, and the encryption key it uses, by [implied access](../access-control.md#implied-access). It is admin only, like the users, devices and policies it joins.
 
 ```bash
 curl https://cicada.example.com/read/ListGroups \

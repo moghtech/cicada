@@ -211,19 +211,24 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
 //  WRAP / UNWRAP (Cicada as a KMS)
 // ================
 
-/// The key of a wrap / unwrap call: found by id or (active) name,
-/// holding the kms flag (403 otherwise), active (409: wrap /
-/// unwrap resume when it is restored), and loaded — so a failure
-/// of the key's own chain surfaces as what it is, never as a blob
-/// that "does not unwrap". The loaded material is returned and
-/// used directly, so a concurrent uninitialize / archive between
-/// this and the crypto call cannot reload (and mislabel a chain
-/// failure as a bad blob).
+/// The key of a wrap / unwrap call: found by id or (active) name
+/// among the keys the client is granted (403 otherwise, the same
+/// for a key that does not exist, so a client scoped to specific
+/// keys learns nothing about the others — see
+/// [crate::permission::usable_kms_key]), holding the kms flag (403
+/// otherwise), active (409: wrap / unwrap resume when it is
+/// restored), and loaded — so a failure of the key's own chain
+/// surfaces as what it is, never as a blob that "does not unwrap".
+/// The loaded material is returned and used directly, so a
+/// concurrent uninitialize / archive between this and the crypto
+/// call cannot reload (and mislabel a chain failure as a bad blob).
 async fn kms_key(
+  client: &crate::auth::middleware::Client,
   reference: &str,
 ) -> mogh_error::Result<(EncryptionKeyRecord, LoadedKey)> {
+  let access = crate::permission::client_kms_access(client).await?;
   let key =
-    query::encryption_key::find_encryption_key(reference).await?;
+    crate::permission::usable_kms_key(&access, reference).await?;
   if !key.kms {
     return Err(
       anyhow!(
@@ -304,7 +309,7 @@ impl Resolve<ReadArgs> for WrapKey {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    let (_key, loaded) = kms_key(&self.key).await?;
+    let (_key, loaded) = kms_key(client, &self.key).await?;
     // The associated data is the context behind the kms domain
     // prefix, never the bare context: blobs and this Core's row
     // envelopes must stay cryptographically disjoint (see
@@ -337,7 +342,7 @@ impl Resolve<ReadArgs> for UnwrapKey {
     validate_context(&self.context)?;
     let data = kms::decode_blob(&self.blob)
       .status_code(StatusCode::BAD_REQUEST)?;
-    let (key, loaded) = kms_key(&self.key).await?;
+    let (key, loaded) = kms_key(client, &self.key).await?;
     let envelope = EnvelopeEncryptedData {
       key: mogh_encryption::EncryptedData {
         data: data.key,

@@ -502,6 +502,8 @@ pub(super) async fn devices_suite() {
   assert_eq!(
     WriteRequest::change_events(&WriteRequest::CreatePolicy(
       CreatePolicy {
+        encryption_keys: None,
+        all_encryption_keys: false,
         all_filesystems: false,
         all_environments: false,
         name: String::from("device-events-policy"),

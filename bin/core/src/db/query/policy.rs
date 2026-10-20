@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use cicada_client::{
   api::write::{CreatePolicy, UpdatePolicy},
   entities::{
+    encryption_key::EncryptionKeyId,
     environment::EnvironmentId,
     filesystem::FilesystemId,
     policy::{PolicyId, PolicyRecord, PolicySortBy},
@@ -54,6 +55,18 @@ fn environments_col(table: &str) -> String {
   )
 }
 
+/// [filesystems_col] for the encryption key grants, named by key
+/// name.
+fn encryption_keys_col(table: &str) -> String {
+  format!(
+    "(SELECT COALESCE(json_agg(json_build_array(pk.encryption_key_id, \
+    k.name) ORDER BY k.name, pk.encryption_key_id), '[]'::json) \
+    FROM policy_encryption_keys pk \
+    JOIN encryption_keys k ON k.id = pk.encryption_key_id \
+    WHERE pk.policy_id = {table}.id) AS policy_encryption_keys"
+  )
+}
+
 /// `{table}.*` plus the derived grant columns: the column list of
 /// every policy select — reads and write read-backs alike, so a
 /// write's response has the same shape as a Get, and the
@@ -61,9 +74,10 @@ fn environments_col(table: &str) -> String {
 /// ([list_grants_for_groups]) costs one round trip.
 pub(crate) fn record_cols(table: &str) -> String {
   format!(
-    "{table}.*, {}, {}",
+    "{table}.*, {}, {}, {}",
     filesystems_col(table),
-    environments_col(table)
+    environments_col(table),
+    encryption_keys_col(table)
   )
 }
 
@@ -118,6 +132,35 @@ async fn replace_environments(
   .execute(&mut **tx)
   .await
   .context("Failed to insert policy_environments")?;
+  Ok(())
+}
+
+/// Replace a policy's rows in the encryption key join table.
+async fn replace_encryption_keys(
+  tx: &mut Transaction<'_, Postgres>,
+  policy_id: Uuid,
+  encryption_key_ids: &[EncryptionKeyId],
+) -> mogh_error::Result<()> {
+  let encryption_key_ids = ids_uuid(encryption_key_ids)?;
+  sqlx::query(
+    "DELETE FROM policy_encryption_keys WHERE policy_id = $1",
+  )
+  .bind(policy_id)
+  .execute(&mut **tx)
+  .await
+  .context("Failed to clear policy_encryption_keys")?;
+  if encryption_key_ids.is_empty() {
+    return Ok(());
+  }
+  sqlx::query(
+    "INSERT INTO policy_encryption_keys (policy_id, encryption_key_id)
+     SELECT DISTINCT $1::uuid, unnest($2::uuid[])",
+  )
+  .bind(policy_id)
+  .bind(encryption_key_ids)
+  .execute(&mut **tx)
+  .await
+  .context("Failed to insert policy_encryption_keys")?;
   Ok(())
 }
 
@@ -187,8 +230,8 @@ pub async fn list_all_policies(
 
 /// A client's grants (see [crate::permission]) in one statement:
 /// the enabled policies naming one of `groups`, and with `implied`
-/// the active environments / filesystems named like one of them
-/// ([ImpliedGrants]).
+/// the active environments / filesystems / encryption keys named
+/// like one of them ([ImpliedGrants]).
 pub async fn list_grants_for_groups(
   groups: &[String],
   implied: bool,
@@ -209,6 +252,9 @@ pub async fn list_grants_for_groups(
        ARRAY(SELECT id FROM filesystems
              WHERE name = ANY($2) AND archived IS NULL)
          AS implied_filesystems,
+       ARRAY(SELECT id FROM encryption_keys
+             WHERE name = ANY($2) AND archived IS NULL)
+         AS implied_encryption_keys,
        p.*
      FROM (SELECT 1) AS one
      LEFT JOIN LATERAL (
@@ -236,6 +282,11 @@ pub async fn list_grants_for_groups(
           .try_get::<Vec<Uuid>, _>("implied_filesystems")?
           .into_iter()
           .map(|id| FilesystemId::from_u128(id.as_u128()))
+          .collect(),
+        encryption_keys: row
+          .try_get::<Vec<Uuid>, _>("implied_encryption_keys")?
+          .into_iter()
+          .map(|id| EncryptionKeyId::from_u128(id.as_u128()))
           .collect(),
       };
     }
@@ -296,6 +347,7 @@ pub async fn create_policy(
     filesystem_write,
     all_environments,
     secret_write,
+    all_encryption_keys,
   });
   let id: Uuid = sqlx::Row::try_get(
     &insert
@@ -310,6 +362,8 @@ pub async fn create_policy(
   replace_filesystems(&mut tx, id, &filesystems).await?;
   let environments = body.environments.unwrap_or_default();
   replace_environments(&mut tx, id, &environments).await?;
+  let encryption_keys = body.encryption_keys.unwrap_or_default();
+  replace_encryption_keys(&mut tx, id, &encryption_keys).await?;
 
   // Read back with the derived grant columns rather than echoing
   // the request lists, so the record carries the resolved names
@@ -360,6 +414,7 @@ pub async fn update_policy(
     filesystem_write,
     all_environments,
     secret_write,
+    all_encryption_keys,
   });
   update
     .fetch_updated(id_uuid(&body.id)?, &mut *tx)
@@ -368,9 +423,9 @@ pub async fn update_policy(
     .context("Failed to find policy with given parameters.")
     .status_code(StatusCode::NOT_FOUND)?;
 
-  // A `None` filesystem / environment list leaves the join table
-  // untouched, matching the partial update semantics of the other
-  // fields.
+  // A `None` filesystem / environment / encryption key list leaves
+  // the join table untouched, matching the partial update
+  // semantics of the other fields.
   if let Some(filesystems) = body.filesystems {
     replace_filesystems(&mut tx, id_uuid(&body.id)?, &filesystems)
       .await?;
@@ -378,6 +433,14 @@ pub async fn update_policy(
   if let Some(environments) = body.environments {
     replace_environments(&mut tx, id_uuid(&body.id)?, &environments)
       .await?;
+  }
+  if let Some(encryption_keys) = body.encryption_keys {
+    replace_encryption_keys(
+      &mut tx,
+      id_uuid(&body.id)?,
+      &encryption_keys,
+    )
+    .await?;
   }
 
   let record = fetch_record(&mut tx, id_uuid(&body.id)?).await?;
