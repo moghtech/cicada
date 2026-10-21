@@ -610,6 +610,7 @@ type encryptionKeyDataSourceModel struct {
 	App                 types.Bool   `tfsdk:"app"`
 	Kms                 types.Bool   `tfsdk:"kms"`
 	UnrotatedAppSecrets types.Int64  `tfsdk:"unrotated_app_secrets"`
+	UnconvertedItems    types.Int64  `tfsdk:"unconverted_items"`
 	Initialized         types.Bool   `tfsdk:"initialized"`
 	SelfLoading         types.Bool   `tfsdk:"self_loading"`
 	CreatedAt           types.String `tfsdk:"created_at"`
@@ -627,7 +628,7 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"id":                    lookupString("The encryption key id (`enckey_...`)."),
 			"name":                  lookupString("The encryption key name."),
 			"kind":                  computedString("`Memory`, `Disk`, `Database` or `External` (a key living in the KMS of a `cicada_provider`)."),
-			"cipher":                computedString("The AEAD cipher new data under the key is encrypted with: `XChaCha20Poly1305` or `Aes256Gcm`."),
+			"cipher":                computedString("The AEAD cipher the key encrypts with: `XChaCha20Poly1305` or `Aes256Gcm`. A change re-encrypts everything under the key with it."),
 			"path":                  computedString("`Disk` kind only: path to the key file on the Cicada Core host. Null for `External` keys (the location in the KMS is never returned)."),
 			"provider_id":           computedString("`External` kind only: the provider (`prov_...`) holding the KMS connection and credential; its kind (`OvhKms`, `Barbican`, `Vault` or `Cicada`) decides where the key lives."),
 			"key_id":                computedString("`External` kind on an `OvhKms` or `Cicada` provider only: the service key id (UUID), or the remote encryption key (id or name), wrapping the master key."),
@@ -635,6 +636,7 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"app":                   computedBool("Whether the key is the app key, the one every app secret (users' TOTP secrets, login providers' client secrets) rests under."),
 			"kms":                   computedBool("Whether the key serves the WrapKey / UnwrapKey api to the users a policy grants it (`encryption_keys` / `all_encryption_keys`) or a group of its name: other Cicada Cores (`Cicada` kind providers) wrap their keys under it. Survives the archive."),
 			"unrotated_app_secrets": computedInt64("On the app key: the number of app secrets still resting under another key. Nonzero marks an unfinished / failed move onto it; 0 on every other key."),
+			"unconverted_items":     computedInt64("While a change of the key's `cipher` is unfinished: the number of items under the key still encrypted with another cipher. Nonzero marks a re-encryption that failed part way, finished by sending the cipher again; 0 once everything under the key uses its cipher."),
 			"initialized":           computedBool("Whether the key is currently loaded in Core memory (`Memory` keys need initialization after restart; `External` keys load themselves from the KMS on first use). Always true for `Disk` / `Database` keys."),
 			"self_loading":          computedBool("Whether the key loads by itself after a Core restart: false for a `Memory` key, and for an `External` key whose provider chain ends at a `Memory` key (or runs through an archived one), which wait for an admin to initialize them. The app key fallback only picks keys which do."),
 			"created_at":            computedString("Creation time (ISO 8601)."),
@@ -670,6 +672,7 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.App = types.BoolValue(key.App)
 	m.Kms = types.BoolValue(key.Kms)
 	m.UnrotatedAppSecrets = types.Int64Value(key.UnrotatedAppSecrets)
+	m.UnconvertedItems = types.Int64Value(key.UnconvertedItems)
 	m.Initialized = initializedValue(key)
 	m.SelfLoading = types.BoolValue(key.SelfLoading)
 	m.CreatedAt = types.StringValue(key.CreatedAt)

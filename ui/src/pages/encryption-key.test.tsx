@@ -318,6 +318,63 @@ describe("EncryptionKeyPage app key", () => {
   });
 });
 
+describe("EncryptionKeyPage cipher", () => {
+  it("finishes an unfinished re-encryption", async () => {
+    mocks.write.mockResolvedValue({ ...KEY, unconverted_items: 0 });
+    serve({ ...KEY, unconverted_items: 2 }, emptyUsage());
+    renderKey();
+    expect(
+      await screen.findByText("Re-encryption unfinished"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /^2 items under this key are still encrypted with another cipher\./,
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Finish Re-encryption" }),
+    );
+    // Sending the key's own cipher again re-encrypts the remainder.
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateEncryptionKey", {
+        id: "k1",
+        cipher: Types.EncryptionKeyCipher.XChaCha20Poly1305,
+      }),
+    );
+  });
+
+  it("shows no unfinished re-encryption once everything is on the cipher", async () => {
+    serve(KEY, emptyUsage());
+    renderKey();
+    await deleteButton();
+    expect(
+      screen.queryByText("Re-encryption unfinished"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("says what a change of the cipher re-encrypts", async () => {
+    serve(KEY, {
+      ...archivedUsage(false),
+      stored_bytes: 2048,
+    } as Types.GetEncryptionKeyUsageResponse);
+    renderKey();
+    // The secret and its checkpoint, archived both.
+    expect(
+      await screen.findByText(
+        /This key holds 2 items \(2\.0 KB\), checkpoints and archived items included\.$/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("says when nothing is encrypted with the key", async () => {
+    serve(KEY, emptyUsage());
+    renderKey();
+    expect(
+      await screen.findByText(/Nothing is encrypted with this key yet\.$/),
+    ).toBeInTheDocument();
+  });
+});
+
 describe("EncryptionKeyPage kms flag", () => {
   /** The KMS switch of the config section. */
   async function kmsSwitch() {

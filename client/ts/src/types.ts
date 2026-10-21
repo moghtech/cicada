@@ -265,10 +265,12 @@ export type BatchDeleteCheckpointsResponse = CheckpointEntity[];
 export type BatchDeleteDevicesResponse = DeviceRecord[];
 
 /**
- * The AEAD cipher an encryption key encrypts new data with. Both
- * use the same 32 byte master key; the choice is recorded on
- * every ciphertext, so a key's data can mix ciphers and decrypts
- * regardless of the key's current setting.
+ * The AEAD cipher an encryption key encrypts with. Both use the
+ * same 32 byte master key; the choice is recorded on every
+ * ciphertext, so data decrypts regardless of the key's current
+ * setting (while a change of it is re-encrypting the data under
+ * the key, or after a rotation moved data onto it from a key
+ * using the other).
  */
 export enum EncryptionKeyCipher {
 	/**
@@ -330,9 +332,11 @@ export interface EncryptionKeyEntity {
 	/** The unique encryption key id */
 	id: EncryptionKeyId;
 	/**
-	 * The AEAD cipher new data under this key is encrypted with.
-	 * Existing data keeps the cipher it was written with (recorded
-	 * on the ciphertext) until its envelope is rotated.
+	 * The AEAD cipher the key encrypts with. Changing it
+	 * re-encrypts everything under the key with the new cipher;
+	 * `unconverted_items` counts what an unfinished run left on
+	 * another one (which still decrypts: every ciphertext records
+	 * its cipher).
 	 */
 	cipher: EncryptionKeyCipher;
 	/** The name of the encryption key. Must be unique. */
@@ -408,6 +412,18 @@ export interface EncryptionKeyEntity {
 	 * moves the remainder. 0 on every other key.
 	 */
 	unrotated_app_secrets?: number;
+	/**
+	 * While a re-encryption under the key's `cipher` is unfinished:
+	 * the number of items under the key (files, secrets, checkpoints,
+	 * provider credentials, app secrets, archived ones included)
+	 * still encrypted with another cipher. Nonzero marks an unhealthy
+	 * key: a change of its cipher that failed part way (or was cut
+	 * off), finished by sending the key's cipher again. 0 once a run
+	 * converted everything. Data moved onto the key from one using
+	 * another cipher keeps its own (a rotation only rewraps the data
+	 * key), uncounted until the next re-encryption converts it.
+	 */
+	unconverted_items?: U64;
 	/**
 	 * Whether the key loads by itself after a Core restart: false
 	 * for a Memory key, and for an External key whose provider
@@ -1683,7 +1699,7 @@ export type CreateDeviceResponse = DeviceRecord;
 export interface EncryptionKeyRecord {
 	/** The unique encryption key id */
 	id: EncryptionKeyId;
-	/** The AEAD cipher new data under this key is encrypted with. */
+	/** The AEAD cipher the key encrypts with. */
 	cipher: EncryptionKeyCipher;
 	/** The name of the encryption key. Must be unique. */
 	name: string;
@@ -4941,6 +4957,12 @@ export interface GetEncryptionKeyUsageResponse {
 	 * be archived exactly when this is false.
 	 */
 	in_use: boolean;
+	/**
+	 * The size of the ciphertext under the key, in bytes, over every
+	 * item listed above: about what a change of the key's cipher
+	 * reads and writes back to re-encrypt it.
+	 */
+	stored_bytes?: U64;
 }
 
 /**
@@ -7439,13 +7461,24 @@ export interface UpdateEncryptionKey {
 	 */
 	kms?: boolean;
 	/**
-	 * Switch the cipher new data under the key is encrypted with.
-	 * Existing data keeps its cipher (recorded on each ciphertext)
-	 * and still decrypts. The per-item envelope rotations
-	 * (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`,
-	 * `RotateCheckpointEnvelopeKey`, ...) re-encrypt an item's data
-	 * under the new cipher; the key-wide and filesystem /
-	 * environment wide rotations only rewrap its data key.
+	 * Switch the cipher the key encrypts with, and re-encrypt
+	 * everything under the key with it: files, secrets and
+	 * checkpoints, the provider credentials it bootstraps and the app
+	 * secrets resting under it, archived items included. Both layers
+	 * of every envelope are encrypted again (a fresh data key), which
+	 * reads and writes back all the ciphertext under the key, unlike
+	 * a key rotation. The contents are unchanged, so the items keep
+	 * their `updated_at`: devices do not fetch them again.
+	 * 
+	 * The key must be loaded (409 while it awaits initialization,
+	 * 503 while it fails to load). An item that fails keeps its
+	 * previous cipher (it still decrypts) and the call errors once
+	 * the rest are done, the cipher changed either way: the entity's
+	 * `unconverted_items` counts the remainder, and sending the
+	 * key's cipher again (the same one) re-encrypts it, as it does
+	 * data moved onto the key from one using another cipher. An
+	 * item written meanwhile is encrypted with the new cipher by its
+	 * writer.
 	 */
 	cipher?: EncryptionKeyCipher;
 }

@@ -367,14 +367,34 @@ If the key is not initialized (such as after a restart), TOTP codes cannot be ch
 
 ## Ciphers
 
-Keys can be configured to encrypt with one of two AEAD ciphers. The cipher for new writes can be changed at any time with `UpdateEncryptionKey`, on the key page, or with [Terraform](./ecosystem/terraform.md#encryption-keys-and-rotation). Both use the same 32-byte master key, so switching cipher never touches the key material.
+Keys can be configured to encrypt with one of two AEAD ciphers. The cipher can be changed at any time with `UpdateEncryptionKey`, on the key page, or with [Terraform](./ecosystem/terraform.md#encryption-keys-and-rotation). A change re-encrypts everything under the key with the new cipher. Both ciphers use the same 32-byte master key, so switching cipher never touches the key material.
 
 | `cipher`                      | Notes                                                                                                                                                                                                                                                                                                                  |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `XChaCha20Poly1305` (default) | 192-bit random nonces, fast in software on every CPU.                                                                                                                                                                                                                                                                  |
 | `Aes256Gcm`                   | AES-256-GCM, hardware accelerated where AES-NI is available. Its 96-bit random nonces bound one key to roughly 2^32 encryptions. Every file, secret and checkpoint is one wrap of the master key, so rotate the master key (`RotateEncryptionKey` onto a fresh key) before a single key approaches billions of writes. |
 
-Every ciphertext (encryption file, secret, or credential) carries a **format marker** naming the cipher it was produced with. Decryption follows the marker, not the key's current setting. Changing a key's cipher therefore applies to new writes only, and existing data keeps decrypting as is. The per-item envelope rotations (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`, `RotateCheckpointEnvelopeKey`) re-encrypt an item's data under the new cipher. Run them for the items whose switch should be complete. The file and secret pages offer the first two as **Rotate Envelope**. The filesystem / environment wide rotations and `RotateEncryptionKey` only rewrap the data keys, under the target key's cipher. The data keeps the cipher it was written with.
+Every ciphertext (encryption file, secret, or credential) carries a **format marker** naming the cipher it was produced with. Decryption follows the marker, not the key's current setting. A key's data can mix both ciphers while a change is underway, and all of it stays readable.
+
+### Changing the cipher
+
+Saving a new cipher re-encrypts every item under the key, one item at a time. Each item gets a fresh data key, and both layers of its envelope use the new cipher.
+
+- **Everything under the key is covered.** That includes files, secrets and their checkpoints, the provider credentials the key bootstraps, and the app secrets under it. Archived items are included.
+- **The cost grows with the data.** A key rotation only rewraps the small data keys. A cipher change reads and writes back all the ciphertext under the key, checkpoints included. The cipher setting on the key page shows how much the key holds.
+- **The contents stay the same.** Files, secrets, checkpoints and provider credentials keep their `updated_at`. Devices don't fetch them again, and environment fingerprints hold still.
+- **The key must be loaded.** A key awaiting initialization refuses the change with `409`, and keeps its cipher.
+- **Items written meanwhile are fine.** A write during the change already uses the new cipher.
+
+A failure on one item does not stop the others. The failed item keeps its previous cipher and still decrypts. The new cipher stays saved, and the call reports what was left behind. The key then counts the remainder as `unconverted_items`, and its page shows a warning with a **Finish Re-encryption** button. The button sends the same cipher again, which re-encrypts the rest. Terraform sends it again on its next apply.
+
+<details>
+<summary>Data moved onto a key, and single item re-encryption</summary>
+
+- The filesystem / environment wide rotations and `RotateEncryptionKey` only rewrap the data keys, under the target key's cipher. Moved data keeps the cipher it was written with, and the target key does not count it. Saving the target key's cipher again re-encrypts it.
+- The per-item envelope rotations (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`, `RotateCheckpointEnvelopeKey`) re-encrypt one item under its key's cipher. The file and secret pages offer the first two as **Rotate Envelope**. Unlike a cipher change, they count as a content change and move the item's `updated_at`.
+
+</details>
 
 ## Bound ciphertexts
 

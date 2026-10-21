@@ -44,11 +44,23 @@ CREATE TABLE encryption_keys (
   name                    TEXT NOT NULL,
   kind                    TEXT NOT NULL CHECK (kind IN
     ('Memory', 'Disk', 'Database', 'External')),
-  -- The AEAD cipher new data under the key is encrypted with. Each
-  -- ciphertext records its own cipher in a format marker, so this
-  -- only steers new writes (and envelope rotations).
+  -- The AEAD cipher the key encrypts with. Each ciphertext records
+  -- its own cipher in a format marker, so data written under
+  -- another one still decrypts. Changing it re-encrypts everything
+  -- under the key with the new cipher, row by row
+  -- (encryption::conversion).
   cipher                  TEXT NOT NULL DEFAULT 'XChaCha20Poly1305'
     CHECK (cipher IN ('XChaCha20Poly1305', 'Aes256Gcm')),
+  -- Whether a re-encryption under `cipher` is unfinished: set by
+  -- every update sending a cipher (a change, or the current one
+  -- sent again to finish a run), cleared by the run that leaves
+  -- nothing under the key on another cipher. While set, the key's
+  -- entity counts what is left (`unconverted_items`), a scan of
+  -- everything under the key that its reads are spared otherwise.
+  -- Data moved onto the key later keeps its own cipher (a rotation
+  -- only rewraps the data key) without setting it: the next
+  -- re-encryption converts it.
+  cipher_pending          BOOLEAN NOT NULL DEFAULT FALSE,
   key                     TEXT,
   verification            TEXT NOT NULL,
   verification_encrypted  TEXT NOT NULL,
@@ -354,6 +366,25 @@ LANGUAGE sql STABLE AS $$
       JOIN encryption_keys k ON k.id = c.key_id
       WHERE c.is_cycle OR k.kind = 'Memory' OR k.archived IS NOT NULL
     )
+$$;
+
+-- The cipher an envelope layer was encrypted with, told by its
+-- nonce: 24 bytes for XChaCha20-Poly1305, 12 for AES-256-GCM, both
+-- stored base64url (32 / 16 characters). The ciphertext's format
+-- marker names the cipher too, but it heads the ciphertext, which
+-- for a file lives out of line (TOAST): reading it would fetch a
+-- chunk of every row, where the nonce is a short column of the row
+-- itself. NULL for no nonce, or one of no known cipher's length. A
+-- new cipher sharing a nonce length with another one needs the
+-- marker instead. The cipher re-encryption's listings and counts
+-- (query::conversion) read it.
+CREATE FUNCTION nonce_cipher(nonce TEXT)
+RETURNS TEXT
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT CASE length(nonce)
+    WHEN 32 THEN 'XChaCha20Poly1305'
+    WHEN 16 THEN 'Aes256Gcm'
+  END
 $$;
 
 -- An External key loads through its provider's credential, which
@@ -1719,8 +1750,15 @@ WHERE read_window IS NOT NULL;
 -- periphery surfaces node updated_at as file mtime). Node / secret
 -- updated_at is also periphery's content cache key and a
 -- GetEnvironmentsFingerprint input, so every content write must
--- move it, and a rewrap, which changes no content, must not (see
--- envelope_bump_updated_at below).
+-- move it, and a rewrap or a cipher conversion, which change no
+-- content, must not (see envelope_bump_updated_at below).
+--
+-- A cipher conversion (a key's cipher changed, encryption::conversion)
+-- re-encrypts unchanged contents under a fresh data key and nonce,
+-- which no trigger can tell from a content write without decrypting.
+-- Its writes say so instead: each sets `cicada.cipher_conversion`
+-- for its own transaction (query::conversion), and the triggers
+-- below keep the row's stamp when nothing but the envelope changed.
 
 CREATE FUNCTION bump_updated_at() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -1740,18 +1778,22 @@ $$;
 -- bump would move what is computed from it (a secret provider's
 -- updated_at goes into the fingerprint of every environment mapped
 -- through it, so remote Cores and devices would re-render them all
--- for nothing). The rows are small: compared whole, as json.
+-- for nothing). A cipher conversion of the credential is no change
+-- either (see above). The rows are small: compared whole, as json.
 CREATE FUNCTION credential_bump_updated_at() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.credential_key IS DISTINCT FROM OLD.credential_key
-     AND NEW.credential_data_nonce
-       IS NOT DISTINCT FROM OLD.credential_data_nonce
+     AND (NEW.credential_data_nonce
+         IS NOT DISTINCT FROM OLD.credential_data_nonce
+       OR current_setting('cicada.cipher_conversion', true) = 'on')
      AND to_jsonb(NEW) - ARRAY['updated_at', 'encryption_key',
-       'credential_key', 'credential_key_nonce', 'credential_data']
+       'credential_key', 'credential_key_nonce', 'credential_data',
+       'credential_data_nonce']
      IS NOT DISTINCT FROM
      to_jsonb(OLD) - ARRAY['updated_at', 'encryption_key',
-       'credential_key', 'credential_key_nonce', 'credential_data']
+       'credential_key', 'credential_key_nonce', 'credential_data',
+       'credential_data_nonce']
   THEN
     NEW.updated_at = OLD.updated_at;
     RETURN NEW;
@@ -1842,8 +1884,8 @@ CREATE TRIGGER recovery_keys_updated_at
 -- Like the devices trigger, these compare the row MINUS the
 -- status columns, so a future config column bumps updated_at by
 -- default and only new status columns need adding to the
--- exclusion. A provider's credential rewrap is no change either
--- (see credential_bump_updated_at).
+-- exclusion. A provider's credential rewrap or cipher conversion is
+-- no change either (see credential_bump_updated_at).
 CREATE FUNCTION providers_bump_updated_at()
 RETURNS trigger
 LANGUAGE plpgsql AS
@@ -1852,11 +1894,13 @@ DECLARE
   unchanged TEXT[] := ARRAY['updated_at', 'last_sync'];
 BEGIN
   IF NEW.credential_key IS DISTINCT FROM OLD.credential_key
-     AND NEW.credential_data_nonce
-       IS NOT DISTINCT FROM OLD.credential_data_nonce
+     AND (NEW.credential_data_nonce
+         IS NOT DISTINCT FROM OLD.credential_data_nonce
+       OR current_setting('cicada.cipher_conversion', true) = 'on')
   THEN
     unchanged := unchanged || ARRAY['encryption_key',
-      'credential_key', 'credential_key_nonce', 'credential_data'];
+      'credential_key', 'credential_key_nonce', 'credential_data',
+      'credential_data_nonce'];
   END IF;
   IF to_jsonb(NEW) - unchanged IS DISTINCT FROM to_jsonb(OLD) - unchanged
   THEN
@@ -1905,9 +1949,14 @@ CREATE TRIGGER environments_updated_at
 -- ciphertext's nonce does not (every encryption of contents, a
 -- content write or an envelope key rotation re-encrypting them,
 -- draws a fresh data key and nonce), and no other column changes.
+-- A cipher conversion, whose fresh nonce looks like a content write,
+-- is told apart by its transaction's `cicada.cipher_conversion` (see
+-- above), and kept the same way when nothing but the envelope
+-- changed.
 -- The rows are compared as copies with the envelope's key half, the
--- ciphertext and updated_at cleared: a comparison including the
--- ciphertext would detoast it (a whole file, per rewrapped row).
+-- ciphertext (and its nonce) and updated_at cleared: a comparison
+-- including the ciphertext would detoast it (a whole file, per
+-- rewrapped row).
 -- A node's synced marker cleared (or set) alone is no modification
 -- either: the source release clears every marker of the filesystem
 -- (filesystem_source.rs), and a bump would have devices refetch the
@@ -1941,7 +1990,8 @@ BEGIN
     END IF;
   END IF;
   IF NEW.data_key IS DISTINCT FROM OLD.data_key
-     AND NEW.data_data_nonce IS NOT DISTINCT FROM OLD.data_data_nonce
+     AND (NEW.data_data_nonce IS NOT DISTINCT FROM OLD.data_data_nonce
+       OR current_setting('cicada.cipher_conversion', true) = 'on')
   THEN
     new_row := NEW;
     old_row := OLD;
@@ -1955,6 +2005,8 @@ BEGIN
     old_row.data_key_nonce := NULL;
     new_row.data_data := NULL;
     old_row.data_data := NULL;
+    new_row.data_data_nonce := NULL;
+    old_row.data_data_nonce := NULL;
     IF new_row IS NOT DISTINCT FROM old_row THEN
       NEW.updated_at = OLD.updated_at;
       RETURN NEW;

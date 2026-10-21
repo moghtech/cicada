@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display, EnumString};
 use typeshare::typeshare;
 
-use crate::entities::{Iso8601Timestamp, provider::ProviderId};
+use crate::entities::{Iso8601Timestamp, U64, provider::ProviderId};
 
 /// Record fields are encrypted by storing them as
 /// [EncryptedData](crate::entities::EncryptedData) type.
@@ -14,9 +14,11 @@ use crate::entities::{Iso8601Timestamp, provider::ProviderId};
 pub struct EncryptionKeyEntity {
   /// The unique encryption key id
   pub id: EncryptionKeyId,
-  /// The AEAD cipher new data under this key is encrypted with.
-  /// Existing data keeps the cipher it was written with (recorded
-  /// on the ciphertext) until its envelope is rotated.
+  /// The AEAD cipher the key encrypts with. Changing it
+  /// re-encrypts everything under the key with the new cipher;
+  /// `unconverted_items` counts what an unfinished run left on
+  /// another one (which still decrypts: every ciphertext records
+  /// its cipher).
   pub cipher: EncryptionKeyCipher,
   /// The name of the encryption key. Must be unique.
   pub name: String,
@@ -77,6 +79,17 @@ pub struct EncryptionKeyEntity {
   /// moves the remainder. 0 on every other key.
   #[serde(default)]
   pub unrotated_app_secrets: u32,
+  /// While a re-encryption under the key's `cipher` is unfinished:
+  /// the number of items under the key (files, secrets, checkpoints,
+  /// provider credentials, app secrets, archived ones included)
+  /// still encrypted with another cipher. Nonzero marks an unhealthy
+  /// key: a change of its cipher that failed part way (or was cut
+  /// off), finished by sending the key's cipher again. 0 once a run
+  /// converted everything. Data moved onto the key from one using
+  /// another cipher keeps its own (a rotation only rewraps the data
+  /// key), uncounted until the next re-encryption converts it.
+  #[serde(default)]
+  pub unconverted_items: U64,
   /// Whether the key loads by itself after a Core restart: false
   /// for a Memory key, and for an External key whose provider
   /// chain ends at a Memory key (or runs through an archived
@@ -108,6 +121,7 @@ impl EncryptionKeyEntity {
     self.path = None;
     self.key_id = None;
     self.unrotated_app_secrets = 0;
+    self.unconverted_items = 0;
   }
 }
 
@@ -121,7 +135,7 @@ impl EncryptionKeyEntity {
 pub struct EncryptionKeyRecord {
   /// The unique encryption key id
   pub id: EncryptionKeyId,
-  /// The AEAD cipher new data under this key is encrypted with.
+  /// The AEAD cipher the key encrypts with.
   pub cipher: EncryptionKeyCipher,
   /// The name of the encryption key. Must be unique.
   pub name: String,
@@ -223,10 +237,12 @@ crate::redact::debug_redacting!(EncryptionKeyRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct EncryptionKeyId(pub String);
 
-/// The AEAD cipher an encryption key encrypts new data with. Both
-/// use the same 32 byte master key; the choice is recorded on
-/// every ciphertext, so a key's data can mix ciphers and decrypts
-/// regardless of the key's current setting.
+/// The AEAD cipher an encryption key encrypts with. Both use the
+/// same 32 byte master key; the choice is recorded on every
+/// ciphertext, so data decrypts regardless of the key's current
+/// setting (while a change of it is re-encrypting the data under
+/// the key, or after a rotation moved data onto it from a key
+/// using the other).
 #[typeshare]
 #[derive(
   Debug,

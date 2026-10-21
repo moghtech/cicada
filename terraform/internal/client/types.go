@@ -183,6 +183,11 @@ type EncryptionKey struct {
 	// nonzero marks an unfinished / failed move onto it. 0 on every
 	// other key.
 	UnrotatedAppSecrets int64 `json:"unrotated_app_secrets"`
+	// While a change of the key's cipher is unfinished: the items
+	// under the key still encrypted with another cipher. Nonzero
+	// marks a re-encryption which failed part way; sending the
+	// cipher again re-encrypts the remainder.
+	UnconvertedItems int64 `json:"unconverted_items"`
 	// Whether the key serves the WrapKey / UnwrapKey api: other
 	// Cicada Cores wrap their master keys under it. Survives the
 	// archive.

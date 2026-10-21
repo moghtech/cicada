@@ -1,14 +1,15 @@
 //! Application level encryption: master keys ([keys]), the data
 //! envelopes under them ([envelope]), the entity decrypt helpers
 //! ([entities]), the providers' inline credentials ([credential]),
-//! the key rotations ([rotation]), the sealing of app secrets under
-//! the app key ([app]) and the first key of a new install
-//! ([first_key]). The public surface is re-exported
-//! here explicitly, so callers use `crate::encryption::<item>`
-//! paths; add to the lists below when a new item needs to be
-//! reachable from outside the module.
+//! the key rotations ([rotation]), the cipher conversions
+//! ([conversion]), the sealing of app secrets under the app key
+//! ([app]) and the first key of a new install ([first_key]). The
+//! public surface is re-exported here explicitly, so callers use
+//! `crate::encryption::<item>` paths; add to the lists below when a
+//! new item needs to be reachable from outside the module.
 
 mod app;
+mod conversion;
 mod credential;
 mod entities;
 mod envelope;
@@ -17,6 +18,7 @@ mod keys;
 mod rotation;
 
 pub use app::{seal_app_secret, seal_login_provider_secret};
+pub use conversion::convert_key_contents;
 pub use credential::provider_credential;
 pub use entities::decrypt_secret_value;
 pub use entities::{

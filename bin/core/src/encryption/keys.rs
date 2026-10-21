@@ -55,6 +55,7 @@ pub fn convert_encryption_key(
     app: key.app,
     kms: key.kms,
     unrotated_app_secrets: 0,
+    unconverted_items: 0,
     self_loading: false,
     archived: key.archived,
     created_at: key.created_at,
@@ -83,15 +84,39 @@ pub async fn set_self_loading(
   Ok(())
 }
 
+/// Fills in `unconverted_items` (the envelopes still on another
+/// cipher than the key's) on the entities whose cipher conversion is
+/// unfinished, with one query. Only those are counted, a scan of
+/// everything under the key: the others keep 0.
+async fn set_unconverted_items(
+  entities: &mut [EncryptionKeyEntity],
+) -> mogh_error::Result<()> {
+  let ids = entities
+    .iter()
+    .map(|key| key.id.clone())
+    .collect::<Vec<_>>();
+  let unconverted =
+    query::conversion::count_unconverted_pending(&ids).await?;
+  for entity in entities {
+    if let Ok(id) = crate::db::sql::id_uuid(&entity.id) {
+      entity.unconverted_items =
+        unconverted.get(&id).copied().unwrap_or_default();
+    }
+  }
+  Ok(())
+}
+
 /// [convert_encryption_key] plus what needs the database:
-/// `self_loading`, and the app key's health: on the key holding the
-/// app flag, `unrotated_app_secrets` counts the app secrets still
-/// resting under another key (0 on every other key).
+/// `self_loading`, the app key's health (on the key holding the app
+/// flag, `unrotated_app_secrets` counts the app secrets still resting
+/// under another key; 0 on every other key), and an unfinished
+/// cipher conversion's remainder (`unconverted_items`).
 pub async fn encryption_key_entity(
   key: EncryptionKeyRecord,
 ) -> mogh_error::Result<EncryptionKeyEntity> {
   let mut entity = convert_encryption_key(key);
   set_self_loading(std::slice::from_mut(&mut entity)).await?;
+  set_unconverted_items(std::slice::from_mut(&mut entity)).await?;
   if entity.app {
     entity.unrotated_app_secrets =
       query::encryption_key::count_unrotated_app_secrets(&entity.id)
@@ -101,8 +126,8 @@ pub async fn encryption_key_entity(
 }
 
 /// [encryption_key_entity] over a listing: one `self_loading`
-/// query, and one count, for the app key (at most one key holds
-/// the flag).
+/// query, one `unconverted_items` query, and one count, for the app
+/// key (at most one key holds the flag).
 pub async fn encryption_key_entities(
   keys: Vec<EncryptionKeyRecord>,
 ) -> mogh_error::Result<Vec<EncryptionKeyEntity>> {
@@ -111,6 +136,7 @@ pub async fn encryption_key_entities(
     .map(convert_encryption_key)
     .collect::<Vec<_>>();
   set_self_loading(&mut entities).await?;
+  set_unconverted_items(&mut entities).await?;
   if let Some(app) = entities.iter_mut().find(|key| key.app) {
     app.unrotated_app_secrets =
       query::encryption_key::count_unrotated_app_secrets(&app.id)

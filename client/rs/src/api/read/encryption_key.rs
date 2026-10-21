@@ -5,6 +5,7 @@ use typeshare::typeshare;
 use crate::{
   api::read::CicadaReadRequest,
   entities::{
+    U64,
     checkpoint::CheckpointListItem,
     encryption_key::{
       EncryptionKeyEntity, EncryptionKeyId, EncryptionKeySortBy,
@@ -214,6 +215,11 @@ pub struct GetEncryptionKeyUsageResponse {
   /// include archived items, which do not count: an active key can
   /// be archived exactly when this is false.
   pub in_use: bool,
+  /// The size of the ciphertext under the key, in bytes, over every
+  /// item listed above: about what a change of the key's cipher
+  /// reads and writes back to re-encrypt it.
+  #[serde(default)]
+  pub stored_bytes: U64,
 }
 
 //

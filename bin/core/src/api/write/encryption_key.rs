@@ -22,7 +22,7 @@ use crate::{
   },
   db::query::{self, encryption_key::CreateEncryptionKeyQuery},
   encryption::{
-    adopt_existing_key, convert_encryption_key,
+    adopt_existing_key, convert_encryption_key, convert_key_contents,
     encryption_key_entities, encryption_key_entity, encryption_keys,
     into_plain, is_not_initialized, new_verification, read_key_file,
     read_or_create_key_file, resolve_key_path,
@@ -886,17 +886,25 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     }
     // The app key must be usable before it holds the flag: new
     // app secrets are sealed under it right away, and the existing
-    // ones move onto it.
+    // ones move onto it. So must a key whose cipher is sent: the
+    // cipher is only saved along with re-encrypting everything under
+    // the key with it.
     let make_app = self.app == Some(true);
-    if make_app
+    let cipher = self.cipher;
+    if (make_app || cipher.is_some())
       && let Err(e) =
         usable_encryption_key(&encryption_key.id.0).await
     {
       return Err(if is_not_initialized(&e) {
+        let then = if make_app {
+          "make it the app key"
+        } else {
+          "change its cipher"
+        };
         e.error
           .context(format!(
             "Encryption key '{}' awaits initialization: initialize it \
-            first, then make it the app key",
+            first, then {then}",
             encryption_key.name
           ))
           .status_code(StatusCode::CONFLICT)
@@ -904,7 +912,6 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         e
       });
     }
-    let cipher = self.cipher;
     // The record carries the key material of Database kind keys:
     // only the create response (the one chance to back it up)
     // returns it, updates answer with the entity like reads do.
@@ -917,7 +924,8 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     )
     .await?;
     // A loaded key follows the change at once: new data under it
-    // uses the new cipher, existing data decrypts by its marker.
+    // uses the new cipher, existing data decrypts by its marker
+    // until the conversion below re-encrypts it.
     if let Some(cipher) = cipher {
       encryption_keys().set_cipher(&key.id.0, cipher);
     }
@@ -926,6 +934,22 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     if make_app {
       move_app_secrets_onto(&key).await?;
     }
+    // After the app secrets moved: they are re-encrypted along.
+    let Some(cipher) = cipher else {
+      return encryption_key_entity(key).await;
+    };
+    let converted = convert_key_contents(&key.id, cipher).await?;
+    if converted > 0 {
+      info!(
+        "Re-encrypted {converted} item(s) under encryption key '{}' \
+        with {cipher}",
+        key.name
+      );
+    }
+    // The run ended the key's pending conversion: answer with the
+    // row as it left it.
+    let key =
+      query::encryption_key::get_encryption_key(&key.id.0).await?;
     encryption_key_entity(key).await
   }
 }

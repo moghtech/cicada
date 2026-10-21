@@ -17,6 +17,7 @@ import {
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { DISK_PATH_SUPER_ADMIN, hostPathDescription } from "@/lib/host-paths";
+import { formatBytes } from "@/lib/format";
 import { PROVIDER_MOVE_SUPER_ADMIN } from "@/lib/provider";
 import { Alert, Badge, Button, Group, Stack, Text } from "@mantine/core";
 import { useDraft } from "@/lib/drafts";
@@ -162,6 +163,7 @@ function EncryptionKeyPage() {
 
   const manageable = !!encryptionKey && kindInitializable(encryptionKey.kind);
   const unrotatedApp = Number(encryptionKey?.unrotated_app_secrets ?? 0);
+  const unconverted = Number(encryptionKey?.unconverted_items ?? 0);
   // Uninitializing the app key takes a super admin: it leaves TOTP
   // (recovery codes aside) and every stored login provider unusable
   // for everyone until it loads again. So does a key a login
@@ -196,7 +198,7 @@ function EncryptionKeyPage() {
             intent={
               archived || !encryptionKey.initialized
                 ? "Critical"
-                : unrotatedApp > 0
+                : unrotatedApp > 0 || unconverted > 0
                   ? "Warning"
                   : "Good"
             }
@@ -247,6 +249,13 @@ function EncryptionKeyPage() {
               encryptionKey={encryptionKey}
               unrotated={unrotatedApp}
               superAdmin={superAdmin}
+            />
+          )}
+
+          {isAdmin && !archived && unconverted > 0 && (
+            <UnfinishedConversion
+              encryptionKey={encryptionKey}
+              unconverted={unconverted}
             />
           )}
 
@@ -354,6 +363,7 @@ function EncryptionKeyPage() {
             disabled={!isAdmin || archived}
             superAdmin={superAdmin}
             providerLocked={providerLocked}
+            reencrypted={usage && reencryptedVolume(usage)}
             onSave={() =>
               updateEncryptionKey({ id: encryptionKey.id, ...update })
             }
@@ -383,6 +393,7 @@ function EncryptionKeyConfig({
   disabled,
   superAdmin,
   providerLocked,
+  reencrypted,
   onSave,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
@@ -400,6 +411,9 @@ function EncryptionKeyConfig({
   /** Only a super admin changes the app flag or sets an absolute
    * key file path. */
   superAdmin: boolean;
+  /** What a change of the cipher re-encrypts, once the usage is
+   * loaded (admins only). */
+  reencrypted: ReencryptedVolume | undefined;
   onSave: () => Promise<unknown>;
 }) {
   const disk = encryptionKey.kind === Types.EncryptionKeyKind.Disk;
@@ -459,8 +473,7 @@ function EncryptionKeyConfig({
             fields: {
               cipher: {
                 label: "Cipher",
-                description:
-                  "New data under the key uses this cipher. Existing data keeps its own until its envelope is rotated.",
+                description: cipherDescription(reencrypted),
                 options: CIPHER_OPTIONS,
               },
             },
@@ -541,6 +554,42 @@ function StatusBadge({
       Uninitialized
     </Badge>
   );
+}
+
+/** What a change of the key's cipher re-encrypts: every item
+ * holding ciphertext under the key, and the size of that
+ * ciphertext. */
+type ReencryptedVolume = { items: number; bytes: number };
+
+/** The items holding ciphertext under the key (not the filesystems
+ * and environments, which only name it as their key). */
+function reencryptedVolume(
+  usage: Types.GetEncryptionKeyUsageResponse,
+): ReencryptedVolume {
+  return {
+    items:
+      usage.nodes.length +
+      usage.secrets.length +
+      usage.checkpoints.length +
+      usage.providers.length +
+      usage.login_providers.length +
+      usage.users.length +
+      (usage.supporter_key ? 1 : 0),
+    bytes: Number(usage.stored_bytes ?? 0),
+  };
+}
+
+/** The cipher field's description: what changing it does, and how
+ * much it re-encrypts once the usage is known. */
+function cipherDescription(volume: ReencryptedVolume | undefined) {
+  const change =
+    "Changing it re-encrypts everything under this key with the new cipher. The contents stay the same, so devices don't fetch them again.";
+  if (!volume) return change;
+  if (volume.items === 0) {
+    return `${change} Nothing is encrypted with this key yet.`;
+  }
+  const items = volume.items === 1 ? "1 item" : `${volume.items} items`;
+  return `${change} This key holds ${items} (${formatBytes(volume.bytes)}), checkpoints and archived items included.`;
 }
 
 /** Everything the usage response counts toward "in use". */
@@ -760,6 +809,59 @@ function UnfinishedAppMove({
             Finish Move
           </Button>
         )}
+      </Group>
+    </Alert>
+  );
+}
+
+/** Items a change of the key's cipher left on another cipher (a
+ * re-encryption that failed part way, or was cut off). They still
+ * decrypt. Saving the key's cipher again re-encrypts them. */
+function UnfinishedConversion({
+  encryptionKey,
+  unconverted,
+}: {
+  encryptionKey: Types.EncryptionKeyEntity;
+  unconverted: number;
+}) {
+  const inv = useInvalidate();
+  const { mutate: finish, isPending } = useWrite("UpdateEncryptionKey", {
+    onSuccess: () => {
+      notifications.show({
+        message: "Re-encrypted the remaining items.",
+        color: "green",
+      });
+    },
+    // A run failing part way again still re-encrypted some.
+    onSettled: () => {
+      inv(
+        ["ListEncryptionKeys"],
+        ["GetEncryptionKey"],
+        ["GetEncryptionKeyUsage"],
+      );
+    },
+  });
+  return (
+    <Alert color="yellow" title="Re-encryption unfinished">
+      <Group justify="space-between">
+        <Text size="sm">
+          {unconverted === 1
+            ? "1 item under this key is still encrypted with another cipher."
+            : `${unconverted} items under this key are still encrypted with another cipher.`}{" "}
+          The last change of the cipher failed part way. The items still
+          decrypt. Fix the cause, then finish the re-encryption.
+        </Text>
+        <Button
+          size="xs"
+          color="yellow"
+          variant="light"
+          loading={isPending}
+          onClick={() =>
+            finish({ id: encryptionKey.id, cipher: encryptionKey.cipher })
+          }
+        >
+          Finish Re-encryption
+        </Button>
       </Group>
     </Alert>
   );

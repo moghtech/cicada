@@ -198,8 +198,9 @@ impl RotationRow for SecretRecord {
   }
 }
 
-/// Rows per page of the paged rotations ([query::data_key::PAGE]).
-fn page_size() -> i64 {
+/// Rows per page of the paged rotations ([query::data_key::PAGE]),
+/// and of the cipher conversions.
+pub(super) fn page_size() -> i64 {
   #[cfg(test)]
   {
     let page = TEST_PAGE.load(std::sync::atomic::Ordering::Relaxed);

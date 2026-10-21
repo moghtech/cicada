@@ -1,6 +1,8 @@
 //! Envelope encryption of entity data under a master key:
-//! encrypt, decrypt, and the two envelope rewraps (onto another
-//! master key; with a fresh data key).
+//! encrypt, decrypt, the two envelope rewraps (onto another
+//! master key; with a fresh data key), and the cipher conversions
+//! (both layers, or the data key alone, encrypted again with a given
+//! cipher on the same master key).
 //!
 //! Decrypted plaintext comes back in [Zeroizing] buffers, wiped
 //! when dropped: keep it wrapped through every intermediate step
@@ -8,7 +10,7 @@
 
 use cicada_client::entities::EncryptedData;
 use mogh_encryption::{
-  AssociatedData, EnvelopeEncryptedData, Key, Zeroizing, aead,
+  AssociatedData, Cipher, EnvelopeEncryptedData, Key, Zeroizing, aead,
 };
 use mogh_error::{AddStatusCodeError as _, anyhow::Context as _};
 
@@ -214,21 +216,83 @@ pub async fn rotate_envelope_key<A: AssociatedData>(
   associated_data: &A,
 ) -> mogh_error::Result<EncryptedData> {
   let master = usable_encryption_key(encryption_key_id).await?;
+  reencrypt(&master.key, data, associated_data, master.cipher)
+}
+
+/// [rotate_envelope_key] with `cipher` rather than the key's own:
+/// both layers encrypted again with it, under a fresh data key. A
+/// cipher conversion converts by the cipher it was started for, so a
+/// change of the key's cipher racing it never mixes its output. The
+/// data is decrypted first: an envelope whose data no longer opens
+/// fails, never converted as if readable.
+pub async fn reencrypt_envelope<A: AssociatedData>(
+  encryption_key_id: &str,
+  data: EncryptedData,
+  associated_data: &A,
+  cipher: Cipher,
+) -> mogh_error::Result<EncryptedData> {
+  let master = usable_encryption_key(encryption_key_id).await?;
+  reencrypt(&master.key, data, associated_data, cipher)
+}
+
+fn reencrypt<A: AssociatedData>(
+  master: &Key,
+  data: EncryptedData,
+  associated_data: &A,
+  cipher: Cipher,
+) -> mogh_error::Result<EncryptedData> {
   let data = aead::envelope_decrypt(
     &envelope_of(data),
-    &master.key,
+    master,
     associated_data,
   )?;
-  let EnvelopeEncryptedData { key, data } = aead::envelope_encrypt(
-    &data,
-    &master.key,
-    associated_data,
-    master.cipher,
-  )?;
+  let EnvelopeEncryptedData { key, data } =
+    aead::envelope_encrypt(&data, master, associated_data, cipher)?;
   Ok(EncryptedData {
     key: key.data,
     key_nonce: key.nonce,
     data: data.data,
     data_nonce: data.nonce,
+  })
+}
+
+/// The data key of an envelope wrapped again with `cipher`, on the
+/// master key it rests under: the conversion of an envelope whose
+/// data is on `cipher` already (moved onto the key from one using
+/// it), so its data is passed through untouched, as for
+/// [rewrap_data_key]. The data key must unwrap (32 bytes) with the
+/// master, or it is an error.
+pub async fn rewrap_key_half<A: AssociatedData>(
+  encryption_key_id: &str,
+  data: EncryptedData,
+  associated_data: &A,
+  cipher: Cipher,
+) -> mogh_error::Result<EncryptedData> {
+  let master = usable_encryption_key(encryption_key_id).await?;
+  let data_key = aead::decrypt(
+    &mogh_encryption::EncryptedData {
+      data: data.key,
+      nonce: data.key_nonce,
+    },
+    &master.key,
+    associated_data,
+  )?;
+  let data_key = Key::from_slice(&data_key).context(
+    "The envelope's data key is not 32 bytes after decryption",
+  )?;
+  let mogh_encryption::EncryptedData {
+    data: key,
+    nonce: key_nonce,
+  } = aead::encrypt(
+    data_key.as_bytes(),
+    &master.key,
+    associated_data,
+    cipher,
+  )?;
+  Ok(EncryptedData {
+    key,
+    key_nonce,
+    data: data.data,
+    data_nonce: data.data_nonce,
   })
 }

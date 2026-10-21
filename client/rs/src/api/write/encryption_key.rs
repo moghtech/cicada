@@ -257,13 +257,24 @@ pub struct UpdateEncryptionKey {
   /// permanently deleting a key holding it.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub kms: Option<bool>,
-  /// Switch the cipher new data under the key is encrypted with.
-  /// Existing data keeps its cipher (recorded on each ciphertext)
-  /// and still decrypts. The per-item envelope rotations
-  /// (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`,
-  /// `RotateCheckpointEnvelopeKey`, ...) re-encrypt an item's data
-  /// under the new cipher; the key-wide and filesystem /
-  /// environment wide rotations only rewrap its data key.
+  /// Switch the cipher the key encrypts with, and re-encrypt
+  /// everything under the key with it: files, secrets and
+  /// checkpoints, the provider credentials it bootstraps and the app
+  /// secrets resting under it, archived items included. Both layers
+  /// of every envelope are encrypted again (a fresh data key), which
+  /// reads and writes back all the ciphertext under the key, unlike
+  /// a key rotation. The contents are unchanged, so the items keep
+  /// their `updated_at`: devices do not fetch them again.
+  ///
+  /// The key must be loaded (409 while it awaits initialization,
+  /// 503 while it fails to load). An item that fails keeps its
+  /// previous cipher (it still decrypts) and the call errors once
+  /// the rest are done, the cipher changed either way: the entity's
+  /// `unconverted_items` counts the remainder, and sending the
+  /// key's cipher again (the same one) re-encrypts it, as it does
+  /// data moved onto the key from one using another cipher. An
+  /// item written meanwhile is encrypted with the new cipher by its
+  /// writer.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub cipher: Option<EncryptionKeyCipher>,
 }

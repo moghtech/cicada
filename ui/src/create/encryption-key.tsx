@@ -263,7 +263,7 @@ function CreateEncryptionKeyForm({
       <Select
         {...form.getInputProps("cipher")}
         label="Cipher"
-        description="The AEAD cipher data under the key is encrypted with. Changeable later; each ciphertext records its own."
+        description="The AEAD cipher the key encrypts with. Changing it later re-encrypts everything under the key."
         key={form.key("cipher")}
         data={CIPHER_OPTIONS}
         allowDeselect={false}

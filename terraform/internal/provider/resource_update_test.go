@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -520,16 +521,18 @@ func encryptionKeyValue(kind string) encryptionKeyModel {
 	return encryptionKeyModel{
 		Id: types.StringValue("enckey_1"), Name: types.StringValue("main"), Kind: types.StringValue(kind),
 		Cipher: types.StringValue("XChaCha20Poly1305"), Default: types.BoolValue(false), App: types.BoolValue(false),
-		Kms: types.BoolValue(false), UnrotatedAppSecrets: types.Int64Value(0), Initialized: types.BoolValue(true),
-		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
+		Kms: types.BoolValue(false), UnrotatedAppSecrets: types.Int64Value(0), UnconvertedItems: types.Int64Value(0),
+		Initialized: types.BoolValue(true), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
 	}
 }
 
 // TestEncryptionKeyUpdateBody checks `path` only goes out for Disk
 // keys and only when it changes (a Disk key's path dropped from the
 // plan is not sent: Core keeps the stored one, as the plan does),
-// `provider` only for External ones, and `app` / `kms` only when they
-// change (changing any of them needs a super admin).
+// `provider` only for External ones, `app` / `kms` only when they
+// change (changing any of them needs a super admin), and `cipher` only
+// when it changes or the state counts items a re-encryption left on
+// another cipher (sending it re-encrypts everything under the key).
 func TestEncryptionKeyUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateEncryptionKey": respond(client.EncryptionKey{Id: "enckey_1", Name: "main", Kind: "Database", Cipher: "XChaCha20Poly1305", CreatedAt: testTime, UpdatedAt: testTime}),
@@ -557,20 +560,30 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 	kmsKey.Kms = types.BoolValue(true)
 	renamedKmsKey := kmsKey
 	renamedKmsKey.Name = types.StringValue("renamed")
+	aesKey := encryptionKeyValue("Database")
+	aesKey.Cipher = types.StringValue("Aes256Gcm")
+	unconverted := aesKey
+	unconverted.UnconvertedItems = types.Int64Value(2)
+	renamedUnconverted := unconverted
+	renamedUnconverted.Name = types.StringValue("renamed")
 	cases := []updateCase[encryptionKeyModel]{
-		{"database", encryptionKeyValue("Database"), encryptionKeyValue("Database"), "cipher,default,id,name"},
-		{"disk", disk, disk, "cipher,default,id,name"},
-		{"disk file moved", disk, diskMoved, "cipher,default,id,name,path"},
-		{"disk path removed (kept)", disk, diskPathRemoved, "cipher,default,id,name"},
-		{"external", external, external, "cipher,default,id,name,provider"},
+		{"database", encryptionKeyValue("Database"), encryptionKeyValue("Database"), "default,id,name"},
+		{"disk", disk, disk, "default,id,name"},
+		{"disk file moved", disk, diskMoved, "default,id,name,path"},
+		{"disk path removed (kept)", disk, diskPathRemoved, "default,id,name"},
+		{"external", external, external, "default,id,name,provider"},
 		{"external provider dropped (refused)", external, externalProviderDropped, ""},
 		{"provider on a database key (refused)", encryptionKeyValue("Database"), databaseOnProvider, ""},
-		{"app key renamed", appKey, renamedAppKey, "cipher,default,id,name"},
-		{"app set", encryptionKeyValue("Database"), appKey, "app,cipher,default,id,name"},
-		{"app unset", appKey, encryptionKeyValue("Database"), "app,cipher,default,id,name"},
-		{"kms key renamed", kmsKey, renamedKmsKey, "cipher,default,id,name"},
-		{"kms set", encryptionKeyValue("Database"), kmsKey, "cipher,default,id,kms,name"},
-		{"kms unset", kmsKey, encryptionKeyValue("Database"), "cipher,default,id,kms,name"},
+		{"app key renamed", appKey, renamedAppKey, "default,id,name"},
+		{"app set", encryptionKeyValue("Database"), appKey, "app,default,id,name"},
+		{"app unset", appKey, encryptionKeyValue("Database"), "app,default,id,name"},
+		{"kms key renamed", kmsKey, renamedKmsKey, "default,id,name"},
+		{"kms set", encryptionKeyValue("Database"), kmsKey, "default,id,kms,name"},
+		{"kms unset", kmsKey, encryptionKeyValue("Database"), "default,id,kms,name"},
+		{"cipher changed", encryptionKeyValue("Database"), aesKey, "cipher,default,id,name"},
+		{"cipher unchanged, conversion finished", aesKey, aesKey, "default,id,name"},
+		{"conversion unfinished", unconverted, aesKey, "cipher,default,id,name"},
+		{"renamed, conversion unfinished", unconverted, renamedUnconverted, "cipher,default,id,name"},
 	}
 	for _, uc := range cases {
 		fake.reset()
@@ -584,6 +597,9 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 		}
 		if kms, ok := sent["kms"]; ok && kms != uc.planned.Kms.ValueBool() {
 			t.Errorf("%s: kms %v", uc.name, kms)
+		}
+		if cipher, ok := sent["cipher"]; ok && cipher != uc.planned.Cipher.ValueString() {
+			t.Errorf("%s: cipher %v", uc.name, cipher)
 		}
 	}
 }
@@ -731,13 +747,131 @@ func TestEncryptionKeyUpdateSetsApp(t *testing.T) {
 	}
 }
 
+// cipherKeyEntity is the entity of the key `enckey_1` using
+// AES-256-GCM, with items a re-encryption left on another cipher.
+func cipherKeyEntity(unconverted int64) client.EncryptionKey {
+	key := encryptionKeyEntity()
+	key.Cipher, key.UnconvertedItems = "Aes256Gcm", unconverted
+	return key
+}
+
+// TestEncryptionKeyUpdateConvertsCipher checks a change of the cipher:
+// it goes out in the body, a re-encryption which leaves items behind
+// without an error (moved onto the key meanwhile) warns, and one
+// failing part way (the cipher is saved) says the next apply finishes
+// it. An update sending no cipher carries no such hint.
+func TestEncryptionKeyUpdateConvertsCipher(t *testing.T) {
+	unconverted := int64(0)
+	updateStatus := http.StatusOK
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/UpdateEncryptionKey": func(map[string]any) (int, any) {
+			if updateStatus != http.StatusOK {
+				return updateStatus, map[string]any{"error": "Re-encrypted 3 of 4 items with Aes256Gcm; the rest " +
+					"keep their previous cipher. Fix the cause and save the key's cipher again to re-encrypt the remainder"}
+			}
+			return http.StatusOK, cipherKeyEntity(unconverted)
+		},
+		"/read/GetEncryptionKey": func(map[string]any) (int, any) { return http.StatusOK, cipherKeyEntity(unconverted) },
+	})
+	r := &encryptionKeyResource{baseResource{client: c}}
+	prior := encryptionKeyValue("Database")
+	planned := prior
+	planned.Cipher = types.StringValue("Aes256Gcm")
+	planned.UnconvertedItems, planned.UnrotatedAppSecrets = types.Int64Unknown(), types.Int64Unknown()
+	planned.UpdatedAt = types.StringUnknown()
+
+	out, diags := runUpdate(t, r, prior, planned)
+	if diags.HasError() || len(diags.Warnings()) > 0 {
+		t.Fatalf("full re-encryption: %v", diags)
+	}
+	if sent := fake.sent("/write/UpdateEncryptionKey"); sent["cipher"] != "Aes256Gcm" {
+		t.Errorf("sent cipher %v", sent["cipher"])
+	}
+	if out.Cipher.ValueString() != "Aes256Gcm" || out.UnconvertedItems.ValueInt64() != 0 {
+		t.Errorf("full re-encryption state: cipher=%v unconverted=%v", out.Cipher, out.UnconvertedItems)
+	}
+
+	unconverted = 2
+	out, diags = runUpdate(t, r, prior, planned)
+	if diags.HasError() || !warningsContain(diags, "2 item(s) under encryption key enckey_1") {
+		t.Errorf("items left behind: %v", diags)
+	}
+	if out.UnconvertedItems.ValueInt64() != 2 {
+		t.Errorf("items left behind state: unconverted=%v", out.UnconvertedItems)
+	}
+
+	updateStatus = http.StatusInternalServerError
+	_, diags = runUpdate(t, r, prior, planned)
+	if !errorsContain(diags, "Re-encrypted 3 of 4") || !errorsContain(diags, "the next apply sends the cipher again") {
+		t.Errorf("failed re-encryption: %v", diags)
+	}
+	renamed := prior
+	renamed.Name = types.StringValue("renamed")
+	fake.reset()
+	_, diags = runUpdate(t, r, prior, renamed)
+	if !diags.HasError() || errorsContain(diags, "the next apply sends the cipher again") {
+		t.Errorf("failed rename: %v", diags)
+	}
+	if _, sent := fake.sent("/write/UpdateEncryptionKey")["cipher"]; sent {
+		t.Error("a rename sent the cipher")
+	}
+}
+
+// TestUnfinishedConversionPlansAnUpdate checks a key whose state counts
+// items a re-encryption left on another cipher plans an update (which
+// sends the cipher again, see TestEncryptionKeyUpdateBody) with a
+// warning, planning unknown what any update of the key does, while a
+// key with nothing left plans no change.
+func TestUnfinishedConversionPlansAnUpdate(t *testing.T) {
+	config := map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Database")}
+	prior := func(unconverted int64) encryptionKeyModel {
+		m := encryptionKeyValue("Database")
+		m.UnconvertedItems = types.Int64Value(unconverted)
+		return m
+	}
+	plan := func(t *testing.T, unconverted int64, set map[string]tftypes.Value) plannedChange[encryptionKeyModel] {
+		t.Helper()
+		state := prior(unconverted)
+		out := planResourceChange(t, "cicada_encryption_key", &encryptionKeyResource{}, &state, set)
+		failOn(t, out.errors())
+		if len(out.replace) > 0 {
+			t.Fatalf("replaced for %v", out.replace)
+		}
+		return out
+	}
+	// What an ordinary update (a rename) plans unknown.
+	want := unknownAttributes(plan(t, 0, merge(config, map[string]tftypes.Value{"name": tfString("renamed")})).model)
+	if !strings.Contains(want, "unconverted_items") {
+		t.Fatalf("an ordinary update plans unknown %q", want)
+	}
+	pending := plan(t, 2, config)
+	if got := unknownAttributes(pending.model); got != want {
+		t.Errorf("an unfinished re-encryption plans unknown %q, want %q", got, want)
+	}
+	if warnings := pending.warnings(); len(warnings) != 1 ||
+		!strings.Contains(warnings[0], "unconverted_items: Unfinished cipher change") ||
+		!strings.Contains(warnings[0], "2 item(s) under encryption key enckey_1") ||
+		!strings.Contains(warnings[0], "sends the key's cipher again") {
+		t.Errorf("warnings %v", warnings)
+	}
+	// The pending re-encryption rides along with other changes too.
+	alongside := plan(t, 2, merge(config, map[string]tftypes.Value{"name": tfString("renamed")}))
+	if got := unknownAttributes(alongside.model); got != want {
+		t.Errorf("an update alongside plans unknown %q, want %q", got, want)
+	}
+	if finished := plan(t, 0, config); !reflect.DeepEqual(finished.model, prior(0)) || len(finished.warnings()) > 0 {
+		t.Errorf("a finished re-encryption plans unknown %q, warnings %v",
+			unknownAttributes(finished.model), finished.warnings())
+	}
+}
+
 // plannedNewKey is a create plan for a Database key, the computed
 // attributes unknown.
 func plannedNewKey(app bool) encryptionKeyModel {
 	planned := encryptionKeyValue("Database")
 	planned.App = types.BoolValue(app)
 	planned.Id, planned.Cipher, planned.Initialized = types.StringUnknown(), types.StringUnknown(), types.BoolUnknown()
-	planned.UnrotatedAppSecrets = types.Int64Unknown()
+	planned.UnrotatedAppSecrets, planned.UnconvertedItems = types.Int64Unknown(), types.Int64Unknown()
 	planned.CreatedAt, planned.UpdatedAt = types.StringUnknown(), types.StringUnknown()
 	return planned
 }
