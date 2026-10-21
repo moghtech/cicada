@@ -382,15 +382,26 @@ provider, converted to the base64url alphabet Cicada takes, or let Core generate
 `generated_key`:
 
 ```hcl
+resource "terraform_data" "main_key_version" {
+  input = 1 # bump to rotate the key, see Rotating encryption keys
+}
+
 resource "random_bytes" "main" {
   length = 32
+  # New material with each version: the same material under a new key rotates nothing.
+  lifecycle {
+    replace_triggered_by = [terraform_data.main_key_version]
+  }
 }
 
 resource "cicada_encryption_key" "main" {
-  name = "main-key"
+  name = "main-key-v${terraform_data.main_key_version.input}"
   kind = "Memory"
   key  = replace(replace(random_bytes.main.base64, "+", "-"), "/", "_")
-  lifecycle { create_before_destroy = true }
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.main_key_version]
+  }
 }
 
 # Submit it with Initialize after a Core restart: tofu output -raw main_key
@@ -400,11 +411,18 @@ output "main_key" {
 }
 
 # Or let Core generate the material and keep it as generated_key (sensitive).
+resource "terraform_data" "generated_key_version" {
+  input = 1 # bump to rotate the key
+}
+
 resource "cicada_encryption_key" "generated" {
-  name               = "generated-key"
+  name               = "generated-key-v${terraform_data.generated_key_version.input}"
   kind               = "Memory"
   keep_generated_key = true
-  lifecycle { create_before_destroy = true }
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.generated_key_version]
+  }
 }
 ```
 
@@ -427,24 +445,34 @@ resource "cicada_encryption_key" "generated" {
 Cicada refuses to delete an encryption key while anything active (filesystems, nodes, secrets, or their
 checkpoints) still references it, so a rotation must happen as: create new key → re-point every
 reference → delete old key. Terraform's default ordering deletes first and fails; setting
-`create_before_destroy` on the key resource produces the correct order:
+`create_before_destroy` on the key resource produces the correct order. A version held by a `terraform_data`
+resource then triggers the replacement through `replace_triggered_by`, so a rotation is a one-line change that a
+plain apply carries out, in CI as anywhere:
 
 ```hcl
+resource "terraform_data" "main_key_version" {
+  input = 2 # bumped from 1: the next apply rotates the key
+}
+
 resource "cicada_encryption_key" "main" {
-  name = "main-key-v2" # bump the name on rotation: names are unique and both keys briefly coexist
+  name = "main-key-v${terraform_data.main_key_version.input}" # names are unique and both keys briefly coexist
   kind = "Memory"
   key  = replace(replace(random_bytes.main.base64, "+", "-"), "/", "_") # see Memory keys
-  lifecycle { create_before_destroy = true }
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.main_key_version]
+  }
 }
 ```
 
-With that in place, rotating is one apply that replaces the key under a new `name`. A `name` change
-alone renames the key in place, so pair it with the replacement:
-`tofu apply -replace=cicada_encryption_key.main` works for every kind (a `Disk` key with an explicit `path`
-also needs a new one, since it loads an existing key file; without `path`, the new name names a new file), and
-on a key that sets `key`, a new `key` forces it too. A
-`Memory` key rotates its material that way, `tofu apply -replace=random_bytes.main`: the same material under a
-new key would rotate nothing. Swapping references to a new key resource works as well.
+The `random_bytes` holding a `Memory` key's material takes the same trigger (see Memory keys): the same
+material under a new key would rotate nothing. The name carries the version, so the old and new keys never share
+one; a `Disk` key with an explicit `path`, or a `Vault` key, needs the version in its `path` as well, since it
+loads what is already stored there (without `path`, a `Disk` key's new name names a new file). Adding the version
+to an existing key replaces it once, the new `terraform_data` counting as a change: apply the `terraform_data`
+resource alone first, then add `replace_triggered_by`. Without a version, `tofu apply
+-replace=cicada_encryption_key.main` rotates by hand after a `name` change (a `name` change alone renames the key
+in place). Swapping references to a new key resource works as well.
 Terraform creates the new key, updates every `encryption_key` reference (Cicada re-encrypts the data
 envelopes and the entity's checkpoints under the new key), then deletes the old key last. The replacement of
 an `app = true` key takes the app flag and moves the app secrets onto itself as it is created. A move failing

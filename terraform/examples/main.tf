@@ -20,22 +20,41 @@ provider "cicada" {}
 # without: Terraform does not keep a generated one), eg. from the random
 # provider, converted to base64url:
 #
+#   resource "terraform_data" "main_key_version" {
+#     input = 1 # bump to rotate the key, like the dev key below
+#   }
+#
 #   resource "random_bytes" "main" {
 #     length = 32
+#     # New material with each version.
+#     lifecycle {
+#       replace_triggered_by = [terraform_data.main_key_version]
+#     }
 #   }
 #
 #   resource "cicada_encryption_key" "main" {
-#     name = "tf-main-key"
+#     name = "tf-main-key-v${terraform_data.main_key_version.input}"
 #     kind = "Memory"
 #     key  = replace(replace(random_bytes.main.base64, "+", "-"), "/", "_")
-#     lifecycle { create_before_destroy = true }
+#     lifecycle {
+#       create_before_destroy = true
+#       replace_triggered_by  = [terraform_data.main_key_version]
+#     }
 #   }
 #
 # `tofu destroy` archives everything encrypted under the key, then the
 # key itself. The archived records keep referencing it: restore the key
 # before any of them, and purge them before purging the key.
+#
+# The key's version: bump it to rotate the key, and the next plain apply
+# replaces it. The name carries it, since names are unique and both keys
+# exist for a moment.
+resource "terraform_data" "dev_key_version" {
+  input = 1
+}
+
 resource "cicada_encryption_key" "dev" {
-  name = "tf-dev-key"
+  name = "tf-dev-key-v${terraform_data.dev_key_version.input}"
   kind = "Database"
   # The app key: users' TOTP secrets and login providers' client
   # secrets rest under it. Changing it needs a super-admin key.
@@ -43,7 +62,10 @@ resource "cicada_encryption_key" "dev" {
 
   # Required for key rotation: create the replacement key and re-point
   # all references before the old key is deleted.
-  lifecycle { create_before_destroy = true }
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.dev_key_version]
+  }
 }
 
 resource "cicada_filesystem" "app" {
@@ -187,11 +209,19 @@ resource "cicada_environment_env_file" "prod" {
 # creating a Vault / Barbican / Cicada provider verifies the credential
 # against the remote, which must be reachable from Cicada Core, and the
 # linked resources verify their location on it.
+# resource "terraform_data" "bootstrap_key_version" {
+#   input = 1 # bump to rotate the key
+# }
+#
 # resource "cicada_encryption_key" "bootstrap" {
-#   name = "tf-bootstrap"
+#   name = "tf-bootstrap-v${terraform_data.bootstrap_key_version.input}"
 #   kind = "Disk"
-#   path = "/var/lib/cicada/bootstrap.key" # needs a super-admin key
-#   lifecycle { create_before_destroy = true }
+#   # Needs a super-admin key. The version keeps each key's file its own.
+#   path = "/var/lib/cicada/bootstrap-v${terraform_data.bootstrap_key_version.input}.key"
+#   lifecycle {
+#     create_before_destroy = true
+#     replace_triggered_by  = [terraform_data.bootstrap_key_version]
+#   }
 # }
 
 # Vault (or OpenBao, identical API), logging in through AppRole:
@@ -242,12 +272,21 @@ resource "cicada_environment_env_file" "prod" {
 # An External key held in Vault: the KV v2 location holding the key,
 # loaded when a secret with a `key` field already exists there, written
 # otherwise. Fixed at creation and never read back; changing `path`
-# replaces the key. `provider_id` implies kind = "External".
+# replaces the key. `provider_id` implies kind = "External". The path
+# carries the version: a new key at the old location would load the old
+# one.
+# resource "terraform_data" "vault_key_version" {
+#   input = 1 # bump to rotate the key
+# }
+#
 # resource "cicada_encryption_key" "vault" {
-#   name        = "tf-vault-key"
+#   name        = "tf-vault-key-v${terraform_data.vault_key_version.input}"
 #   provider_id = cicada_provider.vault.id
-#   path        = "secret/cicada/master-key"
-#   lifecycle { create_before_destroy = true }
+#   path        = "secret/cicada/master-key-v${terraform_data.vault_key_version.input}"
+#   lifecycle {
+#     create_before_destroy = true
+#     replace_triggered_by  = [terraform_data.vault_key_version]
+#   }
 # }
 #
 # A secret mapping: the KV secret at `path` holds every name.
@@ -280,11 +319,18 @@ resource "cicada_environment_env_file" "prod" {
 #   # federation_protocol = "openid"                 # the default
 # }
 #
+# resource "terraform_data" "barbican_key_version" {
+#   input = 1 # bump to rotate the key
+# }
+#
 # resource "cicada_encryption_key" "barbican" {
-#   name        = "tf-barbican-key"
+#   name        = "tf-barbican-key-v${terraform_data.barbican_key_version.input}"
 #   provider_id = cicada_provider.barbican.id # nothing to name: no `path` / `key_id`
 #   # key = ... # optional: a pre-existing key is stored as is
-#   lifecycle { create_before_destroy = true }
+#   lifecycle {
+#     create_before_destroy = true
+#     replace_triggered_by  = [terraform_data.barbican_key_version]
+#   }
 # }
 #
 # resource "cicada_secret_mapping" "barbican_prod" {
@@ -323,14 +369,21 @@ resource "cicada_environment_env_file" "prod" {
 #   # certificate_path with certificate_key_path.
 # }
 #
+# resource "terraform_data" "ovh_key_version" {
+#   input = 1 # bump to rotate the key
+# }
+#
 # resource "cicada_encryption_key" "ovh" {
-#   name        = "tf-ovh-key"
+#   name        = "tf-ovh-key-v${terraform_data.ovh_key_version.input}"
 #   provider_id = cicada_provider.ovh.id
 #   # The service key (UUID) wrapping the master key: symmetric, with
 #   # wrapKey / unwrapKey enabled. No `path`, and no `key`: the key is
 #   # born inside the KMS (move existing data with rotation instead).
 #   key_id = var.okms_service_key_id
-#   lifecycle { create_before_destroy = true }
+#   lifecycle {
+#     create_before_destroy = true
+#     replace_triggered_by  = [terraform_data.ovh_key_version]
+#   }
 # }
 
 # Another Cicada Core serves all three: encryption keys wrapped under a
@@ -369,7 +422,8 @@ resource "cicada_environment_env_file" "prod" {
 # On the REMOTE Core, a key flagged for the WrapKey / UnwrapKey api
 # (super-admin key to change; any number of keys may hold it, and it
 # survives the archive; the users a policy grants it, or a group of its
-# name, may call the api naming it, so flag a dedicated key):
+# name, may call the api naming it, so flag a dedicated key). Never
+# rotated by replacement: what is wrapped under it only unwraps with it.
 # resource "cicada_encryption_key" "kek" {
 #   name = "tf-kek"
 #   kind = "Database"
@@ -379,12 +433,19 @@ resource "cicada_environment_env_file" "prod" {
 #
 # Then on THIS Core, an External key wrapped under the remote key named
 # by `key_id` (id or name; only the wrapped blob is stored, no `path`):
+# resource "terraform_data" "wrapped_key_version" {
+#   input = 1 # bump to rotate the key
+# }
+#
 # resource "cicada_encryption_key" "wrapped" {
-#   name        = "tf-wrapped-key"
+#   name        = "tf-wrapped-key-v${terraform_data.wrapped_key_version.input}"
 #   kind        = "External"
 #   provider_id = cicada_provider.upstream.id
 #   key_id      = "tf-kek"
-#   lifecycle { create_before_destroy = true }
+#   lifecycle {
+#     create_before_destroy = true
+#     replace_triggered_by  = [terraform_data.wrapped_key_version]
+#   }
 # }
 #
 # resource "cicada_secret_mapping" "upstream_prod" {

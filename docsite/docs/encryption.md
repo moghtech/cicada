@@ -52,16 +52,24 @@ skip_first_key_creation = false # CICADA_SKIP_FIRST_KEY_CREATION
 Cicada either generates the 32-byte key material or accepts existing material you supply. Core returns the material **once** in the creation response and stores it in its process memory only. Make sure to store it yourself in a password manager, KMS, or hardware token, since **it cannot be retrieved again**. After every Cicada restart, an admin has to **initialize the key** by providing the key material through the UI or an API call.
 
 ```hcl
+resource "terraform_data" "prod_key_version" {
+  input = 1 # bump to rotate the key, see Rotation
+}
+
 resource "cicada_encryption_key" "prod" {
-  name = "prod"
+  name = "prod-v${terraform_data.prod_key_version.input}"
   kind = "Memory"
   # Cicada generates the 32-byte key material.
   # Terraform keeps it in the state as generated_key.
   keep_generated_key = true
 
-  # Required for rotation: the replacement is created and every
-  # reference re-pointed before the old key is deleted.
-  lifecycle { create_before_destroy = true }
+  # Rotation: a new version replaces the key. The replacement is
+  # created and every reference re-pointed before the old key is
+  # deleted.
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.prod_key_version]
+  }
 }
 
 # Initialize the key with this after every Core restart:
@@ -91,17 +99,26 @@ key_directory = "/config/keys" # CICADA_KEY_DIRECTORY
 ```
 
 ```hcl
+resource "terraform_data" "bootstrap_key_version" {
+  input = 1 # bump to rotate the key, see Rotation
+}
+
 resource "cicada_encryption_key" "bootstrap" {
-  name = "bootstrap"
+  name = "bootstrap-v${terraform_data.bootstrap_key_version.input}"
   kind = "Disk"
   # Path is optional, it is inferred from the name: '<name>.ec'.
   # It is relative to the configured key_directory (/config/keys).
-  # This key is stored at /config/keys/bootstrap.ec.
-  path = "bootstrap.ec" # Defaults to '<name>.ec'
+  # This key is stored at /config/keys/bootstrap-v1.ec.
+  # An explicit path carries the version too: no two keys share a file.
+  path = "bootstrap-v${terraform_data.bootstrap_key_version.input}.ec"
 
-  # Required for rotation: the replacement is created and every
-  # reference re-pointed before the old key is deleted.
-  lifecycle { create_before_destroy = true }
+  # Rotation: a new version replaces the key. The replacement is
+  # created and every reference re-pointed before the old key is
+  # deleted.
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.bootstrap_key_version]
+  }
 }
 ```
 
@@ -162,21 +179,28 @@ The remote Cicada's address and credential are set up once as a [Cicada provider
 
 ```hcl
 # On the REMOTE Core: a dedicated key flagged for the WrapKey / UnwrapKey api.
+# Never rotated by replacement: what is wrapped under it only unwraps with it.
 resource "cicada_encryption_key" "kek" {
   name = "kek"
   kind = "Disk"
-  kms  = true  # Must be set to enable the KMS API
-  lifecycle { create_before_destroy = true }
+  kms  = true # Must be set to enable the KMS API
 }
 
 # On LOCAL Core: wrap External keys under the remote key named by key_id,
 # through a Cicada provider connected as one of the remote's users.
+resource "terraform_data" "wrapped_key_version" {
+  input = 1 # bump to rotate the key, see Rotation
+}
+
 resource "cicada_encryption_key" "wrapped" {
-  name        = "prod"
+  name        = "prod-v${terraform_data.wrapped_key_version.input}"
   kind        = "External"
   provider_id = cicada_provider.upstream.id # see Providers
   key_id      = "kek"                       # the remote key by id or name
-  lifecycle { create_before_destroy = true }
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.wrapped_key_version]
+  }
 }
 ```
 
@@ -205,14 +229,21 @@ The provider's address, namespace, KV mount and credential are set up once as a 
 #### Terraform example
 
 ```hcl
+resource "terraform_data" "vault_key_version" {
+  input = 1 # bump to rotate the key, see Rotation
+}
+
 resource "cicada_encryption_key" "vault" {
-  name        = "prod"
+  name        = "prod-v${terraform_data.vault_key_version.input}"
   provider_id = cicada_provider.vault.id
   # The KV v2 location holding the key: loaded when a secret with a
-  # `key` field already exists there, or created otherwise.
-  # Changing `path` replaces the key.
-  path = "secret/cicada/master-key"
-  lifecycle { create_before_destroy = true }
+  # `key` field already exists there, or created otherwise. It carries
+  # the version too, or the new key would load the old one.
+  path = "secret/cicada/master-key-v${terraform_data.vault_key_version.input}"
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.vault_key_version]
+  }
 }
 ```
 
@@ -234,10 +265,17 @@ External keys on a Barbican provider store the master key as a secret in an [Ope
 The provider is set up once under [OpenStack Key Manager (Barbican)](./providers.md#openstack-key-manager-barbican). The key needs no settings beyond it.
 
 ```hcl
+resource "terraform_data" "barbican_key_version" {
+  input = 1 # bump to rotate the key, see Rotation
+}
+
 resource "cicada_encryption_key" "barbican" {
-  name        = "prod"
+  name        = "prod-v${terraform_data.barbican_key_version.input}"
   provider_id = cicada_provider.barbican.id # see Providers; no key settings beyond the provider
-  lifecycle { create_before_destroy = true }
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.barbican_key_version]
+  }
 }
 ```
 
@@ -266,12 +304,19 @@ The provider's endpoint, KMS domain and credential are set up once under [OVH KM
 
 ```hcl
 # Create an encryption key using an OvhKms provider
+resource "terraform_data" "ovh_key_version" {
+  input = 1 # bump to rotate the key, see Rotation
+}
+
 resource "cicada_encryption_key" "ovh" {
-  name               = "prod"
+  name               = "prod-v${terraform_data.ovh_key_version.input}"
   provider_id        = cicada_provider.ovh.id                 # see Providers
   key_id             = "7c6b5a49-3827-4605-b4e3-d2c1b0a99887" # the service key wrapping the master key
   keep_generated_key = true                                   # keep the disaster-recovery copy in the state as generated_key (sensitive)
-  lifecycle { create_before_destroy = true }
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.ovh_key_version]
+  }
 }
 ```
 
@@ -288,10 +333,11 @@ Deleting or deactivating the service key in the OVHcloud KMS makes the wrapped m
 This is the other side of a [Cicada key](#cicada-keys). Any Cicada instance serves as a KMS for encryption keys holding the **`kms` flag**. Any number of keys can hold the flag.
 
 ```hcl
+# Never rotated by replacement: what is wrapped under it only unwraps with it.
 resource "cicada_encryption_key" "kek" {
   name = "kek"
   kind = "Disk"
-  kms  = true  # Must be set to enable the KMS API
+  kms  = true # Must be set to enable the KMS API
   lifecycle { create_before_destroy = true }
 }
 ```
@@ -347,11 +393,18 @@ Dedicate specific keys to use with the KMS API. Serving other Cicadas from a key
 **App secrets** are the client secrets of [stored login providers](./setup/authentication.mdx#stored-on-the-database), users' TOTP two-factor secrets, and the Mogh supporter key. They are stored on the database with envelope encryption, just like files and secrets. Rather than manage each of these resources encryption key individually, they all use the encryption key with the [_App Key_ flag](#key-flags).
 
 ```hcl
+resource "terraform_data" "app_key_version" {
+  input = 1 # bump to rotate the key, see Rotation
+}
+
 resource "cicada_encryption_key" "app" {
-  name = "app"
+  name = "app-v${terraform_data.app_key_version.input}"
   kind = "Disk"
-  app  = true # Set as the app key
-  lifecycle { create_before_destroy = true }
+  app  = true # Set as the app key. A replacement takes the flag along.
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.app_key_version]
+  }
 }
 ```
 
@@ -386,7 +439,7 @@ curl -X POST https://cicada.example.com/write/RotateEncryptionKey \
 
 In [Terraform](./ecosystem/terraform.md), `lifecycle { create_before_destroy = true }` on every `cicada_encryption_key` makes a replacement create the new key, re-point every `encryption_key` reference and delete the old key last.
 
-A version number in the configuration can trigger that replacement, so a plain `tofu apply` rotates the key, in CI as anywhere. The built-in `terraform_data` resource holds the version, and the key's `replace_triggered_by` replaces the key when it changes. The key's name carries the version too. Both keys exist for a moment, and key names are unique.
+A version number in the configuration can trigger that replacement. The built-in `terraform_data` resource holds the version, and the key's `replace_triggered_by` replaces the key when it changes. The key's `name` (and in some cases `path`) must carry the version too, since both keys exist while the rotation is happening, and key names have to be unique.
 
 ```hcl title="Before"
 resource "terraform_data" "main_key_version" {
@@ -394,7 +447,8 @@ resource "terraform_data" "main_key_version" {
 }
 
 resource "cicada_encryption_key" "main" {
-  name = "main-v${terraform_data.main_key_version.input}" # also names its key file: main-v1.ec
+  # The path follows the name, main-v1.ec, main-v2.ec, and so on
+  name = "main-v${terraform_data.main_key_version.input}"
   kind = "Disk"
   lifecycle {
     create_before_destroy = true
@@ -404,6 +458,8 @@ resource "cicada_encryption_key" "main" {
 
 resource "cicada_environment" "prod" {
   name           = "prod"
+  # Environments and Filesystems using the key
+  # keep the same reference 'cicada_encryption_key.main.id'
   encryption_key = cicada_encryption_key.main.id
 }
 
@@ -427,25 +483,54 @@ The next `tofu apply` runs in three steps.
 2. It updates `prod` and `app` to the new key. Cicada rotates their secrets, files and checkpoints onto `main-v2`.
 3. It deletes `main-v1` last, which moves it to the Archive.
 
-The delete of `main-v1` is refused while anything else still uses it, such as resources outside the configuration. Move those with a bulk move, then apply again.
+The delete of `main-v1` is refused while anything else still uses it, such as resources outside the configuration. Move those with a [bulk move](#rotation), then apply again.
 
 <details>
-<summary>Adopting the version on an existing key, keys with fixed material, and one-off rotations</summary>
+<summary>Add versioning to an existing key</summary>
 
-- **Adding the version to an existing key replaces it once.** Terraform counts the new `terraform_data` resource as a change. To avoid it, apply the `terraform_data` resource alone first, then add `replace_triggered_by` in a second apply.
-- **Some keys load what is already stored at their location.** A Disk key with an explicit `path`, and a Vault key, adopt the key found there. Put the version in their `path` as well, or the new key gets the old material.
-- **A key setting `key` needs new material each version.** Give its `random_bytes` the same trigger.
+To add versioning to an existing key, first apply the `terraform_data` resource and the new versioned name, then add `replace_triggered_by` in a second apply.
 
-```hcl
-resource "random_bytes" "main" {
-  length = 32
+```hcl title="Before"
+resource "cicada_encryption_key" "main" {
+  name = "main"
+  kind = "Disk"
+  lifecycle { create_before_destroy = true }
+}
+```
+
+The first apply adds the version and renames the key. A rename changes the key in place, and a Disk key keeps the same key file, `main.ec`.
+
+```hcl title="First apply"
+resource "terraform_data" "main_key_version" {
+  input = 1 # bump to rotate the key
+}
+
+resource "cicada_encryption_key" "main" {
+  name = "main-v${terraform_data.main_key_version.input}" # renamed in place to main-v1
+  kind = "Disk"
+  lifecycle { create_before_destroy = true }
+}
+```
+
+The second apply adds the trigger. Its plan shows no changes.
+
+```hcl title="Second apply"
+resource "terraform_data" "main_key_version" {
+  input = 1 # bump to rotate the key
+}
+
+resource "cicada_encryption_key" "main" {
+  name = "main-v${terraform_data.main_key_version.input}"
+  kind = "Disk"
   lifecycle {
-    replace_triggered_by = [terraform_data.main_key_version]
+    create_before_destroy = true
+    # Add this after the terraform_data / key rename is applied
+    replace_triggered_by  = [terraform_data.main_key_version]
   }
 }
 ```
 
-- **A one-off rotation** works without the version: change the key's name, then run `tofu apply -replace=cicada_encryption_key.main`. A name change alone only renames the key.
+From then on, bumping the version rotates the key as above. The first rotation creates `main-v2`, with its own key file `main-v2.ec`.
 
 </details>
 

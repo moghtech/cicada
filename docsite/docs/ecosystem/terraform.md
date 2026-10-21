@@ -371,18 +371,29 @@ resource "cicada_device" "manual" {
 `cicada_encryption_key` manages a key of any kind, with `External` implied when `provider_id` is set. Core refuses to delete a key still referenced by active data, so always set `create_before_destroy`. A replacement then creates the new key, re-points every reference, and deletes the old one.
 
 ```hcl
+resource "terraform_data" "main_key_version" {
+  input = 1 # bump to rotate the key: the next plain apply replaces it
+}
+
 resource "random_bytes" "main" {
   length = 32
+  # New material with each version: the same material under a new key rotates nothing
+  lifecycle {
+    replace_triggered_by = [terraform_data.main_key_version]
+  }
 }
 
 resource "cicada_encryption_key" "main" {
-  name    = "main-v2" # bump the name on rotation: names are unique and both keys briefly coexist
-  kind    = "Memory"
+  name = "main-v${terraform_data.main_key_version.input}" # names are unique, and both keys briefly coexist
+  kind = "Memory"
   # The material, required for a Memory key: base64url, the alphabet Cicada takes
   key     = replace(replace(random_bytes.main.base64, "+", "-"), "/", "_")
   default = true
-  app     = true      # the app key; setting or changing it needs a super admin key
-  lifecycle { create_before_destroy = true }
+  app     = true # the app key; setting or changing it needs a super admin key
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.main_key_version]
+  }
 }
 ```
 
@@ -395,7 +406,7 @@ resource "cicada_encryption_key" "main" {
 - Updates in place: `name`, `default`, `app`, `kms`, `cipher` (`XChaCha20Poly1305` or `Aes256Gcm`, see [Ciphers](../encryption.md#ciphers)), a `Disk` key's `path` (with a super admin key, like every file on the Core host) and an `External` key's `provider_id`. `kind`, `key`, `key_id` and an `External` key's `path` force a replacement.
 - A `cipher` change re-encrypts everything under the key, see [Ciphers](../encryption.md#ciphers). Every update sends `cipher`, and Cicada only re-encrypts when it changes. A re-encryption failing part way fails the apply, with the new cipher saved. The computed `unconverted_items` then counts the items left on another cipher, and the next plan sends the cipher again to finish.
 - A [`Memory` key](../encryption.md#memory-keys) is created with its material as `key`, or with `keep_generated_key = true`, which keeps the material Core generates in the state as `generated_key`. With neither it is refused at plan time: Core would otherwise generate the material and return it only in the create response, which Terraform keeps only when asked, so the next Core restart would lose the data. Either way the material stays in the state (sensitive). It is what Initialize takes after every restart (`tofu output` a sensitive output of `key` or `generated_key`). `key` is checked at plan time: 32 bytes, base64url, padded or not.
-- Rotate with `tofu apply -replace=cicada_encryption_key.main`. A `name` change alone only renames. For rotations a plain `tofu apply` runs (in CI), a version in `terraform_data` can trigger the replacement through `replace_triggered_by`, see [Rotation](../encryption.md#rotation). Terraform creates the new key, updates every `encryption_key` reference (Core re-encrypts the data envelopes and checkpoints under it), then deletes the old key last. A `Disk` key also needs a new `path`, since it loads an existing key file. On a key that sets `key`, a new `key` forces the replacement too. Rotate a `Memory` key's material with `tofu apply -replace=random_bytes.main`, since the same material under a new key rotates nothing.
+- Rotate by bumping the version in `terraform_data.main_key_version`. Its `replace_triggered_by` makes a plain `tofu apply` replace the key, in CI as anywhere (see [Rotation](../encryption.md#rotation)). Terraform creates the new key, updates every `encryption_key` reference (Core re-encrypts the data envelopes and checkpoints under it), then deletes the old key last. The name carries the version, since names are unique and both keys briefly coexist. A `Disk` key with an explicit `path` and a `Vault` key carry it in their `path` too, since they load what is already stored there. A `Memory` key's `random_bytes` takes the same trigger, since the same material under a new key rotates nothing. Without a version, `tofu apply -replace=cicada_encryption_key.main` rotates by hand after a name change. A `name` change alone only renames.
 - `app` and `kms` are sent only when they change, so other edits of the key work with an admin key. Set `app` on at most one managed key, since each apply would otherwise take the flag off the other.
 - A new install already has the **Local** [first key](../encryption.md#the-first-key), holding `default` and `app`, outside your state. Import it (`tofu import cicada_encryption_key.local <id>`) to manage it, leave it alone, or give it another name in the UI before creating a managed key named `Local`. That name is otherwise refused as a duplicate (`409`). A managed key with `default = true` or `app = true` takes the flag off it. To run an install with only managed keys from the start, set `CICADA_SKIP_FIRST_KEY_CREATION=true` on Core before its first start.
 
@@ -444,11 +455,20 @@ resource "cicada_secret_mapping" "vault_prod" {
   path        = "secret/cicada"
 }
 
+resource "terraform_data" "vault_key_version" {
+  input = 1 # bump to rotate the key
+}
+
 resource "cicada_encryption_key" "vault" {
-  name        = "vault-key"
-  provider_id = cicada_provider.vault.id   # implies kind = "External"
-  path        = "secret/cicada/master-key" # the KV v2 location; fixed at creation
-  lifecycle { create_before_destroy = true }
+  name        = "vault-key-v${terraform_data.vault_key_version.input}"
+  provider_id = cicada_provider.vault.id # implies kind = "External"
+  # The KV v2 location, fixed at creation. It carries the version too: a new
+  # key at the old location would load the old one.
+  path = "secret/cicada/master-key-v${terraform_data.vault_key_version.input}"
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.vault_key_version]
+  }
 }
 
 resource "cicada_provider" "github" {
@@ -502,11 +522,18 @@ resource "cicada_secret_mapping" "barbican_prod" {
   path        = "app-prod-env" # in Path mode a name prefix instead ("app/prod/"), each name its own secret
 }
 
+resource "terraform_data" "barbican_key_version" {
+  input = 1 # bump to rotate the key
+}
+
 # Barbican as the KMS: the master key is stored as a Key Manager secret under the key's name
 resource "cicada_encryption_key" "barbican" {
-  name        = "barbican-key"
+  name        = "barbican-key-v${terraform_data.barbican_key_version.input}"
   provider_id = cicada_provider.barbican.id # nothing to name: no `path` or `key_id`; `key` is optional
-  lifecycle { create_before_destroy = true }
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.barbican_key_version]
+  }
 }
 
 # OVH KMS: the master key is generated inside the KMS and stored wrapped by a service key
@@ -519,11 +546,18 @@ resource "cicada_provider" "ovh" {
   encryption_key = cicada_encryption_key.main.id
 }
 
+resource "terraform_data" "ovh_key_version" {
+  input = 1 # bump to rotate the key
+}
+
 resource "cicada_encryption_key" "ovh" {
-  name        = "ovh-key"
+  name        = "ovh-key-v${terraform_data.ovh_key_version.input}"
   provider_id = cicada_provider.ovh.id
   key_id      = var.okms_service_key_id # the service key wrapping the master key; no `path`, and no `key`
-  lifecycle { create_before_destroy = true }
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.ovh_key_version]
+  }
 }
 
 # Cicada: another Core as the source of secrets and filesystems, and as the KMS, reached as one of its users
@@ -552,11 +586,18 @@ resource "cicada_filesystem" "mirror" {
   # source_environments = ["env_01m0..."] # rendered contents: the remote fills the secrets in
 }
 
+resource "terraform_data" "wrapped_key_version" {
+  input = 1 # bump to rotate the key
+}
+
 resource "cicada_encryption_key" "wrapped" {
-  name        = "wrapped-key"
+  name        = "wrapped-key-v${terraform_data.wrapped_key_version.input}"
   provider_id = cicada_provider.upstream.id
   key_id      = "enckey_01m0..." # the remote key holding the kms flag, by id (preferred) or name; no `path`
-  lifecycle { create_before_destroy = true }
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.wrapped_key_version]
+  }
 }
 ```
 
