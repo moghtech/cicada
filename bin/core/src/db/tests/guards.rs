@@ -18,8 +18,8 @@ pub(super) async fn resolver_guards_suite() {
       },
       write::{
         BatchDeleteSecrets, BatchDeleteUsers, DeleteDevice,
-        DeleteUser, UpdateDevice, UpdateFilesystem, UpdateNode,
-        UpdateSecretData, UpdateUser,
+        DeleteUser, EndUserSessions, UpdateDevice, UpdateFilesystem,
+        UpdateNode, UpdateSecretData, UpdateUser,
       },
       ws::CoreWsFrame,
     },
@@ -276,20 +276,149 @@ pub(super) async fn resolver_guards_suite() {
     .unwrap();
   assert!(!demoted.admin);
 
+  // ==== users: admins manage the users without admin ====
+
+  // Another admin is a super admin's to manage, like a super admin:
+  // a plain admin's edit of one (disabling, renaming, regrouping,
+  // whitelisting), delete, or end of its sessions is FORBIDDEN,
+  // and a batch delete drops it. The super admin does all of it.
+  let peer_record = query::user::create_user(CreateUser {
+    username: String::from("guard-peer-admin"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(true),
+    super_admin: None,
+    cidr_whitelist: None,
+  })
+  .await
+  .unwrap();
+  let peer_id = peer_record.id.clone();
+  let edit =
+    |enabled: Option<bool>,
+     username: Option<&str>,
+     groups: Option<Vec<String>>,
+     cidr_whitelist: Option<Vec<String>>| UpdateUser {
+      id: peer_id.clone(),
+      username: username.map(String::from),
+      enabled,
+      groups,
+      admin: None,
+      super_admin: None,
+      cidr_whitelist,
+    };
+  for (body, what) in [
+    (edit(Some(false), None, None, None), "disabling"),
+    (
+      edit(None, Some("guard-peer-renamed"), None, None),
+      "renaming",
+    ),
+    (
+      edit(None, None, Some(vec![String::from("guard-group")]), None),
+      "regrouping",
+    ),
+    (
+      edit(None, None, None, Some(vec![String::from("10.0.0.0/8")])),
+      "whitelisting",
+    ),
+  ] {
+    let err = body.resolve(&wargs(&admin)).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "{what}");
+    assert!(
+      format!("{:#}", err.error)
+        .contains("Only a super admin can update another admin"),
+      "{what}: {:#}",
+      err.error
+    );
+  }
+  let err = DeleteUser {
+    id: peer_id.clone(),
+  }
+  .resolve(&wargs(&admin))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert!(
+    format!("{:#}", err.error)
+      .contains("Only a super admin can delete an admin"),
+    "{:#}",
+    err.error
+  );
+  let err = EndUserSessions {
+    id: Some(peer_id.clone()),
+  }
+  .resolve(&wargs(&admin))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // A plain admin's batch drops the admin and deletes the user
+  // without admin.
+  let batch_plain = query::user::create_user(CreateUser {
+    username: String::from("guard-batch-plain"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: None,
+    super_admin: None,
+    cidr_whitelist: None,
+  })
+  .await
+  .unwrap();
+  let deleted = BatchDeleteUsers {
+    ids: vec![peer_id.clone(), batch_plain.id.clone()],
+  }
+  .resolve(&wargs(&admin))
+  .await
+  .unwrap();
+  assert_eq!(
+    deleted
+      .iter()
+      .map(|user| user.id.0.as_str())
+      .collect::<Vec<_>>(),
+    [batch_plain.id.0.as_str()]
+  );
+  let stored = query::user::get_user(&peer_id.0).await.unwrap();
+  assert!(stored.enabled && stored.admin);
+  assert_eq!(stored.username, "guard-peer-admin");
+  assert!(stored.groups.is_empty());
+  assert!(stored.cidr_whitelist.is_empty());
+  // The super admin manages the admin.
+  let disabled = edit(Some(false), None, None, None)
+    .resolve(&wargs(&super_admin))
+    .await
+    .unwrap();
+  assert!(!disabled.enabled);
+  EndUserSessions {
+    id: Some(peer_id.clone()),
+  }
+  .resolve(&wargs(&super_admin))
+  .await
+  .unwrap();
+  DeleteUser {
+    id: peer_id.clone(),
+  }
+  .resolve(&wargs(&super_admin))
+  .await
+  .unwrap();
+
   // ==== users: the target rules hold under the guard's lock ====
 
   // Who may edit or delete whom is decided again on the target's
   // row as the write locks it, under the guard's lock: a target
-  // promoted to super admin while a plain admin's write waits for
-  // the lock is refused (403), or spared by a batch, like one
-  // promoted before the write, rather than edited on the strength
-  // of the read before it.
+  // promoted to admin (or super admin) while a plain admin's write
+  // waits for the lock is refused (403), or spared by a batch,
+  // like one promoted before the write, rather than edited on the
+  // strength of the read before it.
 
   /// Holds the guard's lock (as a concurrent guarded write would),
   /// waits until `write` queues behind it, then promotes `target`
-  /// to super admin and lets the write go.
+  /// to admin (and to super admin with `super_admin`) and lets the
+  /// write go.
   async fn promoted_meanwhile<T>(
     target: &UserId,
+    super_admin: bool,
     write: impl std::future::Future<Output = T>,
   ) -> T {
     let pool = crate::db::pool();
@@ -321,10 +450,11 @@ pub(super) async fn resolver_guards_suite() {
           .await;
       }
       sqlx::query(
-        "UPDATE users SET admin = TRUE, super_admin = TRUE
+        "UPDATE users SET admin = TRUE, super_admin = $2
          WHERE id = $1",
       )
       .bind(target)
+      .bind(super_admin)
       .execute(&mut *tx)
       .await
       .unwrap();
@@ -349,6 +479,7 @@ pub(super) async fn resolver_guards_suite() {
   let raced_update = raced("guard-raced-update").await;
   let err = promoted_meanwhile(
     &raced_update.id,
+    false,
     UpdateUser {
       id: raced_update.id.clone(),
       username: None,
@@ -372,6 +503,7 @@ pub(super) async fn resolver_guards_suite() {
   let raced_delete = raced("guard-raced-delete").await;
   let err = promoted_meanwhile(
     &raced_delete.id,
+    true,
     DeleteUser {
       id: raced_delete.id.clone(),
     }
@@ -384,6 +516,7 @@ pub(super) async fn resolver_guards_suite() {
   let raced_batch = raced("guard-raced-batch").await;
   let deleted = promoted_meanwhile(
     &raced_batch.id,
+    false,
     BatchDeleteUsers {
       ids: vec![raced_batch.id.clone()],
     }

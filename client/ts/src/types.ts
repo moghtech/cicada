@@ -2936,10 +2936,10 @@ export interface AddDevicePublicKey {
 /**
  * Batch delete api keys. Response: [BatchDeleteApiKeysResponse].
  * 
- * Api keys are deleted by their owner or by an admin (a super
- * admin's included: removal never grants anything). Ids the
- * caller may not manage are dropped from the batch rather than
- * failing it, so the response holds only the keys deleted.
+ * Api keys are deleted by their owner, by an admin when the owner
+ * is not an admin, and by a super admin. Ids the caller may not
+ * manage are dropped from the batch rather than failing it, so the
+ * response holds only the keys deleted.
  */
 export interface BatchDeleteApiKeys {
 	/** The api key IDs */
@@ -3104,12 +3104,12 @@ export interface BatchDeleteSecrets {
  * Batch delete signing keys. Response:
  * [BatchDeleteSigningKeysResponse].
  * 
- * Signing keys are deleted by their owner or by an admin (a super
- * admin's included: removal never grants anything). Ids the
- * caller may not manage are dropped from the batch rather than
- * failing it, so the response holds only the keys deleted. The
- * owner can also delete a key by its public key with the auth
- * api's `DeleteSigningKey`.
+ * Signing keys are deleted by their owner, by an admin when the
+ * owner is not an admin, and by a super admin. Ids the caller may
+ * not manage are dropped from the batch rather than failing it, so
+ * the response holds only the keys deleted. The owner can also
+ * delete a key by its public key with the auth api's
+ * `DeleteSigningKey`.
  */
 export interface BatchDeleteSigningKeys {
 	/** The signing key IDs */
@@ -3119,6 +3119,8 @@ export interface BatchDeleteSigningKeys {
 /**
  * Batch delete users. Response: [BatchDeleteUsersResponse].
  * 
+ * The admins in a batch, super admins included, are dropped from
+ * it unless the caller is a super admin, and so is the caller.
  * A batch containing the last enabled super admin is refused
  * whole (409 Conflict), nothing in it is deleted.
  */
@@ -4228,7 +4230,7 @@ export interface CreateUser {
 	/**
 	 * User can grant and revoke other users' `admin` and
 	 * `super_admin` flags, and is the only kind of user who can
-	 * edit or delete a super admin.
+	 * edit or delete another admin.
 	 * Only a super admin can create a user with this set.
 	 */
 	super_admin?: boolean;
@@ -4448,6 +4450,8 @@ export interface DeleteSecretMapping {
 /**
  * Delete a user. Response: [DeleteUserResponse].
  * 
+ * Admins delete the users without admin. Deleting an admin, a
+ * super admin included, requires super admin (403 otherwise).
  * Deleting the last enabled super admin is refused (409
  * Conflict).
  */
@@ -4494,8 +4498,8 @@ export interface EncryptedData {
  * to stop them).
  * 
  * Any user ends their own sessions. Ending another user's is admin
- * only, and a super admin's takes a super admin. Response:
- * [EndUserSessionsResponse].
+ * only, and another admin's, a super admin's included, takes a
+ * super admin. Response: [EndUserSessionsResponse].
  */
 export interface EndUserSessions {
 	/** The user ID. None for the calling user. */
@@ -7258,11 +7262,10 @@ export interface UnwrapKeyResponse {
 /**
  * Update an api key. Response: [UpdateApiKeyResponse].
  * 
- * The caller must own the api key, or be an admin. A non-admin
- * updating another user's key is refused (403 Forbidden). A
- * super admin's key is a super admin's to update (it can manage
- * login providers and trusted issuers): another admin may only
- * disable it (`enabled: false` alone) or delete it, 403 otherwise.
+ * The api key is managed by its owner, by an admin when the owner
+ * is not an admin, and by a super admin. Anyone else is refused
+ * (403 Forbidden). That includes an admin on another admin's key,
+ * even to disable it.
  * 
  * Enabling the key again, or letting a network into its whitelist
  * the stored one does not, needs, from a session, a login within
@@ -8349,12 +8352,11 @@ export interface UpdateSecretMapping {
 /**
  * Update a signing key. Response: [UpdateSigningKeyResponse].
  * 
- * The caller must own the signing key, or be an admin. A
- * non-admin updating another user's key is refused (403
- * Forbidden). A super admin's key is a super admin's to update
- * (it can manage login providers and trusted issuers): another
- * admin may only disable it (`enabled: false` alone) or delete it,
- * 403 otherwise. The public key can't change: create another key.
+ * The signing key is managed by its owner, by an admin when the
+ * owner is not an admin, and by a super admin. Anyone else is
+ * refused (403 Forbidden). That includes an admin on another
+ * admin's key, even to disable it. The public key can't change:
+ * create another key.
  * 
  * Enabling the key again, or letting a network into its whitelist
  * the stored one does not, needs, from a session, a login within
@@ -8389,7 +8391,9 @@ export interface UpdateSigningKey {
  * Requires admin. Users cannot disable themselves or change their
  * own `admin` / `super_admin` flags (those fields are ignored on
  * a self update); changing them on another user requires super
- * admin (403 otherwise).
+ * admin (403 otherwise). Admins manage the users without admin:
+ * any update of another admin, a super admin included, requires
+ * super admin (403 otherwise), disabling included.
  * 
  * Enabling a user, granting admin or super admin, or letting a
  * network into the whitelist the stored one does not (the caller's
@@ -8429,8 +8433,8 @@ export interface UpdateUser {
 	/**
 	 * User can grant and revoke other users' `admin` and
 	 * `super_admin` flags, and is the only kind of user who can
-	 * edit or delete a super admin (any update of a super admin by
-	 * a plain admin is refused, disabling included).
+	 * edit or delete another admin (any update of an admin by a
+	 * plain admin is refused, disabling included).
 	 * Only a super admin can change this on another user.
 	 * The last enabled admin holding it cannot be demoted or
 	 * disabled (409 Conflict).

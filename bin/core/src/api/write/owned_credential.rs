@@ -22,20 +22,21 @@ use crate::{
   },
 };
 
-/// Api keys and signing keys are managed by the user who owns them
-/// or by an admin. The user's profile page has to be able to
-/// rename, disable, restrict and delete the keys a user minted for
-/// themselves, while admins can manage every key on the instance.
+/// Api keys and signing keys are managed by the user who owns them,
+/// by an admin when the owner is not an admin, and by a super
+/// admin. The user's profile page has to be able to rename,
+/// disable, restrict and delete the keys a user minted for
+/// themselves, and admins manage the keys of the users without
+/// admin.
 ///
-/// Except a super admin's keys: they are what manages the login
-/// providers and trusted issuers over `/auth/manage` (Terraform),
-/// so only a super admin may change one, like any edit of a super
-/// admin is a super admin's (UpdateUser). A plain admin may still
-/// `revoke` one (disable or delete it): taking a credential away
-/// never grants anything.
+/// Another admin's keys are a super admin's, disabling and deleting
+/// included: one admin does not manage another admin's credentials,
+/// like the admin flag itself is a super admin's (UpdateUser). A
+/// super admin's keys also manage the login providers and trusted
+/// issuers over `/auth/manage` (Terraform).
 ///
-/// A key the caller does not own is FORBIDDEN whether it exists or
-/// not. A 404 would tell a user which of another user's key ids
+/// A key the caller may not manage is FORBIDDEN whether it exists
+/// or not. A 404 would tell a user which of another user's key ids
 /// are real. Devices and onboarding keys are not users at all
 /// ([Client::as_user] refuses them first).
 pub(crate) async fn ensure_owned_credential_permission<
@@ -43,11 +44,10 @@ pub(crate) async fn ensure_owned_credential_permission<
 >(
   client: &Client,
   id: &Id,
-  revoke: bool,
 ) -> mogh_error::Result<()> {
   client.as_user()?;
   let owner = find_owner_role(id).await?;
-  owned_credential_rule::<Id>(client, owner.as_ref(), revoke)
+  owned_credential_rule::<Id>(client, owner.as_ref())
 }
 
 /// The ids of a batch delete (a revoke) the caller may manage, in
@@ -69,7 +69,7 @@ pub(crate) async fn permitted_owned_credentials<
   let mut permitted = Vec::with_capacity(ids.len());
   for id in ids {
     let owner = owners.get(&id_uuid(&id)?);
-    match owned_credential_rule::<Id>(client, owner, true) {
+    match owned_credential_rule::<Id>(client, owner) {
       Ok(()) => permitted.push(id),
       Err(e) if e.status == StatusCode::FORBIDDEN => {}
       Err(e) => return Err(e),
@@ -79,29 +79,24 @@ pub(crate) async fn permitted_owned_credentials<
 }
 
 /// [ensure_owned_credential_permission]'s rule on the credential's
-/// owner and whether the owner is a super admin (None: no such
+/// owner and whether the owner is an admin (None: no such
 /// credential).
 fn owned_credential_rule<Id: OwnedCredentialId>(
   client: &Client,
   owner: Option<&(UserId, bool)>,
-  revoke: bool,
 ) -> mogh_error::Result<()> {
   let user = client.as_user()?;
   match owner {
     Some((owner, _)) if owner.0 == user.id.0 => Ok(()),
-    Some((_, true))
-      if user.admin && !client.is_super_admin_user() && !revoke =>
-    {
-      Err(
-        anyhow!(
-          "Only a super admin can update a super admin's {}: it \
-          can manage login providers and trusted issuers. Disabling \
-          or deleting it stays any admin's",
-          Id::LABEL
-        )
-        .status_code(StatusCode::FORBIDDEN),
+    _ if client.is_super_admin_user() => Ok(()),
+    Some((_, true)) if user.admin => Err(
+      anyhow!(
+        "Only a super admin can manage another admin's {}. Admins \
+        manage their own keys and those of users without admin",
+        Id::LABEL
       )
-    }
+      .status_code(StatusCode::FORBIDDEN),
+    ),
     _ if user.admin => Ok(()),
     _ => Err(
       anyhow!("This {} belongs to another user", Id::LABEL)
@@ -123,15 +118,9 @@ pub(crate) async fn check_owned_credential_update<
   client: &Client,
   id: &Id,
   name: Option<&str>,
-  enabled: Option<bool>,
   cidr_whitelist: &mut Option<Vec<String>>,
 ) -> mogh_error::Result<()> {
-  // Only disabling revokes: a name or whitelist change alongside
-  // it is an update like any other.
-  let revoke = enabled == Some(false)
-    && name.is_none()
-    && cidr_whitelist.is_none();
-  ensure_owned_credential_permission(client, id, revoke).await?;
+  ensure_owned_credential_permission(client, id).await?;
   if let Some(name) = name {
     CicadaAuthImpl.validate_api_key_name(name)?;
   }

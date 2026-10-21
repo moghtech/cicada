@@ -24,12 +24,11 @@ pub fn update_signing_key() {}
 
 /// Update a signing key. Response: [UpdateSigningKeyResponse].
 ///
-/// The caller must own the signing key, or be an admin. A
-/// non-admin updating another user's key is refused (403
-/// Forbidden). A super admin's key is a super admin's to update
-/// (it can manage login providers and trusted issuers): another
-/// admin may only disable it (`enabled: false` alone) or delete it,
-/// 403 otherwise. The public key can't change: create another key.
+/// The signing key is managed by its owner, by an admin when the
+/// owner is not an admin, and by a super admin. Anyone else is
+/// refused (403 Forbidden). That includes an admin on another
+/// admin's key, even to disable it. The public key can't change:
+/// create another key.
 ///
 /// Enabling the key again, or letting a network into its whitelist
 /// the stored one does not, needs, from a session, a login within
@@ -84,12 +83,12 @@ pub fn batch_delete_signing_keys() {}
 /// Batch delete signing keys. Response:
 /// [BatchDeleteSigningKeysResponse].
 ///
-/// Signing keys are deleted by their owner or by an admin (a super
-/// admin's included: removal never grants anything). Ids the
-/// caller may not manage are dropped from the batch rather than
-/// failing it, so the response holds only the keys deleted. The
-/// owner can also delete a key by its public key with the auth
-/// api's `DeleteSigningKey`.
+/// Signing keys are deleted by their owner, by an admin when the
+/// owner is not an admin, and by a super admin. Ids the caller may
+/// not manage are dropped from the batch rather than failing it, so
+/// the response holds only the keys deleted. The owner can also
+/// delete a key by its public key with the auth api's
+/// `DeleteSigningKey`.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

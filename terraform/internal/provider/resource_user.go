@@ -375,7 +375,8 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	// when the value does not change anything. Both default to
 	// false, so they are known on every update — send them only
 	// when the elevation actually changes, and an admin api key can
-	// keep managing the rest of the user.
+	// keep managing the rest of a user without admin. Any update of
+	// an admin user takes a super admin key.
 	if sendElevation(plan.Admin, state.Admin) {
 		body["admin"] = plan.Admin.ValueBool()
 	}
@@ -397,7 +398,7 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if dropped := droppedSelfFlags(body, &user); len(dropped) > 0 {
 		res.Diagnostics.AddAttributeError(path.Root(strings.Trim(dropped[0], "`")), "Cannot change the flags of the provider's own user",
 			fmt.Sprintf("Cicada does not let a user change its own %s: it drops them from the update and applies the "+
-				"rest, and %q is the user this provider authenticates as. Change them with another admin's key, or "+
+				"rest, and %q is the user this provider authenticates as. Change them with another super admin's key, or "+
 				"configure the stored value.", strings.Join(dropped, " / "), user.Username))
 	}
 	// An update never sends the password: the plan holds the configured

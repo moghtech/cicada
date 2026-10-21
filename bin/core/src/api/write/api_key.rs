@@ -12,8 +12,8 @@ use crate::{
   db::query,
 };
 
-// Managed by the owner or an admin, see
-// ensure_owned_credential_permission.
+// Managed by the owner, by an admin when the owner is not one, and
+// by a super admin, see ensure_owned_credential_permission.
 
 impl Resolve<WriteArgs> for UpdateApiKey {
   #[instrument(
@@ -35,7 +35,6 @@ impl Resolve<WriteArgs> for UpdateApiKey {
       client,
       &self.id,
       self.name.as_deref(),
-      self.enabled,
       &mut self.cidr_whitelist,
     )
     .await?;

@@ -21,15 +21,23 @@ use crate::{
   names::normalize_groups,
 };
 
-/// Only a super admin may delete a super admin (as only a super
-/// admin may grant or revoke the flag): FORBIDDEN otherwise.
-fn ensure_super_admin_deletable(
+/// Whether the user is an admin, a super admin counting as one.
+/// Admins manage the users without admin; any other admin is a
+/// super admin's to manage.
+fn is_admin(user: &UserRecord) -> bool {
+  user.admin || user.super_admin
+}
+
+/// Only a super admin may delete an admin, a super admin included
+/// (as only a super admin may grant or revoke the flags): FORBIDDEN
+/// otherwise.
+fn ensure_deletable(
   client: &Client,
-  target_super_admin: bool,
+  target: &UserRecord,
 ) -> mogh_error::Result<()> {
-  if target_super_admin && !client.is_super_admin_user() {
+  if is_admin(target) && !client.is_super_admin_user() {
     return Err(
-      anyhow!("Only a super admin can delete a super admin")
+      anyhow!("Only a super admin can delete an admin")
         .status_code(StatusCode::FORBIDDEN),
     );
   }
@@ -49,17 +57,18 @@ fn ensure_may_update_target(
   target: &UserRecord,
 ) -> mogh_error::Result<()> {
   let caller = client.as_user()?;
-  // Any edit of a super admin by another user is the super
-  // admin's privilege: disabling (or renaming / regrouping) one
-  // would otherwise be a lockout by the back door. The last super
-  // admin can only be demoted or disabled by another super admin,
-  // and never by themselves (self edits strip the flags).
+  // Any edit of another admin, a super admin included, is the super
+  // admin's privilege: admins manage the users without admin.
+  // Disabling (or renaming / regrouping) an admin would otherwise
+  // be a lockout by the back door. The last super admin can only be
+  // demoted or disabled by another super admin, and never by
+  // themselves (self edits strip the flags).
   if !same_id(&target.id, &caller.id)
     && !client.is_super_admin_user()
-    && target.super_admin
+    && is_admin(target)
   {
     return Err(
-      anyhow!("Only a super admin can update a super admin")
+      anyhow!("Only a super admin can update another admin")
         .status_code(StatusCode::FORBIDDEN),
     );
   }
@@ -238,7 +247,7 @@ impl Resolve<WriteArgs> for UpdateUser {
     {
       // Granting and revoking another user's admin / super admin
       // flags is the super admin's privilege (and so is any edit
-      // of a super admin, see ensure_may_update_target).
+      // of another admin, see ensure_may_update_target).
       return Err(
         anyhow!(
           "Only a super admin can change another user's admin or \
@@ -307,9 +316,8 @@ impl Resolve<WriteArgs> for DeleteUser {
     }
     // Checked on the row read now for the early refusal, and again
     // on the row the delete locks (see ensure_may_update_target).
-    let check = |target: &UserRecord| {
-      ensure_super_admin_deletable(client, target.super_admin)
-    };
+    let check =
+      |target: &UserRecord| ensure_deletable(client, target);
     check(&query::user::get_user(&self.id.0).await?)?;
     let user =
       query::user::delete_user_checked(self.id, check).await?;
@@ -341,11 +349,11 @@ impl Resolve<WriteArgs> for BatchDeleteUsers {
       .filter(|id| !same_id(id, &caller.id))
       .collect::<Vec<_>>();
     // Like the other batch deletes, ids the caller cannot delete —
-    // super admins, for a caller who is not one — are filtered out
-    // rather than refusing the batch, by the delete itself on the
-    // rows it finds under the super admin guard (see
-    // ensure_super_admin_deletable). Ids matching no user stay
-    // ignored by the delete.
+    // admins, for a caller who is not a super admin — are filtered
+    // out rather than refusing the batch, by the delete itself on
+    // the rows it finds under the super admin guard (see
+    // ensure_deletable). Ids matching no user stay ignored by the
+    // delete.
     let users = query::user::batch_delete_users(
       ids.clone(),
       !client.is_super_admin_user(),
@@ -385,10 +393,10 @@ impl Resolve<WriteArgs> for EndUserSessions {
             .status_code(StatusCode::FORBIDDEN)
         })?;
         let target = query::user::get_user(&id.0).await?;
-        if target.super_admin && !client.is_super_admin_user() {
+        if is_admin(&target) && !client.is_super_admin_user() {
           return Err(
             anyhow!(
-              "Only a super admin can end a super admin's sessions"
+              "Only a super admin can end another admin's sessions"
             )
             .status_code(StatusCode::FORBIDDEN),
           );

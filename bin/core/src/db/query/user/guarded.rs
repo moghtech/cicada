@@ -199,23 +199,23 @@ pub async fn delete_user_checked(
 
 /// Guarded: see [SuperAdminGuard]. A batch holding the last super
 /// admin is refused whole (nothing is deleted), like the other
-/// all-or-nothing batch refusals. `spare_super_admins` leaves the
-/// super admins among `ids` alone (a plain admin's batch, see
-/// BatchDeleteUsers), as the delete finds the rows under the
+/// all-or-nothing batch refusals. `spare_admins` leaves the admins
+/// among `ids` alone, super admins included (a plain admin's batch,
+/// see BatchDeleteUsers), as the delete finds the rows under the
 /// guard's lock.
 pub async fn batch_delete_users(
   ids: Vec<UserId>,
-  spare_super_admins: bool,
+  spare_admins: bool,
 ) -> mogh_error::Result<Vec<UserRecord>> {
   let ids = ids_uuid(&ids)?;
   let mut guard = SuperAdminGuard::begin().await?;
   let users = sqlx::query(
     "DELETE FROM users
-     WHERE id = ANY($1) AND NOT ($2 AND super_admin)
+     WHERE id = ANY($1) AND NOT ($2 AND (admin OR super_admin))
      RETURNING *",
   )
   .bind(ids)
-  .bind(spare_super_admins)
+  .bind(spare_admins)
   .fetch_all(&mut *guard.tx)
   .await
   .context("Failed to delete users")?

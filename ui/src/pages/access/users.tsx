@@ -42,11 +42,12 @@ export default function UsersPage() {
     // The server side rules, mirrored so the switches read as they
     // behave (as on the user page): users cannot disable or demote
     // themselves, only a super admin changes admin flags or edits
-    // a super admin at all, and the groups, admin flag and enabled
-    // state of a workload user are its rule's.
+    // another admin at all (admins manage the users without admin),
+    // and the groups, admin flag and enabled state of a workload
+    // user are its rule's.
     const isSelf = (user: Types.UserListItem) => user.id === client?.id;
     const locked = (user: Types.UserListItem) =>
-      user.super_admin && !client?.super_admin && !isSelf(user);
+      (user.admin || user.super_admin) && !client?.super_admin && !isSelf(user);
     return (
       <DataTable
         {...table}

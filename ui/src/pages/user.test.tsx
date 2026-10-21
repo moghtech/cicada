@@ -15,6 +15,7 @@ import UserPage from "./user";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  superAdmin: { value: true },
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -37,7 +38,7 @@ vi.mock("cicada_client", async (importOriginal) => {
         username: "me",
         enabled: true,
         admin: true,
-        super_admin: true,
+        super_admin: mocks.superAdmin.value,
       }),
     }),
   };
@@ -77,7 +78,10 @@ const WORKLOAD: Types.UserWorkload = {
 };
 
 beforeAll(installDomShims);
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  mocks.superAdmin.value = true;
+});
 
 function serve(served: Types.UserEntity, { implied = true } = {}) {
   mocks.read.mockImplementation(async (type) => {
@@ -127,7 +131,8 @@ describe("UserPage", () => {
     ).toBeInTheDocument();
   });
 
-  it("lets an admin disable any other user", async () => {
+  it("lets an admin disable a user without admin", async () => {
+    mocks.superAdmin.value = false;
     serve(user({}));
     renderUser();
     const enabled = await enabledSwitch();
@@ -135,6 +140,22 @@ describe("UserPage", () => {
     expect(
       screen.getByText("Disabled users cannot log in and have no API access."),
     ).toBeInTheDocument();
+  });
+
+  it("leaves another admin to a super admin", async () => {
+    mocks.superAdmin.value = false;
+    serve(user({ username: "ops", admin: true }));
+    renderUser();
+    const enabled = await enabledSwitch();
+    // Core refuses a plain admin any edit of another admin.
+    await waitFor(() => expect(enabled).toBeDisabled());
+  });
+
+  it("lets a super admin disable another admin", async () => {
+    serve(user({ username: "ops", admin: true }));
+    renderUser();
+    const enabled = await enabledSwitch();
+    await waitFor(() => expect(enabled).toBeEnabled());
   });
 });
 

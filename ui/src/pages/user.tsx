@@ -69,10 +69,12 @@ export default function UserPage() {
   // The server side rules, mirrored so the controls read as they
   // behave: users cannot disable / demote / delete themselves,
   // only a super admin can change admin flags, and only a super
-  // admin can edit or delete a super admin at all.
+  // admin can edit or delete another admin at all (admins manage
+  // the users without admin).
   const isSelf = !!user && client?.id === user.id;
   const callerSuperAdmin = client?.super_admin ?? false;
-  const locked = !!user?.super_admin && !callerSuperAdmin && !isSelf;
+  const locked =
+    !!user && (user.admin || user.super_admin) && !callerSuperAdmin && !isSelf;
 
   return (
     <PageGuard
@@ -235,7 +237,7 @@ export default function UserPage() {
                     },
                     super_admin: {
                       description:
-                        "Super admins grant and revoke admin flags, and are the only users who can edit or delete another super admin. The last super admin cannot be demoted, disabled or deleted." +
+                        "Super admins grant and revoke admin flags, and are the only users who can edit or delete another admin. The last super admin cannot be demoted, disabled or deleted." +
                         (isSelf
                           ? " You cannot change your own flags."
                           : callerSuperAdmin

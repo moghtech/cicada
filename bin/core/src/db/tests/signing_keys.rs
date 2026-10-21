@@ -1067,27 +1067,28 @@ pub(super) async fn signing_keys_suite() {
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
-  // A super admin's key: a plain admin may only revoke it.
-  let err = update(&super_key, None, Some(true))
+  // A super admin's key: a plain admin manages none of it, not
+  // even disabling it.
+  let err = update(&super_key, None, Some(false))
     .resolve(&write_args(admin_client.clone()))
     .await
     .unwrap_err();
-  assert_eq!(err.status, StatusCode::FORBIDDEN, "re-arm");
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "disable");
   assert!(
     format!("{:#}", err.error).contains(
-      "Only a super admin can update a super admin's signing key"
+      "Only a super admin can manage another admin's signing key"
     ),
     "{:#}",
     err.error
   );
-  let err =
-    update(&super_key, Some("sigkey-super-renamed"), Some(false))
-      .resolve(&write_args(admin_client.clone()))
-      .await
-      .unwrap_err();
-  assert_eq!(err.status, StatusCode::FORBIDDEN, "disable + rename");
-  let disabled = update(&super_key, None, Some(false))
+  let err = update(&super_key, Some("sigkey-super-renamed"), None)
     .resolve(&write_args(admin_client.clone()))
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "rename");
+  // A super admin manages every key.
+  let disabled = update(&super_key, None, Some(false))
+    .resolve(&write_args(super_client.clone()))
     .await
     .unwrap();
   assert!(!disabled.enabled);
@@ -1128,32 +1129,42 @@ pub(super) async fn signing_keys_suite() {
   .await
   .unwrap();
   assert!(deleted.is_empty());
-  // Any admin may delete a super admin's key: here with the
-  // admin's own signing key, through the write api (recorded).
+  // Through the write api, signed: a plain admin's batch drops the
+  // super admin's key, and the super admin's own deletes it
+  // (recorded).
   let batch = serde_json::json!({
     "type": "BatchDeleteSigningKeys",
     "params": { "ids": [super_key.id.0] },
   })
   .to_string();
-  let (status, body) = send(
-    &app,
-    signed_request(
-      &Signed::user(&admin_private),
-      Method::POST,
-      "/write",
-      batch.as_bytes(),
-    ),
-  )
-  .await;
+  let delete_as = async |private_key: &str| {
+    send(
+      &app,
+      signed_request(
+        &Signed::user(private_key),
+        Method::POST,
+        "/write",
+        batch.as_bytes(),
+      ),
+    )
+    .await
+  };
+  let (status, body) = delete_as(&admin_private).await;
+  assert_eq!(status, StatusCode::OK, "{body}");
+  assert!(body.as_array().unwrap().is_empty(), "{body}");
+  assert_eq!(keys_of(&super_admin).await.len(), 1);
+  let (status, body) = delete_as(&super_private).await;
   assert_eq!(status, StatusCode::OK, "{body}");
   assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
-  let logs = wait_target_logs(key_uuid(&super_key), 2).await;
+  let logs = wait_target_logs(key_uuid(&super_key), 3).await;
   let batch = logs
     .iter()
-    .find(|log| log.method == "BatchDeleteSigningKeys")
+    .find(|log| {
+      log.method == "BatchDeleteSigningKeys"
+        && log.actor.id == super_admin.id.0
+    })
     .unwrap();
   assert_eq!(batch.operation, LogOperation::Delete);
-  assert_eq!(batch.actor.id, admin.id.0);
 
   // ==== workload users and deleted users ====
 

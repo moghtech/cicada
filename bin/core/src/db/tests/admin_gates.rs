@@ -1403,8 +1403,8 @@ pub(super) async fn filesystem_update_gate_suite() {
 ///   the app key, even when the key turned into one after the
 ///   resolver's check.
 /// - A super admin's api keys (the `/auth/manage` credential) are
-///   a super admin's to update; a plain admin may only disable or
-///   delete one.
+///   a super admin's to manage, like every other admin's: a plain
+///   admin may not even disable or delete one.
 pub(super) async fn login_secret_gate_suite() {
   use cicada_client::{
     api::write::UninitializeEncryptionKey,
@@ -1969,53 +1969,58 @@ pub(super) async fn login_secret_gate_suite() {
     };
   for (request, what) in [
     (update(Some(true), None, None), "re-enabling"),
+    (update(Some(false), None, None), "disabling"),
     (
       update(None, None, Some(Vec::new())),
       "clearing the whitelist",
     ),
     (update(None, Some("lsg-renamed"), None), "renaming"),
-    (
-      update(Some(false), Some("lsg-renamed"), None),
-      "disabling with a rename",
-    ),
   ] {
     forbidden(
       request.resolve(&write_args(admin.clone())).await,
       &format!("UpdateApiKey {what} a super admin's key"),
     );
   }
-  let err = update(Some(true), None, None)
+  let err = update(Some(false), None, None)
     .resolve(&write_args(admin.clone()))
     .await
     .unwrap_err();
   assert!(
     format!("{:#}", err.error).contains(
-      "Only a super admin can update a super admin's api key"
+      "Only a super admin can manage another admin's api key"
     ),
     "{:#}",
     err.error
   );
+  // A plain admin's batch delete drops it (batch filter contract).
+  let deleted = BatchDeleteApiKeys {
+    ids: vec![key.id.clone()],
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert!(deleted.is_empty());
   let stored =
     query::api_key::find_api_key(key.key.clone()).await.unwrap();
   assert!(!stored.enabled);
   assert_eq!(stored.name, "lsg-super-key");
   assert_eq!(stored.cidr_whitelist, ["10.0.0.0/8"]);
-  // The super admins (the owner included) manage it.
+  // The super admins (the owner included) manage it, revoking
+  // included.
   let enabled = update(Some(true), None, None)
     .resolve(&write_args(super_admin.clone()))
     .await
     .unwrap();
   assert!(enabled.enabled);
-  // Revoking stays any admin's.
   let disabled = update(Some(false), None, None)
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(super_admin.clone()))
     .await
     .unwrap();
   assert!(!disabled.enabled);
   let deleted = BatchDeleteApiKeys {
     ids: vec![key.id.clone()],
   }
-  .resolve(&write_args(admin.clone()))
+  .resolve(&write_args(super_admin.clone()))
   .await
   .unwrap();
   assert_eq!(deleted.len(), 1);

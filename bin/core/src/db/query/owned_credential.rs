@@ -31,13 +31,13 @@ impl OwnedCredentialId for SigningKeyId {
   const LABEL: &'static str = "signing key";
 }
 
-/// The owner of the credential with whether they are a super
-/// admin, None when no credential matches.
+/// The owner of the credential with whether they are an admin (a
+/// super admin counts as one), None when no credential matches.
 pub async fn find_owner_role<Id: OwnedCredentialId>(
   id: &Id,
 ) -> mogh_error::Result<Option<(UserId, bool)>> {
   let owner = query_dyn(format!(
-    "SELECT u.id, u.super_admin FROM {} k \
+    "SELECT u.id, (u.admin OR u.super_admin) AS admin FROM {} k \
     JOIN users u ON u.id = k.user_id WHERE k.id = $1",
     Id::TABLE
   ))
@@ -50,17 +50,14 @@ pub async fn find_owner_role<Id: OwnedCredentialId>(
   owner
     .map(|row| {
       let owner: uuid::Uuid = row.try_get("id")?;
-      Ok((
-        UserId::from_u128(owner.as_u128()),
-        row.try_get("super_admin")?,
-      ))
+      Ok((UserId::from_u128(owner.as_u128()), row.try_get("admin")?))
     })
     .transpose()
 }
 
 /// [find_owner_role] for many credentials at once (a batch delete):
-/// the owner and its super admin flag of each credential which
-/// exists, by credential id. One query for the batch.
+/// the owner of each credential which exists and whether they are
+/// an admin, by credential id. One query for the batch.
 pub async fn find_owner_roles<Id: OwnedCredentialId>(
   ids: &[Id],
 ) -> mogh_error::Result<
@@ -68,8 +65,8 @@ pub async fn find_owner_roles<Id: OwnedCredentialId>(
 > {
   let ids = ids_uuid(ids)?;
   query_dyn(format!(
-    "SELECT k.id, u.id AS owner, u.super_admin FROM {} k \
-    JOIN users u ON u.id = k.user_id WHERE k.id = ANY($1)",
+    "SELECT k.id, u.id AS owner, (u.admin OR u.super_admin) AS admin \
+    FROM {} k JOIN users u ON u.id = k.user_id WHERE k.id = ANY($1)",
     Id::TABLE
   ))
   .bind(&ids)
@@ -84,10 +81,7 @@ pub async fn find_owner_roles<Id: OwnedCredentialId>(
     let owner: uuid::Uuid = row.try_get("owner")?;
     Ok((
       id,
-      (
-        UserId::from_u128(owner.as_u128()),
-        row.try_get("super_admin")?,
-      ),
+      (UserId::from_u128(owner.as_u128()), row.try_get("admin")?),
     ))
   })
   .collect()

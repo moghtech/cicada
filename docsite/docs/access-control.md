@@ -1,6 +1,6 @@
 # Access Control
 
-Cicada has a granular access control model, giving clients access only to the intended data and capabilities. **Users** and **devices** are assigned **groups**. For basic permissioning, group members implicitly can read the environment and filesystem with exactly the same name ([implied access](#implied-access)). **Policies** cover more complex rules. They grant groups read / write access on any number of [environments](./environments.md) and [filesystems](./filesystems.md).
+Cicada has a granular access control model, enabling admins to scope client access only to intended data and capabilities. The core premise is that **groups** grant access when given to **Users** and **devices**. For basic permissioning, group members implicitly can read the environment and filesystem with exactly the same name ([implied access](#implied-access)). [**Policies**](#policies) cover more complex rules, granting groups read / write access on any number of [environments](./environments.md) and [filesystems](./filesystems.md).
 
 ```mermaid
 flowchart LR
@@ -15,95 +15,74 @@ flowchart LR
 
 ## Users
 
-User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor. All of this is covered in [Authentication](./setup/authentication.mdx). Three flags govern what a user can do.
+User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor. All of this is covered in [Authentication](./setup/authentication.mdx).
 
 ### User flags
 
-| Flag          | Grants                                                                                                                                                                            | Who sets it                                                                                      | Guard                                                                                                                                                 |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`     | Basic access. A disabled user cannot log in, has no API access, and an open session stops working. The login token and every API key is refused with `403` _User is not enabled_. | An admin. New users start disabled until an admin enables them, unless `enable_new_users` is set | A user cannot disable themself. `enabled` in their own `UpdateUser` is ignored, and the rest applies. The last super admin cannot be disabled (`409`) |
-| `admin`       | Full access to environments and filesystems. Manage non-admin users, devices, groups, and policies. Admins bypass policy checks entirely.                                         | A super admin (another user)                                                                     | Users cannot change their own flags, the API ignores these calls. Revoking it from the last super admin is refused (`409`)                            |
-| `super_admin` | Grants and revokes _other_ users' `admin` and `super_admin` flags. The only user who can edit or delete a super admin                                                             | A super admin (another user)                                                                     | The last super admin can never be demoted, disabled or deleted. A batch delete containing all super admins is refused                                 |
+Three flags control user access: `enabled`, `admin`, and `super_admin`. Users can never change these on themselves.
 
-The last-super-admin guard keeps someone around who can grant the flags. Some writes take a super admin instead of an admin:
+| Flag          | Grants                                                                                                                                                                   | Who sets it                                                                                                                                                     |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`     | Basic access. A disabled user cannot log in and has no API access. Any open sessions stop working. Every API or signing key is refused with `403` _User is not enabled_. | Any admin, on users without admin. Only a super admin, on another admin. New users start disabled until an admin enables them, unless `enable_new_users` is set |
+| `admin`       | Full access to environments and filesystems. Manage devices, groups, policies, and users without admin.                                                                  | A super admin (another user)                                                                                                                                    |
+| `super_admin` | Grants and revokes _other_ users' `admin` and `super_admin` flags. The only user who can edit or delete another admin                                                    | A super admin (another user)                                                                                                                                    |
 
-- The flags above, on `UpdateUser` and on `CreateUser`.
-- The [app key](./encryption.md#app-secrets), and the keys and providers the login providers' client secrets load through.
-- Moving an encryption key to another provider, and changing the connection or credential of a provider any key lives on, see [Providers with keys on them](#providers-with-keys-on-them).
-- [Login providers and trusted issuers](./setup/authentication.mdx#external-login).
-- A super admin's API keys and signing keys, beyond disabling or deleting one.
-- The fields naming [paths on the Core host](#paths-on-the-core-host).
+### Super admins
 
-### The first user and `CreateUser`
+Some writes take a super admin instead of an admin:
 
-- The first user to sign up becomes an enabled super admin. Core can also create that user from the config. [`init_admin_username`](./setup/authentication.mdx#registration) names a user Core creates with the same flags, on a start that finds no user.
-- Admins create users directly with `CreateUser` or the Users page, with a password the user then logs in with. A user created without a password cannot log in at all. People who log in through a provider sign up themselves (see [Registration](./setup/authentication.mdx#registration)), and an admin grants their access afterwards.
+- Updating the `admin` and `super_admin` flags on other users. Any admin can set `enabled` on non-admin users.
+- Any edit or delete of another admin, `enabled` included.
+- Ending another admin's sessions.
+- Choosing, unsetting or archiving the [app key](./encryption.md#app-secrets).
+- Any sensitive change to a provider or key in the [app key](./encryption.md#app-secrets) loading chain, for when the app key is using an [external provider](./encryption.md#external-keys).
+- Moving an encryption key to another provider, or updating a provider which any encryption key is attached to. See [Providers with keys on them](#providers-with-keys-on-them).
+- Creating or updating [login providers / trusted issuers](./setup/authentication.mdx#external-login).
+- Managing the signing keys and API keys of other admins. See [Managing keys](#managing-keys).
+- Any configuration naming [paths on the Core host](#paths-on-the-core-host).
 
-```hcl
-resource "cicada_user" "deployer" {
-  username = "deployer"
-  password = var.deployer_password # create only; without one the user cannot log in
-  groups   = ["deployers"]
-  # admin / super_admin need a super admin's key
-}
-```
+### The first user
 
-<details>
-<summary>Racing first sign-ups, and why a user created without a password stays locked out</summary>
-
-- The bootstrap is serialized in the database. Two sign-ups racing on an empty installation cannot both claim it, and the loser becomes a plain user. The init admin takes the same lock, and is not created at all when a sign-up gets there first.
-- No request sets another user's password. An external login reaches only a user it is linked to, and only the logged in user can link it. A person signing in through a provider under the same name gets a new user of their own, with the name suffixed when it is taken. That user has none of the created user's groups or flags.
-
-</details>
+The first user to sign up becomes an enabled super admin. Cicada can also [create that user from the config](./setup/index.mdx#first-login).
 
 ### Workload users
 
-Machines can act as users too, without a stored credential. With [workload identity](./setup/authentication.mdx#trusted-issuers), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token. It then acts as the user of the rule it matched.
+Machines can act as users too, without a stored credential. With [workload identity](./setup/authentication.mdx#trusted-issuers), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token. It then acts as the user of the rule it matched. See [Trusted issuers](./setup/authentication.mdx#trusted-issuers).
 
-- The user gets its groups, admin flag and enabled state from the rule and its issuer alone. A workload is stopped by disabling its rule or issuer, not the user. `UpdateUser` refuses `enabled`, `groups`, `admin` and `super_admin` on it with `400`.
-- The user holds no login of its own, is never a super admin, and does not count as the first user.
-- The user creates no credential either, whatever its rule grants. An admin rule's user is refused (`403`) onboarding keys or a new public key of one, recovery keys, devices or new public keys of one, and users with a password. Any of these would outlive the rule.
-- A rule can admit **devices** another way. An [onboarding key bound to it](./setup/connect-devices.mdx#onboard-with-a-platform-token) onboards the pods and jobs presenting its tokens, with the key's groups. The rule's user is not involved.
-- Admins pick that rule from a listing of the issuers' rules by id and name (`ListTrustedIssuerRules`). The listing says nothing of what a rule accepts. The issuers' configuration stays with super admins.
+### Signing keys and API keys
 
-<details>
-<summary>Switching accounts in the UI</summary>
+Signing keys and API keys let tools and scripts act as a user. Both carry the full permissions of their user.
 
-- The UI keeps the login tokens of every account you sign in to on a browser. The user menu can **switch accounts** without re-entering credentials, or log any of them out individually.
-- The browser's tabs share these tokens, each tab with its own current account.
-- Logging an account out in one tab logs it out of every tab. A tab showing that account goes to the login page at once, dropping what it had loaded, decrypted secrets included. Switching accounts drops it too.
-- A tab whose token Core refuses (expired, ended, its user deleted, or outside the user's IP whitelist) goes to the login page without sending the token again. Every refused request except an expired or ended session's counts against the [login rate limit](./setup/authentication.mdx#rate-limiting) of its IP.
-- A disabled user's tab instead shows _User Not Enabled_, since Core still lets a user read its own account. It keeps checking until the user is enabled again or logs out. Everything else refuses the token.
+- A user creates their own keys from the profile page. Creating one requires a recent login. A key cannot create another key.
+- A key can be given an expiry and [source IP whitelist](#source-ip-whitelists). The UI sets an expiry of 90 days by default, and also offers 180 days, 1 year, or never.
+- A disabled user's keys are refused.
+- A workload user is not allowed to hold any keys.
 
-</details>
+#### Signing keys
 
-<details>
-<summary>Ending sessions</summary>
+A [signing key](./ecosystem/api.md#signing-keys) is an Ed25519 key pair. The Terraform provider and the Rust client use the private key to sign their requests.
 
-- Changing how a user logs in ends every other login session of the user. This covers the password, enrolling or removing TOTP or a passkey, and unlinking a login. Their tokens are refused with `401` _The session has ended_, without counting against the IP's login attempts. The session which made the change stays, so the UI isn't logged out while it shows, say, the new recovery codes.
-- `EndUserSessions` ends all of a user's login sessions, the one making the request included (log out everywhere). Users end their own, and admins anyone's. A super admin's sessions take a super admin.
-- Login sessions are the tokens Core issues at a login: the UI's, a Vault client's JWT, a workload's exchanged token. API keys, signing keys and API tokens are separate credentials, and none of this ends them. Disable or delete them instead.
+- Each request carries only a signature made with the private key. The private key itself is never sent.
+- Core keeps only the public key. The public key verifies the signature without direct knowledge of the private key.
+- A captured request cannot be altered or used with another Core. Core refuses it when it is sent again.
+- A public key may belong to one credential only. Registering one that a signing key, device, onboarding key or recovery key already holds is refused with `409`.
+- A signing key cannot mint short-lived API tokens.
 
-</details>
+#### API keys
 
-### API keys and signing keys
+An API key is a `key` / `secret` pair. Scripts and integrations send the secret with every request.
 
-API keys let scripts and integrations act as a user. [Signing keys](./ecosystem/api.md#signing-keys) let tools that sign their requests (the Terraform provider, the Rust client) do the same. Both carry the full permissions of their user and follow the same management rules.
+- A captured secret works until the key is disabled or deleted.
+- An API key can mint [short-lived API tokens](./ecosystem/api.md#short-lived-api-tokens). A token lasts 1 hour by default and 24 hours at most, and can be revoked. The durable credential then never travels beyond the exchange.
 
-|                                                                           | API key                                                                                                                                                                                                                                | Signing key                                                                                                                                            |
-| ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| What it is                                                                | A `key` / `secret` pair                                                                                                                                                                                                                | An Ed25519 key pair. Core keeps only the public key, which verifies signatures and can make none                                                       |
-| What travels on the wire                                                  | The secret, with every request                                                                                                                                                                                                         | A signature made with the private key, which is never sent                                                                                             |
-| Replay                                                                    | A captured secret works until the key is disabled or deleted                                                                                                                                                                           | A captured request cannot be altered or used at another Core. Core refuses it when it is sent again                                                    |
-| Expiry and whitelist                                                      | Optional expiry (the UI offers 90 days by default, plus 180 days, 1 year, or never) and a [source IP whitelist](#source-ip-whitelists)                                                                                                 | The same (90 days by default in the UI)                                                                                                                |
-| Who creates it                                                            | Its user, from the profile page, with a login session that has a recent login                                                                                                                                                          | The same. A public key belongs to one credential only. One already held by a signing key, device, onboarding key or recovery key is refused with `409` |
-| Who manages it                                                            | Its owner or an admin: disable, delete, rename, restrict. A super admin's key can manage login providers and trusted issuers, so only a super admin may re-enable, rename or re-restrict one. Any admin may still disable or delete it | The same                                                                                                                                               |
-| Mints [short-lived API tokens](./ecosystem/api.md#short-lived-api-tokens) | Yes. 1 hour by default, 24 hours at most, revocable, so the durable credential never travels beyond the exchange                                                                                                                       | No                                                                                                                                                     |
-| Disabled or workload user                                                 | A disabled user's keys are refused. A workload user holds none                                                                                                                                                                         | The same                                                                                                                                               |
+#### Managing keys
 
-- Keys are self-service. A user manages **their own** from the profile page, and admins manage anyone's, so disabling a compromised key does not need the owner around.
-- A non-admin acting on someone else's key is refused with `403`, and a multi-select delete skips the keys that are not theirs.
-- Creating either takes a login session with a recent login, so neither an API key nor a signing key can mint another.
+Keys are self-service. A user manages **their own** from the profile page. Admins also manage the keys of users without admin, and super admins manage every key. Disabling a compromised key does not need its owner.
+
+- Whoever manages a key can disable, re-enable, delete, rename or restrict it.
+- An admin acting on another admin's key is refused with `403`, even to disable it. That includes a super admin's key.
+- A non-admin acting on someone else's key is refused with `403`.
+- A multi-select delete skips the keys the caller may not manage.
 
 ### Paths on the Core host
 
@@ -169,7 +148,7 @@ Every load of an External key goes through its provider. The provider's endpoint
 - **The connection and credential** are the `endpoint`, the `auth_endpoint`, the `credential_id`, the inline credential and its certificate parts, the credential file paths, the workload identity (`jwt_path` and its companions), and a Vault provider's `namespace`, `kv_mount` and `auth_mount`.
 - **Any admin keeps the rest.** That covers renaming the provider, its cache and poll settings, and moving its stored credential to another bootstrap key.
 - **Moving a key to another provider** (`provider` on `UpdateEncryptionKey`) takes a super admin for the same reason.
-- **A provider the app key loads through** takes a super admin for every change but a rename. So does a provider that another key [guarding login provider client secrets](./encryption.md#app-secrets) loads through.
+- **A provider the app key loads through** takes a super admin for every change but a rename or its cache and poll settings. So does a provider that another key [guarding login provider client secrets](./encryption.md#app-secrets) loads through.
 
 ### Remote Cicada identities
 
@@ -344,7 +323,7 @@ disable_user_implied_group_access = true    # users: policies only. Devices keep
 - Policies grant by id, so a renamed environment keeps its policies. Implied access follows the name instead. Renaming or reparenting an environment (which moves the paths of its whole subtree), renaming a filesystem or an encryption key, or a restore that adds the ` (restored)` suffix changes which group reads or uses it.
 - Creating an environment, filesystem or encryption key named like a group grants that group at once.
 - Only admins create environments and filesystems, rename them or move an environment. Only admins edit groups, apart from an OIDC provider's group mapping (above).
-- Archived environments and filesystems are not covered. Archiving one ends the access, and a restore brings it back under the name it is restored with. Meanwhile a client reading it only through its group treats it like any environment or filesystem it is not granted. That means `403` by id, where a policy grant answers the `404` of a missing one, and absence from that client's [Archive page](./checkpoints.md#the-archive-page).
+- Archived environments and filesystems are not covered. Archiving one ends the access, and a restore brings it back under the name it is restored with. Meanwhile a client reading it only through its group treats it like any environment or filesystem it is not granted. That means `403` by id, where a policy grant answers the `404` of a missing one, and absence from that client's [Archive page](./checkpoints.md#archive).
 
 </details>
 
@@ -414,15 +393,15 @@ Environments form a [tree](./environments.md#environments). Grants, implied ones
 
 Everything _not_ covered by policies is admin-only. That means users, devices, policies themselves, onboarding keys, [encryption keys](./encryption.md), and managing [checkpoints](./checkpoints.md). Instance metadata sits in a middle read tier, and checkpoint history follows the read grant on its file or secret.
 
-| Tier                                                       | Who                                                                 | Sees                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| ---------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Admin-only kinds                                           | Admins                                                              | Users, devices, policies, onboarding keys, groups (`ListGroups`, like the users, devices and policies it joins), encryption keys, the checkpoint writes, and the full records of instance metadata                                                                                                                                                                                                                                                                                    |
-| [Checkpoint history](./checkpoints.md#reading-checkpoints) | **Users** granted the file's filesystem or the secret's environment | `ListCheckpoints`, `GetCheckpointInfo` and `GetCheckpoint` on that file or secret. Devices get a `403`, even on a grant                                                                                                                                                                                                                                                                                                                                                               |
-| [Archived resources](./checkpoints.md#archive) by id       | Admins                                                              | Archived files, secrets, providers and encryption keys, the files of an archived filesystem, the secrets and secret mappings of an archived environment, and their checkpoints. Also a soft-deleted secret's versions and metadata over the [Vault API](./ecosystem/vault-api.md#versions-delete-undelete-destroy). Everyone else gets the `404` of a missing resource, granted or not, while the [Archive page](./checkpoints.md#the-archive-page) still lists what they are granted |
-| Instance metadata (encryption keys, providers)             | Any **user**                                                        | Identity and status only, enough to list it and resolve names for a filesystem's key selector or a mapping's provider link. Connection config (endpoints, credential references, key file paths) comes back blank                                                                                                                                                                                                                                                                     |
-| [Secret mappings](./environments.md)                       | Users granted the environment                                       | Mappings follow their environment. A user sees the mappings of the environments they are granted. Those of an archived environment are listed to admins only                                                                                                                                                                                                                                                                                                                          |
-| Rendered content                                           | Devices (Periphery)                                                 | Interpolated files, environment files, change fingerprints. Never provider topology, secret inventories, checkpoint history, usernames or groups, which are user-only. Devices and onboarding keys read no instance metadata at all                                                                                                                                                                                                                                                   |
-| A _granted_ sourced filesystem's record                    | Anyone granted that filesystem                                      | Its repo link (provider endpoint + repo path, or the remote Cicada filesystem's page). This is metadata of an entity the client was explicitly granted, never a credential                                                                                                                                                                                                                                                                                                            |
+| Tier                                                       | Who                                                                 | Sees                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Admin-only kinds                                           | Admins                                                              | Users, devices, policies, onboarding keys, groups (`ListGroups`, like the users, devices and policies it joins), encryption keys, the checkpoint writes, and the full records of instance metadata                                                                                                                                                                                                                                                                           |
+| [Checkpoint history](./checkpoints.md#reading-checkpoints) | **Users** granted the file's filesystem or the secret's environment | `ListCheckpoints`, `GetCheckpointInfo` and `GetCheckpoint` on that file or secret. Devices get a `403`, even on a grant                                                                                                                                                                                                                                                                                                                                                      |
+| [Archived resources](./checkpoints.md#archive) by id       | Admins                                                              | Archived files, secrets, providers and encryption keys, the files of an archived filesystem, the secrets and secret mappings of an archived environment, and their checkpoints. Also a soft-deleted secret's versions and metadata over the [Vault API](./ecosystem/vault-api.md#versions-delete-undelete-destroy). Everyone else gets the `404` of a missing resource, granted or not, while the [Archive page](./checkpoints.md#archive) still lists what they are granted |
+| Instance metadata (encryption keys, providers)             | Any **user**                                                        | Identity and status only, enough to list it and resolve names for a filesystem's key selector or a mapping's provider link. Connection config (endpoints, credential references, key file paths) comes back blank                                                                                                                                                                                                                                                            |
+| [Secret mappings](./environments.md)                       | Users granted the environment                                       | Mappings follow their environment. A user sees the mappings of the environments they are granted. Those of an archived environment are listed to admins only                                                                                                                                                                                                                                                                                                                 |
+| Rendered content                                           | Devices (Periphery)                                                 | Interpolated files, environment files, change fingerprints. Never provider topology, secret inventories, checkpoint history, usernames or groups, which are user-only. Devices and onboarding keys read no instance metadata at all                                                                                                                                                                                                                                          |
+| A _granted_ sourced filesystem's record                    | Anyone granted that filesystem                                      | Its repo link (provider endpoint + repo path, or the remote Cicada filesystem's page). This is metadata of an entity the client was explicitly granted, never a credential                                                                                                                                                                                                                                                                                                   |
 
 One ability is granted per key like the others. An encryption key a super admin flags [`kms`](./encryption.md#cicada-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to the **users granted the key**: admins, the groups a policy lists it for (`encryption_keys` / `all_encryption_keys`), and the group named like it. Anyone else gets a `403`, the same as for a key that does not exist. Devices and onboarding keys get a `403` either way. Every call, refused ones included, lands in the [audit trail](./audit-logs.md) against the key. Setting and unsetting the flag is super admin only. Giving each consuming Core its own [remote identity](#remote-cicada-identities) keeps the trail saying which Core wrapped what.
 

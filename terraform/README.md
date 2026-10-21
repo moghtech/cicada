@@ -165,12 +165,12 @@ Provider and encryption-key reads redact connection config for non-admin users, 
 managing (or even refreshing) those resources with a non-admin key produces
 spurious diffs — use an admin key.
 
-`cicada_user` needs more than admin for elevation. A **super-admin** key is required to
+`cicada_user` needs more than admin for admin users. A **super-admin** key is required to
 create a user with `admin` or `super_admin` set, to flip either flag on an existing user,
-and for any update or delete of a user who is a super admin — Cicada answers 403 otherwise.
-An admin key manages plain users fine: the provider sends `admin` / `super_admin` on an
-update only when the value actually changes, so renaming or regrouping an admin user does
-not need the elevated key.
+and for any update or delete of a user who is an admin or super admin — Cicada answers 403
+otherwise. An admin key manages users without admin fine: the provider sends `admin` /
+`super_admin` on an update only when the value actually changes, so renaming or regrouping
+such a user does not need the elevated key.
 
 Attributes naming a file on the Cicada Core host need a **super-admin** key to set or change, since Core
 reads the file (and sends a credential file's contents to the provider's endpoint): `token_path`, `certificate_path` /

@@ -14,7 +14,8 @@ use crate::{
   db::query,
 };
 
-// Managed like api keys: by the owner or an admin, see
+// Managed like api keys: by the owner, by an admin when the owner
+// is not one, and by a super admin, see
 // ensure_owned_credential_permission.
 
 impl Resolve<WriteArgs> for UpdateSigningKey {
@@ -37,7 +38,6 @@ impl Resolve<WriteArgs> for UpdateSigningKey {
       client,
       &self.id,
       self.name.as_deref(),
-      self.enabled,
       &mut self.cidr_whitelist,
     )
     .await?;

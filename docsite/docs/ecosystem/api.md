@@ -313,7 +313,7 @@ With the example key of [RFC 8410](https://www.rfc-editor.org/rfc/rfc8410), `MC4
 
 ### Managing signing keys
 
-You manage your own keys, and admins manage anyone's, with the rules of [API keys](#api-keys-and-signing-keys). The public key never changes, so replace a key by creating another.
+You manage your own keys with the rules of [API keys](#api-keys-and-signing-keys). Admins also manage the keys of users without admin, and super admins manage every key. The public key never changes, so replace a key by creating another.
 
 | Request                  | Surface        | Does                                                                                                                                                                           |
 | ------------------------ | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -322,7 +322,7 @@ You manage your own keys, and admins manage anyone's, with the rules of [API key
 | `BatchDeleteSigningKeys` | `/write`       | Deletes by `ids`                                                                                                                                                               |
 | `DeleteSigningKey`       | `/auth/manage` | Deletes one of your own keys by `public_key`, from a session, an API key or a signing key, with no recent login needed. `403` for another user's key, `404` for an unknown one |
 
-A super admin's key can manage login providers and trusted issuers, so only a super admin may re-enable it, rename it or change its whitelist. Any admin may still disable it (`enabled: false` sent alone) or delete it. A non-admin touching someone else's key gets a `403` whether the key exists or not. A batch delete drops the keys the caller may not manage.
+Another admin's key is a super admin's to manage, a super admin's key included. An admin gets a `403` on it, even to disable it. A non-admin touching someone else's key gets a `403` whether the key exists or not. A batch delete drops the keys the caller may not manage.
 
 ## Pagination, search, and sorting
 
@@ -359,7 +359,7 @@ curl https://cicada.example.com/read/ListSecrets \
 | `ListSigningKeys`    | `Name`, `PublicKey`, `Enabled`, `ExpiresAt` (soonest first, never-expiring last), `CreatedAt`, `UpdatedAt`                                                                                                      |
 | `ListLogs`           | `CreatedAt` (most recent first), `Method`                                                                                                                                                                       |
 
-`ListGroups` and the `ListArchived*` listings take `terms` / `limit` / `page` but have a fixed order. `ListArchive` takes no params at all. See [Archive](../checkpoints.md#the-archive-page).
+`ListGroups` and the `ListArchived*` listings take `terms` / `limit` / `page` but have a fixed order. `ListArchive` takes no params at all. See [Archive](../checkpoints.md#archive).
 
 ## Batch requests
 
@@ -370,7 +370,10 @@ Every kind with a multi-select in the UI has a `BatchDelete*` write taking `ids`
 | Delete outright                                                         | `BatchDeleteUsers`, `BatchDeleteDevices`, `BatchDeleteOnboardingKeys`, `BatchDeleteRecoveryKeys`, `BatchDeleteApiKeys`, `BatchDeleteSigningKeys`, `BatchDeletePolicies`, `BatchDeleteSecretMappings`, `BatchDeleteCheckpoints` |
 | Archive active ids and purge archived ones, paired with `BatchRestore*` | `BatchDeleteFilesystems`, `BatchDeleteNodes`, `BatchDeleteEnvironments`, `BatchDeleteSecrets`, `BatchDeleteProviders`, `BatchDeleteEncryptionKeys`                                                                             |
 
-Semantics, ordering and permissions are in [Batch restore and delete](../checkpoints.md#batch-restore-and-delete). Each affected resource gets its own [audit log](../audit-logs.md) record.
+- **Restores are all or nothing.** A `BatchRestore*` applies its ids in order, in one transaction. Any failure rolls back the whole batch, such as an id that is not archived, or an item whose encryption key is archived.
+- **Deletes are decided per id.** Active ids are archived, and already archived ids are deleted permanently. Purging takes an admin.
+- **Permissions follow the single requests.** Admin-only kinds refuse a non-admin outright. The other batches silently drop the ids the caller lacks permission for, rather than failing. Check the response for what happened.
+- Each affected resource gets its own [audit log](../audit-logs.md) record.
 
 ## Name rules
 
@@ -557,7 +560,7 @@ An archived key or one awaiting initialization is a `409`. An archived key's nam
 
 ### API keys and signing keys
 
-`UpdateApiKey` / `BatchDeleteApiKeys` let a user manage **their own** API keys, while admins manage anyone's. `UpdateSigningKey` / `BatchDeleteSigningKeys` follow the same rules for [signing keys](#managing-signing-keys). `ListApiKeys` is scoped to the calling user. Creating or deleting your own keys from the profile page goes through [`/auth/manage`](#auth-and-auth-manage), while its inline edits (rename, enable, source IPs) are `UpdateApiKey` / `UpdateSigningKey`.
+`UpdateApiKey` / `BatchDeleteApiKeys` let a user manage **their own** API keys. Admins also manage the keys of users without admin, and super admins manage every key. `UpdateSigningKey` / `BatchDeleteSigningKeys` follow the same rules for [signing keys](#managing-signing-keys). `ListApiKeys` is scoped to the calling user. Creating or deleting your own keys from the profile page goes through [`/auth/manage`](#auth-and-auth-manage), while its inline edits (rename, enable, source IPs) are `UpdateApiKey` / `UpdateSigningKey`.
 
 ```bash
 # Disable a key without deleting it
@@ -568,14 +571,14 @@ curl https://cicada.example.com/write/UpdateApiKey \
   --data '{ "id": "apikey_...", "enabled": false }'
 ```
 
-| Situation                                                                 | Result                                                                                                                                        |
-| ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| A rename                                                                  | Validated like the name at creation: not empty, at most 200 characters (`400`), and unique among the owner's keys (`409`)                     |
-| A super admin's key, which can manage login providers and trusted issuers | A super admin's to update. Another admin may only disable it (`enabled: false` sent alone) or delete it, and gets a `403` for anything else   |
-| A non-admin touching someone else's key                                   | `403`, whether the key exists or not                                                                                                          |
-| `DeleteApiKey` on `/auth/manage` (your own key, by its `key`)             | `403` for another user's key, `404` for an unknown or already deleted one, like `DeleteSigningKey`                                            |
-| A batch delete holding keys the caller does not own                       | Those keys are silently dropped, per the [batch rule](../checkpoints.md#batch-restore-and-delete) that only permission failures are skipped   |
-| The response                                                              | The key's record (id, name, key, status, expiry, source IPs). The secret is shown once, at creation. Neither it nor its hash is ever returned |
+| Situation                                                     | Result                                                                                                                                        |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| A rename                                                      | Validated like the name at creation: not empty, at most 200 characters (`400`), and unique among the owner's keys (`409`)                     |
+| Another admin's key, a super admin's included                 | A super admin's to manage. Another admin gets a `403`, even to disable it                                                                     |
+| A non-admin touching someone else's key                       | `403`, whether the key exists or not                                                                                                          |
+| `DeleteApiKey` on `/auth/manage` (your own key, by its `key`) | `403` for another user's key, `404` for an unknown or already deleted one, like `DeleteSigningKey`                                            |
+| A batch delete holding keys the caller may not manage         | Those keys are silently dropped, per the [batch rule](#batch-requests) that only permission failures are skipped                              |
+| The response                                                  | The key's record (id, name, key, status, expiry, source IPs). The secret is shown once, at creation. Neither it nor its hash is ever returned |
 
 ### Login providers and trusted issuers
 
@@ -765,7 +768,7 @@ The status codes follow one convention across the whole API.
 
 **`403`**
 
-- A non-admin on an admin-only request, or an admin on a write only a super admin may make. Those are user flags, the [app key](../encryption.md#app-secrets) and the keys and providers guarding the login providers' client secrets, a super admin's API keys and signing keys, and [paths on the Core host](../access-control.md#paths-on-the-core-host).
+- A non-admin on an admin-only request, or an admin on a write only a super admin may make. Those are user flags, any edit or delete of another admin, the [app key](../encryption.md#app-secrets) and the keys and providers guarding the login providers' client secrets, another admin's API keys and signing keys, and [paths on the Core host](../access-control.md#paths-on-the-core-host).
 - A device on a [user-only](#who-may-call-what) request, an API key or signing key on an account request of `/auth/manage`, a device, onboarding or recovery key on `/auth/manage` at all, or a disabled device.
 - A request from outside a source IP whitelist (except a password login's, a `401`).
 - On the requests that address an environment for its secrets, a client granted specific environments (rather than all of them) gets it for any environment outside its grants, whether or not that environment exists. The client cannot probe paths it is not granted. These requests are `GetEnvironment`, `FindSecret`, the env file, secrets and fingerprint reads, interpolated reads, and the secret writes.

@@ -64,7 +64,7 @@ pub struct CreateUser {
   pub admin: Option<bool>,
   /// User can grant and revoke other users' `admin` and
   /// `super_admin` flags, and is the only kind of user who can
-  /// edit or delete a super admin.
+  /// edit or delete another admin.
   /// Only a super admin can create a user with this set.
   #[serde(default)]
   pub super_admin: Option<bool>,
@@ -103,7 +103,7 @@ pub type CreateUserResponse = UserEntity;
   request_body(content = UpdateUser),
   responses(
     (status = 200, description = "The updated user", body = UpdateUserResponse),
-    (status = 403, description = "Admin only (the admin flags take a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Admin only (the admin flags, and another admin, take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -114,7 +114,9 @@ pub fn update_user() {}
 /// Requires admin. Users cannot disable themselves or change their
 /// own `admin` / `super_admin` flags (those fields are ignored on
 /// a self update); changing them on another user requires super
-/// admin (403 otherwise).
+/// admin (403 otherwise). Admins manage the users without admin:
+/// any update of another admin, a super admin included, requires
+/// super admin (403 otherwise), disabling included.
 ///
 /// Enabling a user, granting admin or super admin, or letting a
 /// network into the whitelist the stored one does not (the caller's
@@ -154,8 +156,8 @@ pub struct UpdateUser {
   pub admin: Option<bool>,
   /// User can grant and revoke other users' `admin` and
   /// `super_admin` flags, and is the only kind of user who can
-  /// edit or delete a super admin (any update of a super admin by
-  /// a plain admin is refused, disabling included).
+  /// edit or delete another admin (any update of an admin by a
+  /// plain admin is refused, disabling included).
   /// Only a super admin can change this on another user.
   /// The last enabled admin holding it cannot be demoted or
   /// disabled (409 Conflict).
@@ -183,7 +185,7 @@ pub type UpdateUserResponse = UserEntity;
   request_body(content = DeleteUser),
   responses(
     (status = 200, description = "The deleted user", body = DeleteUserResponse),
-    (status = 403, description = "Admin only, never oneself (a super admin takes a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Admin only, never oneself (an admin takes a super admin)", body = mogh_error::Serror),
     (status = 404, description = "User not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -192,6 +194,8 @@ pub fn delete_user() {}
 
 /// Delete a user. Response: [DeleteUserResponse].
 ///
+/// Admins delete the users without admin. Deleting an admin, a
+/// super admin included, requires super admin (403 otherwise).
 /// Deleting the last enabled super admin is refused (409
 /// Conflict).
 #[typeshare]
@@ -227,6 +231,8 @@ pub fn batch_delete_users() {}
 
 /// Batch delete users. Response: [BatchDeleteUsersResponse].
 ///
+/// The admins in a batch, super admins included, are dropped from
+/// it unless the caller is a super admin, and so is the caller.
 /// A batch containing the last enabled super admin is refused
 /// whole (409 Conflict), nothing in it is deleted.
 #[typeshare]
@@ -254,7 +260,7 @@ pub type BatchDeleteUsersResponse = Vec<UserEntity>;
   request_body(content = EndUserSessions),
   responses(
     (status = 200, description = "The sessions were ended", body = EndUserSessionsResponse),
-    (status = 403, description = "Another user's sessions: admin only (a super admin's: a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Another user's sessions: admin only (another admin's: a super admin)", body = mogh_error::Serror),
     (status = 404, description = "User not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -269,8 +275,8 @@ pub fn end_user_sessions() {}
 /// to stop them).
 ///
 /// Any user ends their own sessions. Ending another user's is admin
-/// only, and a super admin's takes a super admin. Response:
-/// [EndUserSessionsResponse].
+/// only, and another admin's, a super admin's included, takes a
+/// super admin. Response: [EndUserSessionsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

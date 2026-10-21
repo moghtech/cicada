@@ -582,8 +582,39 @@ pub(super) async fn auth_client_suite() {
         .unwrap()
         .enabled
     );
-    // Admins manage every key on the instance.
+    // Admins manage the keys of users without admin...
     assert!(!update(&key_admin, &foreign.id).await.unwrap().enabled);
+    // ...and their own, but not another admin's, not even to
+    // disable it: that is a super admin's.
+    let peer_admin =
+      user_client("auth-suite-key-peer", true, Vec::new()).await;
+    let key_root = super_admin_client("auth-suite-key-root").await;
+    let own = mint(&key_admin, "auth-suite-admin-own").await.unwrap();
+    let peer = mint(&peer_admin, "auth-suite-peer").await.unwrap();
+    assert!(!update(&key_admin, &own.id).await.unwrap().enabled);
+    let err = update(&key_admin, &peer.id).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "another admin's");
+    assert!(
+      format!("{:#}", err.error).contains(
+        "Only a super admin can manage another admin's api key"
+      ),
+      "{:#}",
+      err.error
+    );
+    let deleted = BatchDeleteApiKeys {
+      ids: vec![peer.id.clone()],
+    }
+    .resolve(&write_args(key_admin.clone()))
+    .await
+    .unwrap();
+    assert!(deleted.is_empty(), "another admin's key is dropped");
+    assert!(
+      query::api_key::find_api_key(peer.key.clone())
+        .await
+        .unwrap()
+        .enabled
+    );
+    assert!(!update(&key_root, &peer.id).await.unwrap().enabled);
     // Devices and onboarding keys are not users at all.
     let err = update(&device_client, &owned.id).await.unwrap_err();
     assert_eq!(err.status, StatusCode::FORBIDDEN, "device");

@@ -73,6 +73,7 @@ const USERS = [
     groups: ["deployers"],
     workload: { issuer_id: "github", rule_id: "deploy", last_subject: "" },
   }),
+  user({ id: "a1", username: "ops", admin: true }),
   user({ id: "s1", username: "root", admin: true, super_admin: true }),
 ];
 
@@ -152,7 +153,7 @@ describe("UsersPage", () => {
     );
   });
 
-  it("leaves admin flags and super admins to a super admin", async () => {
+  it("leaves admin flags and other admins to a super admin", async () => {
     serve();
     renderApp(<UsersPage />);
     await vi.waitFor(async () =>
@@ -164,12 +165,31 @@ describe("UsersPage", () => {
         sourceIps: false,
       }),
     );
-    expect(await rowControls("root")).toEqual({
-      enabled: true,
-      admin: true,
-      superAdmin: true,
-      groups: true,
-      sourceIps: true,
-    });
+    // Admins manage the users without admin: another admin, a super
+    // admin included, is the super admin's.
+    for (const username of ["ops", "root"]) {
+      expect(await rowControls(username)).toEqual({
+        enabled: true,
+        admin: true,
+        superAdmin: true,
+        groups: true,
+        sourceIps: true,
+      });
+    }
+  });
+
+  it("lets a super admin manage another admin", async () => {
+    mocks.superAdmin.value = true;
+    serve();
+    renderApp(<UsersPage />);
+    await vi.waitFor(async () =>
+      expect(await rowControls("ops")).toEqual({
+        enabled: false,
+        admin: false,
+        superAdmin: false,
+        groups: false,
+        sourceIps: false,
+      }),
+    );
   });
 });
