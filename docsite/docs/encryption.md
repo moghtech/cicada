@@ -253,7 +253,11 @@ resource "cicada_encryption_key" "vault" {
 - Nothing is ever written over. An existing secret without a `key` field, or one whose current version is deleted or destroyed, is refused on creation. Pick another `path`.
 
 :::warning
-Deleting the KV secret (or the token losing read access to it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the key in Cicada does not touch the Vault secret, so clean it up in Vault when the key is permanently deleted.
+Deleting the KV secret makes the key unrecoverable without the backed up create-response key. Archiving or deleting the key in Cicada does not touch the Vault secret, so clean it up in Vault when the key is permanently deleted.
+:::
+
+:::info
+The provider's identity needs `read` and `create` on the key's KV path. See [Vault policy](./providers.md#vault-policy).
 :::
 
 ### OpenStack Key Manager (Barbican) keys

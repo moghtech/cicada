@@ -49,15 +49,15 @@ Managing checkpoints is admin-only. Checkpoints rotate with their file or secret
 
 Deleting an **active** resource archives it rather than destroying it. Deleting an **archived** resource is permanent, and takes an admin. Archived resources are not included in normal listings and fail device mounts. They stay encrypted in the database and can be **restored** at any time.
 
-| Kind                                                                                                              | Archives                                                                | Carries along                                    |
-| ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------ |
-| File, folder                                                                                                      | Yes                                                                     | A folder's whole subtree, which restores with it |
-| Secret                                                                                                            | Yes                                                                     |                                                  |
-| Filesystem                                                                                                        | Yes                                                                     | Its files                                        |
-| Environment                                                                                                       | Yes                                                                     | Its secrets                                      |
-| Provider                                                                                                          | Yes                                                                     |                                                  |
-| Encryption key                                                                                                    | Yes, see [Deleting is archiving](./encryption.md#deleting-is-archiving) |                                                  |
-| Everything else (users, devices, policies, onboarding keys, API keys, signing keys, secret mappings, checkpoints) | No. A delete is permanent                                               |                                                  |
+| Kind                                                                                                              | Archives                                                  | Carries along                                    |
+| ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------ |
+| File, folder                                                                                                      | Yes                                                       | A folder's whole subtree, which restores with it |
+| Secret                                                                                                            | Yes                                                       |                                                  |
+| Filesystem                                                                                                        | Yes                                                       | Its files                                        |
+| Environment                                                                                                       | Yes                                                       | Its secrets                                      |
+| Provider                                                                                                          | Yes                                                       |                                                  |
+| Encryption key                                                                                                    | Yes, see [Archiving keys](./encryption.md#archiving-keys) |                                                  |
+| Everything else (users, devices, policies, onboarding keys, API keys, signing keys, secret mappings, checkpoints) | No. A delete is permanent                                 |                                                  |
 
 - Name collisions on restore get a ` (restored)` suffix.
 - An archived filesystem's files stay as they were, but no read serves them (`404`) until the filesystem is restored.
@@ -68,7 +68,7 @@ Deleting an **active** resource archives it rather than destroying it. Deleting 
 
 - Reading an archived resource by id is for admins, who browse and restore the archive. For everyone else, `GetNode`, `GetSecret`, `GetSecretInfo`, `GetSecretMapping`, the provider and encryption key reads, and the checkpoint reads answer the `404` of a missing resource. Files on an archived filesystem and the secrets and secret mappings of an archived environment count as archived. `ListSecretMappings` lists an archived environment's mappings to admins only.
 - Edits, data writes and envelope rotations of an archived file, folder or secret answer `400`. This covers `UpdateNode`, `UpdateNodeData`, `RotateNodeEnvelopeKey`, `UpdateSecret`, `UpdateSecretData`, `RotateSecretEnvelopeKey` and a checkpoint rollback. The same goes for the files of an archived filesystem and the secrets of an archived environment.
-- An archived resource keeps referencing its [encryption key](./encryption.md#deleting-is-archiving), which can be archived after it.
+- An archived resource keeps referencing its [encryption key](./encryption.md#archiving-keys), which can be archived after it.
 - Restoring the resource then answers `409` until the key is restored first.
 
 </details>

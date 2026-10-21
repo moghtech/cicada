@@ -202,7 +202,7 @@ Three authentication methods fit Vault. A workload identity stores nothing: the 
 | **AppRole**           | `credential_id`, `credential` / `token_path` | The [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) role id, with the secret id as the credential.                                                                                                                                                                                   |
 | **Token**             | `credential` / `token_path`                  | A static Vault token stored encrypted in the database, or a short lived one Vault Agent renews in a file on the Core host.                                                                                                                                                                              |
 
-`auth_mount` is optional. Unset it uses `auth/approle` for AppRole and `auth/kubernetes` for a workload identity. Its policy must cover what the provider serves: the [mappings' paths](./environments.md#vault-token-policy), and the keys' KV locations, read on every load and written at key creation.
+`auth_mount` is optional. Unset it uses `auth/approle` for AppRole and `auth/kubernetes` for a workload identity. Whichever method logs in, its policy must cover what the provider serves, see [Vault policy](#vault-policy).
 
 ### Terraform example
 
@@ -240,10 +240,44 @@ resource "cicada_provider" "vault_token" {
 }
 ```
 
-### Additional notes
+### Vault policy
 
-- `namespace`, `kv_mount` and `auth_mount` are written without surrounding slashes or whitespace, and every `/`-separated segment is plain: not empty, `.` or `..`, and without `%`, `?`, `#`, `\` or control characters. `auth_mount` starts with `auth/`.
-- A Vault provider pointed at another Core's [Vault compatible API](./ecosystem/vault-api.md) works, and carries the [hop count](#cicada) between Cores like a Cicada provider. Prefer the Cicada kind, which reads the native API and needs no Vault token.
+The identity the provider logs in as needs a policy covering everything the provider serves. Encryption keys and secret mappings require slightly different capabilities.
+
+```hcl title="cicada-policy.hcl"
+# Encryption keys: read on every load, create at key creation. The
+# wildcard covers each rotation's new path (master-key-v1, -v2, ...).
+path "secret/data/cicada/*" { capabilities = ["read", "create"] }
+
+# A Map mode mapping: its values and their change metadata.
+path "secret/data/app/prod"     { capabilities = ["read"] }
+path "secret/metadata/app/prod" { capabilities = ["read"] }
+
+# A Path mode mapping: each name's value, the names and their change metadata.
+path "secret/data/app/files/*"     { capabilities = ["read"] }
+path "secret/metadata/app/files"   { capabilities = ["list"] }
+path "secret/metadata/app/files/*" { capabilities = ["read", "list"] }
+```
+
+Write the policy, then attach it to the login the provider uses.
+
+```bash
+vault policy write cicada cicada-policy.hcl
+
+# Workload identity: the role the provider logs in as (`role`).
+vault write auth/kubernetes/role/cicada token_policies=cicada \
+  bound_service_account_names=cicada bound_service_account_namespaces=cicada
+
+# AppRole: the role whose role id is the provider's credential_id.
+vault write auth/approle/role/cicada token_policies=cicada
+
+# Token: a periodic token for Vault Agent to renew.
+vault token create -policy=cicada -period=24h
+```
+
+info:::
+In Path mode, the secret name inside a `[[placeholder]]` (case sensitive) becomes part of the Vault request path: `[[db/password]]` reads `{path}/db/password`. The `*` grants covers these nested secrets too.
+:::
 
 ## OpenStack Key Manager (Barbican)
 

@@ -188,7 +188,7 @@ External provider credential require a few capabilities to work correctly. Readi
 - `Path` mode will **enumerate names** during env file exports, so the credential needs list capabilities.
 - Change detection will **read change metadata** for the fingerprint, so the credential needs metadata capabilities.
 
-The exact grants are listed under each provider kind below.
+The exact grants are listed under each provider kind on the [Providers](./providers.md) page, such as the [Vault policy](./providers.md#vault-policy).
 
 ### Cicada secrets
 
@@ -249,38 +249,13 @@ resource "cicada_secret_mapping" "vault_prod_path" {
 }
 ```
 
-:::info
+:::tip
 In Path mode, the secret name inside a `[[placeholder]]` (case sensitive) becomes part of the Vault request path: `[[db/password]]` reads `{path}/db/password`.
 :::
 
-#### Vault token policy
-
-Whatever the provider's [authentication method](./providers.md#vault--openbao), the associated identity needs the following capabilities on all paths used in mappings.
-
-| Purpose                       | Capability                                                                                                                                |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| Values in Map mode            | `read` on `{mount}/data/{sub/path}`                                                                                                       |
-| Values in Path mode           | `read` on `{mount}/data/{sub/path}/*`                                                                                                     |
-| Name enumeration in Path mode | `list` on `{mount}/metadata/{sub/path}`                                                                                                   |
-| Change metadata in Map mode   | `read` on `{mount}/metadata/{sub/path}`                                                                                                   |
-| Change metadata in Path mode  | `list` on `{mount}/metadata/{sub/path}`, and `read` and `list` on `{mount}/metadata/{sub/path}/*` (its folders are listed too, see below) |
-
-A complete `Map` mode policy for `secret/app` looks like this.
-
-```hcl
-path "secret/data/app"     { capabilities = ["read"] }
-path "secret/metadata/app" { capabilities = ["read"] }
-```
-
-A `Path` mode mapping at `secret/app` needs this instead.
-
-```hcl
-path "secret/data/app/*"     { capabilities = ["read"] }
-path "secret/metadata/app"   { capabilities = ["list"] }
-path "secret/metadata/app/*" { capabilities = ["read", "list"] }
-```
-
-Note that a `Path` mode placeholder may name a nested secret (eg. `[[db/password]]` reads `{path}/db/password`), so the mapping's change metadata should cover nested secrets too.
+:::info
+The provider's identity needs `read` on each mapping's values, and `list` and `read` on its metadata for names and change detection. See [Vault policy](./providers.md#vault-policy).
+:::
 
 ### OpenStack Key Manager (Barbican) secrets
 
