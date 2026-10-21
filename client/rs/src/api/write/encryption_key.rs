@@ -271,10 +271,13 @@ pub struct UpdateEncryptionKey {
   /// previous cipher (it still decrypts) and the call errors once
   /// the rest are done, the cipher changed either way: the entity's
   /// `unconverted_items` counts the remainder, and sending the
-  /// key's cipher again (the same one) re-encrypts it, as it does
-  /// data moved onto the key from one using another cipher. An
-  /// item written meanwhile is encrypted with the new cipher by its
+  /// key's cipher again (the same one) re-encrypts it. An item
+  /// written meanwhile is encrypted with the new cipher by its
   /// writer.
+  ///
+  /// Sending the key's current cipher does nothing otherwise (no
+  /// scan of the key's data, no load of the key), so clients may
+  /// send it with every update.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub cipher: Option<EncryptionKeyCipher>,
 }

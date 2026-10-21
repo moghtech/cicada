@@ -852,9 +852,10 @@ pub async fn update_encryption_key_guarded(
   if sets_flag {
     update.condition("archived IS NULL");
   }
-  // A cipher sent (changed, or the current one again) starts a
-  // re-encryption of everything under the key with it: unfinished
-  // until the handler's run converts the last envelope.
+  // A cipher sent starts a re-encryption of everything under the key
+  // with it (the handler drops one that neither changes the key's
+  // cipher nor finishes an unfinished run): unfinished until the
+  // handler's run converts the last envelope.
   update
     .set_opt("cipher_pending", body.cipher.is_some().then_some(true));
   set_opt_fields!(update, body: {

@@ -530,9 +530,9 @@ func encryptionKeyValue(kind string) encryptionKeyModel {
 // keys and only when it changes (a Disk key's path dropped from the
 // plan is not sent: Core keeps the stored one, as the plan does),
 // `provider` only for External ones, `app` / `kms` only when they
-// change (changing any of them needs a super admin), and `cipher` only
-// when it changes or the state counts items a re-encryption left on
-// another cipher (sending it re-encrypts everything under the key).
+// change (changing any of them needs a super admin), and `cipher` with
+// every update (Cicada only re-encrypts when it changes the key's
+// cipher, or to finish an unfinished re-encryption).
 func TestEncryptionKeyUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateEncryptionKey": respond(client.EncryptionKey{Id: "enckey_1", Name: "main", Kind: "Database", Cipher: "XChaCha20Poly1305", CreatedAt: testTime, UpdatedAt: testTime}),
@@ -562,28 +562,21 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 	renamedKmsKey.Name = types.StringValue("renamed")
 	aesKey := encryptionKeyValue("Database")
 	aesKey.Cipher = types.StringValue("Aes256Gcm")
-	unconverted := aesKey
-	unconverted.UnconvertedItems = types.Int64Value(2)
-	renamedUnconverted := unconverted
-	renamedUnconverted.Name = types.StringValue("renamed")
 	cases := []updateCase[encryptionKeyModel]{
-		{"database", encryptionKeyValue("Database"), encryptionKeyValue("Database"), "default,id,name"},
-		{"disk", disk, disk, "default,id,name"},
-		{"disk file moved", disk, diskMoved, "default,id,name,path"},
-		{"disk path removed (kept)", disk, diskPathRemoved, "default,id,name"},
-		{"external", external, external, "default,id,name,provider"},
+		{"database", encryptionKeyValue("Database"), encryptionKeyValue("Database"), "cipher,default,id,name"},
+		{"disk", disk, disk, "cipher,default,id,name"},
+		{"disk file moved", disk, diskMoved, "cipher,default,id,name,path"},
+		{"disk path removed (kept)", disk, diskPathRemoved, "cipher,default,id,name"},
+		{"external", external, external, "cipher,default,id,name,provider"},
 		{"external provider dropped (refused)", external, externalProviderDropped, ""},
 		{"provider on a database key (refused)", encryptionKeyValue("Database"), databaseOnProvider, ""},
-		{"app key renamed", appKey, renamedAppKey, "default,id,name"},
-		{"app set", encryptionKeyValue("Database"), appKey, "app,default,id,name"},
-		{"app unset", appKey, encryptionKeyValue("Database"), "app,default,id,name"},
-		{"kms key renamed", kmsKey, renamedKmsKey, "default,id,name"},
-		{"kms set", encryptionKeyValue("Database"), kmsKey, "default,id,kms,name"},
-		{"kms unset", kmsKey, encryptionKeyValue("Database"), "default,id,kms,name"},
+		{"app key renamed", appKey, renamedAppKey, "cipher,default,id,name"},
+		{"app set", encryptionKeyValue("Database"), appKey, "app,cipher,default,id,name"},
+		{"app unset", appKey, encryptionKeyValue("Database"), "app,cipher,default,id,name"},
+		{"kms key renamed", kmsKey, renamedKmsKey, "cipher,default,id,name"},
+		{"kms set", encryptionKeyValue("Database"), kmsKey, "cipher,default,id,kms,name"},
+		{"kms unset", kmsKey, encryptionKeyValue("Database"), "cipher,default,id,kms,name"},
 		{"cipher changed", encryptionKeyValue("Database"), aesKey, "cipher,default,id,name"},
-		{"cipher unchanged, conversion finished", aesKey, aesKey, "default,id,name"},
-		{"conversion unfinished", unconverted, aesKey, "cipher,default,id,name"},
-		{"renamed, conversion unfinished", unconverted, renamedUnconverted, "cipher,default,id,name"},
 	}
 	for _, uc := range cases {
 		fake.reset()
@@ -759,15 +752,16 @@ func cipherKeyEntity(unconverted int64) client.EncryptionKey {
 // it goes out in the body, a re-encryption which leaves items behind
 // without an error (moved onto the key meanwhile) warns, and one
 // failing part way (the cipher is saved) says the next apply finishes
-// it. An update sending no cipher carries no such hint.
+// it. Any other failure carries no such hint.
 func TestEncryptionKeyUpdateConvertsCipher(t *testing.T) {
 	unconverted := int64(0)
 	updateStatus := http.StatusOK
+	updateError := "Re-encrypted 3 of 4 items with Aes256Gcm; the rest keep their previous cipher. Fix the " +
+		"cause and save the key's cipher again to re-encrypt the remainder"
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateEncryptionKey": func(map[string]any) (int, any) {
 			if updateStatus != http.StatusOK {
-				return updateStatus, map[string]any{"error": "Re-encrypted 3 of 4 items with Aes256Gcm; the rest " +
-					"keep their previous cipher. Fix the cause and save the key's cipher again to re-encrypt the remainder"}
+				return updateStatus, map[string]any{"error": updateError}
 			}
 			return http.StatusOK, cipherKeyEntity(unconverted)
 		},
@@ -805,6 +799,9 @@ func TestEncryptionKeyUpdateConvertsCipher(t *testing.T) {
 	if !errorsContain(diags, "Re-encrypted 3 of 4") || !errorsContain(diags, "the next apply sends the cipher again") {
 		t.Errorf("failed re-encryption: %v", diags)
 	}
+	// A rename sends the key's own cipher too (a no-op for Cicada),
+	// and its failure says nothing about a re-encryption.
+	updateError = "upstream unavailable"
 	renamed := prior
 	renamed.Name = types.StringValue("renamed")
 	fake.reset()
@@ -812,16 +809,16 @@ func TestEncryptionKeyUpdateConvertsCipher(t *testing.T) {
 	if !diags.HasError() || errorsContain(diags, "the next apply sends the cipher again") {
 		t.Errorf("failed rename: %v", diags)
 	}
-	if _, sent := fake.sent("/write/UpdateEncryptionKey")["cipher"]; sent {
-		t.Error("a rename sent the cipher")
+	if sent := fake.sent("/write/UpdateEncryptionKey"); sent["cipher"] != "XChaCha20Poly1305" {
+		t.Errorf("a rename sent cipher %v", sent["cipher"])
 	}
 }
 
 // TestUnfinishedConversionPlansAnUpdate checks a key whose state counts
 // items a re-encryption left on another cipher plans an update (which
-// sends the cipher again, see TestEncryptionKeyUpdateBody) with a
-// warning, planning unknown what any update of the key does, while a
-// key with nothing left plans no change.
+// sends the key's cipher, as every update does: Cicada then finishes
+// the re-encryption) with a warning, planning unknown what any update
+// of the key does, while a key with nothing left plans no change.
 func TestUnfinishedConversionPlansAnUpdate(t *testing.T) {
 	config := map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Database")}
 	prior := func(unconverted int64) encryptionKeyModel {

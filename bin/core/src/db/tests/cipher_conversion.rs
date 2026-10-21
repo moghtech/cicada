@@ -161,10 +161,11 @@ async fn cipher_pending(key: &EncryptionKeyId) -> bool {
 /// rewrapped. The key must be usable first (409 otherwise, nothing
 /// saved). A row that fails keeps its previous cipher: the call
 /// errors with the remainder, the key counts it
-/// (`unconverted_items`), and sending the cipher again converts it,
-/// as it does data moved onto the key after a conversion. The
-/// conversion's setting ends with its own statements, so later
-/// content writes bump as usual.
+/// (`unconverted_items`), and sending the cipher again converts it.
+/// Sent again with nothing unfinished, the key's own cipher is a
+/// no-op (no load of the key, data moved onto it left as is until
+/// the next change converts it). The conversion's setting ends with
+/// its own statements, so later content writes bump as usual.
 pub(super) async fn cipher_conversion_suite() {
   let admin = user_client("cc-admin", true, Vec::new()).await;
   let args = write_args(admin.clone());
@@ -573,6 +574,25 @@ pub(super) async fn cipher_conversion_suite() {
     EncryptionKeyCipher::XChaCha20Poly1305
   );
   assert!(!cipher_pending(&cold.id).await);
+  // Its own cipher, sent along with another change (as Terraform
+  // sends it with every update), re-encrypts nothing, so it takes
+  // no loaded key either.
+  let renamed = UpdateEncryptionKey {
+    id: cold.id.clone(),
+    cipher: Some(EncryptionKeyCipher::XChaCha20Poly1305),
+    name: Some(String::from("cc-cold-renamed")),
+    path: None,
+    provider: None,
+    default: None,
+    app: None,
+    kms: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(renamed.name, "cc-cold-renamed");
+  assert_eq!(renamed.cipher, EncryptionKeyCipher::XChaCha20Poly1305);
+  assert!(!cipher_pending(&cold.id).await);
 
   // ==== the conversion onto AES-256-GCM ====
 
@@ -685,8 +705,10 @@ pub(super) async fn cipher_conversion_suite() {
   // ==== data moved onto the key after the conversion ====
 
   // An environment under another (XChaCha) key moved onto k: its
-  // secret's data keeps XChaCha, uncounted (nothing is pending),
-  // until the cipher is sent again.
+  // secret's data keeps XChaCha, uncounted (nothing is pending).
+  // Sending k's cipher again does nothing then: the same cipher only
+  // finishes an unfinished re-encryption. The next change of k's
+  // cipher (below) converts it with everything else.
   let env_other = CreateEnvironment {
     name: String::from("cc-env-other"),
     parent: None,
@@ -736,7 +758,14 @@ pub(super) async fn cipher_conversion_suite() {
     .await
     .unwrap();
   assert_eq!(resent.unconverted_items, 0);
-  late_row.assert_on(&k.id, "Aes256Gcm").await;
+  assert!(!cipher_pending(&k.id).await);
+  let (late_data, _) = late_row.read().await;
+  assert!(
+    late_data.data.starts_with("$xchacha20poly1305$"),
+    "the same cipher sent again re-encrypts nothing"
+  );
+  // The move rewrapped its data key with k's cipher.
+  assert!(late_data.key.starts_with("$aes256gcm$"));
   held.push(late_row);
 
   // ==== a conversion failing part way ====

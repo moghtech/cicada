@@ -418,10 +418,12 @@ export interface EncryptionKeyEntity {
 	 * provider credentials, app secrets, archived ones included)
 	 * still encrypted with another cipher. Nonzero marks an unhealthy
 	 * key: a change of its cipher that failed part way (or was cut
-	 * off), finished by sending the key's cipher again. 0 once a run
+	 * off), finished by sending the key's cipher again (otherwise a
+	 * no-op). 0 once a run
 	 * converted everything. Data moved onto the key from one using
 	 * another cipher keeps its own (a rotation only rewraps the data
-	 * key), uncounted until the next re-encryption converts it.
+	 * key), uncounted: a change of the key's cipher converts it,
+	 * like everything else under the key.
 	 */
 	unconverted_items?: U64;
 	/**
@@ -7475,10 +7477,13 @@ export interface UpdateEncryptionKey {
 	 * previous cipher (it still decrypts) and the call errors once
 	 * the rest are done, the cipher changed either way: the entity's
 	 * `unconverted_items` counts the remainder, and sending the
-	 * key's cipher again (the same one) re-encrypts it, as it does
-	 * data moved onto the key from one using another cipher. An
-	 * item written meanwhile is encrypted with the new cipher by its
+	 * key's cipher again (the same one) re-encrypts it. An item
+	 * written meanwhile is encrypted with the new cipher by its
 	 * writer.
+	 * 
+	 * Sending the key's current cipher does nothing otherwise (no
+	 * scan of the key's data, no load of the key), so clients may
+	 * send it with every update.
 	 */
 	cipher?: EncryptionKeyCipher;
 }

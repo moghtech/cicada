@@ -385,13 +385,14 @@ Saving a new cipher re-encrypts every item under the key, one item at a time. Ea
 - **The contents stay the same.** Files, secrets, checkpoints and provider credentials keep their `updated_at`. Devices don't fetch them again, and environment fingerprints hold still.
 - **The key must be loaded.** A key awaiting initialization refuses the change with `409`, and keeps its cipher.
 - **Items written meanwhile are fine.** A write during the change already uses the new cipher.
+- **Sending the same cipher does nothing.** Clients may send the key's current cipher with any update, as Terraform does. Only a change of the cipher re-encrypts, or finishing an unfinished one (see below).
 
 A failure on one item does not stop the others. The failed item keeps its previous cipher and still decrypts. The new cipher stays saved, and the call reports what was left behind. The key then counts the remainder as `unconverted_items`, and its page shows a warning with a **Finish Re-encryption** button. The button sends the same cipher again, which re-encrypts the rest. Terraform sends it again on its next apply.
 
 <details>
 <summary>Data moved onto a key, and single item re-encryption</summary>
 
-- The filesystem / environment wide rotations and `RotateEncryptionKey` only rewrap the data keys, under the target key's cipher. Moved data keeps the cipher it was written with, and the target key does not count it. Saving the target key's cipher again re-encrypts it.
+- The filesystem / environment wide rotations and `RotateEncryptionKey` only rewrap the data keys, under the target key's cipher. Moved data keeps the cipher it was written with, and the target key does not count it. The next change of the target key's cipher re-encrypts it, along with everything else under the key.
 - The per-item envelope rotations (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`, `RotateCheckpointEnvelopeKey`) re-encrypt one item under its key's cipher. The file and secret pages offer the first two as **Rotate Envelope**. Unlike a cipher change, they count as a content change and move the item's `updated_at`.
 
 </details>

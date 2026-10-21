@@ -52,14 +52,15 @@ CREATE TABLE encryption_keys (
   cipher                  TEXT NOT NULL DEFAULT 'XChaCha20Poly1305'
     CHECK (cipher IN ('XChaCha20Poly1305', 'Aes256Gcm')),
   -- Whether a re-encryption under `cipher` is unfinished: set by
-  -- every update sending a cipher (a change, or the current one
-  -- sent again to finish a run), cleared by the run that leaves
-  -- nothing under the key on another cipher. While set, the key's
-  -- entity counts what is left (`unconverted_items`), a scan of
-  -- everything under the key that its reads are spared otherwise.
-  -- Data moved onto the key later keeps its own cipher (a rotation
-  -- only rewraps the data key) without setting it: the next
-  -- re-encryption converts it.
+  -- an update changing the cipher (and by one sending the same
+  -- cipher again while set, which runs the re-encryption again),
+  -- cleared by the run that leaves nothing under the key on another
+  -- cipher. Sending the key's cipher again while it is clear does
+  -- nothing. While set, the key's entity counts what is left
+  -- (`unconverted_items`), a scan of everything under the key that
+  -- its reads are spared otherwise. Data moved onto the key later
+  -- keeps its own cipher (a rotation only rewraps the data key)
+  -- without setting it: the next re-encryption converts it.
   cipher_pending          BOOLEAN NOT NULL DEFAULT FALSE,
   key                     TEXT,
   verification            TEXT NOT NULL,

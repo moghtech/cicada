@@ -477,6 +477,22 @@ pub async fn stored_bytes(
   Ok(u64::try_from(bytes).unwrap_or_default())
 }
 
+/// Whether a conversion of `key` is unfinished (`cipher_pending`):
+/// what sending the key's own cipher again finishes.
+pub async fn conversion_pending(
+  key: &EncryptionKeyId,
+) -> mogh_error::Result<bool> {
+  sqlx::query_scalar(
+    "SELECT cipher_pending FROM encryption_keys WHERE id = $1",
+  )
+  .bind(id_uuid(key)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query the key's cipher conversion")
+  .map(|pending| pending.unwrap_or_default())
+  .map_err(Into::into)
+}
+
 /// Ends a conversion of `key` to `cipher`: its `cipher_pending`
 /// set while `left` envelopes are still on another cipher, cleared
 /// otherwise. Only while the key still uses `cipher`: a change

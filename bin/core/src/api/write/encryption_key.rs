@@ -884,9 +884,21 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         );
       }
     }
+    // A cipher re-encrypts everything under the key when it changes
+    // the key's cipher, or when it is the key's own sent again while
+    // a re-encryption is unfinished (which finishes it). Otherwise it
+    // is a no-op, never a scan of the key's data: a client may send
+    // the key's cipher with every update (Terraform does).
+    if let Some(cipher) = self.cipher
+      && cipher == encryption_key.cipher
+      && !query::conversion::conversion_pending(&encryption_key.id)
+        .await?
+    {
+      self.cipher = None;
+    }
     // The app key must be usable before it holds the flag: new
     // app secrets are sealed under it right away, and the existing
-    // ones move onto it. So must a key whose cipher is sent: the
+    // ones move onto it. So must a key being re-encrypted: the
     // cipher is only saved along with re-encrypting everything under
     // the key with it.
     let make_app = self.app == Some(true);

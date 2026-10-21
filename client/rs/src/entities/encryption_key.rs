@@ -84,10 +84,12 @@ pub struct EncryptionKeyEntity {
   /// provider credentials, app secrets, archived ones included)
   /// still encrypted with another cipher. Nonzero marks an unhealthy
   /// key: a change of its cipher that failed part way (or was cut
-  /// off), finished by sending the key's cipher again. 0 once a run
+  /// off), finished by sending the key's cipher again (otherwise a
+  /// no-op). 0 once a run
   /// converted everything. Data moved onto the key from one using
   /// another cipher keeps its own (a rotation only rewraps the data
-  /// key), uncounted until the next re-encryption converts it.
+  /// key), uncounted: a change of the key's cipher converts it,
+  /// like everything else under the key.
   #[serde(default)]
   pub unconverted_items: U64,
   /// Whether the key loads by itself after a Core restart: false

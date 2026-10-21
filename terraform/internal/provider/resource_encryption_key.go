@@ -234,8 +234,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"unchanged, so the items keep their `updated_at`. The key must be loaded (a `Memory` key " +
 					"initialized). A re-encryption failing part way fails the apply with the new cipher saved, and " +
 					"`unconverted_items` counts what kept another cipher: the next apply sends the cipher again " +
-					"(its plan shows the update), re-encrypting the remainder. The provider only sends `cipher` " +
-					"when it changes, or while `unconverted_items` counts a remainder." + keptWhenRemoved,
+					"(its plan shows the update), re-encrypting the remainder. Every update sends `cipher`: Cicada " +
+					"takes the key's own cipher as a no-op unless a re-encryption is unfinished." + keptWhenRemoved,
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -670,10 +670,10 @@ func (r *encryptionKeyResource) ModifyPlan(ctx context.Context, req resource.Mod
 // was saved).
 const partialConversion = "; the rest keep their previous cipher"
 
-// conversionPending reports whether an update sends the planned cipher
-// again to finish an unfinished re-encryption: state counts items left
-// on another cipher, and the planned cipher (what Core re-encrypts them
-// with) is known.
+// conversionPending reports whether an update finishes an unfinished
+// re-encryption: state counts items left on another cipher, and the
+// planned cipher (what Core re-encrypts them with, sent with every
+// update) is known.
 func conversionPending(unconverted types.Int64, plannedCipher types.String) bool {
 	return !unconverted.IsNull() && !unconverted.IsUnknown() && unconverted.ValueInt64() > 0 &&
 		!plannedCipher.IsNull() && !plannedCipher.IsUnknown()
@@ -681,9 +681,10 @@ func conversionPending(unconverted types.Int64, plannedCipher types.String) bool
 
 // planUnfinishedConversion plans the update finishing the
 // re-encryption the prior state left unfinished, with a warning saying
-// why the key updates. Terraform only sends `cipher` when it changes,
-// and the refresh reads the saved cipher back, so without this nothing
-// would send it again. The update plans unknown what any update of the
+// why the key updates. The refresh reads the saved cipher back, so the
+// configuration matches the state and no update would be planned
+// otherwise; the update sends the key's cipher, which Cicada takes as
+// the re-encryption to finish. It plans unknown what any update of the
 // key does. A create has nothing to finish, a destroy nothing to plan.
 func planUnfinishedConversion(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
@@ -709,8 +710,8 @@ func planUnfinishedConversion(ctx context.Context, req resource.ModifyPlanReques
 }
 
 // warnUnconverted warns when items under the key are still on
-// another cipher after an update which sent the cipher answered
-// without an error: items moved onto the key while it re-encrypted.
+// another cipher after an update answered without an error: items
+// moved onto the key while it re-encrypted.
 func warnUnconverted(key *client.EncryptionKey, diags *diag.Diagnostics) {
 	if key.UnconvertedItems > 0 {
 		diags.AddWarning("Cipher change unfinished",
@@ -845,18 +846,15 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	if res.Diagnostics.HasError() {
 		return
 	}
+	// `cipher` goes out with every update: Cicada only re-encrypts the
+	// key's data when it changes the key's cipher, or to finish an
+	// unfinished re-encryption (see planUnfinishedConversion), and
+	// takes the key's own cipher as a no-op otherwise.
 	body := map[string]any{
 		"id":      state.Id.ValueString(),
 		"name":    plan.Name.ValueString(),
 		"default": plan.Default.ValueBool(),
-	}
-	// `cipher` only goes out when it changes, or to finish the
-	// re-encryption the state counts unfinished: sending it re-encrypts
-	// everything under the key with it, which an unrelated update
-	// should not.
-	sendsCipher := !plan.Cipher.Equal(state.Cipher) || conversionPending(state.UnconvertedItems, plan.Cipher)
-	if sendsCipher {
-		body["cipher"] = optString(plan.Cipher)
+		"cipher":  optString(plan.Cipher),
 	}
 	// `app` only goes out when it changes: changing it needs a super
 	// admin (and setting it moves every app secret onto the key),
@@ -908,7 +906,7 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 		if setsApp && strings.Contains(detail, partialAppMove) {
 			detail += "\n\nA move of the app secrets failing part way keeps the app flag on the key. " + finishAppMove
 		}
-		if sendsCipher && strings.Contains(detail, partialConversion) {
+		if strings.Contains(detail, partialConversion) {
 			detail += "\n\nThe key's new cipher is saved, and the refresh counts what kept another cipher in " +
 				"`unconverted_items`: once the cause is fixed, the next apply sends the cipher again (its plan " +
 				"shows the update), re-encrypting the remainder."
@@ -923,9 +921,7 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	if setsApp {
 		warnUnmovedAppSecrets(&key, &res.Diagnostics)
 	}
-	if sendsCipher {
-		warnUnconverted(&key, &res.Diagnostics)
-	}
+	warnUnconverted(&key, &res.Diagnostics)
 	// The kept copy is the state's: Core never returns it again
 	// (generatedKey plans it so; this covers a plan from before it).
 	if plan.GeneratedKey.IsUnknown() {
