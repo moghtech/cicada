@@ -18,20 +18,29 @@
 //! keeps its old cipher, which it still decrypts with (each
 //! ciphertext records its cipher), and does not stop the run. The key
 //! counts what is left (`unconverted_items`) until a run converts it.
+//!
+//! The key's own verification blob, what every load checks the key
+//! material against, is encrypted again first
+//! ([convert_verification]), with both blobs checked against the
+//! loaded key: a check failing stops the run before any data.
 
 use cicada_client::entities::encryption_key::{
   EncryptionKeyCipher, EncryptionKeyId,
 };
-use mogh_encryption::Cipher;
+use mogh_encryption::{Cipher, Key};
+use mogh_error::anyhow::{Context as _, anyhow};
 
 use crate::db::query::{
   self,
-  conversion::{EnvelopeHolder, UnconvertedRow},
+  conversion::{EnvelopeHolder, StoredVerification, UnconvertedRow},
 };
 
 use super::{
   envelope::{reencrypt_envelope, rewrap_key_half},
-  keys::{cipher_of, usable_encryption_key},
+  keys::{
+    cipher_of, new_verification, usable_encryption_key,
+    verify_master_key,
+  },
   rotation::page_size,
 };
 
@@ -48,8 +57,9 @@ enum Converted {
 }
 
 /// Encrypts everything under `key` again with `cipher`, the key's
-/// new cipher: every envelope with a layer on another cipher (the
-/// data re-encrypted under a fresh data key, or just the data key
+/// new cipher: its verification blob first ([convert_verification]),
+/// then every envelope with a layer on another cipher (the data
+/// re-encrypted under a fresh data key, or just the data key
 /// rewrapped when the data is on `cipher` already). The key must be
 /// loaded (409 while it awaits initialization).
 ///
@@ -57,14 +67,16 @@ enum Converted {
 /// run; the error reports the remainder, converted by sending the
 /// key's cipher again once the cause is fixed. Either way the run
 /// ends by counting what is left under the key, and leaves the key's
-/// `cipher_pending` set while anything is. Returns the number of
-/// envelopes converted.
+/// `cipher_pending` set while anything is. A verification check
+/// failing stops the run before any row, the key left pending.
+/// Returns the number of envelopes converted.
 pub async fn convert_key_contents(
   key: &EncryptionKeyId,
   cipher: EncryptionKeyCipher,
 ) -> mogh_error::Result<u64> {
   // Every row is decrypted and encrypted again under the key.
-  usable_encryption_key(&key.0).await?;
+  let master = usable_encryption_key(&key.0).await?;
+  convert_verification(key, cipher, &master.key).await?;
   let target = cipher_of(cipher);
   let mut converted = 0u64;
   let mut listed = 0u64;
@@ -137,6 +149,88 @@ pub async fn convert_key_contents(
     );
   }
   Ok(converted)
+}
+
+/// Encrypts the key's verification blob again with `cipher`, unless
+/// it is on `cipher` already. Every load checks the key material
+/// against this blob, so a blob that does not verify the key would
+/// leave the key unloadable after the next restart, and its data
+/// unreadable. Two checks guard the replacement, against `master`,
+/// the loaded key:
+///
+/// - the stored blob must verify it, or the record would be
+///   re-anchored to other material than its own;
+/// - the new blob must verify it before it replaces the stored one.
+///
+/// The replacement is a compare-and-swap on the stored blob, and the
+/// key still using `cipher` (a later change of the cipher converts it
+/// itself). Read back afterwards, it must be on `cipher`. A check
+/// failing is an error: nothing is re-encrypted.
+async fn convert_verification(
+  key: &EncryptionKeyId,
+  cipher: EncryptionKeyCipher,
+  master: &Key,
+) -> mogh_error::Result<()> {
+  let Some(stored) =
+    query::conversion::verification_to_convert(key, cipher).await?
+  else {
+    return Ok(());
+  };
+  verify_master_key(
+    &stored.verification,
+    stored.encrypted.clone(),
+    stored.nonce.clone(),
+    master,
+  )
+  .context(
+    "The loaded key does not verify against its stored verification \
+    blob, which keeps it: nothing was re-encrypted",
+  )?;
+  let (verification, encrypted) = new_verification(master, cipher)?;
+  let new = StoredVerification {
+    verification,
+    encrypted: encrypted.data,
+    nonce: encrypted.nonce,
+  };
+  verify_master_key(
+    &new.verification,
+    new.encrypted.clone(),
+    new.nonce.clone(),
+    master,
+  )
+  .with_context(|| {
+    format!(
+      "The new verification blob, encrypted with {cipher}, does not \
+      verify the key: the stored one is kept, nothing was re-encrypted"
+    )
+  })?;
+  if !query::conversion::replace_verification_if(
+    key,
+    cipher,
+    &new,
+    &stored.encrypted,
+  )
+  .await?
+  {
+    info!(
+      "Skipped replacing the verification blob of key '{}': it was \
+      replaced during the conversion",
+      key.0
+    );
+    return Ok(());
+  }
+  if query::conversion::verification_to_convert(key, cipher)
+    .await?
+    .is_some()
+  {
+    return Err(
+      anyhow!(
+        "The key's new verification blob is not stored with {cipher}"
+      )
+      .into(),
+    );
+  }
+  Ok(())
 }
 
 /// Converts one listed row: its envelope is read again (the listing

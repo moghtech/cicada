@@ -477,6 +477,73 @@ pub async fn stored_bytes(
   Ok(u64::try_from(bytes).unwrap_or_default())
 }
 
+/// A key's stored verification blob: the random value, and its
+/// encryption under the key (no associated data).
+#[derive(Debug, Clone)]
+pub struct StoredVerification {
+  pub verification: String,
+  pub encrypted: String,
+  pub nonce: String,
+}
+
+/// The key's verification blob when it is encrypted with another
+/// cipher than `cipher` (told by its nonce, like the envelopes): what
+/// a conversion to `cipher` encrypts again. None when it is on
+/// `cipher` already (or the key is gone).
+pub async fn verification_to_convert(
+  key: &EncryptionKeyId,
+  cipher: EncryptionKeyCipher,
+) -> mogh_error::Result<Option<StoredVerification>> {
+  let Some(row) = sqlx::query(
+    "SELECT verification, verification_encrypted, verification_nonce \
+    FROM encryption_keys WHERE id = $1 \
+    AND nonce_cipher(verification_nonce) IS DISTINCT FROM $2",
+  )
+  .bind(id_uuid(key)?)
+  .bind(cipher.as_ref().to_string())
+  .fetch_optional(pool())
+  .await
+  .context("Failed to read the key's verification blob")?
+  else {
+    return Ok(None);
+  };
+  Ok(Some(StoredVerification {
+    verification: row.try_get("verification")?,
+    encrypted: row.try_get("verification_encrypted")?,
+    nonce: row.try_get("verification_nonce")?,
+  }))
+}
+
+/// Replaces the key's verification blob with `new` (encrypted with
+/// `cipher`), compare-and-swap on the blob it replaces
+/// (`expected_encrypted`, as read) and on the key still using
+/// `cipher`: a conversion started by a later change of the cipher
+/// keeps its own. True when it landed.
+pub async fn replace_verification_if(
+  key: &EncryptionKeyId,
+  cipher: EncryptionKeyCipher,
+  new: &StoredVerification,
+  expected_encrypted: &str,
+) -> mogh_error::Result<bool> {
+  let landed = sqlx::query(
+    "UPDATE encryption_keys SET verification = $2, \
+    verification_encrypted = $3, verification_nonce = $4 \
+    WHERE id = $1 AND cipher = $5 AND verification_encrypted = $6",
+  )
+  .bind(id_uuid(key)?)
+  .bind(&new.verification)
+  .bind(&new.encrypted)
+  .bind(&new.nonce)
+  .bind(cipher.as_ref().to_string())
+  .bind(expected_encrypted)
+  .execute(pool())
+  .await
+  .context("Failed to replace the key's verification blob")?
+  .rows_affected()
+    > 0;
+  Ok(landed)
+}
+
 /// Whether a conversion of `key` is unfinished (`cipher_pending`):
 /// what sending the key's own cipher again finishes.
 pub async fn conversion_pending(

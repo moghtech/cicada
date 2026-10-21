@@ -63,6 +63,11 @@ CREATE TABLE encryption_keys (
   -- without setting it: the next re-encryption converts it.
   cipher_pending          BOOLEAN NOT NULL DEFAULT FALSE,
   key                     TEXT,
+  -- A random value (base64url) and its encryption under the key, no
+  -- associated data: every load checks the key material against it.
+  -- A change of the cipher encrypts it again with the new one, both
+  -- blobs checked against the loaded key first
+  -- (encryption::conversion).
   verification            TEXT NOT NULL,
   verification_encrypted  TEXT NOT NULL,
   verification_nonce      TEXT NOT NULL,

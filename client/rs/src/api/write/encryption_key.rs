@@ -264,7 +264,12 @@ pub struct UpdateEncryptionKey {
   /// of every envelope are encrypted again (a fresh data key), which
   /// reads and writes back all the ciphertext under the key, unlike
   /// a key rotation. The contents are unchanged, so the items keep
-  /// their `updated_at`: devices do not fetch them again.
+  /// their `updated_at`: devices do not fetch them again. The key's
+  /// own verification blob (what every load checks the key material
+  /// against) is encrypted again first: the loaded key must verify
+  /// against the stored blob, and the new blob against the key,
+  /// before it replaces the stored one. A failed check stops the run
+  /// before any item.
   ///
   /// The key must be loaded (409 while it awaits initialization,
   /// 503 while it fails to load). An item that fails keeps its

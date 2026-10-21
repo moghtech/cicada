@@ -381,6 +381,7 @@ Every ciphertext (encryption file, secret, or credential) carries a **format mar
 Saving a new cipher re-encrypts every item under the key, one item at a time. Each item gets a fresh data key, and both layers of its envelope use the new cipher.
 
 - **Everything under the key is covered.** That includes files, secrets and their checkpoints, the provider credentials the key bootstraps, and the app secrets under it. Archived items are included.
+- **The key's verification blob is renewed first.** Every load checks the key material against this blob. Cicada checks the loaded key against the stored blob, then creates a new blob with the new cipher. The new blob must verify the key before it replaces the stored one. If a check fails, the change stops before any item is re-encrypted.
 - **The cost grows with the data.** A key rotation only rewraps the small data keys. A cipher change reads and writes back all the ciphertext under the key, checkpoints included. The cipher setting on the key page shows how much the key holds.
 - **The contents stay the same.** Files, secrets, checkpoints and provider credentials keep their `updated_at`. Devices don't fetch them again, and environment fingerprints hold still.
 - **The key must be loaded.** A key awaiting initialization refuses the change with `409`, and keeps its cipher.

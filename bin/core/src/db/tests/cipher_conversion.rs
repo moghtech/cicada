@@ -24,12 +24,20 @@ use super::*;
 use crate::db::query::provider as sp;
 
 /// A Memory key using `cipher`, seeded into the process key map
-/// like [seeded_memory_key].
+/// like [seeded_memory_key], but with a real verification blob of its
+/// material (`byte` repeated): a cipher conversion checks the loaded
+/// key against it before anything else.
 async fn seeded_key_with_cipher(
   name: &str,
   byte: u8,
   cipher: EncryptionKeyCipher,
 ) -> EncryptionKeyRecord {
+  let (verification, encrypted) =
+    crate::encryption::new_verification(
+      &mogh_encryption::Key::from_bytes(&mut [byte; 32]),
+      cipher,
+    )
+    .unwrap();
   let key = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
       kms: false,
@@ -39,9 +47,9 @@ async fn seeded_key_with_cipher(
       path: None,
       provider: None,
       key_id: None,
-      verification: String::from("verification"),
-      verification_encrypted: String::from("verification-encrypted"),
-      verification_nonce: String::from("verification-nonce"),
+      verification,
+      verification_encrypted: encrypted.data,
+      verification_nonce: encrypted.nonce,
       cipher,
       default: false,
       app: false,
@@ -150,6 +158,35 @@ async fn cipher_pending(key: &EncryptionKeyId) -> bool {
   .unwrap()
 }
 
+/// Asserts the key's verification blob is encrypted with `cipher`
+/// (its format marker and nonce), and still verifies the key's
+/// material (`byte` repeated): what every load of the key checks.
+async fn assert_verification_on(
+  key: &EncryptionKeyId,
+  byte: u8,
+  cipher: &str,
+) {
+  let record = query::encryption_key::get_encryption_key(&key.0)
+    .await
+    .unwrap();
+  let (marker, nonce) = match cipher {
+    "Aes256Gcm" => ("$aes256gcm$", 16),
+    _ => ("$xchacha20poly1305$", 32),
+  };
+  assert!(
+    record.verification_encrypted.starts_with(marker),
+    "verification blob on {cipher}"
+  );
+  assert_eq!(record.verification_nonce.len(), nonce);
+  crate::encryption::verify_master_key(
+    &record.verification,
+    record.verification_encrypted,
+    record.verification_nonce,
+    &mogh_encryption::Key::from_bytes(&mut [byte; 32]),
+  )
+  .expect("the verification blob verifies the key");
+}
+
 /// Changing a key's cipher (UpdateEncryptionKey with `cipher`)
 /// re-encrypts everything under the key with it, both layers of
 /// every envelope (secrets, files, checkpoints, a provider
@@ -164,20 +201,33 @@ async fn cipher_pending(key: &EncryptionKeyId) -> bool {
 /// (`unconverted_items`), and sending the cipher again converts it.
 /// Sent again with nothing unfinished, the key's own cipher is a
 /// no-op (no load of the key, data moved onto it left as is until
-/// the next change converts it). The conversion's setting ends with
-/// its own statements, so later content writes bump as usual.
+/// the next change converts it). The key's verification blob is
+/// converted first, checked against the loaded key before and
+/// after: a key not matching its blob stops the run before any data.
+/// The conversion's setting ends with its own statements, so later
+/// content writes bump as usual.
 pub(super) async fn cipher_conversion_suite() {
   let admin = user_client("cc-admin", true, Vec::new()).await;
   let args = write_args(admin.clone());
   let rargs = read_args(admin.clone());
-  let k = seeded_memory_key("cc-k", 81).await;
+  let k = seeded_key_with_cipher(
+    "cc-k",
+    81,
+    EncryptionKeyCipher::XChaCha20Poly1305,
+  )
+  .await;
   let aes = seeded_key_with_cipher(
     "cc-aes",
     82,
     EncryptionKeyCipher::Aes256Gcm,
   )
   .await;
-  let other = seeded_memory_key("cc-other", 83).await;
+  let other = seeded_key_with_cipher(
+    "cc-other",
+    83,
+    EncryptionKeyCipher::XChaCha20Poly1305,
+  )
+  .await;
   // A few rows walk several pages.
   crate::encryption::set_test_page_size(2);
 
@@ -546,6 +596,7 @@ pub(super) async fn cipher_conversion_suite() {
     Some("Aes256Gcm")
   );
   assert_eq!(nonce_cipher("not-a-nonce").await, None);
+  assert_verification_on(&k.id, 81, "XChaCha20Poly1305").await;
 
   // A key awaiting initialization is not converted, and keeps its
   // cipher: re-encrypting takes it loaded.
@@ -634,6 +685,9 @@ pub(super) async fn cipher_conversion_suite() {
   assert_eq!(converted.cipher, EncryptionKeyCipher::Aes256Gcm);
   assert_eq!(converted.unconverted_items, 0);
   assert!(!cipher_pending(&k.id).await);
+  // The key's own verification blob too, checked against the key
+  // before it replaced the stored one.
+  assert_verification_on(&k.id, 81, "Aes256Gcm").await;
   for row in &held {
     row.assert_on(&k.id, "Aes256Gcm").await;
   }
@@ -753,12 +807,20 @@ pub(super) async fn cipher_conversion_suite() {
       .unwrap()
   };
   assert_eq!(key_entity().await.unconverted_items, 0);
+  let blob = async || {
+    query::encryption_key::get_encryption_key(&k.id.0)
+      .await
+      .unwrap()
+      .verification_encrypted
+  };
+  let blob_before = blob().await;
   let resent = update(EncryptionKeyCipher::Aes256Gcm)
     .resolve(&args)
     .await
     .unwrap();
   assert_eq!(resent.unconverted_items, 0);
   assert!(!cipher_pending(&k.id).await);
+  assert_eq!(blob().await, blob_before, "nor its verification blob");
   let (late_data, _) = late_row.read().await;
   assert!(
     late_data.data.starts_with("$xchacha20poly1305$"),
@@ -839,6 +901,73 @@ pub(super) async fn cipher_conversion_suite() {
   for row in &held {
     row.assert_on(&k.id, "XChaCha20Poly1305").await;
   }
+  // Converted by the run failing part way already (its first step).
+  assert_verification_on(&k.id, 81, "XChaCha20Poly1305").await;
+
+  // ==== a key not matching its verification blob ====
+
+  // A key loaded with other material than its record verifies (a
+  // placeholder blob here): re-anchoring the record to it would leave
+  // the real key unloadable. The run stops before any data, the
+  // stored blob kept; the cipher is saved, and the key counts
+  // everything under it as unconverted.
+  let mismatched = seeded_memory_key("cc-mismatched", 85).await;
+  let env_mismatched = CreateEnvironment {
+    name: String::from("cc-env-mismatched"),
+    parent: None,
+    description: String::new(),
+    encryption_key: Some(mismatched.id.clone()),
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  let stray =
+    create_secret(&env_mismatched.id, "CC_STRAY", "cc-stray").await;
+  let err = UpdateEncryptionKey {
+    id: mismatched.id.clone(),
+    cipher: Some(EncryptionKeyCipher::Aes256Gcm),
+    name: None,
+    path: None,
+    provider: None,
+    default: None,
+    app: None,
+    kms: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap_err();
+  let message = format!("{:#}", err.error);
+  assert!(
+    message
+      .contains("does not verify against its stored verification"),
+    "{message}"
+  );
+  let record =
+    query::encryption_key::get_encryption_key(&mismatched.id.0)
+      .await
+      .unwrap();
+  assert_eq!(record.verification_encrypted, "verification-encrypted");
+  assert_eq!(record.cipher, EncryptionKeyCipher::Aes256Gcm);
+  assert!(cipher_pending(&mismatched.id).await);
+  Held {
+    label: "stray secret",
+    table: "secrets",
+    prefix: "data",
+    id: Some(crate::db::sql::id_uuid(&stray.id).unwrap()),
+    associated_data: stray.id.0.clone(),
+    plaintext: String::from("cc-stray"),
+    keeps_stamp: true,
+  }
+  .assert_on(&mismatched.id, "XChaCha20Poly1305")
+  .await;
+  // The secret and its "Create secret" checkpoint.
+  let entity = GetEncryptionKey {
+    id: mismatched.id.clone(),
+  }
+  .resolve(&rargs)
+  .await
+  .unwrap();
+  assert_eq!(entity.unconverted_items, 2);
 
   // ==== cleanup ====
 
@@ -859,15 +988,18 @@ pub(super) async fn cipher_conversion_suite() {
     sp::delete_provider(provider.id.0.clone()).await.unwrap();
   }
   purge_fs(&fs.id).await;
-  for id in [&secret.id, &second.id, &moved_in.id, &late.id] {
+  for id in
+    [&secret.id, &second.id, &moved_in.id, &late.id, &stray.id]
+  {
     for _ in 0..2 {
       query::secret::delete_secret(id.0.clone()).await.unwrap();
     }
   }
-  for id in [&env.id, &env_aes.id, &env_other.id] {
+  for id in [&env.id, &env_aes.id, &env_other.id, &env_mismatched.id]
+  {
     purge_env(id).await;
   }
-  for key in [&k.id, &aes.id, &other.id, &cold.id] {
+  for key in [&k.id, &aes.id, &other.id, &cold.id, &mismatched.id] {
     purge_key(key).await;
   }
 }
