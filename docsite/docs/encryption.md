@@ -558,27 +558,6 @@ Every ciphertext is encrypted with the `id` of the row holding it as its `associ
 
 A rollback stays a decrypt and a write. [Restoring a checkpoint](./checkpoints.md) reads it back under its own id and writes the value to the file or secret, encrypted again for that row. Rotations rewrap a data key under the associated data it was wrapped with, so moving keys never changes what a ciphertext is bound to.
 
-## Deleting is archiving
+## Archiving keys
 
-Deleting a key is blocked while any **active** resource references it, a checkpoint of an active file or secret included. Bulk move everything onto another key (or delete it) first. Deleting a key no active resource references archives it. A `tofu destroy` that archives everything encrypted under a key therefore archives the key too. Deleting an **archived** key removes it permanently, once nothing references it anymore.
-
-| Key state    | Loaded                                                                    | Flags                                                                                                                                | Resources under it                                                                                                                                                                                                       | The next delete                                                                                                                             |
-| ------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Active**   | Yes (a Memory key once initialized)                                       | All                                                                                                                                  | Read and written as usual                                                                                                                                                                                                | Archives the key. Refused while an active resource, or a checkpoint of one, references it.                                                  |
-| **Archived** | No. Skipped at startup, hidden from listings, unusable until **restored** | _Default_ and _App Key_ cleared. The [`kms` flag](#cicada-as-a-kms) survives, with wrap and unwrap answering `409` until the restore | Archived resources keep referencing it. Reading their contents (an old version of a soft-deleted secret on the [Vault API](./ecosystem/vault-api.md)) and restoring them answer `409`. Restore the encryption key first. | Purges the key. Refused (`400`) while archived resources still reference it. Purge them from the [archive](./checkpoints.md#archive) first. |
-| **Purged**   | Gone                                                                      | Gone                                                                                                                                 | Were purged before it                                                                                                                                                                                                    | None                                                                                                                                        |
-
-- The record is kept while archived, including any KMS-wrapped blob or remote secret ref. Archiving is therefore a clean way to retire, say, an OVH KMS key without Core contacting the KMS on every boot.
-- Archiving the app key needs a super admin. So do archiving and purging a key holding the [`kms` flag](#cicada-as-a-kms).
-- Restoring initializes the key on the spot, except for Memory keys, which always need their material submitted.
-
-<details>
-<summary>A failed load on restore, and the dependency order for restoring and purging</summary>
-
-- A self-loading key whose load fails (an unreachable KMS) still restores. Check `initialized` on the response. The key retries on first use, or takes the backed up material through Initialize.
-- An archived key still pins its provider. The provider can be archived too, but not permanently deleted until the key is purged.
-- The key cannot be restored while its provider is archived. Restore the provider first.
-- Restore the key before the resources. Restoring a resource whose key is archived answers `409`, including a folder holding a file on the key and a file or secret with a checkpoint on it.
-- Purge in the opposite order: the archived resources (files, secrets, checkpoints), then the key, then its provider.
-
-</details>
+Archiving a key is blocked while any non-archived resources reference it. [Bulk move](#rotation) everything onto another key first. Deleting an **archived** key removes it permanently.
