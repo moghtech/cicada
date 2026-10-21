@@ -62,6 +62,8 @@ Deleting an **active** resource archives it rather than destroying it. Deleting 
 - Name collisions on restore get a ` (restored)` suffix.
 - An archived filesystem's files stay as they were, but no read serves them (`404`) until the filesystem is restored.
 - An archived file, folder or secret takes no writes except the restore and the permanent delete. Restore it first to edit it.
+- An archived provider resolves no secret mapping and syncs no filesystem. Its sourced filesystems stay locked until it is restored. Deleting it permanently drops its mappings, and releases its filesystems with their synced files in place.
+- A provider is archived only once no active encryption key lives on it. Archived keys on it keep it from being deleted permanently until they are purged.
 
 <details>
 <summary>Archived resources in reads, writes and restores</summary>

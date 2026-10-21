@@ -21,15 +21,13 @@ flowchart LR
 
 Every provider kind takes these settings. Each provider may take additional settings, listed below.
 
-| Setting                                  | Meaning                                                                                                                                                                                                                                            |
-| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Name** (`name`)                        | Unique among active providers. Names label the provider in lists, errors and log lines.                                                                                                                                                            |
-| **Kind** (`kind`)                        | One of the kinds above. Fixed at creation.                                                                                                                                                                                                         |
-| **Endpoint** (`endpoint`)                | The service's base URL. The rules per kind are under [Endpoints](#endpoints).                                                                                                                                                                      |
-| **Cache TTL** (`cache_ttl_secs`)         | Kinds serving secrets. Fetched values are served from Core's memory cache for this many seconds before they are fetched again, per mapping. Default `120`.                                                                                         |
-| **Poll Interval** (`poll_interval_secs`) | Kinds serving filesystems. Seconds between automatic syncs of every filesystem sourced from the provider. Default `300`. `0` turns polling off and leaves **Refresh** as the only trigger.                                                         |
-| **Refresh**                              | Kinds serving filesystems. `RefreshProvider` syncs every filesystem sourced from the provider now. `RefreshFilesystem` syncs one.                                                                                                                  |
-| **Test**                                 | `TestProvider` verifies the endpoint and the credential against the service. A git host names no repository, so `TestRepository` tests one repository there instead. On a Cicada provider it tests one remote filesystem on top of the connection. |
+| Setting                                  | Meaning                                                                                                                                                                                    |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Name** (`name`)                        | Unique among active providers. Names label the provider in lists, errors and log lines.                                                                                                    |
+| **Kind** (`kind`)                        | One of the kinds above. Fixed at creation.                                                                                                                                                 |
+| **Endpoint** (`endpoint`)                | The service's base URL. The rules per kind are under [Endpoints](#endpoints).                                                                                                              |
+| **Cache TTL** (`cache_ttl_secs`)         | Kinds serving secrets. Fetched values are served from Core's memory cache for this many seconds before they are fetched again, per mapping. Default `120`.                                 |
+| **Poll Interval** (`poll_interval_secs`) | Kinds serving filesystems. Seconds between automatic syncs of every filesystem sourced from the provider. Default `300`. `0` turns polling off and leaves **Refresh** as the only trigger. |
 
 ### Endpoints
 
@@ -407,31 +405,3 @@ resource "cicada_provider" "ovh_token" {
   ]
 }
 ```
-
-## Verifying, updating and deleting a provider
-
-Creating a Vault, Barbican or Cicada provider verifies the credential first. **Test** re-checks it at any time. For OVH KMS the test unwraps one of the provider's keys, so it needs a key. A git host is tested per repository. Provider changes apply to the next fetch, sync or key load. Keys already cached keep working until Core restarts or they are **uninitialized**.
-
-- Changing the `endpoint` (or a Barbican or OVH KMS provider's `auth_endpoint`, or a Cicada provider's `credential_id`) needs the credential again in the same update. Core never sends a stored credential to a new endpoint. See [Changing a provider's endpoint](./access-control.md#changing-a-providers-endpoint). A provider on a workload identity needs its `jwt_path` again, which only a super admin sends.
-- Changing the endpoint or credential of a provider serving filesystems syncs every sourced filesystem right away. A rename or a new poll interval does not.
-- Once an encryption key lives on a provider (archived ones included), changing its connection or credential takes a super admin. An admin gets `403`. This covers the `endpoint`, the `auth_endpoint`, the `credential_id`, the inline credential and certificate parts, the credential file paths, the workload identity (`jwt_path` and its companions), dropping a git host's credential, and a Vault provider's `namespace`, `kv_mount` and `auth_mount`. Every load of those keys goes through the endpoint, which is handed their location on the KMS (or their wrapped material), so a provider pointed elsewhere could capture them. Renaming the provider, its cache and poll settings, and moving its stored credential to another bootstrap key stay open to any admin.
-- Moving a key to another provider (`provider` on `UpdateEncryptionKey`) takes a super admin for the same reason.
-- A provider that the app key loads through takes a super admin for every change but a rename. The same goes for a provider that another key [guarding the login providers' client secrets](./encryption.md#app-secrets) loads through.
-- Deleting a provider is refused while any _active_ encryption key lives on it, so delete the keys first. Deleting moves it to the [archive](./checkpoints.md#archive), from which it can be restored or permanently deleted. An archived provider resolves no mapping and syncs no filesystem. Its sources keep their filesystems locked, so half-stale trees are not edited by accident, and restoring it resumes syncing. Permanently deleting it releases the filesystems, leaving the synced files in place and editable, and drops its mappings.
-
-<details>
-<summary>Partial updates, concurrent edits, and archived keys on a provider</summary>
-
-`UpdateProvider` changes only the fields it sends.
-
-- A new `credential` switches the provider to database storage, under `encryption_key` when given, else its current bootstrap key, else the default key. A file path set by a super admin switches it to files, and a `jwt_path` to the workload identity, clearing the stored credential, the file paths and `credential_id`.
-- An empty string clears a credential file path or one part of the stored credential. An OvhKms provider can drop its token and keep its certificate (or the other way round), or drop a separate private key file once the certificate PEM holds the key. Any admin may clear a path.
-- What remains must still hold a credential for the kind, or a workload identity. OvhKms needs a token or a certificate, Barbican and Vault a token, and Cicada the API secret or signing key. A workload identity needs its companions, the Vault `role` or Barbican's `federation_idp` and `project_id`. A certificate key path also needs its certificate path. Breaking either rule is `400`, also when two concurrent updates break it together. A git host alone may end up without a credential.
-- An update keeping a stored credential part is refused with `409` when the stored credential changed after the update read it. A concurrent credential change is therefore never silently reverted. Retry it.
-- With the endpoint moving, send the credential inline. For OvhKms that means a complete credential on its own, the token or a `certificate` with its private key. The OvhKms parts sent then replace the stored credential, so a token sent alone drops a stored certificate. Or, as a super admin, send every stored path (`token_path`, `certificate_path`, `certificate_key_path`) again or clear it with an empty string. A path left out would still be read and sent to the new endpoint. Anything else is `400`, without naming the missing path.
-- An update that sends the `endpoint` while keeping a stored part is refused with `409` when a concurrent update moved the connection after it read the provider. The kept part would otherwise reach an endpoint it was never entered for. Retry it.
-- A Cicada provider's `credential_id` chooses its auth mode, so any change to it needs the credential again. Every update changing its endpoint, credential or `credential_id` is verified against the remote before it is stored. Sending the stored endpoint or `credential_id` back (compared trimmed) is no change.
-
-Archived keys keep referencing their provider. They cannot be restored while it is archived, and it cannot be permanently deleted until they are purged.
-
-</details>

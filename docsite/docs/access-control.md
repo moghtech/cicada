@@ -29,7 +29,7 @@ The last-super-admin guard keeps someone around who can grant the flags. Some wr
 
 - The flags above, on `UpdateUser` and on `CreateUser`.
 - The [app key](./encryption.md#app-secrets), and the keys and providers the login providers' client secrets load through.
-- Moving an encryption key to another provider, and changing the connection or credential of a [provider](./providers.md#verifying-updating-and-deleting-a-provider) any key lives on.
+- Moving an encryption key to another provider, and changing the connection or credential of a provider any key lives on, see [Providers with keys on them](#providers-with-keys-on-them).
 - [Login providers and trusted issuers](./setup/authentication.mdx#external-login).
 - A super admin's API keys and signing keys, beyond disabling or deleting one.
 - The fields naming [paths on the Core host](#paths-on-the-core-host).
@@ -132,7 +132,7 @@ The reason is what Core does with the file. Whoever sets both the path and the e
 <details>
 <summary>Clearing or re-sending a path, and providers with keys on them</summary>
 
-Clearing a path needs no super admin, since Core then reads nothing. Neither does sending the stored value back unchanged, which is no change. Admins keep every other field of these resources. A provider an encryption key lives on is the exception. Changing its connection or credential, a cleared path included, takes a super admin ([Verifying, updating and deleting a provider](./providers.md#verifying-updating-and-deleting-a-provider)).
+Clearing a path needs no super admin, since Core then reads nothing. Neither does sending the stored value back unchanged, which is no change. Admins keep every other field of these resources. A provider an encryption key lives on is the exception. Changing its connection or credential, a cleared path included, takes a super admin, see [Providers with keys on them](#providers-with-keys-on-them).
 
 </details>
 
@@ -161,6 +161,15 @@ A provider sends its stored credential to its endpoint. An admin allowed to edit
 - An update storing a new credential is refused with `409` when another update changed the `credential_id` meanwhile, since the credential was checked against the previous one.
 
 </details>
+
+### Providers with keys on them
+
+Every load of an External key goes through its provider. The provider's endpoint is handed the key's location on the KMS, or its wrapped material, so a provider pointed elsewhere could capture the key. Once a key lives on a provider, archived keys included, changing the provider's connection or credential therefore takes a super admin. An admin gets `403`.
+
+- **The connection and credential** are the `endpoint`, the `auth_endpoint`, the `credential_id`, the inline credential and its certificate parts, the credential file paths, the workload identity (`jwt_path` and its companions), and a Vault provider's `namespace`, `kv_mount` and `auth_mount`.
+- **Any admin keeps the rest.** That covers renaming the provider, its cache and poll settings, and moving its stored credential to another bootstrap key.
+- **Moving a key to another provider** (`provider` on `UpdateEncryptionKey`) takes a super admin for the same reason.
+- **A provider the app key loads through** takes a super admin for every change but a rename. So does a provider that another key [guarding login provider client secrets](./encryption.md#app-secrets) loads through.
 
 ### Remote Cicada identities
 
