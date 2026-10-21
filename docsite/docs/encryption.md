@@ -365,61 +365,6 @@ When using a **Memory** app key, or an External key whose provider chain ends at
 If the key is not initialized (such as after a restart), TOTP codes cannot be checked and stored login providers show as disabled. Make sure there is a way for an admin user to initialize the key, such as a password login with a passkey, an API or signing key, or a login provider in the Core config file instead of the database.
 :::
 
-## Ciphers
-
-Keys can be configured to encrypt with one of two AEAD ciphers. The cipher can be changed at any time with `UpdateEncryptionKey`, on the key page, or with [Terraform](./ecosystem/terraform.md#encryption-keys-and-rotation). A change re-encrypts everything under the key with the new cipher. Both ciphers use the same 32-byte master key, so switching cipher never touches the key material.
-
-| `cipher`                      | Notes                                                                                                                                                                                                                                                                                                                  |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `XChaCha20Poly1305` (default) | 192-bit random nonces, fast in software on every CPU.                                                                                                                                                                                                                                                                  |
-| `Aes256Gcm`                   | AES-256-GCM, hardware accelerated where AES-NI is available. Its 96-bit random nonces bound one key to roughly 2^32 encryptions. Every file, secret and checkpoint is one wrap of the master key, so rotate the master key (`RotateEncryptionKey` onto a fresh key) before a single key approaches billions of writes. |
-
-Every ciphertext (encryption file, secret, or credential) carries a **format marker** naming the cipher it was produced with. Decryption follows the marker, not the key's current setting. A key's data can mix both ciphers while a change is underway, and all of it stays readable.
-
-### Changing the cipher
-
-Saving a new cipher re-encrypts every item under the key, one item at a time. Each item gets a fresh data key, and both layers of its envelope use the new cipher.
-
-- **Everything under the key is covered.** That includes files, secrets and their checkpoints, the provider credentials the key bootstraps, and the app secrets under it. Archived items are included.
-- **The key's verification blob is renewed first.** Every load checks the key material against this blob. Cicada checks the loaded key against the stored blob, then creates a new blob with the new cipher. The new blob must verify the key before it replaces the stored one. If a check fails, the change stops before any item is re-encrypted.
-- **The cost grows with the data.** A key rotation only rewraps the small data keys. A cipher change reads and writes back all the ciphertext under the key, checkpoints included. The cipher setting on the key page shows how much the key holds.
-- **The contents stay the same.** Files, secrets, checkpoints and provider credentials keep their `updated_at`. Devices don't fetch them again, and environment fingerprints hold still.
-- **The key must be loaded.** A key awaiting initialization refuses the change with `409`, and keeps its cipher.
-- **Items written meanwhile are fine.** A write during the change already uses the new cipher.
-- **Sending the same cipher does nothing.** Clients may send the key's current cipher with any update, as Terraform does. Only a change of the cipher re-encrypts, or finishing an unfinished one (see below).
-
-A failure on one item does not stop the others. The failed item keeps its previous cipher and still decrypts. The new cipher stays saved, and the call reports what was left behind. The key then counts the remainder as `unconverted_items`, and its page shows a warning with a **Finish Re-encryption** button. The button sends the same cipher again, which re-encrypts the rest. Terraform sends it again on its next apply.
-
-<details>
-<summary>Data moved onto a key, and single item re-encryption</summary>
-
-- The filesystem / environment wide rotations and `RotateEncryptionKey` only rewrap the data keys, under the target key's cipher. Moved data keeps the cipher it was written with, and the target key does not count it. The next change of the target key's cipher re-encrypts it, along with everything else under the key.
-- The per-item envelope rotations (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`, `RotateCheckpointEnvelopeKey`) re-encrypt one item under its key's cipher. The file and secret pages offer the first two as **Rotate Envelope**. Unlike a cipher change, they count as a content change and move the item's `updated_at`.
-
-</details>
-
-## Bound ciphertexts
-
-Every ciphertext is encrypted with the id of the row holding it as associated data, so it only decrypts where it was written. Someone with write access to the database could copy a ciphertext onto another row, say an old checkpoint over a secret's current value. It then fails to decrypt instead of serving the old value.
-
-| Ciphertext                                                                    | Bound to                                                                                                                                                                                                          |
-| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A file's contents                                                             | The file's id                                                                                                                                                                                                     |
-| A secret's value                                                              | The secret's id                                                                                                                                                                                                   |
-| A checkpoint's data                                                           | The checkpoint's own id, not its file's or secret's. Each checkpoint is encrypted on its own and is never a copy of the live ciphertext. Neither can stand in for the other, and neither can another checkpoint's |
-| A provider credential, a login provider's client secret, a user's TOTP secret | The provider's or user's id                                                                                                                                                                                       |
-| The supporter key                                                             | Its own purpose (a single row)                                                                                                                                                                                    |
-
-A rollback stays a decrypt and a write. [Restoring a checkpoint](./checkpoints.md) reads it back under its own id and writes the value to the file or secret, encrypted for that row. Rotations rewrap a data key under the associated data it was wrapped with, so moving keys never changes what a ciphertext is bound to.
-
-## Key material in memory
-
-Loaded master keys, unwrapped data keys, decrypted contents, provider credentials and values fetched from remote stores are all held in buffers **wiped when dropped** (via `zeroize`). They never appear in logs.
-
-- **One buffer per master key** for the whole process, shared by reference. Uninitializing it or archiving its key wipes the material as soon as the last request using it completes. Plaintext stays wrapped through interpolation and env file assembly, and is unwrapped only where it becomes an API response body.
-- **Periphery does the same** for what it holds long term. The merged secrets kept in memory for an environment mount, and the contents snapshot behind each open file on a FUSE mount (one per file, shared by its open descriptors), are wiped when refreshed, closed or dropped. What Periphery has written to a tmpfs, and what the kernel keeps in its page cache, are the host's to protect.
-- **The limit.** This protects against secrets lingering in freed memory on the Core and Periphery hosts. It does not protect against a process image taken while a request is in flight. Keep swap encrypted or disabled and core dumps off, exactly as for any process that decrypts data.
-
 ## Rotation
 
 Rotating a resource to a different key re-encrypts only the wrapped data keys, not the data, so rotation is cheap. Checkpoints rotate with their resource, so history is never stranded on an old key. Both keys must be initialized to rotate.
@@ -434,20 +379,99 @@ curl -X POST https://cicada.example.com/write/RotateEncryptionKey \
 #      "providers": 1, "login_providers": 1, "users": 4, "supporter_key": 1, ... }
 ```
 
-- **Per filesystem.** Changing a filesystem's key rotates every file on it, archived files and checkpoints included. A rotation that fails part way leaves the rest on their previous keys, and flags the filesystem unhealthy with the unrotated count. Saving the key again rotates the remainder. Terraform does so on the next apply, see [Filesystems](./filesystems.md#encryption-key).
-- **Bulk move.** A key's page (`GetEncryptionKeyUsage`) shows everything encrypted with it. That covers filesystems using it, files, secrets, checkpoints, the credentials of the [providers](./providers.md#credentials) it bootstraps, the [app secrets](#app-secrets) it holds (login provider client secrets, users' TOTP secrets, the supporter key), and archived items still holding ciphertext. From there admins move everything between keys in either direction, via `RotateEncryptionKey`.
-- **Flags.** The _Default_ flag stays on the source key. A move off the app key takes the _App Key_ flag along and needs a super admin. So does a move carrying a login provider's client secret, or off a key the app secrets load through (see [App secrets](#app-secrets)).
+- **Rotate per filesystem.** Changing a filesystem's key rotates every file on it, archived files and checkpoints included. A rotation that fails part way leaves the rest on their previous keys, and flags the filesystem unhealthy with the unrotated count. Saving the key again rotates the remainder. Terraform does so on the next apply, see [Filesystems](./filesystems.md#encryption-key).
+- **Bulk move.** Admins can move everything at once between keys via `RotateEncryptionKey`.
 
-In [Terraform](./ecosystem/terraform.md), `lifecycle { create_before_destroy = true }` on every `cicada_encryption_key` makes a replacement (`tofu apply -replace=...`) create the new key, re-point every `encryption_key` reference and delete the old key last.
+### Terraform example
+
+In [Terraform](./ecosystem/terraform.md), `lifecycle { create_before_destroy = true }` on every `cicada_encryption_key` makes a replacement create the new key, re-point every `encryption_key` reference and delete the old key last.
+
+A version number in the configuration can trigger that replacement, so a plain `tofu apply` rotates the key, in CI as anywhere. The built-in `terraform_data` resource holds the version, and the key's `replace_triggered_by` replaces the key when it changes. The key's name carries the version too. Both keys exist for a moment, and key names are unique.
+
+```hcl title="Before"
+resource "terraform_data" "main_key_version" {
+  input = 1 # bump to rotate the key
+}
+
+resource "cicada_encryption_key" "main" {
+  name = "main-v${terraform_data.main_key_version.input}" # also names its key file: main-v1.ec
+  kind = "Disk"
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.main_key_version]
+  }
+}
+
+resource "cicada_environment" "prod" {
+  name           = "prod"
+  encryption_key = cicada_encryption_key.main.id
+}
+
+resource "cicada_filesystem" "app" {
+  name           = "app"
+  encryption_key = cicada_encryption_key.main.id
+}
+```
+
+To rotate, bump the version in a commit. Nothing else in the configuration changes.
+
+```hcl title="After"
+resource "terraform_data" "main_key_version" {
+  input = 2 # bump to rotate the key
+}
+```
+
+The next `tofu apply` runs in three steps.
+
+1. Terraform creates the key `main-v2`, with a new key file.
+2. It updates `prod` and `app` to the new key. Cicada rotates their secrets, files and checkpoints onto `main-v2`.
+3. It deletes `main-v1` last, which moves it to the Archive.
+
+The delete of `main-v1` is refused while anything else still uses it, such as resources outside the configuration. Move those with a bulk move, then apply again.
 
 <details>
-<summary>Refused targets, partial moves and what counts as a change</summary>
+<summary>Adopting the version on an existing key, keys with fixed material, and one-off rotations</summary>
 
-- An archived target key is refused (`400`).
-- **Contents stay put.** A rotated file or secret keeps its `updated_at` (a mounted file's mtime). Devices don't fetch it again, and environment fingerprints hold still. Only the per-item envelope rotations (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`), which re-encrypt the data, count as a change.
-- **Partial moves.** A move that fails part way leaves the already-moved items on the new key, and re-running it moves the rest. A move whose target loads through one of the providers the source bootstraps is refused with `400` before anything moves (see [Bootstrap keys and chains](./providers.md#bootstrap-keys-and-chains)).
+- **Adding the version to an existing key replaces it once.** Terraform counts the new `terraform_data` resource as a change. To avoid it, apply the `terraform_data` resource alone first, then add `replace_triggered_by` in a second apply.
+- **Some keys load what is already stored at their location.** A Disk key with an explicit `path`, and a Vault key, adopt the key found there. Put the version in their `path` as well, or the new key gets the old material.
+- **A key setting `key` needs new material each version.** Give its `random_bytes` the same trigger.
+
+```hcl
+resource "random_bytes" "main" {
+  length = 32
+  lifecycle {
+    replace_triggered_by = [terraform_data.main_key_version]
+  }
+}
+```
+
+- **A one-off rotation** works without the version: change the key's name, then run `tofu apply -replace=cicada_encryption_key.main`. A name change alone only renames the key.
 
 </details>
+
+## Ciphers
+
+Keys can be configured to encrypt with one of two AEAD ciphers. The cipher can be changed at any time with `UpdateEncryptionKey`, on the key page, or with [Terraform](./ecosystem/terraform.md#encryption-keys-and-rotation). A change re-encrypts everything under the key with the new cipher. Both ciphers use the same 32-byte master key, so the key material (ie. used for initialization) stays the same.
+
+| `cipher`                      | Notes                                                                                                                                                                                                                                                                                                                  |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `XChaCha20Poly1305` (default) | 192-bit random nonces, fast in software on every CPU.                                                                                                                                                                                                                                                                  |
+| `Aes256Gcm`                   | AES-256-GCM, hardware accelerated where AES-NI is available. Its 96-bit random nonces bound one key to roughly 2^32 encryptions. Every file, secret and checkpoint is one wrap of the master key, so rotate the master key (`RotateEncryptionKey` onto a fresh key) before a single key approaches billions of writes. |
+
+Every ciphertext (encryption file, secret, or credential) carries a **format marker** naming the cipher it was produced with. Decryption follows the marker, not the key's current setting. A key's data can mix both ciphers while a change is underway, and all of it stays readable.
+
+## Bound ciphertexts
+
+Every ciphertext is encrypted with the `id` of the row holding it as its `associated data`, so it only decrypts at the `id` it was written. A direct write to the database which copies a ciphertext onto another row, like an old checkpoint over a secret's current value, will then fail to decrypt.
+
+| Ciphertext                                                                    | Bound to                                                                                                                                       |
+| ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| A file's contents                                                             | The file's id                                                                                                                                  |
+| A secret's value                                                              | The secret's id                                                                                                                                |
+| A checkpoint's data                                                           | The checkpoint's own id, not its file's or secret's. Each checkpoint is encrypted on its own and is not just a copy of the current ciphertext. |
+| A provider credential, a login provider's client secret, a user's TOTP secret | The provider's or user's id                                                                                                                    |
+
+A rollback stays a decrypt and a write. [Restoring a checkpoint](./checkpoints.md) reads it back under its own id and writes the value to the file or secret, encrypted again for that row. Rotations rewrap a data key under the associated data it was wrapped with, so moving keys never changes what a ciphertext is bound to.
 
 ## Deleting is archiving
 
