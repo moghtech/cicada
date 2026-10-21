@@ -13,6 +13,48 @@ flowchart LR
   G -.->|"same name, read only"| E
 ```
 
+### Terraform example
+
+```hcl
+# Example billing service's secrets and config files.
+resource "cicada_environment" "billing" {
+  name = "billing"
+}
+
+resource "cicada_filesystem" "billing" {
+  name = "billing"
+}
+
+# Implied access: clients with the "billing" group may read
+# the "billing" environment / filesystem, no policy needed.
+resource "cicada_device" "billing_server" {
+  name   = "billing-server"
+  # Grants "read" to resources named "billing" (case-sensitive)
+  groups = ["billing"]
+}
+
+# Policy: use for more complex access, like granting write
+# access and including multiple resources.
+resource "cicada_policy" "billing_admin" {
+  name             = "billing-admin"
+  # Name multiple groups, environments, and filesystems.
+  groups           = ["billing-admin"]
+  environments     = [cicada_environment.billing.id]
+  filesystems      = [cicada_filesystem.billing.id]
+  # Add write grants
+  secret_write     = true
+  filesystem_write = true
+}
+
+# Users are granted the policy through the "billing-admin" group.
+resource "cicada_user" "alice" {
+  username = "alice"
+  password = var.alice_password
+  # Grants the "billing-admin" policy
+  groups   = ["billing-admin"]
+}
+```
+
 ## Users
 
 User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor. All of this is covered in [Authentication](./setup/authentication.mdx).
@@ -25,15 +67,16 @@ Three flags control user access: `enabled`, `admin`, and `super_admin`. Users ca
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `enabled`     | Basic access. A disabled user cannot log in and has no API access. Any open sessions stop working. Every API or signing key is refused with `403` _User is not enabled_. | Any admin, on users without admin. Only a super admin, on another admin. New users start disabled until an admin enables them, unless `enable_new_users` is set |
 | `admin`       | Full access to environments and filesystems. Manage devices, groups, policies, and users without admin.                                                                  | A super admin (another user)                                                                                                                                    |
-| `super_admin` | Grants and revokes _other_ users' `admin` and `super_admin` flags. The only user who can edit or delete another admin                                                    | A super admin (another user)                                                                                                                                    |
+| `super_admin` | Grants and revokes _other_ users' `admin` and `super_admin` flags. The only user who can edit or delete admins. They also are the only users which can manage the login configuration itself, otherwise admins could break out.         | A super admin (another user)                                                                                                                                    |
 
 ### Super admins
 
-Some writes take a super admin instead of an admin:
+While an **admin** gain full access to environments, filesystems, auditing capabilities, and non-admin user management, the **super admins** manage the admins
 
-- Updating the `admin` and `super_admin` flags on other users. Any admin can set `enabled` on non-admin users.
-- Any edit or delete of another admin, `enabled` included.
-- Ending another admin's sessions.
+These writes take a super admin instead of an admin:
+
+- **Updating the `admin` and `super_admin` flags on other users**. Any admin can set `enabled` on non-admin users.
+- **Any edit or delete of another admin**, `enabled` included, or ending an admin's sessions.
 - Choosing, unsetting or archiving the [app key](./encryption.md#app-secrets).
 - Any sensitive change to a provider or key in the [app key](./encryption.md#app-secrets) loading chain, for when the app key is using an [external provider](./encryption.md#external-keys).
 - Moving an encryption key to another provider, or updating a provider which any encryption key is attached to. See [Providers with keys on them](#providers-with-keys-on-them).
