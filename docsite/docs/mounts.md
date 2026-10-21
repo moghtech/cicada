@@ -1,6 +1,6 @@
 # Mounting on Devices
 
-The Periphery agent delivers [environments](./environments.md) and [filesystems](./filesystems.md) to a device as **mounts**. An [environment mount](#environment-mounts) writes the secrets of one or more environments to either a `.env` file, a directory of secret files, or as a Kubernetes Secret. A [filesystem mount](#filesystem-mounts) delivers a filesystem's files to either a tmpfs, a FUSE mount, or a Kubernetes Secret / ConfigMap. Mounts are declared in the Periphery config or environment through [mount specs](#common-spec-parameters).
+The Periphery agent delivers [environments](./environments.md) and [filesystems](./filesystems.md) to a device as **mounts**. An [environment mount](#environment-mounts) writes the secrets of one or more environments to either a `.env` file, a directory of secret files, or as a Kubernetes Secret. A [filesystem mount](#filesystem-mounts) delivers a filesystem's files to either a tmpfs, a FUSE mount, or a Kubernetes Secret / ConfigMap. Mounts are declared in the Periphery config through [mount specs](#common-spec-parameters).
 
 ```toml title="periphery.config.toml"
 default_mount_root = "/run/cicada"
@@ -27,9 +27,9 @@ If the application reading the files runs as a non-root user, make sure to set a
 
 ## Common spec parameters
 
-A mount spec begins with **the source to mount**. For filesystems, this is just the filesystem name. For environments, multiple can also be [combined](./environments.md#combining-environments) with `+` (eg. `shared+app/prod`). The source is then followed by `|`-separated `key=value` parameters in any order. Parameters with fixed choices (eg. `kind=tmpfs`, `transport=HTTP`) match case-insensitively.
+A mount spec begins with **the source to mount**. For filesystems, this is just the filesystem name. For environments, multiple can be [combined](./environments.md#combining-environments) with `+` (eg. `shared+app/prod`). The source is then followed by `|`-separated `key=value` parameters in any order. Parameters with fixed choices (eg. `kind=tmpfs`, `transport=HTTP`) match case-insensitively.
 
-The following parameters are the same on an environment and a filesystem mount. Each variant also has addition parameters, listed under [Environment mounts](#environment-mounts) and [Filesystem mounts](#filesystem-mounts).
+The following parameters are the same on an environment and a filesystem mount. Each variant also has additional parameters, listed under [Environment mounts](#environment-mounts) and [Filesystem mounts](#filesystem-mounts).
 
 | Parameter    | Aliases     | Default                          | Meaning                                                                                                                                                                   |
 | ------------ | ----------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -40,12 +40,12 @@ The following parameters are the same on an environment and a filesystem mount. 
 | `clear=`     |             | `true`                           | Clear the delivered file contents on Periphery shutdown. The contents are cleared by truncation. `clear=false` keeps the contents available across restarts.              |
 
 :::warning
-When running Periphery inside a container, mounts can only reach the host (and other containers) if they are inside a bind-mounted directory (default: `/run/cicada:/run/cicada`). Take care that a custom `default_mount_root` and any absolute paths used in per-spec `local=` parameters still end up inside a bind mounted directory, or they won't make it to the host or be usable by other containers.
+When running Periphery inside a container, mounts can only reach the host (and other containers) if they are inside a bind-mounted directory (default: `/run/cicada:/run/cicada`). Ensure that a custom `default_mount_root` (and any additional absolute paths) still end up inside a bind mounted directory. Otherwise, they won't make it to the host or be usable by other containers.
 :::
 
 ## Environment mounts
 
-An environment mount syncs the secrets of one or more [environments](./environments.md), written as required by the consuming application:
+An environment mount syncs the secrets of one or more [environments](./environments.md). They can be written in multiple ways, as required by the consuming application:
 
 | Kind                 | Written as                                                       |
 | -------------------- | ---------------------------------------------------------------- |
@@ -76,7 +76,7 @@ On top of the [common parameters](#common-spec-parameters), environment mounts t
 
 #### Additional notes
 
-- Entries resolved through [secret mappings](./environments.md#external-secret-providers) are included
+- Entries resolved through [secret mappings](./environments.md#external-secret-providers) are included.
 - The device must have [read access](./access-control.md) to every listed environment.
 - An integrated application can load typesafe environments directly through the [loader](./application-loader.md).
 - Changes are pushed over the websocket and new values generally land within a second, triggering any configured [change hooks](#change-hooks).
@@ -95,6 +95,8 @@ environments = [
 ]
 ```
 
+#### Additional notes
+
 - Secret descriptions become `#` comments above their entries.
 - A value containing `$` is written single quoted (`DB_PASSWORD='pa$$word'`). Compose's `env_file:`, systemd, and many `dotenv` libraries read a single quoted value literally, where compose and the dotenv libraries that expand variables would again substitute `$word` if it was unquoted or double quoted.
 - Once created, the file is rewritten in place through the same inode, so a bind mount of it into a container keeps seeing updates. A reader may briefly see the file truncated during a rewrite.
@@ -110,6 +112,8 @@ environments = [
   "app|kind=dir|local=app|uid=1000|mode=0444", # readable by anyone (docker-secrets style), owned by 1000
 ]
 ```
+
+#### Additional notes
 
 - Every sync brings the directory to exactly the current secrets. Removed secrets have their files deleted, as are stale entries of another kind (directories, symlinks).
 - Files are rewritten in place through their inode, so a container bind mounting one file (`-v /run/cicada/app/DB_PASSWORD:/run/secrets/db_password:ro`) keeps seeing updates. Usually it is better to mount the whole directory anyways if there are multiple secrets.
@@ -149,11 +153,13 @@ hooks = [
 
 On top of the [environment spec parameters](#environment-spec-parameters), environment kubernetes mounts take:
 
-| Parameter      | Aliases | Default                                                                                  | Meaning                                                                                                                                                                                                                                                                                                                                                                       |
-| -------------- | ------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `secret=`      | `name=` | Environment name (`app/prod` → `app-prod`)                                               | The Secret's name. Must be a valid lowercase DNS subdomain name.                                                                                                                                                                                                                                                                                                              |
+| Parameter      | Aliases | Default                                                                                         | Meaning                                                                                                                                                                                                                                                                                                                                                                       |
+| -------------- | ------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `secret=`      | `name=` | Environment name (`app/prod` → `app-prod`)                                                      | The Secret's name. Must be a valid lowercase DNS subdomain name.                                                                                                                                                                                                                                                                                                              |
 | `namespace=`   | `ns=`   | [`kubernetes_namespace`](./kubernetes.md#3-create-the-periphery-deployment), else the pod's own | Where the Secret lives. It has to exist: the mount creates the Secret, never the namespace.                                                                                                                                                                                                                                                                                   |
-| `secret_type=` |         | `Opaque`                                                                                 | The Secret's `type`, which Kubernetes never lets change afterwards. A typed Secret has required keys: `kubernetes.io/basic-auth` needs `username` or `password`, `kubernetes.io/tls` needs `tls.crt` and `tls.key`, `kubernetes.io/dockerconfigjson` needs `.dockerconfigjson`, so name the secrets accordingly, or the API refuses the write, logged and retried every sync. |
+| `secret_type=` |         | `Opaque`                                                                                        | The Secret's `type`, which Kubernetes never lets change afterwards. A typed Secret has required keys: `kubernetes.io/basic-auth` needs `username` or `password`, `kubernetes.io/tls` needs `tls.crt` and `tls.key`, `kubernetes.io/dockerconfigjson` needs `.dockerconfigjson`, so name the secrets accordingly, or the API refuses the write, logged and retried every sync. |
+
+#### Additional notes
 
 - `local=` is refused, and `uid=`, `gid=`, `mode=` and `clear=` are ignored
 - The Kubernetes Secret is labeled `app.kubernetes.io/managed-by=cicada-periphery` and annotated with its environments. A Secret that exists without the label belongs to something else and is never rewritten.
@@ -532,10 +538,10 @@ hooks = [
 ]
 ```
 
-| Parameter    | Default                                                                                            | Meaning                                                 |
-| ------------ | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| Parameter    | Default                                                                                                   | Meaning                                                 |
+| ------------ | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
 | `namespace=` | [`kubernetes_namespace`](./kubernetes.md#3-create-the-periphery-deployment), else the pod's own namespace | The namespace containing the workload.                  |
-| `timeout=`   | `10s`                                                                                              | For the patch request, a duration like the `http=` one. |
+| `timeout=`   | `10s`                                                                                                     | For the patch request, a duration like the `http=` one. |
 
 ### `process=`: Signal a process in a shared PID namespace
 
