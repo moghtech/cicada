@@ -98,7 +98,7 @@ The provider authenticates as a dedicated non-admin user of the remote, granted 
 ### Terraform example
 
 ```hcl
-# A workload identity: Use a projected service account token
+# Workload identity with a projected service account token
 # exchanged at the remote for a short lived Cicada token.
 resource "cicada_provider" "upstream" {
   name     = "upstream"
@@ -107,7 +107,7 @@ resource "cicada_provider" "upstream" {
   jwt_path = "/var/run/secrets/tokens/cicada" # super admin
 }
 
-# A signing key of the remote user.
+# Signing key of the remote user.
 resource "cicada_provider" "upstream_signing" {
   name           = "upstream-signing"
   kind           = "Cicada"
@@ -116,7 +116,7 @@ resource "cicada_provider" "upstream_signing" {
   encryption_key = cicada_encryption_key.bootstrap.id
 }
 
-# An API key of the remote user.
+# API key of the remote user.
 resource "cicada_provider" "upstream_api_key" {
   name           = "upstream-api-key"
   kind           = "Cicada"
@@ -207,7 +207,7 @@ Three authentication methods fit Vault. A workload identity stores nothing: the 
 ### Terraform example
 
 ```hcl
-# A workload identity: the projected service account token, logged in at
+# Workload identity using projected service account token, logged in at
 # the Kubernetes auth mount as a role bound to the service account.
 resource "cicada_provider" "vault" {
   name     = "vault"
@@ -281,7 +281,7 @@ In Path mode, the secret name inside a `[[placeholder]]` (case sensitive) become
 
 ## OpenStack Key Manager (Barbican)
 
-A `Barbican` provider reaches an [OpenStack Key Manager](https://docs.openstack.org/barbican/latest/). It serves [encryption keys](./encryption.md#openstack-key-manager-barbican-keys) and [secrets](./environments.md#openstack-key-manager-barbican-secrets).
+A `Barbican` provider connects to [OpenStack Key Manager](https://docs.openstack.org/barbican/latest/). It serves [encryption keys](./encryption.md#openstack-key-manager-barbican-keys) and [secrets](./environments.md#openstack-key-manager-barbican-secrets).
 
 ### Settings
 
@@ -292,12 +292,12 @@ A `Barbican` provider reaches an [OpenStack Key Manager](https://docs.openstack.
 
 ### Authentication methods
 
-Two authentication methods fit Barbican. An application credential is the usual choice, a static id and secret stored in Cicada. Keystone's federated login takes the pod's projected service account token instead, on a cloud whose Keystone trusts the cluster as an identity provider.
+Two authentication methods fit Barbican. An application credential is most common, which is just a static id / secret stored in Cicada. Keystone's federated login can also take a pod's projected service account token instead, on a cloud whose Keystone trusts the cluster as an identity provider.
 
-| Method                     | Attributes                                                        | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| -------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Application credential** | `credential_id`, `credential` / `token_path`                      | The id (UUID) of a [Keystone application credential](https://docs.openstack.org/keystone/latest/user/application_credentials.html) with access to the Key Manager, and its secret as the credential.                                                                                                                                                                                                                                 |
-| **Workload identity**      | `jwt_path`, `federation_idp`, `federation_protocol`, `project_id` | A token file on the Core host, such as a projected Kubernetes service account token, presented to Keystone's [federated login](https://docs.openstack.org/keystone/latest/admin/federation/configure_federation.html) under the identity provider and protocol ids, and scoped to `project_id`. `federation_protocol` defaults to `openid`. The provider then holds no application credential. Setting the path takes a super admin. |
+| Method                     | Attributes                                                        | Meaning                                                                                                                                                                                                                                                                                                                                     |
+| -------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Application credential** | `credential_id`, `credential` / `token_path`                      | The id (UUID) of a [Keystone application credential](https://docs.openstack.org/keystone/latest/user/application_credentials.html) with access to the Key Manager, and the associated secret as the credential.                                                                                                                             |
+| **Workload identity**      | `jwt_path`, `federation_idp`, `federation_protocol`, `project_id` | A token file on the Core host, such as a projected Kubernetes service account token, presented to Keystone's [federated login](https://docs.openstack.org/keystone/latest/admin/federation/configure_federation.html) under the identity provider and protocol ids, and scoped to `project_id`. `federation_protocol` defaults to `openid`. |
 
 ### Terraform example
 
@@ -309,7 +309,7 @@ resource "cicada_provider" "barbican" {
   endpoint       = "https://keymanager.example.com:9311"  # Key Manager
   auth_endpoint  = "https://keystone.example.com:5000"    # Keystone, where the credential is sent to authenticate
   credential_id  = "3a2b1c0d-9e8f-4765-b4a3-c2d1e0f9a8b7" # application credential id
-  credential     = var.openstack_app_credential_secret    # or token_path = "/run/secrets/..." (super admin)
+  credential     = var.openstack_app_credential_secret    # or token_path = "/run/secrets/..."
   encryption_key = cicada_encryption_key.bootstrap.id
 }
 
@@ -320,7 +320,7 @@ resource "cicada_provider" "barbican_federated" {
   kind                = "Barbican"
   endpoint            = "https://keymanager.example.com:9311"
   auth_endpoint       = "https://keystone.example.com:5000"
-  jwt_path            = "/var/run/secrets/tokens/keystone"     # super admin
+  jwt_path            = "/var/run/secrets/tokens/keystone"
   federation_idp      = "k8s"                                  # the identity provider registered in Keystone
   federation_protocol = "openid"                               # the default
   project_id          = "c1d2e3f4-5a6b-4c7d-8e9f-0a1b2c3d4e5f" # the project the token is scoped to
@@ -329,7 +329,7 @@ resource "cicada_provider" "barbican_federated" {
 
 ### Additional notes
 
-- The credential needs the standard access of the Key Manager: listing secrets (`GET /v1/secrets`) and reading payloads (`GET /v1/secrets/{id}/payload`) for [secrets](./environments.md#openstack-key-manager-barbican-secrets), and creating secrets for [encryption keys](./encryption.md#openstack-key-manager-barbican-keys).
+- The credential needs the standard access to the Key Manager: listing secrets (`GET /v1/secrets`) and reading payloads (`GET /v1/secrets/{id}/payload`) for [secrets](./environments.md#openstack-key-manager-barbican-secrets), and creating secrets for [encryption keys](./encryption.md#openstack-key-manager-barbican-keys).
 - Barbican secrets are static, so change detection uses the secret `href` and needs no extra permissions.
 
 ## OVH KMS
@@ -345,7 +345,7 @@ An `OvhKms` provider reaches an [OVHcloud KMS](https://www.ovhcloud.com/en/ident
 
 ### Authentication methods
 
-OVHcloud offers no workload identity, so every method keeps a secret in Cicada or in a file. A service account is the usual choice. Its client id and secret are stored in Cicada and exchanged for access tokens that last an hour. An access certificate authenticates with mTLS, its PEM stored in Cicada. A bearer token works for a Personal Access Token stored in Cicada, or for a service account token an agent renews in a file on the Core host.
+A service account authenticates with its client id / secret, which are stored in Cicada and exchanged for access tokens that last an hour. An access certificate authenticates with mTLS with its PEM stored in Cicada. A bearer token works for a Personal Access Token stored in Cicada, or for a service account token which a agent renews in a file.
 
 | Method                 | Attributes                                                                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ---------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -407,8 +407,6 @@ resource "cicada_provider" "ovh_token" {
   ]
 }
 ```
-
-- Listing service keys needs an IAM grant a wrap-only credential lacks, so creating the provider only checks its configuration and logs a service account in. **Test** unwraps one of the provider's keys, so it needs a key on the provider. Creating the first key exercises the KMS.
 
 ## Verifying, updating and deleting a provider
 
