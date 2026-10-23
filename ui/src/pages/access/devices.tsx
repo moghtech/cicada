@@ -133,7 +133,7 @@ export default function DevicesPage() {
                   // device:update on every group.
                   const refused = groups.length
                     ? null
-                    : groupsRequired(access, "device:update", "a device");
+                    : groupsRequired(access, "device:update");
                   if (refused) {
                     notifications.show({ message: refused, color: "red" });
                     return;

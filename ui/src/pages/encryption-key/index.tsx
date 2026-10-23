@@ -56,7 +56,7 @@ import type { CapabilityName } from "@/lib/capabilities";
 
 /** Why the provider of an External key is locked to the viewer. */
 const PROVIDER_MOVE_CUSTODY =
-  "Moving a key to another provider takes encryption_key:custody on it: every load of the key goes through its provider, which is handed the key's location on the KMS (or its wrapped material).";
+  "Moving the key takes encryption_key:custody on it.";
 
 /** Keyed by the key id ([keyedByParam]): the bulk move's picked
  * target and source belong to one key. */
@@ -528,13 +528,13 @@ function EncryptionKeyConfig({
               default: {
                 label: "Default Key",
                 description:
-                  "Used for newly encrypted data when no key is picked. Turning it on takes the flag off the current default key.",
+                  "The key new data encrypts under when none is picked.",
                 disabled: !updatable,
               },
               app: {
                 label: "App Key",
                 type: "boolean",
-                description: `Used for encryption of app-level data, like login providers. Only an admin can change it.${
+                description: `Encrypts app data, like login providers. Admins only.${
                   selfLoading
                     ? ""
                     : ` This key ${NOT_SELF_LOADING}. ${restartConsequence("it", memory)}`
@@ -545,7 +545,7 @@ function EncryptionKeyConfig({
                 label: "KMS (WrapKey / UnwrapKey)",
                 type: "boolean",
                 description:
-                  "Other Cicada Cores can wrap their keys under this key. The users a policy grants the key, or a group of the key's name, may call the WrapKey / UnwrapKey API against it. Only an admin can change it.",
+                  "Serves WrapKey / UnwrapKey to other Cores and the users granted it. Admins only.",
                 disabled: !admin,
               },
             },
@@ -571,7 +571,7 @@ function EncryptionKeyConfig({
                 label: "Key File",
                 placeholder: fullRecord ? "<name>.ec" : "Hidden",
                 description: hostPathDescription(
-                  "The key file, relative to Core's key directory or an absolute path on the Core host. It must already hold this key." +
+                  "The key file on the Core host, relative to the key directory or absolute." +
                     (fullRecord
                       ? ""
                       : " The current one stays hidden: reading it takes encryption_key:read."),
@@ -595,8 +595,8 @@ function EncryptionKeyConfig({
                     label="Provider"
                     description={`${
                       providerLabel
-                        ? `Move key initialization to another ${providerLabel} provider's credentials.`
-                        : "Move key initialization to another provider of the same kind's credentials."
+                        ? `Move the key to another ${providerLabel} provider.`
+                        : "Move the key to another provider of the same kind."
                     }${providerLocked ? ` ${PROVIDER_MOVE_CUSTODY}` : ""}`}
                   >
                     <ResourceSelector
@@ -670,8 +670,7 @@ function reencryptedVolume(
 /** The cipher field's description: what changing it does, and how
  * much it re-encrypts once the usage is known. */
 function cipherDescription(volume: ReencryptedVolume | undefined) {
-  const change =
-    "Changing it re-encrypts everything under this key with the new cipher. The contents stay the same, so devices don't fetch them again.";
+  const change = "Changing it re-encrypts everything under the key.";
   if (!volume) return change;
   if (volume.items === 0) {
     return `${change} Nothing is encrypted with this key yet.`;
@@ -768,8 +767,8 @@ function EncryptionKeyUsage({
       titleRight={total > 0 && <Badge variant="light">{total}</Badge>}
       description={
         total === 0
-          ? "Nothing uses this key yet. Assign it to a filesystem, file, or secret, or bulk move another key's items onto it."
-          : "Everything holding ciphertext under this key, including archived items, plus filesystems and environments using it as their entity-wide key, and providers bootstrapped by it."
+          ? "Nothing uses this key yet."
+          : "Everything encrypted under this key."
       }
       mt="md"
     >
@@ -1155,7 +1154,7 @@ function BulkMove({
     <Section
       title="Bulk Move"
       icon={<ICONS.Move size="1.3rem" />}
-      description="Move everything between this key and another one. Only the wrapped data keys are re-encrypted, not the data itself, so moves are cheap."
+      description="Move everything under this key to another one."
       mt="md"
     >
       <Group gap="md">

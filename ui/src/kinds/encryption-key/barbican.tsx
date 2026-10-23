@@ -5,8 +5,7 @@ import type { EncryptionKeyKindModule } from ".";
  * located by its ref on the row; the connection lives on the
  * provider. */
 export const Barbican: EncryptionKeyKindModule = {
-  description:
-    "Stored as a secret in an OpenStack Key Manager (Barbican), fetched through the provider automatically on startup.",
+  description: "Stored as a secret in OpenStack Key Manager (Barbican).",
   initialValues: {},
   validate: {},
   // The create response returns the raw key once, worth saving as a

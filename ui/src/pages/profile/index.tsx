@@ -50,7 +50,7 @@ function ProfileInner({ user }: { user: Types.UserEntity }) {
         title="Signing Keys"
         titleFz="h3"
         icon={<ICONS.Key size="1.2rem" />}
-        description="Authenticate by signing each request with a private key. Core only holds the public key, and the private key never leaves your machine after creation."
+        description="Sign each request with a private key only you hold."
         withBorder
       >
         <SigningKeyTable noBorder />
@@ -61,7 +61,7 @@ function ProfileInner({ user }: { user: Types.UserEntity }) {
         titleRight={<Text c="dimmed">(Classic)</Text>}
         titleFz="h3"
         icon={<ICONS.Key size="1.2rem" />}
-        description="Authenticate with a key and secret sent in the request headers."
+        description="A key and secret sent in the request headers."
         withBorder
       >
         <ApiKeyTable noBorder />
@@ -71,7 +71,7 @@ function ProfileInner({ user }: { user: Types.UserEntity }) {
         title="API Tokens"
         titleFz="h3"
         icon={<ICONS.Key size="1.2rem" />}
-        description="Short lived tokens minted from your api keys (CreateApiToken), which work like the key until they expire. Revoking one stops it authenticating immediately."
+        description="Short-lived tokens minted from your api keys."
         withBorder
       >
         <ApiTokenTable noBorder />

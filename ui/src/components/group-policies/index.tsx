@@ -113,23 +113,10 @@ export function GroupPoliciesSection({
         description ??
         (settled && !policiesReadable
           ? // Without the policies it cannot tell the access is none.
-            `Listing the policies applied to this ${entity} takes policy:read.` +
-            (rows.length
-              ? " The table shows the access its groups imply by their names."
-              : "")
-          : implied
-            ? rows.length
-              ? `The access this ${entity} gets through its groups: their policies (only enabled ones grant access), and read access to the environment and filesystem named like each group${
-                  kms
-                    ? ", plus the WrapKey / UnwrapKey API of the encryption key named like it"
-                    : ""
-                }.`
-              : `This ${entity} gets no access through its groups. Add it to a group with a policy, or to a group named like an environment${
-                  kms ? ", filesystem or encryption key" : " or filesystem"
-                }.`
-            : rows.length
-              ? `All the policies applied to this ${entity} through its groups. Only enabled policies grant access.`
-              : `No policies apply to this ${entity}. Add it to a group with a policy.`)
+            `Listing the policies of this ${entity} takes policy:read.`
+          : rows.length
+            ? `The access this ${entity} gets through its groups.`
+            : `This ${entity} gets no access through its groups.`)
       }
     >
       {rows.length > 0 && (

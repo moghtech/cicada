@@ -319,9 +319,7 @@ describe("FolderPage folder config", () => {
     renderApp(<FolderPage filesystem={FILESYSTEM} node={FOLDER} />);
     await settled();
     expect(
-      await screen.findByText(
-        "The folder permission, set by the filesystem's source.",
-      ),
+      await screen.findByText("The folder permission, set by the source."),
     ).toBeInTheDocument();
     expect(screen.getByText("0o755")).toBeInTheDocument();
     expect(

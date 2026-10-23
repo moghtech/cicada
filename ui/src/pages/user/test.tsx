@@ -146,7 +146,9 @@ describe("UserPage", () => {
     // Core refuses it: the next save of its issuer would set it back.
     await waitFor(() => expect(enabled).toBeDisabled());
     expect(
-      screen.getByText(/enabled and disabled with its workload identity rule/),
+      screen.getByText(
+        /Enabled and disabled with its workload identity rule\./,
+      ),
     ).toBeInTheDocument();
   });
 
@@ -154,7 +156,7 @@ describe("UserPage", () => {
     serve(user({ username: "deployer", workload: WORKLOAD, enabled: false }));
     renderUser();
     expect(
-      await screen.findByText(/disabled, as its rule or trusted issuer is/),
+      await screen.findByText(/Disabled with its rule\./),
     ).toBeInTheDocument();
   });
 
@@ -164,7 +166,7 @@ describe("UserPage", () => {
     const enabled = await enabledSwitch();
     await waitFor(() => expect(enabled).toBeEnabled());
     expect(
-      screen.getByText("Disabled users cannot log in and have no API access."),
+      screen.getByText("A disabled user cannot log in."),
     ).toBeInTheDocument();
   });
 
@@ -184,9 +186,7 @@ describe("UserPage", () => {
     expect(screen.getAllByRole("switch")).toHaveLength(2);
     expect(screen.queryByText(/super admin/i)).not.toBeInTheDocument();
     expect(
-      screen.getByText(
-        /^Admins hold every capability on everything, regardless of policies\. .*The last enabled admin cannot be demoted, disabled or deleted\.$/,
-      ),
+      screen.getByText(/^Admins hold every capability on everything\./),
     ).toBeInTheDocument();
   });
 
@@ -216,8 +216,7 @@ describe("UserPage", () => {
 });
 
 describe("UserPage groups", () => {
-  const POLICIES_ONLY =
-    "Add the user to a group to inherit its filesystem and secret access policies.";
+  const POLICIES_ONLY = "The groups the user belongs to.";
 
   // A title left by an earlier test would pass for this one's.
   beforeEach(() => {
@@ -230,18 +229,14 @@ describe("UserPage groups", () => {
     await waitFor(() => expect(document.title).toBe("someone | User | Cicada"));
   }
 
-  it("says a group reads the environment and filesystem named like it", async () => {
+  it("describes the groups with implied group access on", async () => {
     serve(user({}));
     renderUser();
     await coreInfoRead();
-    expect(
-      await screen.findByText(
-        `${POLICIES_ONLY} A group also reads the environment and filesystem named like it, and uses the encryption key named like it through the WrapKey / UnwrapKey API.`,
-      ),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(POLICIES_ONLY)).toBeInTheDocument();
   });
 
-  it("names the policies alone while implied group access is disabled", async () => {
+  it("describes the groups with implied group access off", async () => {
     serve(user({}), { implied: false });
     renderUser();
     await coreInfoRead();
@@ -312,8 +307,7 @@ describe("UserPage capabilities", () => {
     const clear = await screen.findByRole("button", { name: "Clear groups" });
     await waitFor(() => expect(clear).toBeEnabled());
     fireEvent.click(clear);
-    const rule =
-      "Pick at least one group. Only user:update on every group reaches a user of no group.";
+    const rule = "Pick at least one of your managed groups.";
     expect(await screen.findByText(rule)).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
     const dialog = await screen.findByRole("dialog");

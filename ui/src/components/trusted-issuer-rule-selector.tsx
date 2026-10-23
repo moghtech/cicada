@@ -97,7 +97,7 @@ export default function TrustedIssuerRuleSelector({
       <Select
         {...selectProps}
         label="Rule"
-        description="Platform tokens matching the rule onboard with this key. One onboarding key per rule."
+        description="The rule whose platform tokens onboard with this key."
         placeholder={
           value.issuer_id ? "Pick the rule" : "Pick the issuer first"
         }

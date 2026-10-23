@@ -280,8 +280,7 @@ describe("UsersPage capabilities", () => {
     const row = screen.getByText("operator").closest("tr")!;
     fireEvent.click(within(row).getByRole("button", { name: "clear groups" }));
     expect(notifications.show).toHaveBeenCalledWith({
-      message:
-        "Pick at least one group. Only user:update on every group reaches a user of no group.",
+      message: "Pick at least one of your managed groups.",
       color: "red",
     });
     expect(mocks.write).not.toHaveBeenCalled();

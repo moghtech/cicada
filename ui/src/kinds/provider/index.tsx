@@ -240,10 +240,9 @@ const CICADA_MAP_ONLY =
 /** How a secret mapping maps variable names onto the provider's
  * remote store. */
 export const MODE_DESCRIPTIONS: Record<Types.SecretMappingMode, string> = {
-  [Types.SecretMappingMode.Map]:
-    "One remote secret holds every name as a key -> value map. One fetch per TTL serves all names.",
+  [Types.SecretMappingMode.Map]: "One remote secret holds every name as a map.",
   [Types.SecretMappingMode.Path]:
-    "Each name is its own remote secret under the configured path.",
+    "Each name is its own remote secret under the path.",
 };
 
 /** [MODE_DESCRIPTIONS], worded for the provider kind: a Cicada
@@ -254,7 +253,7 @@ export function modeDescription(
 ): string {
   return kind === Types.ProviderKind.Cicada &&
     mode === Types.SecretMappingMode.Map
-    ? "One remote environment's resolved secrets serve every name. One fetch per TTL serves all names."
+    ? "One remote environment's secrets serve every name."
     : MODE_DESCRIPTIONS[mode];
 }
 
@@ -289,7 +288,7 @@ export function mappingPathInput(
           placeholder: map ? "path/to/map-secret" : "path/to/folder",
           description: map
             ? `The KV v2 secret holding the name -> value map, under the KV mount ${kvMount}`
-            : `Each name is read at this location under the KV mount ${kvMount}: path/{name}. Empty: the names directly under the mount`,
+            : `Each name is read at path/{name} under the KV mount ${kvMount}`,
           required: map,
         };
       }
@@ -305,8 +304,7 @@ export function mappingPathInput(
       return {
         label: "Remote Environment",
         placeholder: "env_… or app/prod",
-        description:
-          "The environment on the remote Core, by id (env_…, which survives renames) or path. The mapping serves its full resolved secrets: its ancestors', its own and its mappings' values.",
+        description: "The remote environment, by id or path.",
         required: true,
       };
     case Types.ProviderKind.Barbican:
@@ -330,7 +328,7 @@ export function mappingPathInput(
         placeholder: map
           ? "The remote location of the map secret"
           : "The remote location names are read under",
-        description: "Select a provider for kind specific guidance",
+        description: "Pick a provider first.",
         required: map,
       };
   }

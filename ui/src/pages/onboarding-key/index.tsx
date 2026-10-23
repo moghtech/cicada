@@ -5,13 +5,7 @@ import DeleteAfterDisconnectSelector from "@/components/delete-after-disconnect-
 import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import TrustedIssuerRuleSelector from "@/components/trusted-issuer-rule-selector";
 import LogsSection from "@/components/logs-table";
-import {
-  useImpliedGroupAccess,
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import {
   groupsRequired,
@@ -47,7 +41,6 @@ function OnboardingKeyPage() {
   });
 
   useSetTitle(onboardingKey ? onboardingKey.name + " | Onboarding" : undefined);
-  const impliedGroupAccess = useImpliedGroupAccess();
   // `onboarding_key:update` / `:delete` reach the key while its
   // groups all fall within their managed groups (an admin's: every
   // key): without the update the page is view only.
@@ -113,7 +106,7 @@ function OnboardingKeyPage() {
   // group: Core refuses one of no group (403).
   const groupsError = groups.length
     ? null
-    : groupsRequired(access, "onboarding_key:update", "an onboarding key");
+    : groupsRequired(access, "onboarding_key:update");
   // And the key max age it hands its devices.
   const savedKeyMaxAge = onboardingKey?.device_key_max_age_secs ?? 0;
   const [keyMaxAge, setKeyMaxAge] = useState(savedKeyMaxAge);
@@ -268,12 +261,7 @@ function OnboardingKeyPage() {
               // Only groups the client manages: Core refuses a key
               // handing out others.
               within={managedGroups(access, "onboarding_key:update")}
-              description={
-                "Devices onboarded with this key join these groups, and through them the policies granting access." +
-                (impliedGroupAccess.devices
-                  ? " A group also reads the environment and filesystem named like it."
-                  : "")
-              }
+              description="The groups onboarded devices join."
               error={canUpdate && groupsChanged ? groupsError : undefined}
             />
 
@@ -301,7 +289,7 @@ function OnboardingKeyPage() {
               saved={savedKeyMaxAge}
               onChange={setKeyMaxAge}
               disabled={!canUpdate}
-              description="Devices onboarded with this key get this key max age. Devices onboarded earlier keep theirs."
+              description="The key max age of the devices it onboards."
             />
 
             <ActionIcon
@@ -328,7 +316,7 @@ function OnboardingKeyPage() {
               saved={savedDeleteAfter}
               onChange={setDeleteAfter}
               disabled={!canUpdate}
-              description="Ephemeral devices: Core deletes a device onboarded with this key once it has been gone this long (no websocket, no signed request). Devices onboarded earlier keep theirs."
+              description="Onboarded devices are deleted after this long without activity."
             />
 
             <ActionIcon
@@ -354,7 +342,7 @@ function OnboardingKeyPage() {
               value={whitelist}
               onChange={setWhitelist}
               disabled={!canUpdate}
-              description="CIDR ranges or ips this key may onboard devices from; onboarded devices inherit it unless they declare their own. Empty allows all ips."
+              description="IP ranges devices may onboard from. Empty allows all."
             />
 
             <ActionIcon

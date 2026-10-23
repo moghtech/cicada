@@ -10,18 +10,16 @@
  * disabled for anyone else. */
 
 /** Why a host path input is disabled, for anyone but an admin. */
-export const HOST_PATH_ADMIN =
-  "Only an admin can set a path on the Core host: Core reads the file and sends it on, so the path could name any file Core can read.";
+export const HOST_PATH_ADMIN = "Only an admin can set a path on the Core host.";
 
 /** Why an absolute Disk key file path is refused, for anyone but an
  * admin. A relative path names a file inside Core's key directory,
  * which `encryption_key:create` / `:update` may set. */
-export const DISK_PATH_ADMIN =
-  "Only an admin can set an absolute path for a Disk key's file: Core reads (or writes) the file at the path, so it could name any file on the Core host. A relative path stays inside Core's key directory.";
+export const DISK_PATH_ADMIN = "Only an admin can set an absolute path.";
 
 /** What a Disk key's file path takes, on the create form. */
 export const DISK_PATH_DESCRIPTION =
-  "Optional. Left empty, the file is named after the key (<name>.ec) in Core's key directory. A relative path names a file inside the key directory. An absolute path names any file on the Core host, which takes an admin.";
+  "Optional. Empty: <name>.ec in Core's key directory. An absolute path takes an admin.";
 
 /** The validation error of a Disk key file path the viewer may not
  * set: an absolute one, for anyone but an admin. */

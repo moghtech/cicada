@@ -3,12 +3,7 @@ import CreateDraftPopover, {
 } from "@/components/create-draft-popover";
 import { PolicyGroupsPicker } from "@/components/policy-grants";
 import { managedGroups, reachesPolicy, useMyAccess } from "@/lib/access";
-import {
-  impliedGroupAccessSubjects,
-  useImpliedGroupAccess,
-  useInvalidate,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useWrite } from "@/lib/hooks";
 import { labelError } from "@/lib/names";
 import { Button, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
@@ -53,8 +48,6 @@ function CreatePolicyForm({
 }) {
   const inv = useInvalidate();
   const nav = useNavigate();
-  const impliedGroupAccess = useImpliedGroupAccess();
-  const impliedSubjects = impliedGroupAccessSubjects(impliedGroupAccess);
   // `policy:create` reaches the policies of its managed groups (an
   // admin's: every policy): the picker offers those groups alone.
   const access = useMyAccess();
@@ -113,7 +106,7 @@ function CreatePolicyForm({
         {...form.getInputProps("name")}
         autoFocus
         label="Name"
-        description="Name this policy. Its roles, capabilities and scopes are set on its page, which opens once it is created."
+        description="Name the policy. Its grants are set on its page."
         placeholder="Enter name"
         key={form.key("name")}
       />
@@ -121,14 +114,7 @@ function CreatePolicyForm({
         value={groups}
         onChange={(groups) => form.setFieldValue("groups", groups)}
         label="Groups"
-        description={
-          (groupsWithin === "all"
-            ? "Select groups which gain access by this policy, or all users."
-            : "Select groups which gain access by this policy, among the groups you manage.") +
-          (impliedSubjects
-            ? ` ${impliedSubjects} in a group already read the environment and filesystem named like it.${impliedGroupAccess.users ? " Users also use the encryption key named like it through the WrapKey / UnwrapKey API." : ""}`
-            : "")
-        }
+        description="Set the groups on the policy."
         within={groupsWithin}
         withinPortal={false}
       />

@@ -379,9 +379,7 @@ describe("GroupPoliciesSection implied access", () => {
       screen.queryByRole("link", { name: "app1" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByText(
-        "All the policies applied to this device through its groups. Only enabled policies grant access.",
-      ),
+      screen.getByText("The access this device gets through its groups."),
     ).toBeInTheDocument();
   });
 
@@ -662,48 +660,40 @@ describe("GroupPoliciesSection all users", () => {
 });
 
 describe("GroupPoliciesSection descriptions", () => {
-  it("names both sources of access", async () => {
+  it("describes the access through the groups", async () => {
     serve();
     await renderSection(["app1", "ops"], { entity: "device" });
 
     expect(
-      screen.getByText(
-        "The access this device gets through its groups: their policies (only enabled ones grant access), and read access to the environment and filesystem named like each group.",
-      ),
+      screen.getByText("The access this device gets through its groups."),
     ).toBeInTheDocument();
   });
 
-  it("names the encryption key among a user's sources of access", async () => {
+  it("describes a user's access through its groups", async () => {
     serve();
     await renderSection(["app1", "ops"], { entity: "user" });
 
     expect(
-      screen.getByText(
-        "The access this user gets through its groups: their policies (only enabled ones grant access), and read access to the environment and filesystem named like each group, plus the WrapKey / UnwrapKey API of the encryption key named like it.",
-      ),
+      screen.getByText("The access this user gets through its groups."),
     ).toBeInTheDocument();
   });
 
-  it("names both ways to grant access when there is none", async () => {
+  it("says when there is no access through the groups", async () => {
     serve({ policies: [] });
     await renderSection(["ops"]);
 
     expect(
-      screen.getByText(
-        "This user gets no access through its groups. Add it to a group with a policy, or to a group named like an environment, filesystem or encryption key.",
-      ),
+      screen.getByText("This user gets no access through its groups."),
     ).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
   });
 
-  it("keeps a device's description to the environment and filesystem", async () => {
+  it("says when a device has no access through its groups", async () => {
     serve({ policies: [] });
     await renderSection(["ops"], { entity: "device" });
 
     expect(
-      screen.getByText(
-        "This device gets no access through its groups. Add it to a group with a policy, or to a group named like an environment or filesystem.",
-      ),
+      screen.getByText("This device gets no access through its groups."),
     ).toBeInTheDocument();
   });
 
@@ -712,9 +702,7 @@ describe("GroupPoliciesSection descriptions", () => {
     await renderSection(["app1", "ops"], { entity: "device" });
 
     expect(
-      screen.getByText(
-        "All the policies applied to this device through its groups. Only enabled policies grant access.",
-      ),
+      screen.getByText("The access this device gets through its groups."),
     ).toBeInTheDocument();
   });
 
@@ -723,9 +711,7 @@ describe("GroupPoliciesSection descriptions", () => {
     await renderSection(["app1"]);
 
     expect(
-      screen.getByText(
-        "No policies apply to this user. Add it to a group with a policy.",
-      ),
+      screen.getByText("This user gets no access through its groups."),
     ).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
   });
@@ -791,10 +777,10 @@ describe("GroupPoliciesSection policy:read", () => {
 
     expect(
       await screen.findByText(
-        "Listing the policies applied to this user takes policy:read. The table shows the access its groups imply by their names.",
+        "Listing the policies of this user takes policy:read.",
       ),
     ).toBeInTheDocument();
-    expect(impliedRow("app1")).toBeInTheDocument();
+    await waitFor(() => expect(impliedRow("app1")).toBeInTheDocument());
     expect(
       screen.queryByRole("link", { name: "deploy" }),
     ).not.toBeInTheDocument();
@@ -812,7 +798,7 @@ describe("GroupPoliciesSection policy:read", () => {
 
     expect(
       await screen.findByText(
-        "Listing the policies applied to this device takes policy:read.",
+        "Listing the policies of this device takes policy:read.",
       ),
     ).toBeInTheDocument();
     expect(screen.queryByText(/gets no access/)).not.toBeInTheDocument();

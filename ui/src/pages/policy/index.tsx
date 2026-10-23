@@ -34,7 +34,6 @@ import {
 import { ICONS } from "@/lib/icons";
 import { useDraft } from "@/lib/drafts";
 import {
-  isScopeAll,
   type PolicyGrants,
   policyGrantsState,
   policySubset,
@@ -240,7 +239,7 @@ export default function PolicyPage() {
             title="Effective Capabilities"
             icon={<ICONS.Policy size="1.2rem" />}
             withBorder
-            description="What the policy grants: its roles' capabilities and its own, without those lacking a scope. The groups hold them over the scopes above."
+            description="What the policy grants over its scopes."
           >
             <Stack gap="md" role="group" aria-label="Effective capabilities">
               <UnscopedAlert
@@ -316,8 +315,7 @@ export default function PolicyPage() {
                   labelHidden: true,
                   fields: {
                     enabled: {
-                      description:
-                        "Disabled policies grant nothing. The configuration is kept, so it can be re-enabled later.",
+                      description: "A disabled policy grants nothing.",
                     },
                   },
                 },
@@ -328,14 +326,7 @@ export default function PolicyPage() {
                     groups: (groups, set) => (
                       <ConfigItem
                         label="Groups"
-                        description={
-                          "The users and devices in these groups gain the access below." +
-                          // The switch shows with every group, or to
-                          // turn every user off.
-                          (groupsWithin === "all" || isScopeAll(groups)
-                            ? " All users: every user, current and future."
-                            : "")
-                        }
+                        description="The groups the policy applies to."
                       >
                         <PolicyGroupsPicker
                           value={groups}
@@ -356,7 +347,7 @@ export default function PolicyPage() {
                     roles: (roles, set) => (
                       <ConfigItem
                         label="Roles"
-                        description="Named sets of capabilities. Each applies to the scopes below."
+                        description="The roles the policy grants."
                       >
                         <RolePicker
                           value={roles}
@@ -378,7 +369,7 @@ export default function PolicyPage() {
                     capabilities: (capabilities, set) => (
                       <ConfigItem
                         label="Capabilities"
-                        description="Single capabilities granted besides the roles'. Write does not imply read: a policy can create secrets it cannot read."
+                        description="Capabilities granted besides the roles'."
                       >
                         <CapabilityPicker
                           value={capabilities}

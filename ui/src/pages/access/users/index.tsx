@@ -139,7 +139,7 @@ export default function UsersPage() {
                   // user:update on every group.
                   const refused = groups.length
                     ? null
-                    : groupsRequired(access, "user:update", "a user");
+                    : groupsRequired(access, "user:update");
                   if (refused) {
                     notifications.show({ message: refused, color: "red" });
                     return;

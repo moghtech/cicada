@@ -34,9 +34,8 @@ import { validateFilesystemName } from "@/lib/names";
 type SourceMode = "None" | "Provider";
 
 const SOURCE_MODE_DESCRIPTIONS: Record<SourceMode, string> = {
-  None: "Files are created and edited through the UI / API.",
-  Provider:
-    "Files sync from a provider: a git repository, or a filesystem on another Cicada Core. The tree is read-only here: it changes at the source.",
+  None: "Files are edited here.",
+  Provider: "Files sync from a provider and are read-only here.",
 };
 
 const EMPTY_DRAFT = {
@@ -240,7 +239,7 @@ function CreateFilesystemForm({
             type="Provider"
             serves={Types.ProviderResource.Filesystems}
             label="Provider"
-            description="A provider serving filesystems: a git host, or another Cicada Core."
+            description="The provider the files sync from."
             selected={provider || undefined}
             onSelect={(id) => {
               form.setFieldValue("provider", id);
@@ -298,7 +297,7 @@ function CreateFilesystemForm({
             <>
               <RemoteEnvironmentsInput
                 label="Remote Environments"
-                description="The environments on the remote Core the files render with, by id (env_…) or path, in order: later ones win. The remote user needs secret read on each."
+                description="The remote environments the files render with."
                 withAsterisk
                 value={environments}
                 onChange={(environments) => {

@@ -212,22 +212,12 @@ describe("a member", () => {
    * every group: Core refuses one to a manager of some groups. */
   it("asks a manager of some groups to keep a group", () => {
     expect(
-      groupsRequired(
-        member(grant("user:create", ["ops"])),
-        "user:create",
-        "a user",
-      ),
-    ).toBe(
-      "Pick at least one group. Only user:create on every group reaches a user of no group.",
-    );
+      groupsRequired(member(grant("user:create", ["ops"])), "user:create"),
+    ).toBe("Pick at least one of your managed groups.");
     expect(
-      groupsRequired(
-        member(grant("user:create", "all")),
-        "user:create",
-        "a user",
-      ),
+      groupsRequired(member(grant("user:create", "all")), "user:create"),
     ).toBeNull();
-    expect(groupsRequired(ADMIN, "device:update", "a device")).toBeNull();
+    expect(groupsRequired(ADMIN, "device:update")).toBeNull();
   });
 
   /** The device and onboarding key reads take any capability of

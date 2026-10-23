@@ -13,8 +13,7 @@ import { identityValidators } from "@/lib/kind-modules";
  * labels. The KV locations of the keys live on the encryption keys,
  * the KV paths of the secrets on the mappings. */
 export const Vault: ProviderKindModule = {
-  description:
-    "The connection to a HashiCorp Vault or OpenBao, authenticated with a token, via AppRole, or with a workload identity (the JWT login). Keys created on it are stored as KV v2 secrets; mappings configure which KV paths serve which environments.",
+  description: "A HashiCorp Vault or OpenBao.",
   labels: VAULT_LABELS,
   identity: VAULT_IDENTITY,
   validate: {

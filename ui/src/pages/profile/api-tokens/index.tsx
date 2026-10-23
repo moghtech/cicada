@@ -130,7 +130,7 @@ export default function ApiTokenTable({ noBorder }: { noBorder?: boolean }) {
         action="Revoke"
         entityType="Api Token"
         name={revoking ? revoking.name || `from ${revoking.api_key_name}` : ""}
-        note="The token stops authenticating immediately. Revoking cannot be undone: mint a new token with the api key instead."
+        note="The token stops working at once. This cannot be undone."
         onConfirm={async () => revoking && revoke({ id: revoking.id })}
         loading={revokePending}
         opened={revoking !== null}

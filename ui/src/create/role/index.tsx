@@ -109,7 +109,7 @@ function CreateRoleForm({
         {...form.getInputProps("name")}
         autoFocus
         label="Name"
-        description="Name this role. Policies grant it by its id, so a rename changes nothing they grant."
+        description="Name the role."
         placeholder="Enter name"
         key={form.key("name")}
       />
@@ -124,7 +124,7 @@ function CreateRoleForm({
       <Input.Wrapper
         labelElement="div"
         label="Capabilities"
-        description="The capabilities the role holds. A policy granting the role grants them over its scopes. Write does not imply read."
+        description="The capabilities the role holds."
       >
         <Stack mt="xs">
           <CapabilityPicker

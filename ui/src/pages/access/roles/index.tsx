@@ -194,7 +194,7 @@ export default function RolesPage() {
     <Page
       title="Roles"
       icon={ICONS.Role}
-      description="Named sets of capabilities a policy grants over its scopes. Built-in roles come with Cicada and cannot be deleted. A custom role can be deleted once no policy grants it."
+      description="Named sets of capabilities for policies to grant."
     >
       <Group>
         {canCreate && <CreateRole />}

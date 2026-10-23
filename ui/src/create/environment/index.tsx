@@ -128,8 +128,7 @@ function CreateEnvironmentForm({
         placeholder="Enter name"
         description={
           <>
-            The name is one path segment; the environment lives at{" "}
-            <InlineCode>{location}</InlineCode>.
+            Lives at <InlineCode>{location}</InlineCode>.
           </>
         }
         key={form.key("name")}
@@ -138,7 +137,7 @@ function CreateEnvironmentForm({
         <ResourceSelector
           type="Environment"
           label="Parent"
-          description={`Optional. The new environment inherits the parent's secrets and mappings beneath its own. Nesting under a parent takes environment:attach${impliedOn ? " and secret:read" : ""} on it.`}
+          description={`Optional. The parent to nest under.`}
           selected={parent}
           onSelect={(id) => form.setFieldValue("parent", id || undefined)}
           // Only where the client may nest it: Core refuses the

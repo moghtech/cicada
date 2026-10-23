@@ -54,7 +54,7 @@ export const VAULT_LABELS: ProviderKindLabels = {
     label: "AppRole Role ID",
     placeholder: "Log in via AppRole instead of a static token",
     description:
-      "Optional. When set, the credential is the AppRole secret id and the provider logs in through the auth mount (auth/approle unless set below). Empty: a static token. Not with a workload identity.",
+      "Optional. An AppRole role id; the credential is then its secret id.",
   },
   credential: "Token / Secret ID",
   credentialPlaceholder: "Vault token (or AppRole secret id)",
@@ -73,20 +73,19 @@ export const VAULT_SETTING_INPUTS: Record<
   namespace: {
     label: "Vault Namespace",
     placeholder: "admin, or admin/team-a",
-    description:
-      "The Vault namespace the provider works in (Vault Enterprise, HCP Vault Dedicated's admin), sent with every request, the login included. Empty: the root namespace.",
+    description: "The Vault namespace. Empty: the root namespace.",
   },
   kv_mount: {
     label: "KV Mount",
     placeholder: "teams/a",
     description:
-      "Where the KV v2 secrets engine is mounted, for a mount at a nested path: every KV path on the provider is then the location under it. Empty: the first segment of a KV path names the mount.",
+      "Where the KV v2 engine is mounted. Empty: the first segment of each path.",
   },
   auth_mount: {
     label: "Auth Mount",
     placeholder: "auth/approle, or auth/kubernetes",
     description:
-      "Where the auth method is mounted (auth/ included): the provider logs in at {mount}/login, through AppRole with a role id, or with its workload identity token (the JWT login). Empty: auth/approle for AppRole, auth/kubernetes for a workload identity.",
+      "Where the auth method is mounted. Empty: auth/approle, or auth/kubernetes for a workload identity.",
   },
 };
 
@@ -101,15 +100,13 @@ export const VAULT_CONNECTION_VALIDATORS = {
 /** A Vault provider's workload identity: the JWT login at the auth
  * mount, as a role. */
 export const VAULT_IDENTITY: KindIdentity = {
-  description:
-    "Core logs in with the token at the auth mount (auth/kubernetes unless set above) as the role below, and renews the login as the token rotates.",
+  description: "Core logs in with the token as the role below.",
   fields: [
     {
       field: "role",
       label: "Role",
       placeholder: "cicada",
-      description:
-        "The role of the JWT login: which Vault policies the token gets, and which token claims it must carry.",
+      description: "The role of the JWT login.",
       required: true,
     },
   ],
@@ -180,8 +177,7 @@ export const BARBICAN_LABELS: ProviderKindLabels = {
   credentialId: {
     label: "Application Credential ID",
     placeholder: "The Keystone application credential id (UUID)",
-    description:
-      "Required for Barbican providers holding a credential. Not with a workload identity.",
+    description: "Required with a credential.",
   },
   credential: "Application Credential Secret",
   credentialPlaceholder: "The Keystone application credential secret",
@@ -213,14 +209,13 @@ export const BARBICAN_CONNECTION_VALIDATORS = {
  * project. */
 export const BARBICAN_IDENTITY: KindIdentity = {
   description:
-    "Core presents the token to Keystone's federated login (OS-FEDERATION) under the identity provider and protocol below, and scopes the Keystone token it gets to the project.",
+    "Core presents the token to Keystone's federated login, scoped to the project.",
   fields: [
     {
       field: "federation_idp",
       label: "Federation Identity Provider",
       placeholder: "The Keystone identity provider id",
-      description:
-        "The identity provider registered on Keystone which the platform's tokens are presented under.",
+      description: "The identity provider registered on Keystone.",
       required: true,
     },
     {
@@ -234,8 +229,7 @@ export const BARBICAN_IDENTITY: KindIdentity = {
       field: "project_id",
       label: "Project ID",
       placeholder: "The project (UUID) the token is scoped to",
-      description:
-        "The Keystone project the Key Manager secrets live in: the login's token is scoped to it.",
+      description: "The Keystone project the secrets live in.",
       required: true,
     },
   ],
@@ -254,8 +248,7 @@ export interface AuthEndpointInput {
 export const KEYSTONE_AUTH_ENDPOINT: AuthEndpointInput = {
   label: "Keystone Auth Endpoint",
   placeholder: "https://keystone.example.com:5000",
-  description:
-    "The Keystone identity endpoint the application credential, or the workload identity token, authenticates against.",
+  description: "The Keystone identity endpoint.",
 };
 
 /** The Key Manager endpoint, the Keystone endpoint the application
@@ -307,18 +300,16 @@ export const CicadaAddressField: ConnectionFields = ({ form }) => (
  * in each, and the credential's check ([cicadaCredentialError]). */
 export const CICADA_AUTH: KindAuthModes = {
   descriptions: {
-    ApiKey:
-      "Authenticate as the remote user with one of its API keys (its Profile on the remote Core). Core exchanges the key for short-lived API tokens.",
+    ApiKey: "Authenticate as the remote user with an API key.",
     SigningKey:
-      "Authenticate as the remote user with one of its signing keys (its Profile on the remote Core): every request is signed, and nothing reusable leaves this Core. The remote Core must be configured with this endpoint's address (its host, or one of its extra_hosts), and both Cores' clocks must agree (run NTP).",
+      "Authenticate as the remote user with a signing key: every request is signed.",
   },
   labels: {
     ApiKey: {
       credentialId: {
         label: "API Key",
         placeholder: "K_…_K",
-        description:
-          "The remote user's API key; its secret is the credential. Only the token exchange ever sees the secret.",
+        description: "The remote user's API key; its secret is the credential.",
       },
       credential: "API Secret",
       credentialPlaceholder: "S_…_S",
@@ -345,7 +336,6 @@ export const CICADA_AUTH: KindAuthModes = {
  * at the remote Core, which names the workload user. Nothing else to
  * configure here. */
 export const CICADA_IDENTITY: KindIdentity = {
-  description:
-    "Core exchanges the token at the remote Core's /auth/token for short-lived API tokens: a trusted issuer rule there names the workload user the provider acts as.",
+  description: "Core exchanges the token at the remote Core for API tokens.",
   fields: [],
 };

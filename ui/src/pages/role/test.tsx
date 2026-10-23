@@ -384,9 +384,11 @@ describe("RolePage grants", () => {
     await renderRole(CUSTOM_ROLE.id);
     await waitFor(() => expect(checkbox("secret:read")).toBeEnabled());
     expect(checkbox("secret:update")).toBeDisabled();
+    // The finder says why.
     expect(
-      screen.getByText(/A policy grants the role, so you can add only/),
-    ).toBeInTheDocument();
+      screen.getAllByText(/You do not hold it, so you cannot grant it\.$/)
+        .length,
+    ).toBeGreaterThan(0);
   });
 
   it("offers every capability for a role no policy grants", async () => {

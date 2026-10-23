@@ -283,7 +283,7 @@ export default function FilePage({
             <ConfirmDelete
               entityType="File"
               name={node?.name ?? "Unknown"}
-              note="The file moves to the Archive, where it can be restored or permanently deleted."
+              note="The file moves to the Archive."
               onConfirm={async () => node && deleteNode({ id: node.id })}
               loading={deleteNodePending}
               disabled={managed}
@@ -521,7 +521,7 @@ export default function FilePage({
                     ? () => (
                         <ConfigItem
                           label="Checkpointing"
-                          description="Files sourced from a provider are not checkpointed: the source is the history. The checkpointing mode applies again if the filesystem returns to Local."
+                          description="Sourced files are not checkpointed: the source is the history."
                         >
                           <Text c="dimmed">Disabled while sourced</Text>
                         </ConfigItem>
@@ -529,7 +529,7 @@ export default function FilePage({
                     : (checkpointing, set) => (
                         <ConfigItem
                           label="Checkpointing"
-                          description="Whether to save checkpoints of this file as it changes. Inherit uses the filesystem default."
+                          description="Save checkpoints as the file changes."
                         >
                           <CheckpointingModeSelector
                             value={checkpointing}
@@ -551,10 +551,10 @@ export default function FilePage({
                       label="Interpolation"
                       description={
                         rendered
-                          ? "Rendered by the remote Cicada Core: interpolation stays Disabled."
+                          ? "Rendered remotely: interpolation stays Disabled."
                           : remoteModes
-                            ? "Set by the remote Cicada Core the filesystem is sourced from: the remote file's own mode. Inherit uses the filesystem default."
-                            : "The secret interpolation syntax for this file. Inherit uses the filesystem default."
+                            ? "Set by the remote Core."
+                            : "The secret interpolation syntax."
                       }
                     >
                       <InterpolationModeSelector
@@ -575,7 +575,7 @@ export default function FilePage({
                   ["encryption_key" as any]: () => (
                     <ConfigItem
                       label="Encryption Key"
-                      description="The key the file contents are encrypted under. The in-use key is filesystem-wide: change it on the filesystem, which rotates every file. Rotate Envelope re-encrypts the contents under a fresh data key with the key's current cipher, which finishes a cipher switch for this file."
+                      description="The key the contents are encrypted under: the filesystem's."
                     >
                       <Group gap="sm">
                         {node.encryption_key ? (

@@ -13,8 +13,7 @@ import { identityValidators } from "@/lib/kind-modules";
  * config labels. The remote secret names / prefixes live on the
  * provider's mappings. */
 export const Barbican: ProviderKindModule = {
-  description:
-    "The connection to an OpenStack Key Manager (Barbican), authenticated against Keystone with an application credential or a workload identity (the federated login). Keys created on it are stored as Key Manager secrets; mappings configure which remote secrets serve which environments.",
+  description: "An OpenStack Key Manager (Barbican), through Keystone.",
   labels: BARBICAN_LABELS,
   identity: BARBICAN_IDENTITY,
   validate: {

@@ -339,15 +339,12 @@ const SCOPE_PICKERS: Record<
 
 /** What each scope list is for. */
 export const SCOPE_DESCRIPTIONS: Record<ScopeField, string> = {
-  environments:
-    "The environments the environment capabilities apply to: their secrets, mappings and checkpoints, and themselves. A granted environment brings what it inherits from its ancestors, but not its child environments. Everything below an environment (app/*) covers every environment under it, current and future, but not the environment itself: pick both to cover both.",
-  filesystems:
-    "The filesystems the filesystem capabilities apply to: their files and checkpoints, and themselves. A folder or file inside a filesystem scopes the file capabilities to it: everything below a folder (configs/certs/*) covers its contents, current and future, but not the folder itself, and a path (configs/certs/ca.pem) covers that file or folder alone. The filesystem capabilities apply to whole filesystems only.",
-  encryption_keys:
-    "The encryption keys the key capabilities apply to. WrapKey / UnwrapKey serves a key while it holds the KMS flag.",
-  providers: "The providers the provider capabilities apply to.",
+  environments: "The environments the capabilities apply to.",
+  filesystems: "The filesystems, folders and files the capabilities apply to.",
+  encryption_keys: "The encryption keys the capabilities apply to.",
+  providers: "The providers the capabilities apply to.",
   managed_groups:
-    "The groups the user, device, onboarding key and policy write capabilities apply within: they reach a principal or a policy whose groups all fall within these. Admins are never reached.",
+    "The groups the user, device, onboarding key and policy writes apply within.",
 };
 
 /** A scope list's label, eg. "Environments". */

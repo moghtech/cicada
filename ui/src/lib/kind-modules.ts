@@ -54,8 +54,7 @@ export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<CredentialSource, string> =
 export const IDENTITY_PATH_INPUT = {
   label: "Workload Identity Token File Path",
   placeholder: "/var/run/secrets/tokens/cicada",
-  description:
-    "A JWT the platform issues and rotates on the Core host (a projected Kubernetes service account token), read on use. The provider then holds no credential.",
+  description: "A JWT the platform issues on the Core host, read on use.",
 };
 
 /** The companion fields a workload identity may need, by request

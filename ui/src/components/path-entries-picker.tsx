@@ -237,7 +237,7 @@ function AddPathEntry({
       />
       <TextInput
         label="Path"
-        description="A path inside the filesystem, like certs or certs/ca.pem. It need not exist yet: pick one below, or type it."
+        description="A path in the filesystem, like certs/ca.pem."
         placeholder="certs/ca.pem"
         value={path}
         onChange={(e) => setPath(e.currentTarget.value)}

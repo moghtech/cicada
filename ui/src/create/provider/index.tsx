@@ -349,7 +349,7 @@ function CreateProviderForm({
         <ResourceSelector
           type="EncryptionKey"
           label="Bootstrap Key"
-          description="The key the credential is encrypted under, any kind (an External key chains this provider behind its provider). Preselected: the default key."
+          description="The key the credential is encrypted under."
           selected={form.getValues().encryption_key || undefined}
           onSelect={(id) => form.setFieldValue("encryption_key", id)}
           placeholder="Key to encrypt the credential"
@@ -377,7 +377,7 @@ function CreateProviderForm({
         <NumberInput
           {...form.getInputProps("cache_ttl_secs")}
           label="Cache TTL (seconds)"
-          description="How long values fetched by the provider's mappings are served from the Core memory cache"
+          description="How long fetched values are cached."
           min={0}
           max={Number.MAX_SAFE_INTEGER}
           allowDecimal={false}
@@ -388,7 +388,7 @@ function CreateProviderForm({
         <NumberInput
           {...form.getInputProps("poll_interval_secs")}
           label="Poll Interval (seconds)"
-          description="How often the sourced filesystems sync from their sources. 0 syncs only on manual Refresh. At most 3153600000 (100 years)."
+          description="How often sourced filesystems sync. 0: only on Refresh."
           min={0}
           max={MAX_POLL_INTERVAL_SECS}
           allowDecimal={false}

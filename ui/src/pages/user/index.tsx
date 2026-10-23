@@ -5,7 +5,6 @@ import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import LogsSection from "@/components/logs-table";
 import {
-  useImpliedGroupAccess,
   useInvalidate,
   useRead,
   useSetTitle,
@@ -44,7 +43,6 @@ export default function UserPage() {
   const client = useUser().data;
   const access = useMyAccess();
   const { data: user, isPending } = useRead("GetUser", { id: _user });
-  const impliedGroupAccess = useImpliedGroupAccess();
 
   // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
   const [update, setUpdate] = useDraft(user && `user:${user.id}`, {});
@@ -92,7 +90,7 @@ export default function UserPage() {
   const deletable = !!user && !isSelf && manages(access, "user:delete", user);
   // Without user:update on every group, the user keeps a group: Core
   // refuses one of no group (403).
-  const groupsRule = groupsRequired(access, "user:update", "a user");
+  const groupsRule = groupsRequired(access, "user:update");
 
   return (
     <PageGuard
@@ -131,13 +129,11 @@ export default function UserPage() {
             icon={<KeyRound size="1.3rem" />}
             description={
               user.workload
-                ? "This is the user of a workload identity rule. Workloads whose platform token matches the rule act as it through short lived tokens, it has no login of its own." +
-                  (user.enabled
-                    ? ""
-                    : " It is disabled, as its rule or trusted issuer is: the rule's workloads have no API access, and the tokens they were issued are refused.")
+                ? "The user of a workload identity rule: no login of its own." +
+                  (user.enabled ? "" : " Disabled with its rule.")
                 : user.enabled
-                  ? "The login methods and two factor enrollment of this user. Users manage these on their profile page."
-                  : "This user is disabled: they cannot log in and have no API access."
+                  ? "The user's login methods and two factor enrollment."
+                  : "Disabled: no login, no API access."
             }
           >
             {user.workload && (
@@ -206,7 +202,7 @@ export default function UserPage() {
             entity="user"
             description={
               user.admin
-                ? "This user is an admin with full access. The access their groups grant is listed for reference only."
+                ? "An admin: full access, whatever the groups grant."
                 : undefined
             }
           />
@@ -239,8 +235,8 @@ export default function UserPage() {
                       // Core refuses it for a workload user: the next
                       // save of its issuer would set it back.
                       description: user.workload
-                        ? "A workload user is enabled and disabled with its workload identity rule and trusted issuer. Disable the rule to stop its workloads."
-                        : "Disabled users cannot log in and have no API access." +
+                        ? "Enabled and disabled with its workload identity rule."
+                        : "A disabled user cannot log in." +
                           (isSelf ? " You cannot disable yourself." : ""),
                       disabled: isSelf || !!user.workload,
                     },
@@ -252,7 +248,7 @@ export default function UserPage() {
                   fields: {
                     admin: {
                       description:
-                        "Admins hold every capability on everything, regardless of policies. Only admins manage other admins, the login providers and trusted issuers, paths on the Core host, the app key, the kms flag and the supporter key. The last enabled admin cannot be demoted, disabled or deleted." +
+                        "Admins hold every capability on everything." +
                         (isSelf
                           ? " You cannot change your own flag."
                           : access.admin
@@ -274,11 +270,8 @@ export default function UserPage() {
                         label="Groups"
                         description={
                           user.workload
-                            ? "The groups of a workload user are set by its workload identity rule, on the trusted issuer."
-                            : "Add the user to a group to inherit its filesystem and secret access policies." +
-                              (impliedGroupAccess.users
-                                ? " A group also reads the environment and filesystem named like it, and uses the encryption key named like it through the WrapKey / UnwrapKey API."
-                                : "")
+                            ? "Set by its workload identity rule."
+                            : "The groups the user belongs to."
                         }
                       >
                         <GroupMultiSelector
@@ -304,7 +297,7 @@ export default function UserPage() {
                     cidr_whitelist: (cidr_whitelist, set) => (
                       <ConfigItem
                         label="Source IP whitelist"
-                        description="CIDR ranges (10.0.0.0/8) or ips the user's logins and API calls are accepted from, on top of their api keys' own whitelists. Empty allows all ips."
+                        description="IP ranges the user may log in and call the API from. Empty allows all."
                       >
                         <CidrWhitelistInput
                           value={cidr_whitelist}

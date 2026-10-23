@@ -1036,9 +1036,8 @@ describe("ProviderPage Vault settings", () => {
     renderProvider();
     await setting("KV Mount");
     expect(
-      screen.getAllByText(
-        /Every key and mapping on the provider is read under the new value/,
-      ).length,
+      screen.getAllByText(/Keys and mappings are read under the new value/)
+        .length,
     ).toBeGreaterThan(0);
   });
 

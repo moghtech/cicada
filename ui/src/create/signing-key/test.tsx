@@ -132,10 +132,8 @@ describe("CreateSigningKey", () => {
 
   it("tells a pasted X25519 public key that signing keys are Ed25519 keys", async () => {
     await openForm();
-    // The hint generates the key pair Core takes.
-    expect(
-      screen.getByText("openssl genpkey -algorithm ed25519 -out cicada.key"),
-    ).toBeVisible();
+    // The hint offers Core's own pair.
+    expect(screen.getByText(/^Empty: Core generates the pair/)).toBeVisible();
     fireEvent.change(publicKeyInput(), { target: { value: X25519_PUBLIC } });
 
     expect(

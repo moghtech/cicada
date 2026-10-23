@@ -738,10 +738,10 @@ export default function LogsSection({ lock, ...props }: LogsSectionProps) {
       icon={<ICONS.Log size="1.2rem" />}
       description={
         byActor
-          ? "Every request this client made, newest first. Filter by operation, method, status, filesystem, target kind, ip range or search within them."
+          ? "Every request this client made, newest first."
           : byOperation
-            ? `Every ${lock.operation.toLowerCase()} request, newest first. Filter by method, status, actor, target, ip range or search within them.`
-            : "Every request that read or changed this resource, newest first (a filesystem's include its files, an environment's the file reads interpolated with it). Filter by operation, method, status, actor, target kind, ip range or search within them."
+            ? `Every ${lock.operation.toLowerCase()} request, newest first.`
+            : "Every request that read or changed this resource, newest first."
       }
       {...props}
     >

@@ -231,7 +231,7 @@ describe("HomePage health", () => {
     serve(["health:read"], ISSUES);
     await renderHome();
     expect(
-      await screen.findByText(/^Encryption keys waiting to be initialized/),
+      await screen.findByText("What needs attention."),
     ).toBeInTheDocument();
     expect(cards()).toEqual([
       [

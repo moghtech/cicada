@@ -12,7 +12,6 @@ import {
 } from "mogh_ui";
 import CreateNode from "@/create/node";
 import {
-  CONTENT_MODE_DESCRIPTIONS,
   parsePerm,
   permError,
   permString,
@@ -359,7 +358,7 @@ const FolderPage = ({
             <ConfirmDelete
               entityType={node ? "Folder" : "Filesystem"}
               name={node ? node.name : (filesystem?.name ?? "")}
-              note="The item moves to the Archive, where it can be restored or permanently deleted."
+              note="The item moves to the Archive."
               onConfirm={async () =>
                 node
                   ? deleteFolder({ id: node.id })
@@ -442,7 +441,7 @@ const FolderPage = ({
                 </Flex>
               );
             }}
-            note="The files move to the Archive, where they can be restored or permanently deleted."
+            note="The files move to the Archive."
             onDelete={(ids) => batchDelete({ ids })}
             disabled={managed}
           />
@@ -575,7 +574,7 @@ const FolderPage = ({
           icon={<ICONS.Config size="1.2rem" />}
           description={
             impliedSubjects
-              ? `${impliedSubjects} in the group named ${filesystem.name} read this filesystem without a policy, so a rename changes which group reads it.`
+              ? `${impliedSubjects} in the group ${filesystem.name} read it without a policy.`
               : undefined
           }
           original={filesystem}
@@ -625,7 +624,7 @@ const FolderPage = ({
                   ["source" as any]: () => (
                     <ConfigItem
                       label="Source"
-                      description="Files can be stored locally, or sourced from a provider: a git repository, or a filesystem on another Cicada Core."
+                      description="Local files, or files synced from a provider."
                     >
                       <Select
                         value={showSource ? "Provider" : "Local"}
@@ -649,7 +648,7 @@ const FolderPage = ({
                     ((provider, set) => (
                       <ConfigItem
                         label="Provider"
-                        description="The provider the files are sourced from: a git host, or another Cicada Core."
+                        description="The provider the files sync from."
                       >
                         <ResourceSelector
                           type="Provider"
@@ -675,8 +674,7 @@ const FolderPage = ({
                     hidden: !showSource || !source.gitRef,
                     disabled: !canSource,
                     label: "Branch / Tag",
-                    description:
-                      "The specific branch or tag to use. Empty: the remote HEAD.",
+                    description: "Branch or tag. Empty: the remote HEAD.",
                     placeholder: "Ref (remote HEAD)",
                     type: "string",
                   },
@@ -695,17 +693,7 @@ const FolderPage = ({
                     ((source_environments, set) => (
                       <ConfigItem
                         label="Remote Environments"
-                        description={
-                          <>
-                            {rendered
-                              ? `Contents: Rendered remotely. ${CONTENT_MODE_DESCRIPTIONS.Rendered}`
-                              : `Contents: Raw templates. ${CONTENT_MODE_DESCRIPTIONS.Raw}`}{" "}
-                            List remote environments (by id env_… or path, later
-                            ones win) to have the remote Core render the files
-                            instead; empty the list to sync the raw templates
-                            again.
-                          </>
-                        }
+                        description="Remote environments to render the files with. Empty: raw templates."
                       >
                         <Stack gap="xs" w={{ base: "85%", lg: 400 }}>
                           <RemoteEnvironmentsInput
@@ -736,7 +724,7 @@ const FolderPage = ({
                   encryption_key: (encryption_key, set) => (
                     <ConfigItem
                       label="Encryption Key"
-                      description="The filesystem-wide encryption key. Every file encrypts under this key; saving a change rotates all files (and their checkpoints) onto it."
+                      description="The key every file encrypts under."
                     >
                       {/* No auto select: a keyless filesystem adopts the
                           default key on its first file write, and a
@@ -764,7 +752,7 @@ const FolderPage = ({
                     ? () => (
                         <ConfigItem
                           label="Checkpointing"
-                          description="Files sourced from a provider are not checkpointed: the source is the history. The default checkpointing mode applies again if the filesystem returns to Local."
+                          description="Sourced files are not checkpointed: the source is the history."
                         >
                           <Text c="dimmed">Disabled while sourced</Text>
                         </ConfigItem>
@@ -772,7 +760,7 @@ const FolderPage = ({
                     : (checkpointing, set) => (
                         <ConfigItem
                           label="Checkpointing"
-                          description="The default checkpointing mode for files in this filesystem."
+                          description="The default checkpointing of the files."
                         >
                           <CheckpointingModeSelector
                             value={checkpointing}
@@ -794,8 +782,8 @@ const FolderPage = ({
                       label="Interpolation"
                       description={
                         rendered
-                          ? "The default secret interpolation syntax for files in this filesystem. The files rendered by the remote Cicada Core never interpolate here: their own mode is Disabled."
-                          : "The default secret interpolation syntax for files in this filesystem."
+                          ? "The default interpolation syntax of the files. Rendered files never interpolate here."
+                          : "The default interpolation syntax of the files."
                       }
                     >
                       <InterpolationModeSelector
@@ -850,8 +838,8 @@ const FolderPage = ({
                       label="Permission"
                       description={
                         managed
-                          ? "The folder permission, set by the filesystem's source."
-                          : "The folder permission, as an octal like 0o755, which mounts give the folder."
+                          ? "The folder permission, set by the source."
+                          : "The folder permission, as an octal like 0o755."
                       }
                     >
                       {canUpdate && local ? (

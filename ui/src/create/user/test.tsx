@@ -83,7 +83,7 @@ describe("CreateUser", () => {
     await openForm();
     // No external login reaches such a user (D20).
     expect(
-      screen.getByText(/^Without one the user cannot log in:/),
+      screen.getByText(/^Without one the user cannot log in\./),
     ).toBeVisible();
     expect(screen.queryByText(/external login provider only/)).toBeNull();
     await waitFor(() => expect(submit()).toBeEnabled());
@@ -138,9 +138,7 @@ describe("CreateUser", () => {
   it("takes a group from a manager of some groups", async () => {
     await openForm(["ops"]);
     expect(
-      await screen.findByText(
-        "Pick at least one group. Only user:create on every group reaches a user of no group.",
-      ),
+      await screen.findByText("Pick at least one of your managed groups."),
     ).toBeInTheDocument();
     expect(submit()).toBeDisabled();
     fireEvent.click(await screen.findByRole("combobox", { name: "Groups" }));

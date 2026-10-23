@@ -263,7 +263,7 @@ function CreateEncryptionKeyForm({
       <Select
         {...form.getInputProps("cipher")}
         label="Cipher"
-        description="The AEAD cipher the key encrypts with. Changing it later re-encrypts everything under the key."
+        description="The cipher the key encrypts with."
         key={form.key("cipher")}
         data={CIPHER_OPTIONS}
         allowDeselect={false}
@@ -283,7 +283,7 @@ function CreateEncryptionKeyForm({
           type="Provider"
           serves={Types.ProviderResource.EncryptionKeys}
           label="Provider"
-          description="A provider serving encryption keys: its kind decides which KMS holds the key."
+          description="The provider holding the key."
           selected={provider || undefined}
           onSelect={(id) => {
             setProvider(id);

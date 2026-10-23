@@ -99,10 +99,10 @@ export default function EndpointReentryNotice({
           }
           description={
             identity
-              ? "Keep presenting the workload identity token from the stored file path, and send it to the new endpoint."
+              ? "Keep using the stored token file path with the new endpoint."
               : reentry.credentialIdChanged
-                ? "Keep reading the credential from the stored file path, which must hold the credential of the new API key or auth mode."
-                : "Keep reading the credential from the stored file path(s), and send it to the new endpoint."
+                ? "Keep reading the credential from the stored file path."
+                : "Keep using the stored credential file path with the new endpoint."
           }
           value={resend}
           onCheckedChange={onResend}

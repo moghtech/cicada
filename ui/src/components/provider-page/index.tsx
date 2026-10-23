@@ -309,9 +309,6 @@ export function ProviderDetails({
 }
 
 /** What any bootstrap key may be. */
-const ANY_KEY =
-  "any kind (an External key chains this provider behind its provider; one whose chain leads back here is refused)";
-
 /** The bootstrap key selector's description: for the stored
  * credential (`stored`, none being entered), a new credential
  * replacing it (`inline`), or a new credential on a provider storing
@@ -319,11 +316,11 @@ const ANY_KEY =
  * picked. */
 function keyDescription(stored: boolean, inline: boolean): string {
   if (!stored) {
-    return `The bootstrap key a new credential is encrypted under, ${ANY_KEY}. Empty: the default key.`;
+    return "The key the credential is encrypted under. Empty: the default key.";
   }
   return inline
-    ? `The bootstrap key the new credential is encrypted under, ${ANY_KEY}. Empty: the provider's current key.`
-    : `The bootstrap key the stored credential is encrypted under, ${ANY_KEY}. Changing it re-encrypts the credential under the new key.`;
+    ? "The key the new credential is encrypted under. Empty: the provider's current key."
+    : "The key the credential is encrypted under.";
 }
 
 /** The draft fields the shared credential inputs set. */
@@ -438,8 +435,7 @@ export function credentialFields<T extends CredentialDraft>({
       <ConfigItem
         label={`New ${labels.credential}`}
         description={
-          credential.description ??
-          "Stored encrypted under the bootstrap key selected above (the provider's current key, else the default key, when none is picked). Leave empty to keep the current credential."
+          credential.description ?? "Empty keeps the current credential."
         }
       >
         <PasswordInput
@@ -456,7 +452,7 @@ export function credentialFields<T extends CredentialDraft>({
       label: labels.tokenPath,
       placeholder: labels.tokenPathPlaceholder,
       description: hostPathDescription(
-        "Read the credential from this file on the Core host instead of the database.",
+        "Read the credential from this file on the Core host.",
         admin,
       ),
       type: "string",
@@ -509,7 +505,7 @@ export function identityFields<T>({
       placeholder: IDENTITY_PATH_INPUT.placeholder,
       description: describe(
         hostPathDescription(
-          `${IDENTITY_PATH_INPUT.description} ${identity.description} Setting it switches the provider off its credential; clearing it needs a credential in the same request.`,
+          `${IDENTITY_PATH_INPUT.description} It replaces the credential.`,
           admin,
         ),
       ),

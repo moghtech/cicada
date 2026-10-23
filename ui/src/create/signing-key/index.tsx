@@ -3,7 +3,6 @@ import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
 import { expiresTimestamp, restoredExpiresDraft } from "@/lib/expires";
-import InlineCode from "@/components/inline-code";
 import { useInvalidate } from "@/lib/hooks";
 import {
   draftPublicKey,
@@ -146,17 +145,7 @@ function CreateSigningKeyForm({
       <Textarea
         {...form.getInputProps("public_key")}
         label="Public key"
-        description={
-          <>
-            Leave empty to have Core generate the key pair (the private key is
-            shown once). Or keep the private key on your machine and paste the
-            public key of a pair you generated:{" "}
-            <InlineCode>
-              openssl genpkey -algorithm ed25519 -out cicada.key
-            </InlineCode>
-            , then <InlineCode>openssl pkey -in cicada.key -pubout</InlineCode>.
-          </>
-        }
+        description="Empty: Core generates the pair and shows the private key once."
         placeholder="MCowBQYDK2VwAyEA… or -----BEGIN PUBLIC KEY-----"
         autosize
         minRows={2}

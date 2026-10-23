@@ -316,9 +316,7 @@ describe("OnboardingKeyPage capabilities", () => {
     // Picked again, it goes.
     fireEvent.click(await screen.findByRole("option", { name: "ops" }));
     expect(
-      await screen.findByText(
-        "Pick at least one group. Only onboarding_key:update on every group reaches an onboarding key of no group.",
-      ),
+      await screen.findByText("Pick at least one of your managed groups."),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
   });

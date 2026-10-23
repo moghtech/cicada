@@ -6,8 +6,7 @@ import type { EncryptionKeyKindModule } from ".";
  * the frontend: the service key wrapping it. The KMS connection
  * lives on the provider. */
 export const OvhKms: EncryptionKeyKindModule = {
-  description:
-    "Generated and wrapped by an OVHcloud KMS service key, unwrapped through the provider automatically on startup.",
+  description: "Wrapped by an OVHcloud KMS service key.",
   initialValues: {
     key_id: "",
   },
@@ -29,7 +28,7 @@ export const OvhKms: EncryptionKeyKindModule = {
       withAsterisk
       label="Service Key ID"
       placeholder="The service key id (UUID) wrapping the key"
-      description="A symmetric (AES 256) service key with the wrapKey / unwrapKey operations."
+      description="An AES 256 service key with wrapKey / unwrapKey."
       key={form.key("key_id")}
     />
   ),

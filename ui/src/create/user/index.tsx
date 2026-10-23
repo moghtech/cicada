@@ -61,7 +61,7 @@ function CreateUserForm({
   // Only an admin grants the admin flag (403 for anyone else).
   const callerAdmin = access.admin;
   // Without user:create on every group, a new user takes a group.
-  const groupsRule = groupsRequired(access, "user:create", "a user");
+  const groupsRule = groupsRequired(access, "user:create");
   const { mutate, isPending } = useWrite("CreateUser", {
     onSuccess: () => {
       notifications.show({ message: "Created user.", color: "green" });
@@ -138,7 +138,7 @@ function CreateUserForm({
       <PasswordInput
         {...form.getInputProps("password")}
         label="Password"
-        description="Without one the user cannot log in: no request sets another user's password, and an external login (OIDC, GitHub, Google) never adopts an existing user, it signs up a user of its own. People who log in through a provider sign up themselves."
+        description="Without one the user cannot log in."
         placeholder="Enter password"
         size="sm"
         key={form.key("password")}
@@ -163,7 +163,7 @@ function CreateUserForm({
       <CidrWhitelistInput
         {...form.getInputProps("cidr_whitelist")}
         label="Source IP whitelist"
-        description="CIDR ranges or ips the user may access Cicada from. Empty allows all ips."
+        description="IP ranges the user may connect from. Empty allows all."
         key={form.key("cidr_whitelist")}
       />
       {callerAdmin && (

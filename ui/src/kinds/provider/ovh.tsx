@@ -16,14 +16,14 @@ const CLIENT_ID = {
   label: "Service Account Client ID",
   placeholder: "The OAuth2 client id of an OVHcloud service account",
   description:
-    "Optional. When set, the credential is the service account's client secret, which Core exchanges at the token endpoint for hourly access tokens; an mTLS certificate cannot be combined with it. Empty: a bearer token (Personal Access Token or service account access token), or an mTLS certificate.",
+    "Optional. A service account's client id; the credential is then its client secret.",
 };
 
 /** The token endpoint input (optional, with a client id). */
 export const OVH_TOKEN_ENDPOINT = {
   label: "Token Endpoint",
   placeholder: OVH_TOKEN_ENDPOINT_DEFAULT,
-  description: `Optional, with a service account client id: the OAuth2 token endpoint Core exchanges the client secret at. Empty: ${OVH_TOKEN_ENDPOINT_DEFAULT} (the EU region; https://ca.ovh.com/auth/oauth2/token and https://us.ovhcloud.com/auth/oauth2/token for the others).`,
+  description: `Optional. The OAuth2 token endpoint. Empty: ${OVH_TOKEN_ENDPOINT_DEFAULT}.`,
 };
 
 const BEARER_LABELS: ProviderKindLabels = {
@@ -158,8 +158,7 @@ function CredentialFields({
  * client secret, exchanged for hourly access tokens; it has no
  * workload identity. */
 export const OvhKms: ProviderKindModule = {
-  description:
-    "The connection to an OVHcloud KMS domain, authenticated with a bearer token, an mTLS access certificate or a service account (its client id and secret, exchanged for hourly access tokens). Keys created on it are generated and wrapped inside the KMS.",
+  description: "An OVHcloud KMS domain.",
   validate: {
     kms_id: (kms_id) =>
       kms_id?.trim() ? null : "KMS ID is required for OVH KMS providers",

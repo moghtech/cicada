@@ -19,13 +19,11 @@ import {
  * and the remote filesystem each filesystem syncs on the
  * filesystem. */
 export const Cicada: ProviderKindModule = {
-  description:
-    "The connection to another Cicada Core, authenticated as a remote user with an API key, a signing key or a workload identity. Keys created on it are wrapped under a remote encryption key flagged KMS there (only the wrapped blob is stored), each mapping names a remote environment whose full resolved secrets serve the local one, and each filesystem names a remote filesystem to source its files from.",
+  description: "Another Cicada Core, as one of its users.",
   labels: {
     endpoint: "Cicada Core Address",
     endpointPlaceholder: "https://cicada.example.com",
-    endpointDescription:
-      "The remote Core's address. https is strongly recommended: over http the key material, secret values and file contents travel unencrypted.",
+    endpointDescription: "The remote Core's address.",
     ...CICADA_AUTH.labels.ApiKey,
   },
   auth: CICADA_AUTH,
@@ -65,21 +63,19 @@ export const Cicada: ProviderKindModule = {
   repositoryTest: {
     button: "Test Filesystem",
     description:
-      "Verifies the endpoint and the credential against the remote Core, and that the named remote filesystem is readable.",
+      "Verifies the connection, and that the remote filesystem is readable.",
     placeholder: "fs_… or remote filesystem name",
     lists: "connection",
   },
   source: {
     repo: {
       label: "Remote Filesystem",
-      description:
-        "The filesystem on the remote Core, by id (fs_…, which survives renames) or name.",
+      description: "The remote filesystem, by id or name.",
       placeholder: "fs_… or configs",
     },
     subpath: {
       label: "Remote Path",
-      description:
-        "The remote folder or file to materialize. A file becomes the only file at the filesystem root. Empty: the remote filesystem's root.",
+      description: "The remote folder or file to sync. Empty: the root.",
       placeholder: "apps/config",
     },
     gitRef: false,

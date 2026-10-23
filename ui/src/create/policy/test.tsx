@@ -108,9 +108,7 @@ describe("CreatePolicy", () => {
   it("creates the policy by its name and groups, then opens its page", async () => {
     const name = await openForm();
     expect(
-      screen.getByText(
-        /Its roles, capabilities and scopes are set on its page/,
-      ),
+      screen.getByText(/Its grants are set on its page/),
     ).toBeInTheDocument();
     // Named first.
     expect(submitButton()).toBeDisabled();
@@ -164,9 +162,7 @@ describe("CreatePolicy managed groups", () => {
     );
     expect(queryAllSwitch()).toBeNull();
     expect(
-      screen.getByText(
-        /^Select groups which gain access by this policy, among the groups you manage\./,
-      ),
+      screen.getByText("Set the groups on the policy."),
     ).toBeInTheDocument();
     const groups = screen.getByRole("combobox", { name: "Groups" });
     fireEvent.click(groups);

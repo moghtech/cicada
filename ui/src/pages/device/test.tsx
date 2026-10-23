@@ -161,8 +161,7 @@ describe("DevicePage capabilities", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Clear groups" }),
     );
-    const rule =
-      "Pick at least one group. Only device:update on every group reaches a device of no group.";
+    const rule = "Pick at least one of your managed groups.";
     expect(await screen.findByText(rule)).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
     const dialog = await screen.findByRole("dialog");

@@ -138,9 +138,6 @@ describe("CreateEnvironment parent", () => {
     await openForm();
     await openParents();
     await waitFor(() => expect(parentOptions()).toEqual(["team"]));
-    expect(
-      screen.getByText(/takes environment:attach and secret:read on it\.$/),
-    ).toBeInTheDocument();
   });
 
   it("offers the parents with environment:attach alone while implied group access is off", async () => {
@@ -148,9 +145,6 @@ describe("CreateEnvironment parent", () => {
     await openForm();
     await openParents();
     await waitFor(() => expect(parentOptions()).toEqual(["team", "blind"]));
-    expect(
-      screen.getByText(/takes environment:attach on it\.$/),
-    ).toBeInTheDocument();
   });
 
   it("previews the location under a picked parent", async () => {

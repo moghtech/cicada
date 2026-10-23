@@ -132,7 +132,7 @@ function CreateSecretForm({
         <ResourceSelector
           type="Environment"
           label="Environment"
-          description="A secret name must be unique within an environment."
+          description="Unique within its environment."
           selected={environment || undefined}
           onSelect={(id) => form.setFieldValue("environment", id)}
           // Only where the client may create secrets.

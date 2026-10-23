@@ -141,7 +141,7 @@ export default function SecretMappingPage() {
                 <ConfirmDelete
                   entityType="Secret Mapping"
                   name={mapping.name}
-                  note="The mapping is deleted immediately; its environment falls back to the remaining chain. This cannot be undone."
+                  note="This cannot be undone."
                   onConfirm={async () => deleteMapping({ id: mapping.id })}
                   loading={deletePending}
                   iconOnly
@@ -258,7 +258,7 @@ function Config({
     <Section
       title="Configuration"
       icon={<ICONS.Config size="1.3rem" />}
-      description="Which remote location on the provider serves the environment. Names interpolated with the environment resolve through its mapping chain in position order, unless a local secret matches first."
+      description="Where on the provider the mapping fetches from."
       actions={
         (editable || movable) && (
           <>
@@ -318,7 +318,7 @@ function Config({
             />
             <NumberInput
               label="Position"
-              description="The mapping's place in the environment's fallback chain: lower positions resolve first."
+              description="Lower positions resolve first."
               min={0}
               max={Number.MAX_SAFE_INTEGER}
               value={position}
@@ -373,7 +373,7 @@ function Config({
                 }
                 label="Field (Optional)"
                 placeholder="value"
-                description="The key within each fetched KV secret holding the value. Empty: the `value` default."
+                description="The key holding the value in each fetched secret. Empty: value."
                 disabled={!retargetable}
               />
             )}

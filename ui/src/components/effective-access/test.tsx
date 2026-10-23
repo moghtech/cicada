@@ -386,9 +386,7 @@ describe("EffectiveAccessSection", () => {
       principal: { type: "Device", id: "dev_1" },
     });
     expect(
-      screen.getByText(
-        "What this device may do, and the grants it comes from. This is what Core enforces.",
-      ),
+      screen.getByText("What this device may do, and why."),
     ).toBeInTheDocument();
   });
 

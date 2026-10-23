@@ -193,7 +193,7 @@ function CreateSecretMappingForm({
         <ResourceSelector
           type="Environment"
           label="Environment"
-          description="The environment the mapping serves. Names no local secret resolves fall through the environment's mappings in position order."
+          description="The environment the mapping serves."
           selected={form.getValues().environment || undefined}
           onSelect={(environment) =>
             form.setFieldValue("environment", environment)
@@ -207,7 +207,7 @@ function CreateSecretMappingForm({
       <NumberInput
         {...form.getInputProps("position")}
         label="Position"
-        description="The mapping's place in the environment's fallback chain: lower positions resolve first."
+        description="Lower positions resolve first."
         min={0}
         max={Number.MAX_SAFE_INTEGER}
         key={form.key("position")}
@@ -216,7 +216,7 @@ function CreateSecretMappingForm({
         type="Provider"
         serves={Types.ProviderResource.Secrets}
         label="Provider"
-        description="A provider serving secrets: the mapping resolves through it."
+        description="The provider the mapping fetches from."
         selected={provider || undefined}
         onSelect={(id) => {
           form.setFieldValue("provider", id);
@@ -256,11 +256,7 @@ function CreateSecretMappingForm({
           {...form.getInputProps("field")}
           label="Field (Optional)"
           placeholder="value"
-          description={
-            kind
-              ? "The key within each fetched KV secret holding the value"
-              : "Vault providers only: the key within each fetched KV secret holding the value"
-          }
+          description="The key holding the value in each fetched secret."
           key={form.key("field")}
         />
       )}

@@ -434,7 +434,7 @@ function NodeContextMenu({
       <ConfirmDelete
         entityType={deleteTarget?.kind}
         name={deleteTarget?.name ?? ""}
-        note="The item moves to the Archive, where it can be restored or permanently deleted."
+        note="The item moves to the Archive."
         onConfirm={async () =>
           deleteTarget && (await deleteNode({ id: deleteTarget.id }))
         }

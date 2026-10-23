@@ -46,9 +46,9 @@ export function validateRemoteEnvironments(
 export type ContentMode = "Raw" | "Rendered";
 
 export const CONTENT_MODE_DESCRIPTIONS: Record<ContentMode, string> = {
-  Raw: "Files sync as stored on the remote: placeholders resolve here, against the environments devices mount with.",
+  Raw: "Placeholders resolve here, against the environments devices mount with.",
   Rendered:
-    "The remote Core resolves placeholders against the remote environments. Files arrive with the secrets in them and never interpolate here.",
+    "The remote Core resolves placeholders: files arrive with the secrets in them.",
 };
 
 /** The warning of a rendered Cicada source: what its files expose. */

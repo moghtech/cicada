@@ -252,7 +252,7 @@ async function deleteButton() {
 
 /** The usage section's description, once it lists anything. */
 function usageListed() {
-  return screen.findByText(/^Everything holding ciphertext under this key/);
+  return screen.findByText(/^Everything encrypted under this key/);
 }
 
 function renderKey() {
@@ -821,8 +821,7 @@ describe("EncryptionKeyPage Disk key file", () => {
 });
 
 describe("EncryptionKeyPage key provider move", () => {
-  const LOCKED =
-    /Moving a key to another provider takes encryption_key:custody on it: every load of the key goes through its provider/;
+  const LOCKED = /Moving the key takes encryption_key:custody on it/;
   /** An External key on PROVIDER which loads by itself. */
   const EXTERNAL_KEY = { ...CHAINED_KEY, self_loading: true };
 
@@ -838,7 +837,7 @@ describe("EncryptionKeyPage key provider move", () => {
     serve(EXTERNAL_KEY, emptyUsage());
     renderKey();
     expect(
-      await screen.findByText(/Move key initialization to another/),
+      await screen.findByText(/Move the key to another/),
     ).toBeInTheDocument();
     await waitFor(() =>
       expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
@@ -852,7 +851,7 @@ describe("EncryptionKeyPage key provider move", () => {
     serve(EXTERNAL_KEY, emptyUsage());
     renderKey();
     expect(
-      await screen.findByText(/Move key initialization to another/),
+      await screen.findByText(/Move the key to another/),
     ).toBeInTheDocument();
     await waitFor(() =>
       expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
@@ -869,7 +868,7 @@ describe("EncryptionKeyPage key provider move", () => {
     serve(EXTERNAL_KEY, emptyUsage());
     renderKey();
     await deleteButton();
-    await screen.findByText(/Move key initialization to another/);
+    await screen.findByText(/Move the key to another/);
     await waitFor(async () => expect(await appKeySwitch()).toBeEnabled());
     expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
   });

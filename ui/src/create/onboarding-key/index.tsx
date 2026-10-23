@@ -94,11 +94,7 @@ function CreateOnboardingKeyForm({
   const access = useMyAccess();
   // Without onboarding_key:create on every group, a new key takes a
   // group.
-  const groupsRule = groupsRequired(
-    access,
-    "onboarding_key:create",
-    "an onboarding key",
-  );
+  const groupsRule = groupsRequired(access, "onboarding_key:create");
   const [createdPrivateKey, setCreatedPrivateKey] = useState<string | null>(
     null,
   );
@@ -234,7 +230,7 @@ function CreateOnboardingKeyForm({
       <Select
         {...form.getInputProps("credential")}
         label="Credential"
-        description="A key pair devices sign their onboarding with, or a trusted issuer rule: devices then onboard by presenting a platform token the rule accepts (a Kubernetes service account token, say), and no key is handed out."
+        description="A key pair devices sign with, or a trusted issuer rule."
         data={CREDENTIALS}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
@@ -262,14 +258,14 @@ function CreateOnboardingKeyForm({
       <CidrWhitelistInput
         {...form.getInputProps("cidr_whitelist")}
         label="Source IP whitelist"
-        description="CIDR ranges or ips the key may onboard devices from; onboarded devices inherit it unless they declare their own. Empty allows all ips."
+        description="IP ranges devices may onboard from. Empty allows all."
         key={form.key("cidr_whitelist")}
       />
       {credential === "key" && (
         <PasswordInput
           {...form.getInputProps("private_key")}
           label="Pre-existing Key (Optional)"
-          description="An Ed25519 private key as PKCS#8 (PEM or base64 DER), or exactly 32 raw bytes used as the key itself (not a key file's path). Empty: Core generates one."
+          description="An Ed25519 private key (PKCS#8 PEM or base64 DER). Empty: Core generates one."
           placeholder="Enter key"
           key={form.key("private_key")}
         />
@@ -277,7 +273,7 @@ function CreateOnboardingKeyForm({
       <Select
         {...form.getInputProps("device_key_max_age_secs")}
         label="Device key max age"
-        description="Devices onboarded with this key get this key max age."
+        description="The key max age of the devices it onboards."
         data={keyMaxAgeOptions()}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
@@ -286,7 +282,7 @@ function CreateOnboardingKeyForm({
       <Select
         {...form.getInputProps("device_delete_after_disconnect_secs")}
         label="Delete devices after disconnect"
-        description="Creates ephemeral devices. Core deletes a device onboarded with this key after this amount of time has passed with no activity."
+        description="Ephemeral devices: deleted after this long without activity."
         data={deleteAfterDisconnectOptions()}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}

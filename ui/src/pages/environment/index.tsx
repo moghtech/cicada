@@ -1,5 +1,4 @@
 import {
-  impliedGroupAccessSubjects,
   useImpliedGroupAccess,
   useInvalidate,
   useRead,
@@ -255,7 +254,7 @@ export default function EnvironmentPage() {
           <Section
             title="Secrets"
             icon={<ICONS.Secret size="1.3rem" />}
-            description="The local secrets in the environment. Interpolation resolves them first, before the external secret mapping chain below."
+            description="The secrets in the environment."
             mt="md"
           >
             <SecretsTable
@@ -267,7 +266,7 @@ export default function EnvironmentPage() {
           <Section
             title="External Mappings"
             icon={<ICONS.SecretMapping size="1.3rem" />}
-            description="External sources for the environment. Secrets not defined locally fall through to the external mappings. The first mapping holding a matching secret name wins."
+            description="Secrets fetched from providers when no local secret matches."
             mt="md"
           >
             {/* Shift+N belongs to the secrets table's create above:
@@ -314,7 +313,6 @@ function ChildrenSection({
   // takes `environment:delete` on each child.
   const access = useMyAccess();
   const implied = useImpliedGroupAccess();
-  const impliedSubjects = impliedGroupAccessSubjects(implied);
   const canCreate =
     holds(access, "environment:create") &&
     mayCreateUnder(environment, implied.users || implied.devices);
@@ -352,12 +350,7 @@ function ChildrenSection({
     <Section
       title="Children"
       icon={<ICONS.Environment size="1.3rem" />}
-      description={
-        `Environments nested under this one, at ${pathOf(environment)}/<name>. A child inherits this environment's secrets and mappings beneath its own. ` +
-        (impliedSubjects
-          ? `Policies granting this environment do not reach its children, nor does the group ${pathOf(environment)}: grant them separately, or grant everything below it (${pathOf(environment)}/*). ${impliedSubjects} in the group named like a child's path read it without a policy.`
-          : `Policies granting this environment do not reach its children: grant them separately, or grant everything below it (${pathOf(environment)}/*).`)
-      }
+      description="Environments nested under this one."
       mt="md"
       isPending={list.isPending}
     >
@@ -403,7 +396,6 @@ function Config({
   }) => Promise<unknown>;
   saving: boolean;
 }) {
-  const impliedSubjects = impliedGroupAccessSubjects(useImpliedGroupAccess());
   const [newParent, setNewParent] = useState<string>();
   const [newKey, setNewKey] = useState<string>();
   const unrotated = Number(environment.unrotated_secrets ?? 0);
@@ -427,12 +419,7 @@ function Config({
     <Section
       title="Configuration"
       icon={<ICONS.Config size="1.3rem" />}
-      description={
-        "The environment's description, the parent environment this one inherits from (moving it moves its whole subtree, and changes every path in it), and the encryption key every local secret encrypts under (changing it rotates all secrets onto the new key)." +
-        (impliedSubjects
-          ? ` ${impliedSubjects} in the group named like an environment's path read it without a policy, so a rename or move changes which groups read this environment and its descendants.`
-          : "")
-      }
+      description="The description, parent and encryption key of the environment."
       mt="md"
     >
       <Stack gap="md">

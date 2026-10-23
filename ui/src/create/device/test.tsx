@@ -128,9 +128,7 @@ describe("CreateDevice groups", () => {
     fireEvent.change(publicKeyInput(), { target: { value: PUBLIC } });
     // A device of no group takes device:create on every group.
     expect(
-      await screen.findByText(
-        "Pick at least one group. Only device:create on every group reaches a device of no group.",
-      ),
+      await screen.findByText("Pick at least one of your managed groups."),
     ).toBeInTheDocument();
     expect(submit()).toBeDisabled();
     const groups = await screen.findByRole("combobox", { name: "Groups" });

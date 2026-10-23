@@ -6,8 +6,7 @@ import type { EncryptionKeyKindModule } from ".";
  * key in the frontend: its KV location. The Vault connection
  * lives on the provider. */
 export const Vault: EncryptionKeyKindModule = {
-  description:
-    "Stored as a KV v2 secret in a HashiCorp Vault or OpenBao, fetched through the provider automatically on startup.",
+  description: "Stored as a KV v2 secret in Vault or OpenBao.",
   initialValues: {
     path: "",
   },
@@ -36,7 +35,7 @@ export const Vault: EncryptionKeyKindModule = {
       withAsterisk
       label="KV Path"
       placeholder="secret/cicada/master-key"
-      description="The KV v2 location to hold the key: mount/sub/path, or sub/path under the provider's KV mount. An existing key secret there is loaded instead; any other secret there is never written over."
+      description="The KV v2 path holding the key, like mount/sub/path."
       key={form.key("path")}
     />
   ),

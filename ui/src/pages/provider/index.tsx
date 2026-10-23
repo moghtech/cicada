@@ -350,7 +350,7 @@ function ProviderPage() {
             <Section
               title="Encryption Keys"
               icon={<ICONS.EncryptionKey size="1.3rem" />}
-              description="The keys reached through this provider. A provider cannot be deleted while active keys live on it; archived keys block its permanent deletion and cannot be restored while it is archived."
+              description="The encryption keys on this provider."
             >
               <EncryptionKeysTable provider={provider} />
             </Section>
@@ -362,8 +362,8 @@ function ProviderPage() {
               icon={<ICONS.SecretMapping size="1.3rem" />}
               description={
                 archived
-                  ? "The provider is archived: its mappings stop resolving until it is restored (a permanent delete removes them)."
-                  : "The resolution rules on this provider: which remote location serves which environment. Each mapping is configured on its own page."
+                  ? "Archived: its mappings stop resolving until it is restored."
+                  : "The secret mappings resolving through this provider."
               }
             >
               <SecretMappingsTable provider={provider.id} />
@@ -374,7 +374,7 @@ function ProviderPage() {
             <Section
               title="Filesystems"
               icon={<ICONS.Filesystem size="1.3rem" />}
-              description="The filesystems populated from this provider's sources. Each filesystem configures its source on its own page; while sourced, its files change at the source, not through the API."
+              description="The filesystems synced from this provider."
             >
               <FilesystemsTable provider={provider.id} />
             </Section>
@@ -557,13 +557,8 @@ function ProviderConfig({
   );
   // The certificate inputs make no sense next to a service account.
   const certificateHidden = !ovh || !!clientId;
-  const credentialDescription = ovh
-    ? "The credential is write-only: it is never returned by the API. Store a bearer token (or a service account's client secret) and / or an mTLS certificate encrypted on the database, or point the provider at files on the Core host. Setting one side clears the other."
-    : clearable
-      ? "The https token is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, point the provider at a token file on the Core host, or clear the credential for public repositories. Setting one clears the others."
-      : module.identity
-        ? "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, point the provider at a file on the Core host, or switch it to a workload identity (a token file the platform issues: nothing is stored). Setting one clears the others."
-        : "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, or point the provider at a file on the Core host. Setting one clears the other.";
+  const credentialDescription =
+    "The credential is write-only. Setting one input clears the others.";
   return (
     <Config
       title="Config"
@@ -596,8 +591,7 @@ function ProviderConfig({
               vault: vault
                 ? {
                     errors: vaultSettingErrors(update),
-                    moves:
-                      "Every key and mapping on the provider is read under the new value: their stored paths are not rewritten.",
+                    moves: "Keys and mappings are read under the new value.",
                   }
                 : undefined,
               locked,
@@ -656,8 +650,8 @@ function ProviderConfig({
                 credential: {
                   description: withLock(
                     provider.jwt_path
-                      ? "Stored encrypted under the bootstrap key selected above (the default key when none is picked), replacing the workload identity. Leave empty to keep the identity."
-                      : "Stored encrypted under the bootstrap key selected above (the provider's current key, else the default key, when none is picked). Leave empty to keep the current credential.",
+                      ? "Replaces the workload identity. Empty keeps it."
+                      : "Empty keeps the current credential.",
                   ),
                   disabled:
                     disabled ||
@@ -705,7 +699,7 @@ function ProviderConfig({
                 label: "Certificate File Path",
                 placeholder: "Path to certificate PEM on the Core host",
                 description: hostPathDescription(
-                  "The mTLS access certificate PEM on the Core host. May include the private key.",
+                  "The certificate PEM on the Core host.",
                   admin,
                 ),
                 type: "string",
@@ -717,7 +711,7 @@ function ProviderConfig({
                 placeholder:
                   "Path to private key PEM, if not combined into certificate",
                 description: hostPathDescription(
-                  "The private key PEM for the certificate on the Core host.",
+                  "The certificate's key PEM on the Core host.",
                   admin,
                 ),
                 type: "string",
@@ -727,7 +721,7 @@ function ProviderConfig({
               clear_credential: {
                 label: "Clear Credential",
                 description:
-                  "Drop the stored token and the token file path: the repositories are public.",
+                  "Drop the credential: the repositories are public.",
                 hidden:
                   !clearable ||
                   (!provider.credential_set && !provider.token_path),
@@ -753,8 +747,7 @@ function ProviderConfig({
                   fields: {
                     cache_ttl_secs: {
                       label: "Cache TTL (seconds)",
-                      description:
-                        "How long values fetched by the provider's mappings are served from the Core memory cache before being fetched again.",
+                      description: "How long fetched values are cached.",
                       disabled: !updatable,
                     },
                   },
@@ -769,7 +762,7 @@ function ProviderConfig({
                     poll_interval_secs: {
                       label: "Poll Interval (seconds)",
                       description:
-                        "How often the sourced filesystems sync from their sources. 0 syncs only on manual Refresh. At most 3153600000 (100 years).",
+                        "How often sourced filesystems sync. 0: only on Refresh.",
                       disabled: !updatable,
                     },
                   },

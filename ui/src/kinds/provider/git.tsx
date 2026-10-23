@@ -8,8 +8,7 @@ import {
 const GIT_LABELS: ProviderKindLabels = {
   endpoint: "Endpoint",
   endpointPlaceholder: "https://github.com",
-  endpointDescription:
-    "The base https URL of the git host. Filesystems name their repository (appended to this URL) on their own page.",
+  endpointDescription: "The base URL of the git host.",
   credential: "Https Token",
   credentialPlaceholder: "github_pat_...",
   tokenPath: "Token File Path",
@@ -21,15 +20,14 @@ const GIT_LABELS: ProviderKindLabels = {
 export function gitEndpointDescription(admin: boolean): string {
   return admin
     ? GIT_LABELS.endpointDescription!
-    : `${GIT_LABELS.endpointDescription} Only an admin can use a local path on the Core host instead.`;
+    : `${GIT_LABELS.endpointDescription} A local path takes an admin.`;
 }
 
 /** Everything git host specific in the frontend: an https base URL
  * (or an admin's local path) and an optional https token.
  * Filesystems name the repository (and ref / subpath) themselves. */
 export const Git: ProviderKindModule = {
-  description:
-    "The git host filesystems source their repositories from: the base URL and the access token. Each filesystem names its repository on its own page.",
+  description: "A git host filesystems clone their repositories from.",
   labels: GIT_LABELS,
   // A git host's public repositories need no credential at all.
   anonymous: true,
@@ -67,22 +65,19 @@ export const Git: ProviderKindModule = {
     ),
   repositoryTest: {
     button: "Test Repository",
-    description:
-      "Lists the remote's refs for a repository on this provider, verifying the endpoint, credential and repository.",
+    description: "Lists a repository's refs, verifying the connection.",
     placeholder: "org/configs",
     lists: "refs",
   },
   source: {
     repo: {
       label: "Repository",
-      description:
-        "The repository path on the provider, appended to its endpoint.",
+      description: "The repository path under the endpoint.",
       placeholder: "org/configs",
     },
     subpath: {
       label: "Subpath",
-      description:
-        "The repo subfolder or file to materialize. A file becomes the only file at the filesystem root. Empty: the repo root.",
+      description: "The folder or file to sync. Empty: the repo root.",
       placeholder: "apps/config",
     },
     gitRef: true,

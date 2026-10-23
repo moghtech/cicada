@@ -409,11 +409,10 @@ export function manages(
 export function groupsRequired(
   access: MyAccess,
   capability: CapabilityName,
-  principal: string,
 ): string | null {
   return managedGroups(access, capability) === "all"
     ? null
-    : `Pick at least one group. Only ${capability} on every group reaches ${principal} of no group.`;
+    : "Pick at least one of your managed groups.";
 }
 
 /**

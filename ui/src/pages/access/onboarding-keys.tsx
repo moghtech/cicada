@@ -92,11 +92,7 @@ export default function OnboardingKeysPage() {
                   // onboarding_key:update on every group.
                   const refused = groups.length
                     ? null
-                    : groupsRequired(
-                        access,
-                        "onboarding_key:update",
-                        "an onboarding key",
-                      );
+                    : groupsRequired(access, "onboarding_key:update");
                   if (refused) {
                     notifications.show({ message: refused, color: "red" });
                     return;

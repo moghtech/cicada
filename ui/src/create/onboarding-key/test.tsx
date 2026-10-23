@@ -199,9 +199,7 @@ describe("CreateOnboardingKey pre-existing key", () => {
 
   it("describes the forms Core takes", async () => {
     await openForm();
-    expect(
-      screen.getByText(/exactly 32 raw bytes used as the key itself/),
-    ).toBeVisible();
+    expect(screen.getByText(/PKCS#8 PEM or base64 DER/)).toBeVisible();
   });
 
   it("hides the typed key", async () => {
@@ -412,9 +410,7 @@ describe("CreateOnboardingKey groups", () => {
     mocks.admin = false;
     await openForm();
     expect(
-      await screen.findByText(
-        "Pick at least one group. Only onboarding_key:create on every group reaches an onboarding key of no group.",
-      ),
+      await screen.findByText("Pick at least one of your managed groups."),
     ).toBeInTheDocument();
     expect(submit()).toBeDisabled();
     fireEvent.click(await screen.findByRole("combobox", { name: "Groups" }));

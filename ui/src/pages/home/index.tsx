@@ -354,7 +354,7 @@ function AttentionSection({ access }: { access: MyAccess }) {
     <Section
       title="Health"
       icon={<ICONS.Health size="1.3rem" />}
-      description="Encryption keys waiting to be initialized, filesystems that failed to sync, unfinished key moves, re-encryptions and rotations, and onboarding keys about to expire."
+      description="What needs attention."
       titleRight={
         <Group gap="xs">
           {critical > 0 && (
@@ -480,7 +480,7 @@ function ActivitySection() {
     <Section
       title="Activity"
       icon={<ICONS.Activity size="1.3rem" />}
-      description="Requests on the audit trail, per day in your time zone, and where they went. Only the reads that return secret values or file contents are recorded."
+      description="Requests per day, and where they went."
       titleRight={
         <SegmentedControl
           size="xs"

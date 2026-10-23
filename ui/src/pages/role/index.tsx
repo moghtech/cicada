@@ -191,7 +191,7 @@ export default function RolePage() {
           <Section
             title="Policies"
             icon={<ICONS.Policy size="1.2rem" />}
-            description="The policies granting this role. Each grants its capabilities over the policy's own scopes, so editing the role changes what they grant."
+            description="The policies granting this role."
           >
             <RolePolicies ids={role.policies} />
           </Section>
@@ -227,12 +227,7 @@ export default function RolePage() {
                     capabilities: (capabilities, set) => (
                       <ConfigItem
                         label="Capabilities"
-                        description={
-                          "The capabilities the role holds. A policy granting the role grants them over its scopes. Write does not imply read." +
-                          (granting
-                            ? ` ${policiesGrant(granting)} the role, so you can add only what you hold.`
-                            : "")
-                        }
+                        description="The capabilities the role holds."
                       >
                         <CapabilityPicker
                           value={capabilities}

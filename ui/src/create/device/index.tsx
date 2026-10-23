@@ -60,7 +60,7 @@ function CreateDeviceForm({
   const access = useMyAccess();
   // Without device:create on every group, a new device takes a
   // group.
-  const groupsRule = groupsRequired(access, "device:create", "a device");
+  const groupsRule = groupsRequired(access, "device:create");
   const { mutate, isPending } = useWrite("CreateDevice", {
     onSuccess: ({}) => {
       notifications.show({
@@ -137,7 +137,7 @@ function CreateDeviceForm({
       <Select
         {...form.getInputProps("key_max_age_secs")}
         label="Key max age"
-        description="How long each key authenticates after it was added. The Periphery rotates its key before then."
+        description="How long each key authenticates."
         data={keyMaxAgeOptions()}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
@@ -156,7 +156,7 @@ function CreateDeviceForm({
       <CidrWhitelistInput
         {...form.getInputProps("cidr_whitelist")}
         label="Source IP whitelist"
-        description="CIDR ranges or ips device may connect from. Empty allows all ips."
+        description="IP ranges the device may connect from. Empty allows all."
         key={form.key("cidr_whitelist")}
       />
       <Button

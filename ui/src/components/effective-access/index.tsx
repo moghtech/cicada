@@ -145,7 +145,7 @@ export function EffectiveAccessSection({
     <Section
       title="Effective Access"
       icon={<ICONS.Access size="1.3rem" />}
-      description={`What this ${noun} may do, and the grants it comes from. This is what Core enforces.`}
+      description={`What this ${noun} may do, and why.`}
     >
       {error ? (
         <Text c="dimmed" fz="sm">
@@ -860,7 +860,7 @@ function ExplainAccessForm({
       title="Explain Access"
       titleFz="h3"
       icon={<ICONS.Search size="1.1rem" />}
-      description={`Check one capability on one target. See whether this ${noun} may use it there, and why.`}
+      description={"Check one capability on one target."}
     >
       <Stack gap="sm" maw={560}>
         <Select

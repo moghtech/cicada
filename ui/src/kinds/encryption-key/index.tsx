@@ -118,11 +118,11 @@ export function EncryptionKeyKindInfo({
 
 const BUILT_IN_DESCRIPTIONS: Record<Types.EncryptionKeyKind, string> = {
   [Types.EncryptionKeyKind.Memory]:
-    "Held only in Core's memory: the key material must be submitted again after every Core restart.",
+    "Held in memory: submitted again after every restart.",
   [Types.EncryptionKeyKind.Disk]:
     "Loaded automatically from a key file on the local disk.",
   [Types.EncryptionKeyKind.Database]:
-    "Stored on the database row itself. Unsafe development option, not for production.",
+    "Stored on the database row. For development only.",
   // Refined by the provider module once the key's provider is
   // known.
   [Types.EncryptionKeyKind.External]:

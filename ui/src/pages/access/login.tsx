@@ -32,7 +32,7 @@ export default function LoginPage() {
         // recorded against the api key it used; its token's renew and
         // revoke are on the Logs page (`VaultRenewApiToken`,
         // `VaultRevokeApiToken`).
-        description="Who logged in, from which ip, and through which login provider or trusted issuer, or with which api key (Vault AppRole logins)."
+        description="Every login, newest first."
         withBorder
       />
     </Page>

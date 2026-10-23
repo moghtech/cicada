@@ -10,13 +10,7 @@ import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import LogsSection from "@/components/logs-table";
 import CreateRecoveryKey from "@/create/recovery-key";
-import {
-  useImpliedGroupAccess,
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import {
   groupsRequired,
@@ -63,7 +57,6 @@ export default function DevicePage() {
   const nav = useNavigate();
 
   const { data: device, isPending } = useRead("GetDevice", { id: _device });
-  const impliedGroupAccess = useImpliedGroupAccess();
   // Each capability reaches the device while its groups all fall
   // within the capability's managed groups (an admin's: every
   // device): `device:update` its settings, `device:credential` its
@@ -76,7 +69,7 @@ export default function DevicePage() {
   const canDelete = !!device && manages(access, "device:delete", device);
   // Without device:update on every group, the device keeps a group:
   // Core refuses one of no group (403).
-  const groupsRule = groupsRequired(access, "device:update", "a device");
+  const groupsRule = groupsRequired(access, "device:update");
 
   // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
   const [update, setUpdate] = useDraft(device && `device:${device.id}`, {});
@@ -365,12 +358,7 @@ export default function DevicePage() {
                     groups: (groups, set) => (
                       <ConfigItem
                         label="Groups"
-                        description={
-                          "Add the device to a group to inherit its filesystem and secret access policies." +
-                          (impliedGroupAccess.devices
-                            ? " A group also reads the environment and filesystem named like it."
-                            : "")
-                        }
+                        description="The groups the device belongs to."
                       >
                         <GroupMultiSelector
                           value={groups}
@@ -395,7 +383,7 @@ export default function DevicePage() {
                     public_keys: (public_keys, set) => (
                       <ConfigItem
                         label="Public keys"
-                        description="A request signed with any of these keys is this device. More than one may exist while the device rotates its key pair, or when a replacement key is staged here. A rotation keeps only the device's new key."
+                        description="The public keys the device's requests are signed with."
                       >
                         <PublicKeysInput
                           value={public_keys}
@@ -414,7 +402,7 @@ export default function DevicePage() {
                     key_max_age_secs: (key_max_age_secs, set) => (
                       <ConfigItem
                         label="Key max age"
-                        description="How long each public key authenticates, counted from when it was added or from the last change of this value, whichever is later. The Periphery rotates its key once a third of that is left; a key past it is refused, and the device then needs a recovery key. A change never expires a key at once, and gives an expired key a fresh lifetime."
+                        description="How long each public key authenticates."
                       >
                         <KeyMaxAgeSelector
                           value={key_max_age_secs ?? 0}
@@ -439,7 +427,7 @@ export default function DevicePage() {
                     ) => (
                       <ConfigItem
                         label="Delete after disconnect"
-                        description="Ephemeral devices: how long the device may be gone (no websocket, no signed request) before Core deletes it, counted from its last sign of life or Core's own start, whichever is later. Its keys go with it, so one that comes back onboards anew. Never keeps the device."
+                        description="Delete the device after this long without a sign of life."
                       >
                         <DeleteAfterDisconnectSelector
                           value={delete_after_disconnect_secs ?? 0}
@@ -461,7 +449,7 @@ export default function DevicePage() {
                     cidr_whitelist: (cidr_whitelist, set) => (
                       <ConfigItem
                         label="Source IP whitelist"
-                        description="CIDR ranges (10.0.0.0/8) or ips the device's requests are accepted from. Empty allows all ips."
+                        description="IP ranges the device may connect from. Empty allows all."
                       >
                         <CidrWhitelistInput
                           value={cidr_whitelist}
@@ -635,7 +623,7 @@ function RecoveryKeysSection({
     <Section
       title="Recovery Keys"
       icon={<ICONS.RecoveryKey size="1.3rem" />}
-      description="Single-use keys to restore the device's access when its own key is refused (expired, lost or replaced): the Periphery started with one registers a new key pair in place of the device's keys."
+      description="Single-use keys to restore the device's access when its key is refused."
       actions={
         canCredential && (
           <Group>
