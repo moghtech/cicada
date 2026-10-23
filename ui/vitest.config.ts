@@ -10,7 +10,11 @@ export default defineConfig((env) =>
       test: {
         environment: "jsdom",
         // The app's tests, and the config's own (in node).
-        include: ["src/**/*.test.{ts,tsx}", "vite.config.test.ts"],
+        include: [
+          "src/**/*.test.{ts,tsx}",
+          "src/**/test.{ts,tsx}",
+          "vite.config.test.ts",
+        ],
         setupFiles: ["./src/test/setup.ts"],
         css: false,
         // Node >= 22 exposes its own (file-backed, and without
