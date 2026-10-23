@@ -88,6 +88,48 @@ function serve(
   }));
 }
 
+/** A policy granting nothing yet: as created, named and grouped. */
+const BLANK: Types.PolicyRecord = {
+  ...POLICY,
+  roles: [],
+  role_names: [],
+  effective_capabilities: [],
+  environments: [],
+  environment_names: [],
+};
+
+/** `policy` served, and `lists` besides: each by its request type, a
+ * value or a function of the request's params. */
+function serveAlso(
+  policy: Types.PolicyRecord,
+  lists: Record<string, unknown | ((params: unknown) => unknown)>,
+) {
+  serve(policy);
+  const served = mocks.read.getMockImplementation()!;
+  mocks.read.mockImplementation(async (type, params) => {
+    if (!(type in lists)) return served(type, params);
+    const list = lists[type];
+    return typeof list === "function" ? list(params) : list;
+  });
+}
+
+/** The environments the scope picker lists. */
+const ENVIRONMENTS = [
+  { id: "env_prod", name: "prod", path: "app/prod" },
+  { id: "env_dev", name: "dev", path: "app/dev" },
+];
+
+/** The options of everything below app/prod, and app/dev. */
+const BELOW_PROD = "app/prod/* everything below";
+const BELOW_DEV = "app/dev/* everything below";
+
+/** `policy` served, and the environments listed. */
+const serveScoped = (policy: Types.PolicyRecord) =>
+  serveAlso(policy, { ListEnvironments: ENVIRONMENTS });
+
+/** The providers the scope picker lists. */
+const PROVIDERS = [{ id: "prov-vault", name: "vault", kind: "Vault" }];
+
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
@@ -96,12 +138,78 @@ afterEach(() => {
   mocks.access = { admin: false, grants: [] };
 });
 
-async function renderPage() {
+/** Renders the policy page. Resolves once the policy shows and,
+ * `editable` (the default: the client may update it), once the roles
+ * editor lists the catalog, opened to wait for it and closed again. */
+async function renderPage({ editable = true } = {}) {
   renderApp(<PolicyPage />, {
     path: "/policies/:policy",
     at: "/policies/pol-1",
   });
+  const edit = await screen.findByRole("button", { name: "Edit roles" });
+  if (!editable) return;
+  await waitFor(() => expect(edit).toBeEnabled());
+  fireEvent.click(edit);
   await screen.findByRole("checkbox", { name: "reader" });
+  await done();
+}
+
+type Editor = "Roles" | "Capabilities";
+
+/** The editor of `kind`, showing: the other's closed first (one
+ * shows at a time), its own opened by its Edit button if it is not. */
+function editor(kind: Editor) {
+  const other: Editor = kind === "Roles" ? "Capabilities" : "Roles";
+  const open = screen.queryByRole("dialog", { name: other });
+  if (open) fireEvent.click(within(open).getByRole("button", { name: "Done" }));
+  const own = screen.queryByRole("dialog", { name: kind });
+  if (own) return within(own);
+  fireEvent.click(
+    screen.getByRole("button", { name: `Edit ${kind.toLowerCase()}` }),
+  );
+  return within(screen.getByRole("dialog", { name: kind }));
+}
+
+/** The editor of `kind`, once its Edit button allows it. */
+async function openEditor(kind: Editor) {
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: `Edit ${kind.toLowerCase()}` }),
+    ).toBeEnabled(),
+  );
+  return editor(kind);
+}
+
+/** A role's or a capability's checkbox, in its editor. */
+const checkbox = (name: string) =>
+  editor(name.includes(":") ? "Capabilities" : "Roles").getByRole("checkbox", {
+    name,
+  });
+
+/** Closes the editor showing, if one does. */
+async function done() {
+  for (const kind of ["Roles", "Capabilities"] as const) {
+    const open = screen.queryByRole("dialog", { name: kind });
+    if (open)
+      fireEvent.click(within(open).getByRole("button", { name: "Done" }));
+  }
+  // By name: a create form's popover is a dialog of its own.
+  await waitFor(() => {
+    for (const kind of ["Roles", "Capabilities"] as const) {
+      expect(
+        screen.queryByRole("dialog", { name: kind }),
+      ).not.toBeInTheDocument();
+    }
+  });
+}
+
+/** Saves the Config's draft through its confirm dialog, the editors
+ * closed. */
+async function save() {
+  await done();
+  fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
 }
 
 const allSwitch = (label: string) =>
@@ -111,14 +219,15 @@ const allSwitch = (label: string) =>
 const effective = () =>
   within(screen.getByRole("group", { name: "Effective capabilities" }));
 
+/** The preview of the draft, under "After saving". */
+const preview = () => within(screen.getByText("After saving").parentElement!);
+
 describe("PolicyPage grants", () => {
   it("shows the saved grants, and the scopes they call for", async () => {
     serve();
     await renderPage();
-    expect(screen.getByRole("checkbox", { name: "reader" })).toBeChecked();
-    expect(
-      screen.getByRole("checkbox", { name: "secret:read" }),
-    ).not.toBeChecked();
+    expect(checkbox("reader")).toBeChecked();
+    expect(checkbox("secret:read")).not.toBeChecked();
     // `"*"` reads as every environment.
     expect(allSwitch("All environments")).toBeChecked();
     expect(screen.getByPlaceholderText("All environments")).toBeDisabled();
@@ -133,7 +242,7 @@ describe("PolicyPage grants", () => {
   it("previews the draft, and saves what changed", async () => {
     serve();
     await renderPage();
-    fireEvent.click(screen.getByRole("checkbox", { name: "kms-user" }));
+    fireEvent.click(checkbox("kms-user"));
     // The key picker follows the draft role.
     expect(allSwitch("All encryption keys")).not.toBeChecked();
     expect(await screen.findByText("After saving")).toBeInTheDocument();
@@ -142,9 +251,7 @@ describe("PolicyPage grants", () => {
     fireEvent.click(allSwitch("All encryption keys")!);
     expect(effective().getByText("encryption_key:wrap")).toBeInTheDocument();
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await save();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
         id: "pol-1",
@@ -159,13 +266,11 @@ describe("PolicyPage grants", () => {
   it("refuses to save a capability without its scope", async () => {
     serve();
     await renderPage();
-    fireEvent.click(screen.getByRole("checkbox", { name: "file:create" }));
+    fireEvent.click(checkbox("file:create"));
     expect(
       await screen.findByText("Capabilities without a scope"),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await save();
     await waitFor(() =>
       expect(notifications.show).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -183,9 +288,9 @@ describe("PolicyPage roles", () => {
   it("grants a custom role by its id, marked custom", async () => {
     serve();
     await renderPage();
-    const deployers = screen.getByRole("checkbox", { name: "deployers" });
+    const deployers = checkbox("deployers");
     expect(deployers).not.toBeChecked();
-    const row = deployers.closest(".mantine-Stack-root") as HTMLElement;
+    const row = deployers.closest("tr") as HTMLElement;
     expect(within(row).getByText("Custom")).toBeInTheDocument();
     expect(within(row).getByText("secret:create")).toBeInTheDocument();
     fireEvent.click(deployers);
@@ -193,9 +298,7 @@ describe("PolicyPage roles", () => {
     expect(await screen.findByText("After saving")).toBeInTheDocument();
     expect(effective().getByText("secret:create")).toBeInTheDocument();
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await save();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
         id: "pol-1",
@@ -210,15 +313,11 @@ describe("PolicyPage roles", () => {
       roles: ["role_01jdeployers"],
       role_names: ["deployers"],
     });
-    renderApp(<PolicyPage />, {
-      path: "/policies/:policy",
-      at: "/policies/pol-1",
-    });
-    expect(
-      await screen.findByRole("checkbox", { name: "deployers" }),
-    ).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "reader" })).not.toBeChecked();
+    await renderPage();
+    expect(checkbox("deployers")).toBeChecked();
+    expect(checkbox("reader")).not.toBeChecked();
     // Its two capabilities are marked as granted through it.
+    editor("Capabilities");
     expect(
       screen.getAllByText(/Also granted by the role deployers\.$/),
     ).toHaveLength(2);
@@ -242,26 +341,28 @@ describe("PolicyPage roles", () => {
       role_names: ["reader", "deployers"],
       capabilities: [Types.Capability.SecretList],
     });
-    renderApp(<PolicyPage />, {
-      path: "/policies/:policy",
-      at: "/policies/pol-1",
-    });
-    const deployers = await screen.findByRole("checkbox", {
-      name: "deployers",
-    });
-    expect(deployers).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "reader" })).toBeChecked();
+    // The roles by name, with no catalog to wait for.
+    await renderPage({ editable: false });
+    expect(screen.getByText("reader")).toBeInTheDocument();
+    expect(screen.getByText("deployers")).toBeInTheDocument();
+    // Picked, without a finder to pick from.
+    const roles = await openEditor("Roles");
+    expect(roles.getByRole("button", { name: "Remove reader" })).toBeEnabled();
     expect(
-      screen.getByText("Listing the roles to grant takes role:read."),
+      roles.queryByRole("checkbox", { name: "reader" }),
+    ).not.toBeInTheDocument();
+    expect(
+      roles.getByText("Listing the roles to grant takes role:read."),
     ).toBeInTheDocument();
     // The capabilities, each with its description. The explicit one
     // can go, the others are not held.
-    const list = await screen.findByRole("checkbox", { name: "secret:list" });
+    const capabilities = await openEditor("Capabilities");
+    const list = await capabilities.findByRole("checkbox", {
+      name: "secret:list",
+    });
     expect(list).toBeChecked();
     expect(list).toBeEnabled();
-    expect(
-      screen.getByRole("checkbox", { name: "secret:read" }),
-    ).toBeDisabled();
+    expect(checkbox("secret:read")).toBeDisabled();
     expect(
       screen.getByText(
         CAPABILITIES.find((entry) => entry.capability === "secret:list")!
@@ -273,10 +374,10 @@ describe("PolicyPage roles", () => {
     expect(mocks.read).toHaveBeenCalledWith("ListCapabilities", {});
 
     // A role can still go.
-    fireEvent.click(deployers);
-    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      editor("Roles").getByRole("button", { name: "Remove deployers" }),
+    );
+    await save();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
         id: "pol-1",
@@ -314,9 +415,7 @@ describe("PolicyPage scopes", () => {
     fireEvent.click(allSwitch("All groups")!);
     expect(await screen.findByText("After saving")).toBeInTheDocument();
     expect(effective().getByText("user:update")).toBeInTheDocument();
-    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await save();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
         id: "pol-1",
@@ -334,10 +433,13 @@ describe("PolicyPage access", () => {
       grants: [{ capability: "policy:read", all: true, ids: [] }],
     };
     serve();
-    await renderPage();
-    await waitFor(() =>
-      expect(screen.getByRole("checkbox", { name: "reader" })).toBeDisabled(),
-    );
+    await renderPage({ editable: false });
+    // The policy's role reads, with no way to edit the grants.
+    expect(screen.getByText("reader")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit roles" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Edit capabilities" }),
+    ).toBeDisabled();
     expect(allSwitch("All environments")).toBeDisabled();
     expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
     expect(
@@ -361,13 +463,9 @@ describe("PolicyPage access", () => {
     };
     serve();
     await renderPage();
-    await waitFor(() =>
-      expect(screen.getByRole("checkbox", { name: "reader" })).toBeEnabled(),
-    );
+    await waitFor(() => expect(checkbox("reader")).toBeEnabled());
     // The client holds no file:update: it cannot grant it.
-    expect(
-      screen.getByRole("checkbox", { name: "file:update" }),
-    ).toBeDisabled();
+    expect(checkbox("file:update")).toBeDisabled();
     expect(screen.getByTitle("Rename")).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Delete Policy" }),
@@ -402,10 +500,10 @@ describe("PolicyPage reach", () => {
   it("is view only on a policy of a group out of reach", async () => {
     lead(["payments"]);
     serve({ ...POLICY, groups: ["payments", "ops"] });
-    await renderPage();
+    await renderPage({ editable: false });
     await accessIn();
     await waitFor(() =>
-      expect(screen.getByRole("checkbox", { name: "reader" })).toBeDisabled(),
+      expect(screen.getByRole("button", { name: "Edit roles" })).toBeDisabled(),
     );
     expect(screen.getByRole("switch", { name: /^Enabled/ })).toBeDisabled();
     expect(screen.getByRole("combobox", { name: "Groups" })).toBeDisabled();
@@ -418,10 +516,10 @@ describe("PolicyPage reach", () => {
   it("is view only on a policy of every user short of every group", async () => {
     lead(["payments"]);
     serve({ ...POLICY, groups: ["*"] });
-    await renderPage();
+    await renderPage({ editable: false });
     await accessIn();
     await waitFor(() =>
-      expect(screen.getByRole("checkbox", { name: "reader" })).toBeDisabled(),
+      expect(screen.getByRole("button", { name: "Edit roles" })).toBeDisabled(),
     );
     // Shown, as the policy holds it, but locked.
     expect(allSwitch("All users")).toBeChecked();
@@ -441,9 +539,7 @@ describe("PolicyPage reach", () => {
     serve();
     await renderPage();
     await accessIn();
-    await waitFor(() =>
-      expect(screen.getByRole("checkbox", { name: "reader" })).toBeEnabled(),
-    );
+    await waitFor(() => expect(checkbox("reader")).toBeEnabled());
     expect(screen.getByTitle("Rename")).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Delete Policy" }),
@@ -457,9 +553,7 @@ describe("PolicyPage reach", () => {
     ).toEqual(["ops", "payments"]);
     fireEvent.click(screen.getByRole("option", { name: "payments" }));
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await save();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
         id: "pol-1",
@@ -475,15 +569,11 @@ describe("PolicyPage reach", () => {
     serve();
     await renderPage();
     await accessIn();
-    await waitFor(() =>
-      expect(screen.getByRole("checkbox", { name: "reader" })).toBeEnabled(),
-    );
+    await waitFor(() => expect(checkbox("reader")).toBeEnabled());
     fireEvent.click(screen.getByRole("combobox", { name: "Groups" }));
     // Picked again, it goes.
     fireEvent.click(await screen.findByRole("option", { name: "ops" }));
-    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await save();
     await waitFor(() =>
       expect(notifications.show).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -547,21 +637,6 @@ describe("PolicyPage members", () => {
 });
 
 describe("PolicyPage subset rule", () => {
-  /** The environments the scope picker lists. */
-  const ENVIRONMENTS = [
-    { id: "env_prod", name: "prod", path: "app/prod" },
-    { id: "env_dev", name: "dev", path: "app/dev" },
-  ];
-
-  /** `policy` served, and the environments listed. */
-  function serveScoped(policy: Types.PolicyRecord) {
-    serve(policy);
-    const served = mocks.read.getMockImplementation()!;
-    mocks.read.mockImplementation(async (type, params) =>
-      type === "ListEnvironments" ? ENVIRONMENTS : served(type, params),
-    );
-  }
-
   /** A team lead editing the policies of `managed`, holding `grants`
    * besides. */
   const lead = (managed: string[], ...grants: unknown[]) => {
@@ -579,9 +654,7 @@ describe("PolicyPage subset rule", () => {
 
   /** Waits for the lead's access: the roles take it. */
   const editable = () =>
-    waitFor(() =>
-      expect(screen.getByRole("checkbox", { name: "reader" })).toBeEnabled(),
-    );
+    waitFor(() => expect(checkbox("reader")).toBeEnabled());
 
   const option = (name: string) => screen.getByRole("option", { name });
 
@@ -621,9 +694,7 @@ describe("PolicyPage subset rule", () => {
     fireEvent.click(option("app/dev"));
     expect(screen.queryByText("Grants you do not hold")).toBeNull();
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await save();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
         id: "pol-1",
@@ -654,9 +725,7 @@ describe("PolicyPage subset rule", () => {
       screen.getByText("secret:read on every environment"),
     ).toBeInTheDocument();
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await save();
     await waitFor(() =>
       expect(notifications.show).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -685,9 +754,7 @@ describe("PolicyPage subset rule", () => {
     await editable();
     const scoped =
       " You do not hold it on all the environments picked below, so you cannot grant it there.";
-    expect(
-      screen.getByRole("checkbox", { name: "secret:update" }),
-    ).toBeDisabled();
+    expect(checkbox("secret:update")).toBeDisabled();
     expect(
       screen.getByText(
         CAPABILITIES.find((entry) => entry.capability === "secret:update")!
@@ -696,12 +763,12 @@ describe("PolicyPage subset rule", () => {
     ).toBeInTheDocument();
     // The role holding it, likewise. Its secret:read the policy
     // grants there already.
-    expect(screen.getByRole("checkbox", { name: "editor" })).toBeDisabled();
+    expect(checkbox("editor")).toBeDisabled();
     expect(
       screen.getByText("Read and update existing secrets and files." + scoped),
     ).toBeInTheDocument();
     // Not on the filesystems: none is picked.
-    expect(screen.getByRole("checkbox", { name: "file:update" })).toBeEnabled();
+    expect(checkbox("file:update")).toBeEnabled();
   });
 
   /** An update counts what it adds: a saved subtree entry stays, and
@@ -742,6 +809,68 @@ describe("PolicyPage subset rule", () => {
     expect(
       await screen.findByText("secret:read on app, app/*"),
     ).toBeInTheDocument();
+  });
+
+  it("offers the managed groups the lead holds an identity capability on", async () => {
+    lead(["ops"], {
+      capability: "user:update",
+      all: false,
+      ids: ["ops", "dev"],
+    });
+    serve(BLANK);
+    await renderPage();
+    fireEvent.click(checkbox("user:update"));
+    await done();
+    expect(allSwitch("All groups")).toBeNull();
+    fireEvent.click(screen.getByRole("combobox", { name: "Managed Groups" }));
+    expect(
+      (await screen.findAllByRole("option")).map((o) => o.textContent),
+    ).toEqual(["dev", "ops"]);
+    fireEvent.click(option("ops"));
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
+        id: "pol-1",
+        capabilities: ["user:update"],
+        managed_groups: ["ops"],
+      }),
+    );
+  });
+
+  /** Holding everything below app/prod, and app/dev by itself: the
+   * lead grants app/prod's subtree, not app/dev's. The tree of the
+   * environments it sees tells which subtree is below which. */
+  it("offers the subtrees at or below one the lead holds", async () => {
+    lead(["ops"], {
+      capability: "secret:read",
+      all: false,
+      ids: ["env_dev"],
+      subtrees: ["env_prod"],
+    });
+    serveScoped(BLANK);
+    await renderPage();
+    fireEvent.click(checkbox("secret:read"));
+    await done();
+    fireEvent.click(screen.getByRole("combobox", { name: "Environments" }));
+    await screen.findByRole("option", { name: "app/dev" });
+    await waitFor(() =>
+      expect(option(BELOW_DEV)).toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(mocks.read).toHaveBeenCalledWith("ListEnvironments", { limit: 0 });
+    expect(option(BELOW_PROD)).not.toHaveAttribute("aria-disabled");
+    expect(option("app/dev")).not.toHaveAttribute("aria-disabled");
+    // The subtree leaves its anchor out.
+    expect(option("app/prod")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(option(BELOW_PROD));
+    fireEvent.click(option("app/dev"));
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
+        id: "pol-1",
+        capabilities: ["secret:read"],
+        environments: ["env_prod/*", "env_dev"],
+      }),
+    );
   });
 });
 
@@ -821,9 +950,7 @@ describe("PolicyPage path entries", () => {
       screen.getByRole("button", { name: "Remove configs/app.env" }),
     );
     expect(listed()).toEqual(["configs/certs/*everything below"]);
-    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await save();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
         id: "pol-1",
@@ -856,9 +983,7 @@ describe("PolicyPage path entries", () => {
     };
     serveFilesystems(CERT_READERS);
     await renderPage();
-    await waitFor(() =>
-      expect(screen.getByRole("checkbox", { name: "reader" })).toBeEnabled(),
-    );
+    await waitFor(() => expect(checkbox("reader")).toBeEnabled());
     expect(screen.queryByText("Grants you do not hold")).toBeNull();
     fireEvent.click(
       screen.getByRole("button", { name: "Add a folder or file" }),
@@ -881,6 +1006,189 @@ describe("PolicyPage path entries", () => {
     expect(
       form.getByText(/^You can grant only what you hold: you lack/),
     ).toBeInTheDocument();
+    // The held folder itself neither: what is held is below it.
+    fireEvent.change(path, { target: { value: "certs" } });
+    fireEvent.click(
+      form.getByRole("radio", { name: "The file or folder itself" }),
+    );
+    expect(add).toBeDisabled();
+    expect(
+      form.getByText(/^You can grant only what you hold: you lack/),
+    ).toBeInTheDocument();
+    // Nor the whole filesystem.
+    fireEvent.click(screen.getByRole("combobox", { name: "Filesystems" }));
+    expect(
+      await screen.findByRole("option", { name: "configs" }),
+    ).toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+/**
+ * Adding the path entries of the filesystems: a folder or file inside
+ * a filesystem, picked from its tree or typed, as `"<id>/<path>/*"`
+ * (everything below the folder) or `"<id>/<path>"` (the node).
+ */
+describe("PolicyPage adding path entries", () => {
+  const FILESYSTEMS = [{ id: "fs-configs", name: "configs" }];
+  /** The filesystem's tree: certs (holding ca.pem) and app.env at
+   * the root. */
+  const ROOT_NODES = [
+    {
+      id: "node-certs",
+      filesystem: "fs-configs",
+      inode: 2,
+      parent: 1,
+      name: "certs",
+      kind: "Folder",
+    },
+    {
+      id: "node-app",
+      filesystem: "fs-configs",
+      inode: 3,
+      parent: 1,
+      name: "app.env",
+      kind: "File",
+    },
+  ];
+  const CERTS_NODES = [
+    {
+      id: "node-ca",
+      filesystem: "fs-configs",
+      inode: 4,
+      parent: 2,
+      name: "ca.pem",
+      kind: "File",
+    },
+  ];
+
+  /** Opens the add form of a folder or file with the filesystem
+   * picked, on the reader policy (its file reads take the
+   * filesystems). */
+  async function openAddForm() {
+    serveAlso(POLICY, {
+      ListFilesystems: FILESYSTEMS,
+      GetFilesystem: (params: unknown) =>
+        FILESYSTEMS.find(
+          (filesystem) => filesystem.id === (params as { id: string }).id,
+        ),
+      ListNodes: (params: unknown) =>
+        (params as { parent: number }).parent === 2 ? CERTS_NODES : ROOT_NODES,
+    });
+    await renderPage();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add a folder or file" }),
+    );
+    const picker = await screen.findByRole("button", {
+      name: "Filesystem Select filesystem",
+    });
+    await waitFor(() => expect(picker).toBeEnabled());
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: /configs/ }));
+    return within(screen.getByRole("group", { name: "Add a folder or file" }));
+  }
+
+  /** The entries listed, each with what it covers (its texts: a
+   * hovered entry's hint renders beside them). */
+  const entries = () =>
+    within(screen.getByRole("list", { name: "Folders and files" }))
+      .getAllByRole("listitem")
+      .map((item) =>
+        [...item.querySelectorAll("p")]
+          .map((text) => text.textContent)
+          .join(""),
+      );
+  const entriesSoon = (expected: string[]) =>
+    waitFor(() => expect(entries()).toEqual(expected));
+
+  it("browses the filesystem's tree, adding a folder's contents or a node", async () => {
+    const form = await openAddForm();
+    // The root's children, once listed.
+    fireEvent.click(await form.findByRole("button", { name: "Pick certs" }));
+    const path = form.getByRole("textbox", { name: "Path" });
+    expect(path).toHaveValue("certs");
+    // A folder: everything below it, by default.
+    expect(
+      form.getByRole("radio", { name: "Everything below the folder" }),
+    ).toBeChecked();
+    fireEvent.click(form.getByRole("button", { name: "Add" }));
+    await entriesSoon(["configs/certs/*everything below"]);
+    // The form stays for the next one, its path cleared.
+    expect(path).toHaveValue("");
+
+    // Into certs: a file is the node itself.
+    fireEvent.click(form.getByRole("button", { name: "Open certs" }));
+    fireEvent.click(await form.findByRole("button", { name: "Pick ca.pem" }));
+    expect(path).toHaveValue("certs/ca.pem");
+    expect(
+      form.getByRole("radio", { name: "The file or folder itself" }),
+    ).toBeChecked();
+    fireEvent.click(form.getByRole("button", { name: "Add" }));
+    await entriesSoon([
+      "configs/certs/*everything below",
+      "configs/certs/ca.pemthis node",
+    ]);
+
+    // Each entry tells what it covers, and goes with its button.
+    fireEvent.mouseEnter(
+      screen.getByText("configs/certs/*").closest(".mantine-Group-root")!,
+    );
+    expect(
+      await screen.findByText(
+        "Everything below the folder certs of configs, current and future, but not the folder itself.",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove configs/certs/ca.pem" }),
+    );
+    await entriesSoon(["configs/certs/*everything below"]);
+
+    // Typed: the node itself.
+    fireEvent.change(path, { target: { value: "app.env" } });
+    fireEvent.click(
+      form.getByRole("radio", { name: "The file or folder itself" }),
+    );
+    fireEvent.keyDown(path, { key: "Enter" });
+    await entriesSoon([
+      "configs/certs/*everything below",
+      "configs/app.envthis node",
+    ]);
+    // Enter added the entry, not saved the policy.
+    expect(mocks.write).not.toHaveBeenCalled();
+
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
+        id: "pol-1",
+        filesystems: ["fs-configs/certs/*", "fs-configs/app.env"],
+      }),
+    );
+  });
+
+  it("validates a typed path as Core does", async () => {
+    const form = await openAddForm();
+    const path = form.getByRole("textbox", { name: "Path" });
+    const add = form.getByRole("button", { name: "Add" });
+    expect(add).toBeDisabled();
+    for (const [typed, error] of [
+      ["certs//ca.pem", "A path cannot start or end with '/', nor repeat it"],
+      ["certs/ ca.pem", "The component ' ca.pem' has surrounding whitespace"],
+      ["certs/*", /^'\*': Name cannot be '\*'/],
+      ["../certs", /^'\.\.': Name cannot be '\.' or '\.\.'/],
+    ] as const) {
+      fireEvent.change(path, { target: { value: typed } });
+      expect(form.getByText(error)).toBeInTheDocument();
+      expect(add).toBeDisabled();
+    }
+    // Surrounding whitespace and slashes are dropped, the components
+    // kept as written (everything below the path, by default).
+    fireEvent.change(path, { target: { value: " /certs/ca.pem/ " } });
+    expect(add).toBeEnabled();
+    fireEvent.click(add);
+    await entriesSoon(["configs/certs/ca.pem/*everything below"]);
+    // Listed already.
+    fireEvent.change(path, { target: { value: "certs/ca.pem" } });
+    expect(form.getByText("Already listed.")).toBeInTheDocument();
+    expect(add).toBeDisabled();
   });
 });
 
@@ -899,14 +1207,168 @@ describe("PolicyPage subtrees", () => {
         .querySelector("button")!,
     );
     expect(environmentPills().map((pill) => pill.textContent)).toEqual(["app"]);
-    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await save();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
         id: "pol-1",
         environments: ["env_app"],
       }),
     );
+  });
+
+  it("offers everything below each environment, saved as its subtree entry", async () => {
+    serveScoped(POLICY);
+    await renderPage();
+    // Off every environment, the picker lists each one, then
+    // everything below it.
+    fireEvent.click(allSwitch("All environments")!);
+    fireEvent.click(screen.getByRole("combobox", { name: "Environments" }));
+    await screen.findByRole("option", { name: "app/dev" });
+    expect(
+      screen.getAllByRole("option").map((option) => option.textContent),
+    ).toEqual(["app/prod", BELOW_PROD, "app/dev", BELOW_DEV]);
+    fireEvent.click(screen.getByRole("option", { name: BELOW_PROD }));
+    // The pill names it by its path.
+    expect(environmentPills().map((pill) => pill.textContent)).toEqual([
+      "app/prod/*",
+    ]);
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
+        id: "pol-1",
+        environments: ["env_prod/*"],
+      }),
+    );
+  });
+});
+
+describe("PolicyPage draft scopes", () => {
+  it("shows the scope pickers the draft's grants call for", async () => {
+    serve(BLANK);
+    await renderPage();
+    expect(allSwitch("All environments")).toBeNull();
+    expect(allSwitch("All filesystems")).toBeNull();
+    expect(allSwitch("All encryption keys")).toBeNull();
+
+    // secret:* applies to environments.
+    fireEvent.click(checkbox("secret:create"));
+    expect(allSwitch("All environments")).toBeInTheDocument();
+    expect(allSwitch("All filesystems")).toBeNull();
+    expect(allSwitch("All encryption keys")).toBeNull();
+
+    // kms-user's encryption_key:wrap applies to encryption keys.
+    fireEvent.click(checkbox("kms-user"));
+    expect(allSwitch("All encryption keys")).toBeInTheDocument();
+    expect(allSwitch("All filesystems")).toBeNull();
+
+    // A role's file capabilities call for the filesystems.
+    fireEvent.click(checkbox("reader"));
+    expect(allSwitch("All filesystems")).toBeInTheDocument();
+
+    fireEvent.click(checkbox("reader"));
+    fireEvent.click(checkbox("kms-user"));
+    expect(allSwitch("All filesystems")).toBeNull();
+    expect(allSwitch("All encryption keys")).toBeNull();
+    expect(allSwitch("All environments")).toBeInTheDocument();
+  });
+
+  it("keeps a scope that holds something, saying nothing uses it", async () => {
+    serve(BLANK);
+    await renderPage();
+    fireEvent.click(checkbox("reader"));
+    await done();
+    fireEvent.click(allSwitch("All environments")!);
+    fireEvent.click(checkbox("reader"));
+    await done();
+    // Still shown, to be cleared.
+    expect(allSwitch("All environments")).toBeChecked();
+    expect(
+      screen.getByText(/No granted capability applies to environments/),
+    ).toBeInTheDocument();
+    fireEvent.click(allSwitch("All environments")!);
+    expect(allSwitch("All environments")).toBeNull();
+  });
+
+  it("shows the providers picker for the provider capabilities, saving the pick", async () => {
+    serveAlso(BLANK, { ListProviders: PROVIDERS });
+    await renderPage();
+    expect(allSwitch("All providers")).toBeNull();
+    fireEvent.click(checkbox("provider:update"));
+    await done();
+    expect(allSwitch("All environments")).toBeNull();
+    fireEvent.click(screen.getByRole("combobox", { name: "Providers" }));
+    fireEvent.click(await screen.findByRole("option", { name: "vault" }));
+    expect(preview().getByText("provider:update")).toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
+        id: "pol-1",
+        capabilities: ["provider:update"],
+        providers: ["prov-vault"],
+      }),
+    );
+  });
+
+  /** The user, device and onboarding key capabilities reach the
+   * principals within the managed groups: free-form group names, or
+   * every group. */
+  it("shows the managed groups picker for the identity capabilities", async () => {
+    serve(BLANK);
+    await renderPage();
+    expect(allSwitch("All groups")).toBeNull();
+    fireEvent.click(checkbox("user-manager"));
+    await done();
+    expect(allSwitch("All groups")).toBeInTheDocument();
+    // Nothing reached yet: the role's capabilities are inert.
+    expect(preview().queryByText("user:update")).toBeNull();
+    const groups = screen.getByRole("combobox", { name: "Managed Groups" });
+    // It takes input only while focused.
+    groups.focus();
+    fireEvent.change(groups, { target: { value: "ops" } });
+    fireEvent.keyDown(groups, { key: "Enter" });
+    expect(preview().getByText("user:update")).toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
+        id: "pol-1",
+        roles: ["user-manager"],
+        managed_groups: ["ops"],
+      }),
+    );
+  });
+
+  /** The global capabilities need no scope. */
+  it("asks no scope for a global capability", async () => {
+    serve(BLANK);
+    await renderPage();
+    fireEvent.click(checkbox("environment:create"));
+    await done();
+    expect(allSwitch("All environments")).toBeNull();
+    expect(
+      screen.queryByText("Capabilities without a scope"),
+    ).not.toBeInTheDocument();
+    expect(preview().getByText("environment:create")).toBeInTheDocument();
+  });
+
+  it("previews the roles' and the picked capabilities that have a scope", async () => {
+    serve(BLANK);
+    await renderPage();
+    expect(effective().getByText(/^Nothing/)).toBeInTheDocument();
+    fireEvent.click(checkbox("reader"));
+    fireEvent.click(checkbox("secret:list"));
+    await done();
+    fireEvent.click(allSwitch("All environments")!);
+    // The file capability lacks its scope: it reaches nothing.
+    expect(preview().getByText("secret:list")).toBeInTheDocument();
+    expect(preview().getByText("secret:read")).toBeInTheDocument();
+    expect(preview().queryByText("file:read")).not.toBeInTheDocument();
+    fireEvent.click(allSwitch("All filesystems")!);
+    expect(preview().getByText("file:read")).toBeInTheDocument();
+    // Deduped, in catalog order.
+    expect(
+      preview()
+        .getAllByText(/^[a-z_]+:[a-z]+$/)
+        .map((badge) => badge.textContent),
+    ).toEqual(["secret:list", "secret:read", "file:read"]);
   });
 });

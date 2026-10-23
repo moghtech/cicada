@@ -49,6 +49,9 @@ export function CreatePopover({
       closeOnClickOutside={!held}
       closeOnEscape={!held}
       trapFocus
+      // Below a modal (200): the role and capability pickers edit in
+      // one, which must cover the form. Still above the app (100).
+      zIndex={199}
     >
       <Popover.Target>
         <Button

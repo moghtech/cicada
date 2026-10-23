@@ -1,11 +1,8 @@
+import CapabilityPicker from "@/components/capability-picker";
 import ConfirmDelete from "@/components/confirm-delete";
 import InlineCode from "@/components/inline-code";
 import LogsSection from "@/components/logs-table";
-import {
-  CapabilityChecklist,
-  RoleBadges,
-  usePolicyCatalog,
-} from "@/components/policy-grants";
+import { RoleBadges, usePolicyCatalog } from "@/components/policy-grants";
 import ResourceLink from "@/components/resource-link";
 import { holds, useInvalidateMyAccess, useMyAccess } from "@/lib/access";
 import { inCatalogOrder, roleModified } from "@/lib/capabilities";
@@ -237,7 +234,7 @@ export default function RolePage() {
                             : "")
                         }
                       >
-                        <CapabilityChecklist
+                        <CapabilityPicker
                           value={capabilities}
                           onChange={(capabilities) =>
                             set({

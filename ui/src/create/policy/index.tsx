@@ -1,65 +1,40 @@
 import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
+import { PolicyGroupsPicker } from "@/components/policy-grants";
+import { managedGroups, reachesPolicy, useMyAccess } from "@/lib/access";
 import {
   impliedGroupAccessSubjects,
   useImpliedGroupAccess,
   useInvalidate,
   useWrite,
 } from "@/lib/hooks";
-import { Button, Divider, Input, Stack, TextInput } from "@mantine/core";
+import { labelError } from "@/lib/names";
+import { Button, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
-import { Types } from "cicada_client";
-import {
-  CapabilityChecklist,
-  EffectiveCapabilities,
-  grantRefusal,
-  LackedGrantsAlert,
-  PolicyGroupsPicker,
-  RolePicker,
-  SCOPE_DESCRIPTIONS,
-  ScopePicker,
-  UnscopedAlert,
-  useEnvironmentTree,
-  usePolicyCatalog,
-} from "@/components/policy-grants";
-import {
-  policyGrantsState,
-  policySubset,
-  SCOPE_FIELDS,
-} from "@/lib/capabilities";
-import { labelError } from "@/lib/names";
-import {
-  managedGroups,
-  reachesPolicy,
-  useInvalidateMyAccess,
-  useMyAccess,
-} from "@/lib/access";
+import { useNavigate } from "react-router-dom";
 
 const EMPTY_DRAFT = {
   name: "",
   groups: [] as string[],
-  roles: [] as string[],
-  capabilities: [] as Types.Capability[],
-  environments: [] as string[],
-  filesystems: [] as string[],
-  encryption_keys: [] as string[],
-  providers: [] as string[],
-  managed_groups: [] as string[],
-  enabled: true,
 };
 
 type PolicyDraft = typeof EMPTY_DRAFT;
 
+/**
+ * Create a policy by its name and groups. What it grants (roles,
+ * capabilities and the scopes they apply to) is set on its page,
+ * which opens once it is created: a new policy grants nothing yet.
+ */
 export default function CreatePolicy() {
   return (
     <CreateDraftPopover
       label="Create Policy"
-      // v3: the provider and managed group scopes joined the
-      // capability grants (v2), which replaced the read / write flags.
-      draftKey="create-policy-draft-v3"
+      // v4: the name and the groups alone (v3 drafted the grants and
+      // scopes here, which the policy's page edits now).
+      draftKey="create-policy-draft-v4"
       emptyDraft={EMPTY_DRAFT}
     >
       {(props) => <CreatePolicyForm {...props} />}
@@ -77,26 +52,21 @@ function CreatePolicyForm({
   setDraft: (draft: PolicyDraft) => void;
 }) {
   const inv = useInvalidate();
-  const invAccess = useInvalidateMyAccess();
+  const nav = useNavigate();
   const impliedGroupAccess = useImpliedGroupAccess();
   const impliedSubjects = impliedGroupAccessSubjects(impliedGroupAccess);
-  const catalog = usePolicyCatalog();
-  const tree = useEnvironmentTree();
   // `policy:create` reaches the policies of its managed groups (an
   // admin's: every policy): the picker offers those groups alone.
   const access = useMyAccess();
   const groupsWithin = managedGroups(access, "policy:create");
   const { mutate, isPending } = useWrite("CreatePolicy", {
-    onSuccess: ({}) => {
-      notifications.show({
-        message: "Created policy.",
-        color: "green",
-      });
-      // The roles list the policies granting them.
-      inv(["ListPolicies"], ["ListGroups"], ["ListRoles"], ["GetRole"]);
-      invAccess();
+    onSuccess: (policy) => {
+      notifications.show({ message: "Created policy.", color: "green" });
+      inv(["ListPolicies"], ["ListGroups"]);
       setDraft(EMPTY_DRAFT);
       close();
+      // Its grants are set there.
+      nav(`/policies/${policy.id}`);
     },
   });
   const form = useForm({
@@ -115,22 +85,10 @@ function CreatePolicyForm({
     setDraft(EMPTY_DRAFT);
   };
 
-  // The groups and grants are read from `draft` (fed by
-  // onValuesChange), not form.values: the form is uncontrolled, so
-  // its values would not re-render the pickers, nor the scopes they
-  // call for.
-  const grants = { ...EMPTY_DRAFT, ...draft };
-  const state = policyGrantsState(grants, catalog.roles, catalog.capabilities);
-  // Core lets a client grant only what it holds, where it holds it:
-  // the pickers offer that alone, and the rest holds the submit.
-  const subset = policySubset(
-    access,
-    { ...grants, granted: state.granted },
-    undefined,
-    catalog.capabilities,
-    tree,
-  );
-  const refusal = grantRefusal(catalog, subset);
+  // Read from `draft` (fed by onValuesChange), not form.values: the
+  // form is uncontrolled, so its values would not re-render the
+  // picker.
+  const groups = { ...EMPTY_DRAFT, ...draft }.groups;
 
   return (
     <Stack
@@ -143,15 +101,8 @@ function CreatePolicyForm({
             mutate({
               // The request's fields alone: a draft may carry more.
               name: values.name,
-              enabled: values.enabled,
+              enabled: true,
               groups: values.groups,
-              roles: values.roles,
-              capabilities: values.capabilities,
-              environments: values.environments,
-              filesystems: values.filesystems,
-              encryption_keys: values.encryption_keys,
-              providers: values.providers,
-              managed_groups: values.managed_groups,
             }),
           )}
         />
@@ -162,12 +113,12 @@ function CreatePolicyForm({
         {...form.getInputProps("name")}
         autoFocus
         label="Name"
-        description="Name this policy"
+        description="Name this policy. Its roles, capabilities and scopes are set on its page, which opens once it is created."
         placeholder="Enter name"
         key={form.key("name")}
       />
       <PolicyGroupsPicker
-        value={grants.groups}
+        value={groups}
         onChange={(groups) => form.setFieldValue("groups", groups)}
         label="Groups"
         description={
@@ -182,86 +133,15 @@ function CreatePolicyForm({
         withinPortal={false}
       />
 
-      <Input.Wrapper
-        labelElement="div"
-        label="Roles"
-        description="Named sets of capabilities. Each applies to the scopes picked below."
-      >
-        <Stack mt="xs">
-          <RolePicker
-            value={grants.roles}
-            onChange={(roles) => form.setFieldValue("roles", roles)}
-            catalog={catalog}
-            refusal={refusal}
-          />
-        </Stack>
-      </Input.Wrapper>
-
-      <Input.Wrapper
-        labelElement="div"
-        label="Capabilities"
-        description="Grant single capabilities besides the roles'. Write does not imply read: a policy can create secrets it cannot read."
-      >
-        <Stack mt="xs">
-          <CapabilityChecklist
-            value={grants.capabilities}
-            onChange={(capabilities) =>
-              form.setFieldValue("capabilities", capabilities)
-            }
-            roles={grants.roles}
-            catalog={catalog}
-            refusal={refusal}
-          />
-        </Stack>
-      </Input.Wrapper>
-
-      {SCOPE_FIELDS.filter((field) => state.shown[field]).map((field) => (
-        <ScopePicker
-          key={field}
-          field={field}
-          value={grants[field]}
-          onChange={(scope) => form.setFieldValue(field, scope)}
-          description={SCOPE_DESCRIPTIONS[field]}
-          // Unknown until the catalogs are in.
-          unused={catalog.loaded && !state.inUse[field]}
-          withinPortal={false}
-          subset={subset}
-        />
-      ))}
-
-      <UnscopedAlert
-        capabilities={state.unscoped}
-        catalog={catalog.capabilities}
-      />
-      <LackedGrantsAlert subset={subset} />
-
-      <Divider />
-      <Input.Wrapper
-        labelElement="div"
-        label="Effective capabilities"
-        description="What the policy grants: the roles' capabilities and the ones picked, without those lacking a scope."
-      >
-        <Stack mt="xs" role="group" aria-label="Effective capabilities">
-          <EffectiveCapabilities
-            capabilities={state.effective}
-            catalog={catalog.capabilities}
-          />
-        </Stack>
-      </Input.Wrapper>
-
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"
         loading={isPending}
         // Core refuses a policy out of the client's reach: one of no
         // group (the empty pick) short of every group, or groups a
-        // kept draft holds past the managed ones. So it does one
-        // granting what the client lacks.
+        // kept draft holds past the managed ones.
         disabled={
-          !form.isValid() ||
-          state.unscoped.length > 0 ||
-          !reachesPolicy(access, "policy:create", grants) ||
-          subset.lacks.length > 0
+          !form.isValid() || !reachesPolicy(access, "policy:create", { groups })
         }
       >
         Create Policy

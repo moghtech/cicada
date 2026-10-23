@@ -1,13 +1,13 @@
+import CapabilityPicker from "@/components/capability-picker";
+import RolePicker from "@/components/role-picker";
 import ConfirmDelete from "@/components/confirm-delete";
 import {
-  CapabilityChecklist,
   EffectiveCapabilities,
   grantRefusal,
   LackedGrantsAlert,
   PolicyGroupsPicker,
   policyRoleNames,
   policyScopeNames,
-  RolePicker,
   SCOPE_DESCRIPTIONS,
   ScopePicker,
   scopeLabel,
@@ -234,6 +234,37 @@ export default function PolicyPage() {
             }
           />
 
+          <PolicyMembersSection policy={policy} withBorder />
+
+          <Section
+            title="Effective Capabilities"
+            icon={<ICONS.Policy size="1.2rem" />}
+            withBorder
+            description="What the policy grants: its roles' capabilities and its own, without those lacking a scope. The groups hold them over the scopes above."
+          >
+            <Stack gap="md" role="group" aria-label="Effective capabilities">
+              <UnscopedAlert
+                capabilities={state.unscoped}
+                catalog={catalog.capabilities}
+              />
+              <LackedGrantsAlert subset={subset} update names={scopeNames} />
+              <EffectiveCapabilities
+                capabilities={policy.effective_capabilities}
+                catalog={catalog.capabilities}
+              />
+              {/* Previewed from the catalogs: the roles take role:read. */}
+              {grantsEdited && catalog.loaded && (
+                <Stack gap="xs">
+                  <Text fw={500}>After saving</Text>
+                  <EffectiveCapabilities
+                    capabilities={state.effective}
+                    catalog={catalog.capabilities}
+                  />
+                </Stack>
+              )}
+            </Stack>
+          </Section>
+
           <Config
             title="Config"
             icon={<ICONS.Config size="1.2rem" />}
@@ -349,7 +380,7 @@ export default function PolicyPage() {
                         label="Capabilities"
                         description="Single capabilities granted besides the roles'. Write does not imply read: a policy can create secrets it cannot read."
                       >
-                        <CapabilityChecklist
+                        <CapabilityPicker
                           value={capabilities}
                           onChange={(capabilities) => set({ capabilities })}
                           roles={grants.roles}
@@ -365,36 +396,6 @@ export default function PolicyPage() {
               ],
             }}
           />
-
-          <Section
-            title="Effective Capabilities"
-            icon={<ICONS.Policy size="1.2rem" />}
-            description="What the policy grants: its roles' capabilities and its own, without those lacking a scope. The groups hold them over the scopes above."
-          >
-            <Stack gap="md" role="group" aria-label="Effective capabilities">
-              <UnscopedAlert
-                capabilities={state.unscoped}
-                catalog={catalog.capabilities}
-              />
-              <LackedGrantsAlert subset={subset} update names={scopeNames} />
-              <EffectiveCapabilities
-                capabilities={policy.effective_capabilities}
-                catalog={catalog.capabilities}
-              />
-              {/* Previewed from the catalogs: the roles take role:read. */}
-              {grantsEdited && catalog.loaded && (
-                <Stack gap="xs">
-                  <Text fw={500}>After saving</Text>
-                  <EffectiveCapabilities
-                    capabilities={state.effective}
-                    catalog={catalog.capabilities}
-                  />
-                </Stack>
-              )}
-            </Stack>
-          </Section>
-
-          <PolicyMembersSection policy={policy} />
 
           <LogsSection lock={{ target: policy.id }} />
         </EntityPage>

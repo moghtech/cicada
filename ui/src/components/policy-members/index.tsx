@@ -12,7 +12,7 @@ import { requestErrorMessage, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Badge, Group, Loader, Stack, Text } from "@mantine/core";
 import { Types } from "cicada_client";
-import { Section } from "mogh_ui";
+import { Section, SectionProps } from "mogh_ui";
 import { type ReactNode } from "react";
 
 /**
@@ -25,9 +25,10 @@ import { type ReactNode } from "react";
  */
 export function PolicyMembersSection({
   policy,
+  ...props
 }: {
   policy: Pick<Types.PolicyRecord, "groups" | "enabled">;
-}) {
+} & SectionProps) {
   const access = useMyAccess();
   const usersReadable = holds(access, "user:read");
   // Any device capability lists the devices it is held over.
@@ -64,6 +65,7 @@ export function PolicyMembersSection({
       title="Members"
       icon={<ICONS.User size="1.2rem" />}
       description={description}
+      {...props}
     >
       {!nobody && (
         <Stack gap="sm">

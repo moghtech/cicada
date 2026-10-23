@@ -1,10 +1,8 @@
+import CapabilityPicker from "@/components/capability-picker";
 import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
-import {
-  CapabilityChecklist,
-  usePolicyCatalog,
-} from "@/components/policy-grants";
+import { usePolicyCatalog } from "@/components/policy-grants";
 import { inCatalogOrder } from "@/lib/capabilities";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { roleNameError } from "@/lib/names";
@@ -129,7 +127,7 @@ function CreateRoleForm({
         description="The capabilities the role holds. A policy granting the role grants them over its scopes. Write does not imply read."
       >
         <Stack mt="xs">
-          <CapabilityChecklist
+          <CapabilityPicker
             value={capabilities}
             onChange={(capabilities) =>
               form.setFieldValue(

@@ -1,6 +1,6 @@
 import { CAPABILITIES, CUSTOM_ROLE, ROLES } from "@/test/catalog";
 import { installDomShims, renderApp } from "@/test/render";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import CreateRole from "./index";
 
@@ -54,11 +54,36 @@ async function openForm(access: unknown = ADMIN) {
   renderApp(<CreateRole />);
   fireEvent.click(screen.getByRole("button", { name: "Create Role" }));
   const name = await screen.findByLabelText(/^Name/);
+  // The catalog in: the editor lists it, opened to wait for it and
+  // closed again.
+  fireEvent.click(screen.getByRole("button", { name: "Edit capabilities" }));
   await screen.findByRole("checkbox", { name: "secret:read" });
+  await done();
   return name;
 }
 
-const checkbox = (name: string) => screen.getByRole("checkbox", { name });
+/** The capabilities editor, opened by its Edit button if it is not. */
+function editor() {
+  const open = screen.queryByRole("dialog", { name: "Capabilities" });
+  if (open) return within(open);
+  fireEvent.click(screen.getByRole("button", { name: "Edit capabilities" }));
+  return within(screen.getByRole("dialog", { name: "Capabilities" }));
+}
+
+/** A capability's checkbox, in the editor. */
+const checkbox = (name: string) => editor().getByRole("checkbox", { name });
+
+/** Closes the editor, if it shows. */
+async function done() {
+  const open = screen.queryByRole("dialog", { name: "Capabilities" });
+  if (!open) return;
+  fireEvent.click(within(open).getByRole("button", { name: "Done" }));
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("dialog", { name: "Capabilities" }),
+    ).not.toBeInTheDocument(),
+  );
+}
 
 /** The form's own submit button, under the one opening it. */
 const submitButton = () =>
@@ -72,6 +97,7 @@ describe("CreateRole", () => {
     });
     fireEvent.click(checkbox("secret:update"));
     fireEvent.click(checkbox("secret:create"));
+    await done();
     fireEvent.click(submitButton());
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("CreateRole", {
@@ -115,7 +141,7 @@ describe("CreateRole", () => {
     expect(checkbox("user:delete")).toBeEnabled();
     // No role nests in a role.
     expect(
-      screen.queryByRole("checkbox", { name: "reader" }),
+      editor().queryByRole("checkbox", { name: "reader" }),
     ).not.toBeInTheDocument();
   });
 });

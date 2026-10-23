@@ -12,7 +12,6 @@ import {
   pathEntry,
   type PolicySubset,
   roleModified,
-  roleRef,
   SCOPE_ALL,
   SCOPE_FIELDS,
   type ScopeField,
@@ -24,14 +23,14 @@ import {
   Alert,
   Badge,
   type BadgeProps,
-  Checkbox,
   Group,
   type GroupProps,
+  HoverCard,
   List,
-  SimpleGrid,
   Stack,
   Text,
   Tooltip,
+  UnstyledButton,
 } from "@mantine/core";
 import { Types } from "cicada_client";
 import { EnableSwitch } from "mogh_ui";
@@ -119,16 +118,19 @@ export const areaLabel = (area: string) => AREA_LABELS[area] ?? area;
  * writes orange (as the access badges). */
 export const capabilityColor = (capability: string) => {
   const verb = verbOf(capability);
-  return verb === "list" ? "gray" : verb === "read" ? "blue" : "orange";
+  return verb === "list" ? "blue" : verb === "read" ? "yellow" : "red";
 };
 
 /** Capabilities as badges, in the order given, each with its catalog
- * description as a hint. */
+ * description as a hint. Past `limit` of them, the rest fold into a
+ * count (`+30`), shown as badges on hover (and listed by its name,
+ * for a reader). */
 export function CapabilityBadges({
   capabilities,
   catalog,
   empty = "None",
   size = "sm",
+  limit,
   ...props
 }: {
   capabilities: Types.Capability[];
@@ -137,6 +139,8 @@ export function CapabilityBadges({
   /** Shown without any capability. */
   empty?: string;
   size?: BadgeProps["size"];
+  /** How many to show as badges; the rest fold into a count. */
+  limit?: number;
 } & GroupProps) {
   if (!capabilities.length) {
     return (
@@ -145,9 +149,14 @@ export function CapabilityBadges({
       </Text>
     );
   }
+  const shown =
+    limit !== undefined && capabilities.length > limit
+      ? capabilities.slice(0, limit)
+      : capabilities;
+  const rest = capabilities.slice(shown.length);
   return (
     <Group gap={6} {...props}>
-      {capabilities.map((capability) => {
+      {shown.map((capability) => {
         const description = catalog?.find(
           (entry) => entry.capability === capability,
         )?.description;
@@ -170,12 +179,34 @@ export function CapabilityBadges({
           </Tooltip>
         );
       })}
+      {rest.length > 0 && (
+        <HoverCard width={420} shadow="md" position="bottom-start">
+          <HoverCard.Target>
+            {/* A button: reachable, and its name lists them. */}
+            <UnstyledButton
+              aria-label={`${rest.length} more: ${rest.join(", ")}`}
+              style={{ display: "inline-flex" }}
+            >
+              <Badge component="span" variant="light" color="gray" size={size}>
+                +{rest.length}
+              </Badge>
+            </UnstyledButton>
+          </HoverCard.Target>
+          <HoverCard.Dropdown>
+            <CapabilityBadges
+              capabilities={rest}
+              catalog={catalog}
+              size={size}
+            />
+          </HoverCard.Dropdown>
+        </HoverCard>
+      )}
     </Group>
   );
 }
 
 /** The hint of what the client cannot grant. */
-const NOT_HELD = "You do not hold it, so you cannot grant it.";
+export const NOT_HELD = "You do not hold it, so you cannot grant it.";
 
 /** The hint of what the client cannot grant on the scopes picked
  * of its kind. */
@@ -187,7 +218,7 @@ const notHeldOn = (field: ScopeField) =>
 export type GrantRefusal = (capability: Types.Capability) => string | undefined;
 
 /** The capabilities the client holds nowhere ([NOT_HELD]). */
-const heldRefusal =
+export const heldRefusal =
   (catalog: PolicyCatalog): GrantRefusal =>
   (capability) =>
     catalog.held(capability) ? undefined : NOT_HELD;
@@ -253,113 +284,6 @@ export function RoleBadges({
   );
 }
 
-/**
- * Pick the roles a policy grants: each with its description and the
- * capabilities it holds. The value holds a built-in role's name and a
- * custom role's id ([roleRef]). A role holding a capability the
- * client may not grant is disabled (Core refuses it), unless the
- * policy holds it already, so it can be removed.
- *
- * A picked role the catalog does not list (every one, without
- * `role:read`) shows by its name in `names`, or else its reference,
- * so it can still be removed.
- */
-export function RolePicker({
-  value,
-  onChange,
-  catalog,
-  names,
-  disabled,
-  refusal,
-}: {
-  value: string[];
-  onChange: (roles: string[]) => void;
-  catalog: PolicyCatalog;
-  /** The picked roles' names by reference: a saved policy's
-   * `role_names` ([policyRoleNames]). */
-  names?: Record<string, string>;
-  disabled?: boolean;
-  /** Why a capability may not be granted ([grantRefusal]). Default:
-   * the client holds it nowhere. */
-  refusal?: GrantRefusal;
-}) {
-  const refused = refusal ?? heldRefusal(catalog);
-  if (!catalog.roles && !catalog.rolesUnreadable) {
-    return (
-      <Text c="dimmed" fz="sm">
-        Loading roles...
-      </Text>
-    );
-  }
-  const offered = catalog.roles ?? [];
-  const listed = new Set(offered.map(roleRef));
-  const unlisted = value.filter((ref) => !listed.has(ref));
-  const toggle = (ref: string, on: boolean) =>
-    onChange(on ? [...value, ref] : value.filter((picked) => picked !== ref));
-  return (
-    <Stack gap="md">
-      {offered.map((role) => {
-        const ref = roleRef(role);
-        const checked = value.includes(ref);
-        // One reason for the role: a capability held nowhere, else
-        // one lacked on the picked scopes.
-        const refusals = role.capabilities.map(refused);
-        const why =
-          refusals.find((refusal) => refusal === NOT_HELD) ??
-          refusals.find(Boolean);
-        const grantable = !why;
-        const description = [role.description, why].filter(Boolean).join(" ");
-        return (
-          <Stack key={ref} gap={6}>
-            <Checkbox
-              // The name alone: the badges beside it are no part of it.
-              aria-label={role.name}
-              label={
-                <>
-                  {role.name} <RoleBadges role={role} size="xs" />
-                </>
-              }
-              description={description || undefined}
-              checked={checked}
-              onChange={(e) => toggle(ref, e.currentTarget.checked)}
-              // A role the policy holds can always go.
-              disabled={disabled || (!checked && !grantable)}
-            />
-            <CapabilityBadges
-              capabilities={role.capabilities}
-              catalog={catalog.capabilities}
-              size="xs"
-              // Under the label, past the checkbox.
-              pl={32}
-            />
-          </Stack>
-        );
-      })}
-      {unlisted.map((ref) => (
-        <Checkbox
-          key={ref}
-          label={names?.[ref] ?? ref}
-          checked
-          onChange={() => toggle(ref, false)}
-          disabled={disabled}
-        />
-      ))}
-      {catalog.rolesUnreadable ? (
-        <Text c="dimmed" fz="sm">
-          {value.length ? "" : "No roles. "}Listing the roles to grant takes
-          role:read.
-        </Text>
-      ) : (
-        !offered.length && (
-          <Text c="dimmed" fz="sm">
-            No roles to grant.
-          </Text>
-        )
-      )}
-    </Stack>
-  );
-}
-
 /** A saved policy's roles' names by reference, from its
  * index aligned `roles` and `role_names`. */
 export function policyRoleNames(
@@ -367,108 +291,6 @@ export function policyRoleNames(
 ): Record<string, string> {
   return Object.fromEntries(
     policy.roles.map((ref, i) => [ref, policy.role_names[i] ?? ref]),
-  );
-}
-
-/**
- * Pick the capabilities a policy (or a role) grants besides its
- * roles', grouped by area, each with its catalog description. A
- * capability the client may not grant is disabled (Core refuses
- * it), unless the value holds it already, so it can be removed. A
- * capability a selected role holds as well says so (where the roles
- * list: they take `role:read`).
- */
-export function CapabilityChecklist({
-  value,
-  onChange,
-  roles,
-  catalog,
-  disabled,
-  refusal,
-}: {
-  value: Types.Capability[];
-  onChange: (capabilities: Types.Capability[]) => void;
-  /** The roles selected beside, by reference ([roleRef]): their
-   * capabilities are marked. */
-  roles: string[];
-  catalog: PolicyCatalog;
-  disabled?: boolean;
-  /** Why a capability may not be granted ([grantRefusal]). Default:
-   * the client holds it nowhere. */
-  refusal?: GrantRefusal;
-}) {
-  const refused = refusal ?? heldRefusal(catalog);
-  const areas = useMemo(() => {
-    const areas = new Map<string, Types.CapabilityEntity[]>();
-    for (const entry of catalog.capabilities ?? []) {
-      areas.set(entry.area, [...(areas.get(entry.area) ?? []), entry]);
-    }
-    return [...areas.entries()];
-  }, [catalog.capabilities]);
-  const viaRoles = (capability: Types.Capability) =>
-    (catalog.roles ?? [])
-      .filter(
-        (role) =>
-          roles.includes(roleRef(role)) &&
-          role.capabilities.includes(capability),
-      )
-      .map((role) => role.name);
-
-  if (!areas.length) {
-    return (
-      <Text c="dimmed" fz="sm">
-        {catalog.capabilities
-          ? "No capabilities to grant."
-          : "Loading capabilities..."}
-      </Text>
-    );
-  }
-  return (
-    <Stack gap="md">
-      {areas.map(([area, entries]) => (
-        <Stack key={area} gap="xs" role="group" aria-label={areaLabel(area)}>
-          <Text fw={500}>{areaLabel(area)}</Text>
-          <SimpleGrid
-            cols={{ base: 1, xs: 2 }}
-            spacing="md"
-            verticalSpacing="sm"
-          >
-            {entries.map((entry) => {
-              const checked = value.includes(entry.capability);
-              const via = viaRoles(entry.capability);
-              const why = refused(entry.capability);
-              return (
-                <Checkbox
-                  key={entry.capability}
-                  // The verb shows under its area's heading; the full
-                  // name tells the boxes apart.
-                  aria-label={entry.capability}
-                  label={verbOf(entry.capability)}
-                  description={
-                    entry.description +
-                    (via.length
-                      ? ` Also granted by ${via.length === 1 ? "the role" : "the roles"} ${via.join(", ")}.`
-                      : "") +
-                    (why ? ` ${why}` : "")
-                  }
-                  checked={checked}
-                  onChange={(e) =>
-                    onChange(
-                      e.currentTarget.checked
-                        ? [...value, entry.capability]
-                        : value.filter(
-                            (capability) => capability !== entry.capability,
-                          ),
-                    )
-                  }
-                  disabled={disabled || (!checked && !!why)}
-                />
-              );
-            })}
-          </SimpleGrid>
-        </Stack>
-      ))}
-    </Stack>
   );
 }
 
@@ -838,7 +660,7 @@ function AllOrPick({
   // What was picked before "All" took over.
   const kept = useRef<string[]>([]);
   return (
-    <Stack gap="xs">
+    <Stack gap="md">
       {selector({
         label,
         "aria-label": label ? undefined : ariaLabel,
@@ -849,7 +671,7 @@ function AllOrPick({
         disabled: disabled || all,
       })}
       {(offerAll || all) && (
-        <Group justify="end">
+        <Group>
           <EnableSwitch
             label={allLabel}
             checked={all}

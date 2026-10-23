@@ -108,8 +108,10 @@ afterEach(() => {
 });
 
 /** The role page at `/roles/<id>`, beside the roles page a delete
- * leaves for. Resolves once the capabilities show. */
-async function renderRole(id: string) {
+ * leaves for. Resolves once the role shows and, `editable` (the
+ * default: the client holds role:update), once the capabilities
+ * editor lists the catalog, opened to wait for it and closed again. */
+async function renderRole(id: string, { editable = true } = {}) {
   renderApp(
     <Routes>
       <Route path="/roles/:role" element={<RolePage />} />
@@ -117,7 +119,14 @@ async function renderRole(id: string) {
     </Routes>,
     { path: "/*", at: `/roles/${id}` },
   );
+  const edit = await screen.findByRole("button", {
+    name: "Edit capabilities",
+  });
+  if (!editable) return;
+  await waitFor(() => expect(edit).toBeEnabled());
+  fireEvent.click(edit);
   await screen.findByRole("checkbox", { name: "secret:read" });
+  await done();
 }
 
 /** A member holding `capabilities` everywhere. */
@@ -133,10 +142,33 @@ function member(...capabilities: string[]) {
   };
 }
 
-const checkbox = (name: string) => screen.getByRole("checkbox", { name });
+/** The capabilities editor, opened by its Edit button if it is not. */
+function editor() {
+  const open = screen.queryByRole("dialog", { name: "Capabilities" });
+  if (open) return within(open);
+  fireEvent.click(screen.getByRole("button", { name: "Edit capabilities" }));
+  return within(screen.getByRole("dialog", { name: "Capabilities" }));
+}
 
-/** Saves the Config's draft through its confirm dialog. */
+/** A capability's checkbox, in the editor. */
+const checkbox = (name: string) => editor().getByRole("checkbox", { name });
+
+/** Closes the editor, if it shows. */
+async function done() {
+  const open = screen.queryByRole("dialog", { name: "Capabilities" });
+  if (!open) return;
+  fireEvent.click(within(open).getByRole("button", { name: "Done" }));
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("dialog", { name: "Capabilities" }),
+    ).not.toBeInTheDocument(),
+  );
+}
+
+/** Saves the Config's draft through its confirm dialog, the editor
+ * closed. */
 async function save() {
+  await done();
   fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
   const dialog = await screen.findByRole("dialog");
   fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
@@ -218,9 +250,12 @@ describe("RolePage built-in roles", () => {
   it("is view only without role:update: no reset, no edits", async () => {
     member("role:read");
     serve();
-    await renderRole(MODIFIED.id);
-    await waitFor(() => expect(checkbox("secret:read")).toBeDisabled());
-    expect(checkbox("file:read")).toBeDisabled();
+    await renderRole(MODIFIED.id, { editable: false });
+    // Its capabilities read, with no way to edit them.
+    expect(screen.getByText("secret:read")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Edit capabilities" }),
+    ).toBeDisabled();
     expect(
       screen.queryByRole("button", { name: "Reset" }),
     ).not.toBeInTheDocument();
@@ -365,7 +400,7 @@ describe("RolePage grants", () => {
   it("names the granting policies by id without policy:read", async () => {
     member("role:read");
     serve();
-    await renderRole(MODIFIED.id);
+    await renderRole(MODIFIED.id, { editable: false });
     expect(await screen.findByText("pol-read")).toBeInTheDocument();
     expect(screen.getByText("pol-edit")).toBeInTheDocument();
     expect(
