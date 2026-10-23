@@ -54,7 +54,7 @@ func (p *cicadaProvider) Metadata(_ context.Context, _ provider.MetadataRequest,
 func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res *provider.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Manage [Cicada](https://mogh.tech/cicada) filesystems, files, secrets, providers, " +
-			"policies, devices, keys, users, login providers, trusted issuers and the supporter badge through the " +
+			"policies, roles, devices, keys, users, login providers, trusted issuers and the supporter badge through the " +
 			"Cicada Core API.\n\n" +
 			"Authenticate with one of an API key pair or a signing key (both created on the user profile " +
 			"page) or a JWT. Every option can also be set through the environment: `CICADA_ADDRESS`, " +
@@ -314,6 +314,8 @@ func (p *cicadaProvider) Resources(_ context.Context) []func() resource.Resource
 		newProviderResource,
 		newSecretMappingResource,
 		newPolicyResource,
+		newRoleResource,
+		newBuiltinRoleResource,
 		newDeviceResource,
 		newEncryptionKeyResource,
 		newOnboardingKeyResource,
@@ -334,6 +336,7 @@ func (p *cicadaProvider) DataSources(_ context.Context) []func() datasource.Data
 		newProviderDataSource,
 		newSecretMappingDataSource,
 		newPolicyDataSource,
+		newRoleDataSource,
 		newDeviceDataSource,
 		newEncryptionKeyDataSource,
 		newOnboardingKeyDataSource,

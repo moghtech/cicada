@@ -2,12 +2,14 @@ package provider
 
 import (
 	"context"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -363,49 +365,54 @@ func (d *policyDataSource) Metadata(_ context.Context, req datasource.MetadataRe
 }
 
 // policyDataSourceModel extends the resource's fields with the
-// resolved names of the granted filesystems / environments — derived
-// state, exposed on the data source only (a policy grants by id).
+// resolved names of the granted environments / filesystems / keys /
+// providers — derived state, exposed on the data source only (a
+// policy grants by id).
 type policyDataSourceModel struct {
-	Id                 types.String `tfsdk:"id"`
-	Name               types.String `tfsdk:"name"`
-	Enabled            types.Bool   `tfsdk:"enabled"`
-	Groups             types.Set    `tfsdk:"groups"`
-	Filesystems        types.Set    `tfsdk:"filesystems"`
-	FilesystemNames    types.Set    `tfsdk:"filesystem_names"`
-	AllFilesystems     types.Bool   `tfsdk:"all_filesystems"`
-	Environments       types.Set    `tfsdk:"environments"`
-	EnvironmentNames   types.Set    `tfsdk:"environment_names"`
-	AllEnvironments    types.Bool   `tfsdk:"all_environments"`
-	FilesystemWrite    types.Bool   `tfsdk:"filesystem_write"`
-	SecretWrite        types.Bool   `tfsdk:"secret_write"`
-	EncryptionKeys     types.Set    `tfsdk:"encryption_keys"`
-	EncryptionKeyNames types.Set    `tfsdk:"encryption_key_names"`
-	AllEncryptionKeys  types.Bool   `tfsdk:"all_encryption_keys"`
-	CreatedAt          types.String `tfsdk:"created_at"`
-	UpdatedAt          types.String `tfsdk:"updated_at"`
+	Id                    types.String `tfsdk:"id"`
+	Name                  types.String `tfsdk:"name"`
+	Enabled               types.Bool   `tfsdk:"enabled"`
+	Groups                types.Set    `tfsdk:"groups"`
+	Roles                 types.Set    `tfsdk:"roles"`
+	RoleNames             types.Set    `tfsdk:"role_names"`
+	Capabilities          types.Set    `tfsdk:"capabilities"`
+	EffectiveCapabilities types.Set    `tfsdk:"effective_capabilities"`
+	Environments          types.Set    `tfsdk:"environments"`
+	EnvironmentNames      types.Set    `tfsdk:"environment_names"`
+	Filesystems           types.Set    `tfsdk:"filesystems"`
+	FilesystemNames       types.Set    `tfsdk:"filesystem_names"`
+	EncryptionKeys        types.Set    `tfsdk:"encryption_keys"`
+	EncryptionKeyNames    types.Set    `tfsdk:"encryption_key_names"`
+	Providers             types.Set    `tfsdk:"providers"`
+	ProviderNames         types.Set    `tfsdk:"provider_names"`
+	ManagedGroups         types.Set    `tfsdk:"managed_groups"`
+	CreatedAt             types.String `tfsdk:"created_at"`
+	UpdatedAt             types.String `tfsdk:"updated_at"`
 }
 
 func (d *policyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a policy by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":                   lookupString("The policy id (`policy_...`)."),
-			"name":                 lookupString("The policy name."),
-			"enabled":              computedBool("Whether the policy is active."),
-			"groups":               computedStringSet("The groups the policy applies to."),
-			"filesystems":          computedStringSet("Filesystem ids the groups can access (ignored while `all_filesystems` is set)."),
-			"filesystem_names":     computedStringSet("The current names of the granted filesystems, resolved when read so they follow renames."),
-			"all_filesystems":      computedBool("Whether the policy grants every filesystem."),
-			"environments":         computedStringSet("Secret environment ids (`env_...`) the groups may read secrets in, values included (secret reads, env file exports, Vault API reads, interpolation); ignored while `all_environments` is set."),
-			"environment_names":    computedStringSet("The current paths of the granted secret environments (`app/prod`), resolved when read so they follow renames and reparenting."),
-			"all_environments":     computedBool("Whether the policy grants every secret environment."),
-			"filesystem_write":     computedBool("Whether filesystem access is read-write."),
-			"secret_write":         computedBool("Whether the groups may also create / update / delete secrets in the granted environments (reading their values needs no write access)."),
-			"encryption_keys":      computedStringSet("Encryption key ids (`enckey_...`) the groups may use through the WrapKey / UnwrapKey api, while the key holds the `kms` flag; ignored while `all_encryption_keys` is set."),
-			"encryption_key_names": computedStringSet("The current names of the granted encryption keys, resolved when read so they follow renames."),
-			"all_encryption_keys":  computedBool("Whether the policy grants every encryption key holding the `kms` flag."),
-			"created_at":           computedString("Creation time (ISO 8601)."),
-			"updated_at":           computedString("Last update time (ISO 8601)."),
+			"id":                     lookupString("The policy id (`policy_...`)."),
+			"name":                   lookupString("The policy name."),
+			"enabled":                computedBool("Whether the policy is active."),
+			"groups":                 computedStringSet("The groups the policy applies to, or `[\"*\"]` for every user."),
+			"roles":                  computedStringSet("The roles the policy grants: built-in roles by name, custom roles (`cicada_role`) by id."),
+			"role_names":             computedStringSet("The current names of `roles` (a built-in role's is the role itself)."),
+			"capabilities":           computedStringSet("The capabilities (`area:verb`) the policy grants besides its roles'."),
+			"effective_capabilities": computedStringSet("What the policy grants: the capabilities of its roles and its `capabilities`, minus those whose scope the policy lacks."),
+			"environments":           computedStringSet("The secret environment ids (`env_...`) the environment scoped capabilities (`secret:*`, `environment:*`, `mapping:*`) apply to, and the subtree entries (`\"<id>/*\"`, every environment below that one, current and future), or `[\"*\"]` for every environment."),
+			"environment_names":      computedStringSet("The current paths of `environments` (`app/prod`, and `app/*` for a subtree entry), resolved when read so they follow renames and reparenting (`[\"*\"]` for every environment)."),
+			"filesystems":            computedStringSet("The filesystem ids (`fs_...`) the filesystem scoped capabilities (`file:*`, `filesystem:*`) apply to, and the path entries (`\"<id>/<path>\"`, the node at that path; `\"<id>/<path>/*\"`, everything below the folder at the path, current and future, never the folder itself), or `[\"*\"]` for every filesystem."),
+			"filesystem_names":       computedStringSet("The current names of `filesystems`, resolved when read so they follow renames (`[\"*\"]` for every filesystem). A path entry reads `\"<name>/<path>\"`, with `/*` for a folder entry."),
+			"encryption_keys":        computedStringSet("The encryption key ids (`enckey_...`) the key scoped capabilities (`encryption_key:*`; `encryption_key:wrap` is the WrapKey / UnwrapKey api while the key holds the `kms` flag) apply to, or `[\"*\"]` for every key."),
+			"encryption_key_names":   computedStringSet("The current names of `encryption_keys`, resolved when read so they follow renames (`[\"*\"]` for every key)."),
+			"providers":              computedStringSet("The provider ids (`prov_...`) the provider scoped capabilities (`provider:*`) apply to, or `[\"*\"]` for every provider."),
+			"provider_names":         computedStringSet("The current names of `providers`, resolved when read so they follow renames (`[\"*\"]` for every provider)."),
+			"managed_groups":         computedStringSet("The groups the device, onboarding key and user capabilities and the policy writes (`policy:create`, `policy:update`, `policy:delete`) apply within (a principal, or a policy, whose groups all fall within these; never an admin), or `[\"*\"]` for every group."),
+			"created_at":             computedString("Creation time (ISO 8601)."),
+			"updated_at":             computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -433,19 +440,128 @@ func (d *policyDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	m.Name = types.StringValue(policy.Name)
 	m.Enabled = types.BoolValue(policy.Enabled)
 	m.Groups = stringSetValue(ctx, policy.Groups, &res.Diagnostics)
-	m.Filesystems = stringSetValue(ctx, policy.Filesystems, &res.Diagnostics)
-	m.FilesystemNames = stringSetValue(ctx, policy.FilesystemNames, &res.Diagnostics)
-	m.AllFilesystems = types.BoolValue(policy.AllFilesystems)
+	m.Roles = stringSetValue(ctx, policy.Roles, &res.Diagnostics)
+	m.RoleNames = stringSetValue(ctx, policy.RoleNames, &res.Diagnostics)
+	m.Capabilities = stringSetValue(ctx, policy.Capabilities, &res.Diagnostics)
+	m.EffectiveCapabilities = stringSetValue(ctx, policy.EffectiveCapabilities, &res.Diagnostics)
 	m.Environments = stringSetValue(ctx, policy.Environments, &res.Diagnostics)
 	m.EnvironmentNames = stringSetValue(ctx, policy.EnvironmentNames, &res.Diagnostics)
-	m.AllEnvironments = types.BoolValue(policy.AllEnvironments)
-	m.FilesystemWrite = types.BoolValue(policy.FilesystemWrite)
-	m.SecretWrite = types.BoolValue(policy.SecretWrite)
+	m.Filesystems = stringSetValue(ctx, policy.Filesystems, &res.Diagnostics)
+	m.FilesystemNames = stringSetValue(ctx, policy.FilesystemNames, &res.Diagnostics)
 	m.EncryptionKeys = stringSetValue(ctx, policy.EncryptionKeys, &res.Diagnostics)
 	m.EncryptionKeyNames = stringSetValue(ctx, policy.EncryptionKeyNames, &res.Diagnostics)
-	m.AllEncryptionKeys = types.BoolValue(policy.AllEncryptionKeys)
+	m.Providers = stringSetValue(ctx, policy.Providers, &res.Diagnostics)
+	m.ProviderNames = stringSetValue(ctx, policy.ProviderNames, &res.Diagnostics)
+	m.ManagedGroups = stringSetValue(ctx, policy.ManagedGroups, &res.Diagnostics)
 	m.CreatedAt = types.StringValue(policy.CreatedAt)
 	m.UpdatedAt = types.StringValue(policy.UpdatedAt)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_role
+
+type roleDataSource struct{ baseDataSource }
+
+func newRoleDataSource() datasource.DataSource { return &roleDataSource{} }
+
+func (d *roleDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_role"
+}
+
+// roleDataSourceModel is a role, built-in or custom, with what the
+// resources leave out: whether it is built in, whether Core keeps it
+// at its definition, and the built-in roles that definition builds on.
+type roleDataSourceModel struct {
+	Id           types.String `tfsdk:"id"`
+	Name         types.String `tfsdk:"name"`
+	Description  types.String `tfsdk:"description"`
+	Builtin      types.Bool   `tfsdk:"builtin"`
+	AutoUpdate   types.Bool   `tfsdk:"auto_update"`
+	Includes     types.Set    `tfsdk:"includes"`
+	Capabilities types.Set    `tfsdk:"capabilities"`
+	Policies     types.Set    `tfsdk:"policies"`
+	CreatedAt    types.String `tfsdk:"created_at"`
+	UpdatedAt    types.String `tfsdk:"updated_at"`
+}
+
+func (d *roleDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up a role by `id` or `name`: one of Cicada's built-in roles, which policies grant " +
+			"by `name`, or a custom role (`cicada_role`), which they grant by `id`.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				MarkdownDescription: "The role id (`role_...`). Policies grant a custom role by it, a built-in role by " +
+					"its `name` (Core refuses a built-in role granted by id). Look a built-in role up by `name`.",
+				Optional:   true,
+				Computed:   true,
+				Validators: []validator.String{roleId},
+			},
+			"name":        lookupString("The role name, unique among roles. A built-in role's is what policies grant it by."),
+			"description": computedString("What the role is for."),
+			"builtin": computedBool("Whether the role is built into Cicada: policies grant it by `name`, a custom role " +
+				"by `id`."),
+			"auto_update": computedBool("For a built-in role: whether Core keeps it at its built-in definition, " +
+				"`false` once edited (eg. by a `cicada_builtin_role`). Always `false` on a custom role."),
+			"includes": computedStringSet("For a built-in role kept at its definition: the built-in roles whose " +
+				"capabilities it holds as well (already in `capabilities`). Empty otherwise."),
+			"capabilities": computedStringSet("Every capability the role holds (`area:verb`), those of its `includes` " +
+				"included."),
+			"policies":   computedStringSet("The ids of the policies granting the role (`policy_...`)."),
+			"created_at": computedString("Creation time (ISO 8601)."),
+			"updated_at": computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *roleDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
+	return exactlyOneOf("id", "name")
+}
+
+// Read finds the role by id (GetRole), or by its exact name among
+// every role, built-in and custom (ListRoles: GetRole resolves a
+// built-in role's name alone).
+func (d *roleDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m roleDataSourceModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	var role client.Role
+	if !m.Id.IsNull() {
+		if err := d.client.Read(ctx, "GetRole", map[string]any{"id": m.Id.ValueString()}, &role); err != nil {
+			res.Diagnostics.AddError("Failed to read role", err.Error())
+			return
+		}
+	} else {
+		var roles []client.Role
+		if err := d.client.Read(ctx, "ListRoles", nil, &roles); err != nil {
+			res.Diagnostics.AddError("Failed to list roles", err.Error())
+			return
+		}
+		var matches []client.Role
+		for _, r := range roles {
+			if r.Name == m.Name.ValueString() {
+				matches = append(matches, r)
+			}
+		}
+		found, ok := exactlyOneMatch(matches, "Role", "named "+strconv.Quote(m.Name.ValueString()),
+			func(r *client.Role) string { return r.Id }, "look it up by `id`.", &res.Diagnostics)
+		if !ok {
+			return
+		}
+		role = *found
+	}
+	m.Id = types.StringValue(role.Id)
+	m.Name = types.StringValue(role.Name)
+	m.Description = types.StringValue(role.Description)
+	m.Builtin = types.BoolValue(role.Builtin)
+	m.AutoUpdate = types.BoolValue(role.AutoUpdate)
+	m.Includes = stringSetValue(ctx, role.Includes, &res.Diagnostics)
+	m.Capabilities = stringSetValue(ctx, role.Capabilities, &res.Diagnostics)
+	m.Policies = stringSetValue(ctx, role.Policies, &res.Diagnostics)
+	m.CreatedAt = types.StringValue(role.CreatedAt)
+	m.UpdatedAt = types.StringValue(role.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
 }
 
@@ -634,11 +750,11 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"key_id":                computedString("`External` kind on an `OvhKms` or `Cicada` provider only: the service key id (UUID), or the remote encryption key (id or name), wrapping the master key."),
 			"default":               computedBool("Whether the key is the explicit default for newly encrypted data."),
 			"app":                   computedBool("Whether the key is the app key, the one every app secret (users' TOTP secrets, login providers' client secrets) rests under."),
-			"kms":                   computedBool("Whether the key serves the WrapKey / UnwrapKey api to the users a policy grants it (`encryption_keys` / `all_encryption_keys`) or a group of its name: other Cicada Cores (`Cicada` kind providers) wrap their keys under it. Survives the archive."),
+			"kms":                   computedBool("Whether the key serves the WrapKey / UnwrapKey api to the users a policy grants `encryption_key:wrap` on it (eg. the `kms-user` role over `encryption_keys`) or a group of its name: other Cicada Cores (`Cicada` kind providers) wrap their keys under it. Survives the archive."),
 			"unrotated_app_secrets": computedInt64("On the app key: the number of app secrets still resting under another key. Nonzero marks an unfinished / failed move onto it; 0 on every other key."),
 			"unconverted_items":     computedInt64("While a change of the key's `cipher` is unfinished: the number of items under the key still encrypted with another cipher. Nonzero marks a re-encryption that failed part way, finished by sending the cipher again; 0 once everything under the key uses its cipher."),
 			"initialized":           computedBool("Whether the key is currently loaded in Core memory (`Memory` keys need initialization after restart; `External` keys load themselves from the KMS on first use). Always true for `Disk` / `Database` keys."),
-			"self_loading":          computedBool("Whether the key loads by itself after a Core restart: false for a `Memory` key, and for an `External` key whose provider chain ends at a `Memory` key (or runs through an archived one), which wait for an admin to initialize them. The app key fallback only picks keys which do."),
+			"self_loading":          computedBool("Whether the key loads by itself after a Core restart: false for a `Memory` key, and for an `External` key whose provider chain ends at a `Memory` key (or runs through an archived one), which wait to be initialized (`encryption_key:initialize`). The app key fallback only picks keys which do."),
 			"created_at":            computedString("Creation time (ISO 8601)."),
 			"updated_at":            computedString("Last update time (ISO 8601)."),
 		},
@@ -1005,7 +1121,6 @@ type userDataSourceModel struct {
 	Enabled       types.Bool   `tfsdk:"enabled"`
 	Groups        types.Set    `tfsdk:"groups"`
 	Admin         types.Bool   `tfsdk:"admin"`
-	SuperAdmin    types.Bool   `tfsdk:"super_admin"`
 	CidrWhitelist types.Set    `tfsdk:"cidr_whitelist"`
 	// The login state: booleans and links, never a credential.
 	PasswordSet     types.Bool           `tfsdk:"password_set"`
@@ -1024,7 +1139,6 @@ type externalLoginModel struct {
 	Kind       types.String `tfsdk:"kind"`
 	ExternalId types.String `tfsdk:"external_id"`
 	Groups     types.Set    `tfsdk:"groups"`
-	Admin      types.Bool   `tfsdk:"admin"`
 	CreatedAt  types.String `tfsdk:"created_at"`
 }
 
@@ -1048,8 +1162,7 @@ func (d *userDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 			"avatar":            computedString("Avatar URL, or empty."),
 			"enabled":           computedBool("Whether the user is enabled."),
 			"groups":            computedStringSet("The groups the user belongs to."),
-			"admin":             computedBool("Whether the user is an admin."),
-			"super_admin":       computedBool("Whether the user is a super admin."),
+			"admin":             computedBool("Whether the user is an admin, holding every capability on everything and the powers no capability grants."),
 			"cidr_whitelist":    computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the user's logins and API calls; empty allows all ips."),
 			"password_set":      computedBool("Whether the user has a password set."),
 			"totp":              computedBool("Whether the user is enrolled in TOTP 2FA."),
@@ -1063,7 +1176,6 @@ func (d *userDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 					"kind":        computedString("`Oidc`, `Github` or `Google`."),
 					"external_id": computedString("The user's id at the provider (the OIDC subject, the GitHub / Google user id)."),
 					"groups":      computedStringSet("The groups the login mapped onto the user (OIDC group mapping)."),
-					"admin":       computedBool("Whether the provider had the user in its admin groups on the latest login."),
 					"created_at":  computedString("When the login was linked (ISO 8601)."),
 				}},
 			},
@@ -1109,7 +1221,6 @@ func (d *userDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	m.Enabled = types.BoolValue(user.Enabled)
 	m.Groups = stringSetValue(ctx, user.Groups, &res.Diagnostics)
 	m.Admin = types.BoolValue(user.Admin)
-	m.SuperAdmin = types.BoolValue(user.SuperAdmin)
 	m.CidrWhitelist = stringSetValue(ctx, user.CidrWhitelist, &res.Diagnostics)
 	m.PasswordSet = types.BoolValue(user.Password)
 	m.Totp = types.BoolValue(user.Totp)
@@ -1122,7 +1233,6 @@ func (d *userDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 			Kind:       types.StringValue(login.Kind),
 			ExternalId: types.StringValue(login.ExternalId),
 			Groups:     stringSetValue(ctx, login.Groups, &res.Diagnostics),
-			Admin:      types.BoolValue(login.Admin),
 			CreatedAt:  types.StringValue(login.CreatedAt),
 		})
 	}

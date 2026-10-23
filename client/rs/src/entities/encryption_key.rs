@@ -29,8 +29,8 @@ pub struct EncryptionKeyEntity {
   /// - External
   pub kind: EncryptionKeyKind,
   /// For Disk keys:
-  /// Path to the key file on the Core host's local disk. Only a
-  /// super admin sets it.
+  /// Path to the key file on the Core host's local disk: relative
+  /// to the `key_directory`, or absolute, which only an admin sets.
   pub path: Option<String>,
   /// For External keys:
   /// The provider holding the connection and credential the
@@ -66,11 +66,12 @@ pub struct EncryptionKeyEntity {
   /// Whether this key serves the [WrapKey](crate::api::read::WrapKey)
   /// / [UnwrapKey](crate::api::read::UnwrapKey) api: other Cicada
   /// Cores (Cicada providers) wrap their master keys under it,
-  /// this Core acting as their KMS. Any enabled user may call the
-  /// api naming a flagged key (each call is audited); only a super
-  /// admin sets or unsets the flag. Any number of keys may hold
-  /// it, and it survives the archive (wrap / unwrap refuse an
-  /// archived key, and resume on restore).
+  /// this Core acting as their KMS. A user holding
+  /// `encryption_key:wrap` on a flagged key may call the api naming
+  /// it (each call is audited); only an admin sets or unsets the
+  /// flag. Any number of keys may hold it, and it survives the
+  /// archive (wrap / unwrap refuse an archived key, and resume on
+  /// restore).
   #[serde(default)]
   pub kms: bool,
   /// On the app key: the number of app secrets still resting under
@@ -95,7 +96,7 @@ pub struct EncryptionKeyEntity {
   /// Whether the key loads by itself after a Core restart: false
   /// for a Memory key, and for an External key whose provider
   /// chain ends at a Memory key (or runs through an archived
-  /// one), which all wait for an admin to initialize them. The
+  /// one), which all wait for an InitializeEncryptionKey. The
   /// app key fallback only picks keys which do.
   #[serde(default)]
   pub self_loading: bool,
@@ -114,11 +115,12 @@ pub struct EncryptionKeyEntity {
 }
 
 impl EncryptionKeyEntity {
-  /// Strip the connection config for non-admin readers, keeping
-  /// identity and status (id, name, kind, provider linkage,
-  /// initialized / default / app / archived): everything the UI needs
-  /// to resolve references and render selectors. Full records are
-  /// admin-only. New fields must be classified here deliberately.
+  /// Strip the connection config for readers without
+  /// `encryption_key:read` on the key, keeping identity and status
+  /// (id, name, kind, provider linkage, initialized / default / app /
+  /// archived): everything the UI needs to resolve references and
+  /// render selectors. Full records need `encryption_key:read`. New
+  /// fields must be classified here deliberately.
   pub fn redact_config(&mut self) {
     self.path = None;
     self.key_id = None;
@@ -148,8 +150,8 @@ pub struct EncryptionKeyRecord {
   /// - External
   pub kind: EncryptionKeyKind,
   /// For Disk keys:
-  /// Path to the key file on the Core host's local disk. Only a
-  /// super admin sets it.
+  /// Path to the key file on the Core host's local disk: relative
+  /// to the `key_directory`, or absolute, which only an admin sets.
   pub path: Option<String>,
   /// For Database keys (unsafe),
   /// store the base64url encoded key.
@@ -196,7 +198,7 @@ pub struct EncryptionKeyRecord {
   #[serde(default)]
   pub app: bool,
   /// Whether this key serves the WrapKey / UnwrapKey api (see the
-  /// entity's `kms` doc). Super admin only to change; survives the
+  /// entity's `kms` doc). Admin only to change; survives the
   /// archive.
   #[serde(default)]
   pub kms: bool,

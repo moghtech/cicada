@@ -1,6 +1,7 @@
 use cicada_client::{
   api::read::{GetActivity, ListLogs},
   entities::{
+    capability::Capability,
     environment::EnvironmentId,
     typeid::{ResourceId as _, decode_any},
   },
@@ -86,7 +87,7 @@ impl Resolve<ReadArgs> for ListLogs {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    client.require(Capability::LogRead).await?;
     query::log::list_logs(
       LogFilters {
         operations: self.operations,
@@ -124,7 +125,7 @@ impl Resolve<ReadArgs> for GetActivity {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    client.require(Capability::LogRead).await?;
     let days = self.days.unwrap_or(7).clamp(1, 90);
     let top = self.top.unwrap_or(10).clamp(1, 100);
     // Postgres takes ' Europe/Berlin' as an unknown zone,

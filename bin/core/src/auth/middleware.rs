@@ -4,6 +4,7 @@ use axum::http::{HeaderMap, StatusCode};
 use cicada_client::entities::{
   ClientType,
   api_key::ApiKeyId,
+  capability::Capability,
   device::{
     DEVICE_ADDRESS_NOT_ALLOWED, DEVICE_DISABLED, DEVICE_KEY_EXPIRED,
     DeviceRecord,
@@ -25,6 +26,7 @@ use mogh_rate_limit::WithFailureRateLimit as _;
 use crate::{
   auth::{CicadaAuthImpl, api_key::find_verify_api_key},
   db::query,
+  permission::Access,
 };
 
 /// The api key behind a key-authenticated request, inserted as a
@@ -86,27 +88,12 @@ pub enum Client {
 }
 
 impl Client {
+  /// Whether the client is a user acting as an admin, which is
+  /// enabled and admin, the flags the last admin guard counts.
+  /// The one spelling of the check ([Client::admin_only] is its
+  /// gate form); an api key or a signing key acts as its user.
   pub fn is_admin_user(&self) -> bool {
-    if let Client::User(user) = self {
-      user.admin
-    } else {
-      false
-    }
-  }
-
-  /// Whether the client is a user acting as a super admin: enabled,
-  /// admin and super admin, the same three flags the last super
-  /// admin guard counts. The flag alone is not enough: UpdateUser
-  /// can revoke `admin` and leave `super_admin` set, and such a
-  /// demoted user is no admin at all. The one spelling of the check
-  /// ([Client::super_admin_only] is its gate form); an api key or a
-  /// signing key acts as its user.
-  pub fn is_super_admin_user(&self) -> bool {
-    matches!(
-      self,
-      Client::User(user)
-        if user.enabled && user.admin && user.super_admin
-    )
+    matches!(self, Client::User(user) if user.enabled && user.admin)
   }
 
   pub fn not_device(&self) -> mogh_error::Result<()> {
@@ -196,51 +183,32 @@ impl Client {
     Ok(())
   }
 
-  /// When client is user, they must be admin.
-  /// Other client types are still allowed.
-  pub fn only_admin_users(&self) -> mogh_error::Result<()> {
-    if let Client::User(user) = self
-      && !user.admin
-    {
-      Err(
-        anyhow!("This method is only for admin users")
-          .status_code(StatusCode::FORBIDDEN),
-      )
-    } else {
-      Ok(())
-    }
+  /// The request-level gate of a request needing `capability`:
+  /// FORBIDDEN unless the client holds it on something (see
+  /// [Access::require]). Which resources it reaches is the
+  /// handler's check. Admins hold every capability without a policy
+  /// query.
+  pub async fn require(
+    &self,
+    capability: Capability,
+  ) -> mogh_error::Result<()> {
+    Access::of(self).await?.require(capability)
   }
 
-  /// This ONLY allows user admin clients.
-  /// Other client types are NOT allowed.
+  /// An admin alone: login providers and trusted issuers
+  /// are managed by admins only, over the auth api (see
+  /// `AuthUser::is_admin`): a provider signs users up, an issuer
+  /// hands out tokens. Holds the providers' and issuers' listings,
+  /// and the rotation of a provider's client secret, to that bar
+  /// (the key it rests under is the app key's, see
+  /// `UpdateEncryptionKey`).
   pub fn admin_only(&self) -> mogh_error::Result<()> {
-    if let Client::User(user) = self
-      && user.admin
-    {
-      Ok(())
-    } else {
-      Err(
-        anyhow!("This method is admin-only")
-          .status_code(StatusCode::FORBIDDEN),
-      )
-    }
-  }
-
-  /// [Client::admin_only], and the admin must be a super admin.
-  /// Login providers and trusted issuers are managed by super
-  /// admins only, over the auth api (see `AuthUser::is_admin`): a
-  /// provider can mint admins, an issuer hands out tokens. Holds
-  /// the providers' and issuers' listings, and the rotation of a
-  /// provider's client secret, to that bar (the key it rests under
-  /// is the app key's, see `UpdateEncryptionKey`).
-  pub fn super_admin_only(&self) -> mogh_error::Result<()> {
-    self.admin_only()?;
-    if self.is_super_admin_user() {
+    if self.is_admin_user() {
       Ok(())
     } else {
       Err(
         anyhow!(
-          "Only a super admin can manage login providers and trusted issuers"
+          "Only an admin can manage login providers and trusted issuers"
         )
         .status_code(StatusCode::FORBIDDEN),
       )
@@ -439,8 +407,8 @@ pub async fn get_client_from_auth(
           if device.enabled && expired {
             return Err(
               anyhow!(
-                "{DEVICE_KEY_EXPIRED}: an admin can create a recovery \
-                key for the device"
+                "{DEVICE_KEY_EXPIRED}: create a recovery key for the \
+                device"
               )
               .status_code(StatusCode::FORBIDDEN),
             );
@@ -680,11 +648,7 @@ mod tests {
 
   use super::*;
 
-  fn user_client(
-    enabled: bool,
-    admin: bool,
-    super_admin: bool,
-  ) -> Client {
+  fn user_client(enabled: bool, admin: bool) -> Client {
     Client::User(UserEntity {
       id: UserId::from_u128(1),
       username: String::from("predicate-user"),
@@ -697,7 +661,6 @@ mod tests {
       external_skip_2fa: false,
       groups: Vec::new(),
       admin,
-      super_admin,
       cidr_whitelist: Vec::new(),
       workload: None,
       created_at: Default::default(),
@@ -705,29 +668,21 @@ mod tests {
     })
   }
 
-  /// A super admin is enabled, admin and super admin at once: the
-  /// flag left on a user whose admin flag was revoked (or a disabled
-  /// one) passes neither the predicate nor its gate form.
+  /// An admin is enabled and admin at once: the flag left on a
+  /// disabled user passes neither the predicate nor its gate form.
   #[test]
-  fn super_admins_hold_every_flag() {
-    assert!(user_client(true, true, true).is_super_admin_user());
-    assert!(user_client(true, true, true).super_admin_only().is_ok());
-    for (enabled, admin, super_admin) in [
-      // Demoted: UpdateUser revoked `admin`, left the flag.
-      (true, false, true),
-      (false, true, true),
-      (true, true, false),
-      (false, false, false),
-    ] {
-      let client = user_client(enabled, admin, super_admin);
-      assert!(
-        !client.is_super_admin_user(),
-        "{enabled} {admin} {super_admin}"
-      );
+  fn admins_are_enabled_admins() {
+    assert!(user_client(true, true).is_admin_user());
+    assert!(user_client(true, true).admin_only().is_ok());
+    for (enabled, admin) in
+      [(false, true), (true, false), (false, false)]
+    {
+      let client = user_client(enabled, admin);
+      assert!(!client.is_admin_user(), "{enabled} {admin}");
       assert_eq!(
-        client.super_admin_only().unwrap_err().status,
+        client.admin_only().unwrap_err().status,
         StatusCode::FORBIDDEN,
-        "{enabled} {admin} {super_admin}"
+        "{enabled} {admin}"
       );
     }
   }

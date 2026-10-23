@@ -1,6 +1,7 @@
 import ActivityChart from "@/components/activity-chart";
 import { LogsTable } from "@/components/logs-table";
-import { useRead, useSetTitle, useUser } from "@/lib/hooks";
+import { useRead, useSetTitle } from "@/lib/hooks";
+import { holds, holdsArea, type MyAccess, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
 import { ACTOR_ICONS, ACTOR_LABELS, actorLink } from "@/lib/log";
 import {
@@ -28,26 +29,35 @@ import {
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
-/** The counts refresh on this cadence: the dashboard is often left
- * open, and connected device counts move on their own. */
+/** The counts and the health refresh on this cadence: the dashboard
+ * is often left open, connected device counts move on their own,
+ * and onboarding keys expire. */
 const REFRESH_MS = 30_000;
 
 export default function HomePage() {
   useSetTitle("Dashboard");
-  const isAdmin = useUser().data?.admin ?? false;
+  const access = useMyAccess();
+  // The counts take `count:read`, the activity and the logs
+  // `log:read`.
+  const canCount = holds(access, "count:read");
+  const canLog = holds(access, "log:read");
   const counts = useRead(
     "GetCounts",
     {},
-    { refetchInterval: REFRESH_MS, placeholderData: keepPreviousData },
+    {
+      refetchInterval: REFRESH_MS,
+      placeholderData: keepPreviousData,
+      enabled: canCount,
+    },
   ).data;
 
   return (
     <Page title="Dashboard" icon={ICONS.Dashboard}>
       <Stack gap="xl">
-        <ResourceTiles counts={counts} isAdmin={isAdmin} />
-        <AttentionSection isAdmin={isAdmin} />
-        {isAdmin && <ActivitySection />}
-        {isAdmin && (
+        {canCount && <ResourceTiles counts={counts} access={access} />}
+        <AttentionSection access={access} />
+        {canLog && <ActivitySection />}
+        {canLog && (
           <Section
             title="Logs"
             icon={<ICONS.Log size="1.3rem" />}
@@ -80,10 +90,12 @@ interface Tile {
 
 function ResourceTiles({
   counts,
-  isAdmin,
+  access: myAccess,
 }: {
   counts: Types.GetCountsResponse | undefined;
-  isAdmin: boolean;
+  /** The access tiles show to the clients holding what their pages'
+   * listings take, as the sidebar links. */
+  access: MyAccess;
 }) {
   const access = counts?.access;
   const tiles: (Tile | false)[] = [
@@ -120,7 +132,7 @@ function ResourceTiles({
       value: counts?.providers,
       details: null,
     },
-    isAdmin && {
+    holds(myAccess, "user:read") && {
       title: "Users",
       icon: ICONS.User,
       path: "/users",
@@ -133,7 +145,8 @@ function ResourceTiles({
         </>
       ),
     },
-    isAdmin && {
+    // Any device capability lists the devices.
+    holdsArea(myAccess, "device") && {
       title: "Devices",
       icon: ICONS.Device,
       path: "/devices",
@@ -155,7 +168,7 @@ function ResourceTiles({
         </>
       ),
     },
-    isAdmin && {
+    holds(myAccess, "policy:read") && {
       title: "Policies",
       icon: ICONS.Policy,
       path: "/policies",
@@ -163,7 +176,10 @@ function ResourceTiles({
       details: (
         <>
           <Detail value={access?.enabled_policies} label="enabled" />
-          <Detail value={access?.onboarding_keys} label="onboarding keys" />
+          {/* Counted where an onboarding key capability lists them. */}
+          {holdsArea(myAccess, "onboarding_key") && (
+            <Detail value={access?.onboarding_keys} label="onboarding keys" />
+          )}
         </>
       ),
     },
@@ -237,115 +253,93 @@ interface Issue {
   detail: string;
 }
 
-/** Onboarding keys expiring within this window are flagged. */
-const EXPIRY_WARNING_MS = 7 * 24 * 60 * 60 * 1000;
+/** "1 file is" / "2 files are": what is left, as its sentence
+ * starts. */
+const stillLeft = (count: number, one: string, many: string) =>
+  `${count.toLocaleString()} ${count === 1 ? `${one} is` : `${many} are`}`;
 
-function AttentionSection({ isAdmin }: { isAdmin: boolean }) {
-  const keys = useRead("ListEncryptionKeys", { limit: 0 });
-  const filesystems = useRead("ListFilesystems", { limit: 0 });
-  const environments = useRead("ListEnvironments", { limit: 0 });
-  const onboardingKeys = useRead(
-    "ListOnboardingKeys",
-    { limit: 0 },
-    { enabled: isAdmin },
-  );
+/** How a health issue shows: its state, the page of the entity it
+ * is about, and what is wrong in a sentence. */
+function issueView(issue: Types.HealthIssue): Issue {
+  /** The issue on its entity's page under `pages`, by the entity's
+   * name (an environment's path). */
+  const on = (icon: LucideIcon, pages: string) => ({
+    key: `${issue.kind}-${issue.id}`,
+    intent: issue.severity,
+    icon,
+    name: issue.name,
+    path: `${pages}/${issue.id}`,
+  });
+  // What an unfinished move, conversion or rotation left.
+  const remaining = Number(issue.remaining ?? 0);
+  // When an onboarding key expires, or expired.
+  const expiresAt = new Date(issue.expires_at ?? 0);
+  switch (issue.kind) {
+    case Types.HealthIssueKind.KeyUninitialized:
+      return {
+        ...on(ICONS.EncryptionKey, "/encryption-keys"),
+        state: "Uninitialized",
+        detail: "Data under this key cannot be read until it is initialized.",
+      };
+    case Types.HealthIssueKind.AppKeyMoveIncomplete:
+      return {
+        ...on(ICONS.EncryptionKey, "/encryption-keys"),
+        state: "Move incomplete",
+        detail: `${stillLeft(remaining, "app secret", "app secrets")} still encrypted under another key. Set the app key again to finish.`,
+      };
+    case Types.HealthIssueKind.CipherConversionIncomplete:
+      return {
+        ...on(ICONS.EncryptionKey, "/encryption-keys"),
+        state: "Re-encryption incomplete",
+        detail: `${stillLeft(remaining, "item under this key", "items under this key")} still encrypted with another cipher. Set the cipher again to finish.`,
+      };
+    case Types.HealthIssueKind.SyncFailed:
+      return {
+        ...on(ICONS.Filesystem, "/filesystems"),
+        state: "Sync error",
+        detail: issue.error ?? "",
+      };
+    case Types.HealthIssueKind.FilesystemRotationIncomplete:
+      return {
+        ...on(ICONS.Filesystem, "/filesystems"),
+        state: "Rotation incomplete",
+        detail: `${stillLeft(remaining, "file", "files")} still encrypted under the previous key. Save the filesystem's key again to finish.`,
+      };
+    case Types.HealthIssueKind.EnvironmentRotationIncomplete:
+      return {
+        ...on(ICONS.Environment, "/environments"),
+        state: "Rotation incomplete",
+        detail: `${stillLeft(remaining, "secret", "secrets")} still encrypted under the previous key. Save the environment's key again to finish.`,
+      };
+    case Types.HealthIssueKind.OnboardingKeyExpired:
+      return {
+        ...on(ICONS.OnboardingKey, "/onboarding-keys"),
+        state: "Expired",
+        detail: `Expired ${expiresAt.toLocaleString()}. Devices can no longer onboard with it; disable or delete it.`,
+      };
+    case Types.HealthIssueKind.OnboardingKeyExpiring:
+      return {
+        ...on(ICONS.OnboardingKey, "/onboarding-keys"),
+        state: "Expiring",
+        detail: `Expires in ${fmtTimeUntil(expiresAt.getTime() - Date.now())} (${expiresAt.toLocaleString()}).`,
+      };
+  }
+}
 
-  const issues = useMemo(() => {
-    const issues: Issue[] = [];
-    for (const key of keys.data ?? []) {
-      if (key.initialized === false) {
-        issues.push({
-          key: key.id,
-          intent: "Critical",
-          state: "Uninitialized",
-          icon: ICONS.EncryptionKey,
-          name: key.name,
-          path: `/encryption-keys/${key.id}`,
-          detail: "Data under this key cannot be read until it is initialized.",
-        });
-      }
-      const unrotated = Number(key.unrotated_app_secrets ?? 0);
-      if (key.app && unrotated > 0) {
-        issues.push({
-          key: key.id + "-app",
-          intent: "Warning",
-          state: "Move incomplete",
-          icon: ICONS.EncryptionKey,
-          name: key.name,
-          path: `/encryption-keys/${key.id}`,
-          detail: `${unrotated.toLocaleString()} app ${unrotated === 1 ? "secret is" : "secrets are"} still encrypted under another key. Set the app key again to finish.`,
-        });
-      }
-    }
-    for (const fs of filesystems.data ?? []) {
-      if (fs.last_error) {
-        issues.push({
-          key: fs.id + "-sync",
-          intent: "Critical",
-          state: "Sync error",
-          icon: ICONS.Filesystem,
-          name: fs.name,
-          path: `/filesystems/${fs.id}`,
-          detail: fs.last_error,
-        });
-      }
-      const unrotated = Number(fs.unrotated_nodes ?? 0);
-      if (unrotated > 0) {
-        issues.push({
-          key: fs.id + "-rotation",
-          intent: "Warning",
-          state: "Rotation incomplete",
-          icon: ICONS.Filesystem,
-          name: fs.name,
-          path: `/filesystems/${fs.id}`,
-          detail: `${unrotated.toLocaleString()} ${unrotated === 1 ? "file is" : "files are"} still encrypted under the previous key. Save the filesystem's key again to finish.`,
-        });
-      }
-    }
-    for (const env of environments.data ?? []) {
-      const unrotated = Number(env.unrotated_secrets ?? 0);
-      if (unrotated > 0) {
-        issues.push({
-          key: env.id + "-rotation",
-          intent: "Warning",
-          state: "Rotation incomplete",
-          icon: ICONS.Environment,
-          name: env.path ?? env.name,
-          path: `/environments/${env.id}`,
-          detail: `${unrotated.toLocaleString()} ${unrotated === 1 ? "secret is" : "secrets are"} still encrypted under the previous key. Save the environment's key again to finish.`,
-        });
-      }
-    }
-    const now = Date.now();
-    for (const key of onboardingKeys.data ?? []) {
-      if (!key.enabled || !key.expires_at) continue;
-      const remaining = new Date(key.expires_at).getTime() - now;
-      if (remaining <= 0) {
-        issues.push({
-          key: key.id,
-          intent: "Warning",
-          state: "Expired",
-          icon: ICONS.OnboardingKey,
-          name: key.name,
-          path: `/onboarding-keys/${key.id}`,
-          detail: `Expired ${new Date(key.expires_at).toLocaleString()}. Devices can no longer onboard with it; disable or delete it.`,
-        });
-      } else if (remaining < EXPIRY_WARNING_MS) {
-        issues.push({
-          key: key.id,
-          intent: "Warning",
-          state: "Expiring",
-          icon: ICONS.OnboardingKey,
-          name: key.name,
-          path: `/onboarding-keys/${key.id}`,
-          detail: `Expires in ${fmtTimeUntil(remaining)} (${new Date(key.expires_at).toLocaleString()}).`,
-        });
-      }
-    }
-    const rank: Record<string, number> = { Critical: 0, Warning: 1 };
-    issues.sort((a, b) => (rank[a.intent] ?? 2) - (rank[b.intent] ?? 2));
-    return issues;
-  }, [keys.data, filesystems.data, environments.data, onboardingKeys.data]);
+function AttentionSection({ access }: { access: MyAccess }) {
+  // Health takes `health:read`. Core keeps each issue within what
+  // the client's listings show, and sorts them: the critical ones
+  // first, then by kind.
+  const health = useRead(
+    "GetHealth",
+    {},
+    {
+      refetchInterval: REFRESH_MS,
+      placeholderData: keepPreviousData,
+      enabled: holds(access, "health:read"),
+    },
+  ).data;
+  const issues = (health ?? []).map(issueView);
 
   // Nothing to report: the section stays out of the way rather
   // than announcing "all clear".
@@ -353,11 +347,6 @@ function AttentionSection({ isAdmin }: { isAdmin: boolean }) {
     return null;
   }
 
-  const isPending =
-    keys.isPending ||
-    filesystems.isPending ||
-    environments.isPending ||
-    (isAdmin && onboardingKeys.isPending);
   const critical = issues.filter((i) => i.intent === "Critical").length;
   const warnings = issues.length - critical;
 
@@ -365,28 +354,21 @@ function AttentionSection({ isAdmin }: { isAdmin: boolean }) {
     <Section
       title="Health"
       icon={<ICONS.Health size="1.3rem" />}
-      description={
-        isAdmin
-          ? "Encryption keys waiting to be initialized, filesystems that failed to sync, unfinished key rotations, and onboarding keys about to expire."
-          : "Encryption keys waiting to be initialized, filesystems that failed to sync, and unfinished key rotations."
-      }
+      description="Encryption keys waiting to be initialized, filesystems that failed to sync, unfinished key moves, re-encryptions and rotations, and onboarding keys about to expire."
       titleRight={
-        !isPending && (
-          <Group gap="xs">
-            {critical > 0 && (
-              <Badge color="Critical" variant="light">
-                {critical} critical
-              </Badge>
-            )}
-            {warnings > 0 && (
-              <Badge color="Warning" variant="light">
-                {warnings} {warnings === 1 ? "warning" : "warnings"}
-              </Badge>
-            )}
-          </Group>
-        )
+        <Group gap="xs">
+          {critical > 0 && (
+            <Badge color="Critical" variant="light">
+              {critical} critical
+            </Badge>
+          )}
+          {warnings > 0 && (
+            <Badge color="Warning" variant="light">
+              {warnings} {warnings === 1 ? "warning" : "warnings"}
+            </Badge>
+          )}
+        </Group>
       }
-      isPending={isPending}
       mt="md"
       withBorder
     >

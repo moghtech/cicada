@@ -95,7 +95,6 @@ pub(super) async fn auth_audit_suite() {
     enabled: true,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -279,7 +278,6 @@ pub(super) async fn auth_audit_suite() {
             route_link_provider_id,
             ExternalUserReport {
               groups: Some(vec![String::from("audit-linked")]),
-              admin: None,
             },
           )
           .await
@@ -491,7 +489,6 @@ pub(super) async fn auth_audit_suite() {
     enabled: true,
     groups: None,
     admin: Some(true),
-    super_admin: Some(true),
     cidr_whitelist: None,
   })
   .await
@@ -647,7 +644,6 @@ pub(super) async fn auth_audit_suite() {
     enabled: true,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -723,7 +719,7 @@ pub(super) async fn auth_audit_suite() {
   );
 
   // The auth server's management api as Core serves it (the
-  // super admin's api key from above): issuer and login provider
+  // admin's api key from above): issuer and login provider
   // urls carrying credentials are refused (400) by the auth server
   // itself, before any hook (its message, not the hooks' backstop,
   // see the workload identity / login provider suites), and the
@@ -901,7 +897,6 @@ pub(super) async fn auth_audit_foreign_session_suite() {
       enabled: true,
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     })
   };

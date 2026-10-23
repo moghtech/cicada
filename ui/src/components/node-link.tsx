@@ -1,3 +1,4 @@
+import { fileAccess, useMyAccess } from "@/lib/access";
 import { syncFailing } from "@/lib/filesystem";
 import { useKeyInitialized, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
@@ -9,9 +10,13 @@ import { Link } from "react-router-dom";
 
 export interface NodeLinkProps {
   node: Types.NodeListItem | undefined;
+  /** The node's path (`conf/app.env`), when the listing knows it:
+   * a path entry's holder is marked with nothing on the filesystem
+   * record, so its moves are decided by the path. */
+  path?: string;
 }
 
-export default function NodeLink({ node }: NodeLinkProps) {
+export default function NodeLink({ node, path }: NodeLinkProps) {
   const keyInitialized = useKeyInitialized(
     node?.kind === Types.NodeKind.File ? node.encryption_key : undefined,
   );
@@ -22,6 +27,7 @@ export default function NodeLink({ node }: NodeLinkProps) {
     { id: node?.filesystem ?? "" },
     { enabled: !!node },
   ).data;
+  const access = useMyAccess();
 
   if (!node) {
     return (
@@ -47,9 +53,15 @@ export default function NodeLink({ node }: NodeLinkProps) {
         ? "Warning"
         : "None";
 
-  // A move by drag and drop is a node tree write: it takes write
-  // access to the filesystem, which a sourced one refuses.
-  const draggable = !!filesystem?.write && !filesystem.provider;
+  // A move by drag and drop is a node tree write: it takes
+  // `file:move` and `file:read` on the node (a folder's contents
+  // included), which a sourced filesystem refuses. The destination's
+  // `file:create` is the drop target's.
+  const files = fileAccess(access, filesystem);
+  const draggable =
+    !filesystem?.provider &&
+    files.subtree("file:move", path, node.kind) &&
+    files.subtree("file:read", path, node.kind);
 
   return (
     <Group

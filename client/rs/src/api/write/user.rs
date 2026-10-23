@@ -20,16 +20,17 @@ use crate::{
   request_body(content = CreateUser),
   responses(
     (status = 200, description = "The created user", body = CreateUserResponse),
-    (status = 403, description = "Admin only (the admin flags take a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs user:create on the user's groups (the admin flag takes an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_user() {}
 
-/// Create a local user with username and password. Admin only.
+/// Create a local user with username and password. Needs
+/// `user:create` on the user's groups, and an admin for an admin.
 /// Response: [CreateUserResponse].
 ///
-/// Creating an admin or super admin needs, from a session, a login
+/// Creating an admin needs, from a session, a login
 /// within `reauthentication_window_seconds` (403 "Reauthentication
 /// required" otherwise); an api key, its tokens and a signing key
 /// have no login and pass.
@@ -59,15 +60,10 @@ pub struct CreateUser {
   /// The groups to assign to user. Stored trimmed, without empty
   /// or repeated groups.
   pub groups: Option<Vec<String>>,
-  /// User has full API access as an administrator.
-  /// Only a super admin can create a user with this set.
+  /// The user is an admin (see
+  /// [UserEntity](crate::entities::user::UserEntity)). Only an admin
+  /// creates a user with this set (403 otherwise).
   pub admin: Option<bool>,
-  /// User can grant and revoke other users' `admin` and
-  /// `super_admin` flags, and is the only kind of user who can
-  /// edit or delete another admin.
-  /// Only a super admin can create a user with this set.
-  #[serde(default)]
-  pub super_admin: Option<bool>,
   /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
   /// from which the user's logins and api calls are accepted.
   /// Empty / absent means all ips allowed.
@@ -81,7 +77,6 @@ crate::redact::debug_redacting!(CreateUser {
   enabled,
   groups,
   admin,
-  super_admin,
   cidr_whitelist,
 });
 
@@ -103,7 +98,7 @@ pub type CreateUserResponse = UserEntity;
   request_body(content = UpdateUser),
   responses(
     (status = 200, description = "The updated user", body = UpdateUserResponse),
-    (status = 403, description = "Admin only (the admin flags, and another admin, take a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs user:update on the user's groups (the admin flag, and another admin, take an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -111,14 +106,13 @@ pub fn update_user() {}
 
 /// Update a user. Response: [UpdateUserResponse].
 ///
-/// Requires admin. Users cannot disable themselves or change their
-/// own `admin` / `super_admin` flags (those fields are ignored on
-/// a self update); changing them on another user requires super
-/// admin (403 otherwise). Admins manage the users without admin:
-/// any update of another admin, a super admin included, requires
-/// super admin (403 otherwise), disabling included.
+/// Needs `user:update` on the user's groups, for a user without
+/// admin. Users cannot disable themselves or change their own
+/// `admin` flag (it is ignored on a self update). Any update of
+/// another admin, and changing the flag on another user, takes an
+/// admin (403 otherwise), disabling included.
 ///
-/// Enabling a user, granting admin or super admin, or letting a
+/// Enabling a user, granting admin, or letting a
 /// network into the whitelist the stored one does not (the caller's
 /// own included) needs, from a session, a login within
 /// `reauthentication_window_seconds` (403 "Reauthentication
@@ -137,32 +131,23 @@ pub struct UpdateUser {
   /// Request otherwise).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub username: Option<String>,
-  /// Whether user is enabled. Disabling the last enabled super
-  /// admin is refused (409 Conflict). Refused for a workload user
+  /// Whether user is enabled. Disabling the last enabled admin is
+  /// refused (409 Conflict). Refused for a workload user
   /// (400 Bad Request): its rule sets it, see
   /// [UserWorkload](crate::entities::user::UserWorkload).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
   /// The groups to assign to user, normalized like
   /// [CreateUser]'s. Refused for a workload user (400 Bad
-  /// Request), like `admin` and `super_admin`.
+  /// Request), like `admin`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
-  /// User has full API access as an administrator.
-  /// Only a super admin can change this on another user.
-  /// Revoking it from the last enabled super admin is refused
-  /// (409 Conflict).
+  /// The user is an admin (see
+  /// [UserEntity](crate::entities::user::UserEntity)). Only an admin
+  /// changes this on another user. Revoking it from the last
+  /// enabled admin is refused (409 Conflict).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub admin: Option<bool>,
-  /// User can grant and revoke other users' `admin` and
-  /// `super_admin` flags, and is the only kind of user who can
-  /// edit or delete another admin (any update of an admin by a
-  /// plain admin is refused, disabling included).
-  /// Only a super admin can change this on another user.
-  /// The last enabled admin holding it cannot be demoted or
-  /// disabled (409 Conflict).
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub super_admin: Option<bool>,
   /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
   /// from which the user's logins and api calls are accepted.
   /// Empty means all ips allowed. Invalid entries are refused
@@ -185,7 +170,7 @@ pub type UpdateUserResponse = UserEntity;
   request_body(content = DeleteUser),
   responses(
     (status = 200, description = "The deleted user", body = DeleteUserResponse),
-    (status = 403, description = "Admin only, never oneself (an admin takes a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs user:delete on the user's groups, never oneself (an admin takes an admin)", body = mogh_error::Serror),
     (status = 404, description = "User not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -194,10 +179,9 @@ pub fn delete_user() {}
 
 /// Delete a user. Response: [DeleteUserResponse].
 ///
-/// Admins delete the users without admin. Deleting an admin, a
-/// super admin included, requires super admin (403 otherwise).
-/// Deleting the last enabled super admin is refused (409
-/// Conflict).
+/// Needs `user:delete` on the user's groups, for a user without
+/// admin. Deleting an admin takes an admin (403 otherwise).
+/// Deleting the last enabled admin is refused (409 Conflict).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -223,18 +207,20 @@ pub type DeleteUserResponse = UserEntity;
   request_body(content = BatchDeleteUsers),
   responses(
     (status = 200, description = "The deleted users", body = [UserEntity]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs user:delete", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_users() {}
 
-/// Batch delete users. Response: [BatchDeleteUsersResponse].
+/// Batch delete users. Needs `user:delete`.
+/// Response: [BatchDeleteUsersResponse].
 ///
-/// The admins in a batch, super admins included, are dropped from
-/// it unless the caller is a super admin, and so is the caller.
-/// A batch containing the last enabled super admin is refused
-/// whole (409 Conflict), nothing in it is deleted.
+/// The users the caller may not delete are dropped from the batch
+/// (those outside its managed groups, and the admins unless the
+/// caller is one), and so is the caller.
+/// A batch containing the last enabled admin is refused whole (409
+/// Conflict), nothing in it is deleted.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -260,7 +246,7 @@ pub type BatchDeleteUsersResponse = Vec<UserEntity>;
   request_body(content = EndUserSessions),
   responses(
     (status = 200, description = "The sessions were ended", body = EndUserSessionsResponse),
-    (status = 403, description = "Another user's sessions: admin only (another admin's: a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Another user's sessions: user:session on its groups (another admin's: an admin)", body = mogh_error::Serror),
     (status = 404, description = "User not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -274,9 +260,9 @@ pub fn end_user_sessions() {}
 /// separate credentials: they keep working (disable or delete them
 /// to stop them).
 ///
-/// Any user ends their own sessions. Ending another user's is admin
-/// only, and another admin's, a super admin's included, takes a
-/// super admin. Response: [EndUserSessionsResponse].
+/// Any user ends their own sessions. Ending another user's needs
+/// `user:session` on its groups, and another admin's takes an
+/// admin. Response: [EndUserSessionsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

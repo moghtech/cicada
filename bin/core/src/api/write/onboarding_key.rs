@@ -3,6 +3,7 @@ use cicada_client::api::write::{
   CreateOnboardingKeyResponse, DeleteOnboardingKey,
   UpdateOnboardingKey,
 };
+use cicada_client::entities::capability::Capability;
 use mogh_auth_server::rand::random_string;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode,
@@ -18,7 +19,8 @@ use crate::{
     query::{self, onboarding_key::CreateOnboardingKeyQuery},
     sql::expires_at_from_millis,
   },
-  names::{normalize_groups, validate_label},
+  names::{principal_groups, validate_label},
+  permission::{Access, ensure_may_assign_groups},
 };
 
 /// The refusal of a chosen onboarding private key Core does not
@@ -106,7 +108,8 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     self,
     args @ WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::OnboardingKeyCreate)?;
     client.can_mint_credentials()?;
     // A credential outliving the session: from a session, a recent
     // login (D16).
@@ -161,12 +164,21 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     let (issuer_id, rule_id) = bound.unzip();
 
     let expires = expires_at_from_millis(self.expires)?;
+    // Within the caller's managed groups, and the devices it
+    // onboards granted nothing the caller does not hold.
+    let groups = self.groups.map(principal_groups).transpose()?;
+    let device_groups = groups.as_deref().unwrap_or_default();
+    access.ensure_reaches(
+      Capability::OnboardingKeyCreate,
+      device_groups,
+    )?;
+    ensure_may_assign_groups(&access, device_groups, false).await?;
 
     let created = query::onboarding_key::create_onboarding_key(
       CreateOnboardingKeyQuery {
         name,
         enabled: self.enabled,
-        groups: self.groups.map(normalize_groups),
+        groups,
         public_key,
         issuer_id,
         rule_id,
@@ -211,22 +223,32 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
     mut self,
     args @ WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::OnboardingKeyUpdate)?;
+    // The key is within the caller's managed groups, before and
+    // after: checked first, so nothing below answers about a key
+    // out of reach (checked against the groups read now, which the
+    // locked row must still hold: 409 otherwise).
+    let current =
+      query::onboarding_key::get_onboarding_key(&self.id.0).await?;
+    access.ensure_reaches(
+      Capability::OnboardingKeyUpdate,
+      &current.groups,
+    )?;
     // A new public key makes whoever holds its private key the
     // onboarding key's holder, and another rule whoever that rule
     // accepts: a credential, like the create's (and like it, from
     // a session, a recent login: D16).
     let rebinding =
       self.issuer_id.is_some() || self.rule_id.is_some();
-    if self.public_key.is_some() || rebinding {
+    let rekeys = self.public_key.is_some() || rebinding;
+    if rekeys {
       client.can_mint_credentials()?;
       args.require_recent_login()?;
       // A key is what it was created as: a key pair takes a public
       // key, a key bound to a rule another rule, which has to
       // exist: the rule given (its issuer given too, or taken from
       // it), or the rule kept and another issuer given.
-      let current =
-        query::onboarding_key::get_onboarding_key(&self.id.0).await?;
       let bound = current.public_key.is_empty();
       if bound && self.public_key.is_some() {
         return Err(
@@ -275,10 +297,40 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
     if let Some(name) = self.name.as_deref() {
       self.name = Some(validate_label("onboarding key", name)?);
     }
-    self.groups = self.groups.take().map(normalize_groups);
+    self.groups =
+      self.groups.take().map(principal_groups).transpose()?;
     self.cidr_whitelist =
       normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
-    query::onboarding_key::update_onboarding_key(self).await
+    // The groups its devices gain grant nothing the caller does not
+    // hold. A new credential hands the caller every device the key
+    // onboards: then all the groups do (the subset rule, as at
+    // create).
+    if let Some(groups) = &self.groups {
+      access
+        .ensure_reaches(Capability::OnboardingKeyUpdate, groups)?;
+    }
+    let groups = self.groups.as_ref().unwrap_or(&current.groups);
+    let assigned = if rekeys {
+      groups.clone()
+    } else {
+      groups
+        .iter()
+        .filter(|group| !current.groups.contains(group))
+        .cloned()
+        .collect::<Vec<_>>()
+    };
+    ensure_may_assign_groups(&access, &assigned, false).await?;
+    let regroups = self.groups.is_some();
+    let check = |groups: &[String]| {
+      access
+        .ensure_reaches(Capability::OnboardingKeyUpdate, groups)?;
+      if regroups && groups != current.groups.as_slice() {
+        return Err(super::user::groups_changed());
+      }
+      Ok(())
+    };
+    query::onboarding_key::update_onboarding_key_checked(self, check)
+      .await
   }
 }
 
@@ -297,8 +349,15 @@ impl Resolve<WriteArgs> for DeleteOnboardingKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
-    query::onboarding_key::delete_onboarding_key(self.id.0).await
+    let access = Access::of(client).await?;
+    access.require(Capability::OnboardingKeyDelete)?;
+    query::onboarding_key::delete_onboarding_key_checked(
+      self.id.0,
+      |groups| {
+        access.ensure_reaches(Capability::OnboardingKeyDelete, groups)
+      },
+    )
+    .await
   }
 }
 
@@ -315,10 +374,13 @@ impl Resolve<WriteArgs> for BatchDeleteOnboardingKeys {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::OnboardingKeyDelete)?;
+    // The keys outside the caller's managed groups are left out.
     let mut deleted =
       query::onboarding_key::batch_delete_onboarding_keys(
         self.ids.clone(),
+        access.ids(Capability::OnboardingKeyDelete),
       )
       .await?;
     in_request_order(&mut deleted, &self.ids, |key| &key.id);

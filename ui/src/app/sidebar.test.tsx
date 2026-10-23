@@ -1,11 +1,21 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { screen } from "@testing-library/react";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { screen, waitFor } from "@testing-library/react";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import Sidebar from "./sidebar";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   user: { admin: true },
+  /** The global capabilities `GetMyAccess` lists for a member. */
+  grants: [] as string[],
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -25,9 +35,23 @@ vi.mock("cicada_client", async (importOriginal) => {
 });
 
 beforeAll(installDomShims);
+beforeEach(() => {
+  mocks.read.mockImplementation(async (type) => {
+    if (type !== "GetMyAccess") throw new Error(`unexpected read ${type}`);
+    return {
+      admin: false,
+      grants: mocks.grants.map((capability) => ({
+        capability,
+        all: true,
+        ids: [],
+      })),
+    };
+  });
+});
 afterEach(() => {
   vi.clearAllMocks();
   mocks.user.admin = true;
+  mocks.grants = [];
 });
 
 const renderSidebar = (at = "/") =>
@@ -61,21 +85,30 @@ describe("sidebar", () => {
       ["Devices", "/devices"],
       ["Onboard", "/onboarding-keys"],
       ["Policies", "/policies"],
+      ["Roles", "/roles"],
       ["Logs", "/logs"],
       ["Archive", "/archive"],
       ["Supporter", "/supporter"],
     ]);
     // One divider between each of the five groups.
     expect(screen.getAllByRole("separator")).toHaveLength(4);
-    // No filesystems list: the sidebar reads nothing.
-    expect(mocks.read).not.toHaveBeenCalled();
+    // No filesystems list: the sidebar reads the client's access
+    // alone.
+    expect(
+      [...new Set(mocks.read.mock.calls.map(([type]) => type))].filter(
+        (type) => type !== "GetMyAccess",
+      ),
+    ).toEqual([]);
   });
 
-  it("hides the access pages from a user who is not an admin", async () => {
+  it("hides the access pages and the archive from a member holding nothing", async () => {
     mocks.user.admin = false;
     renderSidebar();
     await screen.findByRole("link", { name: "Providers" });
-    // Give the user time to load: an admin's links would show up.
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    // Give the access time to load: granted links would show up.
     await expect(
       screen.findByRole("link", { name: "Users" }, { timeout: 200 }),
     ).rejects.toThrow();
@@ -85,9 +118,46 @@ describe("sidebar", () => {
       "Filesystems",
       "Encryption Keys",
       "Providers",
+    ]);
+    expect(screen.getAllByRole("separator")).toHaveLength(2);
+  });
+
+  /** Each access page shows to the clients holding its listing's
+   * capability. The Login page and the supporter stay admin only. */
+  it("shows a member the access pages its capabilities list", async () => {
+    mocks.user.admin = false;
+    mocks.grants = ["user:read", "role:read", "log:read", "archive:list"];
+    renderSidebar();
+    await screen.findByRole("link", { name: "Logs" });
+    expect(links().map(([label]) => label)).toEqual([
+      "Dashboard",
+      "Environments",
+      "Filesystems",
+      "Encryption Keys",
+      "Providers",
+      "Users",
+      "Roles",
+      "Logs",
       "Archive",
     ]);
-    expect(screen.getAllByRole("separator")).toHaveLength(3);
+  });
+
+  /** The device and onboarding key listings take any capability of
+   * their area, not their reads alone. */
+  it("shows the device and onboarding key pages to any of their capabilities", async () => {
+    mocks.user.admin = false;
+    mocks.grants = ["device:credential", "onboarding_key:create"];
+    renderSidebar();
+    await screen.findByRole("link", { name: "Devices" });
+    expect(links().map(([label]) => label)).toEqual([
+      "Dashboard",
+      "Environments",
+      "Filesystems",
+      "Encryption Keys",
+      "Providers",
+      "Devices",
+      "Onboard",
+    ]);
   });
 
   it.each([
@@ -105,6 +175,8 @@ describe("sidebar", () => {
     ["/logs", "Logs"],
     ["/supporter", "Supporter"],
     ["/onboarding-keys/key_1", "Onboard"],
+    ["/roles", "Roles"],
+    ["/roles/role_1", "Roles"],
     ["/archive", "Archive"],
   ])("at %s selects %s alone", async (at, label) => {
     renderSidebar(at);

@@ -9,7 +9,9 @@ import {
 import ResourceSelector from "@/components/resource-selector";
 import { kindLabel } from "@/kinds/provider";
 import { type EndpointReentry } from "@/lib/endpoint-reentry";
-import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
+import { useInvalidate, useWrite } from "@/lib/hooks";
+import { allows, useMyAccess } from "@/lib/access";
+import type { CapabilityName } from "@/lib/capabilities";
 import { hostPathDescription } from "@/lib/host-paths";
 import { ICONS } from "@/lib/icons";
 import {
@@ -71,14 +73,17 @@ export function useProviderPage({
    * empties the draft, eg. when it can't be saved at all. */
   onError?: (e: unknown, dropDraft: () => void) => void;
 }) {
-  const user = useUser().data;
-  const isAdmin = user?.admin ?? false;
+  // The capabilities the client holds on the provider decide what
+  // the page offers (admins hold them all).
+  const access = useMyAccess();
   // The credential file paths (and a git provider's local path
-  // endpoint) are locations on the Core host: a super admin's.
-  const superAdmin = user?.super_admin ?? false;
+  // endpoint) are locations on the Core host: an admin's.
+  const admin = access.admin;
   const inv = useInvalidate();
   const nav = useNavigate();
   const archived = !!provider?.archived;
+  const can = (capability: CapabilityName) =>
+    !!provider && allows(access, capability, provider.id);
 
   const [update, setUpdate] = useState<Partial<ProviderConfig>>({});
   const refused = (e: unknown) => onError?.(e, () => setUpdate({}));
@@ -132,7 +137,7 @@ export function useProviderPage({
   const save = async () => {
     if (!provider) return;
     await runProviderSave(
-      planProviderSave(provider, update, superAdmin),
+      planProviderSave(provider, update, admin),
       updateProvider,
       moveKey,
     );
@@ -140,9 +145,21 @@ export function useProviderPage({
   };
 
   return {
-    isAdmin,
-    superAdmin,
+    admin,
     archived,
+    /** `provider:read`: the full record (anyone else gets it
+     * redacted). */
+    canRead: can("provider:read"),
+    /** `provider:update`: the name, the cache and poll intervals,
+     * test and refresh, and the credential's bootstrap key. */
+    canUpdate: can("provider:update"),
+    /** `provider:connect`: the endpoints, the credential, the
+     * certificates, the mounts, the role, the federation and the
+     * project. */
+    canConnect: can("provider:connect"),
+    /** Archiving an active provider, or purging an archived one. */
+    canDelete: can(archived ? "provider:purge" : "provider:delete"),
+    canRestore: can("provider:restore"),
     update,
     setUpdate,
     save,
@@ -159,10 +176,11 @@ export function useProviderPage({
 export type ProviderPage = ReturnType<typeof useProviderPage>;
 
 /**
- * The provider page's header: the name (renamed by admins while
- * active, checked against Core's rule first), the kind, and the
- * delete, which archives an active provider and permanently deletes
- * an archived one (`notes` say what each does).
+ * The provider page's header: the name (renamed with
+ * `provider:update` while active, checked against Core's rule
+ * first), the kind, and the delete, which archives an active
+ * provider (`provider:delete`) and permanently deletes an archived
+ * one (`provider:purge`; `notes` say what each does).
  */
 export function ProviderPageHeader({
   page,
@@ -180,7 +198,7 @@ export function ProviderPageHeader({
   };
   deleteDisabled?: boolean;
 }) {
-  const { isAdmin, archived } = page;
+  const { canUpdate, canDelete, archived } = page;
   return (
     <EntityHeader
       name={provider.name}
@@ -189,12 +207,12 @@ export function ProviderPageHeader({
       icon={ICONS.Provider}
       intent={archived ? "Critical" : "Good"}
       onRename={
-        isAdmin && !archived
+        canUpdate && !archived
           ? checkedRename(plainNameError, page.rename)
           : undefined
       }
       action={
-        isAdmin && (
+        canDelete && (
           <ConfirmDelete
             entityType="Provider"
             name={provider.name}
@@ -219,10 +237,10 @@ export function ProviderPageHeader({
 /**
  * The provider page's Details section: the archive state (with the
  * restore and the page's `actions`, eg. Test), the page's `rows`, the
- * auth of a kind with auth modes (`auth`: admins only, the record is
- * redacted for anyone else), the stored credential (or the workload
- * identity, `identity`: its token file path), the page's `moreRows`
- * and the timestamps. `alert` goes first.
+ * auth of a kind with auth modes (`auth`) and the stored credential
+ * (or the workload identity, `identity`: its token file path), both
+ * with `provider:read` (the record is redacted for anyone else), the
+ * page's `moreRows` and the timestamps. `alert` goes first.
  */
 export function ProviderDetails({
   page,
@@ -263,24 +281,26 @@ export function ProviderDetails({
         {alert}
         <ArchiveStatusRow
           archived={page.archived}
-          isAdmin={page.isAdmin}
+          canRestore={page.canRestore}
           onRestore={page.restore}
           restorePending={page.restorePending}
           actions={actions}
         />
         {rows}
-        {page.isAdmin && auth && (
+        {page.canRead && auth && (
           <ProviderAuthRow
             credentialId={provider.credential_id}
             jwtPath={identity}
           />
         )}
-        <CredentialRow
-          credentialSet={provider.credential_set}
-          paths={credentialPaths}
-          identity={identity}
-          none={credentialNone}
-        />
+        {page.canRead && (
+          <CredentialRow
+            credentialSet={provider.credential_set}
+            paths={credentialPaths}
+            identity={identity}
+            none={credentialNone}
+          />
+        )}
         {moreRows}
         <TimestampRows record={provider} />
       </Stack>
@@ -329,7 +349,7 @@ export function credentialFields<T extends CredentialDraft>({
   labels,
   reentry,
   resend,
-  superAdmin,
+  admin,
   notice,
   key,
   credential,
@@ -343,7 +363,7 @@ export function credentialFields<T extends CredentialDraft>({
   /** The stored credential file paths (or the workload identity
    * token file path) are sent again. */
   resend: boolean;
-  superAdmin: boolean;
+  admin: boolean;
   notice: {
     /** What to enter again, eg. the credential's label. */
     credential: string;
@@ -383,7 +403,7 @@ export function credentialFields<T extends CredentialDraft>({
         credential={notice.credential}
         storedFiles={notice.storedFiles}
         identity={notice.identity}
-        superAdmin={superAdmin}
+        admin={admin}
         resend={resend}
         onResend={(resend_credential_files) => set({ resend_credential_files })}
         resendDisabled={notice.resendDisabled}
@@ -437,7 +457,7 @@ export function credentialFields<T extends CredentialDraft>({
       placeholder: labels.tokenPathPlaceholder,
       description: hostPathDescription(
         "Read the credential from this file on the Core host instead of the database.",
-        superAdmin,
+        admin,
       ),
       type: "string",
       disabled: tokenPathDisabled,
@@ -449,19 +469,19 @@ export function credentialFields<T extends CredentialDraft>({
 /**
  * The workload identity fields of the provider page's Credential
  * group, after [credentialFields] on a kind taking one: the token
- * file path (set or changed by a super admin, like a credential file
- * path; cleared by any admin, so the input stays open to them while a
- * path is stored) and the kind's companion inputs, shown while the
- * draft leaves the provider on the identity (`on`). Setting the path
- * switches the provider off its credential, and a credential entered
- * switches it off the identity: the page greys out the other side
- * (`disabled`).
+ * file path (set or changed by an admin, like a credential file
+ * path; cleared by anyone changing the connection, so the input
+ * stays open to them while a path is stored) and the kind's
+ * companion inputs, shown while the draft leaves the provider on the
+ * identity (`on`). Setting the path switches the provider off its
+ * credential, and a credential entered switches it off the
+ * identity: the page greys out the other side (`disabled`).
  */
 export function identityFields<T>({
   identity,
   on,
   stored,
-  superAdmin,
+  admin,
   disabled,
   locked,
   error,
@@ -471,7 +491,7 @@ export function identityFields<T>({
   on: boolean;
   /** The stored token file path, if any. */
   stored: string | null | undefined;
-  superAdmin: boolean;
+  admin: boolean;
   /** The inputs are off limits: a credential or credential file path
    * is being entered, or the page is read only. */
   disabled: boolean;
@@ -490,11 +510,11 @@ export function identityFields<T>({
       description: describe(
         hostPathDescription(
           `${IDENTITY_PATH_INPUT.description} ${identity.description} Setting it switches the provider off its credential; clearing it needs a credential in the same request.`,
-          superAdmin,
+          admin,
         ),
       ),
       type: "string",
-      disabled: disabled || !!locked || (!superAdmin && !stored),
+      disabled: disabled || !!locked || (!admin && !stored),
       error,
     },
   };

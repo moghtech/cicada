@@ -107,7 +107,7 @@ CREATE TABLE encryption_keys (
   -- Cicada Cores (Cicada key providers) wrap their master keys
   -- under it, this Core acting as their KMS. Any enabled user may
   -- call the api naming a flagged key (each call is audited); only
-  -- a super admin sets or unsets the flag. Any number of keys may
+  -- an admin sets or unsets the flag. Any number of keys may
   -- hold it, and it survives the archive (wrap / unwrap refuse an
   -- archived key, and resume on restore).
   is_kms                  BOOLEAN NOT NULL DEFAULT FALSE,
@@ -477,18 +477,21 @@ CREATE TABLE users (
   -- cannot ask for the second factor).
   external_skip_2fa  BOOLEAN NOT NULL DEFAULT TRUE,
   groups             TEXT[] NOT NULL DEFAULT '{}',
+  -- Root: every capability on everything, and the powers no
+  -- capability grants (acting on other admins, login providers and
+  -- trusted issuers, host paths, the app key, the kms flag, the
+  -- supporter key).
   admin              BOOLEAN NOT NULL DEFAULT FALSE,
-  super_admin        BOOLEAN NOT NULL DEFAULT FALSE,
   -- Source ip whitelist (CIDR ranges / bare ips) enforced on every
   -- login and api call of the user. Empty means all ips allowed.
   cidr_whitelist     TEXT[] NOT NULL DEFAULT '{}',
   -- Set on the user of a workload identity rule (trusted_issuers
   -- below): the auth ids of the trusted issuer and of its rule.
   -- Such a user only ever acts through the short lived tokens its
-  -- workloads get by token exchange, with the groups / admin flag
-  -- of the rule, applied on every exchange. It never holds a login
-  -- credential of its own, which would outlive the rule, and is
-  -- never a super admin.
+  -- workloads get by token exchange, with the groups of the rule,
+  -- applied on every exchange. It never holds a login credential of
+  -- its own, which would outlive the rule, and is never an admin:
+  -- the policies naming its groups grant its access.
   workload_issuer    TEXT,
   workload_rule      TEXT,
   -- The subject (`sub`) of the latest token exchanged for the
@@ -508,7 +511,7 @@ CREATE TABLE users (
     OR (
       workload_issuer IS NOT NULL
       AND workload_rule IS NOT NULL
-      AND NOT super_admin
+      AND NOT admin
       AND password = ''
       AND passkey IS NULL
       AND totp_encryption_key IS NULL
@@ -557,18 +560,14 @@ CREATE TABLE external_logins (
   -- The provider's kind when the link was made (display only).
   kind         TEXT NOT NULL CHECK (kind IN ('Oidc', 'Github', 'Google')),
   external_id  TEXT NOT NULL,
-  -- What this link mapped onto the user (OIDC group mapping), so
-  -- it can be taken away again, by the next login once the
-  -- provider stops reporting it, by an unlink, or by the
-  -- provider's deletion, without touching what was granted inside
-  -- Cicada or through another link.
-  -- groups: the reported groups this link put into users.groups
+  -- The groups this link mapped onto the user (OIDC group
+  -- mapping): the reported groups this link put into users.groups
   -- (a reported group the user already held otherwise is not
-  -- recorded, and so never taken away).
-  -- admin: whether the provider's latest report had the user in
-  -- its admin groups, ie. whether users.admin rests on this link.
+  -- recorded, and so never taken away). They are taken away again
+  -- by the next login once the provider stops reporting them, by an
+  -- unlink, or by the provider's deletion, without touching what
+  -- was granted inside Cicada or through another link.
   groups       TEXT[] NOT NULL DEFAULT '{}',
-  admin        BOOLEAN NOT NULL DEFAULT FALSE,
   created_at   TIMESTAMPTZ NOT NULL,
   updated_at   TIMESTAMPTZ NOT NULL,
   UNIQUE (user_id, provider_id),
@@ -576,7 +575,7 @@ CREATE TABLE external_logins (
 );
 
 -- External login providers (OIDC / Github / Google) managed over
--- the auth api by super admins, next to the ones configured in the
+-- the auth api by admins, next to the ones configured in the
 -- Core config (which are never stored here). The auth server owns
 -- the shape of the configuration, so it is stored as it arrives
 -- (config, the kind tagged ExternalLoginProviderConfig json) with
@@ -637,7 +636,7 @@ CREATE INDEX login_providers_encryption_key
   WHERE encryption_key IS NOT NULL;
 
 -- Token issuers trusted for workload identity, managed over the
--- auth api by super admins, next to the ones configured in the
+-- auth api by admins, next to the ones configured in the
 -- Core config (which are never stored here). Machines exchange the
 -- token their platform issues them (a CI job's OIDC token, a
 -- Kubernetes service account token) for a short lived Cicada token;
@@ -1370,31 +1369,50 @@ CREATE TRIGGER checkpoints_assign_version
   BEFORE INSERT ON checkpoints
   FOR EACH ROW EXECUTE FUNCTION assign_checkpoint_version();
 
+-- Roles: named sets of capabilities policies grant on their
+-- scopes. The built-in roles are rows too (`builtin`), granted by
+-- their name, which no custom role takes. Core writes each one's
+-- built-in definition at startup while `auto_update` holds; editing
+-- one clears it until a reset. A custom role is granted by its id
+-- and holds capabilities alone, never other roles.
+CREATE TABLE roles (
+  id            UUID PRIMARY KEY,
+  name          TEXT NOT NULL UNIQUE,
+  description   TEXT NOT NULL DEFAULT '',
+  -- By `area:verb` name, in catalog order. A built-in role's are
+  -- flattened from its includes.
+  capabilities  TEXT[] NOT NULL DEFAULT '{}',
+  builtin       BOOLEAN NOT NULL DEFAULT FALSE,
+  auto_update   BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at    TIMESTAMPTZ NOT NULL,
+  updated_at    TIMESTAMPTZ NOT NULL,
+  CONSTRAINT roles_auto_update_builtin CHECK (builtin OR NOT auto_update)
+);
+
 CREATE TABLE policies (
   id                UUID PRIMARY KEY,
   name              TEXT NOT NULL UNIQUE,
   enabled           BOOLEAN NOT NULL DEFAULT TRUE,
+  -- The groups the policy applies to; '{*}' applies it to every
+  -- user.
   groups            TEXT[] NOT NULL DEFAULT '{}',
-  -- Grant every filesystem (current and future) instead of the
-  -- ones listed in policy_filesystems below; the list is kept so
-  -- turning the toggle back off restores it.
+  -- The capabilities granted besides the roles', by `area:verb`
+  -- name. Each applies to the scope of its kind below.
+  capabilities      TEXT[] NOT NULL DEFAULT '{}',
+  -- Every filesystem (current and future) instead of the ones listed
+  -- in policy_filesystems below, which is empty then: the api writes
+  -- it as `filesystems = ["*"]`.
   all_filesystems   BOOLEAN NOT NULL DEFAULT FALSE,
-  -- Let the groups create / update / delete nodes on the granted
-  -- filesystems (policy_filesystems below, or all_filesystems).
-  -- Otherwise the filesystems are read only.
-  filesystem_write  BOOLEAN NOT NULL DEFAULT FALSE,
   -- Likewise for environments, over policy_environments.
   all_environments  BOOLEAN NOT NULL DEFAULT FALSE,
-  -- Let the groups create / update / delete secrets in the granted
-  -- environments (policy_environments below, or all_environments).
-  -- Otherwise the groups can read the secrets, values included
-  -- (secret reads, env file exports, Vault API reads,
-  -- interpolation), but not change them.
-  secret_write      BOOLEAN NOT NULL DEFAULT FALSE,
-  -- Likewise for encryption keys, over policy_encryption_keys
-  -- below: the groups may use the granted keys through the WrapKey
-  -- / UnwrapKey api (a key serves it while it holds is_kms).
+  -- Likewise for encryption keys, over policy_encryption_keys.
   all_encryption_keys BOOLEAN NOT NULL DEFAULT FALSE,
+  -- Likewise for providers, over policy_providers.
+  all_providers     BOOLEAN NOT NULL DEFAULT FALSE,
+  -- The groups the device, onboarding key and user capabilities
+  -- apply within (a principal whose groups all fall within them);
+  -- '{*}' for every group.
+  managed_groups    TEXT[] NOT NULL DEFAULT '{}',
   created_at        TIMESTAMPTZ NOT NULL,
   updated_at        TIMESTAMPTZ NOT NULL
 );
@@ -1407,9 +1425,18 @@ CREATE INDEX policies_groups
   ON policies USING GIN (groups);
 
 CREATE TABLE policy_filesystems (
-  policy_id      UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
-  filesystem_id  UUID NOT NULL REFERENCES filesystems(id) ON DELETE CASCADE,
-  PRIMARY KEY (policy_id, filesystem_id)
+  policy_id       UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
+  filesystem_id   UUID NOT NULL REFERENCES filesystems(id) ON DELETE CASCADE,
+  -- A path entry (`<id>/<path>`): the path inside the filesystem
+  -- the row covers, '' for the whole filesystem. Held by its text,
+  -- so it need not exist: a node renamed or moved out of it leaves
+  -- the row, one placed at it takes it.
+  path            TEXT NOT NULL DEFAULT '',
+  -- With a path: the `<id>/<path>/*` entry, everything below the
+  -- folder at the path, current and future, archived nodes included,
+  -- never the folder itself. A policy may hold both rows of a path.
+  descendants     BOOLEAN NOT NULL DEFAULT FALSE,
+  PRIMARY KEY (policy_id, filesystem_id, path, descendants)
 );
 
 -- The primary key only serves policy-first lookups: the cascade on
@@ -1417,24 +1444,28 @@ CREATE TABLE policy_filesystems (
 CREATE INDEX policy_filesystems_filesystem
   ON policy_filesystems (filesystem_id);
 
--- Secret environments the groups may read secrets in (values
--- included) and, with secret_write, manage secrets in. A grant also
--- covers what the environment inherits from its ancestors, never
--- its descendants. Referencing by id, a renamed or moved
--- environment keeps every policy granting it.
+-- The environments a policy's environment scoped capabilities apply
+-- to. A row covers the environment, and what it inherits from its
+-- ancestors. A `descendants` row (the `<id>/*` entry) covers every
+-- environment below it instead, at any depth, current and future,
+-- archived ones included, but not the environment itself: a policy
+-- may hold both rows of one environment. Referencing by id, a
+-- renamed or moved environment keeps every policy granting it, and
+-- a subtree its anchor.
 CREATE TABLE policy_environments (
   policy_id       UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
   environment_id  UUID NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
-  PRIMARY KEY (policy_id, environment_id)
+  descendants     BOOLEAN NOT NULL DEFAULT FALSE,
+  PRIMARY KEY (policy_id, environment_id, descendants)
 );
 
 -- Likewise, for the cascade on an environment delete.
 CREATE INDEX policy_environments_environment
   ON policy_environments (environment_id);
 
--- Encryption keys the groups may use through the WrapKey /
--- UnwrapKey api (Cicada as a KMS). The grant is only ever used
--- while the key holds is_kms; it outlives the archive (a purge
+-- The encryption keys a policy's key scoped capabilities apply to
+-- (`encryption_key:wrap`: the WrapKey / UnwrapKey api, used only
+-- while the key holds is_kms). It outlives the archive (a purge
 -- drops it) like the other grants.
 CREATE TABLE policy_encryption_keys (
   policy_id          UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
@@ -1445,6 +1476,32 @@ CREATE TABLE policy_encryption_keys (
 -- Likewise, for the cascade on an encryption key delete.
 CREATE INDEX policy_encryption_keys_encryption_key
   ON policy_encryption_keys (encryption_key_id);
+
+-- The providers a policy's provider scoped capabilities apply to.
+CREATE TABLE policy_providers (
+  policy_id    UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
+  provider_id  UUID NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  PRIMARY KEY (policy_id, provider_id)
+);
+
+-- Likewise, for the cascade on a provider delete.
+CREATE INDEX policy_providers_provider
+  ON policy_providers (provider_id);
+
+-- The roles a policy grants, in the order the write gave them
+-- (`position`), which the policy reads back. Expanded into their
+-- capabilities at evaluation time, so a role edit reaches every
+-- policy granting it. A role a policy grants cannot be deleted.
+CREATE TABLE policy_roles (
+  policy_id  UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
+  role_id    UUID NOT NULL REFERENCES roles(id) ON DELETE RESTRICT,
+  position   INT NOT NULL,
+  PRIMARY KEY (policy_id, role_id)
+);
+
+-- The policies granting a role: its in-use check and its edit's
+-- subset rule look up by role.
+CREATE INDEX policy_roles_role ON policy_roles (role_id);
 
 -- Secret mappings: the resolution config on top of a provider
 -- (the remote config, mode + path + field) serving one
@@ -1491,7 +1548,7 @@ CREATE INDEX secret_mappings_provider
 CREATE INDEX secret_mappings_name_trgm
   ON secret_mappings USING GIN (name gin_trgm_ops);
 
--- The Mogh supporter key (mogh_supporter), set by a super admin over
+-- The Mogh supporter key (mogh_supporter), set by an admin over
 -- the supporter api: it is no config setting. Only one row.
 -- The key holds its instance private key: an app secret, in an
 -- envelope under the app key like users' TOTP secrets, and moved
@@ -1511,7 +1568,7 @@ CREATE TABLE supporter_key (
 -- The branding of an organization's supporter key: its icon, the
 -- icon's size, whether the icon stands alone, without the name, and
 -- whether icon and name take the place of the CICADA home button.
--- Set by a super admin over the supporter api, and read by every
+-- Set by an admin over the supporter api, and read by every
 -- user's browser. Only one row.
 -- Nothing in it is secret, so it is kept as it is (an uploaded icon
 -- is in it as a data url, up to about 350 KB). It outlives the key:
@@ -1571,8 +1628,8 @@ CREATE TABLE logs (
   target_type  TEXT CHECK (target_type IN ('Filesystem', 'Node',
     'Secret', 'Environment', 'Provider', 'SecretMapping',
     'LoginProvider', 'TrustedIssuer', 'EncryptionKey', 'Checkpoint',
-    'Policy', 'User', 'Device', 'OnboardingKey', 'RecoveryKey',
-    'ApiKey', 'ApiToken', 'SigningKey')),
+    'Policy', 'Role', 'User', 'Device', 'OnboardingKey',
+    'RecoveryKey', 'ApiKey', 'ApiToken', 'SigningKey')),
   target_id    UUID,
   target_name  TEXT,
   -- Node targeted rows carry their owning filesystem, so the

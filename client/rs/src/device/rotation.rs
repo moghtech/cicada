@@ -646,7 +646,7 @@ fn retire(
     .collect::<Vec<_>>();
   if !others.is_empty() {
     warn!(
-      "Also retired {} other public key(s) of this device | {} | registered by an admin staging a replacement, a lost candidate of an earlier rotation, or someone else holding a device key (AddDevicePublicKey in the audit log)",
+      "Also retired {} other public key(s) of this device | {} | registered by a user staging a replacement, a lost candidate of an earlier rotation, or someone else holding a device key (AddDevicePublicKey in the audit log)",
       others.len(),
       others.join(", ")
     );

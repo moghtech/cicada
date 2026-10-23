@@ -58,7 +58,6 @@ type loginProviderRecordModel struct {
 	AdditionalScopes             types.Set    `tfsdk:"additional_scopes"`
 	GroupsClaim                  types.String `tfsdk:"groups_claim"`
 	AllowedGroups                types.Set    `tfsdk:"allowed_groups"`
-	AdminGroups                  types.Set    `tfsdk:"admin_groups"`
 	TokenExchangeEnabled         types.Bool   `tfsdk:"token_exchange_enabled"`
 	TokenExchangeAudiences       types.Set    `tfsdk:"token_exchange_audiences"`
 	TokenExchangeMaxTokenAgeSecs types.Int64  `tfsdk:"token_exchange_max_token_age_secs"`
@@ -97,7 +96,7 @@ var loginProviderClientSecretWo, loginProviderClientSecretWoVersion = writeOnlyT
 func (m *loginProviderRecordModel) fromApi(ctx context.Context, p *client.LoginProvider, diags *diag.Diagnostics) {
 	if p.Config == nil {
 		diags.AddError("Login provider configuration withheld",
-			"The API only hands a provider's configuration to super admins: use a super-admin key.")
+			"The API only hands a provider's configuration to admins: use an admin's api key or signing key.")
 		return
 	}
 	params := p.Config.Params
@@ -117,7 +116,6 @@ func (m *loginProviderRecordModel) fromApi(ctx context.Context, p *client.LoginP
 	m.AdditionalScopes = stringSetValue(ctx, params.AdditionalScopes, diags)
 	m.GroupsClaim = types.StringValue(params.GroupsClaim)
 	m.AllowedGroups = stringSetValue(ctx, params.AllowedGroups, diags)
-	m.AdminGroups = stringSetValue(ctx, params.AdminGroups, diags)
 	m.TokenExchangeEnabled = types.BoolValue(p.TokenExchange.Enabled)
 	m.TokenExchangeAudiences = stringSetValue(ctx, p.TokenExchange.Audiences, diags)
 	m.TokenExchangeMaxTokenAgeSecs = types.Int64Value(p.TokenExchange.MaxTokenAgeSecs)
@@ -136,9 +134,11 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 		MarkdownDescription: "An external login provider users log in with: an OIDC provider, or a GitHub " +
 			"or Google OAuth app, stored on the Cicada database next to the ones from the Core config " +
 			"(which are read only and have no resource).\n\n" +
-			"Managing login providers needs a **super-admin** api key or signing key (403 otherwise; " +
-			"the auth api's own requests, which take a key for these alone): a provider can sign users up and, " +
-			"through `admin_groups`, make them admins. The provider's urls name it by " +
+			"Managing login providers needs an **admin** api key or signing key (403 otherwise; " +
+			"the auth api's own requests, which take a key for these alone): a provider can sign users up. " +
+			"Cicada makes no user an admin through a login: an `Oidc` provider maps the groups its tokens " +
+			"carry (`groups_claim`) onto the user's groups, which grant access through the policies naming " +
+			"them, and `allowed_groups` limits who logs in. The provider's urls name it by " +
 			"`slug`, derived from the name unless set; `redirect_uri` is the callback URI to register at " +
 			"the provider. The client secret is stored encrypted under the app key (see " +
 			"`cicada_encryption_key`'s `app`; never a fallback key, so a secret is refused with 409 until " +
@@ -269,23 +269,14 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 			"groups_claim": schema.StringAttribute{
 				MarkdownDescription: "`Oidc` kind: the claim holding the user's groups, mapped onto the " +
 					"user's groups on every login. Nested claims use a dotted path " +
-					"(`realm_access.roles`). Defaults to `groups` when `allowed_groups` or " +
-					"`admin_groups` are set.",
+					"(`realm_access.roles`). Defaults to `groups` when `allowed_groups` is set.",
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
 			},
 			"allowed_groups": schema.SetAttribute{
-				MarkdownDescription: "`Oidc` kind: only members of one of these groups (or an admin group) " +
-					"can log in. Empty allows everyone.",
-				ElementType: types.StringType,
-				Optional:    true,
-				Computed:    true,
-				Default:     setdefault.StaticValue(emptyStringSet()),
-			},
-			"admin_groups": schema.SetAttribute{
-				MarkdownDescription: "`Oidc` kind: members of these groups are Cicada admins for as long as " +
-					"they are members.",
+				MarkdownDescription: "`Oidc` kind: only members of one of these groups can log in. Empty " +
+					"allows everyone.",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -391,7 +382,7 @@ func validateLoginProvider(m *loginProviderModel, diags *diag.Diagnostics) {
 		m.UseFullEmail.ValueBool() || m.AutoRedirect.ValueBool() ||
 		!m.GroupsClaim.IsNull() && !m.GroupsClaim.IsUnknown() && m.GroupsClaim.ValueString() != "" ||
 		knownNonEmptySet(m.AdditionalAudiences) || knownNonEmptySet(m.AdditionalScopes) ||
-		knownNonEmptySet(m.AllowedGroups) || knownNonEmptySet(m.AdminGroups)
+		knownNonEmptySet(m.AllowedGroups)
 	switch m.Kind.ValueString() {
 	case "Oidc":
 		if !m.ProviderUrl.IsUnknown() && (m.ProviderUrl.IsNull() || m.ProviderUrl.ValueString() == "") {
@@ -402,7 +393,7 @@ func validateLoginProvider(m *loginProviderModel, diags *diag.Diagnostics) {
 		if oidcOnly {
 			diags.AddAttributeError(path.Root("kind"), "Config is only valid for Oidc login providers",
 				"`provider_url`, `redirect_host`, `use_full_email`, `auto_redirect`, `additional_audiences`, "+
-					"`additional_scopes`, `groups_claim`, `allowed_groups` and `admin_groups` only apply to `Oidc` providers.")
+					"`additional_scopes`, `groups_claim` and `allowed_groups` only apply to `Oidc` providers.")
 		}
 		// `enabled` defaults to true, and the raw config ValidateConfig
 		// sees holds an omitted attribute as null, not the default.
@@ -434,7 +425,10 @@ func (r *loginProviderResource) ValidateConfig(ctx context.Context, req resource
 // providerBody is the auth api's provider request body (create and
 // update share it): the kind's parameters, the OIDC ones only for
 // `Oidc`. `secret` is the client secret to send: the planned one,
-// or empty to keep the stored one.
+// or empty to keep the stored one. The OIDC `admin_groups` always
+// goes out empty: the request replaces the whole configuration, and
+// Cicada assigns no admin from a login (it refuses a provider setting
+// them, 400).
 func providerBody(ctx context.Context, m *loginProviderModel, secret string, diags *diag.Diagnostics) map[string]any {
 	params := map[string]any{
 		"enabled":       m.Enabled.ValueBool(),
@@ -450,7 +444,7 @@ func providerBody(ctx context.Context, m *loginProviderModel, secret string, dia
 		params["additional_scopes"] = stringSetToSlice(ctx, m.AdditionalScopes, diags)
 		params["groups_claim"] = m.GroupsClaim.ValueString()
 		params["allowed_groups"] = stringSetToSlice(ctx, m.AllowedGroups, diags)
-		params["admin_groups"] = stringSetToSlice(ctx, m.AdminGroups, diags)
+		params["admin_groups"] = []string{}
 	}
 	slug := ""
 	if !m.Slug.IsNull() && !m.Slug.IsUnknown() {

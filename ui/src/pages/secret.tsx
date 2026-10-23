@@ -1,11 +1,7 @@
-import {
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useUser,
-  useWrite,
-} from "@/lib/hooks";
-import { Button, Group, Text } from "@mantine/core";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { has } from "@/lib/capabilities";
+import { Types } from "cicada_client";
+import { Button, Center, Group, Loader, Text } from "@mantine/core";
 import { useNavigate, useParams } from "react-router-dom";
 import { History } from "lucide-react";
 import { useState } from "react";
@@ -44,25 +40,54 @@ function SecretPage() {
   const inv = useInvalidate();
   const nav = useNavigate();
 
-  const { data: secret, isPending } = useRead("GetSecret", {
+  // The secret's metadata (`secret:list`): the value is a read of
+  // its own, below.
+  const { data: secret, isPending } = useRead("GetSecretInfo", {
     id: _secret,
   });
 
   useSetTitle(secret ? secret.name + " | Secret" : undefined);
 
-  // Without write access on the environment, the page is view only.
-  const environment = useRead(
+  // The capabilities the client holds on the environment decide what
+  // the page offers: the value takes `secret:update`, the name
+  // `secret:rename`, a move to another environment `secret:move`.
+  // Without any of them it is view only.
+  const { data: environment, isPending: environmentPending } = useRead(
     "GetEnvironment",
     { environment: secret?.environment! },
     { enabled: !!secret?.environment },
-  ).data;
-  const write = environment?.write ?? false;
+  );
+  // Write does not imply read: a client may set a value it cannot
+  // see. The value is read only with `secret:read`.
+  const canRead = has(environment, "secret:read");
+  const { data: value, isPending: valuePending } = useRead(
+    "GetSecret",
+    { id: _secret },
+    { enabled: canRead },
+  );
+  // The value's place waits for the environment's capabilities, and
+  // a reader's for the value: a writer's draft never starts from an
+  // empty editor in place of the value.
+  const valueLoading =
+    !!secret && (environmentPending || (canRead && valuePending));
   // An archived secret takes no edits (Core answers them 400) until
   // it is restored: view only, offering the restore.
   const archived = !!secret?.archived;
-  const editable = write && !archived;
-  // Deleting an archived secret is permanent, which takes an admin.
-  const isAdmin = useUser().data?.admin ?? false;
+  const editable = has(environment, "secret:update") && !archived;
+  const renamable = has(environment, "secret:rename") && !archived;
+  // A move hands the value to the other environment's readers: Core
+  // takes `secret:read` here too (and `secret:create` there).
+  const movable =
+    has(environment, "secret:move") &&
+    has(environment, "secret:read") &&
+    !archived;
+  // Deleting an active secret archives it; deleting an archived one
+  // is for good, which takes `secret:purge`.
+  const canDelete = has(
+    environment,
+    archived ? "secret:purge" : "secret:delete",
+  );
+  const canRestore = has(environment, "secret:restore");
 
   // The value draft lives only in memory: secret material never
   // sits in localStorage (see create/encryption-key.tsx). Gated on
@@ -75,18 +100,30 @@ function SecretPage() {
   const setEdit = ({ data }: { data: string | undefined }) =>
     secret && setDraft({ id: secret.id, data });
 
-  const missingKey = useRead("ListEncryptionKeys", { limit: 0 }).data?.find(
-    (key) =>
-      !!secret &&
-      typeof secret.data !== "string" &&
-      key.id === secret.encryption_key,
+  // The secret's key, and whether it is loaded: a reader learns it
+  // from the value read (no data while the key awaits
+  // initialization), anyone else from the key listing.
+  const encryptionKey = useRead("ListEncryptionKeys", { limit: 0 }).data?.find(
+    (key) => !!secret && key.id === secret.encryption_key,
   );
+  const keyLoaded = canRead
+    ? typeof value?.data === "string"
+    : encryptionKey?.initialized === true;
+  const keyMissing = canRead
+    ? !!value && typeof value.data !== "string"
+    : encryptionKey?.initialized === false;
 
   const [newEnvironment, setNewEnvironment] = useState<string>();
 
   const { mutateAsync: updateSecretData } = useWrite("UpdateSecretData", {
     onSuccess: () => {
-      inv(["FindSecret"], ["GetSecret"], ["ListCheckpoints"]);
+      // A save moves the secret onto the environment's key.
+      inv(
+        ["FindSecret"],
+        ["GetSecretInfo"],
+        ["GetSecret"],
+        ["ListCheckpoints"],
+      );
       notifications.show({
         message: "Saved changes to secret.",
         color: "green",
@@ -97,7 +134,7 @@ function SecretPage() {
 
   const { mutateAsync: updateSecret } = useWrite("UpdateSecret", {
     onSuccess: () => {
-      inv(["ListSecrets"], ["GetSecret"]);
+      inv(["ListSecrets"], ["GetSecretInfo"], ["GetSecret"]);
       notifications.show({
         message: "Saved changes to secret.",
         color: "green",
@@ -111,7 +148,7 @@ function SecretPage() {
     "RotateSecretEnvelopeKey",
     {
       onSuccess: () => {
-        inv(["GetSecret"], ["FindSecret"], ["ListSecrets"]);
+        inv(["GetSecretInfo"], ["GetSecret"], ["FindSecret"], ["ListSecrets"]);
         notifications.show({
           message: "Rotated the secret's envelope.",
           color: "green",
@@ -125,7 +162,7 @@ function SecretPage() {
     {
       onSuccess: () => {
         notifications.show({ message: "Restored secret.", color: "green" });
-        inv(["GetSecret"], ["ListSecrets"], ["ListArchive"]);
+        inv(["GetSecretInfo"], ["GetSecret"], ["ListSecrets"], ["ListArchive"]);
       },
     },
   );
@@ -176,17 +213,16 @@ function SecretPage() {
               />
             }
             icon={ICONS.Secret}
-            intent={missingKey || archived ? "Critical" : "Good"}
+            intent={keyMissing || archived ? "Critical" : "Good"}
             onRename={
-              editable
+              renamable
                 ? checkedRename(validateSecretName, (name) =>
                     updateSecret({ id: secret.id, name }),
                   )
                 : undefined
             }
             action={
-              write &&
-              (!archived || isAdmin) && (
+              canDelete && (
                 <ConfirmDelete
                   entityType="Secret"
                   name={secret?.name ?? "Unknown"}
@@ -205,39 +241,59 @@ function SecretPage() {
             }
           />
 
-          {editable ? (
+          {editable || movable ? (
             <Group>
-              <Button
-                leftSection={<History size="1rem" />}
-                disabled={data === undefined}
-                onClick={() => setEdit({ data: undefined })}
-              >
-                Reset
-              </Button>
-              <ConfirmCheckpointSave
-                name={secret.name}
-                original={secret.data}
-                data={data}
-                onSave={(save) => updateSecretData({ id: secret.id, ...save })}
-              />
-              <ResourceSelector
-                type="Environment"
-                selected={newEnvironment ?? secret.environment}
-                onSelect={setNewEnvironment}
-                targetProps={{ w: { base: "100%", xs: 250 } }}
-              />
-              <Button
-                onClick={() =>
-                  updateSecret({ id: secret.id, environment: newEnvironment })
-                }
-                disabled={
-                  !newEnvironment || newEnvironment === secret.environment
-                }
-              >
-                Move Secret
-              </Button>
+              {editable && (
+                <>
+                  <Button
+                    leftSection={<History size="1rem" />}
+                    disabled={data === undefined}
+                    onClick={() => setEdit({ data: undefined })}
+                  >
+                    Reset
+                  </Button>
+                  <ConfirmCheckpointSave
+                    name={secret.name}
+                    // The diff shows the value only to a reader.
+                    original={value?.data}
+                    data={data}
+                    onSave={(save) =>
+                      updateSecretData({ id: secret.id, ...save })
+                    }
+                  />
+                </>
+              )}
+              {movable && (
+                <>
+                  <ResourceSelector
+                    type="Environment"
+                    selected={newEnvironment ?? secret.environment}
+                    onSelect={setNewEnvironment}
+                    // A move creates the secret in the target
+                    // environment.
+                    filter={(option) =>
+                      option.id === secret.environment ||
+                      has(option as Types.EnvironmentRecord, "secret:create")
+                    }
+                    targetProps={{ w: { base: "100%", xs: 250 } }}
+                  />
+                  <Button
+                    onClick={() =>
+                      updateSecret({
+                        id: secret.id,
+                        environment: newEnvironment,
+                      })
+                    }
+                    disabled={
+                      !newEnvironment || newEnvironment === secret.environment
+                    }
+                  >
+                    Move Secret
+                  </Button>
+                </>
+              )}
               {/* Nothing to rotate while the key is not loaded. */}
-              {typeof secret.data === "string" && (
+              {editable && keyLoaded && (
                 <RotateEnvelopeButton
                   target="secret"
                   onRotate={() => rotateEnvelope({ id: secret.id })}
@@ -256,7 +312,7 @@ function SecretPage() {
                   ? "Archived: restore it first to edit it"
                   : "View only"}
               </Text>
-              {archived && write && (
+              {archived && canRestore && (
                 <RestoreButton
                   onClick={() => restoreSecret({ id: secret.id })}
                   loading={restorePending}
@@ -265,23 +321,33 @@ function SecretPage() {
             </Group>
           )}
 
-          {missingKey ? (
+          {keyMissing ? (
             <MissingKeyNotice
-              encryptionKey={missingKey}
+              encryptionKey={encryptionKey}
               onInit={() => inv(["GetSecret", { id: _secret }])}
             />
           ) : (
             <>
-              <MonacoEditor
-                language={languageFromPath(secret.name)}
-                value={
-                  editable ? (data ?? secret.data ?? "") : (secret.data ?? "")
-                }
-                onValueChange={
-                  editable ? (data) => setEdit({ data }) : undefined
-                }
-                readOnly={!editable}
-              />
+              {valueLoading ? (
+                <Center>
+                  <Loader />
+                </Center>
+              ) : canRead || editable ? (
+                <MonacoEditor
+                  language={languageFromPath(secret.name)}
+                  // Write-only (no `secret:read`): a new value replaces
+                  // the hidden one, so the editor starts empty.
+                  value={data ?? value?.data ?? ""}
+                  onValueChange={
+                    editable ? (data) => setEdit({ data }) : undefined
+                  }
+                  readOnly={!editable}
+                />
+              ) : (
+                <Text c="dimmed">
+                  The value stays hidden: reading it takes secret:read.
+                </Text>
+              )}
               <CheckpointTable target={{ type: "Secret", id: secret.id }} />
             </>
           )}

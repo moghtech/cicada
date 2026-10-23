@@ -1,7 +1,7 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { CREDENTIAL_ID_REENTRY_ERROR } from "@/lib/cicada";
 import { ENDPOINT_REENTRY_ERROR } from "@/lib/endpoint-reentry";
-import { HOST_PATH_SUPER_ADMIN } from "@/lib/host-paths";
+import { HOST_PATH_ADMIN } from "@/lib/host-paths";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -11,7 +11,11 @@ import ProviderPage from "./provider";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
-  superAdmin: { value: false },
+  /** Whether the user is an admin (every capability and the
+   * admin-only powers). */
+  admin: { value: true },
+  /** What a non-admin holds (`GetMyAccess`). */
+  grants: [] as { capability: string; all: boolean; ids: string[] }[],
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -31,8 +35,7 @@ vi.mock("cicada_client", async (importOriginal) => {
       write: mocks.write,
       getUser: async () => ({
         id: "admin",
-        admin: true,
-        super_admin: mocks.superAdmin.value,
+        admin: mocks.admin.value,
       }),
     }),
   };
@@ -163,11 +166,31 @@ function serve(
         return archived;
       case "ListProviders":
         return [provider];
+      case "GetMyAccess":
+        return { admin: mocks.admin.value, grants: mocks.grants };
       default:
         throw new Error(`unexpected read ${type}`);
     }
   });
   mocks.write.mockResolvedValue(provider);
+}
+
+/** A non-admin holding each of `capabilities` on the provider. */
+function member(capabilities: string[]) {
+  mocks.admin.value = false;
+  mocks.grants = capabilities.map((capability) => ({
+    capability,
+    all: false,
+    ids: ["p1"],
+  }));
+}
+
+/** A non-admin who may change the provider's connection: what a
+ * policy grants, which leaves out the admin-only powers (paths on the Core
+ * host, the app key's load chain) and the custody of keys living on
+ * the provider. */
+function connector() {
+  member(["provider:read", "provider:update", "provider:connect"]);
 }
 
 function renderProvider() {
@@ -226,7 +249,8 @@ async function toggle(label: string) {
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
-  mocks.superAdmin.value = false;
+  mocks.admin.value = true;
+  mocks.grants = [];
 });
 
 describe("ProviderPage sections", () => {
@@ -366,7 +390,8 @@ describe("ProviderPage endpoint changes", () => {
     expect(within(dialog).getByText("••••••••")).toBeInTheDocument();
   });
 
-  it("tells a plain admin to enter a file credential inline", async () => {
+  it("tells anyone but an admin to enter a file credential inline", async () => {
+    connector();
     serve(FILE_PROVIDER);
     renderProvider();
     fireEvent.change(await endpointInput(), {
@@ -374,7 +399,7 @@ describe("ProviderPage endpoint changes", () => {
     });
     expect(
       await screen.findByText(
-        /read from a file on the Core host, which only a super admin can point the provider at/,
+        /read from a file on the Core host, which only an admin can point the provider at/,
       ),
     ).toBeInTheDocument();
     expect(
@@ -382,8 +407,7 @@ describe("ProviderPage endpoint changes", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("lets a super admin send the credential file path again", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin send the credential file path again", async () => {
     serve(FILE_PROVIDER);
     renderProvider();
     fireEvent.change(await endpointInput(), {
@@ -408,7 +432,6 @@ describe("ProviderPage endpoint changes", () => {
   });
 
   it("names the stored file path new ones leave behind", async () => {
-    mocks.superAdmin.value = true;
     const ovhFiles = {
       ...FILE_PROVIDER,
       kind: OvhKms,
@@ -763,8 +786,7 @@ describe("ProviderPage workload identity", () => {
     expect(screen.queryByText("Signing Key")).not.toBeInTheDocument();
   });
 
-  it("lets a super admin change the token file path", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin change the token file path", async () => {
     serve(IDENTITY);
     renderProvider();
     fireEvent.change(await pathInput(), {
@@ -779,16 +801,17 @@ describe("ProviderPage workload identity", () => {
     );
   });
 
-  it("lets a plain admin only clear it, with a credential", async () => {
+  it("lets anyone else only clear it, with a credential", async () => {
+    connector();
     serve(IDENTITY);
     renderProvider();
     const path = await pathInput();
     fireEvent.change(path, { target: { value: "/run/other-token" } });
-    expect(await screen.findByText(HOST_PATH_SUPER_ADMIN)).toBeInTheDocument();
+    expect(await screen.findByText(HOST_PATH_ADMIN)).toBeInTheDocument();
     await save();
     await waitFor(() =>
       expect(notifications.show).toHaveBeenCalledWith({
-        message: HOST_PATH_SUPER_ADMIN,
+        message: HOST_PATH_ADMIN,
         color: "red",
       }),
     );
@@ -857,7 +880,6 @@ describe("ProviderPage workload identity", () => {
   });
 
   it("asks for the token file path again for a new endpoint", async () => {
-    mocks.superAdmin.value = true;
     serve(IDENTITY);
     renderProvider();
     fireEvent.change(await addressInput(), {
@@ -886,7 +908,8 @@ describe("ProviderPage workload identity", () => {
     );
   });
 
-  it("tells a plain admin the identity file is a super admin's to resend", async () => {
+  it("tells anyone else the identity file is an admin's to resend", async () => {
+    connector();
     serve(IDENTITY);
     renderProvider();
     fireEvent.change(await addressInput(), {
@@ -894,7 +917,7 @@ describe("ProviderPage workload identity", () => {
     });
     expect(
       await screen.findByText(
-        /token file on the Core host is a super admin's to point the provider at/,
+        /token file on the Core host is an admin's to point the provider at/,
       ),
     ).toBeInTheDocument();
     expect(
@@ -902,7 +925,8 @@ describe("ProviderPage workload identity", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("keeps the identity input from a plain admin on a provider without one", async () => {
+  it("keeps the identity input from anyone else on a provider without one", async () => {
+    connector();
     serve(PROVIDER);
     renderProvider();
     await endpointInput();
@@ -913,8 +937,7 @@ describe("ProviderPage workload identity", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("lets a super admin switch a Vault provider to an identity, asking its role", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin switch a Vault provider to an identity, asking its role", async () => {
     serve(PROVIDER);
     renderProvider();
     await endpointInput();
@@ -1037,7 +1060,8 @@ describe("ProviderPage Vault settings", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("is a super admin's while keys live on the provider", async () => {
+  it("takes custody while keys live on the provider", async () => {
+    connector();
     serve(KEY_VAULT, [
       key({
         id: "k1",
@@ -1053,26 +1077,28 @@ describe("ProviderPage Vault settings", () => {
   });
 });
 
-describe("ProviderPage super admin gate", () => {
+describe("ProviderPage admin gate", () => {
   it("locks the connection, credential and bootstrap key of a provider the app key loads through", async () => {
+    connector();
     serve(PROVIDER, [APP_ON_PROVIDER]);
     renderProvider();
     expect(
       await screen.findByText(
-        /^The app key 'app-key' loads through this provider: only a super admin.*Renaming, testing it and its cache \/ poll intervals stay any admin's\.$/,
+        /^The app key 'app-key' loads through this provider: only an admin.*Renaming, testing it and its cache \/ poll intervals stay open to provider:update\.$/,
       ),
     ).toBeInTheDocument();
     expect(screen.getByDisplayValue(ENDPOINT)).toBeDisabled();
     expect(
       screen.getByPlaceholderText("Vault token (or AppRole secret id)"),
     ).toBeDisabled();
-    // The bootstrap key move is a super admin's here too.
+    // The bootstrap key move is an admin's here too.
     expect(
       screen.getByRole("button", { name: "Select bootstrap key" }),
     ).toBeDisabled();
   });
 
-  it("leaves the cache TTL to a plain admin on a provider the app key loads through", async () => {
+  it("leaves the cache TTL to provider:update on a provider the app key loads through", async () => {
+    connector();
     serve(PROVIDER, [APP_ON_PROVIDER]);
     renderProvider();
     await screen.findByText(
@@ -1090,12 +1116,11 @@ describe("ProviderPage super admin gate", () => {
     );
   });
 
-  it("leaves it to a super admin", async () => {
-    mocks.superAdmin.value = true;
+  it("leaves it to an admin", async () => {
     serve(PROVIDER, [APP_ON_PROVIDER]);
     renderProvider();
     await endpointInput();
-    expect(screen.queryByText("Super admin only")).not.toBeInTheDocument();
+    expect(screen.queryByText("Admin only")).not.toBeInTheDocument();
     // The chain is not even walked.
     expect(mocks.read).not.toHaveBeenCalledWith(
       "ListProviders",
@@ -1104,6 +1129,7 @@ describe("ProviderPage super admin gate", () => {
   });
 
   it("walks no chain for a provider serving no keys", async () => {
+    connector();
     serve(GIT);
     renderProvider();
     await input("https://github.test");
@@ -1118,9 +1144,10 @@ describe("ProviderPage super admin gate", () => {
   });
 
   it("keeps a 403 the lists could not foresee in view", async () => {
+    connector();
     serve(PROVIDER);
     const refusal =
-      "Only a super admin can update the connection or credential of a provider the app secrets load through ('holder' loads through it)";
+      "Only an admin can update the connection or credential of a provider the app secrets load through ('holder' loads through it)";
     mocks.write.mockRejectedValue({ status: 403, result: { error: refusal } });
     renderProvider();
     fireEvent.change(
@@ -1128,7 +1155,7 @@ describe("ProviderPage super admin gate", () => {
       { target: { value: "new-token" } },
     );
     await save();
-    expect(await screen.findByText("Super admin only")).toBeInTheDocument();
+    expect(await screen.findByText("Admin only")).toBeInTheDocument();
     expect(screen.getByText(refusal)).toBeInTheDocument();
     // The draft is dropped and the config locked.
     await waitFor(() =>
@@ -1146,11 +1173,12 @@ describe("ProviderPage keys living on the provider", () => {
     kind: Types.EncryptionKeyKind.External,
     provider: PROVIDER.id,
   });
-  const LOCKED = /encryption keys live on this provider/;
+  const LOCKED = /encryption_key:custody on every key living on this provider/;
   const credentialInput = () =>
     screen.getByPlaceholderText("Vault token (or AppRole secret id)");
 
   it("locks the connection and credential of a provider a key lives on", async () => {
+    connector();
     serve(PROVIDER, [ON_PROVIDER]);
     renderProvider();
     expect((await screen.findAllByText(LOCKED)).length).toBeGreaterThan(0);
@@ -1158,7 +1186,7 @@ describe("ProviderPage keys living on the provider", () => {
     expect(credentialInput()).toBeDisabled();
     // Only those fields: renaming, the cache TTL and the bootstrap
     // key move stay open, so the config itself is not locked.
-    expect(screen.queryByText("Super admin only")).not.toBeInTheDocument();
+    expect(screen.queryByText("Admin only")).not.toBeInTheDocument();
     expect(
       screen.getByRole("textbox", { name: "Cache TTL (seconds)" }),
     ).toBeEnabled();
@@ -1168,6 +1196,7 @@ describe("ProviderPage keys living on the provider", () => {
   });
 
   it("counts an archived key living on it", async () => {
+    connector();
     serve(PROVIDER, [], [{ ...ON_PROVIDER, archived: "2026-09-23T11:00:00Z" }]);
     renderProvider();
     expect((await screen.findAllByText(LOCKED)).length).toBeGreaterThan(0);
@@ -1175,6 +1204,7 @@ describe("ProviderPage keys living on the provider", () => {
   });
 
   it("leaves a provider no key lives on open", async () => {
+    connector();
     serve(
       PROVIDER,
       [key({ id: "elsewhere", provider: "p2" })],
@@ -1192,13 +1222,111 @@ describe("ProviderPage keys living on the provider", () => {
     expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
   });
 
-  it("leaves it to a super admin", async () => {
-    mocks.superAdmin.value = true;
+  it("leaves it to a custody holder of every key on it", async () => {
+    member(["provider:read", "provider:update", "provider:connect"]);
+    mocks.grants.push({
+      capability: "encryption_key:custody",
+      all: false,
+      ids: [ON_PROVIDER.id],
+    });
+    serve(PROVIDER, [ON_PROVIDER]);
+    renderProvider();
+    await endpointInput();
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(credentialInput()).toBeEnabled();
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+  });
+
+  it("leaves it to an admin, who holds custody", async () => {
     serve(PROVIDER, [ON_PROVIDER]);
     renderProvider();
     await endpointInput();
     expect(credentialInput()).toBeEnabled();
     expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+  });
+});
+
+describe("ProviderPage capabilities", () => {
+  const trash = () => document.querySelector("[class*='lucide-trash']");
+  /** Renders the provider once the client's access is in. */
+  async function renderMember() {
+    renderProvider();
+    await screen.findAllByText("provider-one", { exact: false });
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+  }
+
+  /** `provider:update` covers the name and the cache, the connection
+   * takes `provider:connect`. */
+  it("edits the name and cache, not the connection, without provider:connect", async () => {
+    member(["provider:read", "provider:update"]);
+    serve(PROVIDER, []);
+    await renderMember();
+    expect(await screen.findByTitle("Rename")).toBeInTheDocument();
+    const ttl = screen.getByRole("textbox", { name: "Cache TTL (seconds)" });
+    await waitFor(() => expect(ttl).toBeEnabled());
+    expect(screen.getByDisplayValue(ENDPOINT)).toBeDisabled();
+    expect(
+      screen.getByPlaceholderText("Vault token (or AppRole secret id)"),
+    ).toBeDisabled();
+    expect(
+      screen.getAllByText(/takes provider:connect\./).length,
+    ).toBeGreaterThan(0);
+    // The bootstrap key is the update's.
+    expect(
+      screen.getByRole("button", { name: "Select bootstrap key" }),
+    ).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Test Provider" }),
+    ).toBeInTheDocument();
+    expect(trash()).toBeNull();
+
+    fireEvent.change(ttl, { target: { value: "30" } });
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateProvider", {
+        id: "p1",
+        cache_ttl_secs: 30,
+      }),
+    );
+  });
+
+  it("edits the connection, not the cache, with provider:connect alone", async () => {
+    member(["provider:read", "provider:connect"]);
+    serve(PROVIDER, []);
+    await renderMember();
+    await endpointInput();
+    expect(
+      screen.getByRole("textbox", { name: "Cache TTL (seconds)" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Select bootstrap key" }),
+    ).toBeDisabled();
+    expect(screen.queryByTitle("Rename")).toBeNull();
+    // Testing is the update's.
+    expect(screen.queryByRole("button", { name: "Test Provider" })).toBeNull();
+  });
+
+  it("offers the delete with provider:delete", async () => {
+    member(["provider:read", "provider:delete"]);
+    serve(PROVIDER, []);
+    await renderMember();
+    await waitFor(() => expect(trash()).not.toBeNull());
+    expect(screen.queryByTitle("Rename")).toBeNull();
+  });
+
+  /** Anyone else reads the redacted record: no config, no credential
+   * details. */
+  it("shows no config without provider:read, update or connect", async () => {
+    member(["provider:list"]);
+    serve(PROVIDER, []);
+    await renderMember();
+    expect(screen.queryByText("Config")).toBeNull();
+    expect(screen.queryByText("Encrypted on database")).toBeNull();
+    expect(trash()).toBeNull();
   });
 });
 

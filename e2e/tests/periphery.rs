@@ -7,7 +7,8 @@
 //! an interval, the shutdown clearing the mounts, and the refill on
 //! the next start running no hook. Ported from the scratchpad recipes
 //! (memory "Periphery testing", "Periphery hooks", "Secret dir
-//! mounts").
+//! mounts"). Plus a device granted one folder of a filesystem by a
+//! path entry, mounting the whole filesystem and the folder itself.
 
 // An integration test links every dependency of the crate.
 #![allow(unused_crate_dependencies)]
@@ -37,6 +38,8 @@ const DEVICE: &str = "host-e2e";
 /// Where the tmpfs mount goes: mounting a tmpfs takes root, a
 /// mountpoint already on one does not.
 const SHM: &str = "/dev/shm/cicada-e2e-periphery";
+/// The tmpfs mounts of the path grant test, under one directory.
+const SHM_PATHS: &str = "/dev/shm/cicada-e2e-periphery-paths";
 
 /// A webhook target on a port of its own: answers 204 and keeps the
 /// request lines it saw.
@@ -104,6 +107,10 @@ fn env_file(path: &Path) -> BTreeMap<String, String> {
 /// read-only mount's folders `0500`, which `remove_dir_all` cannot
 /// unlink in.
 fn remove_shm() {
+  remove_tmpfs_dir(Path::new(SHM));
+}
+
+fn remove_tmpfs_dir(dir: &Path) {
   fn open_up(path: &Path) {
     let Ok(entries) = std::fs::read_dir(path) else {
       return;
@@ -118,8 +125,8 @@ fn remove_shm() {
       }
     }
   }
-  open_up(Path::new(SHM));
-  let _ = std::fs::remove_dir_all(SHM);
+  open_up(dir);
+  let _ = std::fs::remove_dir_all(dir);
 }
 
 fn read(path: &Path) -> String {
@@ -233,8 +240,8 @@ fn mounts_hooks_and_rotation() {
   core
     .write_raw(
       "CreatePolicy",
-      json!({ "name": "host", "enabled": true, "groups": ["host"], "filesystems": [fs["id"]], "all_filesystems": false,
-              "environments": [prod["id"]], "all_environments": false, "filesystem_write": false, "secret_write": false }),
+      json!({ "name": "host", "enabled": true, "groups": ["host"], "filesystems": [fs["id"]], "roles": ["reader"],
+              "environments": [prod["id"]] }),
     )
     .unwrap();
   let onboarding_key = core
@@ -529,6 +536,182 @@ fn mounts_hooks_and_rotation() {
   checks.finish();
 }
 
+/// A device granted one folder of a filesystem, as the docs describe
+/// it under Path entries: `file:read` on `"<fs id>/certs/*"` through
+/// a policy. A whole-filesystem mount shows the way down to the
+/// folder and the folder's files, nothing of a sibling folder or a
+/// root file; a `remote=certs` mount delivers the folder directly.
+/// A file added below the folder later lands on both, a file added
+/// to the sibling folder on neither.
+#[test]
+#[ignore]
+fn path_grant_mounts() {
+  skip_unless_enabled!();
+  let mut checks = Checks::default();
+  let core =
+    Core::start(CoreOptions::new("periphery_paths", 9343)).unwrap();
+
+  // ==== the filesystem: certs/ and creds/ side by side ====
+  let fs = core
+    .write_raw(
+      "CreateFilesystem",
+      json!({ "name": "tls", "checkpointing": null, "interpolation": null, "encryption_key": null,
+              "provider": null, "repo": null, "git_ref": null, "subpath": null, "source_environments": null }),
+    )
+    .unwrap();
+  let folder = |name: &str| -> u64 {
+    core
+      .write_raw(
+        "CreateNode",
+        json!({ "filesystem": fs["id"], "parent": 1, "name": name, "perm": null, "kind": "Folder",
+                "checkpointing": null, "interpolation": null, "data": null, "checkpoint": null,
+                "checkpoint_name": null, "checkpoint_description": null, "interpolated": false, "environments": [] }),
+      )
+      .unwrap()["inode"]
+      .as_u64()
+      .unwrap()
+  };
+  let file = |parent: u64, name: &str, data: &str| {
+    core
+      .write_raw(
+        "CreateNode",
+        json!({ "filesystem": fs["id"], "parent": parent, "name": name, "perm": null, "kind": "File",
+                "checkpointing": null, "interpolation": null, "data": data, "checkpoint": null,
+                "checkpoint_name": null, "checkpoint_description": null, "interpolated": false, "environments": [] }),
+      )
+      .unwrap();
+  };
+  let certs = folder("certs");
+  let creds = folder("creds");
+  file(certs, "ca.pem", "ca\n");
+  file(certs, "server.pem", "server\n");
+  file(creds, "token", "secret\n");
+  file(1, "readme.txt", "readme\n");
+
+  // ==== the grant: file:read below certs, nothing else ====
+  let fs_id = fs["id"].as_str().unwrap();
+  core
+    .write_raw(
+      "CreatePolicy",
+      json!({ "name": "certs-readers", "enabled": true, "groups": ["certs-readers"],
+              "capabilities": ["file:read"], "filesystems": [format!("{fs_id}/certs/*")] }),
+    )
+    .unwrap();
+  let onboarding_key = core
+    .write_raw(
+      "CreateOnboardingKey",
+      json!({ "name": "certs-readers", "private_key": null, "enabled": true, "expires": 0,
+              "device_key_max_age_secs": 0, "groups": ["certs-readers"], "cidr_whitelist": null }),
+    )
+    .unwrap()["private_key"]
+    .as_str()
+    .unwrap()
+    .to_string();
+
+  // ==== the mounts: the whole filesystem, and certs/ directly ====
+  let whole = PathBuf::from(SHM_PATHS).join("whole");
+  let direct = PathBuf::from(SHM_PATHS).join("certs");
+  remove_tmpfs_dir(Path::new(SHM_PATHS));
+  std::fs::create_dir_all(SHM_PATHS).unwrap();
+  let periphery = Periphery::start(PeripheryOptions {
+    name: "certs-device".to_string(),
+    scratch: core.scratch.clone(),
+    core_address: core.address.clone(),
+    config: format!(
+      "onboarding_key = {onboarding_key:?}\ndefault_sync_interval = \"60s\"\n\
+       filesystems = [\"tls|kind=tmpfs|mount={}\", \"tls|kind=tmpfs|remote=certs|mount={}\"]\n",
+      whole.display(),
+      direct.display()
+    ),
+    env: Vec::new(),
+  })
+  .unwrap();
+  checks.check(
+    "periphery reports ready with a folder grant alone",
+    periphery.wait_ready(60 * SECS),
+    || tail(periphery.log()),
+  );
+  checks.check(
+    "the whole-filesystem mount holds the way down and the folder's files",
+    read(&whole.join("certs/ca.pem")) == "ca\n"
+      && read(&whole.join("certs/server.pem")) == "server\n",
+    || format!("{:?}", periphery.mounted_files()),
+  );
+  checks.check(
+    "and nothing of the sibling folder or the root file",
+    !whole.join("creds").exists()
+      && !whole.join("readme.txt").exists(),
+    || {
+      format!(
+        "{:?}",
+        std::fs::read_dir(&whole).map(|entries| {
+          entries
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>()
+        })
+      )
+    },
+  );
+  checks.check(
+    "the remote=certs mount delivers the folder directly",
+    read(&direct.join("ca.pem")) == "ca\n"
+      && read(&direct.join("server.pem")) == "server\n"
+      && !direct.join("certs").exists(),
+    || {
+      format!(
+        "{:?}",
+        std::fs::read_dir(&direct).map(|entries| {
+          entries
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>()
+        })
+      )
+    },
+  );
+  let d = device_named(&core, "certs-device");
+  checks.check(
+    "the device is connected with the key's group",
+    d.as_ref().is_some_and(|d| {
+      d["connected"] == true
+        && d["groups"] == json!(["certs-readers"])
+    }),
+    || format!("{d:?}"),
+  );
+
+  // ==== a file added below the folder lands, one beside it does not ====
+  file(certs, "new.pem", "new\n");
+  file(creds, "other", "other\n");
+  let landed = wait::until(15 * SECS, SECS / 4, || {
+    (read(&whole.join("certs/new.pem")) == "new\n"
+      && read(&direct.join("new.pem")) == "new\n")
+      .then_some(())
+  });
+  checks.check(
+    "a file added below the folder reaches both mounts",
+    landed.is_some(),
+    || format!("{:?}", periphery.mounted_files()),
+  );
+  std::thread::sleep(3 * SECS);
+  checks.check(
+    "a file added to the sibling folder reaches neither",
+    !whole.join("creds").exists() && !direct.join("other").exists(),
+    || format!("{:?}", periphery.mounted_files()),
+  );
+  let errors = periphery.error_lines(&[]);
+  checks.check(
+    "no error lines in the periphery log",
+    errors.is_empty(),
+    || errors.join("\n"),
+  );
+  periphery.stop();
+  remove_tmpfs_dir(Path::new(SHM_PATHS));
+
+  drop(core);
+  checks.finish();
+}
+
 /// What a running Periphery goes through, as the docs describe it
 /// under Device connection: Core restarting (a reconnect within
 /// seconds and a full sync picking up what happened meanwhile),
@@ -629,8 +812,8 @@ fn resilience_and_transports() {
   let policy = core
     .write_raw(
       "CreatePolicy",
-      json!({ "name": "host", "enabled": true, "groups": ["host"], "filesystems": [], "all_filesystems": false,
-              "environments": [prod["id"]], "all_environments": false, "filesystem_write": false, "secret_write": false }),
+      json!({ "name": "host", "enabled": true, "groups": ["host"], "filesystems": [], "roles": ["reader"],
+              "environments": [prod["id"]] }),
     )
     .unwrap();
   // The provider's inline credential rests under the default key

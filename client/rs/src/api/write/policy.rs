@@ -5,9 +5,7 @@ use typeshare::typeshare;
 use crate::{
   api::write::CicadaWriteRequest,
   entities::{
-    encryption_key::EncryptionKeyId,
-    environment::EnvironmentId,
-    filesystem::FilesystemId,
+    capability::Capability,
     policy::{PolicyId, PolicyRecord},
   },
 };
@@ -22,13 +20,16 @@ use crate::{
   request_body(content = CreatePolicy),
   responses(
     (status = 200, description = "The created policy", body = CreatePolicyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 400, description = "An unknown role or id, or a capability without its scope", body = mogh_error::Serror),
+    (status = 403, description = "Needs policy:create over the policy's groups, and every grant of the policy", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_policy() {}
 
-/// Create a policy. Admin only.
+/// Create a policy. Needs `policy:create` within the managed groups
+/// over the policy's `groups`: all of them fall within, and a policy
+/// for every user (`["*"]`) or of no group takes `["*"]`.
 /// Response: [CreatePolicyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -43,44 +44,65 @@ pub struct CreatePolicy {
   /// Whether the policy is enabled / active.
   #[serde(default = "default_enabled")]
   pub enabled: bool,
-  /// The groups to which this policy applies. Stored trimmed,
-  /// without empty or repeated groups.
+  /// The groups to which this policy applies, or `["*"]` alone for
+  /// every user. Stored trimmed, without empty or repeated groups.
   pub groups: Option<Vec<String>>,
-  /// Filesystems the groups can access. Duplicate ids are
-  /// ignored.
-  pub filesystems: Option<Vec<FilesystemId>>,
-  /// Grant every filesystem, current and future, bypassing
-  /// `filesystems`.
-  #[serde(default)]
-  pub all_filesystems: bool,
-  /// Secret environments the groups may read secrets in, values
-  /// included (secret reads, env file exports, Vault API reads,
-  /// interpolation into files), and with `secret_write` also
-  /// manage secrets in. A grant also covers what the environment
-  /// inherits from its ancestors, never its descendants.
-  /// Duplicate ids are ignored.
-  pub environments: Option<Vec<EnvironmentId>>,
-  /// Grant every environment, current and future, bypassing
-  /// `environments`.
-  #[serde(default)]
-  pub all_environments: bool,
-  /// Give the groups write access to configured filesystems.
-  /// Otherwise access is read only.
-  #[serde(default)]
-  pub filesystem_write: bool,
-  /// Let the groups create / update / delete secrets in the
-  /// granted environments. Otherwise the groups can read the
-  /// secrets, values included, but not change them.
-  #[serde(default)]
-  pub secret_write: bool,
-  /// Encryption keys the groups may use through the WrapKey /
-  /// UnwrapKey api, while the key holds the `kms` flag. Duplicate
-  /// ids are ignored.
-  pub encryption_keys: Option<Vec<EncryptionKeyId>>,
-  /// Grant every encryption key holding the `kms` flag, current
-  /// and future, bypassing `encryption_keys`.
-  #[serde(default)]
-  pub all_encryption_keys: bool,
+  /// The roles to grant: a built-in role by its name, a custom
+  /// role by its id ([ListRoles]). An unknown role, or a built-in
+  /// role by its id, is a 400. Repeated roles are ignored, and the
+  /// policy reads them back in the order given.
+  ///
+  /// [ListRoles]: crate::api::read::ListRoles
+  pub roles: Option<Vec<String>>,
+  /// The capabilities to grant besides the roles'. Each needs the
+  /// policy to hold a scope of its kind (`secret:*` the
+  /// environments, `file:*` the filesystems, `encryption_key:*` the
+  /// encryption keys, `provider:*` the providers, `device:*` /
+  /// `onboarding_key:*` / `user:*` and the policy writes the managed
+  /// groups; the global capabilities none): a 400 otherwise.
+  /// Repeated capabilities
+  /// are ignored. The caller must hold everything the policy grants
+  /// (403 otherwise).
+  pub capabilities: Option<Vec<Capability>>,
+  /// The environments the environment scoped capabilities apply
+  /// to, or `["*"]` alone for every environment, current and future.
+  /// An id covers that environment, and what it inherits from its
+  /// ancestors. A subtree entry `"<id>/*"`
+  /// ([SUBTREE_SUFFIX](crate::entities::policy::SUBTREE_SUFFIX))
+  /// covers every environment below that one, current and future,
+  /// but not the environment itself: list both to cover both.
+  /// Granting a subtree takes holding the capabilities over it, or
+  /// over a subtree above it (403 otherwise). A malformed entry or
+  /// an unknown id is a 400. Repeated entries are ignored.
+  pub environments: Option<Vec<String>>,
+  /// The filesystems the filesystem scoped capabilities apply to, or
+  /// `["*"]` alone for every filesystem, current and future. A
+  /// filesystem id covers the whole filesystem. A path entry
+  /// `"<id>/<path>"` covers the node at that path, and
+  /// `"<id>/<path>/*"`
+  /// ([SUBTREE_SUFFIX](crate::entities::policy::SUBTREE_SUFFIX))
+  /// everything below the folder at the path, current and future,
+  /// but not the folder itself: list both to cover both. The
+  /// filesystem is held by id and the path by its text, which need
+  /// not exist yet. Granting a path entry takes holding the
+  /// capabilities on the filesystem, on the same entry, or on a
+  /// folder entry above it (403 otherwise). An unknown filesystem id,
+  /// a path on `"*"` or on the filesystem alone (`"<id>/*"`: write
+  /// the id), an empty or invalid component, or a path on another
+  /// scope is a 400. Repeated entries are ignored.
+  pub filesystems: Option<Vec<String>>,
+  /// The encryption keys the key scoped capabilities apply to, by
+  /// id, or `["*"]` alone for every key. An unknown id is a 400.
+  /// Repeated ids are ignored.
+  pub encryption_keys: Option<Vec<String>>,
+  /// The providers the provider scoped capabilities apply to, by
+  /// id, or `["*"]` alone for every provider. An unknown id is a
+  /// 400. Repeated ids are ignored.
+  pub providers: Option<Vec<String>>,
+  /// The groups the device, onboarding key and user capabilities
+  /// apply within, or `["*"]` alone for every group. Stored
+  /// trimmed, without empty or repeated groups.
+  pub managed_groups: Option<Vec<String>>,
 }
 
 fn default_enabled() -> bool {
@@ -101,13 +123,21 @@ pub type CreatePolicyResponse = PolicyRecord;
   request_body(content = UpdatePolicy),
   responses(
     (status = 200, description = "The updated policy", body = UpdatePolicyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 400, description = "An unknown role or id, or a capability without its scope", body = mogh_error::Serror),
+    (status = 403, description = "Needs policy:update over the policy's groups before and after, and every grant the update adds", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_policy() {}
 
-/// Update a policy. Admin only.
+/// Update a policy. Needs `policy:update` within the managed groups
+/// over the policy's `groups`, before and after the update, as
+/// [CreatePolicy] takes it. Every field left out keeps its value,
+/// and every list given replaces the stored one.
+/// The capabilities and scopes are checked together after the
+/// update, as [CreatePolicy] checks them. The caller must hold what
+/// the update adds; adding groups (or enabling the policy) adds
+/// everything it grants.
 /// Response: [UpdatePolicyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -128,43 +158,28 @@ pub struct UpdatePolicy {
   /// [CreatePolicy]'s.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
-  /// Filesystems the groups can access, replacing the list.
-  /// Duplicate ids are ignored.
+  /// The roles to grant, as [CreatePolicy] takes them.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub filesystems: Option<Vec<FilesystemId>>,
-  /// Grant every filesystem, current and future, bypassing
-  /// `filesystems`.
+  pub roles: Option<Vec<String>>,
+  /// The capabilities to grant besides the roles', as
+  /// [CreatePolicy] takes them.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub all_filesystems: Option<bool>,
-  /// Secret environments the groups may read secrets in (values
-  /// included) and, with `secret_write`, manage secrets in,
-  /// replacing the list. A grant also covers what the environment
-  /// inherits from its ancestors, never its descendants.
-  /// Duplicate ids are ignored.
+  pub capabilities: Option<Vec<Capability>>,
+  /// The environments, as [CreatePolicy] takes them.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub environments: Option<Vec<EnvironmentId>>,
-  /// Grant every environment, current and future, bypassing
-  /// `environments`.
+  pub environments: Option<Vec<String>>,
+  /// The filesystems, as [CreatePolicy] takes them.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub all_environments: Option<bool>,
-  /// Give the groups write access to configured filesystems.
-  /// Otherwise access is read only.
+  pub filesystems: Option<Vec<String>>,
+  /// The encryption keys, as [CreatePolicy] takes them.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub filesystem_write: Option<bool>,
-  /// Let the groups create / update / delete secrets in the
-  /// granted environments. Otherwise the groups can read the
-  /// secrets, values included, but not change them.
+  pub encryption_keys: Option<Vec<String>>,
+  /// The providers, as [CreatePolicy] takes them.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub secret_write: Option<bool>,
-  /// Encryption keys the groups may use through the WrapKey /
-  /// UnwrapKey api, while the key holds the `kms` flag, replacing
-  /// the list. Duplicate ids are ignored.
+  pub providers: Option<Vec<String>>,
+  /// The managed groups, as [CreatePolicy] takes them.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub encryption_keys: Option<Vec<EncryptionKeyId>>,
-  /// Grant every encryption key holding the `kms` flag, current
-  /// and future, bypassing `encryption_keys`.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub all_encryption_keys: Option<bool>,
+  pub managed_groups: Option<Vec<String>>,
 }
 
 /// Response for [UpdatePolicy].
@@ -181,14 +196,15 @@ pub type UpdatePolicyResponse = PolicyRecord;
   request_body(content = DeletePolicy),
   responses(
     (status = 200, description = "The deleted policy", body = DeletePolicyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs policy:delete over the policy's groups", body = mogh_error::Serror),
     (status = 404, description = "Policy not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_policy() {}
 
-/// Delete a policy. Admin only.
+/// Delete a policy. Needs `policy:delete` within the managed groups
+/// over the policy's `groups`, as [CreatePolicy] takes it.
 /// Response: [DeletePolicyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -215,13 +231,15 @@ pub type DeletePolicyResponse = PolicyRecord;
   request_body(content = BatchDeletePolicies),
   responses(
     (status = 200, description = "The deleted policies", body = [PolicyRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs policy:delete somewhere", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_policies() {}
 
-/// Batch delete policies. Admin only.
+/// Batch delete policies. Needs `policy:delete` (403 otherwise);
+/// the policies out of its reach are skipped, like those of
+/// [DeletePolicy] would be refused.
 /// Response: [BatchDeletePoliciesResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

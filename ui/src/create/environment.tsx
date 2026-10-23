@@ -1,11 +1,18 @@
 import InlineCode from "@/components/inline-code";
 import ResourceSelector from "@/components/resource-selector";
+import { mayCreateUnder } from "@/lib/environment";
 import { validateEnvironmentName } from "@/lib/names";
-import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import {
+  useImpliedGroupAccess,
+  useInvalidate,
+  useRead,
+  useWrite,
+} from "@/lib/hooks";
 import { Button, Popover, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
+import { Types } from "cicada_client";
 import { Plus } from "lucide-react";
 import { useShiftKeyListener } from "mogh_ui";
 
@@ -14,7 +21,8 @@ export default function CreateEnvironment({
   disableKeyboardShortcut,
 }: {
   /** Lock the new environment under this parent (the environment
-   * page's children section): the selector is fixed and hidden. */
+   * page's children section, which offers the create only where the
+   * client may nest it): the selector is fixed and hidden. */
   parent?: string;
   /** Skip the Shift+N shortcut, on a page where another create
    * button holds it. */
@@ -55,6 +63,11 @@ function CreateEnvironmentForm({
   lockedParent?: string;
 }) {
   const inv = useInvalidate();
+  // While implied group access is on, a group named like the new
+  // path reads the child: nesting it takes secret:read on the
+  // parent too.
+  const implied = useImpliedGroupAccess();
+  const impliedOn = implied.users || implied.devices;
   const { mutate, isPending } = useWrite("CreateEnvironment", {
     onSuccess: () => {
       notifications.show({ message: "Created environment.", color: "green" });
@@ -125,9 +138,14 @@ function CreateEnvironmentForm({
         <ResourceSelector
           type="Environment"
           label="Parent"
-          description="Optional. The new environment inherits the parent's secrets and mappings beneath its own."
+          description={`Optional. The new environment inherits the parent's secrets and mappings beneath its own. Nesting under a parent takes environment:attach${impliedOn ? " and secret:read" : ""} on it.`}
           selected={parent}
           onSelect={(id) => form.setFieldValue("parent", id || undefined)}
+          // Only where the client may nest it: Core refuses the
+          // others.
+          filter={(option) =>
+            mayCreateUnder(option as Types.EnvironmentRecord, impliedOn)
+          }
           withinPortal={false}
           clearable
           placeholder="Root (no parent)"

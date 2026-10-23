@@ -867,17 +867,16 @@ pub(super) async fn fingerprint_suite(
   // Grants flow up: a client granted the child alone fingerprints
   // what it inherits too, the same material an admin gets.
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
-    all_filesystems: false,
-    all_environments: false,
     name: String::from("fp-scoped"),
     enabled: true,
     groups: Some(vec![String::from("fp-scoped")]),
+    roles: None,
+    capabilities: Some(vec![Capability::SecretRead]),
+    environments: scope(Some(vec![child.id.clone()])),
     filesystems: None,
-    environments: Some(vec![child.id.clone()]),
-    filesystem_write: false,
-    secret_write: false,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -904,18 +903,17 @@ pub(super) async fn fingerprint_suite(
   // ...never down: granted the parent alone, the child is
   // FORBIDDEN.
   query::policy::update_policy(UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
     groups: None,
+    roles: None,
+    capabilities: None,
+    environments: scope(Some(vec![a_id.clone()])),
     filesystems: None,
-    all_filesystems: None,
-    environments: Some(vec![a_id.clone()]),
-    all_environments: None,
-    filesystem_write: None,
-    secret_write: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -1230,17 +1228,16 @@ pub(super) async fn env_file_suite() {
   // (the usual device grant) reads what it inherits, in both
   // exports, while the parent itself stays FORBIDDEN...
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
-    all_filesystems: false,
-    all_environments: false,
     name: String::from("envfile-scoped"),
     enabled: true,
     groups: Some(vec![String::from("envfile-scoped")]),
+    roles: None,
+    capabilities: Some(vec![Capability::SecretRead]),
+    environments: scope(Some(vec![child.id.clone()])),
     filesystems: None,
-    environments: Some(vec![child.id.clone()]),
-    filesystem_write: false,
-    secret_write: false,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -1296,18 +1293,17 @@ pub(super) async fn env_file_suite() {
   assert_eq!(err.status, StatusCode::NOT_FOUND);
   // Never down: granted the parent alone, the child is FORBIDDEN.
   query::policy::update_policy(UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
     groups: None,
+    roles: None,
+    capabilities: None,
+    environments: scope(Some(vec![env.id.clone()])),
     filesystems: None,
-    all_filesystems: None,
-    environments: Some(vec![env.id.clone()]),
-    all_environments: None,
-    filesystem_write: None,
-    secret_write: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -1375,17 +1371,22 @@ pub(super) async fn env_file_suite() {
   // A writer granted the environment by policy writes by path
   // too...
   let writer_policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
-    all_filesystems: false,
-    all_environments: false,
     name: String::from("envfile-writer"),
     enabled: true,
     groups: Some(vec![String::from("envfile-writer")]),
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::SecretCreate,
+      Capability::SecretUpdate,
+      Capability::SecretDelete,
+      Capability::SecretRestore,
+    ]),
+    environments: scope(Some(vec![env.id.clone()])),
     filesystems: None,
-    environments: Some(vec![env.id.clone()]),
-    filesystem_write: false,
-    secret_write: true,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -1411,18 +1412,17 @@ pub(super) async fn env_file_suite() {
     .unwrap_err();
   assert_eq!(err.status, StatusCode::NOT_FOUND);
   query::policy::update_policy(UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
     id: writer_policy.id.clone(),
     name: None,
     enabled: None,
     groups: None,
-    filesystems: None,
-    all_filesystems: None,
+    roles: None,
+    capabilities: Some(vec![Capability::SecretRead]),
     environments: None,
-    all_environments: None,
-    filesystem_write: None,
-    secret_write: Some(false),
+    filesystems: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();

@@ -8,13 +8,13 @@ use axum::{
   http::{Method, StatusCode},
   response::Response,
 };
-use cicada_client::entities::environment::EnvironmentRecord;
+use cicada_client::entities::{
+  capability::Capability, environment::EnvironmentRecord,
+};
 use serde_json::json;
 
 use crate::{
-  auth::middleware::Client,
-  db::query,
-  permission::{SecretAccess, client_secret_access},
+  auth::middleware::Client, db::query, permission::Access,
 };
 
 use super::{
@@ -46,14 +46,14 @@ use super::{
 /// browsed from the root; with nothing granted below, 403.
 /// `granted` is the client's granted paths ([granted_paths]).
 pub(super) async fn list_names(
-  access: &SecretAccess,
+  access: &Access,
   granted: &Option<Vec<String>>,
   environment: &EnvironmentRecord,
   prefix: Option<String>,
 ) -> Result<Response, VaultError> {
   let below = folders_below(granted, &environment.path);
   let mut keys = BTreeSet::new();
-  if !access.can_read(&environment.id) {
+  if !access.allows(Capability::SecretList, &environment.id) {
     if below.is_empty() || prefix.is_some() {
       return Err(VaultError::from(denied()));
     }
@@ -68,7 +68,8 @@ pub(super) async fn list_names(
       children
         .iter()
         .filter(|(id, name)| {
-          access.can_read(id) || below.contains(name)
+          access.allows(Capability::SecretList, id)
+            || below.contains(name)
         })
         .map(|(_, name)| format!("{name}/")),
     );
@@ -78,7 +79,9 @@ pub(super) async fn list_names(
   // see [super::resolve_path]). A folder prefix is never one.
   let shadowing = children
     .iter()
-    .filter(|(id, _)| prefix.is_none() && access.can_read(id))
+    .filter(|(id, _)| {
+      prefix.is_none() && access.allows(Capability::SecretList, id)
+    })
     .map(|(_, name)| name.as_str())
     .collect::<BTreeSet<_>>();
   let prefix = prefix
@@ -141,9 +144,7 @@ pub async fn metadata_root(
       "unsupported operation",
     ));
   }
-  let access = client_secret_access(&client)
-    .await
-    .map_err(VaultError::from)?;
+  let access = Access::of(&client).await.map_err(VaultError::from)?;
   let granted = granted_paths(&access).await?;
   // The root names of the granted paths.
   let roots = granted
@@ -155,7 +156,10 @@ pub async fn metadata_root(
   let keys = query::environment::list_root_environments()
     .await?
     .into_iter()
-    .filter(|(id, name)| access.can_read(id) || roots.contains(name))
+    .filter(|(id, name)| {
+      access.allows(Capability::SecretList, id)
+        || roots.contains(name)
+    })
     .map(|(_, name)| format!("{name}/"))
     .collect::<Vec<_>>();
   if keys.is_empty() {

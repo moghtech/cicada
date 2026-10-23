@@ -41,6 +41,8 @@ import {
   Heart,
   Bell,
   Plug,
+  ShieldCheck,
+  RotateCcw,
 } from "lucide-react";
 
 export const ICONS = {
@@ -60,6 +62,8 @@ export const ICONS = {
    * sync of the workload users). */
   Core: Cpu,
   Policy: FileLock,
+  /** A named set of capabilities policies grant. */
+  Role: ShieldCheck,
   Filesystem: HardDrive,
   Archive,
   Restore: ArchiveRestore,
@@ -85,6 +89,8 @@ export const ICONS = {
   Create: Plus,
   Copy,
   Move: FolderInput,
+  /** Back to a built-in definition (a modified built-in role). */
+  Reset: RotateCcw,
   Sync: RefreshCw,
   Delete: Trash2,
   Add: CirclePlus,

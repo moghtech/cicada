@@ -21,13 +21,15 @@ use crate::{
   responses(
     (status = 200, description = "The created onboarding key", body = CreateOnboardingKeyResponse),
     (status = 400, description = "A chosen private key that is neither PKCS#8 nor exactly 32 raw bytes, or reads as a key file's path; an invalid name, expiry, whitelist or key max age", body = mogh_error::Serror),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs onboarding_key:create on the key's groups", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_onboarding_key() {}
 
-/// Create an onboarding key. Admin only.
+/// Create an onboarding key. Needs `onboarding_key:create` on the
+/// key's groups (within the caller's managed groups), which must
+/// grant the devices it onboards nothing the caller does not hold.
 /// Response: [CreateOnboardingKeyResponse].
 ///
 /// From a session, a login within `reauthentication_window_seconds`
@@ -143,13 +145,18 @@ crate::redact::debug_redacting!(CreateOnboardingKeyResponse {
   request_body(content = UpdateOnboardingKey),
   responses(
     (status = 200, description = "The updated onboarding key", body = UpdateOnboardingKeyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs onboarding_key:update on the key, whose groups grant nothing the caller lacks", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_onboarding_key() {}
 
-/// Update an onboarding key. Admin only.
+/// Update an onboarding key. Needs `onboarding_key:update` on the
+/// key (within the caller's managed groups), before and after. The
+/// groups it gains must grant nothing the caller does not hold. A
+/// new `public_key` or binding hands over everything the key's
+/// groups grant, so all of them must then grant nothing the caller
+/// does not hold.
 /// Response: [UpdateOnboardingKeyResponse].
 ///
 /// A new `public_key` needs, from a session, a login within
@@ -224,14 +231,15 @@ pub type UpdateOnboardingKeyResponse = OnboardingKeyRecord;
   request_body(content = DeleteOnboardingKey),
   responses(
     (status = 200, description = "The deleted onboarding key", body = DeleteOnboardingKeyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs onboarding_key:delete on the key", body = mogh_error::Serror),
     (status = 404, description = "OnboardingKey not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_onboarding_key() {}
 
-/// Delete an onboarding key. Admin only.
+/// Delete an onboarding key. Needs `onboarding_key:delete` on the
+/// key (within the caller's managed groups).
 /// Response: [DeleteOnboardingKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -258,13 +266,14 @@ pub type DeleteOnboardingKeyResponse = OnboardingKeyRecord;
   request_body(content = BatchDeleteOnboardingKeys),
   responses(
     (status = 200, description = "The deleted onboarding keys", body = [OnboardingKeyRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs onboarding_key:delete", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_onboarding_keys() {}
 
-/// Batch delete onboarding keys. Admin only.
+/// Batch delete onboarding keys. Needs `onboarding_key:delete`: the
+/// keys outside the caller's managed groups are left out.
 /// Response: [BatchDeleteOnboardingKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

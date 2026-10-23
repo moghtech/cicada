@@ -64,25 +64,29 @@ impl ProviderTable {
   // login providers are never archived.
 
   /// A page of the archived providers matching every term, the
-  /// most recently archived first.
+  /// most recently archived first, only those of `ids` (None for
+  /// every provider).
   pub async fn list_archived<T>(
     self,
     terms: &[String],
     page: Page,
+    ids: Option<Vec<Uuid>>,
     map: ProviderMapper<T>,
   ) -> mogh_error::Result<Vec<T>> {
     let (limit, offset) = page.binds();
-    let terms_sql = terms_clause("name", 3, terms);
+    let terms_sql = terms_clause("name", 4, terms);
     bind_terms(
       query_dyn(format!(
         "SELECT * FROM {} \
-        WHERE archived IS NOT NULL{terms_sql} \
+        WHERE archived IS NOT NULL \
+          AND ($3::uuid[] IS NULL OR id = ANY($3)){terms_sql} \
         ORDER BY archived DESC, id \
         LIMIT NULLIF($1, 0) OFFSET $2",
         self.table()
       ))
       .bind(limit)
-      .bind(offset),
+      .bind(offset)
+      .bind(ids),
       terms,
     )
     .fetch_all(pool())
@@ -93,18 +97,6 @@ impl ProviderTable {
     .iter()
     .map(map)
     .collect()
-  }
-
-  /// How many active providers the table holds.
-  pub async fn count_active(self) -> mogh_error::Result<i64> {
-    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
-      "SELECT COUNT(*) FROM {} WHERE archived IS NULL",
-      self.table()
-    )))
-    .fetch_one(pool())
-    .await
-    .with_context(|| format!("Failed to count {}s", self.noun()))
-    .map_err(Into::into)
   }
 
   /// The provider by id, archived or not (404 for an unknown id).

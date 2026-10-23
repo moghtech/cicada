@@ -32,7 +32,7 @@ func (d *supporterKeyDataSource) Metadata(_ context.Context, req datasource.Meta
 func (d *supporterKeyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "What Core says of its supporter key: whether one is stored, and the supporter it " +
-			"names (never the key itself). Takes no arguments, Cicada holds one key per Core. Super admin only " +
+			"names (never the key itself). Takes no arguments, Cicada holds one key per Core. Admin only " +
 			"(the key's own request, `GetSupporterKeyInfo`; 403 otherwise).",
 		Attributes: map[string]schema.Attribute{
 			"id":     computedString("Always `" + supporterKeyId + "`."),

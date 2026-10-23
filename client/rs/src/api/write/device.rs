@@ -22,14 +22,17 @@ use crate::{
   responses(
     (status = 200, description = "The created device", body = CreateDeviceResponse),
     (status = 400, description = "An invalid name, public key or cidr whitelist, or an onboarding device outside its own whitelist", body = mogh_error::Serror),
-    (status = 403, description = "Admin users and onboarding keys only", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:create on the device's groups, or an onboarding key", body = mogh_error::Serror),
     (status = 409, description = "The name or a public key is taken (a device onboarding again finds out it exists this way)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_device() {}
 
-/// Create a device. Admin users and onboarding keys only.
+/// Create a device. Needs `device:create` on the device's groups
+/// (within the caller's managed groups), which must grant nothing
+/// the caller does not hold. An onboarding key creates the device
+/// it onboards, with the key's groups.
 /// Response: [CreateDeviceResponse].
 ///
 /// From a session, a login within `reauthentication_window_seconds`
@@ -95,13 +98,20 @@ pub type CreateDeviceResponse = DeviceRecord;
   request_body(content = UpdateDevice),
   responses(
     (status = 200, description = "The updated device", body = UpdateDeviceResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:update on the device (new public_keys: device:credential, and the device's groups granting nothing the caller lacks)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_device() {}
 
-/// Update a device. Admin only.
+/// Update a device. The settings need `device:update` on the device
+/// (within the caller's managed groups), before and after; new
+/// `public_keys` need `device:credential` there instead. The
+/// request needs one of its parts' capabilities (403 otherwise).
+/// The groups it gains must grant nothing the caller does not
+/// hold. New `public_keys` take over everything the device's
+/// groups grant, so its groups must then grant nothing the caller
+/// does not hold either.
 /// Response: [UpdateDeviceResponse].
 ///
 /// New `public_keys` need, from a session, a login within
@@ -178,11 +188,12 @@ pub fn add_device_public_key() {}
 /// Add a public key to the calling device, the first step of a
 /// periphery key rotation: signed with a key the device already
 /// has, it registers the new one, so requests signed with either
-/// authenticate from here on. Device clients only (admins set a
-/// device's keys with [UpdateDevice]); the target is the device
-/// the request authenticated as, no id is taken. Idempotent for a
-/// key already on the device; a key on another device is a
-/// conflict (409). Response: [AddDevicePublicKeyResponse].
+/// authenticate from here on. Device clients only (a user sets a
+/// device's keys with [UpdateDevice], under `device:credential`);
+/// the target is the device the request authenticated as, no id is
+/// taken. Idempotent for a key already on the device; a key on
+/// another device is a conflict (409).
+/// Response: [AddDevicePublicKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -220,7 +231,7 @@ pub fn retire_other_device_public_keys() {}
 /// this request is signed with, the last step of a periphery key
 /// rotation: signed with the new key, it retires the old one along
 /// with any other key registered meanwhile (by whoever held a
-/// device key, or an admin staging a replacement), so no extra key
+/// device key, or a user staging a replacement), so no extra key
 /// survives a rotation. One transaction, so no key can slip in
 /// between. A websocket-tunneled request is signed with its
 /// session's key, which is the one kept: a rotation sends this as
@@ -257,14 +268,15 @@ pub struct RetireOtherDevicePublicKeysResponse {
   request_body(content = DeleteDevice),
   responses(
     (status = 200, description = "The deleted device", body = DeleteDeviceResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:delete on the device", body = mogh_error::Serror),
     (status = 404, description = "Device not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_device() {}
 
-/// Delete a device. Admin only.
+/// Delete a device. Needs `device:delete` on the device (within
+/// the caller's managed groups).
 /// Response: [DeleteDeviceResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -291,13 +303,14 @@ pub type DeleteDeviceResponse = DeviceRecord;
   request_body(content = BatchDeleteDevices),
   responses(
     (status = 200, description = "The deleted devices", body = [DeviceRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:delete", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_devices() {}
 
-/// Batch delete devices. Admin only.
+/// Batch delete devices. Needs `device:delete`: the devices outside
+/// the caller's managed groups are left out.
 /// Response: [BatchDeleteDevicesResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -324,7 +337,7 @@ pub type BatchDeleteDevicesResponse = Vec<DeviceRecord>;
   request_body(content = SendDeviceCommand),
   responses(
     (status = 200, description = "Whether the command was delivered", body = SendDeviceCommandResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:command on the device", body = mogh_error::Serror),
     (status = 404, description = "Device not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -334,7 +347,9 @@ pub fn send_device_command() {}
 /// Send a command to a connected device over its websocket.
 /// Delivery is best-effort: for a device that is not connected
 /// the command is dropped, not queued (`delivered: false`) — the
-/// device's periodic reconcile sync is the durable path. Admin only.
+/// device's periodic reconcile sync is the durable path. Needs
+/// `device:command` on the device (within the caller's managed
+/// groups).
 /// Response: [SendDeviceCommandResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

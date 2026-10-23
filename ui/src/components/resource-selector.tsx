@@ -13,6 +13,8 @@ import { Types } from "cicada_client";
 import { ReactNode, useEffect, useId } from "react";
 import { ICONS } from "@/lib/icons";
 import { providerServes } from "@/lib/provider";
+import { allows, useMyAccess } from "@/lib/access";
+import type { CapabilityName } from "@/lib/capabilities";
 import ServesBadges from "@/components/provider-serves";
 import {
   ColorIntention,
@@ -23,15 +25,36 @@ import {
 } from "mogh_ui";
 
 export type ResourceSelectorType =
-  "Checkpoint" | "EncryptionKey" | "Environment" | "Provider";
+  | "Checkpoint"
+  | "EncryptionKey"
+  | "Environment"
+  | "Filesystem"
+  | "Provider"
+  | "User"
+  | "Device"
+  | "OnboardingKey"
+  | "Policy";
 
 /** The list item shape the selector renders as an option. */
 export type ResourceSelectorItem =
   | Types.CheckpointListItem
   | Types.EncryptionKeyEntity
   | Types.EnvironmentRecord
-  | Types.ProviderRecord;
+  | Types.FilesystemRecord
+  | Types.ProviderRecord
+  | Types.UserListItem
+  | Types.DeviceRecord
+  | Types.OnboardingKeyRecord
+  | Types.PolicyRecord;
 type Item = ResourceSelectorItem;
+
+/** An item's name: a user's is its username. */
+const nameOf = (item: Item) => ("username" in item ? item.username : item.name);
+
+/** Users, devices, onboarding keys and policies show whether they
+ * are enabled. */
+const enabledIntention = (item: Item): ColorIntention =>
+  (item as Types.DeviceRecord).enabled ? "Good" : "Critical";
 
 interface Resource {
   list: Types.ReadRequest["type"];
@@ -54,13 +77,27 @@ interface Resource {
   badge?: (item: Item) => ReactNode;
 }
 
+/**
+ * Picking a key or a provider references it (an environment's or a
+ * filesystem's key, a provider's credential key, a rotation target,
+ * a mapping's or a source's provider, a key's provider), which takes
+ * its `:attach` capability: the options are the ones the client may
+ * attach.
+ */
+const ATTACH: Partial<Record<ResourceSelectorType, CapabilityName>> = {
+  EncryptionKey: "encryption_key:attach",
+  Provider: "provider:attach",
+};
+
 const RESOURCES: Record<ResourceSelectorType, Resource> = {
   Checkpoint: {
     list: "ListCheckpoints",
     get: "GetCheckpointInfo",
     getParams: (id) => ({ id }),
     placeholder: "Select checkpoint",
-    label: (item) => item.name || (item as Types.CheckpointListItem).created_at,
+    label: (item) =>
+      (item as Types.CheckpointListItem).name ||
+      (item as Types.CheckpointListItem).created_at,
   },
   EncryptionKey: {
     list: "ListEncryptionKeys",
@@ -90,7 +127,13 @@ const RESOURCES: Record<ResourceSelectorType, Resource> = {
     get: "GetEnvironment",
     getParams: (environment) => ({ environment }),
     placeholder: "Select environment",
-    label: (item) => (item as Types.EnvironmentRecord).path ?? item.name,
+    label: (item) => (item as Types.EnvironmentRecord).path ?? nameOf(item),
+  },
+  Filesystem: {
+    list: "ListFilesystems",
+    get: "GetFilesystem",
+    getParams: (id) => ({ id }),
+    placeholder: "Select filesystem",
   },
   Provider: {
     list: "ListProviders",
@@ -104,6 +147,40 @@ const RESOURCES: Record<ResourceSelectorType, Resource> = {
         size="xs"
       />
     ),
+  },
+  User: {
+    list: "ListUsers",
+    get: "GetUser",
+    getParams: (id) => ({ id }),
+    placeholder: "Select user",
+    intention: enabledIntention,
+    badge: (item) =>
+      (item as Types.UserListItem).admin && (
+        <Badge size="xs" variant="light">
+          Admin
+        </Badge>
+      ),
+  },
+  Device: {
+    list: "ListDevices",
+    get: "GetDevice",
+    getParams: (id) => ({ id }),
+    placeholder: "Select device",
+    intention: enabledIntention,
+  },
+  OnboardingKey: {
+    list: "ListOnboardingKeys",
+    get: "GetOnboardingKey",
+    getParams: (id) => ({ id }),
+    placeholder: "Select onboarding key",
+    intention: enabledIntention,
+  },
+  Policy: {
+    list: "ListPolicies",
+    get: "GetPolicy",
+    getParams: (id) => ({ id }),
+    placeholder: "Select policy",
+    intention: enabledIntention,
   },
 };
 
@@ -131,6 +208,12 @@ interface BaseProps extends ComboboxProps {
   filter?: (item: ResourceSelectorItem) => boolean;
   /** The dropdown text when no option matches. */
   emptyText?: string;
+  /**
+   * The pick references the key or provider: only those the client
+   * may attach are options (default). Off for a pick that does not
+   * attach (eg. a rotation's source, which takes `:rotate` there).
+   */
+  attaches?: boolean;
 }
 
 /** The props each resource type adds. */
@@ -156,7 +239,15 @@ type TypeProps =
        * filter. */
       serves?: Types.ProviderResource;
     }
-  | { type: "Environment" };
+  | {
+      type:
+        | "Environment"
+        | "Filesystem"
+        | "User"
+        | "Device"
+        | "OnboardingKey"
+        | "Policy";
+    };
 
 export type ResourceSelectorProps = BaseProps & TypeProps;
 
@@ -196,10 +287,13 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
     excludeId,
     filter,
     emptyText = "No results.",
+    attaches = true,
     ...comboboxProps
   } = props as AllProps;
   const resource = RESOURCES[type];
   const Icon = ICONS[type];
+  const access = useMyAccess();
+  const attach = attaches ? ATTACH[type] : undefined;
 
   const picker = useSearchCombobox();
   const { search, combobox } = picker;
@@ -231,10 +325,11 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
       // narrowed to what the link may name.
       (!serves ||
         providerServes(item as Types.ProviderRecord).includes(serves)) &&
+      (!attach || allows(access, attach, item.id)) &&
       (!filter || filter(item)),
   );
   const filtered = resource.all
-    ? [...matches].sort((a, b) => a.name.localeCompare(b.name))
+    ? [...matches].sort((a, b) => nameOf(a).localeCompare(nameOf(b)))
     : matches;
   // `excludeId` / `filter` hid every option of a full selector page:
   // the matches past the page may still be options, so "No results."
@@ -263,7 +358,7 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
   const valueId = `${id}-value`;
   const descriptionId = description ? `${id}-description` : undefined;
 
-  const itemLabel = resource.label ?? ((item: Item) => item.name);
+  const itemLabel = resource.label ?? nameOf;
   const itemIntention = resource.intention ?? (() => "Good");
   const intention: ColorIntention = selectedItem
     ? itemIntention(selectedItem)

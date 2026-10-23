@@ -7,6 +7,7 @@ import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import GroupMultiSelector from "@/components/group-multi-selector";
+import { groupsRequired, managedGroups, useMyAccess } from "@/lib/access";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import {
   keyMaxAgeOption,
@@ -56,6 +57,10 @@ function CreateDeviceForm({
   setDraft: (draft: DeviceDraft) => void;
 }) {
   const inv = useInvalidate();
+  const access = useMyAccess();
+  // Without device:create on every group, a new device takes a
+  // group.
+  const groupsRule = groupsRequired(access, "device:create", "a device");
   const { mutate, isPending } = useWrite("CreateDevice", {
     onSuccess: ({}) => {
       notifications.show({
@@ -83,6 +88,7 @@ function CreateDeviceForm({
       name: labelError,
       public_key: (public_key: string) =>
         requiredPublicKeyError(public_key, "device"),
+      groups: (groups: string[]) => (groups.length ? null : groupsRule),
     },
     onValuesChange: (values) =>
       setDraft({
@@ -140,8 +146,12 @@ function CreateDeviceForm({
       <GroupMultiSelector
         {...form.getInputProps("groups")}
         label="Groups"
+        description={groupsRule ?? undefined}
         comboboxProps={{ withinPortal: false }}
         key={form.key("groups")}
+        // Only groups the client manages: Core refuses a new
+        // device outside them.
+        within={managedGroups(access, "device:create")}
       />
       <CidrWhitelistInput
         {...form.getInputProps("cidr_whitelist")}

@@ -2,6 +2,7 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
   entities::{
+    capability::Capability,
     encryption_key::EncryptionKeyId,
     provider::{
       ProviderId, ProviderKind, ProviderRecord, ProviderResource,
@@ -15,9 +16,11 @@ use mogh_resolver::Resolve;
 use secrecy::ExposeSecret as _;
 
 use crate::{
+  api::read::redact_unread,
+  api::requirement::provider_update,
   api::write::{
     WriteArgs,
-    encryption_key::super_admin_for,
+    encryption_key::admin_for,
     ensure_host_path_allowed, in_request_order,
     provider_rules::{
       CicadaCredentialPlan, Identity, IdentityLogin,
@@ -44,6 +47,7 @@ use crate::{
   encryption::{encrypt_data, move_provider_credential},
   filesystem_providers::{self, git, sync_locks, sync_provider},
   names::validate_plain_name,
+  permission::{Access, delete_mode},
   providers::{ensure_bootstrap_key, probe_provider},
   secret_providers::invalidate_provider_mappings,
 };
@@ -107,10 +111,10 @@ fn validate_kind_config(
 /// and an endpoint that is not an https url (a local path or a
 /// `file://` url, which git clones straight off the Core host;
 /// `ssh://`, which authenticates with the Core host's own keys)
-/// takes a super admin, like the credential file paths
+/// takes an admin, like the credential file paths
 /// ([ensure_host_path_allowed]). The other kinds allow http (an
 /// in-cluster OpenBao, say), warned on. `current`: the stored
-/// endpoint, sent back unchanged by a plain admin as no change.
+/// endpoint, which anyone may send back unchanged as no change.
 fn ensure_kind_endpoint(
   client: &crate::auth::middleware::Client,
   kind: ProviderKind,
@@ -132,13 +136,13 @@ fn ensure_kind_endpoint(
   }
   if endpoint.to_ascii_lowercase().starts_with("https://")
     || current == Some(endpoint)
-    || client.is_super_admin_user()
+    || client.is_admin_user()
   {
     return Ok(());
   }
   Err(
     anyhow!(
-      "Only a super admin can set a Git provider 'endpoint' that is \
+      "Only an admin can set a Git provider 'endpoint' that is \
       not an https:// url: a local path or file:// url clones from \
       the Core host's own filesystem"
     )
@@ -485,7 +489,7 @@ async fn encrypt_credential(
     })
 }
 
-/// A super admin's (403 for any other admin) when the app key, or a
+/// An admin's (403 for anyone else) when the app key, or a
 /// key holding a login provider's client secret, loads through the
 /// provider ([query::encryption_key::provider_login_secret_guard]):
 /// its connection and credential decide whether the login
@@ -497,14 +501,14 @@ async fn ensure_may_change_login_secret_provider(
   provider: &ProviderId,
   verb: &str,
 ) -> mogh_error::Result<()> {
-  if client.is_super_admin_user() {
+  if client.is_admin_user() {
     return Ok(());
   }
   match query::encryption_key::provider_login_secret_guard(provider)
     .await?
   {
     None => Ok(()),
-    Some(of) => super_admin_for(
+    Some(of) => admin_for(
       client,
       &format!(
         "{verb} a provider the app secrets load through ('{of}' \
@@ -521,11 +525,11 @@ struct Reentry {
   /// An inline credential in the request itself (a token, or an
   /// OvhKms certificate), not counting stored parts merged in.
   inline: bool,
-  /// A super admin's credential file paths: `token_path` /
-  /// `certificate_path` set. A plain admin can only re-send the
+  /// An admin's credential file paths: `token_path` /
+  /// `certificate_path` set. Anyone else can only re-send the
   /// stored paths (the host path gate), which enters nothing.
   files: bool,
-  /// A super admin's `jwt_path`: the workload identity token is
+  /// An admin's `jwt_path`: the workload identity token is
   /// sent to the endpoint like a credential, so it is entered
   /// again the same way (and the switch clears the file paths).
   jwt: bool,
@@ -615,7 +619,7 @@ fn warn_http(
 
 /// The endpoint re-entry rule ([ensure_credential_reentered]) for
 /// an update of `stored`: the credential is entered again by an
-/// inline one in the request, by a super admin's file paths
+/// inline one in the request, by an admin's file paths
 /// covering every path `stored` holds (each set or cleared by the
 /// request), or dropped altogether (a git host).
 fn ensure_repoint_allowed(
@@ -624,8 +628,8 @@ fn ensure_repoint_allowed(
   auth_endpoint: Option<&str>,
   reentry: Reentry,
 ) -> mogh_error::Result<()> {
-  // A switch to the other source clears its paths: a super admin's
-  // file paths cover a stored `jwt_path`, and a super admin's
+  // A switch to the other source clears its paths: an admin's
+  // file paths cover a stored `jwt_path`, and an admin's
   // `jwt_path` the stored file paths.
   let files_covered = [
     (&stored.token_path, reentry.token_path || reentry.jwt),
@@ -655,7 +659,7 @@ fn ensure_repoint_allowed(
 }
 
 /// What an UpdateProvider sends of the provider's connection and
-/// credential, for the super-admin gate on providers the app
+/// credential, for the admin gate on providers the app
 /// secrets load through ([ensure_may_change_login_secret_provider])
 /// and the one on providers keys live on ([ensure_may_reconnect]).
 /// Captured from the raw request, so it can be compared with the
@@ -792,38 +796,76 @@ impl ConnectionUpdate {
   }
 }
 
-/// A super admin's (403 for any other admin) when encryption keys
-/// live on the provider (`keys`: active or archived ones) and the
-/// update changes how it connects
+/// `provider:connect` on the provider, and `encryption_key:custody`
+/// on every key living on it (`keys`: active or archived ones), for
+/// an update changing how it connects
 /// ([ConnectionUpdate::changes_connection]). Every load of those
 /// keys goes through the provider's endpoint, which is handed the
 /// key's location on the KMS (a Cicada provider: the wrapped key
-/// blob), so a plain admin pointing it at their own server could
-/// capture the keys. A rename, the resource settings, and moving
-/// the stored credential to another bootstrap key stay any
-/// admin's. Checked on the early read, and again on the locked row
+/// blob), so whoever points it at their own server could capture
+/// the keys. Admins hold custody like every capability. A rename,
+/// the resource settings, and moving the stored credential to
+/// another bootstrap key take `provider:update` alone. Checked on
+/// the early read, and again on the locked row
 /// ([query::provider::update_provider]).
 fn ensure_may_reconnect(
-  client: &crate::auth::middleware::Client,
+  access: &Access,
   provider: &ProviderRecord,
-  keys: bool,
+  keys: &[EncryptionKeyId],
 ) -> mogh_error::Result<()> {
-  if !keys || client.is_super_admin_user() {
+  access.ensure(Capability::ProviderConnect, &provider.id)?;
+  if keys
+    .iter()
+    .all(|key| access.allows(Capability::EncryptionKeyCustody, key))
+  {
     return Ok(());
   }
   Err(
     anyhow!(
-      "Only a super admin can change the endpoint, credential, \
-      credential files or Vault namespace / mounts of provider \
-      '{}': encryption keys live on it (archived ones included), and \
-      every load of them goes through its endpoint, which is handed \
-      their location on the KMS (or their wrapped material). \
-      Renaming it and moving its stored credential to another \
-      bootstrap key stay any admin's",
+      "Permission denied: changing the endpoint, credential, \
+      credential files or Vault namespace / mounts of provider '{}' \
+      needs 'encryption_key:custody' on every key living on it \
+      (archived ones included). Every load of them goes through its \
+      endpoint, which is handed their location on the KMS (or their \
+      wrapped material). Renaming it and moving its stored \
+      credential to another bootstrap key take 'provider:update' \
+      alone",
       provider.name
     )
     .status_code(StatusCode::FORBIDDEN),
   )
+}
+
+/// The attach rule on a provider credential's bootstrap key
+/// (`encryption_key:attach` on it): unless it is the provider's
+/// current one, or the default key a credential lands on without a
+/// choice.
+fn ensure_may_attach_bootstrap(
+  access: &Access,
+  key: &EncryptionKeyId,
+  current: Option<&EncryptionKeyId>,
+) -> mogh_error::Result<()> {
+  super::ensure_may_attach_key(access, key, current)
+}
+
+/// The provider records a write answers with, on the tier of the
+/// reads ([redact_unread]): connection config without
+/// `provider:read` on the provider.
+fn written(
+  access: &Access,
+  mut providers: Vec<ProviderRecord>,
+) -> Vec<ProviderRecord> {
+  redact_unread(access, &mut providers);
+  providers
+}
+
+/// [written] for one provider.
+fn written_one(
+  access: &Access,
+  mut provider: ProviderRecord,
+) -> ProviderRecord {
+  redact_unread(access, std::slice::from_mut(&mut provider));
+  provider
 }
 
 impl Resolve<WriteArgs> for CreateProvider {
@@ -856,7 +898,11 @@ impl Resolve<WriteArgs> for CreateProvider {
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::ProviderCreate)?;
+    if let Some(key) = &self.encryption_key {
+      ensure_may_attach_bootstrap(&access, key, None)?;
+    }
     self.name = validate_plain_name("provider", &self.name)?;
     let kind = self.kind;
 
@@ -866,8 +912,8 @@ impl Resolve<WriteArgs> for CreateProvider {
     let endpoint = endpoint.trim_end_matches('/').to_string();
     // `http://` stays allowed on every kind but Git, an in-cluster
     // OpenBao over plain http is a common (and contained)
-    // deployment; a git host's endpoint that is not https takes a
-    // super admin.
+    // deployment; a git host's endpoint that is not https takes an
+    // admin.
     ensure_kind_endpoint(client, kind, &endpoint, None)?;
     let auth_endpoint = trimmed(self.auth_endpoint);
     if let Some(auth_endpoint) = &auth_endpoint {
@@ -1139,6 +1185,7 @@ impl Resolve<WriteArgs> for CreateProvider {
       poll_interval_secs,
     })
     .await
+    .map(|provider| written_one(&access, provider))
   }
 }
 
@@ -1174,7 +1221,19 @@ impl Resolve<WriteArgs> for UpdateProvider {
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    // The connection takes `provider:connect` (checked below on what
+    // it changes), the name, cache and poll interval and the
+    // credential's key `provider:update`: the request opens with one
+    // (see provider_update).
+    let access = Access::of(client).await?;
+    access.ensure_any(&provider_update(&self), &self.id)?;
+    if self.name.is_some()
+      || self.cache_ttl_secs.is_some()
+      || self.poll_interval_secs.is_some()
+      || self.encryption_key.is_some()
+    {
+      access.ensure(Capability::ProviderUpdate, &self.id)?;
+    }
     self.name = self
       .name
       .map(|name| validate_plain_name("provider", &name))
@@ -1227,16 +1286,22 @@ impl Resolve<WriteArgs> for UpdateProvider {
       )
       .await?;
     }
-    // Any provider encryption keys live on (archived ones too):
-    // its connection is a super admin's. A fast 403 before the
-    // probe; decided on the locked row below.
-    if connection.changes_connection(&provider)
-      && !client.is_super_admin_user()
-    {
+    // The connection takes `provider:connect`, and the custody of
+    // any key living on the provider (archived ones too). A fast
+    // 403 before the probe; decided on the locked row below. So
+    // does a new bootstrap key its attach.
+    if connection.changes_connection(&provider) {
       ensure_may_reconnect(
-        client,
+        &access,
         &provider,
-        query::provider::provider_in_use(&provider.id, true).await?,
+        &query::provider::provider_keys(&provider.id).await?,
+      )?;
+    }
+    if let Some(key) = &self.encryption_key {
+      ensure_may_attach_bootstrap(
+        &access,
+        key,
+        provider.encryption_key.as_ref(),
       )?;
     }
     if self.auth_endpoint.is_some()
@@ -1253,7 +1318,7 @@ impl Resolve<WriteArgs> for UpdateProvider {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    // The Vault settings are connection changes (the super admin
+    // The Vault settings are connection changes (the admin
     // gate above while keys live on the provider), but move no
     // credential to another server: no re-entry. "" clears one.
     validate_vault_settings(
@@ -1392,10 +1457,10 @@ impl Resolve<WriteArgs> for UpdateProvider {
     let cicada_kind = matches!(kind, ProviderKind::Cicada);
     let reentry = Reentry {
       inline: inline.is_some(),
-      files: client.is_super_admin_user()
+      files: client.is_admin_user()
         && (self.token_path.is_some()
           || self.certificate_path.is_some()),
-      jwt: client.is_super_admin_user() && jwt_field,
+      jwt: client.is_admin_user() && jwt_field,
       drop: clear_credential,
       token_path: self.token_path.is_some() || clears.token_path,
       certificate_path: self.certificate_path.is_some()
@@ -1734,7 +1799,7 @@ impl Resolve<WriteArgs> for UpdateProvider {
       };
       // The inline credential the request carries (merged parts
       // included), or the stored one when only the endpoint moved
-      // under a super admin's re-sent paths / identity.
+      // under an admin's re-sent paths / identity.
       let probe_credential = match &inline {
         Some(inline) => Some(inline.clone()),
         None
@@ -1826,10 +1891,10 @@ impl Resolve<WriteArgs> for UpdateProvider {
       // on the locked row.
       |stored, keys| {
         if unchanged_connection
-          && !client.is_super_admin_user()
+          && !client.is_admin_user()
           && connection.changes(stored)
         {
-          // The super-admin gate was passed over on the early
+          // The admin gate was passed over on the early
           // read, where every connection field sent matched the
           // stored one; an update committed since changed one, and
           // re-sending the old value now would change it back.
@@ -1841,7 +1906,7 @@ impl Resolve<WriteArgs> for UpdateProvider {
           );
         }
         if connection.changes_connection(stored) {
-          ensure_may_reconnect(client, stored, keys)?;
+          ensure_may_reconnect(&access, stored, keys)?;
         }
         ensure_host_paths_allowed(
           client,
@@ -1929,9 +1994,11 @@ impl Resolve<WriteArgs> for UpdateProvider {
       // Best effort: failures land in the source statuses instead
       // of failing the update.
       let _ = sync_provider(&updated.id).await;
-      return query::provider::get_provider(&updated.id.0).await;
+      return query::provider::get_provider(&updated.id.0)
+        .await
+        .map(|provider| written_one(&access, provider));
     }
-    Ok(updated)
+    Ok(written_one(&access, updated))
   }
 }
 
@@ -1951,8 +2018,14 @@ impl Resolve<WriteArgs> for UpdateProviderEncryptionKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.ensure(Capability::ProviderUpdate, &self.id)?;
     let provider = query::provider::get_provider(&self.id.0).await?;
+    ensure_may_attach_bootstrap(
+      &access,
+      &self.encryption_key,
+      provider.encryption_key.as_ref(),
+    )?;
     ensure_may_change_login_secret_provider(
       client,
       &provider.id,
@@ -1961,14 +2034,16 @@ impl Resolve<WriteArgs> for UpdateProviderEncryptionKey {
     .await?;
     // Nothing stored to move: credential-file providers no-op.
     if !provider.credential_set {
-      return Ok(provider);
+      return Ok(written_one(&access, provider));
     }
     let bootstrap =
       bootstrap_key(&self.encryption_key, Some(&provider.id)).await?;
     // Only the wrapped data key is re-encrypted, under the new
     // bootstrap key.
     move_provider_credential(provider, Some(&bootstrap.id)).await?;
-    query::provider::get_provider(&self.id.0).await
+    query::provider::get_provider(&self.id.0)
+      .await
+      .map(|provider| written_one(&access, provider))
   }
 }
 
@@ -1987,7 +2062,12 @@ impl Resolve<WriteArgs> for RotateProviderEnvelopeKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    crate::permission::ensure_permission(
+      client,
+      Capability::ProviderUpdate,
+      &self.id,
+    )
+    .await?;
     ensure_may_change_login_secret_provider(
       client,
       &self.id,
@@ -2015,7 +2095,12 @@ impl Resolve<WriteArgs> for TestProvider {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    crate::permission::ensure_permission(
+      client,
+      Capability::ProviderUpdate,
+      &self.id,
+    )
+    .await?;
     let provider = query::provider::get_provider(&self.id.0).await?;
     if provider.kind == ProviderKind::Git {
       return Err(
@@ -2056,7 +2141,12 @@ impl Resolve<WriteArgs> for TestRepository {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    crate::permission::ensure_permission(
+      client,
+      Capability::ProviderUpdate,
+      &self.provider,
+    )
+    .await?;
     let provider =
       query::provider::get_provider(&self.provider.0).await?;
     crate::providers::ensure_serves(
@@ -2118,7 +2208,8 @@ impl Resolve<WriteArgs> for RefreshProvider {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.ensure(Capability::ProviderUpdate, &self.id)?;
     let provider = query::provider::get_provider(&self.id.0).await?;
     crate::providers::ensure_serves(
       &provider,
@@ -2142,7 +2233,9 @@ impl Resolve<WriteArgs> for RefreshProvider {
         ))
         .status_code(status)
     })?;
-    query::provider::get_provider(&provider.id.0).await
+    query::provider::get_provider(&provider.id.0)
+      .await
+      .map(|provider| written_one(&access, provider))
   }
 }
 
@@ -2158,20 +2251,41 @@ impl Resolve<WriteArgs> for RefreshProvider {
 /// runs beside a sync, whatever a concurrent delete or restore did
 /// since the request arrived. The mapping caches and the reused
 /// tokens go before the purge cascades the mappings away.
+///
+/// An archived provider is purged by a client holding
+/// `provider:purge` on it only: a single delete is refused (403)
+/// otherwise, a batch leaves it out (see delete_mode).
 async fn delete_providers(
+  access: &Access,
   ids: Vec<ProviderId>,
+  batch: bool,
 ) -> mogh_error::Result<Vec<ProviderRecord>> {
   for id in &ids {
     invalidate_provider_mappings(id).await;
     cicada::forget_tokens(&id.0);
   }
   let guards = sync_locks(ids.iter().map(|id| id.0.as_str())).await;
-  let deletes = query::provider::batch_delete_providers(ids).await?;
+  let deletes = query::provider::batch_delete_providers_with(
+    ids
+      .into_iter()
+      .map(|id| {
+        let purge = delete_mode(
+          access,
+          Capability::ProviderDelete,
+          Capability::ProviderPurge,
+          &id,
+          batch,
+        );
+        (id, purge)
+      })
+      .collect(),
+  )
+  .await?;
   drop(guards);
   for id in &deletes.purged {
     git::remove_cache(&id.0).await;
   }
-  Ok(deletes.deleted)
+  Ok(written(access, deletes.deleted))
 }
 
 /// An active provider can only be archived while no active
@@ -2194,8 +2308,14 @@ impl Resolve<WriteArgs> for DeleteProvider {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
-    delete_providers(vec![self.id])
+    let access = Access::of(client).await?;
+    // `:delete` archives an active one, `:purge` deletes an archived
+    // one for good (see delete_mode).
+    access.ensure_any(
+      &[Capability::ProviderDelete, Capability::ProviderPurge],
+      &self.id,
+    )?;
+    delete_providers(&access, vec![self.id], false)
       .await?
       .pop()
       .context("No Provider matching given ID")
@@ -2218,11 +2338,20 @@ impl Resolve<WriteArgs> for BatchDeleteProviders {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
-    let mut deleted = delete_providers(self.ids.clone()).await?;
-    in_request_order(&mut deleted, &self.ids, |provider| {
-      &provider.id
-    });
+    let access = Access::of(client).await?;
+    // The request's gate first: ids it may not act on are left
+    // out, but a client holding the capability nowhere gets 403.
+    access.require_any(&[
+      Capability::ProviderDelete,
+      Capability::ProviderPurge,
+    ])?;
+    let ids = access.permitted_any(
+      &[Capability::ProviderDelete, Capability::ProviderPurge],
+      self.ids,
+    )?;
+    let mut deleted =
+      delete_providers(&access, ids.clone(), true).await?;
+    in_request_order(&mut deleted, &ids, |provider| &provider.id);
     Ok(deleted)
   }
 }
@@ -2242,12 +2371,13 @@ impl Resolve<WriteArgs> for RestoreProvider {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.ensure(Capability::ProviderRestore, &self.id)?;
     cicada::forget_tokens(&self.id.0);
     let restored = query::provider::restore_provider(self.id).await?;
     // The config may have been edited while archived.
     invalidate_provider_mappings(&restored.id).await;
-    Ok(restored)
+    Ok(written_one(&access, restored))
   }
 }
 
@@ -2266,25 +2396,27 @@ impl Resolve<WriteArgs> for BatchRestoreProviders {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
-    for id in &self.ids {
+    let access = Access::of(client).await?;
+    // The request's gate first: ids it may not act on are left
+    // out, but a client holding the capability nowhere gets 403.
+    access.require(Capability::ProviderRestore)?;
+    let ids =
+      access.permitted(Capability::ProviderRestore, self.ids)?;
+    for id in &ids {
       cicada::forget_tokens(&id.0);
     }
-    let mut restored =
-      restore_all_in_tx(self.ids.clone(), |tx, id| {
-        Box::pin(query::provider::restore_provider_on(tx, id))
-      })
-      .await?;
-    in_request_order(&mut restored, &self.ids, |provider| {
-      &provider.id
-    });
+    let mut restored = restore_all_in_tx(ids.clone(), |tx, id| {
+      Box::pin(query::provider::restore_provider_on(tx, id))
+    })
+    .await?;
+    in_request_order(&mut restored, &ids, |provider| &provider.id);
     // The configs may have been edited while archived. After the
     // commit: an invalidation for a restore that then rolls back
     // would be harmless but pointless.
     for provider in &restored {
       invalidate_provider_mappings(&provider.id).await;
     }
-    Ok(restored)
+    Ok(written(&access, restored))
   }
 }
 

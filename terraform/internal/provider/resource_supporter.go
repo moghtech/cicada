@@ -53,16 +53,17 @@ func singletonImport(ctx context.Context, id string, res *resource.ImportStateRe
 }
 
 // supporterAdminHint is what to add to Core's 403 on the supporter
-// api's writes and GetSupporterKeyInfo, which only a super admin's
-// credential gets through (a workload's never, admin or not). Empty
-// for any other error.
+// api's writes and GetSupporterKeyInfo, which only an admin's
+// credential gets through (a workload's never: a workload user is
+// never an admin). Empty for any other error.
 func supporterAdminHint(err error) string {
 	var apiErr *client.Error
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
 		return ""
 	}
-	return "\n\nThe supporter key and its branding are managed with a super-admin api key or signing key: a " +
-		"plain admin's credential, a workload's (from a trusted issuer's rule) or a device's is refused."
+	return "\n\nThe supporter key and its branding are managed with an admin's api key or signing key: the " +
+		"credential of a user without admin (whatever its policies grant), a workload's (from a trusted issuer's " +
+		"rule) or a device's is refused."
 }
 
 // ---------------------------------------------------------------------------
@@ -158,7 +159,7 @@ func (r *supporterKeyResource) Schema(_ context.Context, _ resource.SchemaReques
 	res.Schema = schema.Schema{
 		MarkdownDescription: "The [Mogh supporter key](https://mogh.tech/supporter) of this Cicada Core, which shows " +
 			"the supporter badge in the UI: one per Core, set over Core's `/supporter` api as the Supporter page in " +
-			"the UI sets it. Needs a **super-admin** api key or signing key (403 otherwise).\n\n" +
+			"the UI sets it. Needs an **admin** api key or signing key (403 otherwise).\n\n" +
 			"The key is an [app secret](https://mogh.tech/cicada/docs/encryption#app-secrets): stored encrypted " +
 			"under the app key, and never read back. `key` is kept in the state (sensitive) to tell when it changes; " +
 			"`key_wo` keeps it out. What Core reads back is the supporter the stored key names (`name`, `tier`, " +
@@ -561,7 +562,7 @@ func (r *supporterBrandingResource) Schema(_ context.Context, _ resource.SchemaR
 			"the key is an organization's or a sponsor's: its icon, the icon's size, where a click leads, and " +
 			"whether icon and name take the place of the home button. One per Core, kept next to the key " +
 			"(unencrypted: every user's browser reads it) and applied by the browser only for a key it verified as " +
-			"an organization's or sponsor's. Needs a **super-admin** api key or signing key (403 otherwise).\n\n" +
+			"an organization's or sponsor's. Needs an **admin** api key or signing key (403 otherwise).\n\n" +
 			"Core takes a branding other than the default (every attribute unset or `false`) only while such a key " +
 			"is in use and verifies (400 otherwise), so set the key first and give this resource a `depends_on` on " +
 			"it; the default is taken for any key, and clears the branding. Core returns the branding as kept, and " +

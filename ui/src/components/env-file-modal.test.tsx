@@ -82,4 +82,22 @@ describe("EnvFileModal", () => {
       local_only: true,
     });
   });
+
+  /** Deleting the secrets missing from the file archives them: it
+   * takes `secret:delete`. */
+  it.each([
+    [true, "offers"],
+    [false, "leaves out"],
+  ])("deleteUnlisted %s: %s the delete of missing secrets", async (offered) => {
+    serve({ local: { env_file: "OWN=1\n" } });
+    renderApp(
+      <EnvFileModal environment="prod-id" write deleteUnlisted={offered} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Edit as .env" }));
+    await screen.findByTestId("editor");
+    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
+    expect(
+      !!screen.queryByLabelText("Delete secrets missing from the file"),
+    ).toBe(offered);
+  });
 });

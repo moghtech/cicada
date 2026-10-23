@@ -42,11 +42,11 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 		}),
 		"/read/GetUser": respond(map[string]any{
 			"id": "user_1", "username": "ci", "avatar": "", "enabled": true, "password": true, "passkey": false,
-			"totp": true, "external_skip_2fa": true, "groups": []string{}, "admin": false, "super_admin": false,
+			"totp": true, "external_skip_2fa": true, "groups": []string{}, "admin": true,
 			"cidr_whitelist": []string{}, "created_at": testTime, "updated_at": testTime,
 			"external_logins": []map[string]any{{
 				"id": "login_1", "user": "user_1", "provider_id": "oidc", "kind": "Oidc", "external_id": "sub-1",
-				"groups": []string{"ops"}, "admin": true, "created_at": testTime, "updated_at": testTime,
+				"groups": []string{"ops"}, "created_at": testTime, "updated_at": testTime,
 			}},
 			"workload": map[string]any{"issuer_id": "aaaa", "rule_id": "rule_1", "last_subject": "repo:org/app:ref:refs/heads/main"},
 		}),
@@ -60,8 +60,10 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 			"issuer": map[string]any{
 				"id": "aaaa", "name": "ci", "enabled": true, "issuer": "https://token.actions.githubusercontent.com",
 				"keys": map[string]any{"source": "Discovery", "params": map[string]any{}}, "audiences": []string{"cicada"},
+				// The auth api's rule still spells `admin`, false: Cicada
+				// refuses it set, and the data source has no such field.
 				"rules": []map[string]any{{
-					"id": "rule_1", "name": "deploy", "enabled": false, "groups": []string{"deployers"}, "admin": true,
+					"id": "rule_1", "name": "deploy", "enabled": false, "groups": []string{"deployers"}, "admin": false,
 					"token_ttl_secs": 900, "claims": []map[string]any{{"claim": "repository", "pattern": "org/app"}},
 				}},
 			},
@@ -112,10 +114,15 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 	if !passwordSet.ValueBool() || !totp.ValueBool() || passkey.ValueBool() || passkey.IsNull() || !skip2fa.ValueBool() {
 		t.Errorf("password_set=%v totp=%v passkey=%v external_skip_2fa=%v", passwordSet, totp, passkey, skip2fa)
 	}
+	var admin types.Bool
+	attributeAt(t, state, "admin", &admin)
+	if !admin.ValueBool() {
+		t.Errorf("admin %v", admin)
+	}
 	var logins []externalLoginModel
 	attributeAt(t, state, "external_logins", &logins)
 	if len(logins) != 1 || logins[0].ProviderId.ValueString() != "oidc" || logins[0].Kind.ValueString() != "Oidc" ||
-		logins[0].ExternalId.ValueString() != "sub-1" || !logins[0].Admin.ValueBool() {
+		logins[0].ExternalId.ValueString() != "sub-1" || len(logins[0].Groups.Elements()) != 1 {
 		t.Errorf("external_logins %+v", logins)
 	}
 	var workload *userWorkloadModel
@@ -146,7 +153,7 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 	var rules []trustedIssuerRuleDataModel
 	attributeAt(t, state, "rules", &rules)
 	if len(rules) != 1 || rules[0].Id.ValueString() != "rule_1" || rules[0].Name.ValueString() != "deploy" || rules[0].Enabled.ValueBool() ||
-		!rules[0].Admin.ValueBool() || rules[0].TokenTtlSecs.ValueInt64() != 900 || len(rules[0].Claims) != 1 ||
+		len(rules[0].Groups.Elements()) != 1 || rules[0].TokenTtlSecs.ValueInt64() != 900 || len(rules[0].Claims) != 1 ||
 		rules[0].Claims[0].Claim.ValueString() != "repository" || rules[0].Claims[0].Pattern.ValueString() != "org/app" {
 		t.Errorf("rules %+v", rules)
 	}

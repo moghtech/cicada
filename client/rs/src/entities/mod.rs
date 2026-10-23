@@ -5,10 +5,15 @@ use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display, EnumString};
 use typeshare::typeshare;
 
+/// Who holds a capability where, and through what: the inspection
+/// of a principal's access.
+pub mod access;
 /// Call the Cicada API using API keys.
 pub mod api_key;
 /// Short lived api tokens minted from api keys.
 pub mod api_token;
+/// What policies grant: `area:verb` capabilities over scopes.
+pub mod capability;
 /// Restorable history of changes to files
 pub mod checkpoint;
 /// Configuration for Cicada
@@ -43,6 +48,8 @@ pub mod policy;
 /// secret mappings and filesystems are served through.
 pub mod provider;
 pub mod recovery_key;
+/// Named sets of capabilities policies grant.
+pub mod role;
 /// Store encrypted secret information
 /// which can be interpolated into files.
 pub mod secret;

@@ -48,13 +48,10 @@ pub struct UserRecord {
   // ===============
   /// The groups to which this user belongs.
   pub groups: Vec<String>,
-  /// User has full API access as an administrator.
+  /// The user is an admin: every capability on
+  /// everything, and the powers no capability grants. Users cannot
+  /// change their own flag. The first user to sign up is one.
   pub admin: bool,
-  /// User can grant and revoke other users' `admin` and
-  /// `super_admin` flags, and is the only kind of user who can
-  /// edit or delete a super admin. Users cannot change their own
-  /// flags. The first user to sign up is one.
-  pub super_admin: bool,
   // ===========
   // = NETWORK =
   // ===========
@@ -150,7 +147,6 @@ mod tests {
       external_skip_2fa: true,
       groups: vec![String::from("devs")],
       admin: true,
-      super_admin: false,
       cidr_whitelist: vec![String::from("10.0.0.0/8")],
       workload: None,
       sessions_valid_after: None,
@@ -194,7 +190,6 @@ mod tests {
     assert_eq!(user.external_skip_2fa, before.external_skip_2fa);
     assert_eq!(user.groups, before.groups);
     assert_eq!(user.admin, before.admin);
-    assert_eq!(user.super_admin, before.super_admin);
     assert_eq!(user.cidr_whitelist, before.cidr_whitelist);
     assert_eq!(user.created_at, before.created_at);
     assert_eq!(user.updated_at, before.updated_at);

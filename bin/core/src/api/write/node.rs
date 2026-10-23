@@ -10,10 +10,11 @@ use cicada_client::{
   },
   entities::{
     CheckpointingMode, EncryptedData,
+    capability::Capability,
     checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
     filesystem::{FilesystemId, FilesystemRecord},
-    node::{NodeId, NodeKind, NodeListItem},
+    node::{NodeEntity, NodeId, NodeKind, NodeListItem},
     typeid::ResourceId as _,
   },
 };
@@ -33,11 +34,13 @@ const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 const BYTE_WRITE_ATTEMPTS: usize = 5;
 
 use crate::{
-  api::write::{
-    KeyedContainer, WriteArgs, container_write_key, in_request_order,
-    restore_all_in_tx,
+  api::{
+    requirement::node_update,
+    write::{
+      KeyedContainer, WriteArgs, container_write_key,
+      in_request_order, restore_all_in_tx,
+    },
   },
-  auth::middleware::Client,
   db::{
     query::{
       self,
@@ -52,10 +55,9 @@ use crate::{
     usable_encryption_key,
   },
   filesystem_providers::ensure_filesystem_not_managed,
-  names::validate_name,
+  names::validate_node_name,
   permission::{
-    client_filesystem_access, client_interpolation,
-    ensure_client_filesystem_permission, purge_mode,
+    Access, client_interpolation_with, delete_mode_by, denied_any,
   },
 };
 
@@ -132,25 +134,47 @@ pub(super) async fn filesystem_write_key(
 }
 
 /// The checks every node write runs on the filesystem it writes
-/// (shared, so no write can forget one): the client may write the
-/// filesystem (403), and with `managed_guard`, it is not sourced
-/// from a filesystem provider (400: its tree changes only through
-/// the sync).
+/// (shared, so no write can forget one): the client holds
+/// `capability` somewhere in the filesystem, whole or on a path
+/// inside it (403: a filesystem it reaches nothing in is the same
+/// 403 whether or not it exists; the write's own path is checked
+/// once known, see [Access::ensure_path] / [Access::ensure_tree]),
+/// and with `managed_guard`, it is not sourced from a filesystem
+/// provider (400: its tree changes only through the sync).
 pub(super) async fn ensure_writable_filesystem(
-  client: &Client,
+  access: &Access,
+  capability: Capability,
   filesystem: &FilesystemId,
   managed_guard: bool,
 ) -> mogh_error::Result<()> {
-  ensure_client_filesystem_permission(
-    client,
-    filesystem.clone(),
-    true,
-  )
-  .await?;
+  access.ensure_touches(capability, filesystem)?;
   if managed_guard {
     ensure_filesystem_not_managed(filesystem).await?;
   }
   Ok(())
+}
+
+/// `name` under the folder at `parent` (`""` for the root).
+fn joined(parent: &str, name: &str) -> String {
+  if parent.is_empty() {
+    name.to_string()
+  } else {
+    format!("{parent}/{name}")
+  }
+}
+
+/// The folder of the node at `path` (`""` for a child of the root).
+fn parent_of(path: &str) -> &str {
+  path
+    .rsplit_once('/')
+    .map(|(parent, _)| parent)
+    .unwrap_or("")
+}
+
+/// Whether the node is a folder: changing it changes everything
+/// below it (see [Access::allows_tree]).
+fn is_folder(kind: NodeKind) -> bool {
+  matches!(kind, NodeKind::Folder)
 }
 
 /// When a node write is refused on a filesystem sourced from a
@@ -167,38 +191,152 @@ enum ManagedGuard {
   Never,
 }
 
-/// The node a write addresses by id, once the client may write it:
-/// [ensure_writable_filesystem] on its filesystem, with the managed
-/// guard `guard` asks for. The write itself re-checks under its
-/// lock that the node is still on that filesystem.
+/// The node a write addresses by id, with its path, once the client
+/// holds one of `capabilities` somewhere in its filesystem
+/// ([ensure_writable_filesystem], with the managed guard `guard`
+/// asks for). The write checks its capabilities on the path next
+/// ([Access::ensure_path] / [Access::ensure_tree]), and re-checks
+/// under its lock that the node is still on that filesystem.
 async fn writable_node(
-  client: &Client,
+  access: &Access,
+  capabilities: &[Capability],
   id: NodeId,
   guard: ManagedGuard,
-) -> mogh_error::Result<NodeListItem> {
+) -> mogh_error::Result<(NodeListItem, String)> {
+  // Before the lookup: a client holding none of them anywhere gets
+  // 403, never a 404 telling the ids apart.
+  access.require_any(capabilities)?;
   let node = query::node::get_node_list_item(id).await?;
   let managed_guard = match guard {
     ManagedGuard::Always => true,
     ManagedGuard::UnlessArchived => node.archived.is_none(),
     ManagedGuard::Never => false,
   };
-  ensure_writable_filesystem(client, &node.filesystem, managed_guard)
-    .await?;
-  Ok(node)
+  if !capabilities
+    .iter()
+    .any(|capability| access.touches(*capability, &node.filesystem))
+  {
+    return Err(denied_any(capabilities));
+  }
+  let path =
+    query::node::node_path(&node.filesystem, node.inode).await?;
+  if managed_guard {
+    ensure_filesystem_not_managed(&node.filesystem).await?;
+  }
+  Ok((node, path))
+}
+
+/// A write's answer: the node with its contents when the client
+/// holds `file:read` on it (at `path`), else without them (`data`
+/// null). Writing a file does not grant reading it.
+async fn served_node(
+  access: &Access,
+  node: NodeRecord,
+  path: &str,
+  interpolation: &Interpolation,
+) -> mogh_error::Result<NodeEntity> {
+  if access.allows_path(Capability::FileRead, &node.filesystem, path)
+  {
+    decrypt_node(node, interpolation).await
+  } else {
+    Ok(node.into_entity(None))
+  }
+}
+
+/// The paths of the nodes a write answers with, by id. A deleted
+/// subtree's rows are gone, so each path is built from the answer
+/// itself (a subtree is answered whole) up to its topmost node, and
+/// from there from the parent that stays, looked up once per
+/// subtree.
+async fn result_paths(
+  nodes: &[NodeRecord],
+) -> mogh_error::Result<std::collections::HashMap<String, String>> {
+  let by_inode = nodes
+    .iter()
+    .map(|node| ((node.filesystem.0.as_str(), node.inode), node))
+    .collect::<std::collections::HashMap<_, _>>();
+  let mut bases =
+    std::collections::HashMap::<(String, u64), String>::new();
+  let mut paths = std::collections::HashMap::new();
+  for node in nodes {
+    let mut segments = vec![node.name.as_str()];
+    let mut parent = node.parent;
+    let mut depth = 0;
+    while parent != 1 && depth <= nodes.len() {
+      let Some(ancestor) =
+        by_inode.get(&(node.filesystem.0.as_str(), parent))
+      else {
+        break;
+      };
+      segments.push(ancestor.name.as_str());
+      parent = ancestor.parent;
+      depth += 1;
+    }
+    segments.reverse();
+    let within = segments.join("/");
+    let path = if parent == 1 {
+      within
+    } else {
+      let key = (node.filesystem.0.clone(), parent);
+      let base = match bases.get(&key) {
+        Some(base) => base.clone(),
+        None => {
+          let base =
+            query::node::node_path(&node.filesystem, parent).await?;
+          bases.insert(key, base.clone());
+          base
+        }
+      };
+      joined(&base, &within)
+    };
+    paths.insert(node.id.0.clone(), path);
+  }
+  Ok(paths)
+}
+
+/// [served_node] for the answers listing nodes, decrypting lossily
+/// (see [decrypt_nodes_lossy]), each node by its path
+/// ([result_paths]).
+async fn served_nodes_lossy(
+  access: &Access,
+  nodes: Vec<NodeRecord>,
+  interpolation: &Interpolation,
+) -> mogh_error::Result<Vec<NodeEntity>> {
+  let paths = result_paths(&nodes).await?;
+  let (readable, unreadable): (Vec<_>, Vec<_>) =
+    nodes.into_iter().partition(|node| {
+      paths.get(&node.id.0).is_some_and(|path| {
+        access.allows_path(
+          Capability::FileRead,
+          &node.filesystem,
+          path,
+        )
+      })
+    });
+  let mut served = decrypt_nodes_lossy(readable, interpolation).await;
+  served.extend(
+    unreadable.into_iter().map(|node| node.into_entity(None)),
+  );
+  Ok(served)
 }
 
 /// [writable_node] for a batch (BatchDeleteNodes / BatchRestoreNodes),
-/// request order kept: the batch's nodes read in one query, the
-/// client's access resolved once, and the managed guard checked once
-/// per filesystem. Nodes on filesystems the client cannot write are
-/// dropped (the batch rule: only permission failures are skipped);
-/// an unknown id (404) or a managed filesystem (400) fails the
-/// batch, as the single request would.
+/// request order kept: the batch's nodes and their paths read in
+/// one query each, and the managed guard checked once per
+/// filesystem. Nodes the client lacks every `capability` on (on the
+/// node, and for a folder everything below it) are dropped (the
+/// batch rule: only permission failures are skipped); an unknown id
+/// (404) or a managed filesystem (400) fails the batch, as the
+/// single request would.
 async fn permitted_nodes(
-  client: &Client,
+  access: &Access,
+  capabilities: &[Capability],
   ids: Vec<NodeId>,
   guard: ManagedGuard,
-) -> mogh_error::Result<Vec<NodeListItem>> {
+) -> mogh_error::Result<Vec<(NodeListItem, String)>> {
+  // The batch's gate first: a client holding none of them anywhere
+  // gets 403, before any lookup.
+  access.require_any(capabilities)?;
   let ids = crate::db::sql::ids_uuid(&ids)?;
   let found = query::node::list_node_list_items(&ids)
     .await?
@@ -206,19 +344,27 @@ async fn permitted_nodes(
     .map(|node| Ok((crate::db::sql::id_uuid(&node.id)?, node)))
     .collect::<mogh_error::Result<std::collections::HashMap<_, _>>>(
     )?;
-  let access = client_filesystem_access(client).await?;
+  let paths = query::node::node_paths(&ids).await?;
   let mut permitted = Vec::with_capacity(ids.len());
   for id in ids {
     let node = found
       .get(&id)
       .context("No node found with given ID")
       .status_code(StatusCode::NOT_FOUND)?;
-    if access.can_write(&node.filesystem) {
-      permitted.push(node.clone());
+    let path = paths.get(&id).cloned().unwrap_or_default();
+    if capabilities.iter().any(|capability| {
+      access.allows_tree(
+        *capability,
+        &node.filesystem,
+        &path,
+        is_folder(node.kind),
+      )
+    }) {
+      permitted.push((node.clone(), path));
     }
   }
   let mut checked = std::collections::HashSet::new();
-  for node in &permitted {
+  for (node, _) in &permitted {
     let managed_guard = match guard {
       ManagedGuard::Always => true,
       ManagedGuard::UnlessArchived => node.archived.is_none(),
@@ -254,16 +400,33 @@ impl Resolve<WriteArgs> for CreateNode {
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    ensure_writable_filesystem(client, &self.filesystem, true)
-      .await?;
-    self.name = validate_name("node", &self.name)?;
+    let access = Access::of(client).await?;
+    ensure_writable_filesystem(
+      &access,
+      Capability::FileCreate,
+      &self.filesystem,
+      true,
+    )
+    .await?;
+    self.name = validate_node_name(&self.name)?;
     validate_perm(self.perm)?;
+    // `file:create` covering the new node's path: the filesystem,
+    // or a folder entry on the parent or above it.
+    let path = joined(
+      &query::node::node_path(&self.filesystem, self.parent).await?,
+      &self.name,
+    );
+    access.ensure_path(
+      Capability::FileCreate,
+      &self.filesystem,
+      &path,
+    )?;
 
     // Validated before the create. The response settings must not
     // fail a request whose write already committed (the audit
     // record and change events follow the result).
-    let interpolation = client_interpolation(
-      client,
+    let interpolation = client_interpolation_with(
+      &access,
       self.interpolated,
       std::mem::take(&mut self.environments),
     )
@@ -348,7 +511,7 @@ impl Resolve<WriteArgs> for CreateNode {
         .await?
       }
     };
-    decrypt_node(node, &interpolation).await
+    served_node(&access, node, &path, &interpolation).await
   }
 }
 
@@ -384,7 +547,78 @@ impl Resolve<WriteArgs> for UpdateNode {
     } else {
       ManagedGuard::Never
     };
-    let node = writable_node(client, self.id.clone(), guard).await?;
+    // A rename takes `file:rename`, a move to another folder
+    // `file:move`, the other fields `file:update`: the request opens
+    // with one (see node_update) and takes each part it sets.
+    let access = Access::of(client).await?;
+    let (node, path) = writable_node(
+      &access,
+      &node_update(&self),
+      self.id.clone(),
+      guard,
+    )
+    .await?;
+    // A name or a parent sent unchanged is no rename or move.
+    if let Some(name) = &self.name {
+      self.name = Some(validate_node_name(name)?);
+    }
+    let folder = is_folder(node.kind);
+    let renamed =
+      self.name.as_ref().is_some_and(|name| *name != node.name);
+    let moved =
+      self.parent.is_some_and(|parent| parent != node.parent);
+    if self.perm.is_some()
+      || self.checkpointing.is_some()
+      || self.interpolation.is_some()
+    {
+      access.ensure_path(
+        Capability::FileUpdate,
+        &node.filesystem,
+        &path,
+      )?;
+    }
+    // A rename or a move changes the path of the node and everything
+    // below it, and hands them to the holders of the path they land
+    // at: it takes its capability and `file:read` on all of them, and
+    // `file:create` covering the new path.
+    let mut landed = path.clone();
+    if renamed || moved {
+      if renamed {
+        access.ensure_tree(
+          Capability::FileRename,
+          &node.filesystem,
+          &path,
+          folder,
+        )?;
+      }
+      if moved {
+        access.ensure_tree(
+          Capability::FileMove,
+          &node.filesystem,
+          &path,
+          folder,
+        )?;
+      }
+      access.ensure_tree(
+        Capability::FileRead,
+        &node.filesystem,
+        &path,
+        folder,
+      )?;
+      let parent = match self.parent.filter(|_| moved) {
+        Some(parent) => {
+          query::node::node_path(&node.filesystem, parent).await?
+        }
+        None => parent_of(&path).to_string(),
+      };
+      landed =
+        joined(&parent, self.name.as_deref().unwrap_or(&node.name));
+      access.ensure_path(
+        Capability::FileCreate,
+        &node.filesystem,
+        &landed,
+      )?;
+    }
     // Archived (or on an archived filesystem): restore it first.
     query::node::ensure_writable(
       &node.name,
@@ -392,19 +626,16 @@ impl Resolve<WriteArgs> for UpdateNode {
       &node.filesystem,
     )
     .await?;
-    if let Some(name) = &self.name {
-      self.name = Some(validate_name("node", name)?);
-    }
     validate_perm(self.perm)?;
-    let interpolation = client_interpolation(
-      client,
+    let interpolation = client_interpolation_with(
+      &access,
       self.interpolated.unwrap_or_default(),
       std::mem::take(&mut self.environments),
     )
     .await?;
     let node =
       query::node::update_node(self, &node.filesystem).await?;
-    decrypt_node(node, &interpolation).await
+    served_node(&access, node, &landed, &interpolation).await
   }
 }
 
@@ -427,9 +658,19 @@ impl Resolve<WriteArgs> for UpdateNodeData {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let node =
-      writable_node(client, self.id.clone(), ManagedGuard::Always)
-        .await?;
+    let access = Access::of(client).await?;
+    let (node, path) = writable_node(
+      &access,
+      &[Capability::FileUpdate],
+      self.id.clone(),
+      ManagedGuard::Always,
+    )
+    .await?;
+    access.ensure_path(
+      Capability::FileUpdate,
+      &node.filesystem,
+      &path,
+    )?;
     // Archived (or on an archived filesystem): restore it first.
     query::node::ensure_writable(
       &node.name,
@@ -441,8 +682,8 @@ impl Resolve<WriteArgs> for UpdateNodeData {
     // Validated before the write. The response settings must not
     // fail a request whose write already committed (the audit
     // record and change events follow the result).
-    let interpolation = client_interpolation(
-      client,
+    let interpolation = client_interpolation_with(
+      &access,
       self.interpolated,
       self.environments,
     )
@@ -502,7 +743,7 @@ impl Resolve<WriteArgs> for UpdateNodeData {
     )
     .await?;
 
-    decrypt_node(node, &interpolation).await
+    served_node(&access, node, &path, &interpolation).await
   }
 }
 
@@ -532,8 +773,14 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
     // The filesystem is checked before the node is looked up: to a
     // scoped client, a filesystem it may not write is the same 403
     // whether or not it exists (no existence oracle).
-    ensure_writable_filesystem(client, &self.filesystem, true)
-      .await?;
+    let access = Access::of(client).await?;
+    ensure_writable_filesystem(
+      &access,
+      Capability::FileUpdate,
+      &self.filesystem,
+      true,
+    )
+    .await?;
     let find = || {
       query::node::find_node(FindNode {
         filesystem: self.filesystem.clone(),
@@ -547,11 +794,18 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
     };
     let node = find().await?;
     ensure_file(node.kind)?;
+    let path =
+      query::node::node_path(&node.filesystem, node.inode).await?;
+    access.ensure_path(
+      Capability::FileUpdate,
+      &node.filesystem,
+      &path,
+    )?;
     // Validated before the write. The response settings must not
     // fail a request whose write already committed (the audit
     // record and change events follow the result).
-    let interpolation = client_interpolation(
-      client,
+    let interpolation = client_interpolation_with(
+      &access,
       self.interpolated,
       self.environments,
     )
@@ -652,7 +906,8 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
         )
         .await?
       {
-        return decrypt_node(written, &interpolation).await;
+        return served_node(&access, written, &path, &interpolation)
+          .await;
       }
     }
 
@@ -733,8 +988,21 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
   ) -> Result<Self::Response, Self::Error> {
     let node = query::node::get_node(&self.id.0).await?;
     // A re-wrap leaves the contents, and so the synced tree, alone.
-    ensure_writable_filesystem(client, &node.filesystem, false)
-      .await?;
+    let access = Access::of(client).await?;
+    ensure_writable_filesystem(
+      &access,
+      Capability::FileUpdate,
+      &node.filesystem,
+      false,
+    )
+    .await?;
+    let path =
+      query::node::node_path(&node.filesystem, node.inode).await?;
+    access.ensure_path(
+      Capability::FileUpdate,
+      &node.filesystem,
+      &path,
+    )?;
     // Archived (or on an archived filesystem): restore it first.
     query::node::ensure_writable(
       &node.name,
@@ -745,8 +1013,8 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
     // Validated before the rotation. The response settings must
     // not fail a request whose write already committed (the audit
     // record and change events follow the result).
-    let interpolation = client_interpolation(
-      client,
+    let interpolation = client_interpolation_with(
+      &access,
       self.interpolated,
       self.environments,
     )
@@ -773,7 +1041,7 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
       &expected_key,
     )
     .await?;
-    decrypt_node(node, &interpolation).await
+    served_node(&access, node, &path, &interpolation).await
   }
 }
 
@@ -796,17 +1064,65 @@ impl Resolve<WriteArgs> for MoveNode {
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let node =
-      writable_node(client, self.id.clone(), ManagedGuard::Always)
+    let access = Access::of(client).await?;
+    let (node, path) = writable_node(
+      &access,
+      &[Capability::FileMove],
+      self.id.clone(),
+      ManagedGuard::Always,
+    )
+    .await?;
+
+    // A move hands the node and everything below it to the holders
+    // of the path it lands at (another filesystem's readers, a
+    // folder entry's): it takes `file:move` and `file:read` on all
+    // of them, and `file:create` covering the destination, or a
+    // client could move files it cannot read where it reads.
+    let folder = is_folder(node.kind);
+    access.ensure_tree(
+      Capability::FileMove,
+      &node.filesystem,
+      &path,
+      folder,
+    )?;
+    access.ensure_tree(
+      Capability::FileRead,
+      &node.filesystem,
+      &path,
+      folder,
+    )?;
+    let destination = match &self.filesystem {
+      Some(filesystem)
+        if !super::same_id(filesystem, &node.filesystem) =>
+      {
+        ensure_writable_filesystem(
+          &access,
+          Capability::FileCreate,
+          filesystem,
+          true,
+        )
         .await?;
+        filesystem.clone()
+      }
+      // Naming the node's own filesystem is a plain move within it.
+      _ => node.filesystem.clone(),
+    };
+    let landed = joined(
+      &query::node::node_path(
+        &destination,
+        self.parent.unwrap_or(node.parent),
+      )
+      .await?,
+      &node.name,
+    );
+    access.ensure_path(
+      Capability::FileCreate,
+      &destination,
+      &landed,
+    )?;
 
-    // If moving filesystem, ensure also has write permission on this one.
-    if let Some(filesystem) = &self.filesystem {
-      ensure_writable_filesystem(client, filesystem, true).await?;
-    }
-
-    let interpolation = client_interpolation(
-      client,
+    let interpolation = client_interpolation_with(
+      &access,
       self.interpolated.unwrap_or_default(),
       std::mem::take(&mut self.environments),
     )
@@ -821,7 +1137,7 @@ impl Resolve<WriteArgs> for MoveNode {
     if node.filesystem.0 != source.0 {
       rekey_moved_subtree(&node).await?;
     }
-    decrypt_node(node, &interpolation).await
+    served_node(&access, node, &landed, &interpolation).await
   }
 }
 
@@ -889,32 +1205,88 @@ impl Resolve<WriteArgs> for DeleteNode {
   ) -> Result<Self::Response, Self::Error> {
     // Purging an already archived node (the second-stage delete)
     // stays allowed on a managed filesystem, see ManagedGuard.
-    let node = writable_node(
-      client,
+    let access = Access::of(client).await?;
+    let (node, path) = writable_node(
+      &access,
+      &[Capability::FileDelete, Capability::FilePurge],
       self.id.clone(),
       ManagedGuard::UnlessArchived,
     )
     .await?;
+    let folder = is_folder(node.kind);
+    // Moving the children to another folder is a move of each: it
+    // takes `file:move` and `file:read` on them, and `file:create`
+    // covering where they land (ignored on an archived node, whose
+    // purge takes the subtree).
+    if let Some(destination) = self
+      .move_children
+      .filter(|_| folder && node.archived.is_none())
+    {
+      let parent =
+        query::node::node_path(&node.filesystem, destination).await?;
+      for child in query::node::list_child_nodes(
+        node.filesystem.clone(),
+        node.inode,
+        &[],
+        Page::ALL,
+        Default::default(),
+      )
+      .await?
+      {
+        let child_path = joined(&path, &child.name);
+        let child_folder = is_folder(child.kind);
+        for capability in [Capability::FileMove, Capability::FileRead]
+        {
+          access.ensure_tree(
+            capability,
+            &node.filesystem,
+            &child_path,
+            child_folder,
+          )?;
+        }
+        access.ensure_path(
+          Capability::FileCreate,
+          &node.filesystem,
+          &joined(&parent, &child.name),
+        )?;
+      }
+    }
     // Validated before the delete: the response settings must not
     // fail a request whose write already committed.
-    let interpolation = client_interpolation(
-      client,
+    let interpolation = client_interpolation_with(
+      &access,
       self.interpolated,
       self.environments,
     )
     .await?;
     // The delete re-reads the node under its lock, and refuses
     // (409) if it left the filesystem checked here in the meantime.
-    // Archived by then, it is purged by an admin only (403
-    // otherwise, see purge_mode).
+    // Archived by then, it is purged by a client holding
+    // `file:purge` on it (and a folder's subtree) only (403
+    // otherwise, see delete_mode_by).
+    let purge = delete_mode_by(
+      access.allows_tree(
+        Capability::FileDelete,
+        &node.filesystem,
+        &path,
+        folder,
+      ),
+      access.allows_tree(
+        Capability::FilePurge,
+        &node.filesystem,
+        &path,
+        folder,
+      ),
+      false,
+    );
     let deleted = query::node::delete_node_with(
       self.id,
       &node.filesystem,
       self.move_children,
-      purge_mode(client, false),
+      purge,
     )
     .await?;
-    Ok(decrypt_nodes_lossy(deleted, &interpolation).await)
+    served_nodes_lossy(&access, deleted, &interpolation).await
   }
 }
 
@@ -935,10 +1307,11 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
+    let access = Access::of(client).await?;
     // Validated before the delete: the response settings must not
     // fail a request whose write already committed.
-    let interpolation = client_interpolation(
-      client,
+    let interpolation = client_interpolation_with(
+      &access,
       self.interpolated,
       self.environments,
     )
@@ -948,28 +1321,52 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
     // permitted_nodes. Archived nodes purge without touching the
     // active tree, so the managed guard does not apply to them (see
     // DeleteNode).
-    let nodes =
-      permitted_nodes(client, self.ids, ManagedGuard::UnlessArchived)
-        .await?;
+    let nodes = permitted_nodes(
+      &access,
+      &[Capability::FileDelete, Capability::FilePurge],
+      self.ids,
+      ManagedGuard::UnlessArchived,
+    )
+    .await?;
     if nodes.is_empty() {
       return Ok(Vec::new());
     }
-    // Archived nodes are purged by an admin only: for anyone else
-    // they are left out like the ids above (see purge_mode). Each
-    // node goes with the filesystem it was authorized on, checked
-    // again under the delete's lock (409 if it moved).
-    let requested =
-      nodes.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
+    // Archived nodes are purged where the client holds `file:purge`
+    // only: elsewhere they are left out like the ids above (see
+    // delete_mode). Each node goes with the filesystem it was
+    // authorized on, checked again under the delete's lock (409 if
+    // it moved).
+    let requested = nodes
+      .iter()
+      .map(|(node, _)| node.id.clone())
+      .collect::<Vec<_>>();
     let deleted = query::node::batch_delete_nodes_with(
       nodes
         .into_iter()
-        .map(|node| (node.id, node.filesystem))
+        .map(|(node, path)| {
+          let folder = is_folder(node.kind);
+          let purge = delete_mode_by(
+            access.allows_tree(
+              Capability::FileDelete,
+              &node.filesystem,
+              &path,
+              folder,
+            ),
+            access.allows_tree(
+              Capability::FilePurge,
+              &node.filesystem,
+              &path,
+              folder,
+            ),
+            true,
+          );
+          (node.id, node.filesystem, purge)
+        })
         .collect(),
-      purge_mode(client, true),
     )
     .await?;
     let mut deleted =
-      decrypt_nodes_lossy(deleted, &interpolation).await;
+      served_nodes_lossy(&access, deleted, &interpolation).await?;
     in_request_order(&mut deleted, &requested, |node| &node.id);
     Ok(deleted)
   }
@@ -992,14 +1389,26 @@ impl Resolve<WriteArgs> for RestoreNode {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let node =
-      writable_node(client, self.id.clone(), ManagedGuard::Always)
-        .await?;
+    let access = Access::of(client).await?;
+    let (node, path) = writable_node(
+      &access,
+      &[Capability::FileRestore],
+      self.id.clone(),
+      ManagedGuard::Always,
+    )
+    .await?;
+    // On the path the node comes back to, a folder's subtree with it.
+    access.ensure_tree(
+      Capability::FileRestore,
+      &node.filesystem,
+      &path,
+      is_folder(node.kind),
+    )?;
     // Validated before the restore: the response settings must
     // not fail a request whose write already committed (the
     // audit record and change events follow the result).
-    let interpolation = client_interpolation(
-      client,
+    let interpolation = client_interpolation_with(
+      &access,
       self.interpolated,
       self.environments,
     )
@@ -1008,7 +1417,7 @@ impl Resolve<WriteArgs> for RestoreNode {
     // (409) if it left the filesystem checked here in the meantime.
     let restored =
       query::node::restore_node(self.id, &node.filesystem).await?;
-    Ok(decrypt_nodes_lossy(restored, &interpolation).await)
+    served_nodes_lossy(&access, restored, &interpolation).await
   }
 }
 
@@ -1029,10 +1438,11 @@ impl Resolve<WriteArgs> for BatchRestoreNodes {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
+    let access = Access::of(client).await?;
     // Validated before the restores: the response settings must
     // not fail a request whose writes already committed.
-    let interpolation = client_interpolation(
-      client,
+    let interpolation = client_interpolation_with(
+      &access,
       self.interpolated,
       self.environments,
     )
@@ -1041,14 +1451,18 @@ impl Resolve<WriteArgs> for BatchRestoreNodes {
     // (unknown id, managed filesystem) fails the batch, see
     // permitted_nodes. The archive state rides along so the loop
     // below needs no second fetch.
-    let nodes =
-      permitted_nodes(client, self.ids, ManagedGuard::Always)
-        .await?
-        .into_iter()
-        .map(|node| {
-          (node.id, node.archived.is_some(), node.filesystem)
-        })
-        .collect::<Vec<_>>();
+    let nodes = permitted_nodes(
+      &access,
+      &[Capability::FileRestore],
+      self.ids,
+      ManagedGuard::Always,
+    )
+    .await?
+    .into_iter()
+    .map(|(node, _)| {
+      (node.id, node.archived.is_some(), node.filesystem)
+    })
+    .collect::<Vec<_>>();
     let requested =
       nodes.iter().map(|(id, ..)| id.clone()).collect::<Vec<_>>();
     // Unlike RestoreNode, an id that is not archived is skipped
@@ -1085,7 +1499,7 @@ impl Resolve<WriteArgs> for BatchRestoreNodes {
       .flatten()
       .collect();
     let mut restored =
-      decrypt_nodes_lossy(restored, &interpolation).await;
+      served_nodes_lossy(&access, restored, &interpolation).await?;
     in_request_order(&mut restored, &requested, |node| &node.id);
     Ok(restored)
   }
@@ -1108,10 +1522,32 @@ impl Resolve<WriteArgs> for CopyNode {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
+    // Before the lookup: a client holding `file:create` nowhere gets
+    // 403, never a 404 telling the ids apart.
+    let access = Access::of(client).await?;
+    access.require(Capability::FileCreate)?;
     let source = query::node::get_node(&self.id.0).await?;
     // The copy lands in the same (source) filesystem.
-    ensure_writable_filesystem(client, &source.filesystem, true)
-      .await?;
+    ensure_writable_filesystem(
+      &access,
+      Capability::FileCreate,
+      &source.filesystem,
+      true,
+    )
+    .await?;
+    // A copy reads its source (and a folder's subtree) and creates
+    // the copy where it lands: `file:read` on the one, `file:create`
+    // covering the other, or a client could copy what it cannot
+    // read to where it reads.
+    let source_path =
+      query::node::node_path(&source.filesystem, source.inode)
+        .await?;
+    access.ensure_tree(
+      Capability::FileRead,
+      &source.filesystem,
+      &source_path,
+      is_folder(source.kind),
+    )?;
     // Archived (or on an archived filesystem): restore it first,
     // like every other node write. The archive is not the active
     // tree: an archived file copied would come back without a
@@ -1123,14 +1559,24 @@ impl Resolve<WriteArgs> for CopyNode {
       &source.filesystem,
     )
     .await?;
-    let name = validate_name("node", &self.name)?;
+    let name = validate_node_name(&self.name)?;
     let filesystem =
       query::filesystem::get_filesystem(source.filesystem.0.clone())
         .await?;
     let parent = self.parent.unwrap_or(source.parent);
+    let landed = joined(
+      &query::node::node_path(&source.filesystem, parent).await?,
+      &name,
+    );
+    access.ensure_path(
+      Capability::FileCreate,
+      &source.filesystem,
+      &landed,
+    )?;
     let root =
       copy_node_tree(source, parent, name, &filesystem).await?;
-    decrypt_node(root, &Interpolation::Disabled).await
+    served_node(&access, root, &landed, &Interpolation::Disabled)
+      .await
   }
 }
 

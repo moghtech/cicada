@@ -1,10 +1,9 @@
 //! The Mogh supporter key (`mogh_supporter`), whose api is served
-//! with [CicadaAuthImpl]. The key is long, so it is no config setting: a
-//! super admin sets it in the UI or with Terraform (`SetSupporterKey`),
-//! and it is an
-//! app secret, kept in an envelope under the app key (the
-//! `supporter_key` table, one row) and moved with the other app
-//! secrets when the app key changes.
+//! with [CicadaAuthImpl]. The key is long, so it is no config
+//! setting: an admin sets it in the UI or with Terraform
+//! (`SetSupporterKey`), and it is an app secret, kept in an
+//! envelope under the app key (the `supporter_key` table, one row)
+//! and moved with the other app secrets when the app key changes.
 //!
 //! The branding of an organization's key (`SetSupporterBranding`:
 //! its icon, the icon's size, and whether it takes the place of the

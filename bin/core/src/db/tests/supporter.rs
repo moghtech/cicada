@@ -1,14 +1,14 @@
 use super::*;
 
-/// The supporter key api (`mogh_supporter`) on Cicada: the key a
-/// super admin sets is an app secret in an envelope under the app
+/// The supporter key api (`mogh_supporter`) on Cicada: the key an
+/// admin sets is an app secret in an envelope under the app
 /// key, served signed for the browser's nonce (never itself) to
 /// every user once it verifies under the root keys Core trusts,
-/// managed by super admins alone, counted as the key's
+/// managed by admins alone, counted as the key's
 /// usage, and moved with the other app secrets when the app key
 /// changes (or its key is rotated). The branding of an
 /// organization's key is kept next to it as it is, read by every
-/// user, set by super admins alone, and outlives the key.
+/// user, set by admins alone, and outlives the key.
 pub(super) async fn supporter_suite() {
   use axum::{
     Router, body::Body, extract::ConnectInfo, http::StatusCode,
@@ -35,13 +35,12 @@ pub(super) async fn supporter_suite() {
     .await
     .unwrap();
 
-  let Client::User(super_user) =
-    super_admin_client("supporter-super").await
+  let Client::User(admin) = admin_client("supporter-admin").await
   else {
     unreachable!()
   };
-  let Client::User(admin_user) =
-    user_client("supporter-admin", true, Vec::new()).await
+  let Client::User(manager) =
+    manager_client("supporter-manager").await
   else {
     unreachable!()
   };
@@ -52,8 +51,8 @@ pub(super) async fn supporter_suite() {
       .unwrap()
       .jwt
   };
-  let super_jwt = jwt(&super_user.id.0);
-  let admin_jwt = jwt(&admin_user.id.0);
+  let admin_jwt = jwt(&admin.id.0);
+  let manager_jwt = jwt(&manager.id.0);
 
   // Nothing stored, nothing configured: no key in use.
   mogh_supporter::server::init::<CicadaAuthImpl>()
@@ -88,10 +87,10 @@ pub(super) async fn supporter_suite() {
   let nonce = serde_json::json!({ "nonce": fixture::NONCE });
   let empty = serde_json::json!({});
 
-  // Without a key: null for everyone, the info for super admins.
+  // Without a key: null for everyone, the info for admins alone.
   let (status, key) = send(
     "/supporter/read/GetSupporterKey",
-    &admin_jwt,
+    &manager_jwt,
     nonce.clone(),
   )
   .await;
@@ -99,14 +98,14 @@ pub(super) async fn supporter_suite() {
   assert!(key.is_null());
   let (status, _) = send(
     "/supporter/read/GetSupporterKeyInfo",
-    &admin_jwt,
+    &manager_jwt,
     empty.clone(),
   )
   .await;
-  assert_eq!(status, StatusCode::FORBIDDEN, "admins see no info");
+  assert_eq!(status, StatusCode::FORBIDDEN, "managers see no info");
   let (status, info) = send(
     "/supporter/read/GetSupporterKeyInfo",
-    &super_jwt,
+    &admin_jwt,
     empty.clone(),
   )
   .await;
@@ -116,7 +115,7 @@ pub(super) async fn supporter_suite() {
   // A bad nonce is a 400 either way.
   let (status, _) = send(
     "/supporter/read/GetSupporterKey",
-    &super_jwt,
+    &admin_jwt,
     serde_json::json!({ "nonce": "short" }),
   )
   .await;
@@ -132,16 +131,19 @@ pub(super) async fn supporter_suite() {
     unreachable!()
   };
 
-  // Setting the key takes a super admin, and a key which parses.
+  // Setting the key takes an admin, and a key which parses.
   let set = serde_json::json!({ "key": format!(" {cicada_key}\n") });
-  let (status, _) =
-    send("/supporter/write/SetSupporterKey", &admin_jwt, set.clone())
-      .await;
+  let (status, _) = send(
+    "/supporter/write/SetSupporterKey",
+    &manager_jwt,
+    set.clone(),
+  )
+  .await;
   assert_eq!(status, StatusCode::FORBIDDEN);
   assert!(sk::get_supporter_key().await.unwrap().is_none());
   let (status, error) = send(
     "/supporter/write/SetSupporterKey",
-    &super_jwt,
+    &admin_jwt,
     serde_json::json!({ "key": "not.a.key" }),
   )
   .await;
@@ -158,7 +160,7 @@ pub(super) async fn supporter_suite() {
   // Cicada. Nothing is stored, served or branded.
   let (status, error) = send(
     "/supporter/write/SetSupporterKey",
-    &super_jwt,
+    &admin_jwt,
     serde_json::json!({ "key": fixture::KEY }),
   )
   .await;
@@ -169,7 +171,7 @@ pub(super) async fn supporter_suite() {
   assert!(sk::get_supporter_key().await.unwrap().is_none());
   let (status, info) = send(
     "/supporter/read/GetSupporterKeyInfo",
-    &super_jwt,
+    &admin_jwt,
     empty.clone(),
   )
   .await;
@@ -177,7 +179,7 @@ pub(super) async fn supporter_suite() {
   assert_eq!(info["source"], "None");
   let (status, key) = send(
     "/supporter/read/GetSupporterKey",
-    &admin_jwt,
+    &manager_jwt,
     nonce.clone(),
   )
   .await;
@@ -185,7 +187,7 @@ pub(super) async fn supporter_suite() {
   assert!(key.is_null(), "a refused key was served");
   let (status, error) = send(
     "/supporter/write/SetSupporterBranding",
-    &super_jwt,
+    &admin_jwt,
     serde_json::json!({ "branding": { "icon": "/logo.png" } }),
   )
   .await;
@@ -193,7 +195,7 @@ pub(super) async fn supporter_suite() {
 
   // Cicada's key verifies: no problem.
   let (status, info) =
-    send("/supporter/write/SetSupporterKey", &super_jwt, set).await;
+    send("/supporter/write/SetSupporterKey", &admin_jwt, set).await;
   assert_eq!(status, StatusCode::OK, "{info}");
   assert_eq!(info["source"], "Stored");
   assert_eq!(info["supporter"]["name"], fixture::NAME);
@@ -204,7 +206,7 @@ pub(super) async fn supporter_suite() {
   // the key, and the instance key's signature.
   let (status, key) = send(
     "/supporter/read/GetSupporterKey",
-    &admin_jwt,
+    &manager_jwt,
     nonce.clone(),
   )
   .await;
@@ -286,8 +288,8 @@ pub(super) async fn supporter_suite() {
     cicada_key
   );
 
-  // A key-wide rotation moves it too; off the app key only for a
-  // super admin, like the TOTP secrets.
+  // A key-wide rotation moves it too; off the app key only for an
+  // admin, like the TOTP secrets.
   let key_3 = seeded_memory_key("supporter-key-3", 113).await;
   let refused =
     rotate_key_contents(&app_key_2.id, &key_3.id, Vec::new(), false)
@@ -325,7 +327,7 @@ pub(super) async fn supporter_suite() {
     "uppercase_name": false,
   });
   let (status, branding) =
-    send(read_branding, &admin_jwt, empty.clone()).await;
+    send(read_branding, &manager_jwt, empty.clone()).await;
   assert_eq!(status, StatusCode::OK);
   assert_eq!(branding, unbranded);
   assert!(sb::get_supporter_branding().await.unwrap().is_none());
@@ -337,7 +339,7 @@ pub(super) async fn supporter_suite() {
       .is_none()
   );
 
-  // Set by a super admin alone, and only what is valid.
+  // Set by an admin alone, and only what is valid.
   let acme = serde_json::json!({ "branding": {
     "icon": " /icons/acme.png\n",
     "icon_width": 120,
@@ -348,7 +350,7 @@ pub(super) async fn supporter_suite() {
     "uppercase_name": true,
   }});
   let (status, _) =
-    send(write_branding, &admin_jwt, acme.clone()).await;
+    send(write_branding, &manager_jwt, acme.clone()).await;
   assert_eq!(status, StatusCode::FORBIDDEN);
   for (bad, reason) in [
     (
@@ -366,7 +368,7 @@ pub(super) async fn supporter_suite() {
   ] {
     let (status, error) = send(
       write_branding,
-      &super_jwt,
+      &admin_jwt,
       serde_json::json!({ "branding": bad }),
     )
     .await;
@@ -390,11 +392,11 @@ pub(super) async fn supporter_suite() {
     "uppercase_name": true,
   });
   let (status, set) =
-    send(write_branding, &super_jwt, acme.clone()).await;
+    send(write_branding, &admin_jwt, acme.clone()).await;
   assert_eq!(status, StatusCode::OK, "{set}");
   assert_eq!(set, kept);
   let (status, branding) =
-    send(read_branding, &admin_jwt, empty.clone()).await;
+    send(read_branding, &manager_jwt, empty.clone()).await;
   assert_eq!(status, StatusCode::OK);
   assert_eq!(branding, kept);
   assert_eq!(
@@ -416,7 +418,7 @@ pub(super) async fn supporter_suite() {
   // Never without an icon: nothing would name the supporter.
   let (status, set) = send(
     write_branding,
-    &super_jwt,
+    &admin_jwt,
     serde_json::json!({ "branding": {
       "replace_home": true,
       "hide_name": true,
@@ -442,7 +444,7 @@ pub(super) async fn supporter_suite() {
   );
   let (status, set) = send(
     write_branding,
-    &super_jwt,
+    &admin_jwt,
     serde_json::json!({ "branding": { "icon": icon } }),
   )
   .await;
@@ -461,7 +463,7 @@ pub(super) async fn supporter_suite() {
   // One byte more is refused with the sizes, never the image.
   let (status, error) = send(
     write_branding,
-    &super_jwt,
+    &admin_jwt,
     serde_json::json!({ "branding": { "icon": format!(
       "data:image/png;base64,{}=",
       "A".repeat(MAX_ICON_BYTES / 3 * 4 + 3)
@@ -480,18 +482,18 @@ pub(super) async fn supporter_suite() {
   );
   assert!(!error.contains("AAAAAAAA"));
 
-  // Removed by a super admin alone: nothing stored, served to
+  // Removed by an admin alone: nothing stored, served to
   // nobody, the key free again.
   let (status, _) = send(
     "/supporter/write/DeleteSupporterKey",
-    &admin_jwt,
+    &manager_jwt,
     empty.clone(),
   )
   .await;
   assert_eq!(status, StatusCode::FORBIDDEN);
   let (status, info) = send(
     "/supporter/write/DeleteSupporterKey",
-    &super_jwt,
+    &admin_jwt,
     empty.clone(),
   )
   .await;
@@ -499,7 +501,8 @@ pub(super) async fn supporter_suite() {
   assert_eq!(info["source"], "None");
   assert!(sk::get_supporter_key().await.unwrap().is_none());
   let (status, key) =
-    send("/supporter/read/GetSupporterKey", &admin_jwt, nonce).await;
+    send("/supporter/read/GetSupporterKey", &manager_jwt, nonce)
+      .await;
   assert_eq!(status, StatusCode::OK);
   assert!(key.is_null());
   assert!(
@@ -512,10 +515,10 @@ pub(super) async fn supporter_suite() {
   // it verified. Without an organization's key only the default is
   // accepted, which clears it.
   let (status, branding) =
-    send(read_branding, &admin_jwt, empty.clone()).await;
+    send(read_branding, &manager_jwt, empty.clone()).await;
   assert_eq!(status, StatusCode::OK);
   assert_eq!(branding, uploaded);
-  let (status, error) = send(write_branding, &super_jwt, acme).await;
+  let (status, error) = send(write_branding, &admin_jwt, acme).await;
   assert_eq!(status, StatusCode::BAD_REQUEST);
   assert!(
     error.to_string().contains("organizations and sponsors"),
@@ -523,7 +526,7 @@ pub(super) async fn supporter_suite() {
   );
   let (status, cleared) = send(
     write_branding,
-    &super_jwt,
+    &admin_jwt,
     serde_json::json!({ "branding": {} }),
   )
   .await;

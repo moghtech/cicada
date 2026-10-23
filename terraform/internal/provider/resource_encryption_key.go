@@ -158,10 +158,11 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"- `Memory` keys are held in memory only and must be initialized through the API " +
 			"(`InitializeEncryptionKey`, or Initialize on the key's page) after every Cicada Core restart, " +
 			"with their material: `key`, required at creation (see `key`).\n" +
-			"- `Disk` keys are loaded from a base64 encoded key file on the Cicada Core host, at `path`. " +
-			"If the file does not exist it is created with the (generated or provided) key. Setting or " +
-			"changing a `Disk` key's `path` needs a **super-admin** key (403 otherwise), so creating a " +
-			"`Disk` key does too: Core reads and writes the file it names.\n" +
+			"- `Disk` keys are loaded from a base64 encoded key file on the Cicada Core host, at `path` " +
+			"(unset, `<name>.ec` in Core's key directory). If the file does not exist it is created with " +
+			"the (generated or provided) key. Core reads and writes the file it names, so setting or " +
+			"changing an absolute `path` needs an **admin** key (403 otherwise), and so does adopting a " +
+			"key file which already exists.\n" +
 			"- `Database` keys are stored in the database row itself. This is an **unsafe development option**.\n" +
 			"- `External` keys live in the KMS of a `cicada_provider` (`provider_id`, required; setting " +
 			"it is what makes a key `External`, so `kind` may be omitted), which " +
@@ -208,7 +209,10 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the encryption key. Must be unique, without control " +
-					"characters (line breaks, tabs, escapes).",
+					"characters (line breaks, tabs, escapes). Another Cicada Core may name the key in its " +
+					"WrapKey / UnwrapKey calls, so a rename takes `encryption_key:rename` (and `encryption_key:wrap` " +
+					"on a key holding the `kms` flag while implied group access is on for users); an update " +
+					"sends only the changed attributes, so a rename alone needs no `encryption_key:update`.",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace, noControlCharacters{}},
 			},
@@ -234,8 +238,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"unchanged, so the items keep their `updated_at`. The key must be loaded (a `Memory` key " +
 					"initialized). A re-encryption failing part way fails the apply with the new cipher saved, and " +
 					"`unconverted_items` counts what kept another cipher: the next apply sends the cipher again " +
-					"(its plan shows the update), re-encrypting the remainder. Every update sends `cipher`: Cicada " +
-					"takes the key's own cipher as a no-op unless a re-encryption is unfinished." + keptWhenRemoved,
+					"(its plan shows the update), re-encrypting the remainder. An update sends `cipher` only when it " +
+					"changes, or to finish an unfinished re-encryption." + keptWhenRemoved,
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -283,19 +287,19 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				MarkdownDescription: "`Disk` kind: the base64 encoded key file. Omitted, Core names it after " +
 					"the key, `<name>.ec` in its key directory (`key_directory`, `/config/keys` by default), " +
 					"and the provider reads the stored path back. A relative path names a file inside the key " +
-					"directory, which any admin key may set. An absolute path names any file on the Cicada Core " +
-					"host, which needs a **super-admin** key to set or change (Core reads the file). If the file " +
-					"exists the key is loaded from it, which needs a super-admin key too (the create returns " +
+					"directory and needs no admin key. An absolute path names any file on the Cicada Core " +
+					"host, which needs an **admin** key to set or change (Core reads the file). If the file " +
+					"exists the key is loaded from it, which needs an admin key too (the create returns " +
 					"that key's material), otherwise the key is written to it. No two keys share a file, " +
 					"archived keys included (409). The provider only sends it when it changes, so other updates " +
-					"of the key work with an admin key, and removed from the configuration the stored path is " +
+					"of the key need no admin key, and removed from the configuration the stored path is " +
 					"kept. Refused at plan time on `Memory` and " +
 					"`Database` keys. `External` kind: the key's location in the KMS of " +
 					"its `provider_id`, required on a `Vault` provider and refused on " +
 					"`OvhKms` / `Barbican` / `Cicada` (which have no location to name). `Vault` provider: the KV v2 location " +
 					"(`mount/sub/path`, or the location under the provider's `kv_mount` when it has one) to hold the key. " +
 					"If a secret with a `key` field already exists " +
-					"there, the key is loaded from it, which needs a **super-admin** key (the create returns " +
+					"there, the key is loaded from it, which needs an **admin** key (the create returns " +
 					"that existing key's material), otherwise the key is written to it (create-only: " +
 					"a secret without a `key` field, or with a deleted current version, is never written " +
 					"over and fails the create). The location " +
@@ -327,9 +331,10 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"omitted. Can be changed in place to another provider of the same kind " +
 					"(eg. the same Vault reached through a different credential; a `Cicada` key's wrapped blob " +
 					"only unwraps at the remote key that wrapped it, so the new provider must reach the same " +
-					"remote Core); the key's location on the KMS is unchanged. Changing it needs a " +
-					"**super-admin** key (403 otherwise), since every load of the key goes through its " +
-					"provider, which is handed the key's location (or wrapped material). Removing it from an " +
+					"remote Core); the key's location on the KMS is unchanged. Changing it takes " +
+					"`encryption_key:custody` on the key (403 otherwise; admins hold it), since every load of " +
+					"the key goes through its provider, which is handed the key's location (or wrapped " +
+					"material). Removing it from an " +
 					"existing key, or setting it on a key of another kind, is refused at plan time (a key's kind " +
 					"is fixed).",
 				Optional:   true,
@@ -372,7 +377,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"go under the default key if it loads by itself, else the most recently created key which " +
 					"does (`Memory` keys, and `External` keys whose chain ends at a `Memory` key, are skipped), " +
 					"while storing a login provider's client secret is refused (409) until an app key is chosen. " +
-					"Changing it needs a **super-admin** key, so other updates leave it out. Any kind will do, " +
+					"Changing it needs an **admin** key, so other updates leave it out. Any kind will do, " +
 					"but a `Memory` app key leaves the app secrets unreadable after every Core restart until it " +
 					"is initialized: TOTP then only passes with a recovery code and stored login providers " +
 					"show as disabled, so keep a login which needs no key (a password, an api key, or a Core " +
@@ -386,15 +391,15 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"kms": schema.BoolAttribute{
 				MarkdownDescription: "Make this key serve the WrapKey / UnwrapKey api: other Cicada Cores " +
 					"(their `Cicada` kind `cicada_provider`s) wrap their `External` keys under it, this " +
-					"Core acting as their KMS. The users a `cicada_policy` grants the key (`encryption_keys` " +
-					"/ `all_encryption_keys`), or a group of the key's name, may call the api naming it " +
-					"(admins always; each call is audited), so flag dedicated keys, not the ones this Core's " +
-					"own data rests under. Any number of keys may hold the flag, and it survives the archive " +
-					"(wrap / unwrap refuse an archived key, and resume on restore). Unsetting it cuts the " +
-					"Cores wrapped under the key off: their keys stop loading. Changing it needs a " +
-					"**super-admin** key, so other updates leave it out, and so does destroying a flagged " +
-					"key (archiving it pauses those Cores); like `default` and `app`, a flag changed outside " +
-					"Terraform is taken back by the next apply.",
+					"Core acting as their KMS. The users a `cicada_policy` grants `encryption_key:wrap` on " +
+					"the key (eg. the `kms-user` role over `encryption_keys`), or a group of the key's name, " +
+					"may call the api naming it (admins always; each call is audited), so flag dedicated " +
+					"keys, not the ones this Core's own data rests under. Any number of keys may hold the " +
+					"flag, and it survives the archive (wrap / unwrap refuse an archived key, and resume on " +
+					"restore). Unsetting it cuts the Cores wrapped under the key off: their keys stop " +
+					"loading. Changing it needs an **admin** key, so other updates leave it out, and so " +
+					"does destroying a flagged key (archiving it pauses those Cores); like `default` and " +
+					"`app`, a flag changed outside Terraform is taken back by the next apply.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
@@ -672,8 +677,8 @@ const partialConversion = "; the rest keep their previous cipher"
 
 // conversionPending reports whether an update finishes an unfinished
 // re-encryption: state counts items left on another cipher, and the
-// planned cipher (what Core re-encrypts them with, sent with every
-// update) is known.
+// planned cipher (what Core re-encrypts them with, sent then even
+// unchanged) is known.
 func conversionPending(unconverted types.Int64, plannedCipher types.String) bool {
 	return !unconverted.IsNull() && !unconverted.IsUnknown() && unconverted.ValueInt64() > 0 &&
 		!plannedCipher.IsNull() && !plannedCipher.IsUnknown()
@@ -846,25 +851,32 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	// `cipher` goes out with every update: Cicada only re-encrypts the
-	// key's data when it changes the key's cipher, or to finish an
-	// unfinished re-encryption (see planUnfinishedConversion), and
-	// takes the key's own cipher as a no-op otherwise.
-	body := map[string]any{
-		"id":      state.Id.ValueString(),
-		"name":    plan.Name.ValueString(),
-		"default": plan.Default.ValueBool(),
-		"cipher":  optString(plan.Cipher),
+	// A field only goes out when it changes: a rename alone takes
+	// `encryption_key:rename`, and an unchanged setting sent with it
+	// would take `encryption_key:update` too. `cipher` also goes out
+	// to finish an unfinished re-encryption (see
+	// planUnfinishedConversion): Cicada only re-encrypts the key's data
+	// when it changes the key's cipher, or to finish one, and takes the
+	// key's own cipher as a no-op otherwise.
+	body := map[string]any{"id": state.Id.ValueString()}
+	if !plan.Name.Equal(state.Name) {
+		body["name"] = plan.Name.ValueString()
 	}
-	// `app` only goes out when it changes: changing it needs a super
-	// admin (and setting it moves every app secret onto the key),
-	// which an unrelated update should not.
+	if !plan.Default.IsUnknown() && !plan.Default.Equal(state.Default) {
+		body["default"] = plan.Default.ValueBool()
+	}
+	if !plan.Cipher.Equal(state.Cipher) || conversionPending(state.UnconvertedItems, plan.Cipher) {
+		body["cipher"] = optString(plan.Cipher)
+	}
+	// `app` only goes out when it changes: changing it needs an admin
+	// (and setting it moves every app secret onto the key), which an
+	// unrelated update should not.
 	appChanged := !plan.App.Equal(state.App)
 	if appChanged {
 		body["app"] = plan.App.ValueBool()
 	}
-	// `kms` follows the same pattern: changing it needs a super admin
-	// (it opens the key to the users granted it through WrapKey /
+	// `kms` follows the same pattern: changing it needs an admin (it
+	// opens the key to the users granted it through WrapKey /
 	// UnwrapKey, or cuts wrapped Cores off).
 	if !plan.Kms.Equal(state.Kms) {
 		body["kms"] = plan.Kms.ValueBool()
@@ -872,7 +884,7 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	kind := plan.Kind.ValueString()
 	// `path` can only be sent for Disk kind keys, and only goes out
 	// when it changes: setting or changing an absolute key file path
-	// takes a super admin (Core reads the file), which an unrelated
+	// takes an admin (Core reads the file), which an unrelated
 	// update should not, and Core verifies the file again whenever it
 	// is sent. Absent (or null), Core keeps it, as the plan does
 	// (diskKeyPath), so nothing is sent then either.
@@ -893,7 +905,8 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 		res.Diagnostics.AddAttributeError(path.Root(attribute), summary, detail)
 		return
 	}
-	if isExternalKeyKind(kind) {
+	// Only a new provider goes out: a move takes the key's custody.
+	if isExternalKeyKind(kind) && !plan.ProviderId.Equal(state.ProviderId) {
 		body["provider"] = optString(plan.ProviderId)
 	}
 	setsApp := appChanged && plan.App.ValueBool()

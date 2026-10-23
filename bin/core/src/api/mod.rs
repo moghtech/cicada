@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub(crate) mod read;
+mod requirement;
 mod vault;
 pub(crate) mod write;
 
@@ -26,7 +27,9 @@ pub(crate) use read::ReadArgs;
 #[cfg(test)]
 pub(crate) use read::secret::environments_fingerprint;
 #[cfg(test)]
-pub(crate) use vault::{vault_auth_suite, vault_kv_suite};
+pub(crate) use vault::{
+  vault_auth_suite, vault_capability_suite, vault_kv_suite,
+};
 #[cfg(test)]
 pub(crate) use write::WriteArgs;
 
@@ -146,7 +149,7 @@ fn hide_auth_server_errors() -> mogh_error::HideServerErrorDetailsLayer
 }
 
 /// The supporter key api (mogh_supporter), nested at `/supporter`:
-/// the badge's signed key for every user, its management for super
+/// the badge's signed key for every user, its management for
 /// admins. Authenticated like the auth management api. Its server
 /// errors reach the caller with their top-level message alone (the
 /// causes are in Core's log), as the auth router's logins: the
@@ -265,7 +268,6 @@ mod tests {
         "external_skip_2fa": false,
         "groups": [],
         "admin": true,
-        "super_admin": true,
         "workload": null,
         "created_at": now,
         "updated_at": now,

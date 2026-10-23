@@ -6,14 +6,14 @@
 //!   sections of the Core config, under the reserved id of their
 //!   kind, so the callback urls registered at the provider before
 //!   stored providers existed keep working. Read only over the api.
-//! - **stored**: the `login_providers` table, managed by super
-//!   admins over the auth api. The auth server owns the shape of
+//! - **stored**: the `login_providers` table, managed by admins
+//!   over the auth api. The auth server owns the shape of
 //!   the configuration, so it is stored as json, except for the
 //!   client secret: that is blanked out of the json and stored
 //!   envelope encrypted (the provider's TypeID as associated data).
 //!   It is an app secret, so it rests under the app key (see
 //!   [seal_login_provider_secret]; never a fallback key, so a new
-//!   secret is refused until a super admin chooses one) and follows
+//!   secret is refused until an admin chooses one) and follows
 //!   the flag when another key is chosen; there is no per provider
 //!   key choice.
 //!
@@ -87,7 +87,10 @@ pub fn static_providers() -> Vec<ExternalLoginProvider> {
       [
         (
           "OIDC",
-          ExternalLoginProviderConfig::Oidc(config.oidc.clone()),
+          // The auth server's config, with no admin groups.
+          ExternalLoginProviderConfig::Oidc(
+            config.oidc.clone().into(),
+          ),
           config.oidc_token_exchange.clone(),
         ),
         (
@@ -262,7 +265,7 @@ async fn load_provider(
 /// initialization, its KMS is unreachable or lost): disabled and
 /// without a secret. Disabled keeps it off the login page and
 /// refuses its login urls (and the exchange of its tokens, though
-/// that needs no secret), while super admins still see it in the
+/// that needs no secret), while admins still see it in the
 /// provider list and can delete it, or enter the client secret
 /// again (see [update_provider]). Leaving it out instead would
 /// make it unmanageable over the api, pinning its encryption key
@@ -355,13 +358,37 @@ fn ensure_oidc_urls(config: &OidcConfig) -> mogh_error::Result<()> {
   ensure_url_no_userinfo("redirect_host", &config.redirect_host)
 }
 
+/// Refuses (400) an OIDC provider with admin groups: a login
+/// provider makes no admin. Its groups map onto the users
+/// (`groups_claim`), and policies naming them grant the access. The
+/// auth server's config carries the field for the apps that use it.
+pub fn ensure_no_admin_groups(
+  config: &ExternalLoginProviderConfig,
+) -> mogh_error::Result<()> {
+  match config {
+    ExternalLoginProviderConfig::Oidc(config)
+      if !config.admin_groups.is_empty() =>
+    {
+      Err(
+        anyhow!(
+          "'admin_groups' is set: a login provider makes no admin. \
+          Map the provider's groups with 'groups_claim', and grant \
+          them access with a policy"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      )
+    }
+    _ => Ok(()),
+  }
+}
+
 /// Refuses a Core config whose `oidc` urls carry credentials, like
 /// [ensure_provider_urls] refuses a stored provider. Run at startup
 /// before the config is logged (the startup log prints the urls as
 /// they are), whether or not the provider is enabled: the error
 /// names the field, never the url.
 pub fn ensure_static_provider_urls() -> mogh_error::Result<()> {
-  ensure_oidc_urls(&core_config().oidc)
+  ensure_oidc_urls(&core_config().oidc.clone().into())
     .map_err(|e| e.error.context("Invalid 'oidc' config"))?;
   Ok(())
 }
@@ -375,6 +402,7 @@ pub async fn create_provider(
   provider: ExternalLoginProvider,
 ) -> mogh_error::Result<LoginProviderRecord> {
   ensure_provider_urls(&provider.config)?;
+  ensure_no_admin_groups(&provider.config)?;
   let (config, secret) = split_secret(provider.config)?;
   // The id is generated up front so the secret can be encrypted
   // (with the id as associated data) and inserted atomically with
@@ -425,6 +453,7 @@ pub async fn update_provider(
   provider: ExternalLoginProvider,
 ) -> mogh_error::Result<LoginProviderRecord> {
   ensure_provider_urls(&provider.config)?;
+  ensure_no_admin_groups(&provider.config)?;
   let StoredLoginProvider {
     record,
     secret: envelope,
@@ -513,7 +542,7 @@ mod tests {
       provider: "https://idp.example.com".into(),
       client_id: "client-id".into(),
       client_secret: "super-secret".into(),
-      admin_groups: vec!["admins".into()],
+      allowed_groups: vec!["engineering".into()],
       ..Default::default()
     });
     let (stored, secret) = split_secret(config.clone()).unwrap();

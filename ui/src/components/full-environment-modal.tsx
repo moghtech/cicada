@@ -13,6 +13,7 @@ import { useDisclosure } from "@mantine/hooks";
 import { ICONS } from "@/lib/icons";
 import { MonacoEditor } from "mogh_ui";
 import { Types } from "cicada_client";
+import { has } from "@/lib/capabilities";
 
 /** Display an environment's resolved .env file, as a device reads
  * it: its own secrets, the entries inherited from its ancestors
@@ -26,13 +27,15 @@ export default function FullEnvironmentModal({
   environment: Types.EnvironmentRecord;
 }) {
   const [opened, { open, close }] = useDisclosure(false);
+  // The file shows the values: it takes `secret:read`.
+  const read = has(environment, "secret:read");
 
   // A child always inherits (at least its ancestors' secrets), so
   // only a root asks whether it has any mappings.
   const mappings = useRead(
     "ListSecretMappings",
     { environment: environment.id, limit: 1 },
-    { enabled: !environment.parent },
+    { enabled: read && !environment.parent },
   ).data;
 
   const { data, isPending, error } = useRead(
@@ -46,7 +49,7 @@ export default function FullEnvironmentModal({
 
   const size = useMatches({ base: "xl", lg: "800px" });
 
-  if (!environment.parent && !mappings?.length) {
+  if (!read || (!environment.parent && !mappings?.length)) {
     return null;
   }
 

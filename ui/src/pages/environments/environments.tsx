@@ -1,15 +1,17 @@
 import { DataTable, SortableHeader, Page } from "mogh_ui";
 import CreateEnvironment from "@/create/environment";
-import { useSetTitle, useUser } from "@/lib/hooks";
+import { useSetTitle } from "@/lib/hooks";
+import { holds, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
 import { type ListColumn, updatedAtColumn } from "@/lib/list";
-import { Badge, Group, Text } from "@mantine/core";
+import { Badge, Group, Text, Tooltip } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useMemo } from "react";
 import { ListToolbar, useEntityList } from "@/components/entity-list";
 import EnvironmentPath from "@/components/environment-path";
 import { listedAncestors } from "@/lib/environment";
+import { type AccessLevel, accessLevel, areaOf, has } from "@/lib/capabilities";
 
 /** How the environment lists name their rows. */
 export const ENVIRONMENT_NOUN = { singular: "Environment" };
@@ -21,7 +23,9 @@ export const ENVIRONMENT_ARCHIVE_NOTE =
 const EnvironmentsPage = () => {
   useSetTitle("Environments");
 
-  const isAdmin = useUser().data?.admin ?? false;
+  // Creating takes `environment:create` (global), archiving
+  // `environment:delete` on each environment.
+  const access = useMyAccess();
 
   const list = useEntityList({
     list: "ListEnvironments",
@@ -53,6 +57,7 @@ const EnvironmentsPage = () => {
     return (
       <DataTable
         {...table}
+        selectOptions={deletableRows(table.selectOptions)}
         columns={environmentColumns(
           tree
             ? (environment) =>
@@ -67,8 +72,8 @@ const EnvironmentsPage = () => {
     <Page title="Environments" icon={ICONS.Environment}>
       <ListToolbar
         list={list}
-        create={isAdmin && <CreateEnvironment />}
-        canDelete={isAdmin}
+        create={holds(access, "environment:create") && <CreateEnvironment />}
+        canDelete={holds(access, "environment:delete")}
         // Leaf names repeat across the tree: list full paths.
         deleteLabel={(environment) => (
           <EnvironmentPath path={environment.path ?? environment.name} />
@@ -81,6 +86,59 @@ const EnvironmentsPage = () => {
 };
 
 export default EnvironmentsPage;
+
+/** The badge color of each access level, and of none. */
+const ACCESS_COLORS: Record<AccessLevel | "None", string> = {
+  "Read / Write": "green",
+  Read: "blue",
+  "Write only": "orange",
+  List: "gray",
+  None: "gray",
+};
+
+/** The client's access to the secrets of an environment, from the
+ * capabilities it holds there (on hover). An environment shows to
+ * any capability on it, so a row may list no secret at all: listing
+ * them takes `secret:list` (or another secret capability). */
+function SecretAccessBadge({
+  environment,
+}: {
+  environment: Types.EnvironmentRecord;
+}) {
+  const capabilities = (environment.capabilities ?? []).filter(
+    (capability) => areaOf(capability) === "secret",
+  );
+  const level = accessLevel(capabilities, "secret") ?? "None";
+  return (
+    <Tooltip
+      label={
+        capabilities.length
+          ? capabilities.join(", ")
+          : "No secret capability here: listing the secrets takes secret:list."
+      }
+      multiline
+      maw={300}
+    >
+      <Badge variant="light" color={ACCESS_COLORS[level]}>
+        {level}
+      </Badge>
+    </Tooltip>
+  );
+}
+
+/** An environments table's selection (it serves the batch delete):
+ * only the environments the client may archive are selectable. */
+export function deletableRows<Options extends object | undefined>(
+  options: Options,
+) {
+  return (
+    options && {
+      ...options,
+      canSelectRow: (row: { original: Types.EnvironmentRecord }) =>
+        has(row.original, "environment:delete"),
+    }
+  );
+}
 
 /** The columns of an environments table, shared by the list page and
  * the environment page's children: the path link (indented by
@@ -127,18 +185,7 @@ export function environmentColumns(
       header: "Access",
       accessorKey: "id",
       enableSorting: false,
-      cell: ({ row }) =>
-        // Only granted environments are listed, so every row is at
-        // least readable.
-        row.original.write ? (
-          <Badge variant="light" color="green">
-            Read / Write
-          </Badge>
-        ) : (
-          <Badge variant="light" color="blue">
-            Read
-          </Badge>
-        ),
+      cell: ({ row }) => <SecretAccessBadge environment={row.original} />,
     },
     {
       header: "Description",

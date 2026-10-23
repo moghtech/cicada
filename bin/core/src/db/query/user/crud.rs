@@ -5,7 +5,9 @@
 use cicada_client::{
   api::write::CreateUser,
   entities::{
+    Iso8601Timestamp,
     external_login::ExternalLoginRecord,
+    signing_key::SigningKeyRecord,
     typeid::ResourceId as _,
     user::{UserEntity, UserId, UserListItem, UserSortBy},
   },
@@ -19,7 +21,10 @@ use uuid::Uuid;
 use super::{
   dedupe,
   external_login::{ExternalLoginLink, lock_login_provider},
-  guarded::SuperAdminGuard,
+  guarded::AdminGuard,
+};
+use crate::db::query::signing_key::{
+  CreateSigningKeyQuery, created_signing_key, signing_key_insert,
 };
 use crate::db::{
   pool,
@@ -51,11 +56,6 @@ impl SortWhitelist for UserSortBy {
         tiebreak: &["LOWER(username)", "username"],
         natural_desc: true,
       },
-      UserSortBy::SuperAdmin => SortKeys {
-        keys: &["super_admin"],
-        tiebreak: &["LOWER(username)", "username"],
-        natural_desc: true,
-      },
       UserSortBy::CreatedAt => SortKeys {
         keys: &["created_at", "id"],
         tiebreak: &[],
@@ -70,22 +70,38 @@ impl SortWhitelist for UserSortBy {
   }
 }
 
+/// The users, narrowed for a client holding user capabilities on
+/// some groups only: with `scope`, the users without admin whose
+/// groups all fall within the managed groups (None: every group).
 pub async fn list_all_users(
   terms: &[String],
+  groups: &[String],
   page: Page,
   sort: Sort<UserSortBy>,
+  scope: Option<Option<std::collections::HashSet<String>>>,
 ) -> mogh_error::Result<Vec<UserListItem>> {
   let (limit, offset) = page.binds();
   let order = sort.order();
-  let terms_sql = terms_clause("username", 3, terms);
+  let terms_sql = terms_clause("username", 6, terms);
+  let scoped = scope.is_some();
+  let managed_groups = scope
+    .flatten()
+    .map(|groups| groups.into_iter().collect::<Vec<_>>());
   bind_terms(
     query_dyn(format!(
-      "SELECT * FROM users WHERE TRUE{terms_sql}
+      "SELECT * FROM users
+       WHERE NOT ($3 AND admin)
+         AND ($4::text[] IS NULL
+         OR (groups <@ $4 AND cardinality(groups) > 0))
+         AND (cardinality($5::text[]) = 0 OR groups && $5){terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)
-    .bind(offset),
+    .bind(offset)
+    .bind(scoped)
+    .bind(managed_groups)
+    .bind(groups),
     terms,
   )
   .fetch_all(pool())
@@ -176,7 +192,6 @@ fn entity(
     groups: user.groups,
     external_skip_2fa: user.external_skip_2fa,
     admin: user.admin,
-    super_admin: user.super_admin,
     cidr_whitelist: user.cidr_whitelist,
     workload: user.workload,
     created_at: user.created_at,
@@ -234,7 +249,7 @@ pub async fn end_user_sessions(
 /// Counts the users who can sign in. The users of workload identity
 /// rules are left out: a CI job exchanging a token on a fresh
 /// instance (a trusted issuer from the Core config) must not take
-/// the place of the first sign up, who becomes the super admin.
+/// the place of the first sign up, who becomes the admin.
 const COUNT_SIGN_IN_USERS: &str =
   "SELECT COUNT(*) FROM users WHERE workload_issuer IS NULL";
 
@@ -265,8 +280,8 @@ pub async fn find_user_with_username(
 /// an external login maps onto the user belong in `body` as well
 /// as on the link (see [sync_external_user]).
 ///
-/// The first user of an instance becomes its super admin, which can race.
-/// The insert therefore runs inside the [SuperAdminGuard]'s advisory lock
+/// The first user of an instance becomes its admin, which can race.
+/// The insert therefore runs inside the [AdminGuard]'s advisory lock
 /// and counts the users again inside its transaction. `body` is handed that
 /// authoritative answer, so the loser of the race is created as a
 /// plain user, and only when the flow's registration is open: with
@@ -282,7 +297,7 @@ pub async fn sign_up_user(
   external_login: Option<ExternalLoginLink>,
   registration_disabled: bool,
 ) -> mogh_error::Result<String> {
-  let mut guard = SuperAdminGuard::begin().await?;
+  let mut guard = AdminGuard::begin().await?;
   if let Some(link) = &external_login {
     lock_login_provider(
       &mut guard.tx,
@@ -318,23 +333,22 @@ pub async fn sign_up_user(
       .set("provider_id", link.provider_id)
       .set("kind", link.kind.as_ref().to_string())
       .set("external_id", link.external_id)
-      .set("groups", dedupe(link.report.groups.unwrap_or_default()))
-      .set("admin", link.report.admin == Some(true));
+      .set("groups", dedupe(link.report.groups.unwrap_or_default()));
     insert
       .fetch_created(&mut *guard.tx)
       .await
       .context("Failed to create ExternalLogin on database")
       .map_err(|e| conflict_on_unique_violation(e.into()))?;
   }
-  // A sign up never stands a super admin down, so the guard's
-  // check always passes here; it is taken for the lock.
+  // A sign up never stands an admin down, so the guard's check
+  // always passes here; it is taken for the lock.
   guard.commit().await?;
   Ok(UserId::from_u128(user_id.as_u128()).0)
 }
 
 /// The auth surface's own-profile edits, see [update_user_fields].
 /// No `enabled` and no flags: those go through
-/// [update_user_checked], under the [SuperAdminGuard].
+/// [update_user_checked], under the [AdminGuard].
 ///
 /// [update_user_checked]: super::guarded::update_user_checked
 #[derive(Default)]
@@ -376,28 +390,51 @@ fn user_insert(body: CreateUser) -> InsertBuilder {
     password => body.password.unwrap_or_default(),
     groups => body.groups.unwrap_or_default(),
     admin => body.admin.unwrap_or_default(),
-    super_admin => body.super_admin.unwrap_or_default(),
     cidr_whitelist => body.cidr_whitelist.unwrap_or_default(),
   });
   insert
 }
 
+/// What the init admin gets with its user: its signing key from the
+/// config, validated already as `CreateSigningKey` validates one
+/// (the name, the public key as base64 spki, the whitelist), see
+/// [create_first_user].
+#[derive(Debug, Clone)]
+pub struct FirstUserSigningKey {
+  pub name: String,
+  pub public_key: String,
+  pub expires_at: Option<Iso8601Timestamp>,
+  pub cidr_whitelist: Vec<String>,
+}
+
+/// The init admin as created: the user, and its signing key when
+/// the config gave it one.
+#[derive(Debug, Clone)]
+pub struct FirstUser {
+  pub user: UserRecord,
+  pub signing_key: Option<SigningKeyRecord>,
+}
+
 /// Creates the first user of a new install from the config (the
-/// init admin, see [crate::auth::init_admin]): an enabled super
-/// admin with the username and the (hashed) password, inserted
-/// only while no user who can sign in exists ([no_users_exist]:
-/// workload users aside, as for a sign up). `None` when one does.
+/// init admin, see [crate::auth::init_admin]): an enabled admin
+/// with the username and the (hashed) password, and its
+/// `signing_key` when the config gives it one, both in one
+/// transaction (no user without its key, and no retry once the user
+/// exists). Inserted only while no user who can sign in exists
+/// ([no_users_exist]: workload users aside, as for a sign up).
+/// `None`, and nothing created, when one does.
 ///
 /// The check runs inside the insert's transaction, under
-/// [SuperAdminGuard]'s lock like every sign up, so a sign up
+/// [AdminGuard]'s lock like every sign up, so a sign up
 /// racing Core's start never makes a second first user: whichever
 /// the lock lets in first takes the flags, and the init admin is
 /// then not created at all rather than created as a plain user.
 pub async fn create_first_user(
   username: String,
   hashed_password: String,
-) -> mogh_error::Result<Option<UserRecord>> {
-  let mut guard = SuperAdminGuard::begin().await?;
+  signing_key: Option<FirstUserSigningKey>,
+) -> mogh_error::Result<Option<FirstUser>> {
+  let mut guard = AdminGuard::begin().await?;
   let users: i64 = sqlx::query_scalar(COUNT_SIGN_IN_USERS)
     .fetch_one(&mut *guard.tx)
     .await
@@ -413,7 +450,6 @@ pub async fn create_first_user(
     enabled: true,
     groups: None,
     admin: Some(true),
-    super_admin: Some(true),
     cidr_whitelist: None,
   })
   .fetch_created(&mut *guard.tx)
@@ -421,10 +457,25 @@ pub async fn create_first_user(
   .context("Failed to create User on database")
   .map_err(|e| conflict_on_unique_violation(e.into()))
   .map(|row| user_record(&row))??;
-  // Nothing stands a super admin down here: the guard is taken
+  let signing_key = match signing_key {
+    Some(key) => Some(created_signing_key(
+      signing_key_insert(CreateSigningKeyQuery {
+        user: user.id.clone(),
+        name: key.name,
+        public_key: key.public_key,
+        enabled: true,
+        expires_at: key.expires_at,
+        cidr_whitelist: key.cidr_whitelist,
+      })?
+      .fetch_created(&mut *guard.tx)
+      .await,
+    )?),
+    None => None,
+  };
+  // Nothing stands an admin down here: the guard is taken
   // for its lock.
   guard.commit().await?;
-  Ok(Some(user))
+  Ok(Some(FirstUser { user, signing_key }))
 }
 
 pub async fn create_user(

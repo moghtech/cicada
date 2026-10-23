@@ -15,13 +15,27 @@ use crate::db::{
 use cicada_client::entities::typeid::ResourceId as _;
 use uuid::Uuid;
 
-/// `implied` fills each group's implied targets (see
-/// [ImpliedGrants]): off when the Core config turns implied group
-/// access off for users and devices alike.
+/// [list_groups_within] every group: the fixture for tests.
+#[cfg(test)]
 pub async fn list_groups(
   terms: &[String],
   page: Page,
   implied: bool,
+) -> mogh_error::Result<Vec<GroupEntity>> {
+  list_groups_within(terms, &[], page, implied, None).await
+}
+
+/// `implied` fills each group's implied targets (see
+/// [ImpliedGrants]): off when the Core config turns implied group
+/// access off for users and devices alike. `names` keeps the groups
+/// of those names (empty for every name), and `within` those groups
+/// alone (None for every group), before the page is cut.
+pub async fn list_groups_within(
+  terms: &[String],
+  names: &[String],
+  page: Page,
+  implied: bool,
+  within: Option<&std::collections::HashSet<String>>,
 ) -> mogh_error::Result<Vec<GroupEntity>> {
   // All four member kinds in one statement: one round trip, and
   // one snapshot — four separate reads could show a group renamed
@@ -35,7 +49,10 @@ pub async fn list_groups(
        UNION ALL
        SELECT id, 'devices', unnest(groups) FROM devices
        UNION ALL
-       SELECT id, 'policies', unnest(groups) FROM policies
+       SELECT id, 'policies', g.name
+       FROM policies, unnest(groups) AS g(name)
+       -- `*` stands for every user, no group of that name.
+       WHERE g.name <> '*'
        UNION ALL
        SELECT id, 'onboarding_keys', unnest(groups)
        FROM onboarding_keys
@@ -91,6 +108,10 @@ pub async fn list_groups(
     groups
       .into_values()
       .filter(|group| terms_match(&group.name, terms))
+      .filter(|group| names.is_empty() || names.contains(&group.name))
+      .filter(|group| {
+        within.is_none_or(|within| within.contains(&group.name))
+      })
       .collect(),
   );
   if implied {
@@ -177,7 +198,7 @@ async fn fill_implied_targets(
 /// id reads nothing. Archived rows are not covered: their names
 /// are free for the living. Looked up with the policies, see
 /// [list_grants_for_groups](super::policy::list_grants_for_groups).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ImpliedGrants {
   pub environments: Vec<EnvironmentId>,
   pub filesystems: Vec<FilesystemId>,

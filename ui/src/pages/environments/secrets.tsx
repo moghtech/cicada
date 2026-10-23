@@ -16,22 +16,28 @@ import { Types } from "cicada_client";
 import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
 import ResourceLink from "@/components/resource-link";
+import { has } from "@/lib/capabilities";
 
 /** The local secrets table of one environment (the environment
  * page's secrets section): the filter is fixed to the environment,
  * and creates are locked to it. */
 export default function SecretsTable({
   environment,
-  write,
+  capabilities,
 }: {
   /** The environment id. */
   environment: string;
-  /** The user's write access to the environment (the page's
-   * `GetEnvironment` record carries it): every listed secret is in
-   * it. */
-  write: boolean;
+  /** The capabilities the client holds on the environment (the
+   * page's `GetEnvironment` record carries them): every listed
+   * secret is in it. */
+  capabilities: Types.Capability[];
 }) {
   const inv = useInvalidate();
+  const access = { capabilities };
+  const read = has(access, "secret:read");
+  const create = has(access, "secret:create");
+  const update = has(access, "secret:update");
+  const remove = has(access, "secret:delete");
 
   const list = useEntityList({
     list: "ListSecrets",
@@ -66,8 +72,9 @@ export default function SecretsTable({
         {...table}
         selectOptions={{
           ...table.selectOptions,
-          // Only rows the user can write (delete) are selectable.
-          canSelectRow: () => write,
+          // The selection serves the batch delete: only rows the
+          // client can delete are selectable.
+          canSelectRow: () => remove,
         }}
         columns={[
           {
@@ -95,7 +102,8 @@ export default function SecretsTable({
                 id={row.original.id}
                 name={row.original.name}
                 environment={row.original.environment_name ?? ""}
-                write={write}
+                read={read}
+                update={update}
               />
             ),
           },
@@ -121,7 +129,7 @@ export default function SecretsTable({
             header: "Description",
             accessorKey: "description",
             cell: ({ row }) => {
-              if (!write) {
+              if (!update) {
                 return (
                   <Text className="text-ellipsis" maw={{ base: 200, lg: 300 }}>
                     {row.original.description || (
@@ -165,16 +173,26 @@ export default function SecretsTable({
         ]}
       />
     ),
-    [table, write],
+    [table, read, update, remove],
   );
 
   return (
     <>
       <ListToolbar
         list={list}
-        create={write && <CreateSecret environment={environment} />}
+        create={create && <CreateSecret environment={environment} />}
+        canDelete={remove}
       >
-        <EnvFileModal environment={environment} write={write} />
+        {/* The env file shows the values: it takes `secret:read`. */}
+        {read && (
+          <EnvFileModal
+            environment={environment}
+            // Saving creates and updates secrets, and archives the
+            // ones left out when asked to.
+            write={create && update}
+            deleteUnlisted={remove}
+          />
+        )}
       </ListToolbar>
       {Table}
 

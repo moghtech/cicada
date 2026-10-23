@@ -133,11 +133,11 @@ export interface ProviderKindModule {
   >;
   /** Connection inputs rendered below the kind selector (the
    * credential source decides which apply: a workload identity takes
-   * no credential id; a super admin may point a git provider at a
+   * no credential id; an admin may point a git provider at a
    * local path). */
   Fields: (props: {
     form: UseFormReturnType<CreateProviderValues>;
-    superAdmin: boolean;
+    admin: boolean;
     credentialSource?: AnyCredentialSource;
   }) => ReactNode;
   /** Credential inputs for the selected credential source, rendered

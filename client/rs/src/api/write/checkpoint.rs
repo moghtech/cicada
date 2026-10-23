@@ -20,13 +20,16 @@ use crate::{
   request_body(content = UpdateCheckpoint),
   responses(
     (status = 200, description = "The updated checkpoint", body = UpdateCheckpointResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs checkpoint:update on the target's filesystem or environment", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_checkpoint() {}
 
-/// Update a checkpoint. Admin only.
+/// Update a checkpoint. Needs `checkpoint:update` on the target's
+/// filesystem or environment. Like every checkpoint write, the
+/// answer carries the contents only with `file:read` /
+/// `secret:read` there.
 /// Response: [UpdateCheckpointResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -59,7 +62,7 @@ pub type UpdateCheckpointResponse = CheckpointEntity;
   request_body(content = UpdateCheckpointEncryptionKey),
   responses(
     (status = 200, description = "The updated checkpoint", body = UpdateCheckpointEncryptionKeyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs checkpoint:update on the target's filesystem or environment, and encryption_key:attach on the key", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -67,7 +70,9 @@ pub fn update_checkpoint_encryption_key() {}
 
 /// Update a checkpoint's encryption key. Compare-and-swap on the
 /// envelope it read: a rotation committed in between makes this fail
-/// with 409 rather than reverting it; retry. Admin only.
+/// with 409 rather than reverting it; retry. Needs
+/// `checkpoint:update` on the target's filesystem or environment,
+/// and `encryption_key:attach` on the new key.
 /// Response: [UpdateCheckpointEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -96,7 +101,7 @@ pub type UpdateCheckpointEncryptionKeyResponse = CheckpointEntity;
   request_body(content = RotateCheckpointEnvelopeKey),
   responses(
     (status = 200, description = "The updated checkpoint", body = RotateCheckpointEnvelopeKeyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs checkpoint:update on the target's filesystem or environment", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -105,7 +110,8 @@ pub fn rotate_checkpoint_envelope_key() {}
 /// Rotate a checkpoint's envelope encryption key. Compare-and-swap
 /// on the envelope it read: a rotation committed in between (eg. a
 /// key-wide one) makes this fail with 409 rather than reverting it;
-/// retry. Admin only.
+/// retry. Needs `checkpoint:update` on the target's filesystem or
+/// environment.
 /// Response: [RotateCheckpointEnvelopeKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -133,14 +139,15 @@ pub type RotateCheckpointEnvelopeKeyResponse = CheckpointEntity;
   responses(
     (status = 200, description = "The deleted checkpoint", body = DeleteCheckpointResponse),
     (status = 400, description = "The checkpoint is its target's newest", body = mogh_error::Serror),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs checkpoint:delete on the target's filesystem or environment", body = mogh_error::Serror),
     (status = 404, description = "Checkpoint not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_checkpoint() {}
 
-/// Delete a checkpoint. Admin only.
+/// Delete a checkpoint. Needs `checkpoint:delete` on the target's
+/// filesystem or environment.
 /// Response: [DeleteCheckpointResponse].
 ///
 /// A target's newest checkpoint cannot be deleted (400): its value
@@ -174,13 +181,15 @@ pub type DeleteCheckpointResponse = CheckpointEntity;
   responses(
     (status = 200, description = "The deleted checkpoints", body = [CheckpointEntity]),
     (status = 400, description = "A checkpoint in the batch is its target's newest", body = mogh_error::Serror),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs checkpoint:delete", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_checkpoints() {}
 
-/// Batch delete checkpoints. Admin only.
+/// Batch delete checkpoints. Needs `checkpoint:delete`: the
+/// checkpoints whose target's filesystem or environment it does not
+/// hold it on are left out.
 /// Response: [BatchDeleteCheckpointsResponse].
 ///
 /// Refused as a whole (400, naming it) if any checkpoint in the

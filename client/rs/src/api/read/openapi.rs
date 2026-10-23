@@ -10,6 +10,10 @@ use crate::api::read;
     read::get_username,
     read::search,
     read::get_counts,
+    read::get_health,
+    read::get_my_access,
+    read::get_effective_access,
+    read::explain_access,
     // ARCHIVE
     read::list_archive,
     // DEVICE
@@ -72,6 +76,10 @@ use crate::api::read;
     // POLICY
     read::list_policies,
     read::get_policy,
+    // ROLE
+    read::list_roles,
+    read::get_role,
+    read::list_capabilities,
     // GROUP
     read::list_groups,
     // API KEY

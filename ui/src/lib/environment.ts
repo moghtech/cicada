@@ -1,8 +1,14 @@
 import {
+  type CapabilityHolder,
+  type EnvironmentTree,
+  has,
+} from "@/lib/capabilities";
+import {
   MAX_NAME_BYTES,
   nameBytes,
   validateEnvironmentName,
 } from "@/lib/names";
+import type { Types } from "cicada_client";
 
 /**
  * The parts of an environment path (`app/prod`): the ancestor
@@ -66,6 +72,74 @@ export function environmentHref(environment: string): string {
  */
 export function isInSubtree(path: string, root: string): boolean {
   return path === root || path.startsWith(root + "/");
+}
+
+/**
+ * Whether the client may create an environment under `parent` (its
+ * record, carrying the client's capabilities there). A child serves
+ * its parent's secrets: Core takes `environment:attach` on the
+ * parent, and `secret:read` on it too while implied group access is
+ * on (`implied`), as a group named like the new path reads the
+ * child.
+ */
+export function mayCreateUnder(parent: CapabilityHolder, implied: boolean) {
+  return (
+    has(parent, "environment:attach") &&
+    (!implied || has(parent, "secret:read"))
+  );
+}
+
+/**
+ * Whether the client may move the environment `moved` (its record):
+ * Core takes `environment:move` and `secret:read` on it and on every
+ * environment below it, in every configuration, as a move hands them
+ * to the policies granting everything below the new parent or one of
+ * its ancestors. The record tells the environment's own: Core checks
+ * the ones below.
+ */
+export function mayMove(moved: CapabilityHolder) {
+  return has(moved, "environment:move") && has(moved, "secret:read");
+}
+
+/** Why [mayMove] refuses a move the client holds `environment:move`
+ * for. */
+export const MOVE_READ_RULE =
+  "Moving it takes secret:read on it and on every environment below it: the move hands them to the policies granting everything below the new parent or one of its ancestors.";
+
+/**
+ * Whether the client may move an environment under `parent` (its
+ * record): Core takes `environment:attach` and `secret:read` on the
+ * new parent in every configuration, as the moved environments'
+ * readers start reading what it serves.
+ */
+export function mayMoveUnder(parent: CapabilityHolder) {
+  return has(parent, "environment:attach") && has(parent, "secret:read");
+}
+
+/**
+ * The environment tree as the client sees it (`environments`, its
+ * listing), for the subset rule's look at subtree entries
+ * ([EnvironmentTree]): whether an environment is another or below
+ * it, by their paths. An anchor out of sight shows through its
+ * children, as a subtree held on it lists every environment below
+ * it. An environment out of sight (an archived one) is unknown.
+ */
+export function environmentTree(
+  environments: Pick<Types.EnvironmentRecord, "id" | "parent" | "path">[],
+): EnvironmentTree {
+  const paths = new Map(environments.map(({ id, path }) => [id, path]));
+  for (const { parent, path } of environments) {
+    if (parent && !paths.has(parent)) {
+      paths.set(parent, splitPath(path).ancestors.join("/"));
+    }
+  }
+  return (id, anchor) => {
+    if (id === anchor) return true;
+    const path = paths.get(id);
+    if (path === undefined) return undefined;
+    const root = paths.get(anchor);
+    return root !== undefined && isInSubtree(path, root);
+  };
 }
 
 /**

@@ -18,7 +18,7 @@ impl Resolve<WriteArgs> for RotateLoginProviderEnvelopeKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.super_admin_only()?;
+    client.admin_only()?;
     // A fresh data key under the same key (providers without a
     // secret no-op).
     rotate_credential_envelope(&self.id.0).await

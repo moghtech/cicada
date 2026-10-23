@@ -119,7 +119,9 @@ pub struct NodeEntity {
   /// or a file holding no data. A read serving the contents
   /// ([GetNode](crate::api::read::GetNode), `FindNode`,
   /// `FindNodeWithPath`) answers 409 for a file whose encryption key
-  /// awaits initialization; a write's answer carries null then.
+  /// awaits initialization; a write's answer carries null then, and
+  /// to a client that does not hold `file:read` on the filesystem
+  /// (writing does not grant reading).
   pub data: Option<String>,
   /// When the node was archived (moved to the archive by a delete),
   /// as ISO8601 timestamp. Null for active nodes.
@@ -161,6 +163,9 @@ pub struct ArchivedNodeListItem {
   pub node: NodeListItem,
   /// The name of the owning filesystem.
   pub filesystem_name: String,
+  /// The path the root had, and comes back to on a restore: what a
+  /// path entry of the filesystem scope is matched against.
+  pub path: String,
   /// The name of the folder containing the root,
   /// or None when it sits at the filesystem root.
   pub parent_name: Option<String>,

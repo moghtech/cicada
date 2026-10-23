@@ -33,7 +33,7 @@ func userSchema(ctx context.Context, t *testing.T) schema.Schema {
 }
 
 // userValue fills a model an update can be planned from.
-func userValue(ctx context.Context, t *testing.T, username string, admin, superAdmin bool) userModel {
+func userValue(ctx context.Context, t *testing.T, username string, admin bool) userModel {
 	t.Helper()
 	var diags diag.Diagnostics
 	m := userModel{
@@ -44,7 +44,6 @@ func userValue(ctx context.Context, t *testing.T, username string, admin, superA
 		Enabled:       types.BoolValue(true),
 		Groups:        stringSetValue(ctx, []string{"ops"}, &diags),
 		Admin:         types.BoolValue(admin),
-		SuperAdmin:    types.BoolValue(superAdmin),
 		CidrWhitelist: stringSetValue(ctx, []string{"10.0.0.0/8"}, &diags),
 		CreatedAt:     types.StringValue("2026-01-01T00:00:00Z"),
 		UpdatedAt:     types.StringValue("2026-01-01T00:00:00Z"),
@@ -55,19 +54,20 @@ func userValue(ctx context.Context, t *testing.T, username string, admin, superA
 	return m
 }
 
-// TestUserUpdateElevation checks that Update only sends the
-// super-admin-only `admin` / `super_admin` fields when the elevation
-// actually changes: Core 403s a caller that is not a super admin when
-// either is present, even carrying the value the user already has.
+// TestUserUpdateElevation checks that Update only sends the admin-only
+// `admin` field when the flag actually changes: Core 403s a caller who
+// is not an admin when it is present, even carrying the value the user
+// already has. No update sends a `super_admin`: Cicada has the one
+// flag.
 func TestUserUpdateElevation(t *testing.T) {
 	ctx := context.Background()
 	s := userSchema(ctx, t)
 
-	// The fake Core keeps the user's elevation, so a body that omits
+	// The fake Core keeps the user's flag, so a body that omits
 	// `admin` reads back as the unchanged value.
 	stored := client.User{
 		Id: "user_1", Username: "alice", Enabled: true,
-		Groups: []string{"ops"}, Admin: true, SuperAdmin: false,
+		Groups: []string{"ops"}, Admin: true,
 		CidrWhitelist: []string{"10.0.0.0/8"},
 		CreatedAt:     "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-02T00:00:00Z",
 	}
@@ -86,8 +86,8 @@ func TestUserUpdateElevation(t *testing.T) {
 		if admin, ok := body["admin"].(bool); ok {
 			stored.Admin = admin
 		}
-		if superAdmin, ok := body["super_admin"].(bool); ok {
-			stored.SuperAdmin = superAdmin
+		if _, ok := body["super_admin"]; ok {
+			t.Errorf("super_admin was sent: %v", body)
 		}
 		_ = json.NewEncoder(w).Encode(stored)
 	}))
@@ -121,63 +121,57 @@ func TestUserUpdateElevation(t *testing.T) {
 		return out
 	}
 
-	// A rename leaves both flags out: an admin (non super admin) api
-	// key must be able to run it.
-	prior := userValue(ctx, t, "alice", true, false)
-	out := update(t, prior, userValue(ctx, t, "alice2", true, false))
-	if _, ok := body["admin"]; ok {
-		t.Errorf("unchanged admin was sent: %v", body)
-	}
-	if _, ok := body["super_admin"]; ok {
-		t.Errorf("unchanged super_admin was sent: %v", body)
+	// A rename leaves the flag out: a key holding `user:update`
+	// alone must be able to run it (on a user without admin).
+	prior := userValue(ctx, t, "alice", true)
+	out := update(t, prior, userValue(ctx, t, "alice2", true))
+	if keys := keysOf(body); keys != "cidr_whitelist,enabled,groups,id,username" {
+		t.Errorf("rename sent %s", keys)
 	}
 	if body["username"] != "alice2" {
 		t.Errorf("username not sent: %v", body)
 	}
-	if !out.Admin.ValueBool() || out.SuperAdmin.ValueBool() {
-		t.Errorf("elevation lost: admin=%v super_admin=%v", out.Admin, out.SuperAdmin)
-	}
-
-	// A real elevation change sends only the flag that changed.
-	prior = userValue(ctx, t, "alice2", true, false)
-	out = update(t, prior, userValue(ctx, t, "alice2", true, true))
-	if _, ok := body["admin"]; ok {
-		t.Errorf("unchanged admin was sent: %v", body)
-	}
-	if body["super_admin"] != true {
-		t.Errorf("changed super_admin not sent: %v", body)
-	}
-	if !out.SuperAdmin.ValueBool() {
-		t.Errorf("super_admin not applied: %v", out.SuperAdmin)
+	if !out.Admin.ValueBool() {
+		t.Errorf("admin lost: %v", out.Admin)
 	}
 
 	// A demotion sends `false`, not an omission.
-	prior = userValue(ctx, t, "alice2", true, true)
-	out = update(t, prior, userValue(ctx, t, "alice2", false, true))
+	prior = userValue(ctx, t, "alice2", true)
+	out = update(t, prior, userValue(ctx, t, "alice2", false))
 	if body["admin"] != false {
 		t.Errorf("demotion not sent: %v", body)
-	}
-	if _, ok := body["super_admin"]; ok {
-		t.Errorf("unchanged super_admin was sent: %v", body)
 	}
 	if out.Admin.ValueBool() {
 		t.Errorf("demotion not applied: %v", out.Admin)
 	}
+
+	// A promotion sends `true`.
+	prior = userValue(ctx, t, "alice2", false)
+	out = update(t, prior, userValue(ctx, t, "alice2", true))
+	if keys := keysOf(body); body["admin"] != true || keys != "admin,cidr_whitelist,enabled,groups,id,username" {
+		t.Errorf("promotion sent %v", body)
+	}
+	if !out.Admin.ValueBool() {
+		t.Errorf("promotion not applied: %v", out.Admin)
+	}
 }
 
-// TestUserCreateElevation checks that Create sends both flags, `false`
-// (their default) included: Core refuses only a granted flag from a
-// caller who is not a super admin, so an admin key still creates
-// plain users.
+// TestUserCreateElevation checks that Create sends the one flag,
+// `admin`, `false` (its default) included: Core refuses only a granted
+// flag from a caller who is not an admin, so a key holding
+// `user:create` still creates users without admin. The body carries
+// no `super_admin`.
 func TestUserCreateElevation(t *testing.T) {
 	ctx := context.Background()
 	s := userSchema(ctx, t)
 
 	var body map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body = nil
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		admin, _ := body["admin"].(bool)
 		_ = json.NewEncoder(w).Encode(client.User{
-			Id: "user_1", Username: "alice", Enabled: true, Admin: true,
+			Id: "user_1", Username: "alice", Enabled: true, Admin: admin,
 			Groups: []string{"ops"}, CidrWhitelist: []string{"10.0.0.0/8"},
 			CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z",
 		})
@@ -190,19 +184,21 @@ func TestUserCreateElevation(t *testing.T) {
 	}
 	r := &userResource{baseResource{client: c}}
 
-	planned := userValue(ctx, t, "alice", true, false)
-	planned.Id = types.StringUnknown()
-	plan := tfsdk.Plan{Schema: s}
-	if diags := plan.Set(ctx, &planned); diags.HasError() {
-		t.Fatal(diags)
-	}
-	res := resource.CreateResponse{State: tfsdk.State{Schema: s}}
-	r.Create(ctx, resource.CreateRequest{Plan: plan}, &res)
-	if res.Diagnostics.HasError() {
-		t.Fatal(res.Diagnostics)
-	}
-	if body["admin"] != true || body["super_admin"] != false {
-		t.Errorf("create must send both elevation flags: %v", body)
+	for _, admin := range []bool{true, false} {
+		planned := userValue(ctx, t, "alice", admin)
+		planned.Id = types.StringUnknown()
+		plan := tfsdk.Plan{Schema: s}
+		if diags := plan.Set(ctx, &planned); diags.HasError() {
+			t.Fatal(diags)
+		}
+		res := resource.CreateResponse{State: tfsdk.State{Schema: s}}
+		r.Create(ctx, resource.CreateRequest{Plan: plan}, &res)
+		if res.Diagnostics.HasError() {
+			t.Fatal(res.Diagnostics)
+		}
+		if keys := keysOf(body); body["admin"] != admin || keys != "admin,avatar,cidr_whitelist,enabled,groups,password,username" {
+			t.Errorf("create with admin = %v sent %v", admin, body)
+		}
 	}
 }
 
@@ -218,7 +214,7 @@ func TestUserPasswordPlan(t *testing.T) {
 	long := strings.Repeat("a", 73)
 	cjk := strings.Repeat("密", 25) // 25 characters, 75 bytes
 
-	existing := userValue(ctx, t, "alice", false, false)
+	existing := userValue(ctx, t, "alice", false)
 	withPassword := func(m userModel, password types.String) userModel {
 		m.Password = password
 		return m
@@ -321,9 +317,9 @@ func TestUserReplaceAttributes(t *testing.T) {
 }
 
 // TestUserImportRefusesWorkloadUsers checks the user of a workload
-// identity rule can't be imported: its groups, admin flag and enabled
-// state follow the rule (Core refuses edits of them on the user), and
-// the rule creates and deletes it. Other users, and ids the lookup
+// identity rule can't be imported: its groups and enabled state follow
+// the rule (Core refuses edits of them on the user), and the rule
+// creates and deletes it. Other users, and ids the lookup
 // doesn't find, import as before (the refresh reports a missing one).
 func TestUserImportRefusesWorkloadUsers(t *testing.T) {
 	ctx := context.Background()
@@ -375,7 +371,7 @@ func TestUserImportRefusesWorkloadUsers(t *testing.T) {
 func TestImportedUserAvatarPlan(t *testing.T) {
 	imported := withNullCollections(userModel{
 		Id: types.StringValue("user_1"), Username: types.StringValue("octo"), Avatar: types.StringValue("https://a"),
-		Enabled: types.BoolValue(true), Groups: mustSet(t), Admin: types.BoolValue(false), SuperAdmin: types.BoolValue(false),
+		Enabled: types.BoolValue(true), Groups: mustSet(t), Admin: types.BoolValue(false),
 		CidrWhitelist: mustSet(t), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
 	})
 	for _, c := range []struct {
@@ -408,13 +404,13 @@ func TestImportedUserAvatarPlan(t *testing.T) {
 }
 
 // TestUserSelfUpdateFlags checks a change to the provider's own user's
-// `enabled` / `admin` / `super_admin`, which Core drops from a user's
-// update of itself (the rest applies), fails with an error saying so,
-// recording what Core stored, instead of Terraform's "inconsistent
-// result after apply".
+// `enabled` / `admin`, which Core drops from a user's update of itself
+// (the rest applies), fails with an error saying so, recording what
+// Core stored, instead of Terraform's "inconsistent result after
+// apply".
 func TestUserSelfUpdateFlags(t *testing.T) {
 	self := client.User{
-		Id: "user_1", Username: "terraform", Enabled: true, Admin: true, SuperAdmin: true,
+		Id: "user_1", Username: "terraform", Enabled: true, Admin: true,
 		CreatedAt: testTime, UpdatedAt: testTime,
 	}
 	fake, c := newFakeCore(t, map[string]fakeHandler{
@@ -430,7 +426,7 @@ func TestUserSelfUpdateFlags(t *testing.T) {
 	r := &userResource{baseResource{client: c}}
 	prior := withNullCollections(userModel{
 		Id: types.StringValue("user_1"), Username: types.StringValue("terraform"), Avatar: types.StringValue(""),
-		Enabled: types.BoolValue(true), Groups: mustSet(t), Admin: types.BoolValue(true), SuperAdmin: types.BoolValue(true),
+		Enabled: types.BoolValue(true), Groups: mustSet(t), Admin: types.BoolValue(true),
 		CidrWhitelist: mustSet(t), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
 	})
 	for _, c := range []struct {
@@ -440,18 +436,17 @@ func TestUserSelfUpdateFlags(t *testing.T) {
 	}{
 		{"disable", func(m *userModel) { m.Enabled = types.BoolValue(false) }, "`enabled`"},
 		{"demote", func(m *userModel) { m.Admin = types.BoolValue(false) }, "`admin`"},
-		{"drop super admin", func(m *userModel) { m.SuperAdmin = types.BoolValue(false) }, "`super_admin`"},
 	} {
 		fake.reset()
 		planned := prior
 		planned.Username = types.StringValue("terraform-2")
 		c.change(&planned)
 		out, diags := runUpdate(t, r, prior, planned)
-		if !errorsContain(diags, "its own") || !errorsContain(diags, c.says) {
+		if !errorsContain(diags, "its own") || !errorsContain(diags, c.says) || !errorsContain(diags, "another admin's key") {
 			t.Errorf("%s: diagnostics %v", c.name, diags)
 		}
 		// State records what Core stored: the rename, not the flag.
-		if out.Username.ValueString() != "terraform-2" || !out.Enabled.ValueBool() || !out.Admin.ValueBool() || !out.SuperAdmin.ValueBool() {
+		if out.Username.ValueString() != "terraform-2" || !out.Enabled.ValueBool() || !out.Admin.ValueBool() {
 			t.Errorf("%s: state %+v", c.name, out)
 		}
 	}
@@ -464,32 +459,31 @@ func TestUserSelfUpdateFlags(t *testing.T) {
 	}
 }
 
-// TestUserElevationDefaultsToFalse checks `admin` / `super_admin`
-// default to false: removed from the configuration they plan a
-// demotion (`admin: true → false`), an imported admin user's included
-// (the import reads the stored flags back), while a user holding
-// neither plans no change and a configured `true` keeps the flag.
+// TestUserElevationDefaultsToFalse checks `admin` defaults to false:
+// removed from the configuration it plans a demotion (`admin: true →
+// false`), an imported admin user's included (the import reads the
+// stored flag back), while a user without it plans no change and a
+// configured `true` keeps the flag.
 func TestUserElevationDefaultsToFalse(t *testing.T) {
 	str := types.StringValue
-	user := func(admin, superAdmin bool) userModel {
+	user := func(admin bool) userModel {
 		return withNullCollections(userModel{
 			Id: str("user_1"), Username: str("alice"), Avatar: str(""), Enabled: types.BoolValue(true), Groups: mustSet(t),
-			Admin: types.BoolValue(admin), SuperAdmin: types.BoolValue(superAdmin), CidrWhitelist: mustSet(t),
+			Admin: types.BoolValue(admin), CidrWhitelist: mustSet(t),
 			CreatedAt: str(testTime), UpdatedAt: str(testTime),
 		})
 	}
 	for _, c := range []struct {
-		name              string
-		prior             userModel
-		set               map[string]tftypes.Value
-		admin, superAdmin bool
-		changes           bool
+		name    string
+		prior   userModel
+		set     map[string]tftypes.Value
+		admin   bool
+		changes bool
 	}{
-		{"admin removed", user(true, false), map[string]tftypes.Value{"username": tfString("alice")}, false, false, true},
-		{"imported super admin, flags omitted", user(true, true), map[string]tftypes.Value{"username": tfString("alice")}, false, false, true},
-		{"super_admin removed", user(true, true), map[string]tftypes.Value{"username": tfString("alice"), "admin": tfBool(true)}, true, false, true},
-		{"admin kept", user(true, false), map[string]tftypes.Value{"username": tfString("alice"), "admin": tfBool(true)}, true, false, false},
-		{"plain user, flags omitted", user(false, false), map[string]tftypes.Value{"username": tfString("alice")}, false, false, false},
+		{"imported admin, flag omitted", user(true), map[string]tftypes.Value{"username": tfString("alice")}, false, true},
+		{"admin kept", user(true), map[string]tftypes.Value{"username": tfString("alice"), "admin": tfBool(true)}, true, false},
+		{"promoted", user(false), map[string]tftypes.Value{"username": tfString("alice"), "admin": tfBool(true)}, true, true},
+		{"user without admin, flag omitted", user(false), map[string]tftypes.Value{"username": tfString("alice")}, false, false},
 	} {
 		prior := c.prior
 		out := planResourceChange(t, "cicada_user", &userResource{}, &prior, c.set)
@@ -500,10 +494,8 @@ func TestUserElevationDefaultsToFalse(t *testing.T) {
 		if len(out.replace) > 0 {
 			t.Errorf("%s: replaced for %v", c.name, out.replace)
 		}
-		if out.model.Admin.IsUnknown() || out.model.Admin.ValueBool() != c.admin ||
-			out.model.SuperAdmin.IsUnknown() || out.model.SuperAdmin.ValueBool() != c.superAdmin {
-			t.Errorf("%s: planned admin=%v super_admin=%v, want %v / %v", c.name, out.model.Admin, out.model.SuperAdmin,
-				c.admin, c.superAdmin)
+		if out.model.Admin.IsUnknown() || out.model.Admin.ValueBool() != c.admin {
+			t.Errorf("%s: planned admin=%v, want %v", c.name, out.model.Admin, c.admin)
 		}
 		// An update bumps `updated_at`: unknown exactly when the
 		// plan changes the user.
@@ -511,13 +503,13 @@ func TestUserElevationDefaultsToFalse(t *testing.T) {
 			t.Errorf("%s: planned updated_at %v, want a change = %v", c.name, out.model.UpdatedAt, c.changes)
 		}
 	}
-	// A new user without the flags plans both false, known.
+	// A new user without the flag plans it false, known.
 	out := planResourceChange[userModel](t, "cicada_user", &userResource{}, nil, map[string]tftypes.Value{"username": tfString("new")})
 	if errs := out.errors(); len(errs) > 0 {
 		t.Fatalf("create: %v", errs)
 	}
-	if out.model.Admin != types.BoolValue(false) || out.model.SuperAdmin != types.BoolValue(false) {
-		t.Errorf("create: planned admin=%v super_admin=%v, want false / false", out.model.Admin, out.model.SuperAdmin)
+	if out.model.Admin != types.BoolValue(false) {
+		t.Errorf("create: planned admin=%v, want false", out.model.Admin)
 	}
 }
 
@@ -533,7 +525,7 @@ func TestUserPasswordRemovalKeepsTheUser(t *testing.T) {
 	str := types.StringValue
 	prior := withNullCollections(userModel{
 		Id: str("user_1"), Username: str("alice"), Password: str("initial-password"), Avatar: str(""),
-		Enabled: types.BoolValue(true), Groups: mustSet(t), Admin: types.BoolValue(false), SuperAdmin: types.BoolValue(false),
+		Enabled: types.BoolValue(true), Groups: mustSet(t), Admin: types.BoolValue(false),
 		CidrWhitelist: mustSet(t), CreatedAt: str(testTime), UpdatedAt: str(testTime),
 	})
 	for _, c := range []struct {

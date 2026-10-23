@@ -67,10 +67,10 @@ pub struct Interest {
   /// environment that does not exist yet): match any permitted
   /// environment rather than silently missing its creation.
   pub env_wildcard: bool,
-  /// Every environment id the device is granted (by policy, or
-  /// implied by its groups), for [Self::env_wildcard] matching.
+  /// Every environment id the device reads secrets in (by policy,
+  /// or implied by its groups), for [Self::env_wildcard] matching.
   /// `None` when a policy grants every environment
-  /// (`all_environments`).
+  /// (`environments = ["*"]`).
   pub permitted_environments: Option<HashSet<String>>,
 }
 
@@ -605,7 +605,7 @@ mod tests {
     assert!(!wildcard.matches(&env_event(&["env2"])));
     assert!(wildcard.matches(&env_event(&[])));
 
-    // Wildcard over every environment (all_environments): any
+    // Wildcard over every environment (`["*"]`): any
     // environment event matches.
     let unscoped = interest(&[], &[], true, None);
     assert!(unscoped.matches(&env_event(&["env2"])));

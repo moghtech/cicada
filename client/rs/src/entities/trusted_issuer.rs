@@ -42,9 +42,9 @@ pub struct TrustedIssuerRecord {
   pub updated_at: Iso8601Timestamp,
 }
 
-/// One rule of a trusted issuer, by id and name: what an admin
+/// One rule of a trusted issuer, by id and name: what a client
 /// binding an onboarding key to it needs to know, and nothing else
-/// of the issuer's configuration (which super admins list with
+/// of the issuer's configuration (which admins list with
 /// [ListTrustedIssuers](crate::api::read::ListTrustedIssuers)).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,10 +64,17 @@ pub struct TrustedIssuerRuleItem {
   pub rule_name: String,
   /// Whether the rule takes tokens.
   pub rule_enabled: bool,
-  /// The onboarding key bound to the rule, if any (one per rule).
+  /// Whether an onboarding key is bound to the rule. A rule binds
+  /// one key at most, so a bound rule is taken.
+  #[serde(default)]
+  pub bound: bool,
+  /// The onboarding key bound to the rule, when the client sees it
+  /// (its onboarding key capabilities reach the key's groups). Null
+  /// for a rule bound to a key outside them, which `bound` still
+  /// tells.
   #[serde(default)]
   pub onboarding_key_id: Option<OnboardingKeyId>,
-  /// That key's name.
+  /// That key's name, on the same terms.
   #[serde(default)]
   pub onboarding_key_name: Option<String>,
 }

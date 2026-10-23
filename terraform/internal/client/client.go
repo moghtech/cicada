@@ -284,7 +284,7 @@ func (c *Client) Write(ctx context.Context, reqType string, params any, out any)
 // Manage calls `/auth/manage/{reqType}`, the auth api's management
 // requests. Most of them only take a login session; the login
 // provider and trusted issuer ones also take the api key or signing
-// key of a super admin, which is what the resources use.
+// key of an admin, which is what the resources use.
 func (c *Client) Manage(ctx context.Context, reqType string, params any, out any) error {
 	return c.call(ctx, "/auth/manage/"+reqType, params, out)
 }
@@ -292,15 +292,15 @@ func (c *Client) Manage(ctx context.Context, reqType string, params any, out any
 // SupporterRead calls `/supporter/read/{reqType}`, the reads of the
 // supporter api (mogh_supporter: the key in use and its branding),
 // which takes an api key or a signing key as `/auth/manage` does.
-// GetSupporterKeyInfo is for super admins, GetSupporterBranding for
-// every user.
+// GetSupporterKeyInfo is for admins, GetSupporterBranding for every
+// user.
 func (c *Client) SupporterRead(ctx context.Context, reqType string, params any, out any) error {
 	return c.call(ctx, "/supporter/read/"+reqType, params, out)
 }
 
 // SupporterWrite calls `/supporter/write/{reqType}`, the writes of the
-// supporter api: setting or removing the key, and its branding. Super
-// admins only (403 otherwise), which is what the resources use.
+// supporter api: setting or removing the key, and its branding.
+// Admins only (403 otherwise), which is what the resources use.
 func (c *Client) SupporterWrite(ctx context.Context, reqType string, params any, out any) error {
 	return c.call(ctx, "/supporter/write/"+reqType, params, out)
 }

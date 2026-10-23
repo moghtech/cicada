@@ -2,12 +2,20 @@ import { ENTITY_PATHS } from "@/lib/entity-paths";
 import { syncFailing } from "@/lib/filesystem";
 import { useKeyInitialized, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Group } from "@mantine/core";
+import { Group, Tooltip } from "@mantine/core";
 import { Types } from "cicada_client";
-import { hexColorByIntention } from "mogh_ui";
+import { type ColorIntention, hexColorByIntention } from "mogh_ui";
 import { Link } from "react-router-dom";
 import EnvironmentPath, { indentFor } from "@/components/environment-path";
 import { environmentHref } from "@/lib/environment";
+import {
+  pathEntry,
+  pathEntryHint,
+  pathEntryOf,
+  roleModified,
+  SUBTREE_SUFFIX,
+  subtreeHint,
+} from "@/lib/capabilities";
 
 export type ResourceType =
   | "EncryptionKey"
@@ -18,7 +26,8 @@ export type ResourceType =
   | "User"
   | "Device"
   | "OnboardingKey"
-  | "Policy";
+  | "Policy"
+  | "Role";
 
 /** The list item / record shape ResourceLink renders. */
 type Resource =
@@ -32,6 +41,7 @@ type Resource =
   | Types.DeviceRecord
   | Types.OnboardingKeyRecord
   | Types.PolicyRecord
+  | Types.RoleEntity
   | { name: string }
   | { username: string };
 
@@ -43,6 +53,13 @@ export interface ResourceLinkProps {
    * renders in). When absent, it is fetched by id.
    */
   resource?: Resource;
+  /**
+   * The icon's color, in place of the one the resource's state
+   * gives. For a link named by a read that carries no state (the
+   * access reads name what a grant reaches): a name alone would
+   * color an encryption key as uninitialized.
+   */
+  intention?: ColorIntention;
 }
 
 /**
@@ -60,6 +77,8 @@ const GET = {
   Device: "GetDevice",
   OnboardingKey: "GetOnboardingKey",
   Policy: "GetPolicy",
+  // By id, or a built-in role by its name.
+  Role: "GetRole",
 } as const;
 
 function link(type: ResourceType, id: string) {
@@ -72,11 +91,16 @@ function link(type: ResourceType, id: string) {
  * A link to a secret environment's page. Environments are read
  * with GetEnvironment (which takes `environment`, not `id`), so
  * they get their own link component instead of a ResourceType.
+ *
+ * With `subtree`, it stands for a policy's subtree entry anchored
+ * at the environment (`"<id>/*"`): it reads `<path>/*`, and its hint
+ * tells what that covers.
  */
 export function EnvironmentLink({
   id,
   path: provided,
   indent,
+  subtree,
 }: {
   /** The environment id, or its path (eg. a device's configured
    * mount reference). */
@@ -86,6 +110,8 @@ export function EnvironmentLink({
   /** The nesting level to indent the link by, for a path-ordered
    * listing that reads as a tree (see [listedAncestors]). */
   indent?: number;
+  /** Every environment below this one, not this one. */
+  subtree?: boolean;
 }) {
   const fetched = useRead(
     "GetEnvironment",
@@ -94,7 +120,7 @@ export function EnvironmentLink({
   ).data;
   const path = provided ?? fetched?.path ?? fetched?.name;
   const Icon = ICONS.Environment;
-  return (
+  const link = (
     <Group
       // The resolved id when fetched, else the reference as given
       // (encoded: a path holds `/`).
@@ -112,8 +138,69 @@ export function EnvironmentLink({
       tt="none"
     >
       <Icon size="1rem" color={hexColorByIntention("Good")} />
-      {path ? <EnvironmentPath path={path} /> : "Unknown"}
+      {path ? (
+        <EnvironmentPath path={subtree ? path + SUBTREE_SUFFIX : path} />
+      ) : (
+        "Unknown"
+      )}
     </Group>
+  );
+  return subtree && path ? (
+    <Tooltip label={subtreeHint(path)} multiline maw={300}>
+      {link}
+    </Tooltip>
+  ) : (
+    link
+  );
+}
+
+/**
+ * A link for a path entry of a policy's filesystems (`"<id>/<path>"`,
+ * `"<id>/<path>/*"`): it reads `<filesystem>/<path>` as the record
+ * names it (`name`, else the filesystem's name is fetched by id),
+ * links to the filesystem's page, and its hint tells what the entry
+ * covers. Nothing for an entry that is no path entry.
+ */
+export function PathEntryLink({
+  entry,
+  name: provided,
+}: {
+  /** The entry as the policy writes it. */
+  entry: string;
+  /** The entry as the record names it (`configs/certs/*`). */
+  name?: string;
+}) {
+  const parsed = pathEntry(entry);
+  const fetched = useRead(
+    "GetFilesystem",
+    { id: parsed?.filesystem ?? "" },
+    { enabled: !!parsed && !provided },
+  ).data;
+  if (!parsed) return null;
+  const filesystem =
+    (provided && pathEntry(provided)?.filesystem) ??
+    fetched?.name ??
+    parsed.filesystem;
+  const name = provided ?? pathEntryOf({ ...parsed, filesystem });
+  const Icon = ICONS.Filesystem;
+  return (
+    <Tooltip label={pathEntryHint(parsed, filesystem)} multiline maw={300}>
+      <Group
+        renderRoot={(props) => (
+          <Link to={link("Filesystem", parsed.filesystem)} {...props} />
+        )}
+        gap="xs"
+        wrap="nowrap"
+        w="fit-content"
+        className="hover-underline"
+        onClick={(e) => e.stopPropagation()}
+        // Paths are case sensitive: keep their case.
+        tt="none"
+      >
+        <Icon size="1rem" color={hexColorByIntention("Good")} />
+        <EnvironmentPath path={name} />
+      </Group>
+    </Tooltip>
   );
 }
 
@@ -128,6 +215,7 @@ export default function ResourceLink({
   type,
   id,
   resource: provided,
+  intention: override,
 }: ResourceLinkProps) {
   const fetched = useRead(GET[type], { id }, { enabled: !provided }).data;
   const resource = provided ?? (fetched as Resource | undefined);
@@ -138,8 +226,9 @@ export default function ResourceLink({
       : undefined;
   const secretKeyInitialized = useKeyInitialized(secretKey);
   const Icon = ICONS[type];
-  const intention =
-    type === "EncryptionKey"
+  const intention: ColorIntention =
+    override ??
+    (type === "EncryptionKey"
       ? (resource as Types.EncryptionKeyEntity)?.initialized
         ? "Good"
         : "Critical"
@@ -155,7 +244,14 @@ export default function ResourceLink({
             ? syncFailing(resource as Types.FilesystemRecord | undefined)
               ? "Warning"
               : "Good"
-            : "None";
+            : type === "Role"
+              ? // A built-in role off its built-in definition.
+                resource &&
+                "builtin" in resource &&
+                roleModified(resource as Types.RoleEntity)
+                ? "Warning"
+                : "Good"
+              : "None");
   return (
     <Group
       renderRoot={(props) => <Link to={link(type, id)} {...props} />}

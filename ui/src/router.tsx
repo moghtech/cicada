@@ -14,6 +14,8 @@ import {
   useSendableJwt,
   useUser,
 } from "./lib/hooks";
+import { useMyAccess } from "@/lib/access";
+import { mayOpen, type PageRequirement } from "@/app/sidebar";
 import { MoghAuth } from "cicada_client";
 import { Center, Loader, Stack, Text } from "@mantine/core";
 import { useAuthState, useResetOnUserChange } from "mogh_ui";
@@ -34,6 +36,8 @@ const OnboardingKeys = lazy(() => import("@/pages/access/onboarding-keys"));
 const OnboardingKey = lazy(() => import("@/pages/onboarding-key"));
 const Policies = lazy(() => import("@/pages/access/policies"));
 const Policy = lazy(() => import("@/pages/policy"));
+const Roles = lazy(() => import("@/pages/access/roles"));
+const Role = lazy(() => import("@/pages/role"));
 const Logs = lazy(() => import("@/pages/access/logs"));
 const Supporter = lazy(() => import("@/pages/supporter"));
 const Filesystems = lazy(() => import("@/pages/filesystems/filesystems"));
@@ -92,14 +96,33 @@ export const Router = () => {
             />
             <Route path="checkpoints/:checkpoint" element={<Checkpoint />} />
             <Route path="profile" element={<Profile />} />
-            <Route element={<RequireAdmin />}>
+            <Route element={<RequireAccess requires="admin" />}>
               <Route path="logins" element={<Logins />} />
-              <Route path="users" element={<Users />} />
-              <Route path="devices" element={<Devices />} />
-              <Route path="onboarding-keys" element={<OnboardingKeys />} />
-              <Route path="policies" element={<Policies />} />
-              <Route path="logs" element={<Logs />} />
               <Route path="supporter" element={<Supporter />} />
+            </Route>
+            <Route element={<RequireAccess requires="user:read" />}>
+              <Route path="users" element={<Users />} />
+            </Route>
+            {/* Any device or onboarding key capability lists them:
+                acting on one needs seeing it. */}
+            <Route element={<RequireAccess requires={{ area: "device" }} />}>
+              <Route path="devices" element={<Devices />} />
+            </Route>
+            <Route
+              element={<RequireAccess requires={{ area: "onboarding_key" }} />}
+            >
+              <Route path="onboarding-keys" element={<OnboardingKeys />} />
+            </Route>
+            <Route element={<RequireAccess requires="policy:read" />}>
+              <Route path="policies" element={<Policies />} />
+            </Route>
+            {/* Every role read takes role:read: a role's page too. */}
+            <Route element={<RequireAccess requires="role:read" />}>
+              <Route path="roles" element={<Roles />} />
+              <Route path="roles/:role" element={<Role />} />
+            </Route>
+            <Route element={<RequireAccess requires="log:read" />}>
+              <Route path="logs" element={<Logs />} />
             </Route>
             <Route
               path="login-providers/:loginProvider"
@@ -123,7 +146,9 @@ export const Router = () => {
             />
             <Route path="providers" element={<Providers />} />
             <Route path="providers/:provider" element={<Provider />} />
-            <Route path="archive" element={<Archive />} />
+            <Route element={<RequireAccess requires="archive:list" />}>
+              <Route path="archive" element={<Archive />} />
+            </Route>
             <Route path="*" element={<NotFound />} />
           </Route>
         </Route>
@@ -132,12 +157,22 @@ export const Router = () => {
   );
 };
 
-/** The access list pages hold admin-only resources: the sidebar
- * hides their links, and a typed url gets the 404 rather than a
- * 403 behind an empty table. */
-const RequireAdmin = () => {
-  const isAdmin = useUser().data?.admin ?? false;
-  return isAdmin ? <Outlet /> : <NotFound />;
+/** A list page whose listing takes a capability (any capability of
+ * an area, or an admin): the sidebar hides its link, and a typed url
+ * gets the 404 rather than a 403 behind an empty table. While
+ * `GetMyAccess` is on its way, a page it may grant waits rather than
+ * 404s. */
+export const RequireAccess = ({ requires }: { requires: PageRequirement }) => {
+  const access = useMyAccess();
+  if (mayOpen(access, requires)) return <Outlet />;
+  if (!access.loaded && requires !== "admin") {
+    return (
+      <Center mt="30vh">
+        <Loader size="xl" />
+      </Center>
+    );
+  }
+  return <NotFound />;
 };
 
 export const RequireAuth = () => {

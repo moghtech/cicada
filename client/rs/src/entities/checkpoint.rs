@@ -46,7 +46,9 @@ pub struct CheckpointEntity {
   /// If data is null, it means
   /// the encryption key is not initialized.
   pub encryption_key: EncryptionKeyId,
-  /// Data associated with the checkpoint.
+  /// Data associated with the checkpoint. A write answers without
+  /// it (null) to a client lacking `file:read` / `secret:read` on
+  /// the target's filesystem / environment.
   pub data: Option<String>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]

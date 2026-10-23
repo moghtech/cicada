@@ -4,11 +4,20 @@ import {
   useInvalidate,
   useRead,
   useSetTitle,
-  useUser,
   useWrite,
 } from "@/lib/hooks";
+import { holds, mayName, RENAME_NAMING_RULE, useMyAccess } from "@/lib/access";
+import { has } from "@/lib/capabilities";
 import { ICONS } from "@/lib/icons";
-import { environmentHref, isInSubtree, splitPath } from "@/lib/environment";
+import {
+  environmentHref,
+  isInSubtree,
+  mayCreateUnder,
+  mayMove,
+  mayMoveUnder,
+  MOVE_READ_RULE,
+  splitPath,
+} from "@/lib/environment";
 import { validateEnvironmentName } from "@/lib/names";
 import { checkedRename } from "@/lib/rename";
 import { Badge, Button, Group, Stack, Text } from "@mantine/core";
@@ -36,6 +45,7 @@ import CreateEnvironment from "@/create/environment";
 import { ListToolbar, useEntityList } from "@/components/entity-list";
 import SecretsTable from "@/pages/environments/secrets";
 import {
+  deletableRows,
   ENVIRONMENT_ARCHIVE_NOTE,
   ENVIRONMENT_NOUN,
   environmentColumns,
@@ -52,8 +62,6 @@ export default function EnvironmentPage() {
     environment: string;
   };
 
-  const isAdmin = useUser().data?.admin ?? false;
-
   const inv = useInvalidate();
   const nav = useNavigate();
   const qc = useQueryClient();
@@ -61,6 +69,35 @@ export default function EnvironmentPage() {
   const { data: environment, isPending } = useRead("GetEnvironment", {
     environment: _environment,
   });
+  // The client's capabilities on the environment: renaming takes
+  // `environment:rename`, moving under another parent
+  // `environment:move`, the description and the key
+  // `environment:update`, archiving `environment:delete`, deleting an
+  // archived one for good `environment:purge`. Core takes the rename
+  // and the move on every descendant too, whose paths change: the
+  // page holds this record alone, so Core refuses the rest.
+  const canUpdate = has(environment, "environment:update");
+  // A group named like the environment's path reads it without a
+  // policy: while implied group access is on, a new name takes
+  // `secret:read` on it too (Core's naming rule).
+  const access = useMyAccess();
+  const implied = useImpliedGroupAccess();
+  const named =
+    !!environment && mayName(access, "secret:read", environment.id, implied);
+  const canRename = has(environment, "environment:rename") && named;
+  // A move takes `secret:read` in every configuration ([mayMove]).
+  const canMove = mayMove(environment);
+  // Said once the client's access is in: until then its read is
+  // unknown.
+  const namingLocked =
+    has(environment, "environment:rename") &&
+    !named &&
+    (access.loaded || access.admin);
+  const moveLocked = has(environment, "environment:move") && !canMove;
+  const canDelete = has(
+    environment,
+    environment?.archived ? "environment:purge" : "environment:delete",
+  );
 
   // A page opened by path (an ancestor breadcrumb, a log, a device
   // mount) moves onto the id: a rename or move (made here or by
@@ -112,7 +149,8 @@ export default function EnvironmentPage() {
         invalidate();
         notifications.show({
           // An active environment moves to the Archive; deleting an
-          // archived one (an admin's, from the Archive) is for good.
+          // archived one (environment:purge, from the Archive) is for
+          // good.
           message: environment?.archived
             ? "Permanently deleted environment."
             : "Moved environment to the Archive.",
@@ -172,14 +210,14 @@ export default function EnvironmentPage() {
             icon={ICONS.Environment}
             intent={unrotated > 0 ? "Critical" : "Good"}
             onRename={
-              isAdmin
+              canRename
                 ? checkedRename(validateEnvironmentName, (name) =>
                     updateEnvironment({ id: environment.id, name }),
                   )
                 : undefined
             }
             action={
-              isAdmin && (
+              canDelete && (
                 <ConfirmDelete
                   entityType="Environment"
                   name={pathOf(environment)}
@@ -201,6 +239,17 @@ export default function EnvironmentPage() {
             }
           />
 
+          {namingLocked && (
+            <Text c="dimmed" fz="sm">
+              {RENAME_NAMING_RULE["secret:read"]}
+            </Text>
+          )}
+          {moveLocked && (
+            <Text c="dimmed" fz="sm">
+              {MOVE_READ_RULE}
+            </Text>
+          )}
+
           <FullEnvironmentModal environment={environment} />
 
           <Section
@@ -211,7 +260,7 @@ export default function EnvironmentPage() {
           >
             <SecretsTable
               environment={environment.id}
-              write={environment.write ?? false}
+              capabilities={environment.capabilities ?? []}
             />
           </Section>
 
@@ -237,7 +286,8 @@ export default function EnvironmentPage() {
             // this element) starts from its own record.
             key={environment.id}
             environment={environment}
-            editable={isAdmin}
+            editable={canUpdate}
+            movable={canMove}
             onSave={async (update) =>
               await updateEnvironment({ id: environment.id, ...update })
             }
@@ -258,8 +308,16 @@ function ChildrenSection({
 }: {
   environment: Types.EnvironmentRecord;
 }) {
-  const isAdmin = useUser().data?.admin ?? false;
-  const impliedSubjects = impliedGroupAccessSubjects(useImpliedGroupAccess());
+  // Creating takes `environment:create` (global) and
+  // `environment:attach` on this environment, with `secret:read`
+  // while implied group access is on ([mayCreateUnder]). Archiving
+  // takes `environment:delete` on each child.
+  const access = useMyAccess();
+  const implied = useImpliedGroupAccess();
+  const impliedSubjects = impliedGroupAccessSubjects(implied);
+  const canCreate =
+    holds(access, "environment:create") &&
+    mayCreateUnder(environment, implied.users || implied.devices);
 
   const list = useEntityList({
     list: "ListEnvironments",
@@ -281,6 +339,7 @@ function ChildrenSection({
     () => (
       <DataTable
         {...table}
+        selectOptions={deletableRows(table.selectOptions)}
         // All rows are direct children, so the path order the name
         // sorts by is their name order.
         columns={environmentColumns()}
@@ -296,8 +355,8 @@ function ChildrenSection({
       description={
         `Environments nested under this one, at ${pathOf(environment)}/<name>. A child inherits this environment's secrets and mappings beneath its own. ` +
         (impliedSubjects
-          ? `Policies granting this environment do not reach its children, nor does the group ${pathOf(environment)}: grant them separately. ${impliedSubjects} in the group named like a child's path read it without a policy.`
-          : "Policies granting this environment do not reach its children: grant them separately.")
+          ? `Policies granting this environment do not reach its children, nor does the group ${pathOf(environment)}: grant them separately, or grant everything below it (${pathOf(environment)}/*). ${impliedSubjects} in the group named like a child's path read it without a policy.`
+          : `Policies granting this environment do not reach its children: grant them separately, or grant everything below it (${pathOf(environment)}/*).`)
       }
       mt="md"
       isPending={list.isPending}
@@ -305,14 +364,14 @@ function ChildrenSection({
       <ListToolbar
         list={list}
         create={
-          isAdmin && (
+          canCreate && (
             <CreateEnvironment
               parent={environment.id}
               disableKeyboardShortcut
             />
           )
         }
-        canDelete={isAdmin}
+        canDelete={holds(access, "environment:delete")}
         // Leaf names repeat across the tree: list full paths.
         deleteLabel={(child) => <EnvironmentPath path={pathOf(child)} />}
         deleteNote={ENVIRONMENT_ARCHIVE_NOTE}
@@ -328,11 +387,15 @@ function ChildrenSection({
 function Config({
   environment,
   editable,
+  movable,
   onSave,
   saving,
 }: {
   environment: Types.EnvironmentRecord;
+  /** `environment:update`: the description and the key. */
   editable: boolean;
+  /** `environment:move` and `secret:read` ([mayMove]): the parent. */
+  movable: boolean;
   onSave: (update: {
     parent?: string;
     description?: string;
@@ -382,20 +445,22 @@ function Config({
           />
         </InfoRow>
         <InfoRow label="Parent" align="center">
-          {editable ? (
+          {movable ? (
             <Group>
               <ResourceSelector
                 type="Environment"
                 selected={newParent ?? currentParent}
                 onSelect={setNewParent}
                 // Under itself or one of its descendants (which Core
-                // refuses) is no place for it.
+                // refuses) is no place for it, nor a parent the
+                // client may not move it under.
                 excludeId={environment.id}
                 filter={(option) =>
                   !isInSubtree(
-                    (option as Types.EnvironmentRecord).path ?? option.name,
+                    (option as Types.EnvironmentRecord).path ??
+                      (option as Types.EnvironmentRecord).name,
                     path,
-                  )
+                  ) && mayMoveUnder(option as Types.EnvironmentRecord)
                 }
                 clearable
                 placeholder="Root (no parent)"

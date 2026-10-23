@@ -607,6 +607,7 @@ pub async fn target_name(
     LogTargetKind::EncryptionKey => ("encryption_keys", "name"),
     LogTargetKind::Checkpoint => ("checkpoints", "name"),
     LogTargetKind::Policy => ("policies", "name"),
+    LogTargetKind::Role => ("roles", "name"),
     LogTargetKind::User => ("users", "username"),
     LogTargetKind::Device => ("devices", "name"),
     LogTargetKind::OnboardingKey => ("onboarding_keys", "name"),

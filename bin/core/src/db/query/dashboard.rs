@@ -1,5 +1,6 @@
 //! The dashboard aggregates: resource counts beyond the per-entity
-//! `count_*` queries, and the audit log activity summary.
+//! `count_*` queries, the health issues, and the audit log activity
+//! summary.
 
 use chrono::{DateTime, Utc};
 use cicada_client::{
@@ -12,6 +13,7 @@ use cicada_client::{
     environment::EnvironmentId,
     filesystem::FilesystemId,
     log::actor_id_prefix,
+    onboarding_key::OnboardingKeyId,
     typeid::{ResourceId as _, encode},
   },
 };
@@ -19,8 +21,10 @@ use mogh_error::{StatusCode, anyhow::Context as _};
 use sqlx::{Row as _, postgres::PgRow};
 use uuid::Uuid;
 
+use super::{container::Container, search::Principals};
 use crate::db::{
   pool,
+  row::get_id,
   sql::{ids_uuid, query_dyn},
 };
 
@@ -28,45 +32,129 @@ use crate::db::{
 /// (None: all active filesystems).
 pub async fn count_files(
   filesystems: Option<Vec<Uuid>>,
+  nodes: Vec<Uuid>,
 ) -> mogh_error::Result<i64> {
   Ok(
     sqlx::query_scalar::<_, i64>(
       "SELECT COUNT(*) FROM nodes n
        WHERE n.archived IS NULL AND n.kind = 'File'
-         AND ($1::uuid[] IS NULL OR n.filesystem = ANY($1))
+         AND ($1::uuid[] IS NULL OR n.filesystem = ANY($1)
+           OR n.id = ANY($2))
          AND EXISTS(SELECT 1 FROM filesystems f
            WHERE f.id = n.filesystem AND f.archived IS NULL)",
     )
     .bind(filesystems)
+    .bind(nodes)
     .fetch_one(pool())
     .await
     .context("Failed to count files")?,
   )
 }
 
-/// The access control counts, with the connected device count
-/// taken from the given live connection ids (only enabled devices
-/// hold a connection, but the intersection is taken anyway).
+/// What the access control counts cover, each family as its
+/// listing shows it to the client (None for a family it sees none
+/// of, counted 0).
+#[derive(Debug, Default)]
+pub struct AccessCountScope {
+  pub users: Option<Principals>,
+  pub devices: Option<Principals>,
+  pub onboarding_keys: Option<Principals>,
+  pub policies: bool,
+  /// The users whose api keys and signing keys are counted
+  /// (`user:credential`).
+  pub credentials: Option<Principals>,
+}
+
+/// [access_counts_in] over every row: the fixture for tests.
+#[cfg(test)]
 pub async fn access_counts(
   connected: &[DeviceId],
 ) -> mogh_error::Result<AccessCounts> {
+  let every = || {
+    Some(Principals {
+      groups: None,
+      admins: true,
+    })
+  };
+  access_counts_in(
+    connected,
+    AccessCountScope {
+      users: every(),
+      devices: every(),
+      onboarding_keys: every(),
+      policies: true,
+      credentials: every(),
+    },
+  )
+  .await
+}
+
+/// The access control counts within `scope`, with the connected
+/// device count taken from the given live connection ids (only
+/// enabled devices hold a connection, but the intersection is
+/// taken anyway).
+pub async fn access_counts_in(
+  connected: &[DeviceId],
+  scope: AccessCountScope,
+) -> mogh_error::Result<AccessCounts> {
   let connected = ids_uuid(connected)?;
+  let shown = |principals: &Option<Principals>| {
+    (
+      principals.is_some(),
+      principals.as_ref().and_then(|p| p.groups.clone()),
+      principals.as_ref().is_some_and(|p| p.admins),
+    )
+  };
+  let (users, user_groups, user_admins) = shown(&scope.users);
+  let (devices, device_groups, _) = shown(&scope.devices);
+  let (onboarding_keys, onboarding_key_groups, _) =
+    shown(&scope.onboarding_keys);
+  let (credentials, credential_groups, credential_admins) =
+    shown(&scope.credentials);
   let row = sqlx::query(
-    "SELECT
-      (SELECT COUNT(*) FROM users) AS users,
-      (SELECT COUNT(*) FROM users WHERE enabled) AS enabled_users,
-      (SELECT COUNT(*) FROM devices) AS devices,
-      (SELECT COUNT(*) FROM devices WHERE enabled) AS enabled_devices,
-      (SELECT COUNT(*) FROM devices WHERE id = ANY($1))
+    "WITH
+      u AS (SELECT * FROM users
+        WHERE $2 AND ($3::text[] IS NULL
+         OR (groups <@ $3 AND cardinality(groups) > 0))
+          AND ($4 OR NOT admin)),
+      d AS (SELECT * FROM devices
+        WHERE $5 AND ($6::text[] IS NULL
+         OR (groups <@ $6 AND cardinality(groups) > 0))),
+      owners AS (SELECT id FROM users
+        WHERE $10 AND ($11::text[] IS NULL
+         OR (groups <@ $11 AND cardinality(groups) > 0))
+          AND ($12 OR NOT admin))
+    SELECT
+      (SELECT COUNT(*) FROM u) AS users,
+      (SELECT COUNT(*) FROM u WHERE enabled) AS enabled_users,
+      (SELECT COUNT(*) FROM d) AS devices,
+      (SELECT COUNT(*) FROM d WHERE enabled) AS enabled_devices,
+      (SELECT COUNT(*) FROM d WHERE id = ANY($1))
         AS connected_devices,
-      (SELECT COUNT(*) FROM onboarding_keys) AS onboarding_keys,
-      (SELECT COUNT(*) FROM policies) AS policies,
-      (SELECT COUNT(*) FROM policies WHERE enabled)
+      (SELECT COUNT(*) FROM onboarding_keys
+        WHERE $7 AND ($8::text[] IS NULL
+         OR (groups <@ $8 AND cardinality(groups) > 0)))
+        AS onboarding_keys,
+      (SELECT COUNT(*) FROM policies WHERE $9) AS policies,
+      (SELECT COUNT(*) FROM policies WHERE $9 AND enabled)
         AS enabled_policies,
-      (SELECT COUNT(*) FROM api_keys) AS api_keys,
-      (SELECT COUNT(*) FROM signing_keys) AS signing_keys",
+      (SELECT COUNT(*) FROM api_keys
+        WHERE user_id IN (SELECT id FROM owners)) AS api_keys,
+      (SELECT COUNT(*) FROM signing_keys
+        WHERE user_id IN (SELECT id FROM owners)) AS signing_keys",
   )
   .bind(connected)
+  .bind(users)
+  .bind(user_groups)
+  .bind(user_admins)
+  .bind(devices)
+  .bind(device_groups)
+  .bind(onboarding_keys)
+  .bind(onboarding_key_groups)
+  .bind(scope.policies)
+  .bind(credentials)
+  .bind(credential_groups)
+  .bind(credential_admins)
   .fetch_one(pool())
   .await
   .context("Failed to count access resources")?;
@@ -85,6 +173,128 @@ pub async fn access_counts(
     api_keys: count("api_keys")?,
     signing_keys: count("signing_keys")?,
   })
+}
+
+/// A filesystem needing attention ([unhealthy_filesystems]).
+pub struct FilesystemHealth {
+  pub id: FilesystemId,
+  pub name: String,
+  /// The error of the last sync from its source, if it failed.
+  pub last_error: Option<String>,
+  /// Its files still under another key than the filesystem's.
+  pub unrotated_nodes: u64,
+}
+
+/// The active filesystems among `ids` (None: all) whose last sync
+/// failed or which hold files under another key than their own, by
+/// name. The rotation count is the records' own
+/// ([Container::unrotated_col]).
+pub async fn unhealthy_filesystems(
+  ids: Option<Vec<Uuid>>,
+) -> mogh_error::Result<Vec<FilesystemHealth>> {
+  let unrotated = Container::Filesystem.unrotated_col("f");
+  query_dyn(format!(
+    "SELECT id, name, last_error, unrotated_nodes FROM (
+       SELECT f.id, f.name, f.last_error, {unrotated}
+       FROM filesystems f
+       WHERE f.archived IS NULL
+         AND ($1::uuid[] IS NULL OR f.id = ANY($1))
+     ) h
+     WHERE COALESCE(last_error, '') <> '' OR unrotated_nodes > 0
+     ORDER BY LOWER(name), name"
+  ))
+  .bind(ids)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the unhealthy filesystems")?
+  .iter()
+  .map(|row| {
+    Ok(FilesystemHealth {
+      id: get_id(row, "id")?,
+      name: row.try_get("name")?,
+      last_error: row
+        .try_get::<Option<String>, _>("last_error")?
+        .filter(|error| !error.is_empty()),
+      unrotated_nodes: row.try_get::<i64, _>("unrotated_nodes")?
+        as u64,
+    })
+  })
+  .collect()
+}
+
+/// The active environments among `ids` (None: all) holding secrets
+/// under another key than their own, as `(id, path, count)` by
+/// path.
+pub async fn unrotated_environments(
+  ids: Option<Vec<Uuid>>,
+) -> mogh_error::Result<Vec<(EnvironmentId, String, u64)>> {
+  let unrotated = Container::Environment.unrotated_col("e");
+  query_dyn(format!(
+    "SELECT id, path, unrotated_secrets FROM (
+       SELECT e.id, e.path, {unrotated}
+       FROM environments e
+       WHERE e.archived IS NULL
+         AND ($1::uuid[] IS NULL OR e.id = ANY($1))
+     ) h
+     WHERE unrotated_secrets > 0
+     ORDER BY LOWER(path), path"
+  ))
+  .bind(ids)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the unrotated environments")?
+  .iter()
+  .map(|row| {
+    Ok((
+      get_id(row, "id")?,
+      row.try_get("path")?,
+      row.try_get::<i64, _>("unrotated_secrets")? as u64,
+    ))
+  })
+  .collect()
+}
+
+/// An enabled onboarding key expiring soon, or expired
+/// ([expiring_onboarding_keys]).
+pub struct ExpiringOnboardingKey {
+  pub id: OnboardingKeyId,
+  pub name: String,
+  pub expires_at: DateTime<Utc>,
+  /// Already past its expiry, by the database's clock.
+  pub expired: bool,
+}
+
+/// The enabled onboarding keys expiring within `within_secs`, or
+/// expired, among those of `groups` (None: all), soonest first. A
+/// key of no group is in no group list, like in the listing.
+pub async fn expiring_onboarding_keys(
+  groups: Option<Vec<String>>,
+  within_secs: i64,
+) -> mogh_error::Result<Vec<ExpiringOnboardingKey>> {
+  sqlx::query(
+    "SELECT id, name, expires_at, expires_at <= now() AS expired
+     FROM onboarding_keys
+     WHERE enabled AND expires_at IS NOT NULL
+       AND expires_at < now() + make_interval(secs => $2)
+       AND ($1::text[] IS NULL
+         OR (groups <@ $1 AND cardinality(groups) > 0))
+     ORDER BY expires_at, id",
+  )
+  .bind(groups)
+  .bind(within_secs as f64)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the expiring onboarding keys")?
+  .iter()
+  .map(|row| {
+    Ok(ExpiringOnboardingKey {
+      id: get_id(row, "id")?,
+      name: row.try_get("name")?,
+      expires_at: row.try_get("expires_at")?,
+      expired: row.try_get("expired")?,
+    })
+  })
+  .collect()
 }
 
 /// The bounds of an activity window, already validated: the

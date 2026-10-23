@@ -31,6 +31,130 @@ use crate::entities::{
 ///
 /// Refer to the [example file](https://github.com/moghtech/cicada/blob/main/config/core.config.toml) for a full example.
 ///
+/// The OIDC login provider of the Core config: the auth server's
+/// [OidcConfig] without its admin groups. Cicada makes no admin
+/// from a login: map the provider's groups (`groups_claim`) onto
+/// users and grant them access through policies naming the groups.
+#[derive(Clone, Default, PartialEq, Hash, Serialize, Deserialize)]
+pub struct CoreOidcConfig {
+  /// Enable login with configured OIDC provider.
+  #[serde(default)]
+  pub enabled: bool,
+  /// Configure OIDC provider address for communication directly
+  /// with Core. It needs to be reachable from Core.
+  ///
+  /// `https://accounts.example.internal/application/o/appname`
+  #[serde(default)]
+  pub provider: String,
+  /// Configure OIDC user redirect host: the host users are
+  /// redirected to in their browser, which may differ from the
+  /// `provider` host. Do not include the `path` part, it is
+  /// inferred from the provider path. If not provided, the host is
+  /// the same as `provider`'s, eg. `https://accounts.example.external`.
+  #[serde(default)]
+  pub redirect_host: String,
+  /// Set OIDC client id
+  ///
+  /// Alias: 'id'
+  #[serde(default)]
+  #[serde(alias = "id")]
+  pub client_id: String,
+  /// Set OIDC client secret
+  ///
+  /// Alias: 'secret'
+  #[serde(default)]
+  #[serde(alias = "secret")]
+  pub client_secret: String,
+  /// Use the full email for usernames. Otherwise, the @address is
+  /// stripped, making usernames more concise.
+  #[serde(default)]
+  pub use_full_email: bool,
+  /// Your OIDC provider may set additional audiences other than
+  /// `client_id`: they must be added here to make claims
+  /// verification work.
+  #[serde(default)]
+  pub additional_audiences: Vec<String>,
+  /// Automatically redirect unauthenticated users to the OIDC
+  /// provider instead of showing the login page.
+  #[serde(default)]
+  pub auto_redirect: bool,
+  /// Additional scopes to request from the provider, on top of
+  /// `openid`, `profile` and `email`.
+  ///
+  /// The `groups` scope is requested automatically when the
+  /// `groups` claim is used and the provider advertises the scope
+  /// (`scopes_supported`). Other scopes needed for the groups
+  /// claim, eg. `roles`, must be added here.
+  #[serde(default)]
+  pub additional_scopes: Vec<String>,
+  /// The claim containing the groups the user belongs to, eg.
+  /// `groups`. Nested claims can be reached with a dotted path, eg.
+  /// `realm_access.roles`. The groups become the user's groups on
+  /// every login.
+  ///
+  /// Group extraction is disabled if this is empty (default),
+  /// unless `allowed_groups` is set, in which case it falls back to
+  /// `groups`.
+  #[serde(default)]
+  pub groups_claim: String,
+  /// Only allow OIDC login, signup and account linking for users in
+  /// at least one of these groups. Empty allows all users
+  /// (default).
+  ///
+  /// If the provider does not send any group information for the
+  /// user, they are rejected.
+  #[serde(default)]
+  pub allowed_groups: Vec<String>,
+}
+
+/// The client secret is redacted.
+impl std::fmt::Debug for CoreOidcConfig {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("CoreOidcConfig")
+      .field("enabled", &self.enabled)
+      .field("provider", &self.provider)
+      .field("redirect_host", &self.redirect_host)
+      .field("client_id", &self.client_id)
+      .field("client_secret", &empty_or_redacted(&self.client_secret))
+      .field("use_full_email", &self.use_full_email)
+      .field("additional_audiences", &self.additional_audiences)
+      .field("auto_redirect", &self.auto_redirect)
+      .field("additional_scopes", &self.additional_scopes)
+      .field("groups_claim", &self.groups_claim)
+      .field("allowed_groups", &self.allowed_groups)
+      .finish()
+  }
+}
+
+impl CoreOidcConfig {
+  /// The client id and secret redacted, for the config Core logs
+  /// and serves.
+  pub fn sanitize(&mut self) {
+    self.client_id = empty_or_redacted(&self.client_id);
+    self.client_secret = empty_or_redacted(&self.client_secret);
+  }
+}
+
+/// The provider as the auth server takes it: no admin groups.
+impl From<CoreOidcConfig> for OidcConfig {
+  fn from(config: CoreOidcConfig) -> OidcConfig {
+    OidcConfig {
+      enabled: config.enabled,
+      provider: config.provider,
+      redirect_host: config.redirect_host,
+      client_id: config.client_id,
+      client_secret: config.client_secret,
+      use_full_email: config.use_full_email,
+      additional_audiences: config.additional_audiences,
+      auto_redirect: config.auto_redirect,
+      additional_scopes: config.additional_scopes,
+      groups_claim: config.groups_claim,
+      allowed_groups: config.allowed_groups,
+      admin_groups: Vec::new(),
+    }
+  }
+}
+
 /// ⚠️ `Serialize` is for Core's environment table alone, derived
 /// from `CoreConfig::default()` (mogh_config's `fields_of`). Never
 /// serialize a loaded config: it holds secrets (the jwt secret,
@@ -97,7 +221,7 @@ pub struct CoreConfig {
   pub local_auth: bool,
 
   /// Create the first user from the config: on a fresh install (no
-  /// user yet, workload users aside), Core creates an enabled super
+  /// user yet, workload users aside), Core creates an enabled
   /// admin with this username and `init_admin_password` when it
   /// starts, so nobody has to race to the sign up form. Takes
   /// `local_auth`, as the user logs in with its password. Nothing
@@ -113,11 +237,45 @@ pub struct CoreConfig {
   #[serde(default = "default_init_admin_password")]
   pub init_admin_password: String,
 
+  /// Give the init admin a signing key as it is created, from this
+  /// public key (an Ed25519 key, PEM or base64 SPKI), so an
+  /// automation holds a credential before anyone logs in. The
+  /// private key stays with the automation, which signs its
+  /// requests with it. The key is created with the user, in the
+  /// same step, with `init_admin_signing_key_name`,
+  /// `init_admin_signing_key_expires` and
+  /// `init_admin_signing_key_cidr_whitelist`: a key setting Core
+  /// refuses creates neither, with the reason in the log. Takes
+  /// `init_admin_username`, and an empty key is no key.
+  /// Default: none (no signing key is created)
+  #[serde(default)]
+  pub init_admin_signing_key: Option<String>,
+
+  /// The name of the init admin's signing key.
+  /// Default: `init-admin`
+  #[serde(default = "default_init_admin_signing_key_name")]
+  pub init_admin_signing_key_name: String,
+
+  /// When the init admin's signing key expires, counted from its
+  /// creation: `0` never, or a count with a unit, `s` seconds, `m`
+  /// minutes, `h` hours, `d` days, `w` weeks, `y` years of 365 days
+  /// (`90d`, `12h`). See [parse_expiry].
+  /// Default: `0`
+  #[serde(default = "default_init_admin_signing_key_expires")]
+  pub init_admin_signing_key_expires: String,
+
+  /// The source ips requests signed with the init admin's signing
+  /// key are accepted from: CIDR ranges (`10.0.0.0/8`) or bare ips,
+  /// on top of the user's own whitelist. Empty allows every ip.
+  /// Default: `[]`
+  #[serde(default)]
+  pub init_admin_signing_key_cidr_whitelist: Vec<String>,
+
   /// New users will be automatically enabled.
   #[serde(default)]
   pub enable_new_users: bool,
 
-  /// Normally new users will be registered, but not enabled until an Admin enables them.
+  /// Normally new users will be registered, but not enabled until a user holding `user:update` enables them.
   /// With `disable_user_registration = true`, only the first user to sign up will be registered as a user.
   #[serde(default)]
   pub disable_user_registration: bool,
@@ -147,7 +305,7 @@ pub struct CoreConfig {
 
   /// OIDC login configuration
   #[serde(default)]
-  pub oidc: OidcConfig,
+  pub oidc: CoreOidcConfig,
 
   /// Github oauth login configuration
   #[serde(default)]
@@ -184,7 +342,7 @@ pub struct CoreConfig {
   /// and a browser external login from when the provider's callback
   /// completed it, not from when the UI redeemed it. The login
   /// provider / trusted issuer requests alone
-  /// also take the api key of a super admin (Terraform, scripts),
+  /// also take the api key of an admin (Terraform, scripts),
   /// which has no login to be recent; the account requests refuse
   /// api keys (`403`) whatever this is set to. `0` disables the
   /// check on sessions.
@@ -302,7 +460,7 @@ pub struct CoreConfig {
   /// users, `false` keeps it on for them. Set it when only the
   /// users' group names come from elsewhere (an OIDC provider's
   /// `groups_claim`), so devices, whose groups an onboarding key or
-  /// an admin sets, keep reading by group name.
+  /// `device:update` sets, keep reading by group name.
   /// Default: unset (follows `disable_implied_group_access`)
   #[serde(default)]
   pub disable_user_implied_group_access: Option<bool>,
@@ -403,10 +561,22 @@ pub struct CoreConfig {
   /// its key file `Local.ec` generated in the key directory (an
   /// existing file there is adopted). It is a regular key
   /// afterwards. This skips it: the install then has no encryption
-  /// key until an admin creates one.
+  /// key until one is created.
   /// Default: false
   #[serde(default)]
   pub skip_first_key_creation: bool,
+
+  /// A new install (no policy and no user yet) gets a policy named
+  /// `base` when Core starts: it applies to every user (`groups =
+  /// ["*"]`) and
+  /// grants the `base` role over every provider, encryption key and
+  /// group, so every user can list them, search, and read the
+  /// dashboard counts and the archive overview within what their
+  /// other capabilities show. It is a regular policy afterwards.
+  /// This skips it.
+  /// Default: false
+  #[serde(default)]
+  pub skip_base_policy_creation: bool,
 
   // =======
   // = DEV =
@@ -435,6 +605,68 @@ pub const DEFAULT_INIT_ADMIN_PASSWORD: &str = "changeme";
 
 fn default_init_admin_password() -> String {
   String::from(DEFAULT_INIT_ADMIN_PASSWORD)
+}
+
+fn default_init_admin_signing_key_name() -> String {
+  String::from("init-admin")
+}
+
+fn default_init_admin_signing_key_expires() -> String {
+  String::from("0")
+}
+
+/// How long a credential the config creates lasts
+/// (`init_admin_signing_key_expires`), counted from its creation:
+/// `None` for no expiry, given as `0` (or `never`), else the length
+/// as a count with a unit: `s` seconds, `m` minutes, `h` hours, `d`
+/// days, `w` weeks, `y` years of 365 days (`90d`, `12h`, `2w`). The
+/// unit may be spelled out (`90 days`, `12 hours`). A count of zero
+/// is no expiry too. Anything else is an error naming what was
+/// expected, never a silent "never".
+pub fn parse_expiry(
+  value: &str,
+) -> mogh_error::anyhow::Result<Option<std::time::Duration>> {
+  use mogh_error::anyhow::{anyhow, bail};
+
+  let value = value.trim();
+  if value == "0" || value.eq_ignore_ascii_case("never") {
+    return Ok(None);
+  }
+  let digits = value
+    .find(|c: char| !c.is_ascii_digit())
+    .unwrap_or(value.len());
+  let (count, unit) = value.split_at(digits);
+  let unit = unit.trim();
+  let count: u64 = count.parse().map_err(|_| {
+    anyhow!(
+      "Invalid expiry '{value}': expected `0` for no expiry, or a \
+      count with a unit, eg. `90d` (`s`, `m`, `h`, `d`, `w`, `y`)"
+    )
+  })?;
+  let seconds_per_unit: u64 = match unit.to_ascii_lowercase().as_str()
+  {
+    "s" | "sec" | "secs" | "second" | "seconds" => 1,
+    "m" | "min" | "mins" | "minute" | "minutes" => 60,
+    "h" | "hr" | "hrs" | "hour" | "hours" => 60 * 60,
+    "d" | "day" | "days" => 24 * 60 * 60,
+    "w" | "week" | "weeks" => 7 * 24 * 60 * 60,
+    "y" | "year" | "years" => 365 * 24 * 60 * 60,
+    "" => bail!(
+      "Invalid expiry '{value}': the unit is missing, eg. `90d` \
+      (`s`, `m`, `h`, `d`, `w`, `y`), or `0` for no expiry"
+    ),
+    _ => bail!(
+      "Invalid expiry '{value}': unknown unit '{unit}' (`s`, `m`, \
+      `h`, `d`, `w`, `y`)"
+    ),
+  };
+  if count == 0 {
+    return Ok(None);
+  }
+  let seconds = count
+    .checked_mul(seconds_per_unit)
+    .ok_or_else(|| anyhow!("Invalid expiry '{value}': too long"))?;
+  Ok(Some(std::time::Duration::from_secs(seconds)))
 }
 
 fn default_repo_cache_directory() -> String {
@@ -507,6 +739,12 @@ impl Default for CoreConfig {
       local_auth: Default::default(),
       init_admin_username: Default::default(),
       init_admin_password: default_init_admin_password(),
+      init_admin_signing_key: Default::default(),
+      init_admin_signing_key_name:
+        default_init_admin_signing_key_name(),
+      init_admin_signing_key_expires:
+        default_init_admin_signing_key_expires(),
+      init_admin_signing_key_cidr_whitelist: Default::default(),
       disable_user_registration: Default::default(),
       enable_new_users: Default::default(),
       lock_login_credentials_for: Default::default(),
@@ -543,6 +781,7 @@ impl Default for CoreConfig {
       repo_cache_directory: default_repo_cache_directory(),
       key_directory: default_key_directory(),
       skip_first_key_creation: Default::default(),
+      skip_base_policy_creation: Default::default(),
       ui_directory: default_ui_directory(),
       ui_index_force_no_cache: Default::default(),
     }
@@ -573,6 +812,14 @@ impl CoreConfig {
       init_admin_password: empty_or_redacted(
         &config.init_admin_password,
       ),
+      // A public key, shown as it is: whoever holds the private
+      // key signs with it, the public key verifies only.
+      init_admin_signing_key: config.init_admin_signing_key,
+      init_admin_signing_key_name: config.init_admin_signing_key_name,
+      init_admin_signing_key_expires: config
+        .init_admin_signing_key_expires,
+      init_admin_signing_key_cidr_whitelist: config
+        .init_admin_signing_key_cidr_whitelist,
       disable_user_registration: config.disable_user_registration,
       enable_new_users: config.enable_new_users,
       lock_login_credentials_for: config.lock_login_credentials_for,
@@ -614,6 +861,7 @@ impl CoreConfig {
       repo_cache_directory: config.repo_cache_directory,
       key_directory: config.key_directory,
       skip_first_key_creation: config.skip_first_key_creation,
+      skip_base_policy_creation: config.skip_base_policy_creation,
       ui_directory: config.ui_directory,
       ui_index_force_no_cache: config.ui_index_force_no_cache,
     }
@@ -1023,6 +1271,9 @@ mod tests {
       jwt_secret: String::from("jwt-secret"),
       init_admin_username: Some(String::from("admin")),
       init_admin_password: String::from("hunter2"),
+      init_admin_signing_key: Some(String::from(
+        "MCowBQYDK2VwAyEApublic",
+      )),
       database: DatabaseConfig {
         uri: String::from(
           "postgres://db:5432/cicada?password=hunter2",
@@ -1043,12 +1294,17 @@ mod tests {
       format!("postgres://db:5432/cicada?password={r}")
     );
     assert_eq!(sanitized.database.password, r);
-    // The init admin's name is no secret, its password is.
+    // The init admin's name is no secret, its password is. Nor is
+    // its signing key, a public key.
     assert_eq!(
       sanitized.init_admin_username.as_deref(),
       Some("admin")
     );
     assert_eq!(sanitized.init_admin_password, r);
+    assert_eq!(
+      sanitized.init_admin_signing_key.as_deref(),
+      Some("MCowBQYDK2VwAyEApublic")
+    );
     assert_eq!(sanitized.oidc.client_secret, r);
     assert_eq!(sanitized.github_oauth.client_secret, r);
     assert!(!format!("{sanitized:?}").contains("hunter2"));
@@ -1087,5 +1343,50 @@ mod tests {
     // Empty stays empty (not set).
     config.jwt_secret = String::new();
     assert_eq!(config.sanitized().jwt_secret, "");
+  }
+
+  /// `0` and `never` are no expiry, a count with a unit is that
+  /// long, and anything else is refused by name: never read as
+  /// "never".
+  #[test]
+  fn expiries_parse_as_documented() {
+    use std::time::Duration;
+
+    const DAY: u64 = 24 * 60 * 60;
+    for value in ["0", " 0 ", "never", "Never", "0d", "0 days"] {
+      assert_eq!(parse_expiry(value).unwrap(), None, "{value}");
+    }
+    for (value, seconds) in [
+      ("90d", 90 * DAY),
+      ("180d", 180 * DAY),
+      ("1y", 365 * DAY),
+      ("2w", 14 * DAY),
+      ("12h", 12 * 60 * 60),
+      ("30m", 30 * 60),
+      ("45s", 45),
+      (" 90 days ", 90 * DAY),
+      ("12 hours", 12 * 60 * 60),
+      ("1 Year", 365 * DAY),
+    ] {
+      assert_eq!(
+        parse_expiry(value).unwrap(),
+        Some(Duration::from_secs(seconds)),
+        "{value}"
+      );
+    }
+    for value in [
+      "",
+      "90",
+      "d",
+      "90x",
+      "ninety days",
+      "-1d",
+      "1.5d",
+      "99999999999999999999d",
+      "99999999999999999y",
+    ] {
+      let e = parse_expiry(value).unwrap_err().to_string();
+      assert!(e.starts_with("Invalid expiry"), "{value:?}: {e}");
+    }
   }
 }

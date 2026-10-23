@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use super::container::Container;
 use crate::db::sql::{
-  archive_or_purge, free_restored_name, id_uuid, ids_uuid, maybe_id,
+  Purge, archive_or_purge, free_restored_name, id_uuid, ids_uuid,
+  maybe_id,
 };
 use crate::db::{
   pool,
@@ -251,6 +252,33 @@ pub async fn get_environment(
     .await?
     .context("Failed to find environment with given parameters.")
     .status_code(StatusCode::NOT_FOUND)
+}
+
+/// The environments below each of `anchors`, at any depth, archived
+/// ones included, as `(anchor, environment)` pairs: what the subtree
+/// entries of policy scopes (`<id>/*`) cover now. One walk down the
+/// tree (`environments_parent`).
+pub async fn descendants_of(
+  anchors: &[Uuid],
+) -> mogh_error::Result<Vec<(Uuid, Uuid)>> {
+  if anchors.is_empty() {
+    return Ok(Vec::new());
+  }
+  sqlx::query_as::<_, (Uuid, Uuid)>(
+    "WITH RECURSIVE below AS (
+       SELECT parent AS anchor, id FROM environments
+       WHERE parent = ANY($1)
+       UNION ALL
+       SELECT below.anchor, e.id FROM environments e
+       JOIN below ON e.parent = below.id
+     )
+     SELECT anchor, id FROM below",
+  )
+  .bind(anchors)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the environments below subtrees")
+  .map_err(Into::into)
 }
 
 /// The record by id, archived or not: the read-back of the write
@@ -803,8 +831,21 @@ async fn parent_path(
 
 // ==== WRITES ====
 
+/// [create_environment_checked] without a check: the fixture for
+/// tests.
+#[cfg(test)]
 pub async fn create_environment(
   body: CreateEnvironment,
+) -> mogh_error::Result<EnvironmentRecord> {
+  create_environment_checked(body, |_| Ok(())).await
+}
+
+/// Creates the environment. `check` vets the parent it goes under
+/// on the locked row (the client's read of it, see
+/// `UpdateEnvironment`), before anything is written.
+pub async fn create_environment_checked(
+  body: CreateEnvironment,
+  check: impl FnOnce(&EnvironmentRecord) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<EnvironmentRecord> {
   let mut tx = pool()
     .begin()
@@ -813,6 +854,7 @@ pub async fn create_environment(
   let parent = match &body.parent {
     Some(parent) => {
       let parent = lock_active_parent(&mut tx, parent).await?;
+      check(&parent)?;
       let parent_uuid = id_uuid(&parent.id)?;
       ensure_no_secret_folder_collision(
         &mut tx,
@@ -852,8 +894,33 @@ pub async fn create_environment(
   Ok(created)
 }
 
+/// [update_environment_checked] without a check: the fixture for
+/// tests.
+#[cfg(test)]
 pub async fn update_environment(
   body: &UpdateEnvironment,
+) -> mogh_error::Result<EnvironmentRecord> {
+  update_environment_checked(body, |_| Ok(())).await
+}
+
+/// What an update moves, for its caller's check on the locked rows:
+/// the parent it moves the environment under, the environments
+/// whose path it changes (the environment and its subtree, empty
+/// when the path stays), and whether it changes the name and the
+/// parent (to the root included).
+pub struct Placement<'a> {
+  pub parent: Option<&'a EnvironmentRecord>,
+  pub moved: &'a [EnvironmentId],
+  pub renamed: bool,
+  pub reparented: bool,
+}
+
+/// Updates the environment. `check` vets the [Placement] on the
+/// locked rows, before anything is written: a parent or a subtree
+/// read before the lock may have changed since.
+pub async fn update_environment_checked(
+  body: &UpdateEnvironment,
+  check: impl FnOnce(Placement) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<EnvironmentRecord> {
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
@@ -911,6 +978,7 @@ pub async fn update_environment(
     body.name.clone().unwrap_or_else(|| current.name.clone());
   let current_parent =
     current.parent.as_ref().map(id_uuid).transpose()?;
+  let mut moved_under = None;
   // The parent after the update (id and path): moved under
   // another one, cleared to the root (empty string), or
   // untouched.
@@ -921,7 +989,11 @@ pub async fn update_environment(
       if changed {
         ensure_no_reparent_cycle(&mut tx, id, parent_uuid).await?;
       }
-      (changed, Some((parent_uuid, parent.path)))
+      let path = parent.path.clone();
+      if changed {
+        moved_under = Some(parent);
+      }
+      (changed, Some((parent_uuid, path)))
     }
     (None, Some(_)) => (current_parent.is_some(), None),
     (None, None) => {
@@ -949,6 +1021,26 @@ pub async fn update_environment(
   };
   let path =
     join_path(parent.as_ref().map(|(_, path)| path.as_str()), &name);
+  // Locked with the environment: a child goes in under its parent's
+  // lock (see [lock_active_parent]).
+  let moved = if path != current.path {
+    let mut moved = vec![current.id.clone()];
+    moved.extend(
+      descendant_ids(&mut *tx, id)
+        .await?
+        .into_iter()
+        .map(|id| EnvironmentId::from_u128(id.as_u128())),
+    );
+    moved
+  } else {
+    Vec::new()
+  };
+  check(Placement {
+    parent: moved_under.as_ref(),
+    moved: &moved,
+    renamed: name != current.name,
+    reparented: parent_changed,
+  })?;
   if path != current.path
     && let Some((parent_id, parent_path)) = &parent
   {
@@ -1002,27 +1094,56 @@ pub async fn pin_encryption_key(
 
 /// Archive-before-delete: an already archived environment is
 /// deleted for real (cascading its secrets and mappings), an
-/// active one is archived.
-pub async fn delete_environment(
+/// active one is archived. `purge` decides what happens to an
+/// archived one (see [Purge]).
+pub async fn delete_environment_with(
   id: EnvironmentId,
+  purge: Purge,
 ) -> mogh_error::Result<EnvironmentRecord> {
-  batch_delete_environments(vec![id])
+  batch_delete_environments_with(vec![(id, purge)])
     .await?
     .pop()
     .context("No Environment matching given ID")
     .status_code(StatusCode::NOT_FOUND)
 }
 
-/// See [delete_environment]: already archived ids are deleted for
-/// real, active ids are archived, in one transaction. An active
-/// environment with active children outside the batch is not
-/// archived, and an archived one with any child outside the batch
-/// is not purged (409): the tree is taken down leaf first, or all
-/// at once.
+/// [delete_environment_with] purging an archived environment: the
+/// fixture for tests.
+#[cfg(test)]
+pub async fn delete_environment(
+  id: EnvironmentId,
+) -> mogh_error::Result<EnvironmentRecord> {
+  delete_environment_with(id, Purge::ALLOWED).await
+}
+
+/// [batch_delete_environments_with] purging the archived
+/// environments: the fixture for tests.
+#[cfg(test)]
 pub async fn batch_delete_environments(
   ids: Vec<EnvironmentId>,
 ) -> mogh_error::Result<Vec<EnvironmentRecord>> {
-  let ids = ids_uuid(&ids)?;
+  batch_delete_environments_with(
+    ids.into_iter().map(|id| (id, Purge::ALLOWED)).collect(),
+  )
+  .await
+}
+
+/// See [delete_environment_with]: already archived ids are deleted
+/// for real (as their [Purge] allows), active ids are archived, in
+/// one transaction. An active environment with active children
+/// outside the batch is not archived, and an archived one with any
+/// child outside the batch is not purged (409): the tree is taken
+/// down leaf first, or all at once.
+pub async fn batch_delete_environments_with(
+  environments: Vec<(EnvironmentId, Purge)>,
+) -> mogh_error::Result<Vec<EnvironmentRecord>> {
+  let purges = environments
+    .iter()
+    .map(|(id, purge)| Ok((id_uuid(id)?, *purge)))
+    .collect::<mogh_error::Result<
+      std::collections::HashMap<Uuid, Purge>,
+    >>()?;
+  let requested = purges.keys().copied().collect::<Vec<_>>();
   let mut tx = pool()
     .begin()
     .await
@@ -1031,11 +1152,21 @@ pub async fn batch_delete_environments(
     "SELECT id, path, archived IS NOT NULL FROM environments
      WHERE id = ANY($1) FOR UPDATE",
   )
-  .bind(&ids)
+  .bind(&requested)
   .fetch_all(&mut *tx)
   .await
   .context("Failed to query database for environments")?;
+  // What the delete acts on, decided under the lock.
+  let mut ids = Vec::with_capacity(targets.len());
+  let mut acting = Vec::with_capacity(targets.len());
   for (id, path, archived) in targets {
+    let purge = purges.get(&id).copied().unwrap_or(Purge::SKIPPED);
+    if purge.acts_on(archived, &format!("Environment '{path}'"))? {
+      ids.push(id);
+      acting.push((id, path, archived));
+    }
+  }
+  for (id, path, archived) in acting {
     if has_children(&mut tx, id, !archived, &ids).await? {
       let (what, then) = if archived {
         ("still has child environments", "delete")

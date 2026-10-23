@@ -28,7 +28,6 @@ import {
   useInvalidate,
   useRead,
   useSetTitle,
-  useUser,
   useWrite,
 } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
@@ -46,7 +45,7 @@ import {
   TextInput,
 } from "@mantine/core";
 import { useDraft } from "@/lib/drafts";
-import { pathComponentError, validateFilesystemName } from "@/lib/names";
+import { nodeNameError, validateFilesystemName } from "@/lib/names";
 import { checkedRename } from "@/lib/rename";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -59,6 +58,16 @@ import CheckpointingModeSelector from "@/components/checkpointing-mode-selector"
 import NodeLink from "@/components/node-link";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
 import { useNodeContextMenu } from "@/components/node-context-menu";
+import { type CapabilityName, has } from "@/lib/capabilities";
+import {
+  fileAccess,
+  mayName,
+  NODE_LANDING_RULE,
+  nodePath,
+  RENAME_NAMING_RULE,
+  useMyAccess,
+  useNodePath,
+} from "@/lib/access";
 import { nodeDragSourceProps, nodeDropTargetProps } from "@/lib/node-drag";
 import { TablePagination } from "@/components/pagination";
 import LogsSection from "@/components/logs-table";
@@ -82,17 +91,16 @@ const FolderPage = ({
   node,
 }: {
   filesystem: Types.FilesystemRecord | undefined;
-  node: Types.NodeEntity | undefined;
+  /** The folder's metadata (FindNodeMetadata), none on the root. */
+  node: Types.NodeListItem | undefined;
 }) => {
   useSetTitle((node ? node?.name + " | " : "") + filesystem?.name);
 
   const nav = useNavigate();
   const inv = useInvalidate();
-  // The source, the filesystem-wide key, a manual sync and a rename
-  // (devices mount the filesystem by name) take an admin
-  // (filesystem write permission is not enough).
-  const isAdmin = useUser().data?.admin ?? false;
-  const impliedSubjects = impliedGroupAccessSubjects(useImpliedGroupAccess());
+  const access = useMyAccess();
+  const implied = useImpliedGroupAccess();
+  const impliedSubjects = impliedGroupAccessSubjects(implied);
   const { mutateAsync: deleteFilesystem, isPending: deleteFilesystemPending } =
     useWrite("DeleteFilesystem", {
       onSuccess: () => {
@@ -107,7 +115,13 @@ const FolderPage = ({
   const { mutateAsync: updateFilesystem } = useWrite("UpdateFilesystem", {
     onSuccess: (updated) => {
       // A key change rotates every node, so node reads refresh too.
-      inv(["ListFilesystems"], ["GetFilesystem"], ["ListNodes"], ["FindNode"]);
+      inv(
+        ["ListFilesystems"],
+        ["GetFilesystem"],
+        ["ListNodes"],
+        ["FindNode"],
+        ["FindNodeMetadata"],
+      );
       notifications.show({
         message: `Updated filesystem '${updated.name}'.`,
         color: "green",
@@ -152,7 +166,7 @@ const FolderPage = ({
   );
   const { mutateAsync: updateNode } = useWrite("UpdateNode", {
     onSuccess: () => {
-      inv(["ListNodes"], ["FindNode"]);
+      inv(["ListNodes"], ["FindNode"], ["FindNodeMetadata"]);
       notifications.show({
         message: "Saved changes to folder.",
         color: "green",
@@ -200,19 +214,85 @@ const FolderPage = ({
   const { mutateAsync: moveNode } = useWrite("MoveNode", {
     onSuccess: () => {
       notifications.show({ message: "Moved node.", color: "green" });
-      inv(["ListNodes"], ["FindNode"]);
+      inv(["ListNodes"], ["FindNode"], ["FindNodeMetadata"]);
     },
   });
 
-  // Without write access to the filesystem (its `write`, from the
-  // client's grants), the page is view only.
-  const write = filesystem?.write ?? false;
+  // The capabilities the client holds decide what the page offers,
+  // node by node ([fileAccess]): the filesystem record marks the
+  // whole-filesystem grants, the client's path entries the rest, by
+  // each node's path (the folder's own, its children's below it).
+  // Without any file write the page is view only.
+  const files = fileAccess(access, filesystem);
+  const { path, parent: parentPath } = useNodePath(node);
+  const childPath = (child: Types.NodeListItem) =>
+    path === undefined ? undefined : nodePath(path, child.name);
+  // A create in the folder takes `file:create` covering what lands
+  // in it.
+  const canCreate = files.below("file:create", path);
+  const canUpdate = files.on("file:update", path);
+  // The folder's own rename takes `file:rename` and `file:read` on
+  // it and everything below it, and `file:create` covering its new
+  // path, in the same parent folder (Core's landing rule).
+  const holdsRename =
+    !!node && files.subtree("file:rename", path, Types.NodeKind.Folder);
+  const canRename =
+    holdsRename &&
+    files.subtree("file:read", path, Types.NodeKind.Folder) &&
+    files.below("file:create", parentPath);
+  // A child's move (drag and drop) takes `file:move` and `file:read`
+  // on it (a folder's contents included), and `file:create` covering
+  // the folder it is dropped into; its delete `file:delete` on it
+  // and its contents.
+  const mayDrag = (child: Types.NodeListItem) =>
+    files.subtree("file:move", childPath(child), child.kind) &&
+    files.subtree("file:read", childPath(child), child.kind);
+  const mayDropIn = (child: Types.NodeListItem) =>
+    files.below("file:create", childPath(child));
+  const mayDelete = (child: Types.NodeListItem) =>
+    files.subtree("file:delete", childPath(child), child.kind);
+  // Any node tree write anywhere in the filesystem opens the context
+  // menu, which decides each action by the node; any delete offers
+  // the batch delete over the children it reaches.
+  const NODE_WRITES: CapabilityName[] = [
+    "file:create",
+    "file:rename",
+    "file:move",
+    "file:delete",
+  ];
+  const anyWrite = NODE_WRITES.some((capability) => files.anywhere(capability));
+  const anyDelete = files.anywhere("file:delete");
   // A filesystem sourced from a provider changes at the source: the
   // node write controls are disabled.
   const managed = !!filesystem?.provider;
-  // The node tree takes writes: create, rename, move (drag and drop
-  // included), copy, delete, permissions.
-  const editable = write && !managed;
+  // The node tree takes writes: create and copy (`file:create`),
+  // rename (`file:rename`), move, drag and drop included
+  // (`file:move`), delete (`file:delete`), permissions
+  // (`file:update`).
+  const local = !managed;
+  // The root page deletes the filesystem itself, a folder page the
+  // folder, with everything below it.
+  const canDeleteHere = node
+    ? files.subtree("file:delete", path, Types.NodeKind.Folder) && local
+    : has(filesystem, "filesystem:delete");
+  // The filesystem's own settings: its name (devices mount it by
+  // name) takes `filesystem:rename`, its key and its defaults
+  // `filesystem:update`, its source and a manual sync
+  // `filesystem:source` (the file capabilities are not enough). A
+  // group named like the filesystem reads it without a policy, so
+  // while implied group access is on a new name takes `file:read` on
+  // it too (Core's naming rule).
+  const named =
+    !!filesystem && mayName(access, "file:read", filesystem.id, implied);
+  const canRenameFilesystem = has(filesystem, "filesystem:rename") && named;
+  // Said once the client's access is in: until then its read is
+  // unknown.
+  const renameLocked =
+    has(filesystem, "filesystem:rename") &&
+    !named &&
+    (access.loaded || access.admin);
+  const canUpdateFilesystem = has(filesystem, "filesystem:update");
+  const canSource = has(filesystem, "filesystem:source");
   // Files still encrypted under a key other than the filesystem's:
   // an unfinished / failed filesystem key rotation, an unhealthy
   // state finished by saving the filesystem's key again.
@@ -263,20 +343,19 @@ const FolderPage = ({
         intent={unrotated > 0 || syncFailing(filesystem) ? "Warning" : "Good"}
         onRename={
           node
-            ? editable
-              ? checkedRename(pathComponentError, (name) =>
+            ? canRename && local
+              ? checkedRename(nodeNameError, (name) =>
                   updateNode({ id: node.id, name }),
                 )
               : undefined
-            : isAdmin && filesystem
+            : canRenameFilesystem && filesystem
               ? checkedRename(validateFilesystemName, (name) =>
                   updateFilesystem({ id: filesystem.id, name }),
                 )
               : undefined
         }
         action={
-          write &&
-          !(node && managed) && (
+          canDeleteHere && (
             <ConfirmDelete
               entityType={node ? "Folder" : "Filesystem"}
               name={node ? node.name : (filesystem?.name ?? "")}
@@ -292,6 +371,17 @@ const FolderPage = ({
           )
         }
       />
+      {renameLocked && (
+        <Text c="dimmed" fz="sm">
+          {RENAME_NAMING_RULE["file:read"]}
+        </Text>
+      )}
+      {/* The folder's rename held, the rest of its rule lacked. */}
+      {holdsRename && !canRename && local && (
+        <Text c="dimmed" fz="sm">
+          {NODE_LANDING_RULE}
+        </Text>
+      )}
       {filesystem && unrotated > 0 && (
         <Alert color="yellow" title="Encryption key rotation unfinished">
           <Group justify="space-between">
@@ -302,9 +392,9 @@ const FolderPage = ({
                 ? ". Finish the rotation to bring them onto the filesystem key."
                 : ". Set the filesystem's encryption key below to rotate them onto it."}
             </Text>
-            {/* Saving the key again takes an admin, like any key
-                change. */}
-            {filesystem.encryption_key && isAdmin && (
+            {/* Saving the key again takes `filesystem:update`, like
+                any key change. */}
+            {filesystem.encryption_key && canUpdateFilesystem && (
               <Button
                 size="xs"
                 color="yellow"
@@ -323,11 +413,12 @@ const FolderPage = ({
         </Alert>
       )}
       <Group>
-        {filesystem && managed && isAdmin && (
+        {filesystem && managed && canSource && (
           <SyncFilesystem filesystem={filesystem.id} />
         )}
         {filesystem &&
-          editable &&
+          canCreate &&
+          local &&
           Object.values(Types.NodeKind).map((kind) => (
             <CreateNode
               key={kind}
@@ -336,7 +427,7 @@ const FolderPage = ({
               parent={node?.inode ?? 1}
             />
           ))}
-        {write && (
+        {anyDelete && (
           <BatchDelete
             entity="File"
             items={children}
@@ -375,13 +466,14 @@ const FolderPage = ({
           nav(`/filesystems/${filesystem?.id}/${node.inode}`)
         }
         // Copy, rename, move and delete, and moves by drag and drop:
-        // node tree writes.
-        onRowContextMenu={editable ? nodeContextMenu.open : undefined}
+        // node tree writes. The menu offers each the client holds on
+        // the node.
+        onRowContextMenu={local && anyWrite ? nodeContextMenu.open : undefined}
         rowProps={
-          editable
+          local
             ? (node) => ({
-                ...nodeDragSourceProps(node.id),
-                ...(node.kind === Types.NodeKind.Folder
+                ...(mayDrag(node) ? nodeDragSourceProps(node.id) : {}),
+                ...(node.kind === Types.NodeKind.Folder && mayDropIn(node)
                   ? nodeDropTargetProps({
                       targetNodeId: node.id,
                       highlight: (row, on) => {
@@ -389,19 +481,25 @@ const FolderPage = ({
                           ? "var(--mantine-color-blue-light)"
                           : "";
                       },
-                      onMoveNode: (id) =>
-                        moveNode({
-                          id,
-                          filesystem: node.filesystem,
-                          parent: node.inode,
-                        }),
+                      // Within the filesystem: no destination
+                      // `filesystem`. Core checks `file:create` at
+                      // the destination either way.
+                      onMoveNode: (id) => moveNode({ id, parent: node.inode }),
                     })
                   : {}),
               })
             : undefined
         }
-        // The selection serves the batch delete.
-        selectOptions={write ? selectOptions : undefined}
+        // The selection serves the batch delete: the children the
+        // client may delete.
+        selectOptions={
+          anyDelete
+            ? {
+                ...selectOptions,
+                canSelectRow: (row) => mayDelete(row.original),
+              }
+            : undefined
+        }
         columns={[
           {
             header: ({ column }) => (
@@ -409,7 +507,9 @@ const FolderPage = ({
             ),
             id: Types.NodeSortBy.Name,
             accessorKey: "name",
-            cell: ({ row: { original: node } }) => <NodeLink node={node} />,
+            cell: ({ row: { original: node } }) => (
+              <NodeLink node={node} path={childPath(node)} />
+            ),
           },
           {
             header: ({ column }) => (
@@ -514,7 +614,8 @@ const FolderPage = ({
                   },
             );
           }}
-          disabled={!write}
+          // Either part saves: the source, or the rest.
+          disabled={!canUpdateFilesystem && !canSource}
           groups={{
             "": [
               {
@@ -529,7 +630,7 @@ const FolderPage = ({
                       <Select
                         value={showSource ? "Provider" : "Local"}
                         data={["Local", "Provider"]}
-                        disabled={!isAdmin}
+                        disabled={!canSource}
                         onChange={(mode) =>
                           setUpdate({
                             ...update,
@@ -555,7 +656,7 @@ const FolderPage = ({
                           serves={Types.ProviderResource.Filesystems}
                           selected={provider}
                           onSelect={(provider) => set({ provider })}
-                          disabled={!isAdmin}
+                          disabled={!canSource}
                           targetProps={{
                             w: { base: "85%", lg: 400 },
                           }}
@@ -564,7 +665,7 @@ const FolderPage = ({
                     )),
                   repo: {
                     hidden: !showSource,
-                    disabled: !isAdmin,
+                    disabled: !canSource,
                     label: source.repo.label,
                     description: source.repo.description,
                     placeholder: source.repo.placeholder,
@@ -572,7 +673,7 @@ const FolderPage = ({
                   },
                   git_ref: {
                     hidden: !showSource || !source.gitRef,
-                    disabled: !isAdmin,
+                    disabled: !canSource,
                     label: "Branch / Tag",
                     description:
                       "The specific branch or tag to use. Empty: the remote HEAD.",
@@ -581,7 +682,7 @@ const FolderPage = ({
                   },
                   subpath: {
                     hidden: !showSource,
-                    disabled: !isAdmin,
+                    disabled: !canSource,
                     label: source.subpath.label,
                     description: source.subpath.description,
                     placeholder: source.subpath.placeholder,
@@ -613,7 +714,7 @@ const FolderPage = ({
                               set({ source_environments })
                             }
                             error={environmentsError}
-                            disabled={!isAdmin}
+                            disabled={!canSource}
                           />
                           {rendered && (
                             <Alert
@@ -644,7 +745,7 @@ const FolderPage = ({
                         type="EncryptionKey"
                         selected={encryption_key || undefined}
                         onSelect={(encryption_key) => set({ encryption_key })}
-                        disabled={!isAdmin}
+                        disabled={!canUpdateFilesystem}
                         targetProps={{ w: { base: "100%", sm: "400" } }}
                       />
                     </ConfigItem>
@@ -677,7 +778,7 @@ const FolderPage = ({
                             value={checkpointing}
                             onChange={(checkpointing) => set({ checkpointing })}
                             excludeInherit
-                            disabled={!write}
+                            disabled={!canUpdateFilesystem}
                             w={{ base: "100%", sm: "400" }}
                           />
                         </ConfigItem>
@@ -701,7 +802,7 @@ const FolderPage = ({
                         value={interpolation}
                         onChange={(interpolation) => set({ interpolation })}
                         excludeInherit
-                        disabled={!write}
+                        disabled={!canUpdateFilesystem}
                         w={{ base: "100%", sm: "400" }}
                       />
                     </ConfigItem>
@@ -737,7 +838,7 @@ const FolderPage = ({
           }}
           // The permission comes from the source on a managed
           // filesystem.
-          disabled={!editable}
+          disabled={!(canUpdate && local)}
           groups={{
             "": [
               {
@@ -753,7 +854,7 @@ const FolderPage = ({
                           : "The folder permission, as an octal like 0o755, which mounts give the folder."
                       }
                     >
-                      {editable ? (
+                      {canUpdate && local ? (
                         <TextInput
                           aria-label="Permission"
                           value={perm}

@@ -24,11 +24,11 @@ pub fn update_signing_key() {}
 
 /// Update a signing key. Response: [UpdateSigningKeyResponse].
 ///
-/// The signing key is managed by its owner, by an admin when the
-/// owner is not an admin, and by a super admin. Anyone else is
-/// refused (403 Forbidden). That includes an admin on another
-/// admin's key, even to disable it. The public key can't change:
-/// create another key.
+/// The signing key is managed by its owner, by an admin, and by a
+/// client holding `user:credential` on the owner's groups when the
+/// owner is not an admin. Anyone else is refused (403 Forbidden):
+/// only admins manage an admin's key, even to disable it. The
+/// public key can't change: create another key.
 ///
 /// Enabling the key again, or letting a network into its whitelist
 /// the stored one does not, needs, from a session, a login within
@@ -83,10 +83,11 @@ pub fn batch_delete_signing_keys() {}
 /// Batch delete signing keys. Response:
 /// [BatchDeleteSigningKeysResponse].
 ///
-/// Signing keys are deleted by their owner, by an admin when the
-/// owner is not an admin, and by a super admin. Ids the caller may
-/// not manage are dropped from the batch rather than failing it, so
-/// the response holds only the keys deleted. The owner can also
+/// Signing keys are deleted by their owner, by an admin, and by a
+/// client holding `user:credential` on the owner's groups when the
+/// owner is not an admin. Ids the caller may not manage are dropped
+/// from the batch rather than failing it, so the response holds
+/// only the keys deleted. The owner can also
 /// delete a key by its public key with the auth api's
 /// `DeleteSigningKey`.
 #[typeshare]

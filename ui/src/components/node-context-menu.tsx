@@ -1,11 +1,18 @@
 import ConfirmDelete from "@/components/confirm-delete";
 import {
-  fetchNodeAncestors,
   useInvalidate,
+  useNodeAncestors,
   useRead,
   useWrite,
 } from "@/lib/hooks";
+import {
+  fileAccess,
+  NODE_LANDING_RULE,
+  nodePath,
+  useMyAccess,
+} from "@/lib/access";
 import { ICONS } from "@/lib/icons";
+import { nodeNameError } from "@/lib/names";
 import {
   ActionIcon,
   Box,
@@ -56,13 +63,22 @@ interface NodeContextMenuState {
    * copy / rename, and the clickable parent path for move. */
   mode: "menu" | "copy" | "rename" | "move";
   input: string;
-  /** The folders containing the node (move mode), loading while unset. */
-  chain?: { inode: number; name: string }[];
 }
 
-/** Right click context menu for filesystem nodes (copy / rename / delete).
- * Call `open` from an `onContextMenu` handler
- * and render `element` once alongside the rows. */
+/**
+ * Right click context menu for filesystem nodes (copy / rename /
+ * move / delete), each enabled by its capabilities on the node, as
+ * Core takes them: `file:create` covering where a copy lands and
+ * `file:read` on its source, `file:rename` / `file:move` with
+ * `file:read` on the node (a folder's contents included) and
+ * `file:create` covering where it lands, `file:delete` on the node
+ * and its contents. The capabilities are decided by the node's path
+ * ([fileAccess]): the filesystem record marks the whole-filesystem
+ * grants, the client's path entries the rest.
+ *
+ * Call `open` from an `onContextMenu` handler and render `element`
+ * once alongside the rows.
+ */
 export function useNodeContextMenu(): {
   open: (node: Types.NodeListItem, e: MouseEvent) => void;
   element: ReactNode;
@@ -105,7 +121,7 @@ function NodeContextMenu({
   const { mutateAsync: renameNode, isPending: renamePending } = useWrite(
     "UpdateNode",
     {
-      onSuccess: () => inv(["ListNodes"], ["FindNode"]),
+      onSuccess: () => inv(["ListNodes"], ["FindNode"], ["FindNodeMetadata"]),
     },
   );
   const { mutateAsync: deleteNode, isPending: deletePending } = useWrite(
@@ -124,7 +140,7 @@ function NodeContextMenu({
     "MoveNode",
     {
       onSuccess: () => {
-        inv(["ListNodes"], ["FindNode"]);
+        inv(["ListNodes"], ["FindNode"], ["FindNodeMetadata"]);
         notifications.show({ message: "Moved node.", color: "green" });
       },
     },
@@ -140,11 +156,46 @@ function NodeContextMenu({
   const pending = copyPending || renamePending;
 
   // The filesystem name labels the root entry of the move locations.
-  const filesystemName = useRead(
+  // The node pages read the same filesystem: its name, and the
+  // capabilities the client holds on the whole of it.
+  const filesystem = useRead(
     "GetFilesystem",
     { id: state?.node.filesystem! },
     { enabled: !!state },
-  ).data?.name;
+  ).data;
+  const filesystemName = filesystem?.name;
+  // The folders containing the node, root first (the breadcrumbs'
+  // read): the node's path, and the move's locations.
+  const ancestors = useNodeAncestors(state?.node);
+  const chain =
+    state && state.node.parent <= 1 ? [] : (ancestors.data ?? undefined);
+  const parentPath = chain?.map((folder) => folder.name).join("/");
+  const path =
+    state && parentPath !== undefined
+      ? nodePath(parentPath, state.node.name)
+      : undefined;
+  const access = useMyAccess();
+  const files = fileAccess(access, filesystem);
+  const kind = state?.node.kind ?? Types.NodeKind.File;
+  // The node's own read (a folder's contents included), which a
+  // copy, a rename and a move take with their own capability.
+  const readable = !!state && files.subtree("file:read", path, kind);
+  // A copy and a rename land in the node's folder: `file:create`
+  // covering it.
+  const landing = !!state && files.below("file:create", parentPath);
+  const holdsRename = !!state && files.subtree("file:rename", path, kind);
+  const holdsMove = !!state && files.subtree("file:move", path, kind);
+  const canCopy = readable && landing;
+  const canRename = holdsRename && readable && landing;
+  // A move's destination is checked per location below.
+  const canMove = holdsMove && readable;
+  const canDelete = !!state && files.subtree("file:delete", path, kind);
+  // The write's own capability held, the rest of its rule lacked:
+  // the menu says what else it takes.
+  const landingRule =
+    (holdsRename && !canRename) ||
+    (holdsMove && !canMove) ||
+    (landing && !readable);
 
   // On entering the name input for a file, place the cursor before the
   // extension so the stem can be edited while the extension stays.
@@ -167,8 +218,11 @@ function NodeContextMenu({
   // disabled / loading flags set.
   const oneAtATime = useSingleFlight((task: () => Promise<void>) => task());
 
+  // The typed name, as Core takes it (never `*`).
+  const nameError = state && state.input ? nodeNameError(state.input) : null;
+
   const submit = async () => {
-    if (!state || !state.input) return;
+    if (!state || !state.input || nameError) return;
     await oneAtATime(() => submitInner(state));
   };
 
@@ -200,11 +254,10 @@ function NodeContextMenu({
     if (!state || parent === state.node.parent) return;
     await oneAtATime(async () => {
       try {
-        await moveNode({
-          id: state.node.id,
-          filesystem: state.node.filesystem,
-          parent,
-        });
+        // A reparent within the node's filesystem: no destination
+        // `filesystem`. Core checks `file:create` at the destination
+        // either way.
+        await moveNode({ id: state.node.id, parent });
         setState(null);
       } catch {
         // Notified by useWrite. Keep the menu open to pick another
@@ -212,6 +265,20 @@ function NodeContextMenu({
       }
     });
   };
+
+  // The move's locations: the filesystem root, then the folders
+  // down to the node's, each with its path, where the move takes
+  // `file:create`.
+  const locations = chain && [
+    { inode: 1, name: filesystemName ?? "/", path: "" },
+    ...chain.map((folder, i) => ({
+      ...folder,
+      path: chain
+        .slice(0, i + 1)
+        .map((opened) => opened.name)
+        .join("/"),
+    })),
+  ];
 
   return (
     <>
@@ -231,6 +298,7 @@ function NodeContextMenu({
             <>
               <Menu.Item
                 leftSection={<ICONS.Copy size="1rem" />}
+                disabled={!canCopy}
                 onClick={() =>
                   state &&
                   setState({
@@ -244,6 +312,7 @@ function NodeContextMenu({
               </Menu.Item>
               <Menu.Item
                 leftSection={<ICONS.Edit size="1rem" />}
+                disabled={!canRename}
                 onClick={() =>
                   state &&
                   setState({
@@ -257,38 +326,15 @@ function NodeContextMenu({
               </Menu.Item>
               <Menu.Item
                 leftSection={<ICONS.Move size="1rem" />}
-                onClick={() => {
-                  if (!state) return;
-                  const { node } = state;
-                  setState({ ...state, mode: "move", chain: undefined });
-                  fetchNodeAncestors(node)
-                    .then((chain) =>
-                      // Guard against the menu moving on
-                      // while the chain loaded.
-                      setState((s) =>
-                        s && s.mode === "move" && s.node.id === node.id
-                          ? { ...s, chain }
-                          : s,
-                      ),
-                    )
-                    .catch(() => {
-                      notifications.show({
-                        message: "Failed to load the parent folders.",
-                        color: "red",
-                      });
-                      setState((s) =>
-                        s && s.mode === "move" && s.node.id === node.id
-                          ? null
-                          : s,
-                      );
-                    });
-                }}
+                disabled={!canMove}
+                onClick={() => state && setState({ ...state, mode: "move" })}
               >
                 Move
               </Menu.Item>
               <Menu.Item
                 color="red"
                 leftSection={<ICONS.Delete size="1rem" />}
+                disabled={!canDelete}
                 onClick={() => {
                   if (state) {
                     setDeleteTarget(state.node);
@@ -298,40 +344,55 @@ function NodeContextMenu({
               >
                 Delete
               </Menu.Item>
+              {state && landingRule && (
+                <Text c="dimmed" fz="xs" px="xs" pb={4} maw={280}>
+                  {NODE_LANDING_RULE}
+                </Text>
+              )}
             </>
           ) : state.mode === "move" ? (
             <>
               <Menu.Label>Move {state.node.name} to</Menu.Label>
-              {state.chain === undefined ? (
+              {ancestors.error ? (
+                <Text c="dimmed" fz="sm" px="xs" pb="xs">
+                  Failed to load the parent folders.
+                </Text>
+              ) : locations === undefined ? (
                 <Center p="xs">
                   <Loader size="sm" />
                 </Center>
               ) : (
-                [{ inode: 1, name: filesystemName ?? "/" }, ...state.chain].map(
-                  (location, i) => {
-                    const Icon = i === 0 ? ICONS.Filesystem : ICONS.Folder;
-                    const current = location.inode === state.node.parent;
-                    return (
-                      <Menu.Item
-                        key={location.inode}
-                        leftSection={<Icon size="1rem" />}
-                        // Indent to draw the location hierarchy.
-                        pl={`${8 + i * 16}px`}
-                        disabled={current || movePending}
-                        rightSection={
-                          current && (
+                locations.map((location, i) => {
+                  const Icon = i === 0 ? ICONS.Filesystem : ICONS.Folder;
+                  const current = location.inode === state.node.parent;
+                  // The destination takes `file:create` covering it.
+                  const allowed = files.below("file:create", location.path);
+                  return (
+                    <Menu.Item
+                      key={location.inode}
+                      leftSection={<Icon size="1rem" />}
+                      // Indent to draw the location hierarchy.
+                      pl={`${8 + i * 16}px`}
+                      disabled={current || movePending || !allowed}
+                      rightSection={
+                        current ? (
+                          <Text size="xs" c="dimmed" ml="xs">
+                            current
+                          </Text>
+                        ) : (
+                          !allowed && (
                             <Text size="xs" c="dimmed" ml="xs">
-                              current
+                              no file:create
                             </Text>
                           )
-                        }
-                        onClick={() => moveTo(location.inode)}
-                      >
-                        {location.name}
-                      </Menu.Item>
-                    );
-                  },
-                )
+                        )
+                      }
+                      onClick={() => moveTo(location.inode)}
+                    >
+                      {location.name}
+                    </Menu.Item>
+                  );
+                })
               )}
             </>
           ) : (
@@ -339,7 +400,7 @@ function NodeContextMenu({
               <Menu.Label>
                 {state.mode === "copy" ? "Copy" : "Rename"} {state.node.name}
               </Menu.Label>
-              <Group gap="xs" p="xs" pt="4" wrap="nowrap">
+              <Group gap="xs" p="xs" pt="4" wrap="nowrap" align="start">
                 <TextInput
                   ref={inputRef}
                   placeholder="Enter name"
@@ -348,6 +409,7 @@ function NodeContextMenu({
                     setState({ ...state, input: e.target.value })
                   }
                   onKeyDown={(e) => e.key === "Enter" && submit()}
+                  error={nameError}
                   disabled={pending}
                   autoFocus
                   w="260"
@@ -358,6 +420,7 @@ function NodeContextMenu({
                   size="lg"
                   onClick={submit}
                   loading={pending}
+                  disabled={!!nameError}
                   aria-label="Save name"
                 >
                   <ICONS.Save size="1rem" />

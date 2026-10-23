@@ -1,7 +1,6 @@
 import { LoginProvidersTable, Page, TrustedIssuersTable } from "mogh_ui";
 import { Types } from "cicada_client";
 import LogsSection from "@/components/logs-table";
-import SuperAdminOnly from "./super-admin-only";
 import { useSetTitle } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 
@@ -11,24 +10,21 @@ import { ICONS } from "@/lib/icons";
  * tables are mogh_ui's: the providers and issuers from the Core
  * config are listed read only, the stored ones can be edited. A
  * stored provider's client secret is an app secret: it rests under
- * the app key (no per-provider choice), listed on the key's page. */
+ * the app key (no per-provider choice), listed on the key's page.
+ * The page is an admin's (the router's gate), as are the auth api's
+ * listings (and Cicada's ListLoginProviders / ListTrustedIssuers
+ * behind their pages). */
 export default function LoginPage() {
   useSetTitle("Login");
   return (
     <Page title="Login" icon={ICONS.LoginProvider}>
-      {/* The auth api's listings (and Cicada's ListLoginProviders /
-          ListTrustedIssuers behind their pages) are super admin only. */}
-      <SuperAdminOnly what="login providers and trusted issuers">
-        <LoginProvidersTable
-          link={(id) => `/login-providers/${id}`}
-          withBorder
-        />
-        <TrustedIssuersTable
-          link={(id) => `/trusted-issuers/${id}`}
-          withBorder
-        />
-      </SuperAdminOnly>
-      {/* The logs are every admin's, like the Logs page. */}
+      <LoginProvidersTable link={(id) => `/login-providers/${id}`} withBorder />
+      <TrustedIssuersTable
+        link={(id) => `/trusted-issuers/${id}`}
+        // A rule makes no admin (Core refuses one).
+        ruleAdmin={false}
+        withBorder
+      />
       <LogsSection
         lock={{ operation: Types.LogOperation.Login }}
         title="Logins"

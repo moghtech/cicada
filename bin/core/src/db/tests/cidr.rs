@@ -45,7 +45,6 @@ pub(super) async fn cidr_whitelist_suite() {
     enabled: true,
     groups: None,
     admin: Some(false),
-    super_admin: None,
     cidr_whitelist: Some(vec![String::from("10.1.2.0/24")]),
   })
   .await
@@ -157,7 +156,6 @@ pub(super) async fn cidr_whitelist_suite() {
       enabled: Some(enabled),
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     })
   };
@@ -205,7 +203,6 @@ pub(super) async fn cidr_whitelist_suite() {
       enabled: None,
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: Some(cidr_whitelist),
     })
   };
@@ -574,7 +571,6 @@ pub(super) async fn cidr_whitelist_suite() {
         enabled: None,
         groups: None,
         admin: None,
-        super_admin: None,
         cidr_whitelist: Some(vec![String::from(invalid)]),
       }
       .resolve(&wargs)
@@ -589,7 +585,6 @@ pub(super) async fn cidr_whitelist_suite() {
         enabled: true,
         groups: None,
         admin: None,
-        super_admin: None,
         cidr_whitelist: Some(vec![String::from(invalid)]),
       }
       .resolve(&wargs)
@@ -754,7 +749,6 @@ pub(super) async fn cidr_whitelist_suite() {
     enabled: None,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: Some(vec![String::from("  fd00::/8")]),
   }
   .resolve(&wargs)
@@ -775,7 +769,6 @@ pub(super) async fn cidr_whitelist_suite() {
     enabled: None,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: Some(cidr_whitelist),
   };
   bad_request(

@@ -73,12 +73,12 @@ pub(super) async fn secret_providers_suite() {
   let sp_unclaimed = environment("sp-unclaimed").await;
 
   // The provider is just the connection: endpoint + credential.
-  let before = sp::count_providers().await.unwrap();
+  let before = sp::count_providers(None).await.unwrap();
   let vault_id = new_id();
   let vault = sp::create_provider(vault_query(vault_id, "vault"))
     .await
     .unwrap();
-  assert_eq!(sp::count_providers().await.unwrap(), before + 1);
+  assert_eq!(sp::count_providers(None).await.unwrap(), before + 1);
 
   // Barbican providers store the Keystone connection config.
   let barbican = sp::create_provider(sp::CreateProviderQuery {
@@ -775,8 +775,7 @@ pub(super) async fn secret_providers_suite() {
   // (`http://` stays allowed here, in-cluster OpenBao is common).
   use cicada_client::api::write::CreateProvider;
   use mogh_resolver::Resolve as _;
-  let args =
-    write_args(super_admin_client("sp-endpoint-admin").await);
+  let args = write_args(admin_client("sp-endpoint-admin").await);
   let refused = CreateProvider {
     kms_id: None,
     certificate: None,
@@ -931,7 +930,7 @@ pub(super) async fn secret_providers_suite() {
       project_id: None,
       jwt_path: None,
     };
-  let providers = sp::count_providers().await.unwrap();
+  let providers = sp::count_providers(None).await.unwrap();
   let public_pem = signing.public.as_pem();
   for (request, expected) in [
     (
@@ -1005,7 +1004,7 @@ pub(super) async fn secret_providers_suite() {
       "the credential is echoed: {message}"
     );
   }
-  assert_eq!(sp::count_providers().await.unwrap(), providers);
+  assert_eq!(sp::count_providers(None).await.unwrap(), providers);
 
   sp::delete_provider(barbican.id.0.clone()).await.unwrap();
   sp::delete_provider(barbican.id.0.clone()).await.unwrap();

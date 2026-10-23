@@ -18,6 +18,7 @@ export const ENTITY_PATHS = {
   EncryptionKey: "/encryption-keys",
   Checkpoint: "/checkpoints",
   Policy: "/policies",
+  Role: "/roles",
   User: "/users",
   Device: "/devices",
   OnboardingKey: "/onboarding-keys",

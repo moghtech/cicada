@@ -1,6 +1,7 @@
 //! External logins: the links between users and login providers,
-//! and what a provider's report maps onto a linked user (its groups
-//! and admin flag), granted and taken away with the link.
+//! and what a provider's report maps onto a linked user (its
+//! groups), granted and taken away with the link. A provider makes
+//! no admin.
 
 use cicada_client::entities::{
   external_login::{ExternalLoginKind, ExternalLoginRecord},
@@ -86,9 +87,6 @@ pub struct ExternalUserReport {
   /// The user's full list of groups at the provider. None: no
   /// group information, the user's groups are left as they are.
   pub groups: Option<Vec<String>>,
-  /// Whether the user is in one of the provider's admin groups.
-  /// None: not configured / unknown, the flag is left as it is.
-  pub admin: Option<bool>,
 }
 
 /// External ids are only unique per provider: the lookup matches
@@ -267,13 +265,9 @@ pub async fn unlink_external_login(
 /// outlive the link it was granted through: deleting a provider
 /// (a compromised one, say) revokes what it handed out.
 ///
-/// - The groups the link put on the user (`external_logins.groups`),
-///   except the ones another of the user's links maps too.
-/// - The admin flag, when the link's provider had the user in its
-///   admin groups and no other link's does. Never a super admin's
-///   (see [sync_external_user]), so no [SuperAdminGuard] either.
-///
-/// [SuperAdminGuard]: super::guarded::SuperAdminGuard
+/// That is the groups the link put on the user
+/// (`external_logins.groups`), except the ones another of the
+/// user's links maps too.
 pub async fn remove_link_grants(
   tx: &mut Transaction<'_, Postgres>,
   user: Option<Uuid>,
@@ -302,45 +296,20 @@ pub async fn remove_link_grants(
   .execute(&mut **tx)
   .await
   .context("Failed to remove the external login's groups")?;
-  sqlx::query(
-    "UPDATE users u SET admin = FALSE
-     FROM external_logins l
-     WHERE l.user_id = u.id
-       AND l.provider_id = $1
-       AND ($2::uuid IS NULL OR u.id = $2)
-       AND l.admin AND u.admin AND NOT u.super_admin
-       AND NOT EXISTS(
-         SELECT 1 FROM external_logins o
-         WHERE o.user_id = u.id
-           AND o.provider_id <> l.provider_id
-           AND o.admin
-       )",
-  )
-  .bind(provider_id)
-  .bind(user)
-  .execute(&mut **tx)
-  .await
-  .context("Failed to remove the external login's admin flag")?;
   Ok(())
 }
 
-/// Maps what the provider reported onto the user, on every
-/// external login (and directly after a sign up / link):
-///
-/// - **groups**: the reported groups are added to the user's, and
-///   the ones this link added on an earlier login which the
-///   provider no longer reports are removed. The link remembers
-///   what it put there (`external_logins.groups`, see
-///   [link_owned_groups]): a group the user holds otherwise,
-///   granted inside Cicada, is never recorded, and so never taken
-///   away, and neither is one another of the user's links maps.
-/// - **admin**: the flag follows the provider, and the link
-///   remembers the report, with one exception: a super admin is
-///   never demoted. The super admin flag is only managed inside
-///   Cicada, and demoting its holder could leave the instance
-///   without an acting super admin. It also means the writes here
-///   can not stand a super admin down, so they do not need the
-///   [SuperAdminGuard].
+/// Maps the groups the provider reported onto the user, on every
+/// external login (and directly after a sign up / link): the
+/// reported groups are added to the user's, and the ones this link
+/// added on an earlier login which the provider no longer reports
+/// are removed. The link remembers what it put there
+/// (`external_logins.groups`, see [link_owned_groups]): a group the
+/// user holds otherwise, granted inside Cicada, is never recorded,
+/// and so never taken away, and neither is one another of the
+/// user's links maps. The admin flag is never touched: a provider
+/// makes no admin, so these writes stand no admin down and need no
+/// [AdminGuard].
 ///
 /// The user row is locked for the duration, so two logins of the
 /// same user can not interleave their group math. Returns whether
@@ -356,16 +325,16 @@ pub async fn remove_link_grants(
 /// yet, or groups the sync is adding, so those outlived the
 /// provider.
 ///
-/// [SuperAdminGuard]: super::guarded::SuperAdminGuard
+/// [AdminGuard]: super::guarded::AdminGuard
 pub async fn sync_external_user(
   user_id: String,
   provider_id: String,
   stored_provider: bool,
   report: ExternalUserReport,
 ) -> mogh_error::Result<bool> {
-  if report.groups.is_none() && report.admin.is_none() {
+  let Some(reported) = report.groups else {
     return Ok(false);
-  }
+  };
   let mut changed = false;
   let user_id = parse_id::<UserId>(&user_id)?;
   let mut tx = pool()
@@ -408,7 +377,7 @@ pub async fn sync_external_user(
     );
   }
 
-  if let Some(reported) = report.groups {
+  {
     let reported = dedupe(reported);
     let links: Vec<(String, Vec<String>)> = sqlx::query_as(
       "SELECT provider_id, groups FROM external_logins
@@ -452,30 +421,6 @@ pub async fn sync_external_user(
       .await
       .context("Failed to update external login groups")?;
     }
-  }
-
-  if let Some(admin) = report.admin {
-    let flagged = sqlx::query(
-      "UPDATE users SET admin = $2
-       WHERE id = $1 AND admin <> $2 AND ($2 OR NOT super_admin)",
-    )
-    .bind(user_id)
-    .bind(admin)
-    .execute(&mut *tx)
-    .await
-    .context("Failed to update user admin flag")?
-    .rows_affected();
-    changed |= flagged > 0;
-    sqlx::query(
-      "UPDATE external_logins SET admin = $3
-       WHERE user_id = $1 AND provider_id = $2 AND admin <> $3",
-    )
-    .bind(user_id)
-    .bind(&provider_id)
-    .bind(admin)
-    .execute(&mut *tx)
-    .await
-    .context("Failed to update external login admin flag")?;
   }
 
   tx.commit()

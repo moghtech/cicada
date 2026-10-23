@@ -159,11 +159,11 @@ fn endpoint_of(kind: ProviderKind) -> &'static str {
 
 /// What each kind serves, and what the write api makes of it.
 pub(super) async fn provider_kinds_suite() {
-  let admin_client = user_client("pk-admin", true, Vec::new()).await;
-  let admin = write_args(admin_client.clone());
-  let reads = read_args(admin_client);
-  // Moving a key to another provider is a super admin's.
-  let super_admin = write_args(super_admin_client("pk-super").await);
+  let admin_user = user_client("pk-admin", true, Vec::new()).await;
+  let admin = write_args(admin_user.clone());
+  let reads = read_args(admin_user);
+  // Moving a key to another provider is an admin's.
+  let super_admin = write_args(admin_client("pk-super").await);
   let key = seeded_memory_key("pk-key", 181).await;
   let other_key = seeded_memory_key("pk-key-2", 182).await;
   let env = environment("pk-env").await;

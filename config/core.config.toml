@@ -84,8 +84,8 @@ bind_ip = "[::]"
 local_auth = false
 
 ## Create the first user from the config. On a new install (no user
-## yet) Core creates an enabled super admin with
-## this username and `init_admin_password` when it starts, so nobody
+## yet) Core creates an enabled admin with this username and
+## `init_admin_password` when it starts, so nobody
 ## has to race to the sign up form. Takes `local_auth`, as the user
 ## logs in with its password. Nothing is created once any user exists.
 ## Env: CICADA_INIT_ADMIN_USERNAME or CICADA_INIT_ADMIN_USERNAME_FILE
@@ -97,6 +97,36 @@ local_auth = false
 ## Env: CICADA_INIT_ADMIN_PASSWORD or CICADA_INIT_ADMIN_PASSWORD_FILE
 ## Default: changeme
 init_admin_password = "changeme"
+
+## Give the init admin a signing key as it is created, from this
+## public key (an Ed25519 key, PEM or base64 SPKI). An automation
+## then holds a credential before anyone logs in. The private key
+## stays with the automation, which signs its requests with it.
+## The key is created with the user, in the same step. A key setting
+## Core refuses creates neither, with the reason in the log.
+## Env: CICADA_INIT_ADMIN_SIGNING_KEY or CICADA_INIT_ADMIN_SIGNING_KEY_FILE
+## Default: none (no signing key is created)
+# init_admin_signing_key = "MCowBQYDK2VwAyEA..."
+
+## The name of the init admin's signing key.
+## Env: CICADA_INIT_ADMIN_SIGNING_KEY_NAME
+## Default: init-admin
+init_admin_signing_key_name = "init-admin"
+
+## When the init admin's signing key expires, counted from its
+## creation. `0` never expires. Otherwise a count with a unit:
+## `s` seconds, `m` minutes, `h` hours, `d` days, `w` weeks,
+## `y` years of 365 days. Eg. `90d`, `12h`.
+## Env: CICADA_INIT_ADMIN_SIGNING_KEY_EXPIRES
+## Default: 0
+init_admin_signing_key_expires = "0"
+
+## The source ips requests signed with the init admin's signing key
+## are accepted from, on top of the user's own whitelist: CIDR ranges
+## (`10.0.0.0/8`) or bare ips. Empty allows every ip.
+## Env: CICADA_INIT_ADMIN_SIGNING_KEY_CIDR_WHITELIST
+## Default: []
+init_admin_signing_key_cidr_whitelist = []
 
 ## New users will be automatically enabled when they sign up.
 ## Otherwise, new users will be disabled on first login.
@@ -247,27 +277,18 @@ oidc_additional_scopes = []
 ## reports are removed. Groups granted inside Cicada are left alone.
 ## Unlinking the login takes the groups it added away again.
 ##
-## Empty (default) disables group mapping, unless `allowed_groups` or
-## `admin_groups` are set, in which case the claim defaults to `groups`.
+## Empty (default) disables group mapping, unless `allowed_groups` is
+## set, in which case the claim defaults to `groups`.
 ## Env: CICADA_OIDC_GROUPS_CLAIM
 ## Default: empty
 oidc_groups_claim = ""
 
 ## Only allow OIDC login, signup and linking for users in at least
-## one of these groups (or in `admin_groups`). Users the provider
-## sends no group information for are rejected.
+## one of these groups. Users the provider sends no group information
+## for are rejected.
 ## Env: CICADA_OIDC_ALLOWED_GROUPS
 ## Default: empty (all users allowed)
 oidc_allowed_groups = []
-
-## Users in at least one of these groups are Cicada admins: the admin
-## flag is granted on OIDC login / signup (new admins are created
-## enabled), and taken away again once the provider stops reporting
-## the group, or the login is unlinked. The super admin flag is never
-## touched, and a super admin is never demoted by the provider.
-## Env: CICADA_OIDC_ADMIN_GROUPS
-## Default: empty (the admin flag is only managed inside Cicada)
-oidc_admin_groups = []
 
 ## Let tokens issued by the OIDC provider be exchanged for a Cicada
 ## token at `POST /auth/token` (RFC 8693 Token Exchange), without
@@ -655,6 +676,15 @@ key_directory = "/config/keys"
 ## Env: CICADA_SKIP_FIRST_KEY_CREATION
 ## Default: false
 skip_first_key_creation = false
+
+## A new install (no policy and no user yet) gets the "base" policy
+## when Core starts. It applies the built-in "base" role to every user
+## (groups = ["*"]): listing providers, encryption keys and users,
+## search, counts and the archive. It is a regular policy afterwards.
+## This skips it: users then hold nothing until a policy grants it.
+## Env: CICADA_SKIP_BASE_POLICY_CREATION
+## Default: false
+skip_base_policy_creation = false
 
 #######
 # DEV #

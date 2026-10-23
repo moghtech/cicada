@@ -84,7 +84,7 @@ mod kv;
 /// The db-backed KV handler suite, run from `crate::db::tests`'
 /// `full_db_suite` (the `kv` module is private to this one).
 #[cfg(test)]
-pub(crate) use kv::vault_kv_suite;
+pub(crate) use kv::{vault_capability_suite, vault_kv_suite};
 #[cfg(test)]
 pub(crate) use test_suite::vault_auth_suite;
 
@@ -1418,7 +1418,6 @@ mod test_suite {
       enabled: true,
       groups: None,
       admin: Some(false),
-      super_admin: None,
       cidr_whitelist: None,
     })
     .await
@@ -1494,7 +1493,6 @@ mod test_suite {
         enabled: None,
         groups: None,
         admin: None,
-        super_admin: None,
         cidr_whitelist: Some(cidr_whitelist),
       })
     };
@@ -1970,7 +1968,6 @@ mod test_suite {
       enabled: Some(false),
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     })
     .await
@@ -2000,7 +1997,6 @@ mod test_suite {
       "reader",
       "Vault Reader",
       &["readers"],
-      false,
       "repo:org/app",
     )
     .await;

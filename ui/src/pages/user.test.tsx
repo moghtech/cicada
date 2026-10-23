@@ -1,5 +1,6 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
   afterEach,
@@ -15,7 +16,10 @@ import UserPage from "./user";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
-  superAdmin: { value: true },
+  /** The client's admin flag. */
+  admin: true,
+  /** The client's grants (GetMyAccess), for a member. */
+  grants: [] as { capability: string; all: boolean; ids: string[] }[],
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -37,8 +41,7 @@ vi.mock("cicada_client", async (importOriginal) => {
         id: "me",
         username: "me",
         enabled: true,
-        admin: true,
-        super_admin: mocks.superAdmin.value,
+        admin: mocks.admin,
       }),
     }),
   };
@@ -49,7 +52,29 @@ vi.mock("@/components/logs-table", () => ({ default: () => null }));
 vi.mock("@/components/group-policies", () => ({
   GroupPoliciesSection: () => null,
 }));
-vi.mock("@/components/group-multi-selector", () => ({ default: () => null }));
+vi.mock("@/components/effective-access", () => ({
+  EffectiveAccessSection: () => null,
+}));
+// The groups picker is a button emptying the groups, beside the
+// error the page gives it.
+vi.mock("@/components/group-multi-selector", () => ({
+  default: ({
+    onChange,
+    error,
+    disabled,
+  }: {
+    onChange: (groups: string[]) => void;
+    error?: string | null;
+    disabled?: boolean;
+  }) => (
+    <>
+      <button onClick={() => onChange([])} disabled={disabled}>
+        Clear groups
+      </button>
+      {error && <p>{error}</p>}
+    </>
+  ),
+}));
 
 const user = (over: Partial<Types.UserEntity>) =>
   ({
@@ -60,7 +85,6 @@ const user = (over: Partial<Types.UserEntity>) =>
     password: false,
     groups: [],
     admin: false,
-    super_admin: false,
     external_logins: [],
     passkey: false,
     totp: false,
@@ -80,7 +104,8 @@ const WORKLOAD: Types.UserWorkload = {
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
-  mocks.superAdmin.value = true;
+  mocks.admin = true;
+  mocks.grants = [];
 });
 
 function serve(served: Types.UserEntity, { implied = true } = {}) {
@@ -95,6 +120,8 @@ function serve(served: Types.UserEntity, { implied = true } = {}) {
         };
       case "GetUser":
         return served;
+      case "GetMyAccess":
+        return { admin: mocks.admin, grants: mocks.grants };
       default:
         throw new Error(`unexpected read ${type}`);
     }
@@ -132,7 +159,6 @@ describe("UserPage", () => {
   });
 
   it("lets an admin disable a user without admin", async () => {
-    mocks.superAdmin.value = false;
     serve(user({}));
     renderUser();
     const enabled = await enabledSwitch();
@@ -142,20 +168,50 @@ describe("UserPage", () => {
     ).toBeInTheDocument();
   });
 
-  it("leaves another admin to a super admin", async () => {
-    mocks.superAdmin.value = false;
-    serve(user({ username: "ops", admin: true }));
-    renderUser();
-    const enabled = await enabledSwitch();
-    // Core refuses a plain admin any edit of another admin.
-    await waitFor(() => expect(enabled).toBeDisabled());
-  });
-
-  it("lets a super admin disable another admin", async () => {
+  it("lets an admin disable another admin", async () => {
     serve(user({ username: "ops", admin: true }));
     renderUser();
     const enabled = await enabledSwitch();
     await waitFor(() => expect(enabled).toBeEnabled());
+  });
+
+  it("shows one admin flag, an admin's to change", async () => {
+    serve(user({}));
+    renderUser();
+    const [, admin] = await screen.findAllByRole("switch");
+    await waitFor(() => expect(admin).toBeEnabled());
+    // One flag: no super admin switch next to it.
+    expect(screen.getAllByRole("switch")).toHaveLength(2);
+    expect(screen.queryByText(/super admin/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /^Admins hold every capability on everything, regardless of policies\. .*The last enabled admin cannot be demoted, disabled or deleted\.$/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("doesn't let an admin change their own flag", async () => {
+    serve(user({ id: "me", username: "me", admin: true }));
+    renderApp(<UserPage />, { path: "/users/:user", at: "/users/me" });
+    const [enabled, admin] = await screen.findAllByRole("switch");
+    await waitFor(() =>
+      expect(screen.getByTitle("Rename")).toBeInTheDocument(),
+    );
+    expect(enabled).toBeDisabled();
+    expect(admin).toBeDisabled();
+    expect(
+      screen.getByText(/You cannot change your own flag\.$/),
+    ).toBeInTheDocument();
+  });
+
+  it("says a workload user is never an admin", async () => {
+    serve(user({ username: "deployer", workload: WORKLOAD }));
+    renderUser();
+    const [, admin] = await screen.findAllByRole("switch");
+    await waitFor(() => expect(admin).toBeDisabled());
+    expect(
+      screen.getByText(/A workload user is never an admin\.$/),
+    ).toBeInTheDocument();
   });
 });
 
@@ -190,5 +246,108 @@ describe("UserPage groups", () => {
     renderUser();
     await coreInfoRead();
     expect(await screen.findByText(POLICIES_ONLY)).toBeInTheDocument();
+  });
+});
+
+describe("UserPage capabilities", () => {
+  /** A member managing the users of `ops`. */
+  function asOpsManager(extra: string[] = []) {
+    mocks.admin = false;
+    mocks.grants = ["user:read", "user:update", ...extra].map((capability) => ({
+      capability,
+      all: false,
+      ids: ["ops"],
+    }));
+  }
+  const trash = () => document.querySelector("[class*='lucide-trash']");
+
+  it("lets user:update edit a user within the managed groups", async () => {
+    asOpsManager();
+    serve(user({ groups: ["ops"] }));
+    renderUser();
+    expect(await screen.findByTitle("Rename")).toBeInTheDocument();
+    await waitFor(async () => expect(await enabledSwitch()).toBeEnabled());
+    // The admin flag is an admin's alone.
+    const [, admin] = screen.getAllByRole("switch");
+    expect(admin).toBeDisabled();
+    expect(
+      screen.getByText(/Only an admin can change this\.$/),
+    ).toBeInTheDocument();
+    // Deleting takes user:delete.
+    expect(trash()).toBeNull();
+  });
+
+  it("leaves a user with a group outside them alone", async () => {
+    asOpsManager(["user:delete"]);
+    serve(user({ groups: ["ops", "prod"] }));
+    renderUser();
+    const enabled = await enabledSwitch();
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(enabled).toBeDisabled();
+    expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
+    // Offered (user:delete is held), but not on this user.
+    await waitFor(() => expect(trash()).not.toBeNull());
+    expect(trash()!.closest("button")).toBeDisabled();
+  });
+
+  it("leaves an admin to an admin", async () => {
+    asOpsManager(["user:delete"]);
+    serve(user({ groups: ["ops"], admin: true }));
+    renderUser();
+    const enabled = await enabledSwitch();
+    await waitFor(() => expect(trash()).not.toBeNull());
+    expect(enabled).toBeDisabled();
+    expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
+    expect(trash()!.closest("button")).toBeDisabled();
+  });
+
+  /** Core reaches a user of no group with user:update on every group
+   * alone: the save keeps a group. */
+  it("keeps a group on a user it saves", async () => {
+    asOpsManager();
+    serve(user({ groups: ["ops"] }));
+    renderUser();
+    const clear = await screen.findByRole("button", { name: "Clear groups" });
+    await waitFor(() => expect(clear).toBeEnabled());
+    fireEvent.click(clear);
+    const rule =
+      "Pick at least one group. Only user:update on every group reaches a user of no group.";
+    expect(await screen.findByText(rule)).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ message: rule, color: "red" }),
+      ),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("lets user:update on every group leave a user without groups", async () => {
+    mocks.admin = false;
+    mocks.grants = ["user:read", "user:update"].map((capability) => ({
+      capability,
+      all: true,
+      ids: [],
+    }));
+    serve(user({ groups: ["ops"] }));
+    mocks.write.mockResolvedValue(user({ groups: [] }));
+    renderUser();
+    const clear = await screen.findByRole("button", { name: "Clear groups" });
+    await waitFor(() => expect(clear).toBeEnabled());
+    fireEvent.click(clear);
+    expect(screen.queryByText(/Pick at least one group/)).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateUser", {
+        id: "u1",
+        groups: [],
+      }),
+    );
   });
 });

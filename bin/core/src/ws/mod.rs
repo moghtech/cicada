@@ -43,7 +43,7 @@ use crate::{
       expand_ids_with_ancestors, resolve_environment_refs,
     },
   },
-  permission::client_access,
+  permission::Access,
   ws::registry::{DeviceConnection, Interest},
 };
 
@@ -1081,21 +1081,24 @@ pub(crate) async fn resolve_interest_checked(
   client: &Client,
   mounts: &[MountInfo],
 ) -> (Interest, bool) {
-  let (filesystem_access, secret_access) =
-    match client_access(client).await {
-      Ok(access) => access,
-      Err(e) => {
-        warn!(
-          "Failed to resolve device policies for ws interest: {:#}",
-          e.error
-        );
-        return (Interest::none(), false);
-      }
-    };
+  // A mount serves contents (`file:read`) interpolated with the
+  // secrets it reads (`secret:read`).
+  let access = match Access::of(client).await {
+    Ok(access) => access,
+    Err(e) => {
+      warn!(
+        "Failed to resolve device policies for ws interest: {:#}",
+        e.error
+      );
+      return (Interest::none(), false);
+    }
+  };
   let mut exact = true;
 
   let mut interest = Interest {
-    permitted_environments: secret_access.read,
+    permitted_environments: access.ids(
+      cicada_client::entities::capability::Capability::SecretRead,
+    ),
     ..Default::default()
   };
   // Every distinct reference resolves once, however many mounts
@@ -1130,9 +1133,14 @@ pub(crate) async fn resolve_interest_checked(
   match query::filesystem::referenced_filesystems(&filesystems).await
   {
     Ok(referenced) => {
+      // Whole, or through a path entry: a device holding a folder
+      // refetches what it may see on the filesystem's event.
       let permitted =
         |id: &cicada_client::entities::filesystem::FilesystemId| {
-          filesystem_access.can_read(id)
+          access.touches(
+            cicada_client::entities::capability::Capability::FileRead,
+            id,
+          )
         };
       interest.filesystems.extend(
         referenced

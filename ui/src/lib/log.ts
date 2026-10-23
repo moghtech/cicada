@@ -47,6 +47,7 @@ export const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
   EncryptionKey: ICONS.EncryptionKey,
   Checkpoint: ICONS.Checkpoint,
   Policy: ICONS.Policy,
+  Role: ICONS.Role,
   User: ICONS.User,
   Device: ICONS.Device,
   OnboardingKey: ICONS.OnboardingKey,
@@ -92,6 +93,11 @@ export function targetLink(target: Types.LogTarget): string | undefined {
     case Types.LogTargetKind.LoginProvider:
     case Types.LogTargetKind.TrustedIssuer:
       return "/logins";
+    // A role recorded by name (a create, or a built-in role addressed
+    // by its name) links to the Roles page: GetRole resolves a
+    // built-in role's name, never a custom one's.
+    case Types.LogTargetKind.Role:
+      return "/roles";
     default:
       return undefined;
   }

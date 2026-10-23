@@ -183,7 +183,7 @@ pub(super) async fn key_archive_races_suite() {
     Some(id_uuid(&new.id).unwrap())
   );
   ek::batch_delete_encryption_keys_checked(
-    vec![old.id.clone()],
+    vec![(old.id.clone(), crate::db::sql::Purge::ALLOWED)],
     true,
   )
   .await
@@ -392,7 +392,11 @@ pub(super) async fn key_archive_races_suite() {
   let archive = {
     let held = held.id.clone();
     tokio::spawn(async move {
-      ek::batch_delete_encryption_keys_checked(vec![held], true).await
+      ek::batch_delete_encryption_keys_checked(
+        vec![(held, crate::db::sql::Purge::ALLOWED)],
+        true,
+      )
+      .await
     })
   };
   assert_all_blocked(&[archive.abort_handle()], "the archive").await;

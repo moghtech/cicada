@@ -15,7 +15,7 @@ use crate::{
 };
 
 // Managed like api keys: by the owner, by an admin when the owner
-// is not one, and by a super admin, see
+// is not one, and by an admin, see
 // ensure_owned_credential_permission.
 
 impl Resolve<WriteArgs> for UpdateSigningKey {

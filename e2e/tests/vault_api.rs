@@ -970,7 +970,7 @@ fn logins_tokens_and_rate_limit() {
 
 /// A Vault provider on OpenBao as the KMS: an External encryption key whose
 /// material is a KV v2 secret there, secrets encrypted under it, a
-/// second key adopting the location (super admin), a location
+/// second key adopting the location (admin), a location
 /// without a key field refused, and the environment moved to another
 /// key.
 #[test]
@@ -1089,7 +1089,7 @@ fn vault_key_provider() {
   );
   let twin = external("ext-twin", "secret/cicada/ext");
   checks.check(
-    "a key at a location already holding one adopts it (super admin)",
+    "a key at a location already holding one adopts it (admin)",
     twin.is_ok(),
     || format!("{twin:?}"),
   );

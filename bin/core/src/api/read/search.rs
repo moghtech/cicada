@@ -1,10 +1,11 @@
 use cicada_client::api::read::Search;
+use cicada_client::entities::capability::Capability;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::read::{ReadArgs, redact_for_client},
-  db::query,
-  permission::client_access,
+  api::read::{ReadArgs, redact_unread},
+  db::query::{self, search::SearchScope},
+  permission::Access,
   ws::registry,
 };
 
@@ -16,42 +17,48 @@ impl Resolve<ReadArgs> for Search {
     // Search spans every category, including the instance
     // metadata devices are refused on — a UI surface, users only.
     client.users_only()?;
-    // Admins search everything. Others only see filesystems /
-    // nodes they are granted, and none of the admin-only
-    // categories (policies, devices, onboarding keys, users). The
-    // narrowing happens inside the search queries, before the per
-    // category limit, so permitted matches are never crowded out.
-    let include_admin = client.is_admin_user();
-    // Both accesses from one resolution of the client's grants: the
-    // filesystem grants scope the filesystem / node search, the
-    // secret grants the environment / secret / mapping search (all
-    // in SQL), and the secret access fills the environment flags
-    // below.
-    let (filesystem_access, access) = client_access(client).await?;
-    let mut response = query::search::search(
+    // One resolution of the client's grants narrows every category
+    // to what its listings show (in SQL, before the per category
+    // limit, so permitted matches are never crowded out), and fills
+    // the per-client capabilities below. The contents' lists are
+    // the narrower: the containers listed through them alone.
+    let access = Access::of(client).await?;
+    access.require(Capability::SearchRead)?;
+    // The filesystems the client lists files in (whole, or through
+    // a path entry), and for the node results the filesystems held
+    // whole plus the nodes the path entries cover.
+    let files = access.file_scope(Capability::FileList);
+    let nodes = files.covered_nodes().await?;
+    let mut response = query::search::search_in(
       self.keyword,
-      filesystem_access.granted(),
-      access.granted(),
-      include_admin,
+      SearchScope {
+        filesystems: files.touched(),
+        node_filesystems: files.filesystems.clone(),
+        nodes,
+        environments: access.granted(Capability::SecretList),
+        encryption_keys: access
+          .granted(Capability::EncryptionKeyList),
+        providers: access.granted(Capability::ProviderList),
+        policies: access.holds(Capability::PolicyRead),
+        devices: access.principals("device"),
+        onboarding_keys: access.principals("onboarding_key"),
+        users: access.principals_reached(Capability::UserRead),
+      },
     )
     .await?;
     // Live connection state, like ListDevices.
     for device in &mut response.devices {
       registry::overlay_connection(device);
     }
-    // The per-client flags are filled by the api layer, like
-    // ListFilesystems / ListEnvironments: every returned
-    // filesystem / environment passed the read narrowing.
-    filesystem_access.mark(&mut response.filesystems);
-    for environment in &mut response.environments {
-      environment.read = true;
-      environment.write = access.can_write(&environment.id);
-    }
-    // The tier the direct reads apply: non-admins get the metadata
-    // families with connection config redacted. Search results
-    // must never serve more than the list endpoints do.
-    redact_for_client(client, &mut response.encryption_keys);
-    redact_for_client(client, &mut response.providers);
+    // The per-client capabilities are filled by the api layer,
+    // like ListFilesystems / ListEnvironments.
+    access.mark_filesystems(&mut response.filesystems);
+    access.mark_environments(&mut response.environments);
+    // The tier the direct reads apply: connection config redacted
+    // without the record's `:read`. Search results must never
+    // serve more than the list endpoints do.
+    redact_unread(&access, &mut response.encryption_keys);
+    redact_unread(&access, &mut response.providers);
     Ok(response)
   }
 }

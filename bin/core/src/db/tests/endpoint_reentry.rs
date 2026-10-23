@@ -2,7 +2,7 @@
 //! providers: an update moving an endpoint the credential is sent
 //! to (`endpoint`, a Barbican provider's `auth_endpoint`) on a
 //! provider holding a credential needs the credential again in the
-//! same request (400 otherwise): an inline one, or a super admin's
+//! same request (400 otherwise): an inline one, or an admin's
 //! credential file paths. The decisive check runs on the row the
 //! update's transaction locks, shown with a deterministic
 //! interleaving at the end.
@@ -231,9 +231,11 @@ async fn stored_parts(
 }
 
 pub(super) async fn endpoint_reentry_suite() {
-  let admin_client = user_client("er-admin", true, Vec::new()).await;
-  let admin = write_args(admin_client.clone());
-  let super_admin = write_args(super_admin_client("er-super").await);
+  // A manager holds every capability, and none of the root powers
+  // (paths on the Core host among them): root's are an admin's.
+  let admin_user = manager_client("er-admin").await;
+  let admin = write_args(admin_user.clone());
+  let root = write_args(admin_client("er-root").await);
   // Inline credentials are encrypted under it.
   let key = seeded_memory_key("er-key", 141).await;
 
@@ -273,8 +275,8 @@ pub(super) async fn endpoint_reentry_suite() {
   .resolve(&admin)
   .await
   .unwrap();
-  // A plain admin: nothing, a blank credential, or the unchanged
-  // token file (all a plain admin may send) is not a re-entry.
+  // A manager: nothing, a blank credential, or the unchanged
+  // token file (all a manager may send) is not a re-entry.
   for (update, what) in [
     (update_sp(&vault.id), "nothing"),
     (
@@ -302,32 +304,32 @@ pub(super) async fn endpoint_reentry_suite() {
       &format!("secret provider endpoint with {what}"),
     );
   }
-  // A super admin sending nothing is refused too.
+  // An admin sending nothing is refused too.
   refused(
     UpdateProvider {
       endpoint: s("https://attacker.er.invalid"),
       ..update_sp(&vault.id)
     }
-    .resolve(&super_admin)
+    .resolve(&root)
     .await,
-    "secret provider endpoint, super admin with nothing",
+    "secret provider endpoint, admin with nothing",
   );
   assert_eq!(
     sp::get_provider(&vault.id.0).await.unwrap().endpoint,
     "https://vault.er.invalid"
   );
-  // A super admin re-sending the token file.
+  // An admin re-sending the token file.
   let moved = UpdateProvider {
     endpoint: s("https://vault-2.er.invalid"),
     token_path: s("/run/secrets/er-sp"),
     ..update_sp(&vault.id)
   }
-  .resolve(&super_admin)
+  .resolve(&root)
   .await
   .unwrap();
   assert_eq!(moved.endpoint, "https://vault-2.er.invalid");
   assert_eq!(moved.token_path.as_deref(), Some("/run/secrets/er-sp"));
-  // A plain admin entering the credential inline.
+  // A manager entering the credential inline.
   let inline = UpdateProvider {
     endpoint: s("https://vault-3.er.invalid"),
     credential: s("er-sp-token"),
@@ -382,7 +384,7 @@ pub(super) async fn endpoint_reentry_suite() {
     (s("https://barbican-attacker.er.invalid"), None),
     (None, s("https://keystone-attacker.er.invalid")),
   ] {
-    for args in [&admin, &super_admin] {
+    for args in [&admin, &root] {
       refused(
         UpdateProvider {
           endpoint: endpoint.clone(),
@@ -407,7 +409,7 @@ pub(super) async fn endpoint_reentry_suite() {
     token_path: s("/run/secrets/er-barbican"),
     ..update_sp(&barbican.id)
   }
-  .resolve(&super_admin)
+  .resolve(&root)
   .await
   .unwrap();
   let barbican_inline = UpdateProvider {
@@ -456,7 +458,7 @@ pub(super) async fn endpoint_reentry_suite() {
       }
       .resolve(&admin)
       .await,
-      "key provider endpoint, plain admin",
+      "key provider endpoint, manager",
     );
   }
   UpdateProvider {
@@ -464,7 +466,7 @@ pub(super) async fn endpoint_reentry_suite() {
     token_path: s("/run/secrets/er-kp"),
     ..update_kp(&vault_kp.id)
   }
-  .resolve(&super_admin)
+  .resolve(&root)
   .await
   .unwrap();
   let inline = UpdateProvider {
@@ -496,7 +498,7 @@ pub(super) async fn endpoint_reentry_suite() {
   })
   .await
   .unwrap();
-  for args in [&admin, &super_admin] {
+  for args in [&admin, &root] {
     refused(
       UpdateProvider {
         auth_endpoint: s("https://keystone-attacker.er.invalid"),
@@ -529,7 +531,7 @@ pub(super) async fn endpoint_reentry_suite() {
     token_path: s("/run/secrets/er-kms-barbican"),
     ..update_kp(&barbican_kp.id)
   }
-  .resolve(&super_admin)
+  .resolve(&root)
   .await
   .unwrap();
   let barbican_kp_inline = UpdateProvider {
@@ -546,7 +548,7 @@ pub(super) async fn endpoint_reentry_suite() {
     Some("https://keystone-kms-3.er.invalid")
   );
 
-  // OvhKms on credential files: a super admin re-enters with every
+  // OvhKms on credential files: an admin re-enters with every
   // stored path, each re-sent or cleared.
   let ovh_files = kp::create_provider(kp::CreateProviderQuery {
     kms_id: s("er-kms"),
@@ -588,9 +590,9 @@ pub(super) async fn endpoint_reentry_suite() {
         endpoint: s("https://ovh-2.er.invalid"),
         ..update
       }
-      .resolve(&super_admin)
+      .resolve(&root)
       .await,
-      &format!("OvhKms endpoint, super admin with {what}"),
+      &format!("OvhKms endpoint, admin with {what}"),
     );
   }
   refused(
@@ -600,13 +602,13 @@ pub(super) async fn endpoint_reentry_suite() {
     }
     .resolve(&admin)
     .await,
-    "OvhKms endpoint, plain admin with every unchanged file",
+    "OvhKms endpoint, manager with every unchanged file",
   );
   UpdateProvider {
     endpoint: s("https://ovh-2.er.invalid"),
     ..all_paths.clone()
   }
-  .resolve(&super_admin)
+  .resolve(&root)
   .await
   .unwrap();
   // Cleared paths count as covered: nothing of them is left.
@@ -617,7 +619,7 @@ pub(super) async fn endpoint_reentry_suite() {
     certificate_key_path: s(""),
     ..update_kp(&ovh_files.id)
   }
-  .resolve(&super_admin)
+  .resolve(&root)
   .await
   .unwrap();
   assert!(token_only.certificate_path.is_none());
@@ -788,7 +790,7 @@ pub(super) async fn endpoint_reentry_suite() {
       }
       .resolve(&admin)
       .await,
-      "filesystem provider endpoint, plain admin",
+      "filesystem provider endpoint, manager",
     );
   }
   refused(
@@ -796,16 +798,16 @@ pub(super) async fn endpoint_reentry_suite() {
       endpoint: s("https://git-attacker.er.invalid"),
       ..update_fp(&git.id)
     }
-    .resolve(&super_admin)
+    .resolve(&root)
     .await,
-    "filesystem provider endpoint, super admin with nothing",
+    "filesystem provider endpoint, admin with nothing",
   );
   UpdateProvider {
     endpoint: s("https://git-2.er.invalid"),
     token_path: s("/run/secrets/er-git"),
     ..update_fp(&git.id)
   }
-  .resolve(&super_admin)
+  .resolve(&root)
   .await
   .unwrap();
   let inline = UpdateProvider {
@@ -866,7 +868,7 @@ pub(super) async fn endpoint_reentry_suite() {
     .await
     .unwrap();
   let task = {
-    let args = write_args(admin_client.clone());
+    let args = write_args(admin_user.clone());
     let update = UpdateProvider {
       endpoint: s("https://git-race-attacker.er.invalid"),
       ..update_fp(&racing.id)
@@ -881,8 +883,8 @@ pub(super) async fn endpoint_reentry_suite() {
     "https://git-race.er.invalid"
   );
 
-  // The host path gate the same way: a plain admin re-sending the
-  // token file it read, while a super admin's change to another one
+  // The host path gate the same way: a manager re-sending the
+  // token file it read, while an admin's change to another one
   // waits to commit, would point Core back at the old file. The
   // locked row's connection differs from the one the request read:
   // 409, retry (and the retry, re-sending the new file, passes the
@@ -900,7 +902,7 @@ pub(super) async fn endpoint_reentry_suite() {
     .await
     .unwrap();
   let task = {
-    let args = write_args(admin_client.clone());
+    let args = write_args(admin_user.clone());
     let update = UpdateProvider {
       token_path: s("/run/secrets/er-git-race"),
       ..update_fp(&racing.id)
@@ -938,7 +940,7 @@ pub(super) async fn endpoint_reentry_suite() {
     .await
     .unwrap();
   let task = {
-    let args = write_args(admin_client.clone());
+    let args = write_args(admin_user.clone());
     let update = UpdateProvider {
       // The endpoint it read: no move, so the certificate merges.
       endpoint: Some(current),
@@ -956,7 +958,7 @@ pub(super) async fn endpoint_reentry_suite() {
     (s("er-ovh-token-4"), None)
   );
 
-  cicada_reentry(&admin, &super_admin, &key.id).await;
+  cicada_reentry(&admin, &root, &key.id).await;
 
   // ==== CLEANUP ====
   for _ in 0..2 {
@@ -993,7 +995,7 @@ fn credential_file(name: &str, contents: &str) -> String {
 /// refuses).
 async fn cicada_reentry(
   admin: &crate::api::write::WriteArgs,
-  super_admin: &crate::api::write::WriteArgs,
+  root: &crate::api::write::WriteArgs,
   key: &cicada_client::entities::encryption_key::EncryptionKeyId,
 ) {
   use super::cicada_mock::{MOCK_API_KEY, MOCK_API_SECRET, MockCore};
@@ -1035,9 +1037,9 @@ async fn cicada_reentry(
   .await
   .unwrap();
   let stored = async || sp::get_provider(&cicada.id.0).await.unwrap();
-  // Another key, the auth mode switched (from a plain admin, and
-  // from a super admin sending nothing), or the stored token file
-  // re-sent by a plain admin: none enters the credential.
+  // Another key, the auth mode switched (from a manager, and
+  // from an admin sending nothing), or the stored token file
+  // re-sent by a manager: none enters the credential.
   for (update, args, what) in [
     (
       UpdateProvider {
@@ -1060,8 +1062,8 @@ async fn cicada_reentry(
         credential_id: s(""),
         ..update_sp(&cicada.id)
       },
-      super_admin,
-      "signing key mode, super admin with nothing",
+      root,
+      "signing key mode, admin with nothing",
     ),
     (
       UpdateProvider {
@@ -1151,13 +1153,13 @@ async fn cicada_reentry(
   let mint = mock.seen_at("/write/CreateApiToken").pop().unwrap();
   assert_eq!(mint.header("x-api-key"), Some("K_er_b_K"));
   assert_eq!(mint.header("x-api-secret"), Some("S_er_b_S"));
-  // A super admin switching to signing key mode with a key file.
+  // An admin switching to signing key mode with a key file.
   let switched = UpdateProvider {
     credential_id: s(""),
     token_path: Some(signing_file.clone()),
     ..update_sp(&cicada.id)
   }
-  .resolve(super_admin)
+  .resolve(root)
   .await
   .unwrap();
   assert!(switched.credential_id.is_none());
@@ -1361,7 +1363,7 @@ async fn cicada_reentry(
     clear_credential: Some(true),
     ..update_fp(&cicada_fp.id)
   }
-  .resolve(super_admin)
+  .resolve(root)
   .await
   .expect_err("a Cicada provider always holds a credential");
   assert_eq!(refusal.status, StatusCode::BAD_REQUEST);
@@ -1374,7 +1376,7 @@ async fn cicada_reentry(
     token_path: Some(signing_file.clone()),
     ..update_fp(&cicada_fp.id)
   }
-  .resolve(super_admin)
+  .resolve(root)
   .await
   .expect_err("the http remote is unreachable");
   // http passes the rules (like for Cicada secret providers), the
@@ -1396,7 +1398,7 @@ async fn cicada_reentry(
         token_path: Some(signing_file.clone()),
         ..update_fp(&cicada_fp.id)
       },
-      "api key mode with the token file, plain admin",
+      "api key mode with the token file, manager",
     ),
   ] {
     refused_credential_id(update.resolve(admin).await, what);

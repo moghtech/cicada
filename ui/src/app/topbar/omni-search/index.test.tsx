@@ -6,6 +6,7 @@ import OmniSearch, { OmniSearchSpotlight } from ".";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  admin: true,
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -19,7 +20,11 @@ vi.mock("cicada_client", async (importOriginal) => {
     ...actual,
     CicadaClient: () => ({
       read: mocks.read,
-      getUser: async () => ({ id: "admin", admin: true, enabled: true }),
+      getUser: async () => ({
+        id: "admin",
+        admin: mocks.admin,
+        enabled: true,
+      }),
     }),
   };
 });
@@ -29,6 +34,7 @@ afterEach(() => {
   vi.useRealTimers();
   act(() => spotlight.close());
   vi.clearAllMocks();
+  mocks.admin = true;
 });
 
 /** Closes the search, runs the close transition (whose end clears
@@ -134,6 +140,73 @@ describe("OmniSearch", () => {
       target: { value: "supp" },
     });
     expect(await screen.findByText("Supporter")).toBeInTheDocument();
+  });
+
+  it("lists the Roles page to a member holding role:read", async () => {
+    mocks.admin = false;
+    mocks.read.mockImplementation(async (type) =>
+      type === "GetMyAccess"
+        ? {
+            admin: false,
+            grants: [{ capability: "role:read", all: true, ids: [] }],
+          }
+        : [],
+    );
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    fireEvent.change(await screen.findByPlaceholderText("search..."), {
+      target: { value: "roles" },
+    });
+    expect(await screen.findByText("Roles")).toBeInTheDocument();
+  });
+
+  /** The device listing takes any device capability, as the sidebar
+   * link does. */
+  it("lists the Devices page to a member holding any device capability", async () => {
+    mocks.admin = false;
+    mocks.read.mockImplementation(async (type) =>
+      type === "GetMyAccess"
+        ? {
+            admin: false,
+            grants: [
+              { capability: "device:command", all: false, ids: ["ops"] },
+            ],
+          }
+        : [],
+    );
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    fireEvent.change(await screen.findByPlaceholderText("search..."), {
+      target: { value: "devices" },
+    });
+    expect(await screen.findByText("Devices")).toBeInTheDocument();
+  });
+
+  /** The search takes `search:read`, each access page its listing's
+   * capability: a member without them still finds the pages it may
+   * open. */
+  it("leaves the search to search:read, and the pages to their capabilities", async () => {
+    mocks.admin = false;
+    mocks.read.mockImplementation(async (type) =>
+      type === "GetMyAccess"
+        ? {
+            admin: false,
+            grants: [{ capability: "user:read", all: true, ids: [] }],
+          }
+        : [],
+    );
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    const input = await screen.findByPlaceholderText("search...");
+    fireEvent.change(input, { target: { value: "users" } });
+    expect(await screen.findByText("Users")).toBeInTheDocument();
+    expect(
+      screen.getByText(/^Searching the resources takes search:read/),
+    ).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "logs" } });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+    expect(screen.queryByText("Logs")).not.toBeInTheDocument();
+    expect(mocks.read).not.toHaveBeenCalledWith("Search", expect.anything());
   });
 
   it("hints instead of searching a query without a 3 character term", async () => {

@@ -48,22 +48,33 @@ impl SortWhitelist for OnboardingKeySortBy {
   }
 }
 
+/// The onboarding keys whose groups all fall within
+/// `managed_groups` (None: every key).
 pub async fn list_all_onboarding_keys(
   terms: &[String],
+  groups: &[String],
   page: Page,
   sort: Sort<OnboardingKeySortBy>,
+  managed_groups: Option<std::collections::HashSet<String>>,
 ) -> mogh_error::Result<Vec<OnboardingKeyRecord>> {
   let (limit, offset) = page.binds();
   let order = sort.order();
-  let terms_sql = terms_clause("name", 3, terms);
+  let terms_sql = terms_clause("name", 5, terms);
+  let managed_groups = managed_groups
+    .map(|groups| groups.into_iter().collect::<Vec<_>>());
   bind_terms(
     query_dyn(format!(
-      "SELECT * FROM onboarding_keys WHERE TRUE{terms_sql}
+      "SELECT * FROM onboarding_keys
+       WHERE ($3::text[] IS NULL
+         OR (groups <@ $3 AND cardinality(groups) > 0))
+         AND (cardinality($4::text[]) = 0 OR groups && $4){terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)
-    .bind(offset),
+    .bind(offset)
+    .bind(managed_groups)
+    .bind(groups),
     terms,
   )
   .fetch_all(pool())
@@ -120,14 +131,22 @@ pub async fn list_bound_rules()
   )
 }
 
-/// Every onboarding key bound to a trusted issuer rule, as
-/// `(issuer_id, rule_id, key id, key name)`: which rules are taken,
-/// and by which key, for the rules listing.
-pub async fn list_bound_keys()
--> mogh_error::Result<Vec<(String, String, OnboardingKeyId, String)>>
-{
+/// An onboarding key bound to a trusted issuer rule
+/// ([list_bound_keys]).
+pub struct BoundKey {
+  pub issuer_id: String,
+  pub rule_id: String,
+  pub id: OnboardingKeyId,
+  pub name: String,
+  /// The key's groups: who sees it.
+  pub groups: Vec<String>,
+}
+
+/// Every onboarding key bound to a trusted issuer rule: which rules
+/// are taken, and by which key, for the rules listing.
+pub async fn list_bound_keys() -> mogh_error::Result<Vec<BoundKey>> {
   sqlx::query(
-    "SELECT issuer_id, rule_id, id, name FROM onboarding_keys
+    "SELECT issuer_id, rule_id, id, name, groups FROM onboarding_keys
      WHERE issuer_id IS NOT NULL",
   )
   .fetch_all(pool())
@@ -135,12 +154,13 @@ pub async fn list_bound_keys()
   .context("Failed to query the onboarding keys bound to rules")?
   .iter()
   .map(|row| {
-    Ok((
-      row.try_get("issuer_id")?,
-      row.try_get("rule_id")?,
-      super::super::row::get_id::<OnboardingKeyId>(row, "id")?,
-      row.try_get("name")?,
-    ))
+    Ok(BoundKey {
+      issuer_id: row.try_get("issuer_id")?,
+      rule_id: row.try_get("rule_id")?,
+      id: super::super::row::get_id::<OnboardingKeyId>(row, "id")?,
+      name: row.try_get("name")?,
+      groups: row.try_get("groups")?,
+    })
   })
   .collect::<mogh_error::Result<Vec<_>>>()
 }
@@ -204,12 +224,32 @@ pub async fn create_onboarding_key(
     .map(|row| onboarding_key_record(&row))?
 }
 
+/// The onboarding key's groups, its row locked for the write in
+/// `tx` (see [update_onboarding_key_checked]). 404 for an unknown
+/// key.
+async fn lock_onboarding_key_groups(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  id: uuid::Uuid,
+) -> mogh_error::Result<Vec<String>> {
+  sqlx::query_scalar(
+    "SELECT groups FROM onboarding_keys WHERE id = $1 FOR UPDATE",
+  )
+  .bind(id)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to lock onboarding key")?
+  .context("No onboarding key found with given ID")
+  .status_code(StatusCode::NOT_FOUND)
+}
+
 /// A `public_key` given is validated and stored in its canonical
 /// form, like a device's
 /// ([normalize_public_key](super::device::normalize_public_key),
-/// 400).
-pub async fn update_onboarding_key(
+/// 400). `check` runs first on the key's groups as the write locked
+/// its row, see [super::device::update_device_checked].
+pub async fn update_onboarding_key_checked(
   body: UpdateOnboardingKey,
+  check: impl FnOnce(&[String]) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<OnboardingKeyRecord> {
   let device_key_max_age_secs = body
     .device_key_max_age_secs
@@ -242,38 +282,85 @@ pub async fn update_onboarding_key(
     device_delete_after_disconnect_secs =>
       device_delete_after_disconnect_secs,
   });
-  update
-    .fetch_updated(id_uuid(&body.id)?, pool())
+  let id = id_uuid(&body.id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin transaction")?;
+  check(&lock_onboarding_key_groups(&mut tx, id).await?)?;
+  let key = update
+    .fetch_updated(id, &mut *tx)
     .await
     .context("Failed to update onboarding key")?
     .as_ref()
     .map(onboarding_key_record)
     .context("Failed to find onboarding key with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)?
+    .status_code(StatusCode::NOT_FOUND)??;
+  tx.commit().await.context("Failed to commit transaction")?;
+  Ok(key)
 }
 
+/// [update_onboarding_key_checked] without a check.
+#[cfg(test)]
+pub async fn update_onboarding_key(
+  body: UpdateOnboardingKey,
+) -> mogh_error::Result<OnboardingKeyRecord> {
+  update_onboarding_key_checked(body, |_| Ok(())).await
+}
+
+/// Deletes the onboarding key once `check` passed on its groups as
+/// the delete locked its row.
+pub async fn delete_onboarding_key_checked(
+  id: String,
+  check: impl FnOnce(&[String]) -> mogh_error::Result<()>,
+) -> mogh_error::Result<OnboardingKeyRecord> {
+  let id = parse_id::<OnboardingKeyId>(&id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin transaction")?;
+  check(&lock_onboarding_key_groups(&mut tx, id).await?)?;
+  let key = sqlx::query(
+    "DELETE FROM onboarding_keys WHERE id = $1 RETURNING *",
+  )
+  .bind(id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to delete onboarding key")?
+  .as_ref()
+  .map(onboarding_key_record)
+  .context("No OnboardingKey matching given ID")
+  .status_code(StatusCode::NOT_FOUND)??;
+  tx.commit().await.context("Failed to commit transaction")?;
+  Ok(key)
+}
+
+/// [delete_onboarding_key_checked] without a check.
+#[cfg(test)]
 pub async fn delete_onboarding_key(
   id: String,
 ) -> mogh_error::Result<OnboardingKeyRecord> {
-  sqlx::query("DELETE FROM onboarding_keys WHERE id = $1 RETURNING *")
-    .bind(parse_id::<OnboardingKeyId>(&id)?)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to delete onboarding key")?
-    .as_ref()
-    .map(onboarding_key_record)
-    .context("No OnboardingKey matching given ID")
-    .status_code(StatusCode::NOT_FOUND)?
+  delete_onboarding_key_checked(id, |_| Ok(())).await
 }
 
+/// Deletes the onboarding keys of `ids` whose groups all fall
+/// within `managed_groups` (None: every key): the others are left
+/// out (the batch rule).
 pub async fn batch_delete_onboarding_keys(
   ids: Vec<OnboardingKeyId>,
+  managed_groups: Option<std::collections::HashSet<String>>,
 ) -> mogh_error::Result<Vec<OnboardingKeyRecord>> {
   let ids = ids_uuid(&ids)?;
+  let managed_groups = managed_groups
+    .map(|groups| groups.into_iter().collect::<Vec<_>>());
   sqlx::query(
-    "DELETE FROM onboarding_keys WHERE id = ANY($1) RETURNING *",
+    "DELETE FROM onboarding_keys
+     WHERE id = ANY($1) AND ($2::text[] IS NULL
+         OR (groups <@ $2 AND cardinality(groups) > 0))
+     RETURNING *",
   )
   .bind(ids)
+  .bind(managed_groups)
   .fetch_all(pool())
   .await
   .context("Failed to delete onboarding keys")?

@@ -20,13 +20,15 @@ use crate::{
   request_body(content = ListDevices),
   responses(
     (status = 200, description = "List of devices", body = [DeviceRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs a device capability", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_devices() {}
 
-/// List devices. Admin only.
+/// List the devices within the caller's managed groups. Needs
+/// `device:read`, or any other `device` capability, which shows the
+/// devices it reaches.
 /// Response: [ListDevicesResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -41,6 +43,11 @@ pub struct ListDevices {
   /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
+  /// Only list the devices in at least one of these groups. Empty:
+  /// no group filter. At most 100 groups of at most 256 characters
+  /// each: more is a 400.
+  #[serde(default)]
+  pub groups: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.
   /// An explicit `0` disables pagination, returning all items.
   pub limit: Option<u32>,
@@ -70,14 +77,15 @@ pub type ListDevicesResponse = Vec<DeviceRecord>;
   request_body(content = GetDevice),
   responses(
     (status = 200, description = "The device", body = GetDeviceResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs a device capability on the device", body = mogh_error::Serror),
     (status = 404, description = "Failed to find device with given id", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_device() {}
 
-/// Get a device by id. Admin only.
+/// Get a device by id. Needs `device:read` (or any other `device`
+/// capability) on the device (within the caller's managed groups).
 /// Response: [DeviceRecord].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

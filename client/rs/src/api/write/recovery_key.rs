@@ -21,7 +21,7 @@ use crate::{
   request_body(content = CreateRecoveryKey),
   responses(
     (status = 200, description = "The created recovery key, with its private key", body = CreateRecoveryKeyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:credential on the device, whose groups grant nothing the caller lacks", body = mogh_error::Serror),
     (status = 404, description = "Device not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -30,8 +30,11 @@ pub fn create_recovery_key() {}
 
 /// Create a single-use recovery key for a device, to hand to its
 /// periphery (`CICADA_RECOVERY_KEY`) when the device's own key no
-/// longer authenticates. Admin only. The private key is in the
-/// response and nowhere else. Response: [CreateRecoveryKeyResponse].
+/// longer authenticates. Needs `device:credential` on the device
+/// (within the caller's managed groups). The key takes over
+/// everything the device's groups grant, so they must grant nothing
+/// the caller does not hold. The private key is in the response and
+/// nowhere else. Response: [CreateRecoveryKeyResponse].
 ///
 /// From a session, a login within `reauthentication_window_seconds`
 /// is needed (403 "Reauthentication required" otherwise): the key
@@ -80,14 +83,16 @@ crate::redact::debug_redacting!(CreateRecoveryKeyResponse {
   request_body(content = DeleteRecoveryKey),
   responses(
     (status = 200, description = "The deleted recovery key", body = DeleteRecoveryKeyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
-    (status = 404, description = "Recovery key not found", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:credential", body = mogh_error::Serror),
+    (status = 404, description = "Recovery key not found (or of a device outside the caller's managed groups)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_recovery_key() {}
 
-/// Delete a recovery key. Admin only.
+/// Delete a recovery key. Needs `device:credential` on its device
+/// (within the caller's managed groups): a key of a device outside
+/// them is the 404 of a missing one.
 /// Response: [DeleteRecoveryKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -114,13 +119,14 @@ pub type DeleteRecoveryKeyResponse = RecoveryKeyRecord;
   request_body(content = BatchDeleteRecoveryKeys),
   responses(
     (status = 200, description = "The deleted recovery keys", body = [RecoveryKeyRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:credential", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_recovery_keys() {}
 
-/// Batch delete recovery keys. Admin only.
+/// Batch delete recovery keys. Needs `device:credential`: the keys
+/// of devices outside the caller's managed groups are left out.
 /// Response: [BatchDeleteRecoveryKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -161,7 +167,7 @@ pub fn recover_device() {}
 /// only request such a key can make. Sessions opened with the
 /// replaced keys are closed. A disabled device is refused (403)
 /// without consuming the key: recovery restores the key, not
-/// access an admin revoked. Response: [RecoverDeviceResponse].
+/// revoked access. Response: [RecoverDeviceResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

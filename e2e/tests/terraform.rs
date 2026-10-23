@@ -6,7 +6,15 @@
 //! back, a clean re-plan, drift made out of band detected and
 //! corrected, a configuration change applied, and a destroy. Ported
 //! from the scratchpad recipes (memory "Terraform provider",
-//! "Filesystem folder sync").
+//! "Filesystem folder sync"). A custom role granted by the policy and
+//! an overridden built-in role ride along: the override holds through
+//! the re-plans, and the destroy resets it. A policy holding a subtree
+//! entry (`"<id>/*"`) rides along too: it reads back as written
+//! through the re-plans, grants down to `tf-app/tf-prod`, and the
+//! configuration change narrows it to the subtree alone. So does a
+//! policy holding a path entry (`"<fs id>/<path>/*"`) on the synced
+//! folder: it reads back as written and named, plans clean, and
+//! `ExplainAccess` names the entry for a user of its group.
 
 // An integration test links every dependency of the crate.
 #![allow(unused_crate_dependencies)]
@@ -79,11 +87,40 @@ resource "cicada_filesystem_folder" "bundle" {
   delete_unlisted = true
 }
 
+resource "cicada_role" "readers" {
+  name         = "tf-readers"
+  description  = "managed by tofu"
+  capabilities = ["secret:read", "file:read"]
+}
+
 resource "cicada_policy" "app_readers" {
   name         = "tf-app-readers"
   groups       = ["app-servers"]
+  roles        = [cicada_role.readers.id]
   filesystems  = [cicada_filesystem.app.id]
   environments = [cicada_environment.prod.id]
+}
+
+# The deployers write in tf-app and in every environment below it.
+resource "cicada_policy" "app_tree" {
+  name         = "tf-app-tree"
+  groups       = ["deployers"]
+  roles        = ["writer"]
+  environments = [cicada_environment.app.id, "${cicada_environment.app.id}/*"]
+}
+
+# The deployers also read the synced certs folder, by path: everything
+# below bundle/web/certs, nothing else of the filesystem.
+resource "cicada_policy" "certs_readers" {
+  name        = "tf-certs-readers"
+  groups      = ["deployers"]
+  roles       = ["reader"]
+  filesystems = ["${cicada_filesystem.app.id}/bundle/web/certs/*"]
+}
+
+resource "cicada_builtin_role" "auditor" {
+  name        = "auditor"
+  description = "managed by tofu"
 }
 
 resource "cicada_onboarding_key" "app" {
@@ -101,10 +138,24 @@ data "cicada_environment" "by_path" {
   path = cicada_environment.prod.path
 }
 
+data "cicada_role" "writer" {
+  name = "writer"
+}
+
 data "cicada_secret" "by_name" {
   name        = "DB_PASSWORD"
   environment = cicada_environment.prod.id
   depends_on  = [cicada_secret.db_password]
+}
+
+data "cicada_policy" "app_tree" {
+  name       = cicada_policy.app_tree.name
+  depends_on = [cicada_policy.app_tree]
+}
+
+data "cicada_policy" "certs_readers" {
+  name       = cicada_policy.certs_readers.name
+  depends_on = [cicada_policy.certs_readers]
 }
 
 data "cicada_node" "env_interpolated" {
@@ -118,11 +169,39 @@ data "cicada_node" "env_interpolated" {
 output "environment_path" { value = data.cicada_environment.by_path.path }
 output "environment_parent" { value = data.cicada_environment.by_path.parent }
 output "secret_id" { value = data.cicada_secret.by_name.id }
+output "role_id" { value = cicada_role.readers.id }
+output "writer_capabilities" {
+  value = join(",", sort(data.cicada_role.writer.capabilities))
+}
 output "interpolated_env" {
   value     = data.cicada_node.env_interpolated.data
   sensitive = true
 }
+output "app_tree_environments" {
+  value = join(",", sort(cicada_policy.app_tree.environments))
+}
+output "app_tree_environment_names" {
+  value = join(",", sort(data.cicada_policy.app_tree.environment_names))
+}
+output "certs_readers_filesystems" {
+  value = join(",", cicada_policy.certs_readers.filesystems)
+}
+output "certs_readers_filesystem_names" {
+  value = join(",", data.cicada_policy.certs_readers.filesystem_names)
+}
 "##;
+
+/// The strings of a json array, sorted.
+fn sorted_strings(value: &Value) -> Vec<String> {
+  let mut strings = value
+    .as_array()
+    .into_iter()
+    .flatten()
+    .filter_map(|entry| entry.as_str().map(str::to_string))
+    .collect::<Vec<_>>();
+  strings.sort();
+  strings
+}
 
 /// Builds the provider from the tree into the module's scratch: the
 /// directory `dev_overrides` points at.
@@ -387,6 +466,170 @@ fn apply_plan_drift_and_destroy() {
     tofu.output("interpolated_env") == "DB_PASSWORD=hunter2",
     || tofu.output("interpolated_env"),
   );
+  let role = |id: &str| core.read_raw("GetRole", json!({ "id": id }));
+  let role_id = tofu.output("role_id");
+  let readers = role(&role_id).unwrap_or_default();
+  let policy_roles = core
+    .read_raw("ListPolicies", json!({}))
+    .ok()
+    .and_then(|list| list.as_array().cloned())
+    .unwrap_or_default()
+    .into_iter()
+    .find(|policy| policy["name"] == "tf-app-readers")
+    .map(|policy| policy["roles"].clone());
+  checks.check(
+    "the policy grants the custom role by its id",
+    readers["builtin"] == false
+      && readers["policies"]
+        .as_array()
+        .is_some_and(|ids| ids.len() == 1)
+      && policy_roles == Some(json!([role_id])),
+    || format!("{readers} / {policy_roles:?}"),
+  );
+  let auditor = role("auditor").unwrap_or_default();
+  checks.check(
+    "the built-in role is overridden, and no longer kept current",
+    auditor["description"] == "managed by tofu"
+      && auditor["auto_update"] == false,
+    || auditor.to_string(),
+  );
+  checks.check(
+    "the role data source reads a built-in role by its name",
+    tofu
+      .output("writer_capabilities")
+      .split(',')
+      .any(|capability| capability == "secret:create"),
+    || tofu.output("writer_capabilities"),
+  );
+
+  // ==== a subtree entry ====
+  let app_id = app
+    .as_ref()
+    .and_then(|app| app["id"].as_str())
+    .unwrap_or_default()
+    .to_string();
+  let subtree = format!("{app_id}/*");
+  let app_tree = || {
+    core
+      .read_raw("GetPolicy", json!({ "id": "tf-app-tree" }))
+      .unwrap_or_default()
+  };
+  // What tf-deployer, in the policy's group, may do on an environment.
+  let explain = |capability: &str, environment: &str| {
+    core
+      .read_raw(
+        "ExplainAccess",
+        json!({
+          "principal": { "type": "User", "id": "tf-deployer" },
+          "capability": capability,
+          "target": { "type": "Environment", "id": environment },
+        }),
+      )
+      .unwrap_or_default()
+  };
+  // The grant matched through the policy's subtree of tf-app.
+  let through_subtree = |explained: &Value| {
+    explained["matched"].as_array().is_some_and(|matched| {
+      matched.iter().any(|source| {
+        source["policy_name"] == "tf-app-tree"
+          && source["subtree_names"] == json!(["tf-app"])
+      })
+    })
+  };
+  let tree = app_tree();
+  checks.check(
+    "the subtree policy reads back its entries as written, named by path",
+    sorted_strings(&tree["environments"])
+      == [app_id.clone(), subtree.clone()]
+      && sorted_strings(&tree["environment_names"])
+        == ["tf-app", "tf-app/*"],
+    || tree.to_string(),
+  );
+  checks.check(
+    "the state and the policy data source hold the entries as written",
+    tofu.output("app_tree_environments") == format!("{app_id},{subtree}")
+      && tofu.output("app_tree_environment_names") == "tf-app,tf-app/*",
+    || {
+      format!(
+        "{} / {}",
+        tofu.output("app_tree_environments"),
+        tofu.output("app_tree_environment_names")
+      )
+    },
+  );
+  let below = explain("secret:update", "tf-app/tf-prod");
+  checks.check(
+    "the subtree entry grants down: the policy's group writes in tf-app/tf-prod",
+    below["allowed"] == true && through_subtree(&below),
+    || below.to_string(),
+  );
+
+  // ==== a path entry on the synced folder ====
+  let fs_id = core
+    .read_raw("ListFilesystems", json!({}))
+    .ok()
+    .and_then(|list| list.as_array().cloned())
+    .unwrap_or_default()
+    .into_iter()
+    .find(|filesystem| filesystem["name"] == "tf-app")
+    .and_then(|filesystem| {
+      filesystem["id"].as_str().map(String::from)
+    })
+    .unwrap_or_default();
+  let certs_entry = format!("{fs_id}/bundle/web/certs/*");
+  let certs_readers = core
+    .read_raw("GetPolicy", json!({ "id": "tf-certs-readers" }))
+    .unwrap_or_default();
+  checks.check(
+    "the path entry policy reads back its entry as written, named by the filesystem",
+    certs_readers["filesystems"] == json!([certs_entry])
+      && certs_readers["filesystem_names"]
+        == json!(["tf-app/bundle/web/certs/*"]),
+    || certs_readers.to_string(),
+  );
+  checks.check(
+    "the state and the policy data source hold the path entry as written",
+    tofu.output("certs_readers_filesystems") == certs_entry
+      && tofu.output("certs_readers_filesystem_names")
+        == "tf-app/bundle/web/certs/*",
+    || {
+      format!(
+        "{} / {}",
+        tofu.output("certs_readers_filesystems"),
+        tofu.output("certs_readers_filesystem_names")
+      )
+    },
+  );
+  // What tf-deployer may read of the filesystem: the entry covers the
+  // folder's contents, never the filesystem whole, so the explanation
+  // of the filesystem names the entry among the grants held elsewhere.
+  let explained = core
+    .read_raw(
+      "ExplainAccess",
+      json!({
+        "principal": { "type": "User", "id": "tf-deployer" },
+        "capability": "file:read",
+        "target": { "type": "Filesystem", "id": "tf-app" },
+      }),
+    )
+    .unwrap_or_default();
+  let names_entry = |sources: &Value| {
+    sources.as_array().is_some_and(|sources| {
+      sources.iter().any(|source| {
+        source["policy_name"] == "tf-certs-readers"
+          && source["paths"] == json!([certs_entry])
+          && source["path_names"]
+            == json!(["tf-app/bundle/web/certs/*"])
+      })
+    })
+  };
+  checks.check(
+    "ExplainAccess names the path entry for a user of the policy's group",
+    explained["allowed"] == false
+      && names_entry(&explained["elsewhere"])
+      && !names_entry(&explained["matched"]),
+    || explained.to_string(),
+  );
 
   // ==== a clean re-plan ====
   let plan = tofu.plan();
@@ -425,7 +668,11 @@ fn apply_plan_drift_and_destroy() {
     tofu.workspace.join("main.tf"),
     MAIN_TF
       .replace("\"hunter2\"", "\"hunter3\"")
-      .replace("worker_processes 1;", "worker_processes 2;"),
+      .replace("worker_processes 1;", "worker_processes 2;")
+      .replace(
+        r#"[cicada_environment.app.id, "${cicada_environment.app.id}/*"]"#,
+        r#"["${cicada_environment.app.id}/*"]"#,
+      ),
   )
   .unwrap();
   let applied = tofu.apply();
@@ -438,6 +685,19 @@ fn apply_plan_drift_and_destroy() {
         == Some("hunter3")
       && applied.stdout.contains("cicada_filesystem_folder.bundle"),
     || applied.text(),
+  );
+  let tree = app_tree();
+  let anchor = explain("secret:update", "tf-app");
+  let below = explain("secret:update", "tf-app/tf-prod");
+  checks.check(
+    "the policy keeps the subtree entry alone: below tf-app, not tf-app itself",
+    applied.stdout.contains("cicada_policy.app_tree")
+      && sorted_strings(&tree["environments"]) == [subtree.clone()]
+      && sorted_strings(&tree["environment_names"]) == ["tf-app/*"]
+      && anchor["allowed"] == false
+      && below["allowed"] == true
+      && through_subtree(&below),
+    || format!("{tree} / {anchor} / {below}"),
   );
   let plan = tofu.plan();
   checks.check("and re-plans clean", plan.code == 0, || plan.text());
@@ -454,6 +714,14 @@ fn apply_plan_drift_and_destroy() {
     destroyed.code == 0,
     || destroyed.text(),
   );
+  let auditor = role("auditor").unwrap_or_default();
+  checks.check(
+    "the destroy deletes the custom role and resets the built-in one",
+    role(&role_id).is_err()
+      && auditor["auto_update"] == true
+      && auditor["description"] != "managed by tofu",
+    || auditor.to_string(),
+  );
   checks.check(
     "nothing of it is active afterwards",
     !environments().iter().any(|environment| {
@@ -462,6 +730,8 @@ fn apply_plan_drift_and_destroy() {
         .is_some_and(|path| path.starts_with("tf-app"))
     }) && !active("ListFilesystems", "name", "tf-app")
       && !active("ListPolicies", "name", "tf-app-readers")
+      && !active("ListPolicies", "name", "tf-app-tree")
+      && !active("ListPolicies", "name", "tf-certs-readers")
       && !active("ListOnboardingKeys", "name", "tf-app-onboarding")
       && !active("ListUsers", "username", "tf-deployer"),
     || {

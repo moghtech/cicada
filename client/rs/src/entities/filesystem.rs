@@ -3,7 +3,8 @@ use typeshare::typeshare;
 
 use crate::entities::{
   CheckpointingMode, InterpolationMode, Iso8601Timestamp, U64,
-  encryption_key::EncryptionKeyId, provider::ProviderId,
+  capability::Capability, encryption_key::EncryptionKeyId,
+  provider::ProviderId,
 };
 
 /// A filesystem, optionally populated from an external source:
@@ -45,14 +46,14 @@ pub struct FilesystemRecord {
   /// yield 0.
   #[serde(default)]
   pub unrotated_nodes: U64,
-  /// Whether the requesting client can write to the filesystem:
-  /// create, edit, move and delete (archive / restore) its files and
-  /// folders, and change its modes (`filesystem_write` policy, or
-  /// admin). While `provider` is set, the node tree still refuses
-  /// writes (the source is the source of truth). Derived per client,
-  /// read-only.
+  /// The capabilities the requesting client holds on the
+  /// filesystem: on its files, its checkpoints and itself (by
+  /// policy, in a group of the filesystem's name, or admin), in
+  /// catalog order. While `provider` is set, the node tree still
+  /// refuses writes (the source is the source of truth). Derived per
+  /// client, read-only.
   #[serde(default)]
-  pub write: bool,
+  pub capabilities: Vec<Capability>,
   /// The provider this filesystem sources its content
   /// from — the provider carries the endpoint and credential.
   /// Null = a hand-managed (local) filesystem; set together with

@@ -208,23 +208,24 @@ func TestWorkloadIdentityRoundTrip(t *testing.T) {
 }
 
 // TestWorkloadIdentityDescriptions pins what the attribute descriptions
-// say about the workload identity and the auth mount: the super-admin
-// rule of `jwt_path`, the kinds refusing it, the two logins the mount
-// serves, and the OvhKms service account on `credential_id` /
+// say about the workload identity and the auth mount: the admin rule
+// of `jwt_path` (a file on the Core host), the custody rule while keys
+// live on the provider, the kinds refusing it, the two logins the
+// mount serves, and the OvhKms service account on `credential_id` /
 // `auth_endpoint`.
 func TestWorkloadIdentityDescriptions(t *testing.T) {
 	for _, c := range []struct {
 		r          resource.Resource
 		attr, says string
 	}{
-		{&providerResource{}, "jwt_path", "needs a **super-admin** key"},
+		{&providerResource{}, "jwt_path", "Setting or changing it needs an **admin** key"},
 		{&providerResource{}, "jwt_path", "cannot be combined with the inline credential parts (`credential`, `certificate`, `certificate_key`, or their twins), the credential file paths, `encryption_key` or `credential_id`"},
 		{&providerResource{}, "jwt_path", "Refused for `OvhKms` and `Git`"},
-		{&providerResource{}, "jwt_path", "Changing it needs a **super-admin** key while encryption keys live on the provider"},
+		{&providerResource{}, "jwt_path", "Changing it needs `encryption_key:custody` on the encryption keys living on the provider"},
 		{&providerResource{}, "auth_mount", "AppRole login (with `credential_id`) or the JWT login (with `jwt_path`)"},
 		{&providerResource{}, "auth_mount", "`auth/approle` for AppRole, `auth/kubernetes` for a JWT"},
 		{&providerResource{}, "role", "`Vault` kind only, with `jwt_path`"},
-		{&providerResource{}, "role", "while encryption keys live on the provider"},
+		{&providerResource{}, "role", "`encryption_key:custody` on the encryption keys living on the provider"},
 		{&providerResource{}, "federation_protocol", "Unset, `openid`"},
 		{&providerResource{}, "credential_id", "`OvhKms` kind (optional): the OAuth2 client id of a service account"},
 		{&providerResource{}, "auth_endpoint", "`https://www.ovh.com/auth/oauth2/token`"},

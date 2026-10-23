@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::entities::{
-  Iso8601Timestamp, U64, encryption_key::EncryptionKeyId,
+  Iso8601Timestamp, U64, capability::Capability,
+  encryption_key::EncryptionKeyId,
 };
 
 /// A secret environment: the container secrets live in — to
@@ -61,17 +62,12 @@ pub struct EnvironmentRecord {
   /// yield 0.
   #[serde(default)]
   pub unrotated_secrets: U64,
-  /// Whether the requesting client can read secrets in the
-  /// environment (granted the environment by policy, in a group of
-  /// the environment's path, or admin).
-  /// Derived per client, read-only.
+  /// The capabilities the requesting client holds on the
+  /// environment: on its secrets, its mappings, its checkpoints and
+  /// itself (by policy, in a group of the environment's path, or
+  /// admin), in catalog order. Derived per client, read-only.
   #[serde(default)]
-  pub read: bool,
-  /// Whether the requesting client can create / update / delete
-  /// secrets in the environment (`secret_write` policy, or admin).
-  /// Derived per client, read-only.
-  #[serde(default)]
-  pub write: bool,
+  pub capabilities: Vec<Capability>,
   /// When the environment was archived (moved to the archive by a
   /// delete), as ISO8601 timestamp. Null for active environments.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]

@@ -2,6 +2,10 @@ import { installDomShims, renderApp } from "@/test/render";
 import { act, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import SecretsTable from "./secrets";
+import { Types } from "cicada_client";
+
+const { SecretList, SecretRead, SecretCreate, SecretUpdate, SecretDelete } =
+  Types.Capability;
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
@@ -47,24 +51,54 @@ function serve() {
 describe("SecretsTable", () => {
   it("offers no create on an environment the user can only read", async () => {
     serve();
-    renderApp(<SecretsTable environment="env-1" write={false} />);
+    renderApp(
+      <SecretsTable
+        environment="env-1"
+        capabilities={[SecretList, SecretRead]}
+      />,
+    );
     await screen.findByPlaceholderText(/search/i);
     expect(
       screen.queryByRole("button", { name: "Create Secret" }),
     ).not.toBeInTheDocument();
   });
 
-  it("offers it with write access", async () => {
+  it("offers it with secret:create", async () => {
     serve();
-    renderApp(<SecretsTable environment="env-1" write />);
+    renderApp(
+      <SecretsTable
+        environment="env-1"
+        capabilities={[SecretList, SecretCreate]}
+      />,
+    );
     expect(
       await screen.findByRole("button", { name: "Create Secret" }),
     ).toBeInTheDocument();
   });
 
-  it("takes the write flag from the page, not from every environment", async () => {
+  /** An update without a create: no create, though the values change. */
+  it("offers no create with secret:update alone", async () => {
     serve();
-    renderApp(<SecretsTable environment="env-1" write />);
+    renderApp(
+      <SecretsTable
+        environment="env-1"
+        capabilities={[SecretList, SecretRead, SecretUpdate, SecretDelete]}
+      />,
+    );
+    await screen.findByPlaceholderText(/search/i);
+    expect(
+      screen.queryByRole("button", { name: "Create Secret" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("takes the capabilities from the page, not from every environment", async () => {
+    serve();
+    renderApp(
+      <SecretsTable
+        environment="env-1"
+        capabilities={[SecretList, SecretCreate]}
+      />,
+    );
     await waitFor(() =>
       expect(mocks.read).toHaveBeenCalledWith("ListSecrets", expect.anything()),
     );

@@ -13,7 +13,7 @@ use crate::{
 };
 
 // Managed by the owner, by an admin when the owner is not one, and
-// by a super admin, see ensure_owned_credential_permission.
+// by an admin, see ensure_owned_credential_permission.
 
 impl Resolve<WriteArgs> for UpdateApiKey {
   #[instrument(

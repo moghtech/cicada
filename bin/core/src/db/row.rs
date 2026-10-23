@@ -6,11 +6,14 @@
 //! suit).
 
 use chrono::{DateTime, Utc};
+use std::str::FromStr as _;
+
 use cicada_client::entities::typeid::ResourceId;
 use cicada_client::entities::{
   EncryptedData, Iso8601Timestamp,
   api_key::{ApiKeyId, ApiKeyRecord},
   api_token::{ApiTokenId, ApiTokenRecord},
+  capability::Capability,
   checkpoint::{CheckpointId, CheckpointListItem, CheckpointTarget},
   device::{DeviceId, DevicePublicKey, DeviceRecord},
   encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
@@ -28,9 +31,10 @@ use cicada_client::entities::{
   login_provider::{LoginProviderId, LoginProviderRecord},
   node::{ArchivedNodeListItem, NodeId, NodeListItem},
   onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
-  policy::{PolicyId, PolicyRecord},
+  policy::{PolicyId, PolicyRecord, SCOPE_ALL},
   provider::{ProviderId, ProviderKind, ProviderRecord},
   recovery_key::{RecoveryKeyId, RecoveryKeyRecord},
+  role::{RoleEntity, RoleId, builtin_role},
   secret::{SecretId, SecretListItem},
   secret_mapping::{SecretMappingId, SecretMappingRecord},
   signing_key::{SigningKeyId, SigningKeyRecord},
@@ -182,7 +186,6 @@ pub fn user_record(r: &PgRow) -> mogh_error::Result<UserRecord> {
     external_skip_2fa: r.try_get("external_skip_2fa")?,
     groups: r.try_get("groups")?,
     admin: r.try_get("admin")?,
-    super_admin: r.try_get("super_admin")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,
     workload: user_workload(r)?,
     sessions_valid_after: r.try_get("sessions_valid_after")?,
@@ -200,7 +203,6 @@ pub fn user_list_item(r: &PgRow) -> mogh_error::Result<UserListItem> {
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
     admin: r.try_get("admin")?,
-    super_admin: r.try_get("super_admin")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,
     workload: user_workload(r)?,
     created_at: get_ts(r, "created_at")?,
@@ -218,7 +220,6 @@ pub fn external_login_record(
     kind: get_enum(r, "kind")?,
     external_id: r.try_get("external_id")?,
     groups: r.try_get("groups")?,
-    admin: r.try_get("admin")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -506,7 +507,7 @@ pub fn filesystem_record(
     )?,
     unrotated_nodes,
     // Per client: the api layer fills it (FilesystemAccess::mark).
-    write: false,
+    capabilities: Vec::new(),
     provider: get_opt_id::<ProviderId>(r, "provider")?,
     repo,
     link,
@@ -579,6 +580,9 @@ pub fn archived_node_list_item(
   Ok(ArchivedNodeListItem {
     node: node_list_item(r)?,
     filesystem_name: r.try_get("filesystem_name")?,
+    // Filled by the listing from the roots' parent chains, see
+    // `query::node::list_archived_nodes`.
+    path: String::new(),
     parent_name: r.try_get::<Option<String>, _>("parent_name")?,
     folders: r.try_get::<i64, _>("folders")? as u64,
     files: r.try_get::<i64, _>("files")? as u64,
@@ -626,8 +630,7 @@ pub fn environment_record(
     )?,
     unrotated_secrets: unrotated_secrets as u64,
     // Filled in per client by the api layer.
-    read: false,
-    write: false,
+    capabilities: Vec::new(),
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
@@ -880,53 +883,249 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
   })
 }
 
-/// A json-aggregated grant column (`[id, name]` pairs, see
-/// `query::policy::record_cols`) split into the record's parallel
-/// id / name vecs.
-fn grant_pairs<T: ResourceId>(
+/// Capabilities as stored, by `area:verb` name. A name the catalog
+/// no longer has (renamed or dropped since the row was written)
+/// grants nothing and is left out, with a warning once per name:
+/// every request resolves its grants through these rows, so one
+/// stale name must not fail them all.
+fn stored_capabilities(names: &[String]) -> Vec<Capability> {
+  static WARNED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+  > = std::sync::LazyLock::new(Default::default);
+  names
+    .iter()
+    .filter_map(|name| match Capability::from_str(name) {
+      Ok(capability) => Some(capability),
+      Err(_) => {
+        let first = WARNED
+          .lock()
+          .map(|mut warned| warned.insert(name.clone()))
+          .unwrap_or(false);
+        if first {
+          tracing::warn!(
+            "A policy or role stores the capability '{name}', which \
+            Core does not know: it grants nothing. Edit the policy or \
+            role to drop it"
+          );
+        }
+        None
+      }
+    })
+    .collect()
+}
+
+/// A role row with the policies granting it (`role_policies`, see
+/// `query::role`). A built-in role kept at its definition shows the
+/// roles its definition builds on.
+pub fn role_entity(r: &PgRow) -> mogh_error::Result<RoleEntity> {
+  let name = r.try_get::<String, _>("name")?;
+  let builtin = r.try_get::<bool, _>("builtin")?;
+  let auto_update = r.try_get::<bool, _>("auto_update")?;
+  let includes = if builtin && auto_update {
+    builtin_role(&name)
+      .map(|role| {
+        role.includes.iter().map(|r| r.to_string()).collect()
+      })
+      .unwrap_or_default()
+  } else {
+    Vec::new()
+  };
+  Ok(RoleEntity {
+    id: get_id::<RoleId>(r, "id")?,
+    description: r.try_get("description")?,
+    capabilities: stored_capabilities(
+      &r.try_get::<Vec<String>, _>("capabilities")?,
+    ),
+    policies: r
+      .try_get::<Vec<Uuid>, _>("role_policies")?
+      .into_iter()
+      .map(|id| PolicyId::from_u128(id.as_u128()))
+      .collect(),
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+    name,
+    builtin,
+    auto_update,
+    includes,
+  })
+}
+
+/// A policy scope: `["*"]` (with the names `["*"]`) when the
+/// policy's `all` column is set, else the json-aggregated grant
+/// column (`[id, name]` pairs, see `query::policy::record_cols`)
+/// split into the record's parallel id / name vecs.
+fn policy_scope<T: ResourceId>(
   r: &PgRow,
+  all: &str,
   col: &str,
-) -> mogh_error::Result<(Vec<T>, Vec<String>)> {
+) -> mogh_error::Result<(Vec<String>, Vec<String>)> {
+  if r.try_get::<bool, _>(all)? {
+    let all = vec![SCOPE_ALL.to_string()];
+    return Ok((all.clone(), all));
+  }
   Ok(
     r.try_get::<sqlx::types::Json<Vec<(Uuid, String)>>, _>(col)?
       .0
       .into_iter()
-      .map(|(id, name)| (T::from_u128(id.as_u128()), name))
+      .map(|(id, name)| {
+        (T::from_u128(id.as_u128()).id_str().to_string(), name)
+      })
       .unzip(),
   )
 }
 
-/// The policy filesystem / environment id vecs live in join
-/// tables, aggregated into json grant columns by every policy
-/// select (see `query::policy::record_cols`).
+/// [policy_scope] for the filesystems, whose rows may be path
+/// entries: `<id>/<path>` named `<name>/<path>`, and with
+/// [SUBTREE_SUFFIX] for everything below the folder at the path.
+///
+/// [SUBTREE_SUFFIX]: cicada_client::entities::policy::SUBTREE_SUFFIX
+fn policy_filesystems(
+  r: &PgRow,
+) -> mogh_error::Result<(Vec<String>, Vec<String>)> {
+  use cicada_client::entities::policy::SUBTREE_SUFFIX;
+  if r.try_get::<bool, _>("all_filesystems")? {
+    let all = vec![SCOPE_ALL.to_string()];
+    return Ok((all.clone(), all));
+  }
+  Ok(
+    r.try_get::<sqlx::types::Json<Vec<(Uuid, String, String, bool)>>, _>(
+      "policy_filesystems",
+    )?
+    .0
+    .into_iter()
+    .map(|(id, name, path, descendants)| {
+      let id = FilesystemId::from_u128(id.as_u128()).0;
+      let suffix = match (path.is_empty(), descendants) {
+        (true, _) => String::new(),
+        (false, true) => format!("/{path}{SUBTREE_SUFFIX}"),
+        (false, false) => format!("/{path}"),
+      };
+      (format!("{id}{suffix}"), format!("{name}{suffix}"))
+    })
+    .unzip(),
+  )
+}
+
+/// [policy_scope] for the environments, whose rows may be subtree
+/// entries: `<id>/*` named `<path>/*` ([SUBTREE_SUFFIX]).
+///
+/// [SUBTREE_SUFFIX]: cicada_client::entities::policy::SUBTREE_SUFFIX
+fn policy_environments(
+  r: &PgRow,
+) -> mogh_error::Result<(Vec<String>, Vec<String>)> {
+  use cicada_client::entities::policy::SUBTREE_SUFFIX;
+  if r.try_get::<bool, _>("all_environments")? {
+    let all = vec![SCOPE_ALL.to_string()];
+    return Ok((all.clone(), all));
+  }
+  Ok(
+    r.try_get::<sqlx::types::Json<Vec<(Uuid, String, bool)>>, _>(
+      "policy_environments",
+    )?
+    .0
+    .into_iter()
+    .map(|(id, path, descendants)| {
+      let id = EnvironmentId::from_u128(id.as_u128()).0;
+      if descendants {
+        (
+          format!("{id}{SUBTREE_SUFFIX}"),
+          format!("{path}{SUBTREE_SUFFIX}"),
+        )
+      } else {
+        (id, path)
+      }
+    })
+    .unzip(),
+  )
+}
+
+/// The policy scopes live in join tables, aggregated into json
+/// grant columns by every policy select (see
+/// `query::policy::record_cols`). The capabilities are stored by
+/// name: one the catalog no longer has grants nothing
+/// ([stored_capabilities]).
 pub fn policy_record(r: &PgRow) -> mogh_error::Result<PolicyRecord> {
-  let (filesystems, filesystem_names) =
-    grant_pairs::<FilesystemId>(r, "policy_filesystems")?;
-  let (environments, environment_names) =
-    grant_pairs::<EnvironmentId>(r, "policy_environments")?;
+  Ok(policy_record_and_roles(r)?.0)
+}
+
+/// [policy_record], with each of its roles' capabilities as the
+/// role rows hold them now, index aligned with the record's `roles`:
+/// where the policy's grants come from (see
+/// `permission::Grants::sourced`).
+pub fn policy_record_and_roles(
+  r: &PgRow,
+) -> mogh_error::Result<(PolicyRecord, Vec<Vec<Capability>>)> {
+  let (filesystems, filesystem_names) = policy_filesystems(r)?;
+  let (environments, environment_names) = policy_environments(r)?;
   let (encryption_keys, encryption_key_names) =
-    grant_pairs::<
+    policy_scope::<
       cicada_client::entities::encryption_key::EncryptionKeyId,
-    >(r, "policy_encryption_keys")?;
-  Ok(PolicyRecord {
+    >(r, "all_encryption_keys", "policy_encryption_keys")?;
+  let (providers, provider_names) = policy_scope::<ProviderId>(
+    r,
+    "all_providers",
+    "policy_providers",
+  )?;
+  let managed_groups =
+    r.try_get::<Vec<String>, _>("managed_groups")?;
+  let capabilities = stored_capabilities(
+    &r.try_get::<Vec<String>, _>("capabilities")?,
+  );
+  // The granted roles, in the order the write gave them: a built-in
+  // role as written by name, a custom one by id, each with its
+  // capabilities as the row holds them now.
+  let mut roles = Vec::new();
+  let mut role_names = Vec::new();
+  let mut each_role = Vec::new();
+  for (id, name, builtin, held) in r
+    .try_get::<sqlx::types::Json<Vec<(Uuid, String, bool, Vec<String>)>>, _>(
+      "policy_roles",
+    )?
+    .0
+  {
+    roles.push(if builtin {
+      name.clone()
+    } else {
+      RoleId::from_u128(id.as_u128()).0
+    });
+    role_names.push(name);
+    each_role.push(stored_capabilities(&held));
+  }
+  let role_capabilities = each_role.concat();
+  let effective_capabilities =
+    crate::permission::effective_capabilities(
+      &role_capabilities,
+      &capabilities,
+      &crate::permission::PolicyScopes {
+        environments: &environments,
+        filesystems: &filesystems,
+        encryption_keys: &encryption_keys,
+        providers: &providers,
+        managed_groups: &managed_groups,
+      },
+    );
+  let record = PolicyRecord {
     id: get_id::<PolicyId>(r, "id")?,
     name: r.try_get("name")?,
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
+    role_names,
+    roles,
+    capabilities,
+    effective_capabilities,
     filesystems,
     filesystem_names,
-    all_filesystems: r.try_get("all_filesystems")?,
     environments,
     environment_names,
-    all_environments: r.try_get("all_environments")?,
-    filesystem_write: r.try_get("filesystem_write")?,
-    secret_write: r.try_get("secret_write")?,
     encryption_keys,
     encryption_key_names,
-    all_encryption_keys: r.try_get("all_encryption_keys")?,
+    providers,
+    provider_names,
+    managed_groups,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
-  })
+  };
+  Ok((record, each_role))
 }
 
 #[cfg(test)]
@@ -934,6 +1133,20 @@ mod tests {
   use cicada_client::entities::{log::LogOperation, node::NodeKind};
 
   use super::parse_enum;
+
+  /// A stored capability the catalog no longer has grants nothing:
+  /// it is left out, the known ones kept.
+  #[test]
+  fn unknown_stored_capabilities_grant_nothing() {
+    use cicada_client::entities::capability::Capability;
+    assert_eq!(
+      super::stored_capabilities(&[
+        String::from("secret:read"),
+        String::from("secret:peek"),
+      ]),
+      [Capability::SecretRead]
+    );
+  }
 
   /// A stored enum name parses to its variant; anything else is a
   /// corrupt row, reported with the type's bare name.

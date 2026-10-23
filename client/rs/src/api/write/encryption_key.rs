@@ -24,7 +24,7 @@ use crate::{
   request_body(content = CreateEncryptionKey),
   responses(
     (status = 200, description = "The created encryption key", body = CreateEncryptionKeyResponse),
-    (status = 403, description = "Admin only (a Disk key, adopting a Vault location's key or the kms flag takes a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:create, and provider:attach on the provider (an absolute Disk path, adopting a Vault location's key, the app and kms flags take an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -33,9 +33,10 @@ pub fn create_encryption_key() {}
 /// Create an encryption key. External keys are created on a key
 /// provider, which holds the KMS connection and credential and
 /// whose kind (OvhKms / Barbican / Vault / Cicada) decides where
-/// the key lives. Admin only; a Disk key, adopting the key a Vault
-/// location already holds, and the `kms` flag take a super admin
-/// (see `path`, `kms`).
+/// the key lives. Needs `encryption_key:create`, and
+/// `provider:attach` on an External key's provider. An absolute
+/// Disk `path`, adopting a key that already exists, and the `app`
+/// and `kms` flags take an admin (see `path`, `app`, `kms`).
 /// Response: [CreateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Clone, Serialize, Deserialize, Resolve)]
@@ -61,9 +62,11 @@ pub struct CreateEncryptionKey {
   /// Not supported on an OvhKms provider, which generates the
   /// key inside the KMS.
   pub key: Option<String>,
-  /// For Disk kind (required), path to the base64 encoded
-  /// key file on the Core host's local disk. If the file exists,
-  /// the key is loaded from it, otherwise the key is written to it.
+  /// For Disk kind, the path to the base64 encoded key file on the
+  /// Core host's local disk: relative to the `key_directory` (no
+  /// `..`, 400), or absolute. Default: `<name>.ec` in the key
+  /// directory. If the file exists, the key is loaded from it,
+  /// otherwise the key is written to it.
   /// For External keys on a Vault provider (required), the KV v2
   /// location (`mount/sub/path`) to hold the key. If a secret with
   /// a `key` field already exists there, the key is loaded from
@@ -78,14 +81,15 @@ pub struct CreateEncryptionKey {
   /// keys on OvhKms / Barbican / Cicada providers, which have no
   /// location to name.
   ///
-  /// A Disk key's path is super admin only (403 for other
-  /// admins), so creating a Disk key takes a super admin: Core
-  /// reads (or writes) the file at the path, which could
-  /// otherwise name any file on the Core host. A Vault provider's
-  /// KV location is not a host path: any admin creates a key on a
-  /// location holding nothing yet, but adopting the key a location
-  /// already holds (a lost race included) is super admin only (403
-  /// before any key material is returned), since the response
+  /// A Disk key's absolute path takes an admin (403 otherwise):
+  /// Core reads (or writes) the file at the path, which could
+  /// otherwise name any file on the Core host. A relative one stays
+  /// in the `key_directory`. Adopting a key file that already
+  /// exists takes an admin too (409 for anyone else). A Vault
+  /// provider's KV location is not a host path: a key on a location
+  /// holding nothing yet needs no admin, but adopting the key a
+  /// location already holds (a lost race included) is admin only
+  /// (403 before any key material is returned), since the response
   /// carries the material of a key that already exists.
   pub path: Option<String>,
   /// External kind (required): the provider holding the KMS
@@ -106,8 +110,9 @@ pub struct CreateEncryptionKey {
   /// Create the key with the `kms` flag: this Core then wraps and
   /// unwraps other Cicada Cores' master keys under it through the
   /// [WrapKey](crate::api::read::WrapKey) /
-  /// [UnwrapKey](crate::api::read::UnwrapKey) api, callable by any
-  /// enabled user (each call audited). Super admin only.
+  /// [UnwrapKey](crate::api::read::UnwrapKey) api, callable by the
+  /// users holding `encryption_key:wrap` on it (each call audited).
+  /// Admin only.
   #[serde(default)]
   pub kms: bool,
   /// Create the key as the explicit default for newly encrypted
@@ -119,7 +124,7 @@ pub struct CreateEncryptionKey {
   /// Create the key as the **app key** (any kind), taking the flag
   /// off any key currently holding it and moving every app secret
   /// (users' TOTP secrets, login providers' client secrets) onto
-  /// it, as [UpdateEncryptionKey] `app: true` does. Super admin
+  /// it, as [UpdateEncryptionKey] `app: true` does. Admin
   /// only.
   #[serde(default)]
   pub app: bool,
@@ -157,7 +162,7 @@ pub type CreateEncryptionKeyResponse = EncryptionKeyRecord;
   request_body(content = UpdateEncryptionKey),
   responses(
     (status = 200, description = "The updated encryption key", body = UpdateEncryptionKeyResponse),
-    (status = 403, description = "Admin only (some changes take a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:update (a new name: encryption_key:rename; a provider move: encryption_key:custody and provider:attach; an absolute Disk path, the app and kms flags take an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -166,7 +171,14 @@ pub fn update_encryption_key() {}
 /// Update an encryption key. An archived key cannot be made the
 /// default or the app key (400), and a `default` / `app` flag
 /// change racing the key's archive fails with 409: the archive
-/// won, and an archived key holds neither flag. Admin only.
+/// won, and an archived key holds neither flag. Each part needs its
+/// capability on the key: the settings (`path`, `default`, `app`,
+/// `kms`, `cipher`) `encryption_key:update`, a move to another
+/// provider `encryption_key:custody`, a new name
+/// `encryption_key:rename`. The request needs one of its parts'
+/// capabilities (403 otherwise); a name or provider sent unchanged
+/// needs nothing more. Some fields need more (see `name`, `path`,
+/// `provider`, `app`, `kms`).
 /// Response: [UpdateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -177,7 +189,10 @@ pub fn update_encryption_key() {}
 pub struct UpdateEncryptionKey {
   /// The encryption key ID
   pub id: EncryptionKeyId,
-  /// The name of the encryption key
+  /// The name of the encryption key. A rename needs
+  /// `encryption_key:rename`. Renaming a key holding the `kms` flag
+  /// also needs `encryption_key:wrap` on it while implied group
+  /// access is on: a group of its name uses the key.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Disk kind only. Update the path to the key file
@@ -189,8 +204,9 @@ pub struct UpdateEncryptionKey {
   /// A typo would otherwise only surface at the next restart as
   /// a key that no longer loads.
   ///
-  /// Super admin only (403 for other admins), like at create: it
-  /// names a file on the Core host.
+  /// A new absolute path takes an admin (403 otherwise), like at
+  /// create: it names any file on the Core host. A relative one
+  /// stays in the `key_directory`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub path: Option<String>,
   /// External kind only. Move the key onto another provider
@@ -204,11 +220,13 @@ pub struct UpdateEncryptionKey {
   /// provider must reach the same remote Core. Refused (400) when the new
   /// provider's credential loads through this key (a loop).
   ///
-  /// Super admin only (403 for other admins): every load of the
-  /// key goes through its provider, which is handed the key's
-  /// location on the KMS (a Cicada provider: the wrapped key
-  /// blob). Re-sending the current provider is no move, open to
-  /// any admin.
+  /// Needs `encryption_key:custody` on the key, and
+  /// `provider:attach` on the new provider (403 otherwise): every
+  /// load of the key goes through its provider, which is handed the
+  /// key's location on the KMS (a Cicada provider: the wrapped key
+  /// blob). Re-sending the current provider is no move, and needs
+  /// neither along with another field (sent alone, the request
+  /// opens with custody).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provider: Option<ProviderId>,
   /// `true` makes this key the explicit default for newly
@@ -241,20 +259,20 @@ pub struct UpdateEncryptionKey {
   /// fallback: storing one is refused (409) until an app key is
   /// chosen again.
   ///
-  /// Super admin only whenever it changes the flag or moves
+  /// Admin only whenever it changes the flag or moves
   /// secrets (`true`, or `false` on the app key).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub app: Option<bool>,
   /// `true` flags the key for the
   /// [WrapKey](crate::api::read::WrapKey) /
   /// [UnwrapKey](crate::api::read::UnwrapKey) api: this Core then
-  /// acts as other Cicada Cores' KMS through it, and any enabled
-  /// user may call the api naming it (each call audited). `false`
-  /// unsets it, cutting those Cores off (their keys stop loading).
-  /// Any number of keys may hold the flag. Super admin only
-  /// whenever it changes the flag (`true`, or `false` on a key
-  /// holding it), and so are uninitializing, archiving and
-  /// permanently deleting a key holding it.
+  /// acts as other Cicada Cores' KMS through it, and the users
+  /// holding `encryption_key:wrap` on it may call the api naming it
+  /// (each call audited). `false` unsets it, cutting those Cores
+  /// off (their keys stop loading). Any number of keys may hold the
+  /// flag. Admin only whenever it changes the flag (`true`, or
+  /// `false` on a key holding it), and so are uninitializing,
+  /// archiving and permanently deleting a key holding it.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub kms: Option<bool>,
   /// Switch the cipher the key encrypts with, and re-encrypt
@@ -301,7 +319,7 @@ pub type UpdateEncryptionKeyResponse = EncryptionKeyEntity;
   request_body(content = InitializeEncryptionKey),
   responses(
     (status = 200, description = "Encryption key initialized", body = InitializeEncryptionKeyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:initialize", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -312,7 +330,7 @@ pub fn initialize_encryption_key() {}
 /// For Memory keys, required after every Core startup.
 /// For remote KMS keys, a manual override: submit the backed up
 /// key from the create response when the KMS is unreachable or
-/// gone. Admin only.
+/// gone. Needs `encryption_key:initialize` on the key.
 /// Response: [InitializeEncryptionKeyResponse].
 #[typeshare]
 #[derive(Clone, Serialize, Deserialize, Resolve)]
@@ -346,7 +364,7 @@ pub type InitializeEncryptionKeyResponse = NoData;
   request_body(content = UninitializeEncryptionKey),
   responses(
     (status = 200, description = "Encryption key uninitialized", body = UninitializeEncryptionKeyResponse),
-    (status = 403, description = "Admin only (the app key or a kms key takes a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:uninitialize (the app key, a key app secrets rest under or load through, and a kms key take an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -355,14 +373,15 @@ pub fn uninitialize_encryption_key() {}
 /// Uninitialize an encryption key: drop its material from Core's
 /// memory. A Memory key then awaits initialization again; any
 /// other kind loads again on next use (from its file, row or KMS).
-/// Admin only; the app key takes a super admin, as unloading it
-/// takes every app secret with it (TOTP logins, stored login
-/// providers) until it is initialized again. So does a key a login
-/// provider's client secret still rests under, and any key on the
-/// load chain of either (a bootstrap key of a provider they
-/// load through): their providers show as disabled until it loads
-/// again. So does a key holding the `kms` flag: the Cores wrapped
-/// under it cannot load their keys until it loads again.
+/// Needs `encryption_key:uninitialize` on the key. The app key
+/// takes an admin, as unloading it takes every app secret with it
+/// (TOTP logins, stored login providers) until it is initialized
+/// again. So does a key a login provider's client secret still
+/// rests under, and any key on the load chain of either (a
+/// bootstrap key of a provider they load through): their providers
+/// show as disabled until it loads again. So does a key holding the
+/// `kms` flag: the Cores wrapped under it cannot load their keys
+/// until it loads again.
 /// Response: [UninitializeEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -398,7 +417,7 @@ pub struct UninitializeEncryptionKeyResponse {
   request_body(content = RotateEncryptionKey),
   responses(
     (status = 200, description = "Counts of moved items", body = RotateEncryptionKeyResponse),
-    (status = 403, description = "Admin only (moving app secrets takes a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:rotate on from, and encryption_key:attach on to (moving app secrets takes an admin)", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -426,14 +445,17 @@ pub fn rotate_encryption_key() {}
 /// anything moves. Archived items are included, so nothing is left
 /// pinning the old key. The default flag stays on `from`; the app
 /// flag moves to `to` with the app secrets (every app secret
-/// follows the app key). Super admin only when `from` is the app
-/// key, holds any login provider's client secret, or is on the
-/// load chain of either (it bootstraps a provider they load
-/// through). Checked again at the write: a plain admin's rotation
+/// follows the app key).
+///
+/// Needs `encryption_key:rotate` on `from`, and
+/// `encryption_key:attach` on `to`. It takes an admin when `from`
+/// is the app key, holds any login provider's client secret, or is
+/// on the load chain of either (it bootstraps a provider they load
+/// through). Checked again at the write: anyone else's rotation
 /// never moves a client secret, nor a TOTP secret off what became
 /// the app key meanwhile; those stay under `from` and the rotation
 /// answers 403 once everything else moved.
-/// Admin only. Response: [RotateEncryptionKeyResponse].
+/// Response: [RotateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -485,18 +507,20 @@ pub struct RotateEncryptionKeyResponse {
   request_body(content = DeleteEncryptionKey),
   responses(
     (status = 200, description = "The deleted encryption key", body = EncryptionKeyEntity),
-    (status = 403, description = "Admin only (the app key or a kms key takes a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:delete (an archived key: encryption_key:purge; the app key and a kms key take an admin)", body = mogh_error::Serror),
     (status = 404, description = "Encryption Key not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_encryption_key() {}
 
-/// Delete an encryption key. Response: [DeleteEncryptionKeyResponse].
+/// Delete an encryption key. Needs `encryption_key:delete` on an
+/// active one. Response: [DeleteEncryptionKeyResponse].
 ///
 /// An active encryption key is moved to the archive, from which it
 /// can be restored ([RestoreEncryptionKey]) or deleted again.
-/// Deleting an already archived key removes it permanently.
+/// Deleting an already archived key removes it permanently, which
+/// needs `encryption_key:purge` on it (403 otherwise).
 ///
 /// An active key can only be archived while no active item
 /// references it (400 otherwise); move them off of it
@@ -509,11 +533,11 @@ pub fn delete_encryption_key() {}
 /// them. It either lands first (and the delete is refused) or
 /// waits for the archive.
 ///
-/// Archiving the app key takes a super admin (403 for other
-/// admins), and so do archiving and permanently deleting a key
-/// holding the `kms` flag (it survives the archive): the Cores
-/// wrapped under it pause until the key is restored, and lose
-/// their keys for good once it is purged.
+/// Archiving the app key takes an admin (403 otherwise), and so do
+/// archiving and permanently deleting a key holding the `kms` flag
+/// (it survives the archive): the Cores wrapped under it pause
+/// until the key is restored, and lose their keys for good once it
+/// is purged.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -539,19 +563,23 @@ pub type DeleteEncryptionKeyResponse = EncryptionKeyEntity;
   request_body(content = BatchDeleteEncryptionKeys),
   responses(
     (status = 200, description = "The deleted encryption keys", body = [EncryptionKeyEntity]),
-    (status = 403, description = "Admin only (the app key or a kms key takes a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:delete or encryption_key:purge (the app key and a kms key take an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_encryption_keys() {}
 
 /// Batch delete encryption keys, with the same archive-before-delete
-/// semantics as [DeleteEncryptionKey] applied to each key. Admin
-/// only. Response: [BatchDeleteEncryptionKeysResponse].
+/// semantics as [DeleteEncryptionKey] applied to each key. Needs
+/// `encryption_key:delete` or `encryption_key:purge` (403 when
+/// neither is held anywhere): active ids without
+/// `encryption_key:delete` are left out, and so are archived ones
+/// without `encryption_key:purge`.
+/// Response: [BatchDeleteEncryptionKeysResponse].
 ///
 /// One transaction over the whole batch. A key still in use by
 /// active items (or an unknown id) refuses the request, leaving
-/// every key in it untouched, and so does a key only a super admin
+/// every key in it untouched, and so does a key only an admin
 /// may delete (403: the app key, a key holding the `kms` flag).
 /// Archived items do not count: they cannot be restored until
 /// their key is (409), and they block its permanent deletion (400)
@@ -581,14 +609,18 @@ pub type BatchDeleteEncryptionKeysResponse = Vec<EncryptionKeyEntity>;
   request_body(content = RestoreEncryptionKey),
   responses(
     (status = 200, description = "The restored encryption key", body = RestoreEncryptionKeyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:restore, and encryption_key:wrap on a key holding the kms flag while implied group access is on for users", body = mogh_error::Serror),
     (status = 404, description = "Encryption Key not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn restore_encryption_key() {}
 
-/// Restore an archived encryption key. Admin only.
+/// Restore an archived encryption key. Needs `encryption_key:restore`
+/// on it. A key holding the `kms` flag also needs
+/// `encryption_key:wrap` on it while implied group access is on for
+/// users (the naming rule): the users of a group of its name wrap
+/// and unwrap with it again.
 /// Response: [RestoreEncryptionKeyResponse].
 ///
 /// If an active key took the name in the meantime, the restored key
@@ -625,13 +657,18 @@ pub type RestoreEncryptionKeyResponse = EncryptionKeyEntity;
   request_body(content = BatchRestoreEncryptionKeys),
   responses(
     (status = 200, description = "The restored encryption keys", body = [EncryptionKeyEntity]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:restore, and encryption_key:wrap on a key holding the kms flag while implied group access is on for users", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_restore_encryption_keys() {}
 
-/// Batch restore archived encryption keys. Admin only.
+/// Batch restore archived encryption keys. Needs
+/// `encryption_key:restore` (403 when it is held nowhere): the ids
+/// without it are left out, and so are the keys holding the `kms`
+/// flag without
+/// `encryption_key:wrap` while implied group access is on for users
+/// (see [RestoreEncryptionKey]).
 /// Response: [BatchRestoreEncryptionKeysResponse].
 ///
 /// Restores apply per id in order (see [RestoreEncryptionKey],

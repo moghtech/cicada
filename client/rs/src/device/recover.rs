@@ -1,7 +1,7 @@
 //! Device recovery with a single-use recovery key: when Core
 //! refuses the device's own key (expired, or unknown because it
-//! was lost with its volume or replaced), a recovery key an admin
-//! created for the device (`recovery_key` / `CICADA_RECOVERY_KEY`)
+//! was lost with its volume or replaced), a recovery key created
+//! for the device (`recovery_key` / `CICADA_RECOVERY_KEY`)
 //! restores access. The device generates a new key pair and signs
 //! `RecoverDevice` with the recovery key, carrying the new public
 //! key: Core makes it the device's only key and consumes the
@@ -109,7 +109,7 @@ impl Device {
     let not_presented = || {
       Unusable(match present {
         Present::RefusedBefore => anyhow!(
-          "Core refused the configured recovery key before: recovery keys work once, an admin can create a new one on the device page"
+          "Core refused the configured recovery key before: recovery keys work once, create a new one on the device page"
         ),
         _ => anyhow!("No recovery_key is configured"),
       })

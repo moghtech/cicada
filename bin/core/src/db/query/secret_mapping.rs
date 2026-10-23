@@ -324,6 +324,7 @@ pub async fn update_secret_mapping(
 
 /// Delete the mapping (its environment falls back to the remaining
 /// chain). Mappings are configuration: no archive stop.
+#[cfg(test)]
 pub async fn delete_secret_mapping(
   id: String,
 ) -> mogh_error::Result<SecretMappingRecord> {
@@ -336,16 +337,32 @@ pub async fn delete_secret_mapping(
   Ok(mapping)
 }
 
-/// Batch [delete_secret_mapping]: one statement, so the returned
-/// records are exactly the rows it deleted.
+/// [batch_delete_secret_mappings_in] in every environment: the
+/// fixture for tests.
+#[cfg(test)]
 pub async fn batch_delete_secret_mappings(
   ids: Vec<SecretMappingId>,
 ) -> mogh_error::Result<Vec<SecretMappingRecord>> {
+  batch_delete_secret_mappings_in(ids, None).await
+}
+
+/// Batch delete of the mappings in `environments`
+/// alone (None for any environment: the client deleting them
+/// everywhere): one statement, so the returned records are exactly
+/// the rows it deleted, and a mapping moved out of `environments`
+/// since the client's check is left alone.
+pub async fn batch_delete_secret_mappings_in(
+  ids: Vec<SecretMappingId>,
+  environments: Option<&[EnvironmentId]>,
+) -> mogh_error::Result<Vec<SecretMappingRecord>> {
   query_dyn(format!(
-    "DELETE FROM secret_mappings WHERE id = ANY($1) RETURNING *, {}",
+    "DELETE FROM secret_mappings WHERE id = ANY($1)
+     AND ($2::uuid[] IS NULL OR environment_id = ANY($2))
+     RETURNING *, {}",
     environment_name_col("secret_mappings"),
   ))
   .bind(ids_uuid(&ids)?)
+  .bind(environments.map(ids_uuid).transpose()?)
   .fetch_all(pool())
   .await
   .context("Failed to delete secret mappings")?

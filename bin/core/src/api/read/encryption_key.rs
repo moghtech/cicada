@@ -1,7 +1,8 @@
 use axum::http::StatusCode;
 use cicada_client::api::read::*;
+use cicada_client::entities::capability::Capability;
 use cicada_client::entities::encryption_key::{
-  EncryptionKeyEntity, EncryptionKeyRecord,
+  EncryptionKeyEntity, EncryptionKeyId, EncryptionKeyRecord,
 };
 use data_encoding::BASE64;
 use mogh_encryption::{EnvelopeEncryptedData, Zeroizing, aead};
@@ -10,8 +11,7 @@ use mogh_error::{AddStatusCode as _, AddStatusCodeError as _};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::read::{ReadArgs, redact_for_client},
-  auth::middleware::Client,
+  api::read::{ReadArgs, redact_unread, served_record},
   clients::cicada::kms,
   db::{
     pool, query,
@@ -21,7 +21,7 @@ use crate::{
     LoadedKey, convert_encryption_key, encryption_key_entities,
     encryption_keys, is_not_initialized, set_self_loading,
   },
-  permission::hide_archived,
+  permission::Access,
 };
 
 impl Resolve<ReadArgs> for ListArchivedEncryptionKeys {
@@ -29,10 +29,15 @@ impl Resolve<ReadArgs> for ListArchivedEncryptionKeys {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::EncryptionKeyRead)?;
     let keys = query::encryption_key::list_archived_encryption_keys(
       &self.terms,
       Page::api(self.limit, self.page),
+      self.provider.as_ref(),
+      access
+        .granted::<EncryptionKeyId>(Capability::EncryptionKeyRead)
+        .as_deref(),
     )
     .await?
     .into_iter()
@@ -48,28 +53,35 @@ impl Resolve<ReadArgs> for ListEncryptionKeys {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    // A UI surface, for users. Devices call no key api: WrapKey /
+    // UnwrapKey serve another Core, which connects as a user.
     client.users_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::EncryptionKeyList)?;
     let records = query::encryption_key::list_all_encryption_keys(
       &self.terms,
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
       self.provider.as_ref(),
+      access
+        .granted::<EncryptionKeyId>(Capability::EncryptionKeyList)
+        .as_deref(),
     )
     .await?;
-    served_keys(client, records).await
+    served_keys(&access, records).await
   }
 }
 
-/// The entities of `records` as `client` reads them: an admin's
-/// whole (the app key's unrotated secrets counted), everyone
-/// else's on the redaction tier ([redact_for_client]), without the
-/// count it would drop. `self_loading` is no secret (the Memory
-/// warnings need it): every client gets it.
-async fn served_keys(
-  client: &Client,
+/// The entities of `records` as the client reads them: whole where
+/// it holds `encryption_key:read` (the app key's unrotated secrets
+/// counted), elsewhere on the redaction tier ([redact_unread]),
+/// without the count it would drop. `self_loading` is no secret
+/// (the Memory warnings need it): every client gets it.
+pub(crate) async fn served_keys(
+  access: &Access,
   records: Vec<EncryptionKeyRecord>,
 ) -> mogh_error::Result<Vec<EncryptionKeyEntity>> {
-  let mut keys = if client.is_admin_user() {
+  let mut keys = if access.holds(Capability::EncryptionKeyRead) {
     encryption_key_entities(records).await?
   } else {
     let mut keys = records
@@ -79,7 +91,7 @@ async fn served_keys(
     set_self_loading(&mut keys).await?;
     keys
   };
-  redact_for_client(client, &mut keys);
+  redact_unread(access, &mut keys);
   Ok(keys)
 }
 
@@ -91,30 +103,38 @@ impl Resolve<ReadArgs> for GetEncryptionKey {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.users_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::EncryptionKeyList)?;
     let key =
       query::encryption_key::get_encryption_key(&self.id.0).await?;
-    // Archived keys are the archive's: admins only.
-    hide_archived(
-      client,
-      key.archived.is_some(),
-      "No encryption key found with given ID",
-    )?;
-    served_keys(client, vec![key])
+    let key = served_keys(&access, vec![key])
       .await?
       .pop()
       .context("No encryption key found with given ID")
-      .status_code(StatusCode::NOT_FOUND)
+      .status_code(StatusCode::NOT_FOUND)?;
+    // Archived keys are the archive's: `encryption_key:read` only.
+    served_record(
+      &access,
+      key,
+      "No encryption key found with given ID",
+    )
   }
 }
 
 //
 
+/// What the key holds, each list narrowed to what the client's own
+/// listings show it: `encryption_key:read` tells where the key's
+/// data rests, never names or configuration outside the client's
+/// scopes. `in_use` and `stored_bytes` count everything, as the
+/// archive and a cipher change act on everything.
 impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
   async fn resolve(
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = crate::permission::Access::of(client).await?;
+    access.ensure(Capability::EncryptionKeyRead, &self.id)?;
     // Ensure 404 on a bad id rather than empty usage.
     query::encryption_key::get_encryption_key(&self.id.0).await?;
     let (
@@ -150,9 +170,10 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       query::supporter_key::supporter_key_by_encryption_key(&self.id),
       query::conversion::stored_bytes(&self.id),
     )?;
-    // The configuration is the super admins' (ListLoginProviders is
-    // theirs); an admin sees where the secret rests, nothing else.
-    let login_providers = if client.as_user()?.super_admin {
+    // The configuration is the admins' (ListLoginProviders is
+    // theirs); `encryption_key:read` alone sees where the secret
+    // rests, nothing else.
+    let login_providers = if client.is_admin_user() {
       login_providers
     } else {
       login_providers
@@ -163,23 +184,85 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
         })
         .collect()
     };
-    // Admin only: every filesystem is writable to the caller, and
-    // every environment readable and writable (the per client
-    // flags every serving read fills, see FilesystemRecord::write
-    // and EnvironmentRecord::read / write).
-    let filesystems = filesystems
+    let mut filesystems = filesystems
       .into_iter()
-      .map(|mut filesystem| {
-        filesystem.write = true;
-        filesystem
+      .filter(|filesystem| {
+        access.allows(Capability::FilesystemList, &filesystem.id)
+      })
+      .collect::<Vec<_>>();
+    let mut environments = environments
+      .into_iter()
+      .filter(|environment| {
+        access.allows(Capability::EnvironmentList, &environment.id)
+      })
+      .collect::<Vec<_>>();
+    // The per-client capabilities every serving read fills (see
+    // FilesystemRecord::capabilities and
+    // EnvironmentRecord::capabilities).
+    access.mark_filesystems(&mut filesystems);
+    access.mark_environments(&mut environments);
+    // The nodes the client lists: on a filesystem held whole, or
+    // covered by a path entry (their paths looked up for those).
+    let files = access.file_scope(Capability::FileList);
+    let partial = nodes
+      .iter()
+      .filter(|node| !files.whole(&node.filesystem))
+      .map(|node| crate::db::sql::id_uuid(&node.id))
+      .collect::<mogh_error::Result<Vec<_>>>()?;
+    let paths = query::node::node_paths(&partial).await?;
+    let nodes = nodes
+      .into_iter()
+      .filter(|node| {
+        files.whole(&node.filesystem)
+          || crate::db::sql::id_uuid(&node.id).is_ok_and(|id| {
+            paths.get(&id).is_some_and(|path| {
+              files.covers(&node.filesystem, path)
+            })
+          })
       })
       .collect();
-    let environments = environments
+    let secrets = secrets
       .into_iter()
-      .map(|mut environment| {
-        environment.read = true;
-        environment.write = true;
-        environment
+      .filter(|secret| {
+        access.allows(Capability::SecretList, &secret.environment)
+      })
+      .collect();
+    let containers = query::checkpoint::checkpoint_containers(
+      &checkpoints
+        .iter()
+        .map(|checkpoint| checkpoint.id.clone())
+        .collect::<Vec<_>>(),
+    )
+    .await?;
+    let checkpoints = checkpoints
+      .into_iter()
+      .filter(|checkpoint| {
+        use query::checkpoint::CheckpointContainer::*;
+        match containers.get(&checkpoint.id.0) {
+          Some(Filesystem(filesystem)) => {
+            access.allows(Capability::FileList, filesystem)
+          }
+          Some(Environment(environment)) => {
+            access.allows(Capability::SecretList, environment)
+          }
+          None => false,
+        }
+      })
+      .collect();
+    let mut providers = providers
+      .into_iter()
+      .filter(|provider| {
+        access.allows(Capability::ProviderList, &provider.id)
+      })
+      .collect::<Vec<_>>();
+    super::redact_unread(&access, &mut providers);
+    // The users `user:read` shows: an admin's to an admin alone.
+    let users = users
+      .into_iter()
+      .filter(|user| {
+        matches!(access, crate::permission::Access::Admin)
+          || (!user.admin
+            && access.reaches(Capability::UserRead, &user.groups))
       })
       .collect();
     Ok(GetEncryptionKeyUsageResponse {
@@ -217,14 +300,14 @@ async fn kms_key(
   client: &crate::auth::middleware::Client,
   reference: &str,
 ) -> mogh_error::Result<(EncryptionKeyRecord, LoadedKey)> {
-  let access = crate::permission::client_kms_access(client).await?;
+  let access = crate::permission::Access::of(client).await?;
   let key =
     crate::permission::usable_kms_key(&access, reference).await?;
   if !key.kms {
     return Err(
       anyhow!(
         "Encryption key '{}' does not serve the WrapKey / \
-        UnwrapKey api (a super admin sets the kms flag with \
+        UnwrapKey api (an admin sets the kms flag with \
         UpdateEncryptionKey)",
         key.name
       )

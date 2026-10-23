@@ -258,6 +258,7 @@ pub async fn probe_provider(
         crate::db::sql::Page::ALL,
         Default::default(),
         Some(&provider.id),
+        None,
       )
       .await?
       .into_iter()

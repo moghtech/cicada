@@ -23,9 +23,10 @@ export interface TrustedIssuerRuleSelectorProps {
 }
 
 /** Pick the trusted issuer rule an onboarding key is bound to, from
- * the rules of every issuer in force (`ListTrustedIssuerRules`, admin
- * level: ids and names only). A rule another key is bound to cannot
- * be picked, one disabled can (it takes no token meanwhile). */
+ * the rules of every issuer in force (`ListTrustedIssuerRules`: ids
+ * and names only). A rule another key is bound to cannot be picked,
+ * one disabled can (it takes no token meanwhile). The other key is
+ * named where the client sees it. */
 export default function TrustedIssuerRuleSelector({
   value,
   onChange,
@@ -50,14 +51,22 @@ export default function TrustedIssuerRuleSelector({
   const ruleOptions = (rules ?? [])
     .filter((rule) => rule.issuer_id === value.issuer_id)
     .map((rule) => {
-      const taken =
-        !!rule.onboarding_key_id && rule.onboarding_key_id !== onboardingKeyId;
+      // A rule binds one key at most: a bound rule is taken, unless
+      // the key edited is the one bound. A key out of the client's
+      // sight comes without its id: never the key edited.
+      const own =
+        !!onboardingKeyId && rule.onboarding_key_id === onboardingKeyId;
+      const taken = !!rule.bound && !own;
       return {
         value: rule.rule_id,
         label:
           `${rule.rule_name} (${rule.rule_id})` +
           (rule.rule_enabled ? "" : " · disabled") +
-          (taken ? ` · bound to ${rule.onboarding_key_name}` : ""),
+          (taken
+            ? rule.onboarding_key_name
+              ? ` · bound to ${rule.onboarding_key_name}`
+              : " · bound"
+            : ""),
         disabled: taken,
       };
     });

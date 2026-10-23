@@ -151,8 +151,8 @@ pub struct PeripheryConfig {
   /// `onboarding_token`, not both.
   pub onboarding_token: Option<String>,
 
-  /// A single-use recovery key an admin created for this device
-  /// (device page, Recovery keys), for when the device's own key
+  /// A single-use recovery key created for this device (device
+  /// page, Recovery keys), for when the device's own key
   /// no longer authenticates: expired, lost with its volume, or
   /// replaced. On a refused key, Periphery generates a new key
   /// pair, and the recovery key replaces the device's public keys
@@ -170,8 +170,8 @@ pub struct PeripheryConfig {
   /// The source ip whitelist to onboard the device with: CIDR
   /// ranges (`10.0.0.0/8`) or bare ips Core accepts this device's
   /// requests from. Only used during onboarding, and only when set:
-  /// empty inherits the onboarding key's whitelist. Admins change
-  /// it on Core afterwards.
+  /// empty inherits the onboarding key's whitelist. It is changed
+  /// on Core afterwards (`device:update`).
   #[serde(default)]
   pub device_cidr_whitelist: Vec<String>,
 
@@ -187,9 +187,9 @@ pub struct PeripheryConfig {
   /// periphery with `auto_shutdown` still rotates) and hourly
   /// after. Only for a
   /// `file:` `private_key` (or `CICADA_PRIVATE_KEY_FILE`) in a
-  /// writable directory. An
-  /// admin can also trigger a rotation from the device page while
-  /// the device is connected.
+  /// writable directory. A user holding `device:command` can also
+  /// trigger a rotation from the device page while the device is
+  /// connected.
   ///
   /// Supports `90` (seconds), `30s`, `5m`, `12h`, `30d` syntax,
   /// at least 60s.

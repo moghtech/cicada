@@ -105,7 +105,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"from a git repository, or from a filesystem on another Cicada Core, instead of managing nodes " +
 			"by hand.\n\n~> Destroying a filesystem archives it " +
 			"(restorable in the Cicada UI); purging it from the Archive page (or deleting it again through " +
-			"the API), which takes an admin, permanently deletes it and every node on it.",
+			"the API), which takes `filesystem:purge`, permanently deletes it and every node on it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The filesystem id (`fs_...`).",
@@ -114,9 +114,11 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			},
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the filesystem. Must be unique. At most 255 bytes. Devices mount " +
-					"the filesystem by name, so renaming it moves the mount on every device and takes an admin key " +
-					"(`403` otherwise). A rename also changes which group reads the filesystem without a policy " +
-					"(the group named like it).",
+					"the filesystem by name, so renaming it moves the mount on every device. A rename takes " +
+					"`filesystem:rename`; an update sends only the changed attributes, so a rename alone needs no " +
+					"`filesystem:update`. A rename also changes which group reads the filesystem without a " +
+					"policy (the group named like it), so it takes `file:read` on the filesystem too while " +
+					"implied group access is on (`403` otherwise).",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), filesystemNameRules},
 			},
@@ -310,11 +312,18 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
-	body := map[string]any{
-		"id":            state.Id.ValueString(),
-		"name":          plan.Name.ValueString(),
-		"checkpointing": optString(plan.Checkpointing),
-		"interpolation": optString(plan.Interpolation),
+	// A field only goes out when it changes: a rename alone takes
+	// `filesystem:rename`, and an unchanged setting sent with it would
+	// take `filesystem:update` too.
+	body := map[string]any{"id": state.Id.ValueString()}
+	if !plan.Name.Equal(state.Name) {
+		body["name"] = plan.Name.ValueString()
+	}
+	if !plan.Checkpointing.Equal(state.Checkpointing) {
+		body["checkpointing"] = optString(plan.Checkpointing)
+	}
+	if !plan.Interpolation.Equal(state.Interpolation) {
+		body["interpolation"] = optString(plan.Interpolation)
 	}
 	// Only send the encryption key when it changed, or to finish a
 	// rotation which failed part way (state counts what it left
@@ -329,8 +338,8 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 	// Only send source fields that changed: the server merges them
 	// onto the current source, and (re)setting one verifies the
-	// repository against the remote and requires admin, which an
-	// unrelated update should not.
+	// repository against the remote and takes `filesystem:source`,
+	// which an unrelated update should not.
 	if plan.ProviderId.IsNull() && !state.ProviderId.IsNull() {
 		body["clear_source"] = true
 	} else if !plan.ProviderId.IsNull() {

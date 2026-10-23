@@ -1,0 +1,667 @@
+[
+  {
+    "capability": "secret:list",
+    "area": "secret",
+    "scope_kind": "environment",
+    "control_plane": false,
+    "description": "See secrets and their checkpoints: names and metadata, without values."
+  },
+  {
+    "capability": "secret:read",
+    "area": "secret",
+    "scope_kind": "environment",
+    "control_plane": false,
+    "description": "Read secret values, env files, fingerprints and secret checkpoints, and interpolate the secrets into responses."
+  },
+  {
+    "capability": "secret:create",
+    "area": "secret",
+    "scope_kind": "environment",
+    "control_plane": false,
+    "description": "Create secrets."
+  },
+  {
+    "capability": "secret:update",
+    "area": "secret",
+    "scope_kind": "environment",
+    "control_plane": false,
+    "description": "Update secret values and descriptions, re-apply a secret checkpoint, and rotate a secret's envelope key."
+  },
+  {
+    "capability": "secret:rename",
+    "area": "secret",
+    "scope_kind": "environment",
+    "control_plane": false,
+    "description": "Rename secrets. A secret's name is how env files, interpolation and the Vault API find it."
+  },
+  {
+    "capability": "secret:move",
+    "area": "secret",
+    "scope_kind": "environment",
+    "control_plane": false,
+    "description": "Move secrets out to another environment. The new environment takes `secret:create`, and the old one `secret:read` as well."
+  },
+  {
+    "capability": "secret:delete",
+    "area": "secret",
+    "scope_kind": "environment",
+    "control_plane": false,
+    "description": "Archive secrets. The Vault API's delete."
+  },
+  {
+    "capability": "secret:restore",
+    "area": "secret",
+    "scope_kind": "environment",
+    "control_plane": false,
+    "description": "Restore archived secrets. The Vault API's undelete."
+  },
+  {
+    "capability": "secret:purge",
+    "area": "secret",
+    "scope_kind": "environment",
+    "control_plane": false,
+    "description": "Delete archived secrets for good. The Vault API's destroy."
+  },
+  {
+    "capability": "file:list",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "control_plane": false,
+    "description": "See files, folders and their checkpoints: names and metadata, without contents."
+  },
+  {
+    "capability": "file:read",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "control_plane": false,
+    "description": "Read file contents, file checkpoints and GetFilesystemFiles."
+  },
+  {
+    "capability": "file:create",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "control_plane": false,
+    "description": "Create files and folders, and copy nodes (a copy also takes `file:read` on its source). A move or a rename takes it on the path the node lands at."
+  },
+  {
+    "capability": "file:update",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "control_plane": false,
+    "description": "Update file contents, modes and checkpointing and interpolation settings, re-apply a file checkpoint, and rotate a file's envelope key."
+  },
+  {
+    "capability": "file:rename",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "control_plane": false,
+    "description": "Rename files and folders. A path is how mounts, interpolation and policies find a file: a rename lands the node, and everything below it, at a new path, so it also takes `file:read` on all of them and `file:create` covering that path."
+  },
+  {
+    "capability": "file:move",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "control_plane": false,
+    "description": "Move files and folders to another folder or filesystem. A move hands the node, and everything below it, to the destination's readers: it also takes `file:read` on all of them and `file:create` covering the destination."
+  },
+  {
+    "capability": "file:delete",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "control_plane": false,
+    "description": "Archive files and folders (a folder with everything below it). Moving a folder's children elsewhere first is a move of each."
+  },
+  {
+    "capability": "file:restore",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "control_plane": false,
+    "description": "Restore archived files and folders."
+  },
+  {
+    "capability": "file:purge",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "control_plane": false,
+    "description": "Delete archived files and folders for good."
+  },
+  {
+    "capability": "environment:list",
+    "area": "environment",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "See environments: their paths, parents, descriptions and keys."
+  },
+  {
+    "capability": "environment:create",
+    "area": "environment",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "Create environments."
+  },
+  {
+    "capability": "environment:update",
+    "area": "environment",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "Update an environment's description and key."
+  },
+  {
+    "capability": "environment:rename",
+    "area": "environment",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "Rename environments. A path is how mounts, the loader, interpolation and the Vault API find an environment, so a rename needs it on every environment whose path changes, descendants included."
+  },
+  {
+    "capability": "environment:move",
+    "area": "environment",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "Move environments under another parent, or to the root. A move takes it and `secret:read` on every environment whose path changes, descendants included. The new parent takes `environment:attach` and `secret:read`."
+  },
+  {
+    "capability": "environment:attach",
+    "area": "environment",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "Nest environments under this one: create a child under it, or move one under it. A child serves its parent's secrets, so a move also needs `secret:read` on it, and a create does while implied access is on."
+  },
+  {
+    "capability": "environment:delete",
+    "area": "environment",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "Archive environments."
+  },
+  {
+    "capability": "environment:restore",
+    "area": "environment",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "Restore archived environments."
+  },
+  {
+    "capability": "environment:purge",
+    "area": "environment",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "Delete archived environments for good."
+  },
+  {
+    "capability": "mapping:list",
+    "area": "mapping",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "See secret mappings."
+  },
+  {
+    "capability": "mapping:create",
+    "area": "mapping",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "Create secret mappings."
+  },
+  {
+    "capability": "mapping:update",
+    "area": "mapping",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "Update and test secret mappings."
+  },
+  {
+    "capability": "mapping:move",
+    "area": "mapping",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "Move secret mappings out to another environment. The new one takes `mapping:create`, and the provider `provider:attach`."
+  },
+  {
+    "capability": "mapping:delete",
+    "area": "mapping",
+    "scope_kind": "environment",
+    "control_plane": true,
+    "description": "Delete secret mappings."
+  },
+  {
+    "capability": "filesystem:list",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "control_plane": true,
+    "description": "See filesystems: their names, sources, settings and keys."
+  },
+  {
+    "capability": "filesystem:create",
+    "area": "filesystem",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "Create filesystems."
+  },
+  {
+    "capability": "filesystem:update",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "control_plane": true,
+    "description": "Update a filesystem's default checkpointing and interpolation, and its key."
+  },
+  {
+    "capability": "filesystem:rename",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "control_plane": true,
+    "description": "Rename filesystems. A name is how devices mount a filesystem."
+  },
+  {
+    "capability": "filesystem:source",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "control_plane": true,
+    "description": "Set, change or clear an existing filesystem's Git or Cicada source, and refresh it. A new filesystem takes its first source with `filesystem:create` and `provider:attach`."
+  },
+  {
+    "capability": "filesystem:delete",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "control_plane": true,
+    "description": "Archive filesystems."
+  },
+  {
+    "capability": "filesystem:restore",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "control_plane": true,
+    "description": "Restore archived filesystems."
+  },
+  {
+    "capability": "filesystem:purge",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "control_plane": true,
+    "description": "Delete archived filesystems for good."
+  },
+  {
+    "capability": "checkpoint:update",
+    "area": "checkpoint",
+    "scope_kind": "container",
+    "control_plane": true,
+    "description": "Rename checkpoints, change their descriptions, move them to another key and rotate their envelope keys. Seeing and reading checkpoints follows their file or secret."
+  },
+  {
+    "capability": "checkpoint:delete",
+    "area": "checkpoint",
+    "scope_kind": "container",
+    "control_plane": true,
+    "description": "Delete checkpoints for good."
+  },
+  {
+    "capability": "encryption_key:list",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "See encryption keys: names and status."
+  },
+  {
+    "capability": "encryption_key:read",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "Read full encryption key records and their usage."
+  },
+  {
+    "capability": "encryption_key:create",
+    "area": "encryption_key",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "Create encryption keys."
+  },
+  {
+    "capability": "encryption_key:update",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "Update a key's default flag, cipher and relative Disk path."
+  },
+  {
+    "capability": "encryption_key:rename",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "Rename encryption keys. Another Cicada may address a key by its name through WrapKey / UnwrapKey."
+  },
+  {
+    "capability": "encryption_key:initialize",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "Load the key material."
+  },
+  {
+    "capability": "encryption_key:uninitialize",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "Unload the key material."
+  },
+  {
+    "capability": "encryption_key:rotate",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "Rotate everything under the key onto another key, which needs `encryption_key:attach` as well."
+  },
+  {
+    "capability": "encryption_key:attach",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "Reference the key from anything else: an environment, a filesystem, a checkpoint, a provider credential or a rotation."
+  },
+  {
+    "capability": "encryption_key:custody",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "Take custody of the key: move it to another provider, and change the connection of the provider it lives on."
+  },
+  {
+    "capability": "encryption_key:wrap",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": false,
+    "description": "Use the key through WrapKey / UnwrapKey, while it holds the `kms` flag."
+  },
+  {
+    "capability": "encryption_key:delete",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "Archive encryption keys."
+  },
+  {
+    "capability": "encryption_key:restore",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "Restore archived encryption keys."
+  },
+  {
+    "capability": "encryption_key:purge",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "control_plane": true,
+    "description": "Delete archived encryption keys for good."
+  },
+  {
+    "capability": "provider:list",
+    "area": "provider",
+    "scope_kind": "provider",
+    "control_plane": true,
+    "description": "See providers: names and kinds, the connection redacted."
+  },
+  {
+    "capability": "provider:read",
+    "area": "provider",
+    "scope_kind": "provider",
+    "control_plane": true,
+    "description": "Read full provider records, connection config included."
+  },
+  {
+    "capability": "provider:create",
+    "area": "provider",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "Create providers."
+  },
+  {
+    "capability": "provider:update",
+    "area": "provider",
+    "scope_kind": "provider",
+    "control_plane": true,
+    "description": "Update a provider's name, cache and poll interval, test and refresh it, and move or rotate its credential's key."
+  },
+  {
+    "capability": "provider:connect",
+    "area": "provider",
+    "scope_kind": "provider",
+    "control_plane": true,
+    "description": "Change a provider's connection: its endpoints, credential, certificate, Vault namespace and mounts, role, federation and project. On a provider keys live on, this also needs `encryption_key:custody` on each of them."
+  },
+  {
+    "capability": "provider:attach",
+    "area": "provider",
+    "scope_kind": "provider",
+    "control_plane": true,
+    "description": "Reference the provider from a secret mapping, a filesystem source or an External encryption key living on it. Changing what a mapping fetches or where it serves it takes it again, and so does testing a mapping."
+  },
+  {
+    "capability": "provider:delete",
+    "area": "provider",
+    "scope_kind": "provider",
+    "control_plane": true,
+    "description": "Archive providers."
+  },
+  {
+    "capability": "provider:restore",
+    "area": "provider",
+    "scope_kind": "provider",
+    "control_plane": true,
+    "description": "Restore archived providers."
+  },
+  {
+    "capability": "provider:purge",
+    "area": "provider",
+    "scope_kind": "provider",
+    "control_plane": true,
+    "description": "Delete archived providers for good."
+  },
+  {
+    "capability": "device:read",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "See devices and their recovery keys."
+  },
+  {
+    "capability": "device:create",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Create devices."
+  },
+  {
+    "capability": "device:update",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Update a device's name, enabled state, groups, whitelist, key max age and delete after disconnect."
+  },
+  {
+    "capability": "device:credential",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Set a device's public keys, and create and delete its recovery keys."
+  },
+  {
+    "capability": "device:command",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Send devices commands (ForceSync, RotateKey)."
+  },
+  {
+    "capability": "device:delete",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Delete devices."
+  },
+  {
+    "capability": "onboarding_key:read",
+    "area": "onboarding_key",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "See onboarding keys and the trusted issuer rules they bind to."
+  },
+  {
+    "capability": "onboarding_key:create",
+    "area": "onboarding_key",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Create onboarding keys."
+  },
+  {
+    "capability": "onboarding_key:update",
+    "area": "onboarding_key",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Update onboarding keys."
+  },
+  {
+    "capability": "onboarding_key:delete",
+    "area": "onboarding_key",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Delete onboarding keys."
+  },
+  {
+    "capability": "user:list",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "See other users' names and avatars."
+  },
+  {
+    "capability": "user:read",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Read the full records of the users without admin."
+  },
+  {
+    "capability": "user:create",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Create users without admin, their password included."
+  },
+  {
+    "capability": "user:update",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Update a user's username, enabled state, groups and whitelist."
+  },
+  {
+    "capability": "user:session",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "End another user's sessions."
+  },
+  {
+    "capability": "user:credential",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Manage another user's API keys and signing keys."
+  },
+  {
+    "capability": "user:delete",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Delete users."
+  },
+  {
+    "capability": "policy:read",
+    "area": "policy",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "See policies and the groups they name."
+  },
+  {
+    "capability": "policy:create",
+    "area": "policy",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Create policies for the managed groups, granting no more than the caller holds."
+  },
+  {
+    "capability": "policy:update",
+    "area": "policy",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Update the policies of the managed groups, granting no more than the caller holds."
+  },
+  {
+    "capability": "policy:delete",
+    "area": "policy",
+    "scope_kind": "managed_group",
+    "control_plane": true,
+    "description": "Delete the policies of the managed groups."
+  },
+  {
+    "capability": "role:read",
+    "area": "role",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "See roles and the capabilities they hold."
+  },
+  {
+    "capability": "role:create",
+    "area": "role",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "Create custom roles."
+  },
+  {
+    "capability": "role:update",
+    "area": "role",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "Update roles, built-in ones included, and reset a built-in role to its definition. The change needs `policy:update` reaching every policy granting the role, and must add nothing the caller lacks to them."
+  },
+  {
+    "capability": "role:delete",
+    "area": "role",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "Delete custom roles."
+  },
+  {
+    "capability": "log:read",
+    "area": "log",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "Read the audit log and the activity it charts."
+  },
+  {
+    "capability": "search:read",
+    "area": "search",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "Search, within what the other capabilities show."
+  },
+  {
+    "capability": "count:read",
+    "area": "count",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "Count entities for the dashboard, within what the other capabilities show."
+  },
+  {
+    "capability": "health:read",
+    "area": "health",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "See what needs attention on the dashboard, within what the other capabilities show."
+  },
+  {
+    "capability": "archive:list",
+    "area": "archive",
+    "scope_kind": "global",
+    "control_plane": true,
+    "description": "See the archive overview, within what the other capabilities show."
+  }
+]

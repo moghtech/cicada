@@ -97,7 +97,7 @@ export interface DeviceRecord {
 	 * The device public keys. A request signed by any of them
 	 * authenticates as this device. More than one exists while a
 	 * key rotation is in flight (the periphery registers its new
-	 * key before retiring the old one), or when an admin staged a
+	 * key before retiring the old one), or when a user staged a
 	 * replacement key.
 	 */
 	public_keys: DevicePublicKey[];
@@ -118,7 +118,7 @@ export interface DeviceRecord {
 	 * longest reconnect gap), counted from its last sign of life
 	 * (see `last_seen_at`, its creation before any) or Core's own
 	 * start, whichever is later. A disabled device is kept whatever
-	 * its window: an admin's hold. For the pods of a cluster,
+	 * its window: disabling it holds it. For the pods of a cluster,
 	 * onboarded with a new key each: nothing comes back for one. 0:
 	 * kept however long it is gone. A device onboarding with an
 	 * onboarding key gets the key's
@@ -250,7 +250,11 @@ export interface CheckpointEntity {
 	 * the encryption key is not initialized.
 	 */
 	encryption_key: EncryptionKeyId;
-	/** Data associated with the checkpoint. */
+	/**
+	 * Data associated with the checkpoint. A write answers without
+	 * it (null) to a client lacking `file:read` / `secret:read` on
+	 * the target's filesystem / environment.
+	 */
 	data?: string;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
@@ -351,8 +355,8 @@ export interface EncryptionKeyEntity {
 	kind: EncryptionKeyKind;
 	/**
 	 * For Disk keys:
-	 * Path to the key file on the Core host's local disk. Only a
-	 * super admin sets it.
+	 * Path to the key file on the Core host's local disk: relative
+	 * to the `key_directory`, or absolute, which only an admin sets.
 	 */
 	path?: string;
 	/**
@@ -398,11 +402,12 @@ export interface EncryptionKeyEntity {
 	 * Whether this key serves the [WrapKey](crate::api::read::WrapKey)
 	 * / [UnwrapKey](crate::api::read::UnwrapKey) api: other Cicada
 	 * Cores (Cicada providers) wrap their master keys under it,
-	 * this Core acting as their KMS. Any enabled user may call the
-	 * api naming a flagged key (each call is audited); only a super
-	 * admin sets or unsets the flag. Any number of keys may hold
-	 * it, and it survives the archive (wrap / unwrap refuse an
-	 * archived key, and resume on restore).
+	 * this Core acting as their KMS. A user holding
+	 * `encryption_key:wrap` on a flagged key may call the api naming
+	 * it (each call is audited); only an admin sets or unsets the
+	 * flag. Any number of keys may hold it, and it survives the
+	 * archive (wrap / unwrap refuse an archived key, and resume on
+	 * restore).
 	 */
 	kms?: boolean;
 	/**
@@ -430,7 +435,7 @@ export interface EncryptionKeyEntity {
 	 * Whether the key loads by itself after a Core restart: false
 	 * for a Memory key, and for an External key whose provider
 	 * chain ends at a Memory key (or runs through an archived
-	 * one), which all wait for an admin to initialize them. The
+	 * one), which all wait for an InitializeEncryptionKey. The
 	 * app key fallback only picks keys which do.
 	 */
 	self_loading?: boolean;
@@ -451,6 +456,343 @@ export interface EncryptionKeyEntity {
 export type BatchDeleteEncryptionKeysResponse = EncryptionKeyEntity[];
 
 export type EnvironmentId = string;
+
+/**
+ * What a policy grants: one action on one kind of entity, named
+ * `area:verb`. The area is the entity, singular and in snake_case.
+ * The containers (`environment`, `filesystem`) are areas apart
+ * from their contents (`secret`, `file`). The standard verbs are
+ * `read`, `create`, `update` and `delete`. The entities archived
+ * on delete also have `restore` and `purge`: `delete` archives,
+ * `purge` removes for good.
+ * 
+ * Each capability applies to the policy scope of its
+ * [Capability::scope_kind]. `list` shows an entity's name and
+ * status. `read` shows more: the full record, or the values of
+ * secrets and files. Holding any capability on an entity implies
+ * its `list`, and its container's ([Capability::implied_lists]).
+ * Otherwise capabilities are independent: an update does not imply
+ * a read.
+ * 
+ * The admin-only powers are no capability: no policy or role grants
+ * them. Each variant's doc comment is its catalog description
+ * ([Capability::description]).
+ */
+export enum Capability {
+	/**
+	 * See secrets and their checkpoints: names and metadata,
+	 * without values.
+	 */
+	SecretList = "secret:list",
+	/**
+	 * Read secret values, env files, fingerprints and secret
+	 * checkpoints, and interpolate the secrets into responses.
+	 */
+	SecretRead = "secret:read",
+	/** Create secrets. */
+	SecretCreate = "secret:create",
+	/**
+	 * Update secret values and descriptions, re-apply a secret
+	 * checkpoint, and rotate a secret's envelope key.
+	 */
+	SecretUpdate = "secret:update",
+	/**
+	 * Rename secrets. A secret's name is how env files,
+	 * interpolation and the Vault API find it.
+	 */
+	SecretRename = "secret:rename",
+	/**
+	 * Move secrets out to another environment. The new environment
+	 * takes `secret:create`, and the old one `secret:read` as well.
+	 */
+	SecretMove = "secret:move",
+	/** Archive secrets. The Vault API's delete. */
+	SecretDelete = "secret:delete",
+	/** Restore archived secrets. The Vault API's undelete. */
+	SecretRestore = "secret:restore",
+	/** Delete archived secrets for good. The Vault API's destroy. */
+	SecretPurge = "secret:purge",
+	/**
+	 * See files, folders and their checkpoints: names and
+	 * metadata, without contents.
+	 */
+	FileList = "file:list",
+	/** Read file contents, file checkpoints and GetFilesystemFiles. */
+	FileRead = "file:read",
+	/**
+	 * Create files and folders, and copy nodes (a copy also takes
+	 * `file:read` on its source). A move or a rename takes it on
+	 * the path the node lands at.
+	 */
+	FileCreate = "file:create",
+	/**
+	 * Update file contents, modes and checkpointing and
+	 * interpolation settings, re-apply a file checkpoint, and rotate
+	 * a file's envelope key.
+	 */
+	FileUpdate = "file:update",
+	/**
+	 * Rename files and folders. A path is how mounts, interpolation
+	 * and policies find a file: a rename lands the node, and
+	 * everything below it, at a new path, so it also takes
+	 * `file:read` on all of them and `file:create` covering that
+	 * path.
+	 */
+	FileRename = "file:rename",
+	/**
+	 * Move files and folders to another folder or filesystem. A
+	 * move hands the node, and everything below it, to the
+	 * destination's readers: it also takes `file:read` on all of
+	 * them and `file:create` covering the destination.
+	 */
+	FileMove = "file:move",
+	/**
+	 * Archive files and folders (a folder with everything below it).
+	 * Moving a folder's children elsewhere first is a move of each.
+	 */
+	FileDelete = "file:delete",
+	/** Restore archived files and folders. */
+	FileRestore = "file:restore",
+	/** Delete archived files and folders for good. */
+	FilePurge = "file:purge",
+	/** See environments: their paths, parents, descriptions and keys. */
+	EnvironmentList = "environment:list",
+	/** Create environments. */
+	EnvironmentCreate = "environment:create",
+	/** Update an environment's description and key. */
+	EnvironmentUpdate = "environment:update",
+	/**
+	 * Rename environments. A path is how mounts, the loader,
+	 * interpolation and the Vault API find an environment, so a
+	 * rename needs it on every environment whose path changes,
+	 * descendants included.
+	 */
+	EnvironmentRename = "environment:rename",
+	/**
+	 * Move environments under another parent, or to the root. A move
+	 * takes it and `secret:read` on every environment whose path
+	 * changes, descendants included. The new parent takes
+	 * `environment:attach` and `secret:read`.
+	 */
+	EnvironmentMove = "environment:move",
+	/**
+	 * Nest environments under this one: create a child under it, or
+	 * move one under it. A child serves its parent's secrets, so a
+	 * move also needs `secret:read` on it, and a create does while
+	 * implied access is on.
+	 */
+	EnvironmentAttach = "environment:attach",
+	/** Archive environments. */
+	EnvironmentDelete = "environment:delete",
+	/** Restore archived environments. */
+	EnvironmentRestore = "environment:restore",
+	/** Delete archived environments for good. */
+	EnvironmentPurge = "environment:purge",
+	/** See secret mappings. */
+	MappingList = "mapping:list",
+	/** Create secret mappings. */
+	MappingCreate = "mapping:create",
+	/** Update and test secret mappings. */
+	MappingUpdate = "mapping:update",
+	/**
+	 * Move secret mappings out to another environment. The new one
+	 * takes `mapping:create`, and the provider `provider:attach`.
+	 */
+	MappingMove = "mapping:move",
+	/** Delete secret mappings. */
+	MappingDelete = "mapping:delete",
+	/** See filesystems: their names, sources, settings and keys. */
+	FilesystemList = "filesystem:list",
+	/** Create filesystems. */
+	FilesystemCreate = "filesystem:create",
+	/**
+	 * Update a filesystem's default checkpointing and
+	 * interpolation, and its key.
+	 */
+	FilesystemUpdate = "filesystem:update",
+	/** Rename filesystems. A name is how devices mount a filesystem. */
+	FilesystemRename = "filesystem:rename",
+	/**
+	 * Set, change or clear an existing filesystem's Git or Cicada
+	 * source, and refresh it. A new filesystem takes its first
+	 * source with `filesystem:create` and `provider:attach`.
+	 */
+	FilesystemSource = "filesystem:source",
+	/** Archive filesystems. */
+	FilesystemDelete = "filesystem:delete",
+	/** Restore archived filesystems. */
+	FilesystemRestore = "filesystem:restore",
+	/** Delete archived filesystems for good. */
+	FilesystemPurge = "filesystem:purge",
+	/**
+	 * Rename checkpoints, change their descriptions, move them to
+	 * another key and rotate their envelope keys. Seeing and reading
+	 * checkpoints follows their file or secret.
+	 */
+	CheckpointUpdate = "checkpoint:update",
+	/** Delete checkpoints for good. */
+	CheckpointDelete = "checkpoint:delete",
+	/** See encryption keys: names and status. */
+	EncryptionKeyList = "encryption_key:list",
+	/** Read full encryption key records and their usage. */
+	EncryptionKeyRead = "encryption_key:read",
+	/** Create encryption keys. */
+	EncryptionKeyCreate = "encryption_key:create",
+	/** Update a key's default flag, cipher and relative Disk path. */
+	EncryptionKeyUpdate = "encryption_key:update",
+	/**
+	 * Rename encryption keys. Another Cicada may address a key by
+	 * its name through WrapKey / UnwrapKey.
+	 */
+	EncryptionKeyRename = "encryption_key:rename",
+	/** Load the key material. */
+	EncryptionKeyInitialize = "encryption_key:initialize",
+	/** Unload the key material. */
+	EncryptionKeyUninitialize = "encryption_key:uninitialize",
+	/**
+	 * Rotate everything under the key onto another key, which needs
+	 * `encryption_key:attach` as well.
+	 */
+	EncryptionKeyRotate = "encryption_key:rotate",
+	/**
+	 * Reference the key from anything else: an environment, a
+	 * filesystem, a checkpoint, a provider credential or a rotation.
+	 */
+	EncryptionKeyAttach = "encryption_key:attach",
+	/**
+	 * Take custody of the key: move it to another provider, and
+	 * change the connection of the provider it lives on.
+	 */
+	EncryptionKeyCustody = "encryption_key:custody",
+	/**
+	 * Use the key through WrapKey / UnwrapKey, while it holds the
+	 * `kms` flag.
+	 */
+	EncryptionKeyWrap = "encryption_key:wrap",
+	/** Archive encryption keys. */
+	EncryptionKeyDelete = "encryption_key:delete",
+	/** Restore archived encryption keys. */
+	EncryptionKeyRestore = "encryption_key:restore",
+	/** Delete archived encryption keys for good. */
+	EncryptionKeyPurge = "encryption_key:purge",
+	/** See providers: names and kinds, the connection redacted. */
+	ProviderList = "provider:list",
+	/** Read full provider records, connection config included. */
+	ProviderRead = "provider:read",
+	/** Create providers. */
+	ProviderCreate = "provider:create",
+	/**
+	 * Update a provider's name, cache and poll interval, test and
+	 * refresh it, and move or rotate its credential's key.
+	 */
+	ProviderUpdate = "provider:update",
+	/**
+	 * Change a provider's connection: its endpoints, credential,
+	 * certificate, Vault namespace and mounts, role, federation and
+	 * project. On a provider keys live on, this also needs
+	 * `encryption_key:custody` on each of them.
+	 */
+	ProviderConnect = "provider:connect",
+	/**
+	 * Reference the provider from a secret mapping, a filesystem
+	 * source or an External encryption key living on it. Changing
+	 * what a mapping fetches or where it serves it takes it again,
+	 * and so does testing a mapping.
+	 */
+	ProviderAttach = "provider:attach",
+	/** Archive providers. */
+	ProviderDelete = "provider:delete",
+	/** Restore archived providers. */
+	ProviderRestore = "provider:restore",
+	/** Delete archived providers for good. */
+	ProviderPurge = "provider:purge",
+	/** See devices and their recovery keys. */
+	DeviceRead = "device:read",
+	/** Create devices. */
+	DeviceCreate = "device:create",
+	/**
+	 * Update a device's name, enabled state, groups, whitelist, key
+	 * max age and delete after disconnect.
+	 */
+	DeviceUpdate = "device:update",
+	/**
+	 * Set a device's public keys, and create and delete its recovery
+	 * keys.
+	 */
+	DeviceCredential = "device:credential",
+	/** Send devices commands (ForceSync, RotateKey). */
+	DeviceCommand = "device:command",
+	/** Delete devices. */
+	DeviceDelete = "device:delete",
+	/** See onboarding keys and the trusted issuer rules they bind to. */
+	OnboardingKeyRead = "onboarding_key:read",
+	/** Create onboarding keys. */
+	OnboardingKeyCreate = "onboarding_key:create",
+	/** Update onboarding keys. */
+	OnboardingKeyUpdate = "onboarding_key:update",
+	/** Delete onboarding keys. */
+	OnboardingKeyDelete = "onboarding_key:delete",
+	/** See other users' names and avatars. */
+	UserList = "user:list",
+	/** Read the full records of the users without admin. */
+	UserRead = "user:read",
+	/** Create users without admin, their password included. */
+	UserCreate = "user:create",
+	/** Update a user's username, enabled state, groups and whitelist. */
+	UserUpdate = "user:update",
+	/** End another user's sessions. */
+	UserSession = "user:session",
+	/** Manage another user's API keys and signing keys. */
+	UserCredential = "user:credential",
+	/** Delete users. */
+	UserDelete = "user:delete",
+	/** See policies and the groups they name. */
+	PolicyRead = "policy:read",
+	/**
+	 * Create policies for the managed groups, granting no more than
+	 * the caller holds.
+	 */
+	PolicyCreate = "policy:create",
+	/**
+	 * Update the policies of the managed groups, granting no more
+	 * than the caller holds.
+	 */
+	PolicyUpdate = "policy:update",
+	/** Delete the policies of the managed groups. */
+	PolicyDelete = "policy:delete",
+	/** See roles and the capabilities they hold. */
+	RoleRead = "role:read",
+	/** Create custom roles. */
+	RoleCreate = "role:create",
+	/**
+	 * Update roles, built-in ones included, and reset a built-in
+	 * role to its definition. The change needs `policy:update`
+	 * reaching every policy granting the role, and must add nothing
+	 * the caller lacks to them.
+	 */
+	RoleUpdate = "role:update",
+	/** Delete custom roles. */
+	RoleDelete = "role:delete",
+	/** Read the audit log and the activity it charts. */
+	LogRead = "log:read",
+	/** Search, within what the other capabilities show. */
+	SearchRead = "search:read",
+	/**
+	 * Count entities for the dashboard, within what the other
+	 * capabilities show.
+	 */
+	CountRead = "count:read",
+	/**
+	 * See what needs attention on the dashboard, within what the
+	 * other capabilities show.
+	 */
+	HealthRead = "health:read",
+	/**
+	 * See the archive overview, within what the other
+	 * capabilities show.
+	 */
+	ArchiveList = "archive:list",
+}
 
 /**
  * A secret environment: the container secrets live in — to
@@ -516,18 +858,12 @@ export interface EnvironmentRecord {
 	 */
 	unrotated_secrets?: U64;
 	/**
-	 * Whether the requesting client can read secrets in the
-	 * environment (granted the environment by policy, in a group of
-	 * the environment's path, or admin).
-	 * Derived per client, read-only.
+	 * The capabilities the requesting client holds on the
+	 * environment: on its secrets, its mappings, its checkpoints and
+	 * itself (by policy, in a group of the environment's path, or
+	 * admin), in catalog order. Derived per client, read-only.
 	 */
-	read?: boolean;
-	/**
-	 * Whether the requesting client can create / update / delete
-	 * secrets in the environment (`secret_write` policy, or admin).
-	 * Derived per client, read-only.
-	 */
-	write?: boolean;
+	capabilities?: Capability[];
 	/**
 	 * When the environment was archived (moved to the archive by a
 	 * delete), as ISO8601 timestamp. Null for active environments.
@@ -629,14 +965,14 @@ export interface FilesystemRecord {
 	 */
 	unrotated_nodes?: U64;
 	/**
-	 * Whether the requesting client can write to the filesystem:
-	 * create, edit, move and delete (archive / restore) its files and
-	 * folders, and change its modes (`filesystem_write` policy, or
-	 * admin). While `provider` is set, the node tree still refuses
-	 * writes (the source is the source of truth). Derived per client,
-	 * read-only.
+	 * The capabilities the requesting client holds on the
+	 * filesystem: on its files, its checkpoints and itself (by
+	 * policy, in a group of the filesystem's name, or admin), in
+	 * catalog order. While `provider` is set, the node tree still
+	 * refuses writes (the source is the source of truth). Derived per
+	 * client, read-only.
 	 */
-	write?: boolean;
+	capabilities?: Capability[];
 	/**
 	 * The provider this filesystem sources its content
 	 * from — the provider carries the endpoint and credential.
@@ -782,7 +1118,9 @@ export interface NodeEntity {
 	 * or a file holding no data. A read serving the contents
 	 * ([GetNode](crate::api::read::GetNode), `FindNode`,
 	 * `FindNodeWithPath`) answers 409 for a file whose encryption key
-	 * awaits initialization; a write's answer carries null then.
+	 * awaits initialization; a write's answer carries null then, and
+	 * to a client that does not hold `file:read` on the filesystem
+	 * (writing does not grant reading).
 	 */
 	data?: string;
 	/**
@@ -867,16 +1205,26 @@ export type BatchDeleteOnboardingKeysResponse = OnboardingKeyRecord[];
 export type PolicyId = string;
 
 /**
- * Give groups access to filesystems and nodes, to the secrets of
- * secret environments, and to the WrapKey / UnwrapKey api of
- * encryption keys holding the `kms` flag. A group also reads the
- * environment whose path is its name and the filesystem of its
- * name, and uses the kms key of its name, without a policy
- * (implied group access, unless the Core config sets
- * `disable_implied_group_access`, for users or devices alone
+ * Grants groups capabilities over scopes. The capabilities are
+ * the policy's `capabilities` together with those of its `roles`.
+ * Each applies to the scope of its kind ([ScopeKind]): the
+ * environment, filesystem, encryption key and provider
+ * capabilities to `environments` / `filesystems` /
+ * `encryption_keys` / `providers`, the device, onboarding key and
+ * user capabilities to the principals whose groups all fall within
+ * `managed_groups`, and the policy writes to the policies whose
+ * groups do. A scope holding `"*"` alone ([SCOPE_ALL])
+ * covers everything of its kind, current and future; `groups =
+ * ["*"]` applies the policy to every user.
+ * 
+ * [ScopeKind]: crate::entities::capability::ScopeKind
+ * 
+ * A group also reads the environment whose path is its name and
+ * the filesystem of its name, and uses the kms key of its name,
+ * without a policy (implied group access, unless the Core config
+ * sets `disable_implied_group_access`, for users or devices alone
  * `disable_user_implied_group_access` /
- * `disable_device_implied_group_access`): policies grant write
- * access, and access to anything named otherwise.
+ * `disable_device_implied_group_access`).
  */
 export interface PolicyRecord {
 	/** The unique policy id */
@@ -885,79 +1233,90 @@ export interface PolicyRecord {
 	name: string;
 	/** Whether the policy is enabled. */
 	enabled: boolean;
-	/** The groups to which this policy applies. */
+	/**
+	 * The groups to which this policy applies, or `["*"]` for every
+	 * user.
+	 */
 	groups: string[];
 	/**
-	 * Secret environments the groups may read secrets in, values
-	 * included (secret reads, env file exports, Vault API reads,
-	 * interpolation into files), and with `secret_write` also
-	 * manage secrets in. A grant also covers what the environment
-	 * inherits from its ancestors, never its descendants.
-	 * Bypassed by `all_environments`.
+	 * The roles the policy grants, as written: a built-in role's
+	 * name, a custom role's id.
 	 */
-	environments: EnvironmentId[];
+	roles: string[];
+	/** The names of `roles`, index aligned with it. */
+	role_names: string[];
 	/**
-	 * The current paths of `environments` (`app/prod`), index
-	 * aligned with it. Resolved when read, so the list follows
-	 * renames and reparenting. Ignored on write: environments are
-	 * granted by id.
+	 * The capabilities the policy grants besides its roles', as
+	 * written.
+	 */
+	capabilities: Capability[];
+	/**
+	 * What the policy grants: its capabilities and its roles',
+	 * deduped, in catalog order. A capability whose scope the policy
+	 * lacks reaches nothing and is left out. Derived, read-only.
+	 */
+	effective_capabilities: Capability[];
+	/**
+	 * The environments the capabilities scoped by environment apply
+	 * to, or `["*"]` for every environment. An id covers that
+	 * environment, and what it inherits from its ancestors. A
+	 * subtree entry `"<id>/*"` ([SUBTREE_SUFFIX]) covers every
+	 * environment below that one, current and future.
+	 */
+	environments: string[];
+	/**
+	 * The current paths of `environments` (`app/prod`, `app/*` for a
+	 * subtree entry), index aligned with it (`["*"]` for every
+	 * environment). Resolved when read, so the list follows renames
+	 * and reparenting.
 	 */
 	environment_names: string[];
 	/**
-	 * Grant every environment, current and future, instead of the
-	 * `environments` list. The list is kept (but ignored) while
-	 * this is on, so turning it back off restores it.
+	 * The filesystems the capabilities scoped by filesystem apply to,
+	 * or `["*"]` for every filesystem. A filesystem id covers the
+	 * whole filesystem. A path entry `"<id>/<path>"` covers the node
+	 * at that path, and `"<id>/<path>/*"` ([SUBTREE_SUFFIX]) everything
+	 * below the folder at the path, current and future, never the
+	 * folder itself.
 	 */
-	all_environments: boolean;
+	filesystems: string[];
 	/**
-	 * Let the groups create / update / delete secrets in the
-	 * granted environments (`environments`, or
-	 * `all_environments`). Otherwise the groups can read the
-	 * secrets, values included (secret reads, env file exports,
-	 * Vault API reads, interpolation), but not change them.
-	 */
-	secret_write: boolean;
-	/**
-	 * Filesystems the groups can access.
-	 * Bypassed by `all_filesystems`.
-	 */
-	filesystems: FilesystemId[];
-	/**
-	 * The current names of `filesystems`, index aligned with it.
-	 * Resolved when read, so the list follows renames. Ignored on
-	 * write: filesystems are granted by id.
+	 * The current names of `filesystems`, index aligned with it
+	 * (`["*"]` for every filesystem): a path entry reads
+	 * `"<name>/<path>"`, with `/*` for a folder entry. Resolved when
+	 * read, so the list follows renames.
 	 */
 	filesystem_names: string[];
 	/**
-	 * Grant every filesystem, current and future, instead of the
-	 * `filesystems` list. The list is kept (but ignored) while
-	 * this is on, so turning it back off restores it.
+	 * The encryption keys the capabilities scoped by key apply to,
+	 * by id, or `["*"]` for every key. A key serves WrapKey /
+	 * UnwrapKey while it holds the `kms` flag.
 	 */
-	all_filesystems: boolean;
-	/**
-	 * Give the groups write access to configured filesystems.
-	 * Otherwise access is read only.
-	 */
-	filesystem_write: boolean;
-	/**
-	 * Encryption keys the groups may use through the WrapKey /
-	 * UnwrapKey api (Cicada as a KMS), while the key holds the
-	 * `kms` flag. Bypassed by `all_encryption_keys`.
-	 */
-	encryption_keys: EncryptionKeyId[];
+	encryption_keys: string[];
 	/**
 	 * The current names of `encryption_keys`, index aligned with
-	 * it. Resolved when read, so the list follows renames. Ignored
-	 * on write: keys are granted by id.
+	 * it. Resolved when read, so the list follows renames.
 	 */
 	encryption_key_names: string[];
 	/**
-	 * Grant every encryption key holding the `kms` flag, current
-	 * and future, instead of the `encryption_keys` list. The list
-	 * is kept (but ignored) while this is on, so turning it back
-	 * off restores it.
+	 * The providers the capabilities scoped by provider apply to,
+	 * by id, or `["*"]` for every provider.
 	 */
-	all_encryption_keys: boolean;
+	providers: string[];
+	/**
+	 * The current names of `providers`, index aligned with it.
+	 * Resolved when read, so the list follows renames.
+	 */
+	provider_names: string[];
+	/**
+	 * The groups the device, onboarding key and user capabilities
+	 * and the policy writes apply within, or `["*"]` for every group:
+	 * such a capability reaches a principal, or a policy, whose
+	 * groups all fall within these. A principal or policy of no
+	 * group, and a policy for every user, take `["*"]`. Admins are
+	 * never reached.
+	 */
+	managed_groups: string[];
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -1184,7 +1543,7 @@ export interface ProviderRecord {
 	 * Null when an inline credential is stored instead, or the
 	 * provider authenticates with its workload identity.
 	 * The credential file paths (this, `certificate_path`,
-	 * `certificate_key_path`) are set only by a super admin.
+	 * `certificate_key_path`) are set only by an admin.
 	 */
 	token_path?: string;
 	/**
@@ -1225,7 +1584,7 @@ export interface ProviderRecord {
 	 * there names the workload user), Barbican providers present it
 	 * to Keystone's federated login. The provider then holds no
 	 * credential: null when one is stored or read from files. Only
-	 * a super admin sets it, like the credential file paths. Never
+	 * an admin sets it, like the credential file paths. Never
 	 * set on OvhKms and Git providers.
 	 */
 	jwt_path?: string;
@@ -1308,6 +1667,54 @@ export interface RecoveryKeyRecord {
 
 /** Response for [BatchDeleteRecoveryKeys]. */
 export type BatchDeleteRecoveryKeysResponse = RecoveryKeyRecord[];
+
+export type RoleId = string;
+
+/**
+ * A role: a named set of capabilities policies grant on their
+ * scopes. A built-in role ([BUILTIN_ROLES]) is granted by its name
+ * and kept at its definition while `auto_update` holds; a custom
+ * role is granted by its id.
+ */
+export interface RoleEntity {
+	/** The unique role id. */
+	id: RoleId;
+	/**
+	 * The role's name, unique among roles. A built-in role's is
+	 * reserved: no custom role takes it.
+	 */
+	name: string;
+	/** What the role is for. */
+	description: string;
+	/**
+	 * Whether the role is built into Cicada. Policies grant a
+	 * built-in role by its name, a custom one by its id.
+	 */
+	builtin: boolean;
+	/**
+	 * For a built-in role: whether Core keeps it at its built-in
+	 * definition, resetting it at startup. Editing the role turns
+	 * this off (the role then shows as modified), and ResetRole
+	 * turns it on again. Always false on a custom role.
+	 */
+	auto_update: boolean;
+	/**
+	 * For a built-in role kept at its definition: the built-in roles
+	 * whose capabilities it holds as well. Empty otherwise.
+	 */
+	includes: string[];
+	/** Every capability the role holds, in catalog order. */
+	capabilities: Capability[];
+	/** The policies granting the role. */
+	policies: PolicyId[];
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [BatchDeleteRoles]. */
+export type BatchDeleteRolesResponse = RoleEntity[];
 
 export type SecretMappingId = string;
 
@@ -1444,11 +1851,15 @@ export interface SecretEntity {
 	description: string;
 	/**
 	 * The key the secret's data is currently wrapped under — the
-	 * environment's key, except mid key-rotation. If data is null,
-	 * it means the encryption key is not initialized.
+	 * environment's key, except mid key-rotation.
 	 */
 	encryption_key?: EncryptionKeyId;
-	/** Data associated with the secret. */
+	/**
+	 * Data associated with the secret. Null when the encryption key
+	 * is not initialized, and in a write's answer to a client that
+	 * does not hold `secret:read` in the environment (writing does
+	 * not grant reading).
+	 */
 	data?: string;
 	/**
 	 * When the secret was archived (moved to the archive by a
@@ -1558,13 +1969,6 @@ export interface ExternalLoginRecord {
 	 * is unlinked, or its provider is deleted.
 	 */
 	groups: string[];
-	/**
-	 * Whether the provider had the user in its admin groups on the
-	 * latest login. The user's admin flag then rests on this login:
-	 * it is taken away with it (unlink, provider deletion), unless
-	 * another login says the same or the user is a super admin.
-	 */
-	admin: boolean;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -1578,16 +1982,17 @@ export interface ExternalLoginRecord {
  * `POST /auth/token`, and act as this user.
  * 
  * There is one such user per rule, created on the rule's first
- * use and deleted with the rule. Its `groups`, `admin` flag and
- * `enabled` state are the rule's, applied whenever the rule is
+ * use and deleted with the rule. Its `groups` and `enabled` state
+ * are the rule's, applied whenever the rule is
  * saved (and at Core startup for the Core config's issuers), and
  * cannot be edited on the user. Disabling the rule, or its whole
  * issuer, disables the user: the tokens it was issued are refused
  * on their next request, and it gets no new ones. Enabled again,
  * the same user works again. It holds no login credential of its
  * own (no password, 2FA, api keys or linked logins), and is never
- * a super admin. Its `cidr_whitelist` (the admin's) restricts
- * where its workloads may come from.
+ * an admin: a rule grants access through its groups and the
+ * policies naming them. Its `cidr_whitelist` (set under
+ * `user:update`) restricts where its workloads may come from.
  * 
  * Narrowing a rule's `claims` only stops new exchanges: Cicada
  * tokens carry no claims, so those issued to workloads the rule no
@@ -1639,15 +2044,15 @@ export interface UserEntity {
 	 * (implied group access).
 	 */
 	groups: string[];
-	/** User has full API access as an administrator. */
-	admin: boolean;
 	/**
-	 * User can grant and revoke other users' `admin` and
-	 * `super_admin` flags, and is the only kind of user who can
-	 * edit or delete a super admin. Users cannot change their own
-	 * flags. The first user to sign up is one.
+	 * The user is an admin, who holds every capability on
+	 * everything and the powers no capability grants (acting on
+	 * other admins and the admin flag, the login providers and
+	 * trusted issuers, paths on the Core host, the app key, the kms
+	 * flag, the supporter key). Users cannot change their own flag.
+	 * The first user to sign up is one.
 	 */
-	super_admin: boolean;
+	admin: boolean;
 	/**
 	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
 	 * from which this user's logins and api calls are accepted.
@@ -1715,8 +2120,8 @@ export interface EncryptionKeyRecord {
 	kind: EncryptionKeyKind;
 	/**
 	 * For Disk keys:
-	 * Path to the key file on the Core host's local disk. Only a
-	 * super admin sets it.
+	 * Path to the key file on the Core host's local disk: relative
+	 * to the `key_directory`, or absolute, which only an admin sets.
 	 */
 	path?: string;
 	/**
@@ -1777,7 +2182,7 @@ export interface EncryptionKeyRecord {
 	app?: boolean;
 	/**
 	 * Whether this key serves the WrapKey / UnwrapKey api (see the
-	 * entity's `kms` doc). Super admin only to change; survives the
+	 * entity's `kms` doc). Admin only to change; survives the
 	 * archive.
 	 */
 	kms?: boolean;
@@ -1811,6 +2216,9 @@ export type CreatePolicyResponse = PolicyRecord;
 
 /** Response for [CreateProvider]. */
 export type CreateProviderResponse = ProviderRecord;
+
+/** Response for [CreateRole]. */
+export type CreateRoleResponse = RoleEntity;
 
 /** Response for [CreateSecretMapping]. */
 export type CreateSecretMappingResponse = SecretMappingRecord;
@@ -1850,6 +2258,9 @@ export type DeleteProviderResponse = ProviderRecord;
 
 /** Response for [DeleteRecoveryKey]. */
 export type DeleteRecoveryKeyResponse = RecoveryKeyRecord;
+
+/** Response for [DeleteRole]. */
+export type DeleteRoleResponse = RoleEntity;
 
 /** Response for [DeleteSecretMapping]. */
 export type DeleteSecretMappingResponse = SecretMappingRecord;
@@ -2021,6 +2432,93 @@ export type GetFilesystemFilesResponse = FilesystemFileEntry[];
 /** Response for [GetFilesystem]. */
 export type GetFilesystemResponse = FilesystemRecord;
 
+/** What a [HealthIssue] is about. */
+export enum HealthIssueKind {
+	/**
+	 * An encryption key whose material is not loaded. Data under it
+	 * cannot be read until it is initialized.
+	 */
+	KeyUninitialized = "KeyUninitialized",
+	/**
+	 * A filesystem whose last sync from its source failed. Its files
+	 * stay as the last good sync left them.
+	 */
+	SyncFailed = "SyncFailed",
+	/**
+	 * The app key, with app secrets still under another key. Setting
+	 * the app flag on it again moves them.
+	 */
+	AppKeyMoveIncomplete = "AppKeyMoveIncomplete",
+	/**
+	 * An encryption key whose cipher change left items on the old
+	 * cipher. Setting the cipher again converts them.
+	 */
+	CipherConversionIncomplete = "CipherConversionIncomplete",
+	/**
+	 * A filesystem with files still under its previous key. Saving
+	 * its key again rotates them.
+	 */
+	FilesystemRotationIncomplete = "FilesystemRotationIncomplete",
+	/**
+	 * An environment with secrets still under its previous key.
+	 * Saving its key again rotates them.
+	 */
+	EnvironmentRotationIncomplete = "EnvironmentRotationIncomplete",
+	/**
+	 * An enabled onboarding key past its expiry. Devices can no
+	 * longer onboard with it.
+	 */
+	OnboardingKeyExpired = "OnboardingKeyExpired",
+	/** An enabled onboarding key expiring within 7 days. */
+	OnboardingKeyExpiring = "OnboardingKeyExpiring",
+}
+
+/** How urgent a [HealthIssue] is. */
+export enum HealthSeverity {
+	/**
+	 * Something does not work: data under an uninitialized key, the
+	 * files of a failed sync.
+	 */
+	Critical = "Critical",
+	/** Something is unfinished or about to stop working. */
+	Warning = "Warning",
+}
+
+/** One thing needing attention ([GetHealth]). */
+export interface HealthIssue {
+	/** What needs attention. */
+	kind: HealthIssueKind;
+	/** How urgent it is. */
+	severity: HealthSeverity;
+	/**
+	 * The id of the entity it is about: an encryption key, a
+	 * filesystem, an environment or an onboarding key, as `kind`
+	 * says.
+	 */
+	id: string;
+	/** The entity's name (an environment's path). */
+	name: string;
+	/**
+	 * What is left, for an unfinished move, conversion or rotation:
+	 * the app secrets, the items or the files and secrets still under
+	 * another key or cipher.
+	 */
+	remaining?: U64;
+	/** The error of the last sync, for [HealthIssueKind::SyncFailed]. */
+	error?: string;
+	/**
+	 * When the onboarding key expires, or expired, for the
+	 * onboarding key kinds.
+	 */
+	expires_at?: Iso8601Timestamp;
+}
+
+/**
+ * Response for [GetHealth]: the issues, the critical ones first,
+ * then by kind and name. Empty when nothing needs attention.
+ */
+export type GetHealthResponse = HealthIssue[];
+
 /** Response for [GetNodeInfo]. */
 export type GetNodeInfoResponse = NodeListItem;
 
@@ -2035,6 +2533,9 @@ export type GetPolicyResponse = PolicyRecord;
 
 /** Response for [GetProvider]. */
 export type GetProviderResponse = ProviderRecord;
+
+/** Response for [GetRole]. */
+export type GetRoleResponse = RoleEntity;
 
 export interface SecretListItem {
 	/** The unique secret id */
@@ -2186,6 +2687,11 @@ export interface ArchivedNodeListItem {
 	/** The name of the owning filesystem. */
 	filesystem_name: string;
 	/**
+	 * The path the root had, and comes back to on a restore: what a
+	 * path entry of the filesystem scope is matched against.
+	 */
+	path: string;
+	/**
 	 * The name of the folder containing the root,
 	 * or None when it sits at the filesystem root.
 	 */
@@ -2204,6 +2710,58 @@ export type ListArchivedProvidersResponse = ProviderRecord[];
 
 /** Response for [ListArchivedSecrets]. */
 export type ListArchivedSecretsResponse = SecretListItem[];
+
+/**
+ * The policy scope a [Capability] applies to: the policy must
+ * hold a scope of this kind for the capability to reach anything.
+ */
+export enum ScopeKind {
+	/** `environments`. */
+	Environment = "environment",
+	/** `filesystems`. */
+	Filesystem = "filesystem",
+	/**
+	 * The container of a checkpoint's target: `environments` for a
+	 * secret's checkpoints, `filesystems` for a file's.
+	 */
+	Container = "container",
+	/** `encryption_keys`. */
+	EncryptionKey = "encryption_key",
+	/** `providers`. */
+	Provider = "provider",
+	/**
+	 * `managed_groups`: the principals
+	 * (users, devices, onboarding keys) whose groups all fall
+	 * within them.
+	 */
+	ManagedGroup = "managed_group",
+	/** No scope: the capability applies to the whole Core. */
+	Global = "global",
+}
+
+/**
+ * A capability as [ListCapabilities] serves it: the catalog entry.
+ * 
+ * [ListCapabilities]: crate::api::read::ListCapabilities
+ */
+export interface CapabilityEntity {
+	/** The capability, `area:verb`. */
+	capability: Capability;
+	/** The entity it acts on: the name's part before the `:`. */
+	area: string;
+	/** The policy scope it applies to. */
+	scope_kind: ScopeKind;
+	/**
+	 * Whether it manages Core rather than using what it stores.
+	 * Devices never hold the control plane.
+	 */
+	control_plane: boolean;
+	/** What it grants. */
+	description: string;
+}
+
+/** Response for [ListCapabilities]. */
+export type ListCapabilitiesResponse = CapabilityEntity[];
 
 /** Response for [ListCheckpoints]. */
 export type ListCheckpointsResponse = CheckpointListItem[];
@@ -2275,7 +2833,7 @@ export type LoginProviderId = string;
  * encryption key its client secret rests under.
  * 
  * The providers themselves — name, configuration, client secret —
- * are managed by super admins over the auth api
+ * are managed by admins over the auth api
  * (`/auth/manage/{List, Create, Update, Delete}ExternalLoginProvider`),
  * which owns the shape of their configuration; any number can
  * exist next to the ones from the Core config (`oidc`,
@@ -2325,8 +2883,8 @@ export interface LoginProviderRecord {
 	/**
 	 * The provider's configuration as the auth api holds it (the
 	 * kind's parameters), with the client secret blanked:
-	 * `secret_set` says whether one is stored. For super admins, who
-	 * manage the providers; null where an admin sees the record
+	 * `secret_set` says whether one is stored. For admins, who
+	 * manage the providers; null where anyone else sees the record
 	 * (an encryption key's usage).
 	 */
 	config?: ExternalLoginProviderConfig;
@@ -2450,6 +3008,7 @@ export enum LogTargetKind {
 	EncryptionKey = "EncryptionKey",
 	Checkpoint = "Checkpoint",
 	Policy = "Policy",
+	Role = "Role",
 	User = "User",
 	Device = "Device",
 	OnboardingKey = "OnboardingKey",
@@ -2467,9 +3026,9 @@ export enum LogTargetKind {
  * resolved to (a snapshot: records outlive the environment and
  * survive renames), and the id is missing when no active
  * environment matched — the name is then the reference as the
- * request gave it, surrounding `/` dropped. A non admin request
- * naming such a reference fails with the attempt recorded, an
- * admin's skips it.
+ * request gave it, surrounding `/` dropped. A request naming such
+ * a reference fails with the attempt recorded, unless the client
+ * holds `secret:read` on every environment: its request skips it.
  */
 export interface LogEnvironment {
 	/**
@@ -2624,6 +3183,9 @@ export type ListProvidersResponse = ProviderRecord[];
 /** Response for [ListRecoveryKeys]. */
 export type ListRecoveryKeysResponse = RecoveryKeyRecord[];
 
+/** Response for [ListRoles]. */
+export type ListRolesResponse = RoleEntity[];
+
 /** Response for [ListSecretMappings]. */
 export type ListSecretMappingsResponse = SecretMappingRecord[];
 
@@ -2634,9 +3196,9 @@ export type ListSecretsResponse = SecretListItem[];
 export type ListSigningKeysResponse = SigningKeyRecord[];
 
 /**
- * One rule of a trusted issuer, by id and name: what an admin
+ * One rule of a trusted issuer, by id and name: what a client
  * binding an onboarding key to it needs to know, and nothing else
- * of the issuer's configuration (which super admins list with
+ * of the issuer's configuration (which admins list with
  * [ListTrustedIssuers](crate::api::read::ListTrustedIssuers)).
  */
 export interface TrustedIssuerRuleItem {
@@ -2656,9 +3218,19 @@ export interface TrustedIssuerRuleItem {
 	rule_name: string;
 	/** Whether the rule takes tokens. */
 	rule_enabled: boolean;
-	/** The onboarding key bound to the rule, if any (one per rule). */
+	/**
+	 * Whether an onboarding key is bound to the rule. A rule binds
+	 * one key at most, so a bound rule is taken.
+	 */
+	bound?: boolean;
+	/**
+	 * The onboarding key bound to the rule, when the client sees it
+	 * (its onboarding key capabilities reach the key's groups). Null
+	 * for a rule bound to a key outside them, which `bound` still
+	 * tells.
+	 */
 	onboarding_key_id?: OnboardingKeyId;
-	/** That key's name. */
+	/** That key's name, on the same terms. */
 	onboarding_key_name?: string;
 }
 
@@ -2722,15 +3294,15 @@ export interface UserListItem {
 	 * (implied group access).
 	 */
 	groups: string[];
-	/** User has full API access as an administrator. */
-	admin: boolean;
 	/**
-	 * User can grant and revoke other users' `admin` and
-	 * `super_admin` flags, and is the only kind of user who can
-	 * edit or delete a super admin. Users cannot change their own
-	 * flags. The first user to sign up is one.
+	 * The user is an admin, who holds every capability on
+	 * everything and the powers no capability grants (acting on
+	 * other admins and the admin flag, the login providers and
+	 * trusted issuers, paths on the Core host, the app key, the kms
+	 * flag, the supporter key). Users cannot change their own flag.
+	 * The first user to sign up is one.
 	 */
-	super_admin: boolean;
+	admin: boolean;
 	/**
 	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
 	 * from which this user's logins and api calls are accepted.
@@ -2762,6 +3334,9 @@ export type RefreshFilesystemResponse = FilesystemRecord;
 
 /** Response for [RefreshProvider]. */
 export type RefreshProviderResponse = ProviderRecord;
+
+/** Response for [ResetRole]. */
+export type ResetRoleResponse = RoleEntity;
 
 /** Response for [RestoreEncryptionKey]. */
 export type RestoreEncryptionKeyResponse = EncryptionKeyEntity;
@@ -2841,6 +3416,9 @@ export type UpdateProviderEncryptionKeyResponse = ProviderRecord;
 /** Response for [UpdateProvider]. */
 export type UpdateProviderResponse = ProviderRecord;
 
+/** Response for [UpdateRole]. */
+export type UpdateRoleResponse = RoleEntity;
+
 /** Response for [UpdateSecretData]. */
 export type UpdateSecretDataResponse = SecretEntity;
 
@@ -2857,8 +3435,11 @@ export type UpdateSigningKeyResponse = SigningKeyRecord;
 export type UpdateUserResponse = UserEntity;
 
 /**
- * The access control counts of [GetCountsResponse], an admin
- * only surface.
+ * The access control counts of [GetCountsResponse], each family
+ * within what its listing shows the client (0 for one it sees
+ * none of): the users of `user:read`, the devices and onboarding
+ * keys of their capabilities, the policies of `policy:read`, the
+ * api and signing keys of `user:credential`.
  */
 export interface AccessCounts {
 	/** All users. */
@@ -2881,6 +3462,87 @@ export interface AccessCounts {
 	api_keys: number;
 	/** Signing keys across all users. */
 	signing_keys?: number;
+}
+
+/** Where a grant of a capability comes from. */
+export enum AccessSourceKind {
+	/** A capability the policy names itself. */
+	Policy = "Policy",
+	/** A role the policy grants. */
+	Role = "Role",
+	/**
+	 * Implied group access: the environment whose path is one of the
+	 * principal's groups, the filesystem of a group's name, or, for
+	 * a user, the encryption key of a group's name (which serves
+	 * WrapKey / UnwrapKey while it holds the `kms` flag).
+	 */
+	Implied = "Implied",
+}
+
+/** One grant of a capability to a principal, with where it applies. */
+export interface AccessSource {
+	/** What grants it. */
+	kind: AccessSourceKind;
+	/** The granting policy, for the policy and role kinds. */
+	policy?: PolicyId;
+	/** The name of `policy`. */
+	policy_name?: string;
+	/**
+	 * The granting role, for the role kind: a built-in role's name,
+	 * a custom role's id, as the policy writes it.
+	 */
+	role?: string;
+	/** The name of `role`. */
+	role_name?: string;
+	/**
+	 * The capability this grant is of, when it gives this one as a
+	 * list: any capability on a resource lists it and its container
+	 * (`secret:read` gives `secret:list` and `environment:list`).
+	 */
+	via?: Capability;
+	/**
+	 * Applies to everything of the capability's scope kind (a global
+	 * capability: held).
+	 */
+	all: boolean;
+	/**
+	 * Otherwise the ids it applies to: of environments, filesystems,
+	 * encryption keys or providers, or the group names of the
+	 * managed groups. The environments below a subtree it applies to
+	 * (`subtrees`) are listed too, as they are now.
+	 */
+	ids: string[];
+	/**
+	 * The names of `ids`, index aligned with it: environment paths,
+	 * the names of the other resources, the group names again.
+	 */
+	names: string[];
+	/**
+	 * The environments it applies to every environment below of,
+	 * current and future: the anchors of the policy's subtree
+	 * entries (`"<id>/*"`), by id.
+	 */
+	subtrees: string[];
+	/** The paths of `subtrees`, index aligned with it. */
+	subtree_names: string[];
+	/**
+	 * The path entries it applies to, as the policy writes them:
+	 * `"<filesystem id>/<path>"` for a node,
+	 * `"<filesystem id>/<path>/*"` for everything below a folder.
+	 */
+	paths: string[];
+	/**
+	 * The names of `paths`, index aligned with it: the filesystem's
+	 * name followed by the path, and `/*` for a folder entry.
+	 */
+	path_names: string[];
+	/**
+	 * The container kinds (`Environment`, `Filesystem`) it applies to
+	 * everything of, besides `ids`: a checkpoint capability of a
+	 * policy for every environment or every filesystem alone. `all`
+	 * covers both.
+	 */
+	all_kinds: ScopeKind[];
 }
 
 /** One day of [GetActivityResponse::buckets]. */
@@ -2919,11 +3581,12 @@ export interface ActorActivity {
  * Add a public key to the calling device, the first step of a
  * periphery key rotation: signed with a key the device already
  * has, it registers the new one, so requests signed with either
- * authenticate from here on. Device clients only (admins set a
- * device's keys with [UpdateDevice]); the target is the device
- * the request authenticated as, no id is taken. Idempotent for a
- * key already on the device; a key on another device is a
- * conflict (409). Response: [AddDevicePublicKeyResponse].
+ * authenticate from here on. Device clients only (a user sets a
+ * device's keys with [UpdateDevice], under `device:credential`);
+ * the target is the device the request authenticated as, no id is
+ * taken. Idempotent for a key already on the device; a key on
+ * another device is a conflict (409).
+ * Response: [AddDevicePublicKeyResponse].
  */
 export interface AddDevicePublicKey {
 	/**
@@ -2936,10 +3599,11 @@ export interface AddDevicePublicKey {
 /**
  * Batch delete api keys. Response: [BatchDeleteApiKeysResponse].
  * 
- * Api keys are deleted by their owner, by an admin when the owner
- * is not an admin, and by a super admin. Ids the caller may not
- * manage are dropped from the batch rather than failing it, so the
- * response holds only the keys deleted.
+ * Api keys are deleted by their owner, by an admin, and by a
+ * client holding `user:credential` on the owner's groups when the
+ * owner is not an admin. Ids the caller may not manage are dropped
+ * from the batch rather than failing it, so the response holds
+ * only the keys deleted.
  */
 export interface BatchDeleteApiKeys {
 	/** The api key IDs */
@@ -2947,7 +3611,9 @@ export interface BatchDeleteApiKeys {
 }
 
 /**
- * Batch delete checkpoints. Admin only.
+ * Batch delete checkpoints. Needs `checkpoint:delete`: the
+ * checkpoints whose target's filesystem or environment it does not
+ * hold it on are left out.
  * Response: [BatchDeleteCheckpointsResponse].
  * 
  * Refused as a whole (400, naming it) if any checkpoint in the
@@ -2959,7 +3625,8 @@ export interface BatchDeleteCheckpoints {
 }
 
 /**
- * Batch delete devices. Admin only.
+ * Batch delete devices. Needs `device:delete`: the devices outside
+ * the caller's managed groups are left out.
  * Response: [BatchDeleteDevicesResponse].
  */
 export interface BatchDeleteDevices {
@@ -2969,12 +3636,16 @@ export interface BatchDeleteDevices {
 
 /**
  * Batch delete encryption keys, with the same archive-before-delete
- * semantics as [DeleteEncryptionKey] applied to each key. Admin
- * only. Response: [BatchDeleteEncryptionKeysResponse].
+ * semantics as [DeleteEncryptionKey] applied to each key. Needs
+ * `encryption_key:delete` or `encryption_key:purge` (403 when
+ * neither is held anywhere): active ids without
+ * `encryption_key:delete` are left out, and so are archived ones
+ * without `encryption_key:purge`.
+ * Response: [BatchDeleteEncryptionKeysResponse].
  * 
  * One transaction over the whole batch. A key still in use by
  * active items (or an unknown id) refuses the request, leaving
- * every key in it untouched, and so does a key only a super admin
+ * every key in it untouched, and so does a key only an admin
  * may delete (403: the app key, a key holding the `kms` flag).
  * Archived items do not count: they cannot be restored until
  * their key is (409), and they block its permanent deletion (400)
@@ -2986,7 +3657,10 @@ export interface BatchDeleteEncryptionKeys {
 }
 
 /**
- * Batch delete environments. Admin only.
+ * Batch delete environments. Needs `environment:delete` or
+ * `environment:purge` (403 when neither is held anywhere): active
+ * ids without `environment:delete` are left out, and so are
+ * archived ones without `environment:purge`.
  * Response: [BatchDeleteEnvironmentsResponse].
  */
 export interface BatchDeleteEnvironments {
@@ -2999,10 +3673,11 @@ export interface BatchDeleteEnvironments {
  * semantics as [DeleteFilesystem] applied to each filesystem.
  * Response: [BatchDeleteFilesystemsResponse].
  * 
- * For non-admin clients, ids without filesystem write permission
- * are filtered out (check the response for what actually
- * deleted), and so are archived ids: only an admin purges. Ids
- * matching no filesystem are ignored.
+ * Needs `filesystem:delete` or `filesystem:purge` (403 when neither
+ * is held anywhere). Active ids without `filesystem:delete` are
+ * left out (check the response for what actually deleted), and so
+ * are archived ids without `filesystem:purge`. Ids matching no
+ * filesystem are ignored.
  */
 export interface BatchDeleteFilesystems {
 	/** The filesystem IDs */
@@ -3014,9 +3689,11 @@ export interface BatchDeleteFilesystems {
  * 
  * Note. Not compatible with 'move_children'.
  * 
- * For non-admin clients, ids without filesystem write permission
- * are filtered out (check the response for what actually
- * deleted), and so are archived ids: only an admin purges. Any
+ * Needs `file:delete` or `file:purge` (403 when neither is held
+ * anywhere). Active ids on filesystems the client holds no
+ * `file:delete` on are left out (check the response for what
+ * actually deleted), and so are archived ids on filesystems it
+ * holds no `file:purge` on. Any
  * other failure — an unknown id, or an active node on a
  * provider-managed filesystem — refuses the whole request before
  * anything is deleted.
@@ -3038,7 +3715,8 @@ export interface BatchDeleteNodes {
 }
 
 /**
- * Batch delete onboarding keys. Admin only.
+ * Batch delete onboarding keys. Needs `onboarding_key:delete`: the
+ * keys outside the caller's managed groups are left out.
  * Response: [BatchDeleteOnboardingKeysResponse].
  */
 export interface BatchDeleteOnboardingKeys {
@@ -3047,7 +3725,9 @@ export interface BatchDeleteOnboardingKeys {
 }
 
 /**
- * Batch delete policies. Admin only.
+ * Batch delete policies. Needs `policy:delete` (403 otherwise);
+ * the policies out of its reach are skipped, like those of
+ * [DeletePolicy] would be refused.
  * Response: [BatchDeletePoliciesResponse].
  */
 export interface BatchDeletePolicies {
@@ -3057,8 +3737,10 @@ export interface BatchDeletePolicies {
 
 /**
  * Batch delete providers, with the same archive-before-delete
- * semantics as [DeleteProvider] applied to each provider. Admin
- * only.
+ * semantics as [DeleteProvider] applied to each provider. Needs
+ * `provider:delete` or `provider:purge` (403 when neither is held
+ * anywhere): active ids without `provider:delete` are left out,
+ * and so are archived ones without `provider:purge`.
  * Response: [BatchDeleteProvidersResponse].
  */
 export interface BatchDeleteProviders {
@@ -3067,7 +3749,8 @@ export interface BatchDeleteProviders {
 }
 
 /**
- * Batch delete recovery keys. Admin only.
+ * Batch delete recovery keys. Needs `device:credential`: the keys
+ * of devices outside the caller's managed groups are left out.
  * Response: [BatchDeleteRecoveryKeysResponse].
  */
 export interface BatchDeleteRecoveryKeys {
@@ -3076,7 +3759,19 @@ export interface BatchDeleteRecoveryKeys {
 }
 
 /**
- * Batch delete secret mappings. Admin only.
+ * Batch delete custom roles, in one transaction: as [DeleteRole],
+ * a role a policy still grants (409) or a built-in role (400)
+ * refuses the whole batch. Unknown ids are skipped. Needs
+ * `role:delete`. Response: [BatchDeleteRolesResponse].
+ */
+export interface BatchDeleteRoles {
+	/** The role ids. */
+	ids: RoleId[];
+}
+
+/**
+ * Batch delete secret mappings. Needs `mapping:delete`: the
+ * mappings of environments it is not held on are left out.
  * Response: [BatchDeleteSecretMappingsResponse].
  */
 export interface BatchDeleteSecretMappings {
@@ -3089,11 +3784,13 @@ export interface BatchDeleteSecretMappings {
  * semantics as [DeleteSecret] applied to each secret.
  * Response: [BatchDeleteSecretsResponse].
  * 
- * Secrets in environments the client cannot write are filtered
- * out of the batch rather than refusing it (the response only
- * holds what was deleted), and for non-admin clients so are
- * archived secrets: only an admin purges. An id matching no secret
- * fails the whole request (404), like [DeleteSecret] would.
+ * Needs `secret:delete` or `secret:purge` (403 when neither is
+ * held anywhere). Active secrets in environments the client holds
+ * no `secret:delete` on are left out of the batch rather than
+ * refusing it (the response only holds what was deleted), and so
+ * are archived secrets in environments it holds no `secret:purge`
+ * on. An id matching no
+ * secret fails the whole request (404), like [DeleteSecret] would.
  */
 export interface BatchDeleteSecrets {
 	/** The secret IDs */
@@ -3104,10 +3801,11 @@ export interface BatchDeleteSecrets {
  * Batch delete signing keys. Response:
  * [BatchDeleteSigningKeysResponse].
  * 
- * Signing keys are deleted by their owner, by an admin when the
- * owner is not an admin, and by a super admin. Ids the caller may
- * not manage are dropped from the batch rather than failing it, so
- * the response holds only the keys deleted. The owner can also
+ * Signing keys are deleted by their owner, by an admin, and by a
+ * client holding `user:credential` on the owner's groups when the
+ * owner is not an admin. Ids the caller may not manage are dropped
+ * from the batch rather than failing it, so the response holds
+ * only the keys deleted. The owner can also
  * delete a key by its public key with the auth api's
  * `DeleteSigningKey`.
  */
@@ -3117,12 +3815,14 @@ export interface BatchDeleteSigningKeys {
 }
 
 /**
- * Batch delete users. Response: [BatchDeleteUsersResponse].
+ * Batch delete users. Needs `user:delete`.
+ * Response: [BatchDeleteUsersResponse].
  * 
- * The admins in a batch, super admins included, are dropped from
- * it unless the caller is a super admin, and so is the caller.
- * A batch containing the last enabled super admin is refused
- * whole (409 Conflict), nothing in it is deleted.
+ * The users the caller may not delete are dropped from the batch
+ * (those outside its managed groups, and the admins unless the
+ * caller is one), and so is the caller.
+ * A batch containing the last enabled admin is refused whole (409
+ * Conflict), nothing in it is deleted.
  */
 export interface BatchDeleteUsers {
 	/** The user IDs */
@@ -3130,7 +3830,12 @@ export interface BatchDeleteUsers {
 }
 
 /**
- * Batch restore archived encryption keys. Admin only.
+ * Batch restore archived encryption keys. Needs
+ * `encryption_key:restore` (403 when it is held nowhere): the ids
+ * without it are left out, and so are the keys holding the `kms`
+ * flag without
+ * `encryption_key:wrap` while implied group access is on for users
+ * (see [RestoreEncryptionKey]).
  * Response: [BatchRestoreEncryptionKeysResponse].
  * 
  * Restores apply per id in order (see [RestoreEncryptionKey],
@@ -3145,7 +3850,10 @@ export interface BatchRestoreEncryptionKeys {
 }
 
 /**
- * Batch restore archived environments. Admin only.
+ * Batch restore archived environments. Needs
+ * `environment:restore` (403 when it is held nowhere): the ids
+ * without it are left out, and so are those without `secret:read`
+ * while implied group access is on (see [RestoreEnvironment]).
  * Response: [BatchRestoreEnvironmentsResponse].
  * 
  * Restores apply parents first (see [RestoreEnvironment]: a child
@@ -3163,9 +3871,11 @@ export interface BatchRestoreEnvironments {
  * Batch restore archived filesystems.
  * Response: [BatchRestoreFilesystemsResponse].
  * 
- * For non-admin clients, ids without filesystem write permission
- * are filtered out (check the response for what actually
- * restored). Restores then apply per id in order (see
+ * Needs `filesystem:restore` (403 when it is held nowhere). Ids
+ * without it are left out, and so are those without `file:read`
+ * while implied group access is on (check the response for what
+ * actually restored). Restores then apply per id
+ * in order (see
  * [RestoreFilesystem]), all or nothing: any failure — an unknown
  * id, or one that is not archived — rolls back the whole batch.
  */
@@ -3178,9 +3888,10 @@ export interface BatchRestoreFilesystems {
  * Batch restore archived nodes, each along with all its archived
  * descendants. Response: [BatchRestoreNodesResponse].
  * 
- * For non-admin clients, ids without filesystem write permission
- * are filtered out (check the response for what actually
- * restored). An unknown id, or one on a provider-managed
+ * Needs `file:restore` (403 when it is held nowhere). Ids on
+ * filesystems the client holds no `file:restore` on are left out
+ * (check the response for what actually restored). An
+ * unknown id, or one on a provider-managed
  * filesystem, refuses the whole request before anything is
  * restored. Restores then apply per id in order (see
  * [RestoreNode]), all or nothing: any failure rolls back the
@@ -3206,7 +3917,8 @@ export interface BatchRestoreNodes {
 }
 
 /**
- * Batch restore archived providers. Admin only.
+ * Batch restore archived providers. Needs `provider:restore` (403
+ * when it is held nowhere): the ids without it are left out.
  * Response: [BatchRestoreProvidersResponse].
  * 
  * Restores apply per id in order (see [RestoreProvider]), all or
@@ -3221,9 +3933,10 @@ export interface BatchRestoreProviders {
  * Batch restore archived secrets.
  * Response: [BatchRestoreSecretsResponse].
  * 
- * Secrets in environments the client cannot write are filtered
- * out of the batch rather than refusing it; an unknown id fails
- * the whole request (404) before anything is restored. Restores
+ * Needs `secret:restore` (403 when it is held nowhere). Secrets in
+ * environments the client holds no `secret:restore` on are left
+ * out of the batch rather than refusing it; an unknown id
+ * fails the whole request (404) before anything is restored. Restores
  * then apply per id in order (see [RestoreSecret]), all or
  * nothing: any failure — eg. an id that is not archived — rolls
  * back the whole batch.
@@ -3234,7 +3947,51 @@ export interface BatchRestoreSecrets {
 }
 
 /**
- * Copy a node. Folders copy recursively with everything under
+ * Where a client holds a capability, as [GetMyAccess] serves it.
+ * 
+ * [GetMyAccess]: crate::api::read::GetMyAccess
+ */
+export interface CapabilityGrant {
+	/** The capability. */
+	capability: Capability;
+	/**
+	 * Held on everything of its scope's kind (a global capability:
+	 * held).
+	 */
+	all: boolean;
+	/**
+	 * Otherwise the ids it is held on: of environments,
+	 * filesystems, encryption keys or providers, or the group names
+	 * of the managed groups. The environments below a subtree it is
+	 * held on (`subtrees`) are listed too, as they are now.
+	 */
+	ids: string[];
+	/**
+	 * The environments it is held on every environment below of,
+	 * current and future: the anchors of the subtree entries
+	 * (`"<id>/*"`) of the policies granting it, by id.
+	 */
+	subtrees: string[];
+	/**
+	 * The path entries it is held on, as the policies granting it
+	 * write them: `"<filesystem id>/<path>"` for a node,
+	 * `"<filesystem id>/<path>/*"` for everything below a folder.
+	 * The filesystem itself is not among `ids` through them.
+	 */
+	paths: string[];
+	/**
+	 * The container kinds (`Environment`, `Filesystem`) it is held on
+	 * everything of, besides `ids`: a checkpoint capability held on
+	 * every environment or every filesystem alone. `all` covers both.
+	 */
+	all_kinds: ScopeKind[];
+}
+
+/**
+ * Copy a node. Needs `file:read` on the source (a folder's subtree
+ * included) and `file:create` covering where the copy lands (403):
+ * a copy hands the source's contents to the destination's readers.
+ * Folders copy recursively with everything under
  * them, entirely server side, from a snapshot of the source tree
  * (a copy landing inside the tree is not picked up again). File
  * data is decrypted and re-encrypted per copy: envelopes bind to
@@ -3307,7 +4064,10 @@ export interface CreateApiTokenResponse {
 }
 
 /**
- * Create a device. Admin users and onboarding keys only.
+ * Create a device. Needs `device:create` on the device's groups
+ * (within the caller's managed groups), which must grant nothing
+ * the caller does not hold. An onboarding key creates the device
+ * it onboards, with the key's groups.
  * Response: [CreateDeviceResponse].
  * 
  * From a session, a login within `reauthentication_window_seconds`
@@ -3361,9 +4121,10 @@ export interface CreateDevice {
  * Create an encryption key. External keys are created on a key
  * provider, which holds the KMS connection and credential and
  * whose kind (OvhKms / Barbican / Vault / Cicada) decides where
- * the key lives. Admin only; a Disk key, adopting the key a Vault
- * location already holds, and the `kms` flag take a super admin
- * (see `path`, `kms`).
+ * the key lives. Needs `encryption_key:create`, and
+ * `provider:attach` on an External key's provider. An absolute
+ * Disk `path`, adopting a key that already exists, and the `app`
+ * and `kms` flags take an admin (see `path`, `app`, `kms`).
  * Response: [CreateEncryptionKeyResponse].
  */
 export interface CreateEncryptionKey {
@@ -3389,9 +4150,11 @@ export interface CreateEncryptionKey {
 	 */
 	key?: string;
 	/**
-	 * For Disk kind (required), path to the base64 encoded
-	 * key file on the Core host's local disk. If the file exists,
-	 * the key is loaded from it, otherwise the key is written to it.
+	 * For Disk kind, the path to the base64 encoded key file on the
+	 * Core host's local disk: relative to the `key_directory` (no
+	 * `..`, 400), or absolute. Default: `<name>.ec` in the key
+	 * directory. If the file exists, the key is loaded from it,
+	 * otherwise the key is written to it.
 	 * For External keys on a Vault provider (required), the KV v2
 	 * location (`mount/sub/path`) to hold the key. If a secret with
 	 * a `key` field already exists there, the key is loaded from
@@ -3406,14 +4169,15 @@ export interface CreateEncryptionKey {
 	 * keys on OvhKms / Barbican / Cicada providers, which have no
 	 * location to name.
 	 * 
-	 * A Disk key's path is super admin only (403 for other
-	 * admins), so creating a Disk key takes a super admin: Core
-	 * reads (or writes) the file at the path, which could
-	 * otherwise name any file on the Core host. A Vault provider's
-	 * KV location is not a host path: any admin creates a key on a
-	 * location holding nothing yet, but adopting the key a location
-	 * already holds (a lost race included) is super admin only (403
-	 * before any key material is returned), since the response
+	 * A Disk key's absolute path takes an admin (403 otherwise):
+	 * Core reads (or writes) the file at the path, which could
+	 * otherwise name any file on the Core host. A relative one stays
+	 * in the `key_directory`. Adopting a key file that already
+	 * exists takes an admin too (409 for anyone else). A Vault
+	 * provider's KV location is not a host path: a key on a location
+	 * holding nothing yet needs no admin, but adopting the key a
+	 * location already holds (a lost race included) is admin only
+	 * (403 before any key material is returned), since the response
 	 * carries the material of a key that already exists.
 	 */
 	path?: string;
@@ -3440,8 +4204,9 @@ export interface CreateEncryptionKey {
 	 * Create the key with the `kms` flag: this Core then wraps and
 	 * unwraps other Cicada Cores' master keys under it through the
 	 * [WrapKey](crate::api::read::WrapKey) /
-	 * [UnwrapKey](crate::api::read::UnwrapKey) api, callable by any
-	 * enabled user (each call audited). Super admin only.
+	 * [UnwrapKey](crate::api::read::UnwrapKey) api, callable by the
+	 * users holding `encryption_key:wrap` on it (each call audited).
+	 * Admin only.
 	 */
 	kms?: boolean;
 	/**
@@ -3455,7 +4220,7 @@ export interface CreateEncryptionKey {
 	 * Create the key as the **app key** (any kind), taking the flag
 	 * off any key currently holding it and moving every app secret
 	 * (users' TOTP secrets, login providers' client secrets) onto
-	 * it, as [UpdateEncryptionKey] `app: true` does. Super admin
+	 * it, as [UpdateEncryptionKey] `app: true` does. Admin
 	 * only.
 	 */
 	app?: boolean;
@@ -3468,7 +4233,13 @@ export interface CreateEncryptionKey {
 }
 
 /**
- * Create a secret environment. Admin only.
+ * Create a secret environment. Needs `environment:create`, and
+ * `encryption_key:attach` on a chosen key. A parent needs
+ * `environment:attach` on it, and while implied group access is
+ * on `secret:read` on it too (the naming rule): a group named like
+ * the new path reads the environment, which serves its parent's
+ * secrets. A new environment at the root is empty and needs
+ * nothing more.
  * Response: [CreateEnvironmentResponse].
  */
 export interface CreateEnvironment {
@@ -3503,7 +4274,12 @@ export interface CreateEnvironment {
 }
 
 /**
- * Create a filesystem. Admin only.
+ * Create a filesystem. Needs `filesystem:create`, with
+ * `encryption_key:attach` on a chosen key and `provider:attach` on
+ * a source's provider: the first source comes with the create, so
+ * no `filesystem:source` (which changes the source of an existing
+ * filesystem). While implied group access is on, a group of its
+ * name reads it, its source's files included.
  * Response: [CreateFilesystemResponse].
  */
 export interface CreateFilesystem {
@@ -3587,7 +4363,9 @@ export interface CreateFilesystem {
 }
 
 /**
- * Create filesystem node. A file's data encrypts under the
+ * Create filesystem node. Needs `file:create` covering the new
+ * node's path: the filesystem, or a path entry on the parent or
+ * above it (403). A file's data encrypts under the
  * filesystem's key, which must be usable first, so no file is
  * left without data: 409 for an archived key or one awaiting
  * initialization, 503 for one failing to load (its KMS / key
@@ -3680,7 +4458,9 @@ export interface CreateNode {
 }
 
 /**
- * Create an onboarding key. Admin only.
+ * Create an onboarding key. Needs `onboarding_key:create` on the
+ * key's groups (within the caller's managed groups), which must
+ * grant the devices it onboards nothing the caller does not hold.
  * Response: [CreateOnboardingKeyResponse].
  * 
  * From a session, a login within `reauthentication_window_seconds`
@@ -3771,7 +4551,9 @@ export interface CreateOnboardingKeyResponse {
 }
 
 /**
- * Create a policy. Admin only.
+ * Create a policy. Needs `policy:create` within the managed groups
+ * over the policy's `groups`: all of them fall within, and a policy
+ * for every user (`["*"]`) or of no group takes `["*"]`.
  * Response: [CreatePolicyResponse].
  */
 export interface CreatePolicy {
@@ -3783,56 +4565,80 @@ export interface CreatePolicy {
 	/** Whether the policy is enabled / active. */
 	enabled: boolean;
 	/**
-	 * The groups to which this policy applies. Stored trimmed,
-	 * without empty or repeated groups.
+	 * The groups to which this policy applies, or `["*"]` alone for
+	 * every user. Stored trimmed, without empty or repeated groups.
 	 */
 	groups?: string[];
 	/**
-	 * Filesystems the groups can access. Duplicate ids are
-	 * ignored.
+	 * The roles to grant: a built-in role by its name, a custom
+	 * role by its id ([ListRoles]). An unknown role, or a built-in
+	 * role by its id, is a 400. Repeated roles are ignored, and the
+	 * policy reads them back in the order given.
+	 * 
+	 * [ListRoles]: crate::api::read::ListRoles
 	 */
-	filesystems?: FilesystemId[];
+	roles?: string[];
 	/**
-	 * Grant every filesystem, current and future, bypassing
-	 * `filesystems`.
+	 * The capabilities to grant besides the roles'. Each needs the
+	 * policy to hold a scope of its kind (`secret:*` the
+	 * environments, `file:*` the filesystems, `encryption_key:*` the
+	 * encryption keys, `provider:*` the providers, `device:*` /
+	 * `onboarding_key:*` / `user:*` and the policy writes the managed
+	 * groups; the global capabilities none): a 400 otherwise.
+	 * Repeated capabilities
+	 * are ignored. The caller must hold everything the policy grants
+	 * (403 otherwise).
 	 */
-	all_filesystems?: boolean;
+	capabilities?: Capability[];
 	/**
-	 * Secret environments the groups may read secrets in, values
-	 * included (secret reads, env file exports, Vault API reads,
-	 * interpolation into files), and with `secret_write` also
-	 * manage secrets in. A grant also covers what the environment
-	 * inherits from its ancestors, never its descendants.
-	 * Duplicate ids are ignored.
+	 * The environments the environment scoped capabilities apply
+	 * to, or `["*"]` alone for every environment, current and future.
+	 * An id covers that environment, and what it inherits from its
+	 * ancestors. A subtree entry `"<id>/*"`
+	 * ([SUBTREE_SUFFIX](crate::entities::policy::SUBTREE_SUFFIX))
+	 * covers every environment below that one, current and future,
+	 * but not the environment itself: list both to cover both.
+	 * Granting a subtree takes holding the capabilities over it, or
+	 * over a subtree above it (403 otherwise). A malformed entry or
+	 * an unknown id is a 400. Repeated entries are ignored.
 	 */
-	environments?: EnvironmentId[];
+	environments?: string[];
 	/**
-	 * Grant every environment, current and future, bypassing
-	 * `environments`.
+	 * The filesystems the filesystem scoped capabilities apply to, or
+	 * `["*"]` alone for every filesystem, current and future. A
+	 * filesystem id covers the whole filesystem. A path entry
+	 * `"<id>/<path>"` covers the node at that path, and
+	 * `"<id>/<path>/*"`
+	 * ([SUBTREE_SUFFIX](crate::entities::policy::SUBTREE_SUFFIX))
+	 * everything below the folder at the path, current and future,
+	 * but not the folder itself: list both to cover both. The
+	 * filesystem is held by id and the path by its text, which need
+	 * not exist yet. Granting a path entry takes holding the
+	 * capabilities on the filesystem, on the same entry, or on a
+	 * folder entry above it (403 otherwise). An unknown filesystem id,
+	 * a path on `"*"` or on the filesystem alone (`"<id>/*"`: write
+	 * the id), an empty or invalid component, or a path on another
+	 * scope is a 400. Repeated entries are ignored.
 	 */
-	all_environments?: boolean;
+	filesystems?: string[];
 	/**
-	 * Give the groups write access to configured filesystems.
-	 * Otherwise access is read only.
+	 * The encryption keys the key scoped capabilities apply to, by
+	 * id, or `["*"]` alone for every key. An unknown id is a 400.
+	 * Repeated ids are ignored.
 	 */
-	filesystem_write?: boolean;
+	encryption_keys?: string[];
 	/**
-	 * Let the groups create / update / delete secrets in the
-	 * granted environments. Otherwise the groups can read the
-	 * secrets, values included, but not change them.
+	 * The providers the provider scoped capabilities apply to, by
+	 * id, or `["*"]` alone for every provider. An unknown id is a
+	 * 400. Repeated ids are ignored.
 	 */
-	secret_write?: boolean;
+	providers?: string[];
 	/**
-	 * Encryption keys the groups may use through the WrapKey /
-	 * UnwrapKey api, while the key holds the `kms` flag. Duplicate
-	 * ids are ignored.
+	 * The groups the device, onboarding key and user capabilities
+	 * apply within, or `["*"]` alone for every group. Stored
+	 * trimmed, without empty or repeated groups.
 	 */
-	encryption_keys?: EncryptionKeyId[];
-	/**
-	 * Grant every encryption key holding the `kms` flag, current
-	 * and future, bypassing `encryption_keys`.
-	 */
-	all_encryption_keys?: boolean;
+	managed_groups?: string[];
 }
 
 /**
@@ -3847,10 +4653,11 @@ export interface CreatePolicy {
  * [crate::api::write::CreateEncryptionKey], secret mappings with
  * [crate::api::write::CreateSecretMapping], filesystems with
  * [crate::api::write::CreateFilesystem].
- * Admin only; the fields naming a path on the Core host
+ * Needs `provider:create`, and `encryption_key:attach` on a chosen
+ * `encryption_key`. The fields naming a path on the Core host
  * (`token_path`, `certificate_path`, `certificate_key_path`,
- * `jwt_path`, a Git endpoint that is not an https URL) take a
- * super admin.
+ * `jwt_path`, a Git endpoint that is not an https URL) take an
+ * admin.
  * Response: [CreateProviderResponse].
  */
 export interface CreateProvider {
@@ -3868,19 +4675,19 @@ export interface CreateProvider {
 	 * For Cicada kind (required), the remote Core's address,
 	 * eg. `https://cicada.example.com` (`http://` is allowed, but
 	 * then the secret values, file contents and key material travel
-	 * unencrypted; never a local path, even for a super admin).
+	 * unencrypted; never a local path, even for an admin).
 	 * For Git kind (required), the base https URL repository paths
 	 * are appended to, eg. `https://github.com`.
 	 * 
 	 * Endpoints must not carry URL userinfo
 	 * (`scheme://user:password@host`): 400. The credential belongs
 	 * in `credential` / `token_path`. An endpoint is far less
-	 * guarded (it reaches error messages and non-admin reads).
+	 * guarded (it reaches error messages and `provider:read` reads).
 	 * 
 	 * Git: cleartext `http://` is refused (the token would go out
 	 * unencrypted), and an endpoint that is not an https URL (a
 	 * local path or a `file://` URL, which git clones straight off
-	 * the Core host) is super admin only (403 for other admins): it
+	 * the Core host) is admin only (403 otherwise): it
 	 * names a location on the Core host. The other kinds allow
 	 * `http://` (an in-cluster OpenBao over plain http is a common
 	 * and contained deployment), warned on.
@@ -3999,11 +4806,11 @@ export interface CreateProvider {
 	 * store the credential inline: see `credential`.
 	 * 
 	 * The credential file path fields (this, `certificate_path`,
-	 * `certificate_key_path`) are super admin only (403 for other
-	 * admins): Core reads the files and sends their contents to
-	 * `endpoint` / `auth_endpoint`, so a path could otherwise pass
-	 * on any file Core can read, such as its own JWT secret,
-	 * database password or Disk key files.
+	 * `certificate_key_path`) are admin only (403 otherwise): Core
+	 * reads the files and sends their contents to `endpoint` /
+	 * `auth_endpoint`, so a path could otherwise pass on any file
+	 * Core can read, such as its own JWT secret, database password
+	 * or Disk key files.
 	 */
 	token_path?: string;
 	/**
@@ -4011,14 +4818,14 @@ export interface CreateProvider {
 	 * required). Path to a PEM file on the Core host containing the
 	 * mTLS access certificate. May also hold the private key
 	 * (combined PEM) when `certificate_key_path` is not set.
-	 * Super admin only (403), like `token_path`.
+	 * Admin only (403), like `token_path`.
 	 */
 	certificate_path?: string;
 	/**
 	 * OvhKms kind only (optional). Path to a PEM file on the Core
 	 * host containing the private key for the mTLS access
 	 * certificate, when it is not combined into `certificate_path`.
-	 * Super admin only (403), like `token_path`.
+	 * Admin only (403), like `token_path`.
 	 */
 	certificate_key_path?: string;
 	/**
@@ -4050,7 +4857,7 @@ export interface CreateProvider {
 	 * (`federation_idp` and `project_id` required, `credential_id`
 	 * absent). 400 on OvhKms and Git. Cannot be combined with
 	 * `credential` / `certificate` or the credential file paths:
-	 * the provider holds no credential. Super admin only (403),
+	 * the provider holds no credential. Admin only (403),
 	 * like the credential file paths: Core sends the file's
 	 * contents to the endpoint.
 	 */
@@ -4078,8 +4885,11 @@ export interface CreateProvider {
 /**
  * Create a single-use recovery key for a device, to hand to its
  * periphery (`CICADA_RECOVERY_KEY`) when the device's own key no
- * longer authenticates. Admin only. The private key is in the
- * response and nowhere else. Response: [CreateRecoveryKeyResponse].
+ * longer authenticates. Needs `device:credential` on the device
+ * (within the caller's managed groups). The key takes over
+ * everything the device's groups grant, so they must grant nothing
+ * the caller does not hold. The private key is in the response and
+ * nowhere else. Response: [CreateRecoveryKeyResponse].
  * 
  * From a session, a login within `reauthentication_window_seconds`
  * is needed (403 "Reauthentication required" otherwise): the key
@@ -4106,6 +4916,27 @@ export interface CreateRecoveryKeyResponse {
 	private_key: string;
 	/** The created recovery key record */
 	created: RecoveryKeyRecord;
+}
+
+/**
+ * Create a custom role: a named set of capabilities policies
+ * grant by the role's id. Needs `role:create`. Creating a role
+ * grants nothing: a policy granting it is checked when it does.
+ * Response: [CreateRoleResponse].
+ */
+export interface CreateRole {
+	/**
+	 * The role's name, unique among roles. Stored trimmed; empty,
+	 * over 255 bytes or a built-in role's name is refused (400).
+	 */
+	name: string;
+	/** What the role is for. */
+	description?: string;
+	/**
+	 * The capabilities the role holds. Stored once each, in catalog
+	 * order. A role holds capabilities alone, never other roles.
+	 */
+	capabilities?: Capability[];
 }
 
 /**
@@ -4145,7 +4976,8 @@ export interface CreateSecret {
  * Create a secret mapping: one resolution rule on a secret
  * provider — which remote location (mode + path) serves the
  * environment. The mapping is verified against the remote store
- * before it is created. Admin only.
+ * before it is created. Needs `mapping:create` on the environment,
+ * and `provider:attach` on the provider.
  * Response: [CreateSecretMappingResponse].
  */
 export interface CreateSecretMapping {
@@ -4189,10 +5021,11 @@ export interface CreateSecretMapping {
 }
 
 /**
- * Create a local user with username and password. Admin only.
+ * Create a local user with username and password. Needs
+ * `user:create` on the user's groups, and an admin for an admin.
  * Response: [CreateUserResponse].
  * 
- * Creating an admin or super admin needs, from a session, a login
+ * Creating an admin needs, from a session, a login
  * within `reauthentication_window_seconds` (403 "Reauthentication
  * required" otherwise); an api key, its tokens and a signing key
  * have no login and pass.
@@ -4223,17 +5056,11 @@ export interface CreateUser {
 	 */
 	groups?: string[];
 	/**
-	 * User has full API access as an administrator.
-	 * Only a super admin can create a user with this set.
+	 * The user is an admin (see
+	 * [UserEntity](crate::entities::user::UserEntity)). Only an admin
+	 * creates a user with this set (403 otherwise).
 	 */
 	admin?: boolean;
-	/**
-	 * User can grant and revoke other users' `admin` and
-	 * `super_admin` flags, and is the only kind of user who can
-	 * edit or delete another admin.
-	 * Only a super admin can create a user with this set.
-	 */
-	super_admin?: boolean;
 	/**
 	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
 	 * from which the user's logins and api calls are accepted.
@@ -4243,7 +5070,8 @@ export interface CreateUser {
 }
 
 /**
- * Delete a checkpoint. Admin only.
+ * Delete a checkpoint. Needs `checkpoint:delete` on the target's
+ * filesystem or environment.
  * Response: [DeleteCheckpointResponse].
  * 
  * A target's newest checkpoint cannot be deleted (400): its value
@@ -4258,7 +5086,8 @@ export interface DeleteCheckpoint {
 }
 
 /**
- * Delete a device. Admin only.
+ * Delete a device. Needs `device:delete` on the device (within
+ * the caller's managed groups).
  * Response: [DeleteDeviceResponse].
  */
 export interface DeleteDevice {
@@ -4267,11 +5096,13 @@ export interface DeleteDevice {
 }
 
 /**
- * Delete an encryption key. Response: [DeleteEncryptionKeyResponse].
+ * Delete an encryption key. Needs `encryption_key:delete` on an
+ * active one. Response: [DeleteEncryptionKeyResponse].
  * 
  * An active encryption key is moved to the archive, from which it
  * can be restored ([RestoreEncryptionKey]) or deleted again.
- * Deleting an already archived key removes it permanently.
+ * Deleting an already archived key removes it permanently, which
+ * needs `encryption_key:purge` on it (403 otherwise).
  * 
  * An active key can only be archived while no active item
  * references it (400 otherwise); move them off of it
@@ -4284,11 +5115,11 @@ export interface DeleteDevice {
  * them. It either lands first (and the delete is refused) or
  * waits for the archive.
  * 
- * Archiving the app key takes a super admin (403 for other
- * admins), and so do archiving and permanently deleting a key
- * holding the `kms` flag (it survives the archive): the Cores
- * wrapped under it pause until the key is restored, and lose
- * their keys for good once it is purged.
+ * Archiving the app key takes an admin (403 otherwise), and so do
+ * archiving and permanently deleting a key holding the `kms` flag
+ * (it survives the archive): the Cores wrapped under it pause
+ * until the key is restored, and lose their keys for good once it
+ * is purged.
  */
 export interface DeleteEncryptionKey {
 	/** The encryption key id */
@@ -4296,14 +5127,15 @@ export interface DeleteEncryptionKey {
 }
 
 /**
- * Delete a secret environment. Admin only.
- * Response: [DeleteEnvironmentResponse].
+ * Delete a secret environment. Needs `environment:delete` on an
+ * active one. Response: [DeleteEnvironmentResponse].
  * 
  * An active environment is moved to the archive, from which it
  * can be restored ([RestoreEnvironment]) or deleted again. While
  * archived it stops resolving (interpolation and the Vault API
  * skip it); its secrets stay put. Deleting an already archived
- * environment removes it permanently.
+ * environment removes it permanently, which needs
+ * `environment:purge` on it (403 otherwise).
  * 
  * An environment with active children is not archived (409):
  * archive the children first (or in the same batch). Likewise a
@@ -4319,12 +5151,13 @@ export interface DeleteEnvironment {
 }
 
 /**
- * Delete a filesystem. Response: [DeleteFilesystemResponse].
+ * Delete a filesystem. Needs `filesystem:delete` on an active one.
+ * Response: [DeleteFilesystemResponse].
  * 
  * An active filesystem is moved to the archive, from which it can
  * be restored ([RestoreFilesystem]) or deleted again. Deleting an
- * already archived filesystem removes it permanently, which takes
- * an admin: anyone else's is refused (403).
+ * already archived filesystem removes it permanently, which needs
+ * `filesystem:purge` on it (403 otherwise).
  * 
  * WARNING. Permanent deletion also deletes all nodes on the
  * filesystem, including archived ones.
@@ -4335,13 +5168,16 @@ export interface DeleteFilesystem {
 }
 
 /**
- * Delete a filesystem node. Response: [DeleteNodeResponse].
+ * Delete a filesystem node. Needs `file:delete` on an active one
+ * (a folder's subtree included). Response: [DeleteNodeResponse].
  * 
  * An active node is moved to the archive (folders take their whole
- * subtree along, unless `move_children` is passed), from which it
+ * subtree along, unless `move_children` is passed, which is a move
+ * of each child: `file:move` and `file:read` on them, and
+ * `file:create` covering where they land), from which it
  * can be restored ([RestoreNode]) or deleted again. Deleting an
  * already archived node removes it (and its subtree) permanently,
- * which takes an admin: anyone else's is refused (403).
+ * which needs `file:purge` on it (403 otherwise).
  */
 export interface DeleteNode {
 	/** The node id */
@@ -4371,7 +5207,8 @@ export interface DeleteNode {
 }
 
 /**
- * Delete an onboarding key. Admin only.
+ * Delete an onboarding key. Needs `onboarding_key:delete` on the
+ * key (within the caller's managed groups).
  * Response: [DeleteOnboardingKeyResponse].
  */
 export interface DeleteOnboardingKey {
@@ -4380,7 +5217,8 @@ export interface DeleteOnboardingKey {
 }
 
 /**
- * Delete a policy. Admin only.
+ * Delete a policy. Needs `policy:delete` within the managed groups
+ * over the policy's `groups`, as [CreatePolicy] takes it.
  * Response: [DeletePolicyResponse].
  */
 export interface DeletePolicy {
@@ -4389,7 +5227,9 @@ export interface DeletePolicy {
 }
 
 /**
- * Delete a provider. Response: [DeleteProviderResponse].
+ * Delete a provider. Needs `provider:delete` on an active one, and
+ * `provider:purge` on an archived one (403 otherwise).
+ * Response: [DeleteProviderResponse].
  * 
  * An active provider is moved to the archive, from which it can
  * be restored ([RestoreProvider]) or deleted again. While
@@ -4405,7 +5245,7 @@ export interface DeletePolicy {
  * A provider can only be archived while no active encryption key
  * lives on it (delete the keys first); archived keys keep pinning
  * it, so the permanent delete is refused until they are purged
- * too. Admin only.
+ * too.
  */
 export interface DeleteProvider {
 	/** The provider id */
@@ -4413,7 +5253,9 @@ export interface DeleteProvider {
 }
 
 /**
- * Delete a recovery key. Admin only.
+ * Delete a recovery key. Needs `device:credential` on its device
+ * (within the caller's managed groups): a key of a device outside
+ * them is the 404 of a missing one.
  * Response: [DeleteRecoveryKeyResponse].
  */
 export interface DeleteRecoveryKey {
@@ -4422,14 +5264,25 @@ export interface DeleteRecoveryKey {
 }
 
 /**
- * Delete a secret. Response: [DeleteSecretResponse].
+ * Delete a custom role, permanently. Needs `role:delete`. A role a
+ * policy still grants is refused (409, naming the policies), and
+ * so is a built-in role (400). Response: [DeleteRoleResponse].
+ */
+export interface DeleteRole {
+	/** The role id. */
+	id: RoleId;
+}
+
+/**
+ * Delete a secret. Needs `secret:delete` on the environment of an
+ * active one. Response: [DeleteSecretResponse].
  * 
  * An active secret is moved to the archive, from which it can be
  * restored ([RestoreSecret]) or deleted again. Deleting an already
- * archived secret removes it permanently, which takes an admin:
- * anyone else's is refused (403). A secret moved to
- * another environment while the delete runs makes it fail with
- * 409; retry.
+ * archived secret removes it permanently, which needs
+ * `secret:purge` on its environment (403 otherwise). A secret
+ * moved to another environment while the delete runs makes it
+ * fail with 409; retry.
  */
 export interface DeleteSecret {
 	/** The secret id */
@@ -4439,7 +5292,8 @@ export interface DeleteSecret {
 /**
  * Delete a secret mapping (its environment falls back to the
  * remaining chain). Mappings are configuration and delete
- * directly, without an archive stop. Admin only.
+ * directly, without an archive stop. Needs `mapping:delete` on the
+ * mapping's environment.
  * Response: [DeleteSecretMappingResponse].
  */
 export interface DeleteSecretMapping {
@@ -4450,14 +5304,54 @@ export interface DeleteSecretMapping {
 /**
  * Delete a user. Response: [DeleteUserResponse].
  * 
- * Admins delete the users without admin. Deleting an admin, a
- * super admin included, requires super admin (403 otherwise).
- * Deleting the last enabled super admin is refused (409
- * Conflict).
+ * Needs `user:delete` on the user's groups, for a user without
+ * admin. Deleting an admin takes an admin (403 otherwise).
+ * Deleting the last enabled admin is refused (409 Conflict).
  */
 export interface DeleteUser {
 	/** The user ID */
 	id: UserId;
+}
+
+/**
+ * A capability a principal holds: where, and the grants it comes
+ * from ([GetEffectiveAccess]).
+ * 
+ * [GetEffectiveAccess]: crate::api::read::GetEffectiveAccess
+ */
+export interface EffectiveCapability {
+	/** The capability. */
+	capability: Capability;
+	/**
+	 * Held on everything of its scope kind (a global capability:
+	 * held).
+	 */
+	all: boolean;
+	/** Otherwise the ids it is held on, the union of its sources'. */
+	ids: string[];
+	/** The names of `ids`, index aligned with it. */
+	names: string[];
+	/**
+	 * The environments it is held on every environment below of,
+	 * the union of its sources' (see [AccessSource::subtrees]).
+	 */
+	subtrees: string[];
+	/** The paths of `subtrees`, index aligned with it. */
+	subtree_names: string[];
+	/**
+	 * The path entries it is held on, the union of its sources'
+	 * (see [AccessSource::paths]).
+	 */
+	paths: string[];
+	/** The names of `paths`, index aligned with it. */
+	path_names: string[];
+	/**
+	 * The container kinds it is held on everything of, besides `ids`
+	 * (see [AccessSource::all_kinds]).
+	 */
+	all_kinds: ScopeKind[];
+	/** The grants it comes from, each with where it applies. */
+	sources: AccessSource[];
 }
 
 /**
@@ -4497,13 +5391,146 @@ export interface EncryptedData {
  * separate credentials: they keep working (disable or delete them
  * to stop them).
  * 
- * Any user ends their own sessions. Ending another user's is admin
- * only, and another admin's, a super admin's included, takes a
- * super admin. Response: [EndUserSessionsResponse].
+ * Any user ends their own sessions. Ending another user's needs
+ * `user:session` on its groups, and another admin's takes an
+ * admin. Response: [EndUserSessionsResponse].
  */
 export interface EndUserSessions {
 	/** The user ID. None for the calling user. */
 	id?: UserId;
+}
+
+/**
+ * A user or device whose access is inspected
+ * ([GetEffectiveAccess], [ExplainAccess]).
+ * 
+ * [GetEffectiveAccess]: crate::api::read::GetEffectiveAccess
+ * [ExplainAccess]: crate::api::read::ExplainAccess
+ */
+export type AccessPrincipal = 
+	/** A user, by id or username. */
+	| { type: "User", id: string }
+	/** A device, by id. */
+	| { type: "Device", id: string };
+
+/**
+ * What [ExplainAccess] checks a capability on: a resource of the
+ * capability's scope kind. A checkpoint capability takes an
+ * environment or a filesystem, an identity capability (`device:`,
+ * `onboarding_key:`, `user:`) the principal it would act on, a
+ * policy write the policy. Each is addressed like its Get read
+ * takes it.
+ * 
+ * [ExplainAccess]: crate::api::read::ExplainAccess
+ */
+export type AccessTarget = 
+	/** An environment, by id or path. */
+	| { type: "Environment", id: string }
+	/**
+	 * A filesystem, by id or name: the capability on the whole
+	 * filesystem. A path entry's holder is answered through [Node].
+	 * 
+	 * [Node]: AccessTarget::Node
+	 */
+	| { type: "Filesystem", id: string }
+	/**
+	 * A file or folder, by node id: the capability on that node, by
+	 * its path (the filesystem whole, the node's own path entry, or a
+	 * folder entry above it).
+	 */
+	| { type: "Node", id: string }
+	/** An encryption key, by id or the name of an active one. */
+	| { type: "EncryptionKey", id: string }
+	/** A provider, by id. */
+	| { type: "Provider", id: string }
+	/** A user, by id or username. */
+	| { type: "User", id: string }
+	/** A device, by id. */
+	| { type: "Device", id: string }
+	/** An onboarding key, by id. */
+	| { type: "OnboardingKey", id: string }
+	/** A policy, by id or name. */
+	| { type: "Policy", id: string };
+
+/**
+ * Whether a user or device holds `capability` on `target`: the
+ * grants that give it there, or why it is denied, with the grants
+ * giving it elsewhere. An identity capability reaches a principal
+ * whose groups all fall within the managed groups of its grants
+ * (never an admin, and one of no group from every group alone),
+ * and a policy write a policy the same way (one for every user, or
+ * of no group, from every group alone): the groups no grant covers
+ * are named.
+ * 
+ * Needs what [GetEffectiveAccess] needs, and the target in sight:
+ * the list capability of an environment, filesystem, encryption key
+ * or provider, `file:list` on a node (or the node on the way down
+ * to a path the caller holds), the read of a user, device or
+ * onboarding key (an admin user an admin's). A file capability
+ * takes a filesystem (held whole) or a node (by its path: the
+ * filesystem whole, the node's own path entry, or a folder entry
+ * above it). A target that does not fit the capability's scope
+ * kind is a 400, and so is one sent for a global capability, or
+ * none for another.
+ * Response: [ExplainAccessResponse].
+ */
+export interface ExplainAccess {
+	/** The user or device. */
+	principal: AccessPrincipal;
+	/** The capability. */
+	capability: Capability;
+	/** What to check it on. None for a global capability. */
+	target?: AccessTarget;
+}
+
+/**
+ * Why [ExplainAccess] finds a capability denied.
+ * 
+ * [ExplainAccess]: crate::api::read::ExplainAccess
+ */
+export enum AccessDenial {
+	/**
+	 * A device holds the `secret:` and `file:` capabilities alone.
+	 * No grant gives it another.
+	 */
+	DeviceCapability = "DeviceCapability",
+	/**
+	 * The target is an admin. The identity capabilities never reach
+	 * an admin user.
+	 */
+	AdminTarget = "AdminTarget",
+	/** No grant gives the capability on the target. */
+	NotGranted = "NotGranted",
+	/**
+	 * The grants give it, but the principal is disabled, and Core
+	 * refuses it before any capability counts.
+	 */
+	Disabled = "Disabled",
+}
+
+/** Response for [ExplainAccess]. */
+export interface ExplainAccessResponse {
+	/** Whether the principal may use the capability on the target. */
+	allowed: boolean;
+	/** Why not, when it may not. */
+	denial?: AccessDenial;
+	/** An admin user, holding every capability on everything. */
+	admin: boolean;
+	/** Whether the principal is enabled. */
+	enabled: boolean;
+	/**
+	 * The grants giving the capability on the target. For an
+	 * identity capability or a policy write, those covering any of
+	 * the target's groups.
+	 */
+	matched: AccessSource[];
+	/** The grants giving the capability, but not on the target. */
+	elsewhere: AccessSource[];
+	/**
+	 * For an identity capability or a policy write: the target's
+	 * groups outside the managed groups of every grant.
+	 */
+	outside_groups: string[];
 }
 
 /**
@@ -4517,6 +5544,9 @@ export interface EndUserSessions {
  * neither an inode nor a name is a 400. Only active nodes of an
  * active filesystem are found (404 otherwise). A file whose
  * encryption key awaits initialization is a 409, as on [GetNode].
+ * Needs `file:read` on the node (403): on a filesystem the client
+ * reads somewhere, a folder on the way down to a path entry it
+ * holds is served too, as a mount resolves its folders by path.
  */
 export interface FindNode {
 	/** Filesystem id */
@@ -4593,6 +5623,9 @@ export interface FindNodeMetadata {
  * Only active nodes of an active filesystem are found (404
  * otherwise). A file whose encryption key awaits initialization
  * is a 409, as on [GetNode].
+ * Needs `file:read` on the node (403): on a filesystem the client
+ * reads somewhere, a folder on the way down to a path entry it
+ * holds is served too, as a mount resolves its folders by path.
  */
 export interface FindNodeWithPath {
 	/** Filesystem id */
@@ -4633,7 +5666,7 @@ export interface FindSecret {
  * its `count`, and a request addressing several resources (a
  * batch delete, a secret create recorded against the secret and
  * its environment) counts once per resource. Failed requests are
- * counted separately as errors. Admin only, like [ListLogs].
+ * counted separately as errors. Needs `log:read`, like [ListLogs].
  * Response: [GetActivityResponse].
  */
 export interface GetActivity {
@@ -4763,9 +5796,10 @@ export interface GetApiTokenInfoResponse {
  * Get a specific checkpoint by id, with its decrypted data.
  * Response: [GetCheckpointResponse].
  * 
- * Users only, with read access to the checkpoint's target, like
- * [ListCheckpoints] (FORBIDDEN otherwise; a checkpoint of an
- * archived target is admins only, a 404 to anyone else).
+ * Users only, with `file:read` on the target's filesystem or
+ * `secret:read` on its environment (FORBIDDEN otherwise; a
+ * checkpoint of an archived target is admins only, a 404 to anyone
+ * else).
  */
 export interface GetCheckpoint {
 	/** Checkpoint id */
@@ -4775,7 +5809,7 @@ export interface GetCheckpoint {
 /**
  * Get a checkpoint's list info (name, target, timestamps) by id,
  * without fetching or decrypting its data, for rendering
- * references cheaply. Users only, with read access to the
+ * references cheaply. Users only, with the list of the
  * checkpoint's target, like [ListCheckpoints] (FORBIDDEN
  * otherwise; a checkpoint of an archived target is admins only,
  * a 404 to anyone else). Response: [GetCheckpointInfoResponse].
@@ -4827,10 +5861,13 @@ export interface GetCoreInfoResponse {
 
 /**
  * Get counts of active (non archived) resources, for dashboards;
- * cheaper than listing. Users only (devices are refused). The
- * filesystem, file, environment, secret and mapping counts only
- * cover what the client is granted. The access counts
- * (users, devices, ...) are admin only: null for everyone else.
+ * cheaper than listing. Needs `count:read`, users only (devices
+ * are refused). Each count covers what the client's listings show
+ * it: the filesystems of `filesystem:list` and their files of
+ * `file:list`, the environments of `environment:list` and their
+ * secrets and mappings of `secret:list` / `mapping:list`, the
+ * providers and keys of their `list`. The access counts follow the identity capabilities
+ * and `policy:read` the same way.
  * Response: [GetCountsResponse].
  */
 export interface GetCounts {
@@ -4858,12 +5895,16 @@ export interface GetCountsResponse {
 	providers: number;
 	/** Active encryption keys. */
 	encryption_keys: number;
-	/** The access control counts. Admin only: null for other clients. */
+	/**
+	 * The access control counts. Null for a client seeing no users,
+	 * devices, onboarding keys or policies.
+	 */
 	access?: AccessCounts;
 }
 
 /**
- * Get a device by id. Admin only.
+ * Get a device by id. Needs `device:read` (or any other `device`
+ * capability) on the device (within the caller's managed groups).
  * Response: [DeviceRecord].
  */
 export interface GetDevice {
@@ -4906,9 +5947,59 @@ export interface GetDevicePublicKeyInfoResponse {
 }
 
 /**
- * Get an encryption key. Users only (devices are refused).
- * An archived key is served to admins only: to anyone else it is
- * the 404 of a missing one. Response: [EncryptionKeyEntity].
+ * What a user or device may do: every capability it holds, with
+ * where, and the grants it comes from (a policy's own capability,
+ * a role the policy grants, implied group access). An admin holds
+ * every capability on everything: `admin`, and no capability is
+ * listed. A disabled principal is listed with what its grants give
+ * once it is enabled.
+ * 
+ * Needs `policy:read`, and `user:read` / `device:read` reaching the
+ * principal (the caller's own user needs no `user:read`). An admin
+ * user is an admin's to inspect.
+ * Response: [GetEffectiveAccessResponse].
+ */
+export interface GetEffectiveAccess {
+	/** The user or device. */
+	principal: AccessPrincipal;
+}
+
+/** Response for [GetEffectiveAccess]. */
+export interface GetEffectiveAccessResponse {
+	/** The principal's id. */
+	id: string;
+	/** The principal's username, or the device's name. */
+	name: string;
+	/**
+	 * Whether the principal is enabled. Core refuses a disabled one
+	 * before any capability counts.
+	 */
+	enabled: boolean;
+	/**
+	 * An admin user, holding every capability on everything,
+	 * and the powers only an admin holds, which no capability grants.
+	 */
+	admin: boolean;
+	/** The groups the grants derive from. */
+	groups: string[];
+	/**
+	 * Whether implied group access applies to the principal's kind
+	 * (the Core config).
+	 */
+	implied_access: boolean;
+	/**
+	 * Every capability the principal holds, in catalog order. Empty
+	 * for an admin.
+	 */
+	capabilities: EffectiveCapability[];
+}
+
+/**
+ * Get an encryption key. Users only (devices are refused), with
+ * `encryption_key:list` on it: one the client does not list is the
+ * 404 of a missing one. An archived key is served with
+ * `encryption_key:read` on it alone, and connection config is
+ * redacted without it. Response: [EncryptionKeyEntity].
  */
 export interface GetEncryptionKey {
 	/** The encryption key id */
@@ -4918,7 +6009,15 @@ export interface GetEncryptionKey {
 /**
  * Get everything encrypted with an encryption key,
  * including archived items still holding encrypted data.
- * Admin only. Response: [GetEncryptionKeyUsageResponse].
+ * Needs `encryption_key:read` on the key. Each list holds what the
+ * caller's own listings show it: the filesystems and environments
+ * it lists, the nodes and secrets (and their checkpoints) of the
+ * ones whose files and secrets it lists, the providers it lists
+ * (redacted without `provider:read`), and the users its `user:read`
+ * reaches. The login providers come without their configuration to
+ * anyone but an admin. `in_use` and `stored_bytes` count
+ * everything.
+ * Response: [GetEncryptionKeyUsageResponse].
  */
 export interface GetEncryptionKeyUsage {
 	/** The encryption key id */
@@ -4973,8 +6072,8 @@ export interface GetEncryptionKeyUsageResponse {
 
 /**
  * Get an active secret environment by id or path (`app/prod`),
- * including the calling client's read / write access to it.
- * FORBIDDEN (403) unless the client may read secrets in it.
+ * including the calling client's capabilities on it. FORBIDDEN
+ * (403) unless the client holds `environment:list` on it.
  * Response: [GetEnvironmentResponse].
  */
 export interface GetEnvironment {
@@ -5129,8 +6228,10 @@ export interface GetFilesystem {
  * [SyncFilesystemFiles](crate::api::write::SyncFilesystemFiles).
  * Response: [GetFilesystemFilesResponse].
  * 
- * The whole subtree is walked, entries sorted by path. Contents
- * decrypt strictly: any file whose encryption key is not
+ * The whole subtree is walked, entries sorted by path. Needs
+ * `file:read` somewhere in the filesystem (403); through a path
+ * entry, the files it covers under the folder alone are returned.
+ * Contents decrypt strictly: any file whose encryption key is not
  * initialized fails the request rather than silently dropping
  * out. The response carries every file's contents, so the read is
  * audited like the other content reads (one record, targeting the
@@ -5149,6 +6250,42 @@ export interface GetFilesystemFiles {
 }
 
 /**
+ * Get what needs attention, for dashboards: encryption keys
+ * waiting to be initialized, filesystems whose last sync failed,
+ * unfinished key moves, cipher conversions and rotations, and
+ * enabled onboarding keys expired or expiring within 7 days.
+ * Needs `health:read`, users only (devices are refused). Each issue
+ * is within what the client's listings show it: the keys of
+ * `encryption_key:list` (an unfinished move or conversion takes
+ * `encryption_key:read` on the key, like the counts on its
+ * record), the filesystems of `filesystem:list`, the environments
+ * of `environment:list`, the onboarding keys of its onboarding key
+ * capabilities.
+ * Response: [GetHealthResponse].
+ */
+export interface GetHealth {
+}
+
+/**
+ * What the requesting client may do: every capability it holds,
+ * its policies' and roles' and its implied access, with where.
+ * Response: [GetMyAccessResponse].
+ */
+export interface GetMyAccess {
+}
+
+/** Response for [GetMyAccess]. */
+export interface GetMyAccessResponse {
+	/**
+	 * An admin: every capability on everything, and the
+	 * powers only an admin holds, which no capability grants.
+	 */
+	admin: boolean;
+	/** Every capability the client holds, in catalog order. */
+	grants: CapabilityGrant[];
+}
+
+/**
  * Get a node. Response: [NodeEntity].
  * 
  * A node of an archived filesystem is a 404, like a missing one.
@@ -5160,6 +6297,9 @@ export interface GetFilesystemFiles {
  * could be taken for an empty one (so are [FindNode] and
  * [FindNodeWithPath]); [FindNodeMetadata] and [GetNodeInfo] serve
  * it as usual.
+ * Needs `file:read` on the node (403): on a filesystem the client
+ * reads somewhere, a folder on the way down to a path entry it
+ * holds is served too, as a mount resolves its folders by path.
  */
 export interface GetNode {
 	/** The node id */
@@ -5195,7 +6335,9 @@ export interface GetNodeInfo {
 }
 
 /**
- * Get an onboarding key by id. Admin only.
+ * Get an onboarding key by id. Needs `onboarding_key:read` (or any
+ * other `onboarding_key` capability) on the key (within the
+ * caller's managed groups).
  * Response: [OnboardingKeyRecord].
  */
 export interface GetOnboardingKey {
@@ -5204,7 +6346,7 @@ export interface GetOnboardingKey {
 }
 
 /**
- * Get a specific policy by id or name. Admin only.
+ * Get a specific policy by id or name. Needs `policy:read`.
  * Response: [GetPolicyResponse].
  */
 export interface GetPolicy {
@@ -5213,10 +6355,11 @@ export interface GetPolicy {
 }
 
 /**
- * Get a provider. Users only (devices are refused).
- * An archived provider is served to admins only: to anyone else
- * it is the 404 of a missing one. Connection config is redacted
- * for non-admin users.
+ * Get a provider. Users only (devices are refused), with
+ * `provider:list` on it: one the client does not list is the 404
+ * of a missing one. An archived provider is served with
+ * `provider:read` on it alone, and connection config is redacted
+ * without it.
  * Response: [GetProviderResponse].
  */
 export interface GetProvider {
@@ -5225,8 +6368,17 @@ export interface GetProvider {
 }
 
 /**
- * Get a secret, with its decrypted data. FORBIDDEN unless the
- * client may read secrets in the secret's environment. An archived
+ * Get a role by id, or a built-in role by its name. Needs
+ * `role:read`. Response: [GetRoleResponse].
+ */
+export interface GetRole {
+	/** The role id, or a built-in role's name. */
+	id: RoleId;
+}
+
+/**
+ * Get a secret, with its decrypted data. FORBIDDEN without
+ * `secret:read` on the secret's environment. An archived
  * secret, or one in an archived environment, is served to admins
  * only: to anyone else it is the 404 of a missing one.
  * Response: [SecretEntity].
@@ -5240,9 +6392,9 @@ export interface GetSecret {
  * Get a secret's list info (name, environment, encryption key) by
  * id, without fetching or decrypting its data, for rendering
  * references cheaply. Users only (devices are refused), like
- * [ListSecrets]; FORBIDDEN unless the client may read secrets in
- * the secret's environment. Archived secrets are admins only, as
- * on [GetSecret]. Response: [GetSecretInfoResponse].
+ * [ListSecrets]; FORBIDDEN without `secret:list` on the secret's
+ * environment. Archived secrets are admins only, as on
+ * [GetSecret]. Response: [GetSecretInfoResponse].
  */
 export interface GetSecretInfo {
 	/** The secret id */
@@ -5251,9 +6403,9 @@ export interface GetSecretInfo {
 
 /**
  * Get a secret mapping. Users only (devices are refused), with
- * read on the mapping's environment (403 otherwise). A mapping of
- * an archived environment is served to admins only: to anyone
- * else it is the 404 of a missing one.
+ * `mapping:list` on the mapping's environment (403 otherwise). A
+ * mapping of an archived environment is served to admins only: to
+ * anyone else it is the 404 of a missing one.
  * Response: [GetSecretMappingResponse].
  */
 export interface GetSecretMapping {
@@ -5262,7 +6414,8 @@ export interface GetSecretMapping {
 }
 
 /**
- * Get a specific user by id or name. Admin only.
+ * Get a specific user by id or name. Needs `user:read` on the
+ * user's groups, and an admin for an admin (403 otherwise).
  * Response: [GetUserResponse].
  */
 export interface GetUser {
@@ -5271,9 +6424,11 @@ export interface GetUser {
 }
 
 /**
- * Gets the username and avatar of any user, for any user client
- * (devices are refused, 403). A malformed id is a 400, an id
- * matching no user a 404.
+ * Gets the username and avatar of a user, for user clients
+ * (devices are refused, 403). The caller's own needs nothing,
+ * another user's `user:list` on its groups (a new install's base
+ * policy grants it over every group). A malformed id is a 400, an
+ * id matching no user a 404.
  * Response: [GetUsernameResponse].
  */
 export interface GetUsername {
@@ -5308,7 +6463,7 @@ export interface GetVersionResponse {
  * For Memory keys, required after every Core startup.
  * For remote KMS keys, a manual override: submit the backed up
  * key from the create response when the KMS is unreachable or
- * gone. Admin only.
+ * gone. Needs `encryption_key:initialize` on the key.
  * Response: [InitializeEncryptionKeyResponse].
  */
 export interface InitializeEncryptionKey {
@@ -5436,19 +6591,21 @@ export interface ListApiTokens {
  * the client may see, across kinds, most recently archived first.
  * Response: [ListArchiveResponse].
  * 
- * User clients only — devices are rejected, like the other
- * cross-kind aggregate reads (Search, GetCounts). Each kind keeps
- * the permission rules of its ListArchived* request: filesystems /
- * nodes / environments / secrets narrow to the client's grants,
- * while the provider and encryption key sections are included only
- * for admins (omitted for everyone else, not an error).
+ * Needs `archive:list`. User clients only — devices are rejected,
+ * like the other cross-kind aggregate reads (Search, GetCounts).
+ * Each kind keeps the permission rules of its ListArchived*
+ * request: filesystems / nodes / environments / secrets narrow to
+ * the client's grants, and the provider and encryption key
+ * sections to the ones it holds `provider:read` /
+ * `encryption_key:read` on (omitted without it, not an error).
  */
 export interface ListArchive {
 }
 
 /**
  * List encryption keys in the archive (deleted once, not yet
- * restored or fully deleted). Admin only.
+ * restored or fully deleted), those the client holds
+ * `encryption_key:read` on.
  * Response: [ListArchivedEncryptionKeysResponse].
  */
 export interface ListArchivedEncryptionKeys {
@@ -5459,6 +6616,11 @@ export interface ListArchivedEncryptionKeys {
 	 * 400.
 	 */
 	terms?: string[];
+	/**
+	 * Only list remote keys on this provider.
+	 * Default: no provider filter.
+	 */
+	provider?: ProviderId;
 	/**
 	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
@@ -5540,7 +6702,8 @@ export interface ListArchivedNodes {
 
 /**
  * List providers in the archive (deleted once, not yet
- * restored or fully deleted). Admin only.
+ * restored or fully deleted), those the client holds
+ * `provider:read` on.
  * Response: [ListArchivedProvidersResponse].
  */
 export interface ListArchivedProviders {
@@ -5582,6 +6745,15 @@ export interface ListArchivedSecrets {
 }
 
 /**
+ * List every capability a policy or role can grant, in catalog
+ * order, with the scope each applies to and what it grants. Open
+ * to every client: the catalog is static and public.
+ * Response: [ListCapabilitiesResponse].
+ */
+export interface ListCapabilities {
+}
+
+/**
  * The sortable [crate::api::read::ListCheckpoints] columns. The
  * serialized variant names double as the UI table's column ids.
  */
@@ -5601,13 +6773,13 @@ export enum CheckpointSortBy {
  * Response: [ListCheckpointsResponse].
  * 
  * Checkpoint history is for users: devices are refused
- * (FORBIDDEN). A user needs read access to the target, a file on a
- * filesystem they are granted or a secret in an environment they
- * are granted (FORBIDDEN otherwise). The history of an archived
- * target (a file on an archived filesystem and a secret in an
- * archived environment included) is served to admins only: to
- * anyone else the target is the 404 of a missing one. Managing
- * checkpoints is admin-only.
+ * (FORBIDDEN). A user needs `file:list` on a file's filesystem, or
+ * `secret:list` on a secret's environment (FORBIDDEN otherwise).
+ * The history of an archived target (a file on an archived
+ * filesystem and a secret in an archived environment included) is
+ * served to admins only: to anyone else the target is the 404 of
+ * a missing one. Managing checkpoints needs `checkpoint:update` /
+ * `checkpoint:delete` on the target's filesystem or environment.
  * 
  * A version destroyed through the Vault API keeps only a
  * tombstone for the KV metadata: it is not listed here, and the
@@ -5665,7 +6837,9 @@ export enum DeviceSortBy {
 }
 
 /**
- * List devices. Admin only.
+ * List the devices within the caller's managed groups. Needs
+ * `device:read`, or any other `device` capability, which shows the
+ * devices it reaches.
  * Response: [ListDevicesResponse].
  */
 export interface ListDevices {
@@ -5676,6 +6850,12 @@ export interface ListDevices {
 	 * 400.
 	 */
 	terms?: string[];
+	/**
+	 * Only list the devices in at least one of these groups. Empty:
+	 * no group filter. At most 100 groups of at most 256 characters
+	 * each: more is a 400.
+	 */
+	groups?: string[];
 	/**
 	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
@@ -5712,7 +6892,10 @@ export enum EncryptionKeySortBy {
 }
 
 /**
- * List encryption keys. Users only (devices are refused).
+ * List the encryption keys the client holds `encryption_key:list`
+ * on (any key capability implies it). Users only (devices are
+ * refused). Connection config is redacted without
+ * `encryption_key:read` on the key.
  * Response: [ListEncryptionKeysResponse].
  */
 export interface ListEncryptionKeys {
@@ -5765,13 +6948,12 @@ export enum EnvironmentSortBy {
 }
 
 /**
- * List secret environments, each with the calling client's read /
- * write access to it.
- * Lists the active environments the client may read secrets in:
+ * List secret environments, each with the calling client's
+ * capabilities on it. Lists the active environments the client
+ * holds `environment:list` on (any capability there implies it):
  * every environment for admins, the granted ones for everyone
- * else, by policy or implied by a group of the environment's path
- * (`read` is always true on a listed environment, `write` follows
- * the policies). Response: [ListEnvironmentsResponse].
+ * else, by policy or implied by a group of the environment's path.
+ * Response: [ListEnvironmentsResponse].
  */
 export interface ListEnvironments {
 	/**
@@ -5860,7 +7042,11 @@ export interface ListFilesystems {
 
 /**
  * List groups. Response: [ListGroupsResponse].
- * Admin users only.
+ * Needs `policy:read`, which lists every group. A client holding
+ * identity capabilities (`device:*`, `onboarding_key:*`, `user:*`
+ * but `user:list`) or policy writes (`policy:create`, `update`,
+ * `delete`) without it lists the groups it manages, which its
+ * group pickers offer.
  */
 export interface ListGroups {
 	/**
@@ -5870,6 +7056,12 @@ export interface ListGroups {
 	 * 400.
 	 */
 	terms?: string[];
+	/**
+	 * Only list the groups of these names, exactly. Empty: no name
+	 * list filter. At most 100 names of at most 256 characters each:
+	 * more is a 400.
+	 */
+	names?: string[];
 	/**
 	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
@@ -5883,9 +7075,9 @@ export interface ListGroups {
  * List the external login providers stored on the database, in
  * creation order: their identity, status, configuration (client
  * secret blanked) and the encryption key their client secret rests
- * under. Super admin only, like the providers' management.
+ * under. Admin only, like the providers' management.
  * 
- * The providers' configuration is managed (and listed, by super
+ * The providers' configuration is managed (and listed, by
  * admins) over the auth api: `provider_id` joins a record with
  * the auth api's `ListExternalLoginProviders` item. Providers
  * from the Core config are not stored and do not appear here.
@@ -5907,7 +7099,7 @@ export enum LogSortBy {
 
 /**
  * List audit logs, most recent first, at most 1000 per page (see
- * `limit`). Admin only.
+ * `limit`). Needs `log:read`.
  * Response: [ListLogsResponse].
  */
 export interface ListLogs {
@@ -6037,6 +7229,11 @@ export enum NodeSortBy {
 /**
  * List filesystem nodes. Response: [ListNodesResponse].
  * 
+ * Needs `file:list` somewhere in the filesystem (403). Through a
+ * path entry of the filesystem scope, the children it covers and
+ * the folders on the way down to a covered path are listed, nothing
+ * else; a folder nothing is held at or below is a 403.
+ * 
  * The filesystem must be active: an archived filesystem's nodes
  * are served by none of the node reads (404) until it is restored.
  */
@@ -6091,7 +7288,9 @@ export enum OnboardingKeySortBy {
 }
 
 /**
- * List onboarding keys. Admin only.
+ * List the onboarding keys within the caller's managed groups.
+ * Needs `onboarding_key:read`, or any other `onboarding_key`
+ * capability, which shows the keys it reaches.
  * Response: [ListOnboardingKeysResponse].
  */
 export interface ListOnboardingKeys {
@@ -6102,6 +7301,12 @@ export interface ListOnboardingKeys {
 	 * 400.
 	 */
 	terms?: string[];
+	/**
+	 * Only list the onboarding keys giving at least one of these
+	 * groups. Empty: no group filter. At most 100 groups of at most
+	 * 256 characters each: more is a 400.
+	 */
+	groups?: string[];
 	/**
 	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
@@ -6131,10 +7336,6 @@ export enum PolicySortBy {
 	Name = "Name",
 	/** Sort by enabled, enabled policies first. */
 	Enabled = "Enabled",
-	/** Sort by filesystem write access, writers first. */
-	FilesystemWrite = "FilesystemWrite",
-	/** Sort by secret write access, writers first. */
-	SecretWrite = "SecretWrite",
 	/** Sort by creation time, newest first. */
 	CreatedAt = "CreatedAt",
 	/** Sort by last update time, most recent first. */
@@ -6142,7 +7343,7 @@ export enum PolicySortBy {
 }
 
 /**
- * List policies. Admin only.
+ * List policies. Needs `policy:read`.
  * Response: [ListPoliciesResponse].
  */
 export interface ListPolicies {
@@ -6153,6 +7354,14 @@ export interface ListPolicies {
 	 * 400.
 	 */
 	terms?: string[];
+	/**
+	 * Only list the policies naming at least one of these groups.
+	 * `*` matches the policies of every user (`groups = ["*"]`), so
+	 * the policies applying to a user are those of its groups and
+	 * `*`. Empty: no group filter. At most 100 groups of at most 256
+	 * characters each: more is a 400.
+	 */
+	groups?: string[];
 	/**
 	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
@@ -6191,8 +7400,10 @@ export enum ProviderSortBy {
 }
 
 /**
- * List providers. Users only (devices are refused). Connection
- * config is redacted for non-admin users.
+ * List the providers the client holds `provider:list` on (any
+ * provider capability implies it). Users only (devices are
+ * refused). Connection config is redacted without `provider:read`
+ * on the provider.
  * Response: [ListProvidersResponse].
  */
 export interface ListProviders {
@@ -6233,12 +7444,22 @@ export interface ListProviders {
 
 /**
  * List a device's recovery keys, newest first (consumed and
- * expired ones included). Admin only.
+ * expired ones included). Needs `device:read` (or any other
+ * `device` capability) on the device (within the caller's managed
+ * groups).
  * Response: [ListRecoveryKeysResponse].
  */
 export interface ListRecoveryKeys {
 	/** The device ID */
 	device: DeviceId;
+}
+
+/**
+ * List the roles policies grant, built-in and custom, with the
+ * capabilities each holds and the ids of the policies granting it.
+ * Needs `role:read`. Response: [ListRolesResponse].
+ */
+export interface ListRoles {
 }
 
 /**
@@ -6262,9 +7483,10 @@ export enum SecretMappingSortBy {
 }
 
 /**
- * List secret mappings. Users only (devices are refused).
- * Non-admin users see the mappings of the environments they are
- * granted, and never those of an archived environment,
+ * List secret mappings. Users only (devices are refused). Clients
+ * see the mappings of the environments they hold `mapping:list` on
+ * (any mapping capability there implies it, and so does
+ * `secret:read`), and never those of an archived environment,
  * which are served to admins only (as [GetSecretMapping] has it).
  * Response: [ListSecretMappingsResponse].
  */
@@ -6323,10 +7545,9 @@ export enum SecretSortBy {
 
 /**
  * List secrets. Response: [ListSecretsResponse].
- * Users only (devices are refused). Non admin users only see the
- * environments they are granted: `environments` is narrowed
- * to the granted ones, and an empty `environments` lists the
- * granted ones.
+ * Users only (devices are refused). Clients only see the
+ * environments they hold `secret:list` on: `environments` is
+ * narrowed to those, and an empty `environments` lists them all.
  */
 export interface ListSecrets {
 	/**
@@ -6418,12 +7639,15 @@ export interface ListSigningKeys {
 
 /**
  * List the rules of every trusted issuer in force (the Core
- * config's and the stored ones) by id and name, with the onboarding
- * key bound to each if any: what an admin binding an onboarding key
- * to a rule picks from. Admin only (403 otherwise), unlike the
- * issuers' configuration, which stays super admin only
- * ([ListTrustedIssuers]): ids, names and status say nothing of
- * what a rule accepts. Response: [ListTrustedIssuerRulesResponse].
+ * config's and the stored ones) by id and name, with whether an
+ * onboarding key is bound to each: what a client binding an
+ * onboarding key to a rule picks from. The bound key's id and name
+ * come only where the client sees the key (its onboarding key
+ * capabilities reach the key's groups). Needs any onboarding key
+ * capability (403 otherwise), unlike the issuers' configuration,
+ * which stays admin only ([ListTrustedIssuers]): ids, names and
+ * status say nothing of what a rule accepts.
+ * Response: [ListTrustedIssuerRulesResponse].
  */
 export interface ListTrustedIssuerRules {
 }
@@ -6431,10 +7655,10 @@ export interface ListTrustedIssuerRules {
 /**
  * List the token issuers trusted for workload identity stored on
  * the database, in creation order: the id the audit log names
- * each by, next to its auth id. Super admin only, like the
+ * each by, next to its auth id. Admin only, like the
  * issuers' management (and ListLoginProviders): 403 otherwise.
  * 
- * The issuers' configuration is managed (and listed, by super
+ * The issuers' configuration is managed (and listed, by
  * admins) over the auth api: `issuer_id` joins a record with the
  * auth api's `ListTrustedIssuers` item. Issuers from the Core
  * config are not stored and do not appear here.
@@ -6454,8 +7678,6 @@ export enum UserSortBy {
 	Enabled = "Enabled",
 	/** Sort by admin, admins first. */
 	Admin = "Admin",
-	/** Sort by super admin, super admins first. */
-	SuperAdmin = "SuperAdmin",
 	/** Sort by creation time, newest first. */
 	CreatedAt = "CreatedAt",
 	/** Sort by last update time, most recent first. */
@@ -6463,7 +7685,8 @@ export enum UserSortBy {
 }
 
 /**
- * List users. Admin only.
+ * List users. Needs `user:read`: an admin lists every user, anyone
+ * else the users without admin within its managed groups.
  * Response: [ListUsersResponse].
  */
 export interface ListUsers {
@@ -6474,6 +7697,12 @@ export interface ListUsers {
 	 * 400.
 	 */
 	terms?: string[];
+	/**
+	 * Only list the users in at least one of these groups. Empty: no
+	 * group filter. At most 100 groups of at most 256 characters
+	 * each: more is a 400.
+	 */
+	groups?: string[];
 	/**
 	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
@@ -6497,6 +7726,11 @@ export interface ListUsers {
 /**
  * Move a filesystem node, including between filesystems. Response: [MoveNodeResponse].
  * 
+ * Move a node to another folder, or another filesystem. Needs
+ * `file:move` and `file:read` on the node (a folder's subtree
+ * included), and `file:create` covering the destination (403):
+ * the move hands the node to the destination's readers.
+ * 
  * A move into another filesystem re-homes the whole subtree
  * (fresh inodes there) and re-wraps its file data under the
  * destination filesystem's encryption key, so the destination
@@ -6518,7 +7752,10 @@ export interface MoveNode {
 	/**
 	 * Move the node onto this filesystem. It must exist and not be
 	 * archived (404); passing the node's own filesystem is a plain
-	 * reparent, keeping every inode in the subtree.
+	 * reparent, keeping every inode in the subtree. Another
+	 * filesystem needs `file:create` there and `file:read` on the
+	 * node's own: the move hands the files to the destination's
+	 * readers.
 	 */
 	filesystem?: FilesystemId;
 	/**
@@ -6546,7 +7783,7 @@ export interface MoveNode {
  * only request such a key can make. Sessions opened with the
  * replaced keys are closed. A disabled device is refused (403)
  * without consuming the key: recovery restores the key, not
- * access an admin revoked. Response: [RecoverDeviceResponse].
+ * revoked access. Response: [RecoverDeviceResponse].
  */
 export interface RecoverDevice {
 	/**
@@ -6562,7 +7799,8 @@ export interface RecoverDevice {
  * of waiting for the provider's next poll. Errors if the
  * filesystem has no source. The files encrypt under the
  * filesystem's key, which must be usable before anything changes
- * (409 / 503, as at [CreateFilesystem]). Admin only.
+ * (409 / 503, as at [CreateFilesystem]). Needs `filesystem:source`
+ * on it.
  * Response: [RefreshFilesystemResponse].
  */
 export interface RefreshFilesystem {
@@ -6575,7 +7813,8 @@ export interface RefreshFilesystem {
  * sourced from it now, instead of waiting for the next poll
  * (Git, Cicada kinds; 400 on a provider serving no filesystems).
  * Per-filesystem failures land in the sources' status and
- * summarize into the returned error. Admin only.
+ * summarize into the returned error. Needs `provider:update` on
+ * the provider.
  * Response: [RefreshProviderResponse].
  */
 export interface RefreshProvider {
@@ -6605,7 +7844,24 @@ export interface RenewApiTokenResponse {
 }
 
 /**
- * Restore an archived encryption key. Admin only.
+ * Reset a built-in role to its built-in definition, its
+ * description and capabilities, and keep it there (`auto_update`
+ * on). Needs `role:update`, and like [UpdateRole] `policy:update`
+ * reach on every policy granting the role and everything the
+ * reset adds to them. A custom role has
+ * no definition to reset to (400). Response: [ResetRoleResponse].
+ */
+export interface ResetRole {
+	/** The role id, or the built-in role's name. */
+	id: RoleId;
+}
+
+/**
+ * Restore an archived encryption key. Needs `encryption_key:restore`
+ * on it. A key holding the `kms` flag also needs
+ * `encryption_key:wrap` on it while implied group access is on for
+ * users (the naming rule): the users of a group of its name wrap
+ * and unwrap with it again.
  * Response: [RestoreEncryptionKeyResponse].
  * 
  * If an active key took the name in the meantime, the restored key
@@ -6624,7 +7880,9 @@ export interface RestoreEncryptionKey {
 }
 
 /**
- * Restore an archived environment. Admin only.
+ * Restore an archived environment. Needs `environment:restore` on
+ * it, and while implied group access is on `secret:read` on it
+ * (the naming rule): a group named like its path reads it again.
  * Response: [RestoreEnvironmentResponse].
  * 
  * If an active sibling took the name in the meantime, the
@@ -6638,7 +7896,10 @@ export interface RestoreEnvironment {
 }
 
 /**
- * Restore an archived filesystem. Response: [RestoreFilesystemResponse].
+ * Restore an archived filesystem. Needs `filesystem:restore` on
+ * it, and while implied group access is on `file:read` on it (the
+ * naming rule): a group of its name reads it again.
+ * Response: [RestoreFilesystemResponse].
  * 
  * If an active filesystem took the name in the meantime, the
  * restored filesystem is renamed with a ` (restored)` suffix.
@@ -6650,7 +7911,9 @@ export interface RestoreFilesystem {
 
 /**
  * Restore an archived node, along with all its archived
- * descendants. Response: [RestoreNodeResponse].
+ * descendants. Needs `file:restore` on the node by the path it
+ * comes back to, a folder's subtree included (403).
+ * Response: [RestoreNodeResponse].
  * 
  * If an active sibling took a restored node's name in the meantime,
  * the restored node is renamed with a ` (restored)` suffix (before
@@ -6682,7 +7945,7 @@ export interface RestoreNode {
  * keys on it can be restored afterwards. If an active provider
  * took the name, the restored provider is renamed with a
  * ` (restored)` suffix.
- * Admin only. Response: [RestoreProviderResponse].
+ * Needs `provider:restore` on it. Response: [RestoreProviderResponse].
  */
 export interface RestoreProvider {
 	/** The provider id */
@@ -6707,7 +7970,7 @@ export interface RestoreSecret {
  * this request is signed with, the last step of a periphery key
  * rotation: signed with the new key, it retires the old one along
  * with any other key registered meanwhile (by whoever held a
- * device key, or an admin staging a replacement), so no extra key
+ * device key, or a user staging a replacement), so no extra key
  * survives a rotation. One transaction, so no key can slip in
  * between. A websocket-tunneled request is signed with its
  * session's key, which is the one kept: a rotation sends this as
@@ -6750,7 +8013,8 @@ export interface RevokeApiToken {
  * Rotate a checkpoint's envelope encryption key. Compare-and-swap
  * on the envelope it read: a rotation committed in between (eg. a
  * key-wide one) makes this fail with 409 rather than reverting it;
- * retry. Admin only.
+ * retry. Needs `checkpoint:update` on the target's filesystem or
+ * environment.
  * Response: [RotateCheckpointEnvelopeKeyResponse].
  */
 export interface RotateCheckpointEnvelopeKey {
@@ -6779,14 +8043,17 @@ export interface RotateCheckpointEnvelopeKey {
  * anything moves. Archived items are included, so nothing is left
  * pinning the old key. The default flag stays on `from`; the app
  * flag moves to `to` with the app secrets (every app secret
- * follows the app key). Super admin only when `from` is the app
- * key, holds any login provider's client secret, or is on the
- * load chain of either (it bootstraps a provider they load
- * through). Checked again at the write: a plain admin's rotation
+ * follows the app key).
+ * 
+ * Needs `encryption_key:rotate` on `from`, and
+ * `encryption_key:attach` on `to`. It takes an admin when `from`
+ * is the app key, holds any login provider's client secret, or is
+ * on the load chain of either (it bootstraps a provider they load
+ * through). Checked again at the write: anyone else's rotation
  * never moves a client secret, nor a TOTP secret off what became
  * the app key meanwhile; those stay under `from` and the rotation
  * answers 403 once everything else moved.
- * Admin only. Response: [RotateEncryptionKeyResponse].
+ * Response: [RotateEncryptionKeyResponse].
  */
 export interface RotateEncryptionKey {
 	/** The encryption key to move items off of. */
@@ -6829,7 +8096,7 @@ export interface RotateEncryptionKeyResponse {
 /**
  * Re-encrypt a login provider's stored client secret with a
  * freshly generated envelope key, under the key it rests on. No-op
- * for providers without a client secret. Super admin only. (Which
+ * for providers without a client secret. Admin only. (Which
  * key a secret rests under is not a per-provider choice: every
  * client secret follows the app key, see
  * [UpdateEncryptionKey](crate::api::write::UpdateEncryptionKey).)
@@ -6871,9 +8138,10 @@ export interface RotateNodeEnvelopeKey {
 /**
  * Re-encrypt a provider's stored inline credential with a
  * freshly generated envelope key. No-op for providers storing no
- * inline credential. Admin only; a super admin's (403) on a
- * provider the app key, or a key holding a login provider's client
- * secret, loads through (see [UpdateProvider]).
+ * inline credential. Needs `provider:update` on the provider. On
+ * a provider the app key, or a key holding a login provider's
+ * client secret, loads through, it takes an admin (403 otherwise,
+ * see [UpdateProvider]).
  * 
  * Compare-and-swap on the credential it read: an
  * [UpdateProvider] storing a fresh credential in between makes
@@ -6899,7 +8167,8 @@ export interface RotateSecretEnvelopeKey {
 }
 
 /**
- * Search resources. Users only (devices are refused).
+ * Search resources. Needs `search:read`, users only (devices are
+ * refused). Each category holds what its listing shows the client.
  * Response: [SearchResponse].
  */
 export interface Search {
@@ -6916,19 +8185,21 @@ export interface Search {
 /** Response for [Search]. */
 export interface SearchResponse {
 	/**
-	 * Encryption keys whose name matches. Connection config is
-	 * redacted for non-admin users.
+	 * Encryption keys whose name matches, narrowed to those the
+	 * client lists. Connection config is redacted without
+	 * `encryption_key:read` on the key.
 	 */
 	encryption_keys: EncryptionKeyEntity[];
 	/**
-	 * Providers whose name matches. Connection config is redacted
-	 * for non-admin users.
+	 * Providers whose name matches, narrowed to those the client
+	 * lists. Connection config is redacted without `provider:read`
+	 * on the provider.
 	 */
 	providers: ProviderRecord[];
 	/**
 	 * Secret environments whose path matches, narrowed to granted
-	 * environments. The read / write access flags are stamped per
-	 * client, as in ListEnvironments.
+	 * environments. The client's capabilities on each are filled
+	 * in, as in ListEnvironments.
 	 */
 	environments: EnvironmentRecord[];
 	/**
@@ -6952,23 +8223,25 @@ export interface SearchResponse {
 	 */
 	nodes: NodeListItem[];
 	/**
-	 * Policies whose name matches. Admin users only, empty for
-	 * everyone else.
+	 * Policies whose name matches. Needs `policy:read`, empty
+	 * without it.
 	 */
 	policies: PolicyRecord[];
 	/**
-	 * Devices whose name matches. Admin users only, empty for
-	 * everyone else.
+	 * Devices whose name matches, within the groups the client's
+	 * `device` capabilities reach (empty without one).
 	 */
 	devices: DeviceRecord[];
 	/**
-	 * Onboarding keys whose name matches. Admin users only, empty
-	 * for everyone else.
+	 * Onboarding keys whose name matches, within the groups the
+	 * client's `onboarding_key` capabilities reach (empty without
+	 * one).
 	 */
 	onboarding_keys: OnboardingKeyRecord[];
 	/**
-	 * Users whose username matches. Admin users only, empty for
-	 * everyone else.
+	 * Users whose username matches, within the groups the client's
+	 * `user:read` reaches (empty without it). Admins show to admins
+	 * alone.
 	 */
 	users: UserListItem[];
 }
@@ -6998,7 +8271,9 @@ export type DeviceCommand =
  * Send a command to a connected device over its websocket.
  * Delivery is best-effort: for a device that is not connected
  * the command is dropped, not queued (`delivered: false`) — the
- * device's periodic reconcile sync is the durable path. Admin only.
+ * device's periodic reconcile sync is the durable path. Needs
+ * `device:command` on the device (within the caller's managed
+ * groups).
  * Response: [SendDeviceCommandResponse].
  */
 export interface SendDeviceCommand {
@@ -7063,7 +8338,10 @@ export interface SyncFilesystemFile {
  * alone unless `delete_unlisted` is set, which deletes them with
  * the usual archive-before-delete semantics.
  * 
- * Filesystems populated by a provider refuse the sync
+ * Needs `file:read` covering the target folder and everything
+ * below it (403), then `file:create`, `file:update` and
+ * `file:delete` covering it for what the sync adds, changes and
+ * archives. Filesystems populated by a provider refuse the sync
  * (400): their files change through the source. Creates encrypt
  * under the filesystem's key, which must be usable before any
  * write (409 / 503, as at [CreateNode]).
@@ -7131,7 +8409,7 @@ export interface SyncFilesystemFilesResponse {
  * a mapping's remote location. A failed verification is a 400
  * (the remote refused, or could not be reached), a stored
  * credential under an encryption key awaiting initialization a
- * 409. Admin only.
+ * 409. Needs `provider:update` on the provider.
  * Response: [TestProviderResponse].
  */
 export interface TestProvider {
@@ -7154,7 +8432,8 @@ export interface TestProviderResponse {
  * remote Core, and that the remote filesystem is readable (`refs`
  * is then empty). A failed verification is a 400 (the remote
  * refused, or could not be reached), a stored credential under an
- * encryption key awaiting initialization a 409. Admin only.
+ * encryption key awaiting initialization a 409. Needs
+ * `provider:update` on the provider.
  * Response: [TestRepositoryResponse].
  */
 export interface TestRepository {
@@ -7183,7 +8462,9 @@ export interface TestRepositoryResponse {
  * names it holds; Path mode verifies authentication. A failed
  * verification is a 400 (the remote refused, or could not be
  * reached), a provider credential under an encryption key
- * awaiting initialization a 409. Admin only.
+ * awaiting initialization a 409. Needs `mapping:update` on the
+ * mapping's environment, and `provider:attach` on its provider:
+ * the test answers the names the provider serves.
  * Response: [TestSecretMappingResponse].
  */
 export interface TestSecretMapping {
@@ -7204,14 +8485,15 @@ export interface TestSecretMappingResponse {
  * Uninitialize an encryption key: drop its material from Core's
  * memory. A Memory key then awaits initialization again; any
  * other kind loads again on next use (from its file, row or KMS).
- * Admin only; the app key takes a super admin, as unloading it
- * takes every app secret with it (TOTP logins, stored login
- * providers) until it is initialized again. So does a key a login
- * provider's client secret still rests under, and any key on the
- * load chain of either (a bootstrap key of a provider they
- * load through): their providers show as disabled until it loads
- * again. So does a key holding the `kms` flag: the Cores wrapped
- * under it cannot load their keys until it loads again.
+ * Needs `encryption_key:uninitialize` on the key. The app key
+ * takes an admin, as unloading it takes every app secret with it
+ * (TOTP logins, stored login providers) until it is initialized
+ * again. So does a key a login provider's client secret still
+ * rests under, and any key on the load chain of either (a
+ * bootstrap key of a provider they load through): their providers
+ * show as disabled until it loads again. So does a key holding the
+ * `kms` flag: the Cores wrapped under it cannot load their keys
+ * until it loads again.
  * Response: [UninitializeEncryptionKeyResponse].
  */
 export interface UninitializeEncryptionKey {
@@ -7262,10 +8544,10 @@ export interface UnwrapKeyResponse {
 /**
  * Update an api key. Response: [UpdateApiKeyResponse].
  * 
- * The api key is managed by its owner, by an admin when the owner
- * is not an admin, and by a super admin. Anyone else is refused
- * (403 Forbidden). That includes an admin on another admin's key,
- * even to disable it.
+ * The api key is managed by its owner, by an admin, and by a
+ * client holding `user:credential` on the owner's groups when the
+ * owner is not an admin. Anyone else is refused (403 Forbidden):
+ * only admins manage an admin's key, even to disable it.
  * 
  * Enabling the key again, or letting a network into its whitelist
  * the stored one does not, needs, from a session, a login within
@@ -7294,7 +8576,10 @@ export interface UpdateApiKey {
 }
 
 /**
- * Update a checkpoint. Admin only.
+ * Update a checkpoint. Needs `checkpoint:update` on the target's
+ * filesystem or environment. Like every checkpoint write, the
+ * answer carries the contents only with `file:read` /
+ * `secret:read` there.
  * Response: [UpdateCheckpointResponse].
  */
 export interface UpdateCheckpoint {
@@ -7309,7 +8594,9 @@ export interface UpdateCheckpoint {
 /**
  * Update a checkpoint's encryption key. Compare-and-swap on the
  * envelope it read: a rotation committed in between makes this fail
- * with 409 rather than reverting it; retry. Admin only.
+ * with 409 rather than reverting it; retry. Needs
+ * `checkpoint:update` on the target's filesystem or environment,
+ * and `encryption_key:attach` on the new key.
  * Response: [UpdateCheckpointEncryptionKeyResponse].
  */
 export interface UpdateCheckpointEncryptionKey {
@@ -7320,7 +8607,14 @@ export interface UpdateCheckpointEncryptionKey {
 }
 
 /**
- * Update a device. Admin only.
+ * Update a device. The settings need `device:update` on the device
+ * (within the caller's managed groups), before and after; new
+ * `public_keys` need `device:credential` there instead. The
+ * request needs one of its parts' capabilities (403 otherwise).
+ * The groups it gains must grant nothing the caller does not
+ * hold. New `public_keys` take over everything the device's
+ * groups grant, so its groups must then grant nothing the caller
+ * does not hold either.
  * Response: [UpdateDeviceResponse].
  * 
  * New `public_keys` need, from a session, a login within
@@ -7375,13 +8669,25 @@ export interface UpdateDevice {
  * Update an encryption key. An archived key cannot be made the
  * default or the app key (400), and a `default` / `app` flag
  * change racing the key's archive fails with 409: the archive
- * won, and an archived key holds neither flag. Admin only.
+ * won, and an archived key holds neither flag. Each part needs its
+ * capability on the key: the settings (`path`, `default`, `app`,
+ * `kms`, `cipher`) `encryption_key:update`, a move to another
+ * provider `encryption_key:custody`, a new name
+ * `encryption_key:rename`. The request needs one of its parts'
+ * capabilities (403 otherwise); a name or provider sent unchanged
+ * needs nothing more. Some fields need more (see `name`, `path`,
+ * `provider`, `app`, `kms`).
  * Response: [UpdateEncryptionKeyResponse].
  */
 export interface UpdateEncryptionKey {
 	/** The encryption key ID */
 	id: EncryptionKeyId;
-	/** The name of the encryption key */
+	/**
+	 * The name of the encryption key. A rename needs
+	 * `encryption_key:rename`. Renaming a key holding the `kms` flag
+	 * also needs `encryption_key:wrap` on it while implied group
+	 * access is on: a group of its name uses the key.
+	 */
 	name?: string;
 	/**
 	 * Disk kind only. Update the path to the key file
@@ -7393,8 +8699,9 @@ export interface UpdateEncryptionKey {
 	 * A typo would otherwise only surface at the next restart as
 	 * a key that no longer loads.
 	 * 
-	 * Super admin only (403 for other admins), like at create: it
-	 * names a file on the Core host.
+	 * A new absolute path takes an admin (403 otherwise), like at
+	 * create: it names any file on the Core host. A relative one
+	 * stays in the `key_directory`.
 	 */
 	path?: string;
 	/**
@@ -7409,11 +8716,13 @@ export interface UpdateEncryptionKey {
 	 * provider must reach the same remote Core. Refused (400) when the new
 	 * provider's credential loads through this key (a loop).
 	 * 
-	 * Super admin only (403 for other admins): every load of the
-	 * key goes through its provider, which is handed the key's
-	 * location on the KMS (a Cicada provider: the wrapped key
-	 * blob). Re-sending the current provider is no move, open to
-	 * any admin.
+	 * Needs `encryption_key:custody` on the key, and
+	 * `provider:attach` on the new provider (403 otherwise): every
+	 * load of the key goes through its provider, which is handed the
+	 * key's location on the KMS (a Cicada provider: the wrapped key
+	 * blob). Re-sending the current provider is no move, and needs
+	 * neither along with another field (sent alone, the request
+	 * opens with custody).
 	 */
 	provider?: ProviderId;
 	/**
@@ -7448,7 +8757,7 @@ export interface UpdateEncryptionKey {
 	 * fallback: storing one is refused (409) until an app key is
 	 * chosen again.
 	 * 
-	 * Super admin only whenever it changes the flag or moves
+	 * Admin only whenever it changes the flag or moves
 	 * secrets (`true`, or `false` on the app key).
 	 */
 	app?: boolean;
@@ -7456,13 +8765,13 @@ export interface UpdateEncryptionKey {
 	 * `true` flags the key for the
 	 * [WrapKey](crate::api::read::WrapKey) /
 	 * [UnwrapKey](crate::api::read::UnwrapKey) api: this Core then
-	 * acts as other Cicada Cores' KMS through it, and any enabled
-	 * user may call the api naming it (each call audited). `false`
-	 * unsets it, cutting those Cores off (their keys stop loading).
-	 * Any number of keys may hold the flag. Super admin only
-	 * whenever it changes the flag (`true`, or `false` on a key
-	 * holding it), and so are uninitializing, archiving and
-	 * permanently deleting a key holding it.
+	 * acts as other Cicada Cores' KMS through it, and the users
+	 * holding `encryption_key:wrap` on it may call the api naming it
+	 * (each call audited). `false` unsets it, cutting those Cores
+	 * off (their keys stop loading). Any number of keys may hold the
+	 * flag. Admin only whenever it changes the flag (`true`, or
+	 * `false` on a key holding it), and so are uninitializing,
+	 * archiving and permanently deleting a key holding it.
 	 */
 	kms?: boolean;
 	/**
@@ -7497,7 +8806,19 @@ export interface UpdateEncryptionKey {
 }
 
 /**
- * Update a secret environment. Admin only.
+ * Update a secret environment. Each part needs its capability on
+ * the environment: the description and key `environment:update`, a
+ * new name `environment:rename`, a new parent `environment:move`.
+ * The request needs one of its parts' capabilities (403
+ * otherwise); a name or parent sent unchanged needs nothing more.
+ * A new key needs `encryption_key:attach` on it. A new parent
+ * needs `environment:attach` and `secret:read` on it: the moved
+ * environments' readers start reading what it serves. A move also
+ * needs `secret:read` on the environment and every one below it:
+ * it hands them to the holders of the subtree entries (`<id>/*`)
+ * above the new parent. While implied group access is on, a rename
+ * needs that read too (the naming rule): a group named like a new
+ * path reads that environment.
  * Response: [UpdateEnvironmentResponse].
  */
 export interface UpdateEnvironment {
@@ -7514,10 +8835,13 @@ export interface UpdateEnvironment {
 	/**
 	 * Move the environment under another parent (id or path), or
 	 * to the root with an empty string. The subtree moves along,
-	 * and every path in it changes. Refused under the environment
-	 * itself or one of its descendants (400), under an archived
-	 * parent (409), or where the parent's active secrets already
-	 * use the name as a `/` folder (400).
+	 * and every path in it changes. Policies granting the
+	 * environment, or a subtree anchored in it, keep their grants;
+	 * those holding a subtree above its old or new place lose or
+	 * gain it. Refused under the environment itself or one of its
+	 * descendants (400), under an archived parent (409), or where
+	 * the parent's active secrets already use the name as a `/`
+	 * folder (400).
 	 */
 	parent?: EnvironmentId;
 	/** A description for the environment */
@@ -7583,10 +8907,17 @@ export interface UpdateEnvironmentEnvFileResponse {
 }
 
 /**
- * Update a filesystem. Takes write permission on the filesystem
- * (403 otherwise); the source fields, `encryption_key` and a
- * rename (a `name` other than the current one) take an admin
- * (403). Response: [UpdateFilesystemResponse].
+ * Update a filesystem. Each part needs its capability on the
+ * filesystem: the settings (`checkpointing`, `interpolation`,
+ * `encryption_key`) `filesystem:update`, the source fields and
+ * `clear_source` `filesystem:source`, a new name
+ * `filesystem:rename`. The request needs one of its parts'
+ * capabilities (403 otherwise); a name sent unchanged needs
+ * nothing more. The source fields also need `provider:attach` on
+ * the source's provider, a new `encryption_key`
+ * `encryption_key:attach` on it, and a rename `file:read` on the
+ * filesystem while implied group access is on (see `name`).
+ * Response: [UpdateFilesystemResponse].
  */
 export interface UpdateFilesystem {
 	/** The filesystem ID */
@@ -7600,9 +8931,11 @@ export interface UpdateFilesystem {
 	 * selectors, and start the query of a `cicada://` path (400).
 	 * At most 255 bytes (400).
 	 * 
-	 * A rename takes an admin (403 otherwise): devices mount the
-	 * filesystem by name, so it moves the mount on every device.
-	 * Re-sending the current name is no rename.
+	 * Devices mount the filesystem by name, so a rename moves the
+	 * mount on every device. A rename needs `filesystem:rename`, and
+	 * while implied group access is on `file:read` on the filesystem
+	 * too (403 otherwise): a group of its name reads it. Re-sending
+	 * the current name is no rename.
 	 */
 	name?: string;
 	/**
@@ -7630,8 +8963,8 @@ export interface UpdateFilesystem {
 	 * onto the key. A failure part way leaves the remaining nodes
 	 * on their previous keys — surfaced by the record's
 	 * `unrotated_nodes` count — and sending the key again (even
-	 * unchanged) rotates the remainder. Requires admin (like the
-	 * environment-wide key), not just filesystem write permission.
+	 * unchanged) rotates the remainder. A new key needs
+	 * `encryption_key:attach` on it, like the environment-wide key.
 	 * It must be usable first, as at [CreateFilesystem] (409 / 503).
 	 */
 	encryption_key?: EncryptionKeyId;
@@ -7643,23 +8976,26 @@ export interface UpdateFilesystem {
 	 * syncs immediately after the update. An update that leaves
 	 * the source unchanged skips both. A source kept with an
 	 * unchanged provider / repo / ref / subpath keeps its sync
-	 * status. Requires admin.
+	 * status. Like every source field, it needs `filesystem:source`,
+	 * and `provider:attach` on the source's provider.
 	 */
 	provider?: ProviderId;
 	/**
 	 * Update the source on the provider (Git: the repository path;
-	 * Cicada: the remote filesystem id or name). Requires admin.
+	 * Cicada: the remote filesystem id or name). Needs
+	 * `filesystem:source`.
 	 */
 	repo?: string;
 	/**
 	 * Git only: update the branch / tag synced from. An empty
-	 * string clears it (back to the remote HEAD). Requires admin.
+	 * string clears it (back to the remote HEAD). Needs
+	 * `filesystem:source`.
 	 */
 	git_ref?: string;
 	/**
 	 * Update the source subfolder — or single file — to
 	 * materialize. An empty string resets to the source root.
-	 * Requires admin.
+	 * Needs `filesystem:source`.
 	 */
 	subpath?: string;
 	/**
@@ -7667,21 +9003,33 @@ export interface UpdateFilesystem {
 	 * remote Core renders the files with (see
 	 * [CreateFilesystem::source_environments]). An empty list resets
 	 * to raw contents. A changed list re-verifies and re-syncs, but
-	 * rewrites only files whose rendered bytes change. Requires
-	 * admin.
+	 * rewrites only files whose rendered bytes change. Needs
+	 * `filesystem:source`.
 	 */
 	source_environments?: string[];
 	/**
 	 * Clear the source (provider, repo, ref, subpath, source
 	 * environments and sync status), releasing the filesystem back
 	 * to an ordinary hand-managed one with its current content.
-	 * Cannot be combined with the source fields. Requires admin.
+	 * Cannot be combined with the source fields. Needs
+	 * `filesystem:source`.
 	 */
 	clear_source?: boolean;
 }
 
 /**
  * Update a filesystem node. Response: [UpdateNodeResponse].
+ * 
+ * Each part needs its capability on the node (its filesystem, or
+ * a path entry covering it; a folder's rename or move needs it on
+ * everything below the folder too): `perm`, `checkpointing` and
+ * `interpolation` `file:update`, a new name `file:rename`, a new
+ * parent `file:move`. A rename or a move lands the node at a new
+ * path, which hands it to that path's readers: it also takes
+ * `file:read` on the node (a folder's subtree included) and
+ * `file:create` covering the new path. The request needs one of
+ * its parts' capabilities (403 otherwise); a name or parent sent
+ * unchanged needs nothing more.
  * 
  * An archived node, or a node on an archived filesystem, is a 400:
  * restore it first.
@@ -7838,7 +9186,12 @@ export interface UpdateNodeDataBytes {
 }
 
 /**
- * Update an onboarding key. Admin only.
+ * Update an onboarding key. Needs `onboarding_key:update` on the
+ * key (within the caller's managed groups), before and after. The
+ * groups it gains must grant nothing the caller does not hold. A
+ * new `public_key` or binding hands over everything the key's
+ * groups grant, so all of them must then grant nothing the caller
+ * does not hold.
  * Response: [UpdateOnboardingKeyResponse].
  * 
  * A new `public_key` needs, from a session, a login within
@@ -7902,7 +9255,14 @@ export interface UpdateOnboardingKey {
 }
 
 /**
- * Update a policy. Admin only.
+ * Update a policy. Needs `policy:update` within the managed groups
+ * over the policy's `groups`, before and after the update, as
+ * [CreatePolicy] takes it. Every field left out keeps its value,
+ * and every list given replaces the stored one.
+ * The capabilities and scopes are checked together after the
+ * update, as [CreatePolicy] checks them. The caller must hold what
+ * the update adds; adding groups (or enabling the policy) adds
+ * everything it grants.
  * Response: [UpdatePolicyResponse].
  */
 export interface UpdatePolicy {
@@ -7917,51 +9277,23 @@ export interface UpdatePolicy {
 	 * [CreatePolicy]'s.
 	 */
 	groups?: string[];
+	/** The roles to grant, as [CreatePolicy] takes them. */
+	roles?: string[];
 	/**
-	 * Filesystems the groups can access, replacing the list.
-	 * Duplicate ids are ignored.
+	 * The capabilities to grant besides the roles', as
+	 * [CreatePolicy] takes them.
 	 */
-	filesystems?: FilesystemId[];
-	/**
-	 * Grant every filesystem, current and future, bypassing
-	 * `filesystems`.
-	 */
-	all_filesystems?: boolean;
-	/**
-	 * Secret environments the groups may read secrets in (values
-	 * included) and, with `secret_write`, manage secrets in,
-	 * replacing the list. A grant also covers what the environment
-	 * inherits from its ancestors, never its descendants.
-	 * Duplicate ids are ignored.
-	 */
-	environments?: EnvironmentId[];
-	/**
-	 * Grant every environment, current and future, bypassing
-	 * `environments`.
-	 */
-	all_environments?: boolean;
-	/**
-	 * Give the groups write access to configured filesystems.
-	 * Otherwise access is read only.
-	 */
-	filesystem_write?: boolean;
-	/**
-	 * Let the groups create / update / delete secrets in the
-	 * granted environments. Otherwise the groups can read the
-	 * secrets, values included, but not change them.
-	 */
-	secret_write?: boolean;
-	/**
-	 * Encryption keys the groups may use through the WrapKey /
-	 * UnwrapKey api, while the key holds the `kms` flag, replacing
-	 * the list. Duplicate ids are ignored.
-	 */
-	encryption_keys?: EncryptionKeyId[];
-	/**
-	 * Grant every encryption key holding the `kms` flag, current
-	 * and future, bypassing `encryption_keys`.
-	 */
-	all_encryption_keys?: boolean;
+	capabilities?: Capability[];
+	/** The environments, as [CreatePolicy] takes them. */
+	environments?: string[];
+	/** The filesystems, as [CreatePolicy] takes them. */
+	filesystems?: string[];
+	/** The encryption keys, as [CreatePolicy] takes them. */
+	encryption_keys?: string[];
+	/** The providers, as [CreatePolicy] takes them. */
+	providers?: string[];
+	/** The managed groups, as [CreatePolicy] takes them. */
+	managed_groups?: string[];
 }
 
 /**
@@ -7975,34 +9307,42 @@ export interface UpdatePolicy {
  * when the stored credential changed since it was read, or, when
  * it sends `endpoint` / `auth_endpoint`, the endpoint moved since
  * it was read (the kept part would reach an endpoint it was never
- * entered for). A plain admin's update re-sending a connection
- * field unchanged is refused (409, retry) when a concurrent
- * update changed that field, so the stale value never reverts
- * it. Changes apply the next time a key on the provider loads
- * (keys already loaded stay cached; Uninitialize one to force a
- * reload), drop the cached values of the provider's mappings, and
- * sync the filesystems sourced from it when they change how the
- * repositories are reached.
- * Admin only; setting or changing a field that names a path on
- * the Core host (a credential file path, `jwt_path`, a Git
- * endpoint that is not an https URL) takes a super admin (403),
- * clearing one (an empty string) does not.
- * While any encryption key lives on the provider (archived ones
- * included), changing its connection or credential takes a super
- * admin too (403): `endpoint`, `auth_endpoint`, `credential_id`,
- * the Vault `namespace`, `kv_mount` and `auth_mount`, the
+ * entered for). An update by anyone but an admin re-sending a
+ * connection field unchanged is refused (409, retry) when a
+ * concurrent update changed that field, so the stale value never
+ * reverts it. Changes apply the next time a key on the provider
+ * loads (keys already loaded stay cached; Uninitialize one to force
+ * a reload), drop the cached values of the provider's mappings,
+ * and sync the filesystems sourced from it when they change how
+ * the repositories are reached.
+ * 
+ * Each part needs its capability on the provider: the name, the
+ * cache and poll intervals and the bootstrap `encryption_key`
+ * `provider:update`, a change of its connection or credential
+ * `provider:connect`. The connection is `endpoint`,
+ * `auth_endpoint`, `credential_id`, the Vault `namespace`,
+ * `kv_mount` and `auth_mount`, the login settings (`role`,
+ * `federation_idp`, `federation_protocol`, `project_id`), the
  * inline `credential` / `certificate` / `certificate_key` (any
- * sent, cleared included) and the credential file paths.
- * Every load of those keys goes through its endpoint, which is
- * handed their location on the KMS (a Cicada provider: the
- * wrapped key blob). A rename, the cache and poll intervals, and
- * moving the stored credential to another bootstrap key
- * ([UpdateProviderEncryptionKey]) stay any admin's. Changing
- * anything but the name of a provider the app key (or a key
- * holding a login provider's client secret) loads through,
- * directly or down its chain, takes a super admin too (403): it
- * decides whether the login providers' client secrets can be
- * read.
+ * sent, cleared included), the credential file paths, `jwt_path`
+ * and `clear_credential`. The request needs one of its parts'
+ * capabilities (403 otherwise). While any encryption key lives on
+ * the provider (archived ones included), a connection change also
+ * needs `encryption_key:custody` on each of them (403): every load
+ * of those keys goes through its endpoint, which is handed their
+ * location on the KMS (a Cicada provider: the wrapped key blob).
+ * A new bootstrap `encryption_key` needs `encryption_key:attach`
+ * on it. A rename and the cache and poll intervals need nothing
+ * more.
+ * 
+ * Setting or changing a field that names a path on the Core host
+ * (a credential file path, `jwt_path`, a Git endpoint that is not
+ * an https URL) takes an admin (403); clearing one (an empty
+ * string) does not. Changing anything but the name and the cache
+ * and poll intervals of a provider the app key (or a key holding a
+ * login provider's client secret) loads through, directly or down
+ * its chain, takes an admin too (403): it decides whether the
+ * login providers' client secrets can be read.
  * 
  * Changing `endpoint`, or a Barbican or OvhKms provider's
  * `auth_endpoint`, needs the credential again in the same
@@ -8017,16 +9357,16 @@ export interface UpdatePolicy {
  * the provider is on files. With the endpoint moving, the stored
  * OvhKms parts are not merged in: the parts sent replace the
  * stored credential, so a token sent alone drops a stored
- * certificate. Or, from a super admin, the credential file paths,
+ * certificate. Or, from an admin, the credential file paths,
  * even unchanged: every path the provider stores (`token_path`,
  * `certificate_path`, `certificate_key_path`) sent again or
  * cleared (an empty string), since one left out would still be
  * sent to the new endpoint. Or, on a Git provider, dropping the
  * credential with `clear_credential: true` (nothing stored then
  * reaches the new endpoint). Otherwise the update is refused
- * (400, not naming a missing path). A plain admin cannot send a
- * path (the stored one sent back is no change, but does not
- * count), so re-enters the credential inline.
+ * (400, not naming a missing path). Only an admin sends a path
+ * (the stored one sent back is no change, but does not count), so
+ * anyone else re-enters the credential inline.
  * 
  * Cicada providers: changing `credential_id` (another remote api
  * key, or the auth mode: setting it on a provider in signing key
@@ -8047,7 +9387,7 @@ export interface UpdateProvider {
 	 * (`scheme://user:password@host`): 400, the credential belongs
 	 * in `credential` / `token_path`. Git: cleartext `http://` is
 	 * refused with 400, and an endpoint that is not an https URL
-	 * (a local path or a `file://` URL) is super admin only (403),
+	 * (a local path or a `file://` URL) is admin only (403),
 	 * like at create. Cicada: `http://` or `https://`, never a
 	 * local path.
 	 * 
@@ -8159,9 +9499,8 @@ export interface UpdateProvider {
 	 * an inline credential to files; clearing one does not.
 	 * 
 	 * Setting or changing a credential file path (this,
-	 * `certificate_path`, `certificate_key_path`) is super admin
-	 * only (403 for other admins), like at create; any admin may
-	 * clear one.
+	 * `certificate_path`, `certificate_key_path`) is admin only
+	 * (403 otherwise), like at create; clearing one is not.
 	 */
 	token_path?: string;
 	/**
@@ -8169,14 +9508,14 @@ export interface UpdateProvider {
 	 * certificate PEM file on the Core host. An empty string clears
 	 * it: `token_path` must remain, and `certificate_key_path` be
 	 * cleared along with it (or unset), else 400. Setting or
-	 * changing it takes a super admin (403), like `token_path`.
+	 * changing it takes an admin (403), like `token_path`.
 	 */
 	certificate_path?: string;
 	/**
 	 * OvhKms kind only. Update the path to the mTLS access
 	 * certificate's private key PEM file on the Core host. An empty
 	 * string clears it (the certificate PEM file then holds the
-	 * private key combined). Setting or changing it takes a super
+	 * private key combined). Setting or changing it takes an
 	 * admin (403), like `token_path`.
 	 */
 	certificate_key_path?: string;
@@ -8206,7 +9545,7 @@ export interface UpdateProvider {
 	 * be set or kept.
 	 * An empty string clears it: the request must then store a
 	 * credential or set a credential file path. Setting or changing
-	 * it takes a super admin (403); any admin may clear it. A new
+	 * it takes an admin (403); clearing it does not. A new
 	 * endpoint on a provider holding one needs it sent again, like
 	 * a credential.
 	 */
@@ -8215,10 +9554,10 @@ export interface UpdateProvider {
 	 * Git kind only (400 on the others, which always need a
 	 * credential): drop the credential entirely (public
 	 * repositories): clears any stored inline credential and
-	 * `token_path` (any admin). Accepted alongside a new `endpoint`
-	 * in place of the credential, since nothing stored is left to
-	 * reach it. Cannot be combined with `credential` / `token_path`
-	 * (400).
+	 * `token_path` (no admin needed). Accepted alongside a new
+	 * `endpoint` in place of the credential, since nothing stored is
+	 * left to reach it. Cannot be combined with `credential` /
+	 * `token_path` (400).
 	 */
 	clear_credential?: boolean;
 	/**
@@ -8242,9 +9581,10 @@ export interface UpdateProvider {
  * master key. The key may be any kind whose own load chain does
  * not pass through this provider (400 otherwise: the key would
  * load through itself). No-op for providers storing no inline
- * credential. Admin only; a super admin's (403) on a provider the
- * app key, or a key holding a login provider's client secret,
- * loads through (see [UpdateProvider]).
+ * credential. Needs `provider:update` on the provider, and
+ * `encryption_key:attach` on the key. On a provider the app key,
+ * or a key holding a login provider's client secret, loads
+ * through, it takes an admin (403 otherwise, see [UpdateProvider]).
  * 
  * Compare-and-swap on the credential it read: an
  * [UpdateProvider] storing a fresh credential in between makes
@@ -8260,7 +9600,37 @@ export interface UpdateProviderEncryptionKey {
 }
 
 /**
+ * Update a role. Needs `role:update`. Every field left out keeps
+ * its value. The edit changes every policy granting the role, so
+ * it also needs `policy:update` reach on each of them (their
+ * groups all within the caller's managed groups), and the caller
+ * must hold what the update adds to each, on that policy's scopes
+ * (403 otherwise). Editing a built-in role stops Core keeping it at
+ * its definition (`auto_update` off) until [ResetRole]; a built-in
+ * role keeps its name. Response: [UpdateRoleResponse].
+ */
+export interface UpdateRole {
+	/** The role id, or a built-in role's name. */
+	id: RoleId;
+	/**
+	 * A new name for a custom role (400 on a built-in role, or for
+	 * a built-in role's name).
+	 */
+	name?: string;
+	/** A new description. */
+	description?: string;
+	/** The role's capabilities, replacing the stored ones. */
+	capabilities?: Capability[];
+}
+
+/**
  * Update a secret. Response: [UpdateSecretResponse].
+ * 
+ * Each part needs its capability on the secret's environment: the
+ * description `secret:update`, a new name `secret:rename`, a move
+ * `secret:move` (see `environment`). The request needs one of its
+ * parts' capabilities (403 otherwise); a name or environment sent
+ * unchanged needs nothing more.
  * 
  * A secret moved to another environment while the update runs
  * makes it fail with 409; retry. An archived secret, or a secret
@@ -8280,7 +9650,10 @@ export interface UpdateSecret {
 	name?: string;
 	/**
 	 * Move the secret into this environment, by id (the
-	 * environment name is not accepted here).
+	 * environment name is not accepted here). Needs `secret:move`
+	 * and `secret:read` on the current environment and
+	 * `secret:create` on the new one: the move hands the value to the
+	 * new environment's readers.
 	 */
 	environment?: EnvironmentId;
 	/** A description for the secret */
@@ -8313,7 +9686,15 @@ export interface UpdateSecretData {
  * [CreateSecretMapping] does (a failure is a 400 and changes
  * nothing); the other fields, and those three left null or sent
  * with their current value, never reach the remote. Updating drops
- * the mapping's cached values. Admin only.
+ * the mapping's cached values. The fields need `mapping:update` on
+ * the mapping's environment. A move to another environment needs
+ * `mapping:move` on it instead, and `mapping:create` on the new
+ * one. The request needs one of its parts' capabilities (403
+ * otherwise); an environment sent unchanged needs nothing more.
+ * Changing what the mapping fetches or
+ * where it serves it (its provider, mode, path, field or
+ * environment) references the provider anew, which needs
+ * `provider:attach` on it (the new one, for a new provider).
  * Response: [UpdateSecretMappingResponse].
  */
 export interface UpdateSecretMapping {
@@ -8326,7 +9707,9 @@ export interface UpdateSecretMapping {
 	name?: string;
 	/**
 	 * Move the mapping into another environment, by id or path
-	 * (`app/prod`). The mapping stores its id.
+	 * (`app/prod`). The mapping stores its id. Needs `mapping:move`
+	 * on the current environment and `mapping:create` on the new
+	 * one.
 	 */
 	environment?: EnvironmentId;
 	/** Move the mapping onto another provider serving secrets. */
@@ -8352,11 +9735,11 @@ export interface UpdateSecretMapping {
 /**
  * Update a signing key. Response: [UpdateSigningKeyResponse].
  * 
- * The signing key is managed by its owner, by an admin when the
- * owner is not an admin, and by a super admin. Anyone else is
- * refused (403 Forbidden). That includes an admin on another
- * admin's key, even to disable it. The public key can't change:
- * create another key.
+ * The signing key is managed by its owner, by an admin, and by a
+ * client holding `user:credential` on the owner's groups when the
+ * owner is not an admin. Anyone else is refused (403 Forbidden):
+ * only admins manage an admin's key, even to disable it. The
+ * public key can't change: create another key.
  * 
  * Enabling the key again, or letting a network into its whitelist
  * the stored one does not, needs, from a session, a login within
@@ -8388,14 +9771,13 @@ export interface UpdateSigningKey {
 /**
  * Update a user. Response: [UpdateUserResponse].
  * 
- * Requires admin. Users cannot disable themselves or change their
- * own `admin` / `super_admin` flags (those fields are ignored on
- * a self update); changing them on another user requires super
- * admin (403 otherwise). Admins manage the users without admin:
- * any update of another admin, a super admin included, requires
- * super admin (403 otherwise), disabling included.
+ * Needs `user:update` on the user's groups, for a user without
+ * admin. Users cannot disable themselves or change their own
+ * `admin` flag (it is ignored on a self update). Any update of
+ * another admin, and changing the flag on another user, takes an
+ * admin (403 otherwise), disabling included.
  * 
- * Enabling a user, granting admin or super admin, or letting a
+ * Enabling a user, granting admin, or letting a
  * network into the whitelist the stored one does not (the caller's
  * own included) needs, from a session, a login within
  * `reauthentication_window_seconds` (403 "Reauthentication
@@ -8411,8 +9793,8 @@ export interface UpdateUser {
 	 */
 	username?: string;
 	/**
-	 * Whether user is enabled. Disabling the last enabled super
-	 * admin is refused (409 Conflict). Refused for a workload user
+	 * Whether user is enabled. Disabling the last enabled admin is
+	 * refused (409 Conflict). Refused for a workload user
 	 * (400 Bad Request): its rule sets it, see
 	 * [UserWorkload](crate::entities::user::UserWorkload).
 	 */
@@ -8420,26 +9802,16 @@ export interface UpdateUser {
 	/**
 	 * The groups to assign to user, normalized like
 	 * [CreateUser]'s. Refused for a workload user (400 Bad
-	 * Request), like `admin` and `super_admin`.
+	 * Request), like `admin`.
 	 */
 	groups?: string[];
 	/**
-	 * User has full API access as an administrator.
-	 * Only a super admin can change this on another user.
-	 * Revoking it from the last enabled super admin is refused
-	 * (409 Conflict).
+	 * The user is an admin (see
+	 * [UserEntity](crate::entities::user::UserEntity)). Only an admin
+	 * changes this on another user. Revoking it from the last
+	 * enabled admin is refused (409 Conflict).
 	 */
 	admin?: boolean;
-	/**
-	 * User can grant and revoke other users' `admin` and
-	 * `super_admin` flags, and is the only kind of user who can
-	 * edit or delete another admin (any update of an admin by a
-	 * plain admin is refused, disabling included).
-	 * Only a super admin can change this on another user.
-	 * The last enabled admin holding it cannot be demoted or
-	 * disabled (409 Conflict).
-	 */
-	super_admin?: boolean;
 	/**
 	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
 	 * from which the user's logins and api calls are accepted.
@@ -8451,18 +9823,20 @@ export interface UpdateUser {
 
 /**
  * Wrap key material under an encryption key holding the `kms`
- * flag: this Core acting as another Cicada Core's KMS (its Cicada
- * Cicada providers wrap their External keys' master keys here; only
- * their wrapped blobs rest on the caller). The plaintext never
- * rests on this Core, and the blob is only usable through
+ * flag: this Core acting as another Cicada Core's KMS (that Core's
+ * providers of the Cicada kind wrap their External keys' master
+ * keys here; only the wrapped blobs rest on it). The plaintext
+ * never rests on this Core, and the blob is only usable through
  * [UnwrapKey] with the same key.
  * 
- * A user granted the key may call this naming a flagged key: an
- * admin, a user whose policy lists the key (or grants every key
- * with `all_encryption_keys`), or a member of a group of the
- * key's name (implied access). Devices are refused (403), and so
- * is a user without a grant (403, the same answer as for a key
- * that does not exist); a key without the flag is refused (403),
+ * The other Core calls this as a user, with a user's api key or
+ * signing key, or a workload identity. A user granted the key may
+ * call this naming a flagged key: an admin, a user whose policy
+ * grants `encryption_key:wrap` on the key (or on every key,
+ * `encryption_keys = ["*"]`), or a member of a group of the key's
+ * name (implied access). Devices are refused (403), and so is a
+ * user without a grant (403, the same answer as for a key that
+ * does not exist); a key without the flag is refused (403),
  * an archived one too (409 by id; names address active keys, so
  * its name is that 403, or 404 to an admin or a user granted
  * every key — either way wrap / unwrap resume on restore).
@@ -8539,6 +9913,7 @@ export type ReadRequest =
 	| { type: "GetUsername", params: GetUsername }
 	| { type: "Search", params: Search }
 	| { type: "GetCounts", params: GetCounts }
+	| { type: "GetHealth", params: GetHealth }
 	| { type: "ListArchive", params: ListArchive }
 	| { type: "ListGroups", params: ListGroups }
 	| { type: "ListUsers", params: ListUsers }
@@ -8551,6 +9926,12 @@ export type ReadRequest =
 	| { type: "ListRecoveryKeys", params: ListRecoveryKeys }
 	| { type: "ListPolicies", params: ListPolicies }
 	| { type: "GetPolicy", params: GetPolicy }
+	| { type: "ListRoles", params: ListRoles }
+	| { type: "GetRole", params: GetRole }
+	| { type: "ListCapabilities", params: ListCapabilities }
+	| { type: "GetMyAccess", params: GetMyAccess }
+	| { type: "GetEffectiveAccess", params: GetEffectiveAccess }
+	| { type: "ExplainAccess", params: ExplainAccess }
 	| { type: "ListFilesystems", params: ListFilesystems }
 	| { type: "GetFilesystem", params: GetFilesystem }
 	| { type: "ListArchivedFilesystems", params: ListArchivedFilesystems }
@@ -8742,6 +10123,11 @@ export type WriteRequest =
 	| { type: "UpdatePolicy", params: UpdatePolicy }
 	| { type: "DeletePolicy", params: DeletePolicy }
 	| { type: "BatchDeletePolicies", params: BatchDeletePolicies }
+	| { type: "CreateRole", params: CreateRole }
+	| { type: "UpdateRole", params: UpdateRole }
+	| { type: "ResetRole", params: ResetRole }
+	| { type: "DeleteRole", params: DeleteRole }
+	| { type: "BatchDeleteRoles", params: BatchDeleteRoles }
 	| { type: "UpdateApiKey", params: UpdateApiKey }
 	| { type: "BatchDeleteApiKeys", params: BatchDeleteApiKeys }
 	| { type: "UpdateSigningKey", params: UpdateSigningKey }

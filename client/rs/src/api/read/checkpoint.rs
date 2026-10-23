@@ -31,13 +31,13 @@ pub fn list_checkpoints() {}
 /// Response: [ListCheckpointsResponse].
 ///
 /// Checkpoint history is for users: devices are refused
-/// (FORBIDDEN). A user needs read access to the target, a file on a
-/// filesystem they are granted or a secret in an environment they
-/// are granted (FORBIDDEN otherwise). The history of an archived
-/// target (a file on an archived filesystem and a secret in an
-/// archived environment included) is served to admins only: to
-/// anyone else the target is the 404 of a missing one. Managing
-/// checkpoints is admin-only.
+/// (FORBIDDEN). A user needs `file:list` on a file's filesystem, or
+/// `secret:list` on a secret's environment (FORBIDDEN otherwise).
+/// The history of an archived target (a file on an archived
+/// filesystem and a secret in an archived environment included) is
+/// served to admins only: to anyone else the target is the 404 of
+/// a missing one. Managing checkpoints needs `checkpoint:update` /
+/// `checkpoint:delete` on the target's filesystem or environment.
 ///
 /// A version destroyed through the Vault API keeps only a
 /// tombstone for the KV metadata: it is not listed here, and the
@@ -96,9 +96,10 @@ pub fn get_checkpoint() {}
 /// Get a specific checkpoint by id, with its decrypted data.
 /// Response: [GetCheckpointResponse].
 ///
-/// Users only, with read access to the checkpoint's target, like
-/// [ListCheckpoints] (FORBIDDEN otherwise; a checkpoint of an
-/// archived target is admins only, a 404 to anyone else).
+/// Users only, with `file:read` on the target's filesystem or
+/// `secret:read` on its environment (FORBIDDEN otherwise; a
+/// checkpoint of an archived target is admins only, a 404 to anyone
+/// else).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -133,7 +134,7 @@ pub fn get_checkpoint_info() {}
 
 /// Get a checkpoint's list info (name, target, timestamps) by id,
 /// without fetching or decrypting its data, for rendering
-/// references cheaply. Users only, with read access to the
+/// references cheaply. Users only, with the list of the
 /// checkpoint's target, like [ListCheckpoints] (FORBIDDEN
 /// otherwise; a checkpoint of an archived target is admins only,
 /// a 404 to anyone else). Response: [GetCheckpointInfoResponse].

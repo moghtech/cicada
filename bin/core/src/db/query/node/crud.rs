@@ -19,6 +19,8 @@ use mogh_error::{
   anyhow::{Context as _, anyhow},
 };
 use sqlx::{Postgres, Row as _, Transaction, postgres::PgRow};
+use std::collections::HashMap;
+
 use uuid::Uuid;
 
 use super::tree::{
@@ -86,6 +88,22 @@ pub async fn list_child_nodes(
   page: Page,
   sort: Sort<NodeSortBy>,
 ) -> mogh_error::Result<Vec<NodeListItem>> {
+  list_child_nodes_named(filesystem, parent, None, terms, page, sort)
+    .await
+}
+
+/// [list_child_nodes] of the children named `names` alone (None for
+/// every child): the listing of a client holding path entries in
+/// the filesystem, which lists the children they cover and the way
+/// down to them.
+pub async fn list_child_nodes_named(
+  filesystem: FilesystemId,
+  parent: u64,
+  names: Option<&[String]>,
+  terms: &[String],
+  page: Page,
+  sort: Sort<NodeSortBy>,
+) -> mogh_error::Result<Vec<NodeListItem>> {
   let (limit, offset) = page.binds();
   let order = sort.order();
   // Folders group before files on every sort except an
@@ -94,19 +112,21 @@ pub async fn list_child_nodes(
     NodeSortBy::Kind => "",
     _ => "kind DESC, ",
   };
-  let terms_sql = terms_clause("name", 5, terms);
+  let terms_sql = terms_clause("name", 6, terms);
   bind_terms(
     query_dyn(format!(
       "SELECT {NODE_LIST_COLS} FROM nodes
        WHERE filesystem = $1 AND parent = $2
-         AND archived IS NULL{terms_sql}
+         AND archived IS NULL
+         AND ($5::text[] IS NULL OR name = ANY($5)){terms_sql}
        ORDER BY {prefix}{order}
        LIMIT NULLIF($3, 0) OFFSET $4"
     ))
     .bind(id_uuid(&filesystem)?)
     .bind(parent as i64)
     .bind(limit)
-    .bind(offset),
+    .bind(offset)
+    .bind(names),
     terms,
   )
   .fetch_all(pool())
@@ -706,6 +726,88 @@ pub async fn update_node(
 
 /// Every active node of the filesystem, for the filesystem
 /// provider reconciler.
+/// The path of the node `inode` of `filesystem` (`""` for the root
+/// inode), from its parent chain in one query, archived ancestors
+/// included: what the file capabilities' path entries are matched
+/// against.
+pub async fn node_path(
+  filesystem: &FilesystemId,
+  inode: u64,
+) -> mogh_error::Result<String> {
+  if inode == 1 {
+    return Ok(String::new());
+  }
+  sqlx::query_scalar::<_, String>(
+    "WITH RECURSIVE up AS (
+       SELECT inode, parent, name, 0 AS depth FROM nodes
+       WHERE filesystem = $1 AND inode = $2
+       UNION ALL
+       SELECT n.inode, n.parent, n.name, up.depth + 1 FROM nodes n
+       JOIN up ON n.filesystem = $1 AND n.inode = up.parent
+     )
+     SELECT COALESCE(string_agg(name, '/' ORDER BY depth DESC), '')
+     FROM up",
+  )
+  .bind(id_uuid(filesystem)?)
+  .bind(inode as i64)
+  .fetch_one(pool())
+  .await
+  .context("Failed to query the node's path")
+  .map_err(Into::into)
+}
+
+/// [node_path] for the nodes `ids` (archived ones included, on any
+/// filesystem), by id, in one query. An unknown id is absent.
+pub async fn node_paths(
+  ids: &[Uuid],
+) -> mogh_error::Result<HashMap<Uuid, String>> {
+  if ids.is_empty() {
+    return Ok(HashMap::new());
+  }
+  Ok(
+    sqlx::query_as::<_, (Uuid, String)>(
+      "WITH RECURSIVE up AS (
+         SELECT id AS node, filesystem, parent, name, 0 AS depth
+         FROM nodes WHERE id = ANY($1)
+         UNION ALL
+         SELECT up.node, n.filesystem, n.parent, n.name, up.depth + 1
+         FROM nodes n
+         JOIN up ON n.filesystem = up.filesystem AND n.inode = up.parent
+       )
+       SELECT node, string_agg(name, '/' ORDER BY depth DESC)
+       FROM up GROUP BY node",
+    )
+    .bind(ids)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query the nodes' paths")?
+    .into_iter()
+    .collect(),
+  )
+}
+
+/// Every node of `filesystem` with its path, archived ones included:
+/// what a path entry covers in it, decided in memory.
+pub async fn node_paths_in(
+  filesystem: &FilesystemId,
+) -> mogh_error::Result<Vec<(Uuid, String)>> {
+  sqlx::query_as::<_, (Uuid, String)>(
+    "WITH RECURSIVE down AS (
+       SELECT id, inode, name::text AS path FROM nodes
+       WHERE filesystem = $1 AND parent = 1
+       UNION ALL
+       SELECT n.id, n.inode, down.path || '/' || n.name FROM nodes n
+       JOIN down ON n.filesystem = $1 AND n.parent = down.inode
+     )
+     SELECT id, path FROM down",
+  )
+  .bind(id_uuid(filesystem)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the filesystem's node paths")
+  .map_err(Into::into)
+}
+
 pub async fn list_filesystem_nodes(
   filesystem: &FilesystemId,
 ) -> mogh_error::Result<Vec<NodeListItem>> {

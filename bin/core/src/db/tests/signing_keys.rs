@@ -205,7 +205,6 @@ fn jwt_of(user: &crate::db::records::UserRecord) -> String {
 async fn create_user(
   username: &str,
   admin: bool,
-  super_admin: bool,
 ) -> crate::db::records::UserRecord {
   query::user::create_user(CreateUser {
     username: String::from(username),
@@ -214,7 +213,6 @@ async fn create_user(
     enabled: true,
     groups: None,
     admin: Some(admin),
-    super_admin: Some(super_admin),
     cidr_whitelist: None,
   })
   .await
@@ -269,16 +267,18 @@ fn key_uuid(key: &SigningKeyRecord) -> uuid::Uuid {
 /// session, then signing requests to every surface Core serves them
 /// on, `/read`, `/write`, `/user` and `/auth/manage`, checked like
 /// api keys (status, whitelists, the user), managed like api keys
-/// (owner or admin, a super admin's re-armed only by a super
+/// (owner or admin, an admin's re-armed only by an
 /// admin), audited, and kept apart from device keys by the
 /// credential_public_keys registry. Served by Core's own router.
 pub(super) async fn signing_keys_suite() {
   let app = crate::api::app();
 
-  let owner = create_user("sigkey-owner", false, false).await;
-  let other = create_user("sigkey-other", false, false).await;
-  let admin = create_user("sigkey-admin", true, false).await;
-  let super_admin = create_user("sigkey-super", true, true).await;
+  let owner = create_user("sigkey-owner", false).await;
+  let other = create_user("sigkey-other", false).await;
+  // A manager: every capability (another user's keys among them),
+  // none of the root powers. An admin's keys are an admin's.
+  let admin = manager_user("sigkey-admin").await;
+  let root = create_user("sigkey-root", true).await;
   let owner_jwt = jwt_of(&owner);
 
   // ==== create over the auth api, with a session ====
@@ -635,7 +635,6 @@ pub(super) async fn signing_keys_suite() {
     enabled: None,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: Some(vec![String::from("10.77.200.0/24")]),
   })
   .await
@@ -658,7 +657,6 @@ pub(super) async fn signing_keys_suite() {
     enabled: None,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: Some(Vec::new()),
   })
   .await
@@ -706,7 +704,6 @@ pub(super) async fn signing_keys_suite() {
       enabled: Some(enabled),
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     })
   };
@@ -886,12 +883,12 @@ pub(super) async fn signing_keys_suite() {
   .await;
   assert_eq!(status, StatusCode::FORBIDDEN, "device key: {body}");
 
-  // A super admin's signing key manages trusted issuers (as their
+  // An admin's signing key manages trusted issuers (as their
   // api key does, for Terraform); a plain admin's is refused.
   let (status, body) = send(
     &app,
     session_request(
-      &jwt_of(&super_admin),
+      &jwt_of(&root),
       "CreateSigningKey",
       serde_json::json!({ "name": "sigkey-super" }),
     ),
@@ -939,9 +936,9 @@ pub(super) async fn signing_keys_suite() {
     manage_request(&super_private, "CreateTrustedIssuer", issuer),
   )
   .await;
-  assert_eq!(status, StatusCode::OK, "super admin: {body}");
+  assert_eq!(status, StatusCode::OK, "admin: {body}");
   let issuer_id = body["issuer"]["id"].as_str().unwrap().to_string();
-  // Recorded as the super admin.
+  // Recorded as the admin.
   let stored =
     query::trusted_issuer::find_trusted_issuer_id(&issuer_id)
       .await
@@ -950,7 +947,7 @@ pub(super) async fn signing_keys_suite() {
   let logs =
     wait_target_logs(crate::db::sql::id_uuid(&stored).unwrap(), 1)
       .await;
-  assert_eq!(logs[0].actor.id, super_admin.id.0);
+  assert_eq!(logs[0].actor.id, root.id.0);
   let (status, body) = send(
     &app,
     manage_request(
@@ -1017,11 +1014,11 @@ pub(super) async fn signing_keys_suite() {
       .unwrap(),
   );
   let super_client = crate::auth::middleware::Client::User(
-    query::user::get_user_entity(super_admin.id.0.clone())
+    query::user::get_user_entity(root.id.0.clone())
       .await
       .unwrap(),
   );
-  let super_key = keys_of(&super_admin).await.remove(0);
+  let super_key = keys_of(&root).await.remove(0);
   let update =
     |id: &SigningKeyRecord,
      name: Option<&str>,
@@ -1067,7 +1064,7 @@ pub(super) async fn signing_keys_suite() {
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
-  // A super admin's key: a plain admin manages none of it, not
+  // An admin's key: a plain admin manages none of it, not
   // even disabling it.
   let err = update(&super_key, None, Some(false))
     .resolve(&write_args(admin_client.clone()))
@@ -1076,7 +1073,7 @@ pub(super) async fn signing_keys_suite() {
   assert_eq!(err.status, StatusCode::FORBIDDEN, "disable");
   assert!(
     format!("{:#}", err.error).contains(
-      "Only a super admin can manage another admin's signing key"
+      "Only an admin can manage another admin's signing key"
     ),
     "{:#}",
     err.error
@@ -1086,7 +1083,7 @@ pub(super) async fn signing_keys_suite() {
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN, "rename");
-  // A super admin manages every key.
+  // An admin manages every key.
   let disabled = update(&super_key, None, Some(false))
     .resolve(&write_args(super_client.clone()))
     .await
@@ -1097,7 +1094,7 @@ pub(super) async fn signing_keys_suite() {
     .await
     .unwrap();
   assert!(enabled.enabled);
-  // ListTrustedIssuers is a super admin's, like ListLoginProviders
+  // ListTrustedIssuers is an admin's, like ListLoginProviders
   // (the records carry the issuers' configuration).
   let err = cicada_client::api::read::ListTrustedIssuers {}
     .resolve(&read_args(admin_client.clone()))
@@ -1130,7 +1127,7 @@ pub(super) async fn signing_keys_suite() {
   .unwrap();
   assert!(deleted.is_empty());
   // Through the write api, signed: a plain admin's batch drops the
-  // super admin's key, and the super admin's own deletes it
+  // admin's key, and the admin's own deletes it
   // (recorded).
   let batch = serde_json::json!({
     "type": "BatchDeleteSigningKeys",
@@ -1152,7 +1149,7 @@ pub(super) async fn signing_keys_suite() {
   let (status, body) = delete_as(&admin_private).await;
   assert_eq!(status, StatusCode::OK, "{body}");
   assert!(body.as_array().unwrap().is_empty(), "{body}");
-  assert_eq!(keys_of(&super_admin).await.len(), 1);
+  assert_eq!(keys_of(&root).await.len(), 1);
   let (status, body) = delete_as(&super_private).await;
   assert_eq!(status, StatusCode::OK, "{body}");
   assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
@@ -1161,7 +1158,7 @@ pub(super) async fn signing_keys_suite() {
     .iter()
     .find(|log| {
       log.method == "BatchDeleteSigningKeys"
-        && log.actor.id == super_admin.id.0
+        && log.actor.id == root.id.0
     })
     .unwrap();
   assert_eq!(batch.operation, LogOperation::Delete);
@@ -1175,7 +1172,6 @@ pub(super) async fn signing_keys_suite() {
     "sigkeyRule000001",
     "Sigkey",
     &[],
-    false,
     "repo:sigkey",
   )
   .await;

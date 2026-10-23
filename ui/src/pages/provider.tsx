@@ -25,9 +25,10 @@ import {
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { hostPathDescription } from "@/lib/host-paths";
+import { allows, useMyAccess } from "@/lib/access";
 import {
   appKeyLoadChain,
-  KEYS_LIVE_ON_SUPER_ADMIN,
+  KEYS_LIVE_ON_CUSTODY,
   keysLiveOn,
   planProviderSave,
   providerHttpWarning,
@@ -68,6 +69,15 @@ import { planIdentity } from "@/lib/provider-save";
 import { vaultSettingErrors } from "@/lib/vault";
 
 const { OvhKms, Barbican, Vault, Git } = Types.ProviderKind;
+
+/** Why the connection and credential inputs are disabled without
+ * `provider:connect`. */
+const CONNECT_NEEDED =
+  "Changing the connection or the credential takes provider:connect.";
+
+/** Why the bootstrap key is disabled without `provider:update`. */
+const BOOTSTRAP_KEY_NEEDS_UPDATE =
+  "Moving the stored credential to another bootstrap key takes provider:update.";
 const { EncryptionKeys, Secrets, Filesystems } = Types.ProviderResource;
 
 /** Keyed by the provider id ([keyedByParam]): the config draft (a
@@ -90,6 +100,7 @@ const INVALIDATE = [
   "GetFilesystem",
   "ListNodes",
   "FindNode",
+  "FindNodeMetadata",
 ] as const;
 
 function ProviderPage() {
@@ -116,7 +127,7 @@ function ProviderPage() {
       dropDraft();
     },
   });
-  const { isAdmin, superAdmin, archived } = page;
+  const { admin, archived, canRead, canUpdate, canConnect } = page;
   const inv = useInvalidate();
   const serves = provider ? providerServes(provider) : [];
   const servesKeys = serves.includes(EncryptionKeys);
@@ -124,20 +135,22 @@ function ProviderPage() {
   const servesFilesystems = serves.includes(Filesystems);
   const module = provider && KIND_MODULES[provider.kind];
 
-  // Whether any active key lives on the provider (the delete
-  // guard); archived keys still pin it, surfaced by the server.
+  // The active keys living on the provider: the delete guard, and
+  // the custody changing its connection takes. Archived keys still
+  // pin it, surfaced by the server.
   const { data: keys } = useRead(
     "ListEncryptionKeys",
-    { limit: 1, provider: _provider },
+    { limit: 0, provider: _provider },
     { enabled: !!provider && servesKeys },
   );
 
-  // Only a super admin changes the connection or credential of a
+  // Only an admin changes the connection or credential of a
   // provider the app secrets (TOTP, login provider client secrets)
   // load through. The app key's chain shows in the lists; the rest
   // (keys a client secret still rests under, archived rows) only in
   // the server's 403, kept here to say so until the page reloads.
-  const walkChain = isAdmin && !superAdmin && servesKeys;
+  // It concerns whoever else may change the connection.
+  const walkChain = canConnect && !admin && servesKeys;
   const { data: allKeys } = useRead(
     "ListEncryptionKeys",
     { limit: 0 },
@@ -153,28 +166,48 @@ function ProviderPage() {
     walkChain && provider && chain.providers.has(provider.id)
       ? chain.appKey?.name
       : undefined;
-  // Only a super admin changes the connection or credential of a
-  // provider encryption keys live on, archived ones included: every
-  // load of them goes through its endpoint. Renaming it, its
-  // intervals and moving its stored credential to another bootstrap
-  // key stay any admin's.
+  // The connection or credential of a provider encryption keys live
+  // on, archived ones included, takes `encryption_key:custody` on
+  // each of them (an admin holds it on all): every load of them goes
+  // through its endpoint. Renaming it, its intervals and moving its
+  // stored credential to another bootstrap key take
+  // `provider:update` alone.
+  const access = useMyAccess();
   const { data: archivedKeys } = useRead(
     "ListArchivedEncryptionKeys",
-    { limit: 0 },
+    { limit: 0, provider: _provider },
     { enabled: !!provider && walkChain },
   );
+  const custody =
+    !!provider &&
+    [...(keys ?? []), ...(archivedKeys ?? [])].every((key) =>
+      allows(access, "encryption_key:custody", key.id),
+    );
   const connectionLocked =
-    walkChain && !!provider && keysLiveOn(provider, keys, archivedKeys);
-  const superAdminOnly = guardedBy
-    ? `The app key '${guardedBy}' loads through this provider: only a super admin can change its connection or credential, or move its credential to another bootstrap key. Renaming, testing it and its cache / poll intervals stay any admin's.`
+    walkChain &&
+    !!provider &&
+    keysLiveOn(provider, keys, archivedKeys) &&
+    !custody;
+  const adminOnly = guardedBy
+    ? `The app key '${guardedBy}' loads through this provider: only an admin can change its connection or credential, or move its credential to another bootstrap key. Renaming, testing it and its cache / poll intervals stay open to provider:update.`
     : forbidden;
-  // Why the viewer may not change the connection or credential: the
-  // app key loads through the provider (the bootstrap key move is a
-  // super admin's then too), a 403 the lists could not foresee, or
-  // keys living on it (the bootstrap key stays open). The name and
-  // the cache / poll intervals stay any admin's in every case.
-  const locked =
-    superAdminOnly ?? (connectionLocked ? KEYS_LIVE_ON_SUPER_ADMIN : undefined);
+  // Why the viewer may not change the connection or credential: no
+  // `provider:connect`, the app key loads through the provider (the
+  // bootstrap key move is an admin's then too), a 403 the
+  // lists could not foresee, or keys living on it (the bootstrap key
+  // stays open). The name and the cache / poll intervals follow
+  // `provider:update` in every case.
+  const locked = !canConnect
+    ? CONNECT_NEEDED
+    : (adminOnly ?? (connectionLocked ? KEYS_LIVE_ON_CUSTODY : undefined));
+  // Why the viewer may not move the stored credential to another
+  // bootstrap key: no `provider:update`, or the app key loads
+  // through the provider.
+  const keyLocked = !canUpdate
+    ? BOOTSTRAP_KEY_NEEDS_UPDATE
+    : adminOnly
+      ? locked
+      : undefined;
 
   const { mutate: test, isPending: testPending } = useWrite("TestProvider", {
     onSuccess: () => {
@@ -238,52 +271,55 @@ function ProviderPage() {
             provider={provider}
             description={kindDescription(provider.kind)}
             alert={
-              isAdmin &&
+              canConnect &&
               !archived &&
-              superAdminOnly && (
-                <Alert color="yellow" title="Super admin only">
-                  {superAdminOnly}
+              adminOnly && (
+                <Alert color="yellow" title="Admin only">
+                  {adminOnly}
                 </Alert>
               )
             }
             actions={
-              <>
-                {/* A git host names no repository to reach: its test
+              // Testing and refreshing take `provider:update`.
+              canUpdate && (
+                <>
+                  {/* A git host names no repository to reach: its test
                     names one (TestRepository). */}
-                {provider.kind !== Git && (
-                  <Button
-                    leftSection={<ICONS.Search size="1rem" />}
-                    onClick={() => test({ id: provider.id })}
-                    loading={testPending}
-                    variant="light"
-                  >
-                    Test Provider
-                  </Button>
-                )}
-                {module.repositoryTest && (
-                  <TestRepository
-                    provider={provider}
-                    test={module.repositoryTest}
-                  />
-                )}
-                {servesFilesystems && (
-                  <Button
-                    leftSection={<ICONS.Restore size="1rem" />}
-                    onClick={() => refresh({ id: provider.id })}
-                    loading={refreshPending}
-                    variant="light"
-                  >
-                    Refresh
-                  </Button>
-                )}
-              </>
+                  {provider.kind !== Git && (
+                    <Button
+                      leftSection={<ICONS.Search size="1rem" />}
+                      onClick={() => test({ id: provider.id })}
+                      loading={testPending}
+                      variant="light"
+                    >
+                      Test Provider
+                    </Button>
+                  )}
+                  {module.repositoryTest && (
+                    <TestRepository
+                      provider={provider}
+                      test={module.repositoryTest}
+                    />
+                  )}
+                  {servesFilesystems && (
+                    <Button
+                      leftSection={<ICONS.Restore size="1rem" />}
+                      onClick={() => refresh({ id: provider.id })}
+                      loading={refreshPending}
+                      variant="light"
+                    >
+                      Refresh
+                    </Button>
+                  )}
+                </>
+              )
             }
             rows={
               <>
                 <InfoRow label="Serves" align="center">
                   <ServesBadges serves={serves} />
                 </InfoRow>
-                {provider.kms_id && (
+                {canRead && provider.kms_id && (
                   <InfoRow label="KMS ID">
                     <CopyText content={provider.kms_id} />
                   </InfoRow>
@@ -344,18 +380,23 @@ function ProviderPage() {
             </Section>
           )}
 
-          <ProviderConfig
-            provider={provider}
-            serves={serves}
-            update={page.update}
-            setUpdate={page.setUpdate}
-            disabled={!isAdmin || archived}
-            locked={locked}
-            keyLocked={!!superAdminOnly}
-            isAdmin={isAdmin}
-            superAdmin={superAdmin}
-            onSave={page.save}
-          />
+          {/* The settings show with the full record, or to whoever
+              may change them. */}
+          {(canRead || canUpdate || canConnect) && (
+            <ProviderConfig
+              provider={provider}
+              serves={serves}
+              update={page.update}
+              setUpdate={page.setUpdate}
+              disabled={!(canUpdate || canConnect) || archived}
+              updatable={canUpdate}
+              locked={locked}
+              keyLocked={keyLocked}
+              fullRecord={canRead}
+              admin={admin}
+              onSave={page.save}
+            />
+          )}
 
           <LogsSection lock={{ target: provider.id }} />
         </EntityPage>
@@ -372,10 +413,11 @@ function ProviderConfig({
   update,
   setUpdate,
   disabled,
+  updatable,
   locked,
-  keyLocked = false,
-  isAdmin,
-  superAdmin,
+  keyLocked,
+  fullRecord,
+  admin,
   onSave,
 }: {
   provider: Types.ProviderRecord;
@@ -383,18 +425,22 @@ function ProviderConfig({
   update: Partial<ProviderConfig>;
   setUpdate: React.Dispatch<React.SetStateAction<Partial<ProviderConfig>>>;
   disabled: boolean;
+  /** `provider:update`: the cache and poll intervals (and, unless
+   * `keyLocked`, the bootstrap key). */
+  updatable: boolean;
   /** Why the viewer may not change the connection or credential. */
   locked?: string;
-  /** The bootstrap key move is locked too (the app key loads through
-   * the provider: a super admin's); it stays open while the lock is
-   * only the keys living on the provider. */
-  keyLocked?: boolean;
-  /** The auth mode (Cicada) is only known from an admin's
-   * (unredacted) record. */
-  isAdmin: boolean;
-  /** Only a super admin sets the credential file paths (and the
+  /** Why the bootstrap key move is locked: no `provider:update`, or
+   * the app key loads through the provider (an admin's). It
+   * stays open while the lock is only the keys living on the
+   * provider. */
+  keyLocked?: string;
+  /** The auth mode (Cicada) is only known from the unredacted record
+   * (`provider:read`). */
+  fullRecord: boolean;
+  /** Only an admin sets the credential file paths (and the
    * workload identity token file path), or a local path endpoint. */
-  superAdmin: boolean;
+  admin: boolean;
   onSave: () => Promise<unknown>;
 }) {
   const kind = provider.kind;
@@ -440,7 +486,7 @@ function ProviderConfig({
   // credential again: the notice says so (and which stored file
   // paths new ones leave behind), and resending the stored file
   // paths (or the identity token file path) counts as files below.
-  const plan = planProviderSave(provider, update, superAdmin);
+  const plan = planProviderSave(provider, update, admin);
   const { reentry } = plan;
   const resend = reentry.required && !!update.resend_credential_files;
   // The inline, file, identity and clearing inputs are exclusive:
@@ -467,7 +513,7 @@ function ProviderConfig({
     draft: update.jwt_path,
     credentialSent: inline || files || clearing,
     resend,
-    superAdmin,
+    admin,
   });
   const identityEntered =
     !!update.jwt_path?.trim() || (resend && !!provider.jwt_path);
@@ -535,7 +581,7 @@ function ProviderConfig({
             fields: providerConnectionFields<ProviderConfig>({
               labels,
               endpointDescription: git
-                ? gitEndpointDescription(superAdmin)
+                ? gitEndpointDescription(admin)
                 : labels.endpointDescription,
               httpWarning,
               authEndpoint: barbican
@@ -546,7 +592,7 @@ function ProviderConfig({
               auth,
               mode,
               identity: identity.on,
-              isAdmin,
+              fullRecord,
               vault: vault
                 ? {
                     errors: vaultSettingErrors(update),
@@ -567,7 +613,7 @@ function ProviderConfig({
                 labels,
                 reentry,
                 resend,
-                superAdmin,
+                admin,
                 notice: {
                   credential: ovh
                     ? clientId
@@ -604,8 +650,8 @@ function ProviderConfig({
                     clearing ||
                     files ||
                     identityEntered ||
-                    keyLocked,
-                  note: keyLocked ? locked : undefined,
+                    !!keyLocked,
+                  note: keyLocked,
                 },
                 credential: {
                   description: withLock(
@@ -625,7 +671,7 @@ function ProviderConfig({
                   clearing ||
                   inline ||
                   identityEntered ||
-                  !superAdmin ||
+                  !admin ||
                   resend ||
                   !!locked,
               }),
@@ -660,11 +706,11 @@ function ProviderConfig({
                 placeholder: "Path to certificate PEM on the Core host",
                 description: hostPathDescription(
                   "The mTLS access certificate PEM on the Core host. May include the private key.",
-                  superAdmin,
+                  admin,
                 ),
                 type: "string",
                 hidden: certificateHidden,
-                disabled: inline || !superAdmin || resend || !!locked,
+                disabled: inline || !admin || resend || !!locked,
               },
               certificate_key_path: {
                 label: "Certificate Key File Path",
@@ -672,11 +718,11 @@ function ProviderConfig({
                   "Path to private key PEM, if not combined into certificate",
                 description: hostPathDescription(
                   "The private key PEM for the certificate on the Core host.",
-                  superAdmin,
+                  admin,
                 ),
                 type: "string",
                 hidden: certificateHidden,
-                disabled: inline || !superAdmin || resend || !!locked,
+                disabled: inline || !admin || resend || !!locked,
               },
               clear_credential: {
                 label: "Clear Credential",
@@ -692,7 +738,7 @@ function ProviderConfig({
                     identity: module.identity,
                     on: identity.on,
                     stored: provider.jwt_path,
-                    superAdmin,
+                    admin,
                     disabled: disabled || inline || files || clearing,
                     locked,
                     error: identity.error,
@@ -709,6 +755,7 @@ function ProviderConfig({
                       label: "Cache TTL (seconds)",
                       description:
                         "How long values fetched by the provider's mappings are served from the Core memory cache before being fetched again.",
+                      disabled: !updatable,
                     },
                   },
                 },
@@ -723,6 +770,7 @@ function ProviderConfig({
                       label: "Poll Interval (seconds)",
                       description:
                         "How often the sourced filesystems sync from their sources. 0 syncs only on manual Refresh. At most 3153600000 (100 years).",
+                      disabled: !updatable,
                     },
                   },
                 },

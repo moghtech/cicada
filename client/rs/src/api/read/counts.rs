@@ -14,17 +14,20 @@ use crate::api::read::CicadaReadRequest;
   request_body(content = GetCounts),
   responses(
     (status = 200, description = "The resource counts", body = GetCountsResponse),
-    (status = 403, description = "Users only", body = mogh_error::Serror),
+    (status = 403, description = "Needs count:read (users only)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn get_counts() {}
 
 /// Get counts of active (non archived) resources, for dashboards;
-/// cheaper than listing. Users only (devices are refused). The
-/// filesystem, file, environment, secret and mapping counts only
-/// cover what the client is granted. The access counts
-/// (users, devices, ...) are admin only: null for everyone else.
+/// cheaper than listing. Needs `count:read`, users only (devices
+/// are refused). Each count covers what the client's listings show
+/// it: the filesystems of `filesystem:list` and their files of
+/// `file:list`, the environments of `environment:list` and their
+/// secrets and mappings of `secret:list` / `mapping:list`, the
+/// providers and keys of their `list`. The access counts follow the identity capabilities
+/// and `policy:read` the same way.
 /// Response: [GetCountsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -57,12 +60,16 @@ pub struct GetCountsResponse {
   pub providers: u32,
   /// Active encryption keys.
   pub encryption_keys: u32,
-  /// The access control counts. Admin only: null for other clients.
+  /// The access control counts. Null for a client seeing no users,
+  /// devices, onboarding keys or policies.
   pub access: Option<AccessCounts>,
 }
 
-/// The access control counts of [GetCountsResponse], an admin
-/// only surface.
+/// The access control counts of [GetCountsResponse], each family
+/// within what its listing shows the client (0 for one it sees
+/// none of): the users of `user:read`, the devices and onboarding
+/// keys of their capabilities, the policies of `policy:read`, the
+/// api and signing keys of `user:credential`.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

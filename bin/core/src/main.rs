@@ -18,6 +18,7 @@ use crate::config::core_config;
 mod api;
 mod audit;
 mod auth;
+mod base_policy;
 mod clients;
 mod config;
 mod db;
@@ -169,6 +170,24 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
     // a key. A failure is logged, never fatal.
     crate::encryption::create_first_key_on_startup()
       .instrument(info_span!("CreateFirstEncryptionKey"))
+      .await;
+
+    // Every built-in role's row, at its built-in definition unless
+    // it was edited: before Core takes requests, and before the base
+    // policy grants the `base` role. A failure is logged: policies
+    // keep the role rows they had.
+    if let Err(e) = crate::db::query::role::sync_builtin_roles()
+      .instrument(info_span!("SyncBuiltinRoles"))
+      .await
+    {
+      error!("Failed to write the built-in roles | {:#}", e.error);
+    }
+
+    // A new install gets its base policy (every user lists the
+    // providers, keys and users, and searches), unless the config
+    // opts out.
+    crate::base_policy::create_base_policy_on_startup()
+      .instrument(info_span!("CreateBasePolicy"))
       .await;
 
     // New installs gets their first user when

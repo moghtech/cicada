@@ -32,6 +32,8 @@ const environment = (
   name: "app",
   path: "app",
   description: "",
+  // Reading the file takes `secret:read`.
+  capabilities: [Types.Capability.SecretList, Types.Capability.SecretRead],
   created_at: "2026-09-30T00:00:00Z",
   updated_at: "2026-09-30T00:00:00Z",
   ...record,
@@ -140,5 +142,32 @@ describe("FullEnvironmentModal", () => {
       ),
     ).toBeVisible();
     expect(screen.queryByTestId("editor")).not.toBeInTheDocument();
+  });
+
+  /** The file shows the values: without `secret:read` it is not
+   * offered, and nothing is read. */
+  it("is not offered without secret:read", async () => {
+    serve({ mappings: [{ id: "mapping-id" }] });
+    renderApp(
+      <>
+        <FullEnvironmentModal
+          environment={{
+            ...PROD,
+            capabilities: [
+              Types.Capability.SecretList,
+              Types.Capability.SecretUpdate,
+            ],
+          }}
+        />
+        <FullEnvironmentModal
+          environment={{ ...APP, capabilities: [Types.Capability.SecretList] }}
+        />
+      </>,
+    );
+    expect(button()).not.toBeInTheDocument();
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "ListSecretMappings",
+      expect.anything(),
+    );
   });
 });

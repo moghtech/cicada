@@ -4,8 +4,10 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
   entities::{
+    capability::Capability,
     encryption_key::{
-      EncryptionKeyId, EncryptionKeyKind, EncryptionKeyRecord,
+      EncryptionKeyEntity, EncryptionKeyId, EncryptionKeyKind,
+      EncryptionKeyRecord,
     },
     provider::{ProviderId, ProviderKind, ProviderRecord},
   },
@@ -16,9 +18,13 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{
-    WriteArgs, ensure_host_path_allowed, in_request_order,
-    provider_rules, restore_all_in_tx, same_id, trimmed,
+  api::{
+    read::redact_unread,
+    requirement::key_update,
+    write::{
+      WriteArgs, ensure_host_path_allowed, in_request_order,
+      provider_rules, restore_all_in_tx, same_id, trimmed,
+    },
   },
   db::query::{self, encryption_key::CreateEncryptionKeyQuery},
   encryption::{
@@ -29,26 +35,26 @@ use crate::{
     rotate_app_secrets_onto_key, usable_encryption_key,
   },
   names::validate_plain_name,
+  permission::{Access, delete_mode, ensure_naming, may_name},
   providers::{ensure_bootstrap_key, resolve_key_credential},
 };
 
 /// The app key guards the app secrets (users' TOTP secrets, login
 /// providers' client secrets: what a login reads), so choosing it,
 /// unsetting it, archiving it or rotating app secrets off a key
-/// takes a super admin, like managing the login providers does.
+/// takes an admin, like managing the login providers does.
 /// So does anything deciding whether the login providers' client
 /// secrets can be read (see [ensure_may_change_login_secret_key]).
-pub(super) fn super_admin_for(
+pub(super) fn admin_for(
   client: &crate::auth::middleware::Client,
   action: &str,
 ) -> mogh_error::Result<()> {
-  client.admin_only()?;
-  if client.is_super_admin_user() {
+  if client.is_admin_user() {
     Ok(())
   } else {
     Err(
       anyhow!(
-        "Only a super admin can {action}: the app key and the keys \
+        "Only an admin can {action}: the app key and the keys \
         its secrets load through guard the app secrets (users' TOTP \
         secrets, login providers' client secrets), like managing the \
         login providers does"
@@ -58,22 +64,21 @@ pub(super) fn super_admin_for(
   }
 }
 
-/// [super_admin_for], with the kms flag's own rationale: the flag
+/// [admin_for], with the kms flag's own rationale: the flag
 /// opens the key to the users granted it (by policy, or by a group
 /// of its name) through WrapKey / UnwrapKey, and unsetting it (or
 /// unloading, archiving or purging the key) cuts off every Core
 /// wrapped under it.
-pub(super) fn super_admin_for_kms(
+pub(super) fn admin_for_kms(
   client: &crate::auth::middleware::Client,
   action: &str,
 ) -> mogh_error::Result<()> {
-  client.admin_only()?;
-  if client.is_super_admin_user() {
+  if client.is_admin_user() {
     Ok(())
   } else {
     Err(
       anyhow!(
-        "Only a super admin can {action}: a flagged key serves \
+        "Only an admin can {action}: a flagged key serves \
         the users granted it through WrapKey / UnwrapKey, and \
         unsetting the flag (or unloading, archiving or deleting \
         the key) cuts off every Core wrapped under it"
@@ -83,44 +88,66 @@ pub(super) fn super_admin_for_kms(
   }
 }
 
-/// A super admin's (403 for any other admin): moving an External
-/// key onto another provider. Every load of the key goes
+/// `encryption_key:custody` on the key (403 otherwise): moving an
+/// External key onto another provider. Every load of the key goes
 /// through its provider, which is handed the key's location on the
-/// KMS (a Cicada provider: the wrapped key blob), so a plain admin
-/// moving it onto a provider they point at their own server could
-/// capture the key. Checked on the early read, and again on the
-/// locked row ([query::encryption_key::update_encryption_key_guarded]).
-fn super_admin_for_provider_move(
-  client: &crate::auth::middleware::Client,
+/// KMS (a Cicada provider: the wrapped key blob), so whoever moves
+/// it onto a provider they point at their own server could capture
+/// the key. Admins hold it like every capability. Checked on the
+/// early read, and again on the locked row
+/// ([query::encryption_key::update_encryption_key_guarded]).
+fn ensure_custody(
+  access: &Access,
+  key: &EncryptionKeyId,
 ) -> mogh_error::Result<()> {
-  if client.is_super_admin_user() {
+  if access.allows(Capability::EncryptionKeyCustody, key) {
     return Ok(());
   }
   Err(
     anyhow!(
-      "Only a super admin can move an External key to another key \
-      provider: every load of the key goes through its provider, \
-      which is handed the key's location on the KMS (or its wrapped \
-      material), so the provider decides who can capture the key"
+      "Permission denied: moving an External key to another key \
+      provider needs 'encryption_key:custody' on it. Every load of \
+      the key goes through its provider, which is handed the key's \
+      location on the KMS (or its wrapped material), so the provider \
+      decides who can capture the key"
     )
     .status_code(StatusCode::FORBIDDEN),
   )
 }
 
-/// A super admin's (403 for any other admin) when the key guards
-/// the login providers' client secrets: the app key, a key a client
-/// secret rests under, or a key on either's load chain
+/// The key entities a write answers with, on the tier of the reads
+/// ([redact_unread]): connection config without
+/// `encryption_key:read` on the key.
+fn written(
+  access: &Access,
+  mut keys: Vec<EncryptionKeyEntity>,
+) -> Vec<EncryptionKeyEntity> {
+  redact_unread(access, &mut keys);
+  keys
+}
+
+/// [written] for one key.
+fn written_one(
+  access: &Access,
+  mut key: EncryptionKeyEntity,
+) -> EncryptionKeyEntity {
+  redact_unread(access, std::slice::from_mut(&mut key));
+  key
+}
+
+/// An admin's (403 for anyone else) when the key guards the login
+/// providers' client secrets: the app key, a key a client secret
+/// rests under, or a key on either's load chain
 /// ([query::encryption_key::login_secret_guard]). Unloading such a
 /// key, moving what rests under it or changing how it loads decides
-/// whether the stored login providers work, which is the super
-/// admin's like managing them. `verb` names the change ("rotate").
+/// whether the stored login providers work, which is an admin's
+/// like managing them. `verb` names the change ("rotate").
 pub(super) async fn ensure_may_change_login_secret_key(
   client: &crate::auth::middleware::Client,
   key: &EncryptionKeyId,
   verb: &str,
 ) -> mogh_error::Result<()> {
-  client.admin_only()?;
-  if client.is_super_admin_user() {
+  if client.is_admin_user() {
     return Ok(());
   }
   use query::encryption_key::LoginSecretGuard;
@@ -136,7 +163,7 @@ pub(super) async fn ensure_may_change_login_secret_key(
       chain of '{of}')"
       ),
     };
-  super_admin_for(client, &action)
+  admin_for(client, &action)
 }
 
 /// Moves every app secret resting under another key onto the app
@@ -185,22 +212,22 @@ async fn external_key_provider(
     .map(Some)
 }
 
-/// A super admin's (403 for any other admin): a create adopting
-/// the key a Vault location already holds. The create answers with
-/// the key's material, which the location may hold for another
-/// key (on this Core or another), so adopting it hands out a key
-/// that already exists. A location holding nothing yet stays any
-/// admin's.
-fn super_admin_for_adoption(
-  super_admin: bool,
+/// An admin's (403 for anyone else): a create adopting the key a
+/// Vault location already holds. The create answers with the key's
+/// material, which the location may hold for another key (on this
+/// Core or another), so adopting it hands out a key that already
+/// exists. A location holding nothing yet takes
+/// `encryption_key:create` alone.
+fn admin_for_adoption(
+  admin: bool,
   kv_location: &str,
 ) -> mogh_error::Result<()> {
-  if super_admin {
+  if admin {
     return Ok(());
   }
   Err(
     anyhow!(
-      "Only a super admin can create a key on a Vault location that \
+      "Only an admin can create a key on a Vault location that \
       already holds a key ('{kv_location}'): the create adopts that \
       key and returns its material. Pick another 'path' for a new key"
     )
@@ -219,8 +246,8 @@ const NO_PROVIDED_KEY_OKMS: &str = "OvhKms keys are generated inside the KMS and
 /// Vault location holding nothing yet, create-only), or adopt the
 /// key an existing location already holds (refusing a provided key
 /// that differs, and a Vault secret that holds no key). Adopting
-/// takes a super admin (`super_admin`, 403 otherwise, see
-/// [super_admin_for_adoption]). Also proves the
+/// takes an admin (`admin`, 403 otherwise, see
+/// [admin_for_adoption]). Also proves the
 /// provider's config and credential work before anything is
 /// encrypted under the key. Returns the key to verify against
 /// (adopted or KMS-generated keys replace the passed one), its
@@ -234,7 +261,7 @@ async fn create_external_key(
   provided: bool,
   key: Key,
   encoded_key: Zeroizing<String>,
-  super_admin: bool,
+  admin: bool,
 ) -> mogh_error::Result<(Key, Zeroizing<String>, String)> {
   use ProviderKind::*;
   // The request is vetted before the provider's credential (and
@@ -384,7 +411,7 @@ async fn create_external_key(
         KeyLocation::Key(existing) => {
           // Before the material (or a provided key's comparison
           // with it) goes anywhere.
-          super_admin_for_adoption(super_admin, &kv_location)?;
+          admin_for_adoption(admin, &kv_location)?;
           let (key, encoded_key) =
             adopt("The Vault secret at path", &existing, &key)?;
           (key, encoded_key, kv_location)
@@ -437,12 +464,13 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::EncryptionKeyCreate)?;
     if self.app {
-      super_admin_for(client, "choose the app key")?;
+      admin_for(client, "choose the app key")?;
     }
     if self.kms {
-      super_admin_for_kms(
+      admin_for_kms(
         client,
         "flag a key for the WrapKey / UnwrapKey api",
       )?;
@@ -464,13 +492,17 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     let mut path = trimmed(self.path.take());
     // A Disk key's path is its key file, read (and its key adopted,
     // returned below) or created: in the key directory for any
-    // admin, anywhere on the Core host for a super admin, see
+    // admin, anywhere on the Core host for an admin, see
     // [disk_key_path]. A Vault key's path is a KV location, not a
     // host path.
     if matches!(self.kind, EncryptionKeyKind::Disk) {
       path = Some(disk_key_path(client, &self.name, path, None)?);
     }
     let key_id = trimmed(self.key_id.take());
+    // The key lives on its provider's KMS: the attach rule.
+    if let Some(provider) = &self.provider {
+      access.ensure(Capability::ProviderAttach, provider)?;
+    }
     let provider =
       external_key_provider(self.kind, self.provider.take()).await?;
     if key_id.is_some()
@@ -530,7 +562,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           provided_key.is_some(),
           key,
           encoded_key,
-          client.is_super_admin_user(),
+          client.is_admin_user(),
         )
         .await?;
         self.key = Some(location);
@@ -539,13 +571,13 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       EncryptionKeyKind::Disk => {
         let path = path.as_deref().context("unreachable")?;
         ensure_key_file_unused(path, None).await?;
-        // An existing key file is the source of truth, adopted by a
-        // super admin only: this response returns its key.
+        // An existing key file is the source of truth, adopted by an
+        // admin only: this response returns its key.
         let key_file = read_or_create_key_file(
           &resolve_key_path(path),
           key,
           provided_key.is_some(),
-          client.is_super_admin_user(),
+          client.is_admin_user(),
         )
         .await?;
         (key, encoded_key) = (key_file.key, key_file.encoded);
@@ -609,12 +641,13 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
 }
 
 /// A Disk key's `path` as stored, from the request. An absolute
-/// path names any file on the Core host: a super admin's
+/// path names any file on the Core host: an admin's
 /// ([ensure_host_path_allowed]; `current` is the stored path on an
 /// update, which anyone may send again). A relative path names a
 /// file inside the config's `key_directory`, where it stays
-/// ([ensure_relative_key_path]), so any admin may set one. None
-/// names the file after the key ([disk_key_path_for]).
+/// ([ensure_relative_key_path]), so anyone creating or updating the
+/// key may set one. None names the file after the key
+/// ([disk_key_path_for]).
 fn disk_key_path(
   client: &crate::auth::middleware::Client,
   name: &str,
@@ -662,7 +695,7 @@ fn ensure_relative_key_path(path: &str) -> mogh_error::Result<()> {
       anyhow!(
         "A relative 'path' names a key file inside the key directory, \
         so it cannot hold '..' or NUL: {path:?}. An absolute path \
-        names any file on the Core host, which takes a super admin"
+        names any file on the Core host, which takes an admin"
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
@@ -756,45 +789,78 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    // A rename takes `encryption_key:rename`, a move to another
+    // provider `encryption_key:custody` (checked below), the other
+    // settings `encryption_key:update`: the request opens with one
+    // (see key_update) and takes each part it sets.
+    let access = Access::of(client).await?;
+    access.ensure_any(&key_update(&self), &self.id)?;
+    if self.path.is_some()
+      || self.default.is_some()
+      || self.app.is_some()
+      || self.kms.is_some()
+      || self.cipher.is_some()
+    {
+      access.ensure(Capability::EncryptionKeyUpdate, &self.id)?;
+    }
     self.name = self
       .name
       .map(|name| validate_plain_name("encryption key", &name))
       .transpose()?;
     let encryption_key =
       query::encryption_key::get_encryption_key(&self.id.0).await?;
-    // `true` always takes a super admin (it moves the app secrets,
+    let renamed = self
+      .name
+      .as_ref()
+      .is_some_and(|name| *name != encryption_key.name);
+    // Another Core may address the key by its name (WrapKey /
+    // UnwrapKey): a rename takes `encryption_key:rename`. A group of
+    // its name uses a kms key through implied access: renaming one
+    // needs `encryption_key:wrap` on it too (the naming rule). A key
+    // without the flag grants nothing by its name, and setting the
+    // flag is an admin's.
+    if renamed {
+      access.ensure(Capability::EncryptionKeyRename, &self.id)?;
+    }
+    if encryption_key.kms && renamed {
+      ensure_naming(
+        &access,
+        Capability::EncryptionKeyWrap,
+        &encryption_key.id,
+      )?;
+    }
+    // `true` always takes an admin (it moves the app secrets,
     // also as a re-run on the current holder), `false` only on the
     // holder: on any other key it changes nothing. For anyone else
     // `false` is dropped, not passed on: the holder check reads
     // before the write, and the write clears the flag
-    // unconditionally, so a super admin choosing this key in
-    // between would otherwise be undone by a plain admin.
+    // unconditionally, so an admin choosing this key in
+    // between would otherwise be undone by someone else.
     match self.app {
-      Some(true) => super_admin_for(client, "choose the app key")?,
+      Some(true) => admin_for(client, "choose the app key")?,
       Some(false) if encryption_key.app => {
-        super_admin_for(client, "unset the app key")?
+        admin_for(client, "unset the app key")?
       }
-      Some(false) if !client.is_super_admin_user() => self.app = None,
+      Some(false) if !client.is_admin_user() => self.app = None,
       _ => {}
     }
-    // The kms flag follows the same pattern: `true` always takes a
-    // super admin (it opens the key to the users granted it through
+    // The kms flag follows the same pattern: `true` always takes an
+    // admin (it opens the key to the users granted it through
     // WrapKey / UnwrapKey), `false` only when the key holds the
     // flag (unsetting cuts off the Cores wrapped under it); for
     // anyone else `false` is dropped, not passed on. No archived
     // check either way: the flag survives the archive, and wrap /
     // unwrap refuse an archived key themselves.
     match self.kms {
-      Some(true) => super_admin_for_kms(
+      Some(true) => admin_for_kms(
         client,
         "flag a key for the WrapKey / UnwrapKey api",
       )?,
-      Some(false) if encryption_key.kms => super_admin_for_kms(
+      Some(false) if encryption_key.kms => admin_for_kms(
         client,
         "unset a key's WrapKey / UnwrapKey flag",
       )?,
-      Some(false) if !client.is_super_admin_user() => self.kms = None,
+      Some(false) if !client.is_admin_user() => self.kms = None,
       _ => {}
     }
     if self.default == Some(true) && encryption_key.archived.is_some()
@@ -819,7 +885,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         );
       }
       // Before the file is read (see CreateEncryptionKey): a new
-      // absolute path is a super admin's, a relative one stays in
+      // absolute path is an admin's, a relative one stays in
       // the key directory.
       let path = disk_key_path(
         client,
@@ -856,9 +922,18 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       } else {
         // Where the key loads from decides who is handed its
         // location (or wrapped material) on every load, and whether
-        // what rests under it can be read after the next one: a
-        // super admin's, checked again on the locked row below.
-        super_admin_for_provider_move(client)?;
+        // what rests under it can be read after the next one:
+        // custody, checked again on the locked row below, and an
+        // admin's for a key guarding the login providers' client
+        // secrets. The new provider is attached.
+        ensure_custody(&access, &encryption_key.id)?;
+        ensure_may_change_login_secret_key(
+          client,
+          &encryption_key.id,
+          "move",
+        )
+        .await?;
+        access.ensure(Capability::ProviderAttach, target)?;
         tokio::try_join!(
           query::provider::get_provider(&current.0),
           provider_rules::active_provider::<ProviderRecord>(
@@ -928,11 +1003,13 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     // only the create response (the one chance to back it up)
     // returns it, updates answer with the entity like reads do.
     // Decisive for a move: the provider the locked row holds. A
-    // plain admin re-sending the provider the early read showed,
-    // after a super admin moved the key since, would move it back.
+    // client without custody re-sending the provider the early read
+    // showed, after a custodian moved the key since, would move it
+    // back.
+    let id = encryption_key.id.clone();
     let key = query::encryption_key::update_encryption_key_guarded(
       self,
-      || super_admin_for_provider_move(client),
+      || ensure_custody(&access, &id),
     )
     .await?;
     // A loaded key follows the change at once: new data under it
@@ -948,7 +1025,9 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     }
     // After the app secrets moved: they are re-encrypted along.
     let Some(cipher) = cipher else {
-      return encryption_key_entity(key).await;
+      return encryption_key_entity(key)
+        .await
+        .map(|key| written_one(&access, key));
     };
     let converted = convert_key_contents(&key.id, cipher).await?;
     if converted > 0 {
@@ -962,7 +1041,9 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     // row as it left it.
     let key =
       query::encryption_key::get_encryption_key(&key.id.0).await?;
-    encryption_key_entity(key).await
+    encryption_key_entity(key)
+      .await
+      .map(|key| written_one(&access, key))
   }
 }
 
@@ -981,7 +1062,9 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    Access::of(client)
+      .await?
+      .ensure(Capability::EncryptionKeyInitialize, &self.id)?;
 
     let encryption_key =
       query::encryption_key::get_encryption_key(&self.id.0).await?;
@@ -1052,9 +1135,11 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    Access::of(client)
+      .await?
+      .ensure(Capability::EncryptionKeyUninitialize, &self.id)?;
     // Unloading the app key takes every app secret with it (TOTP
-    // logins, stored login providers), for everyone: a super
+    // logins, stored login providers), for everyone: an
     // admin's, like the app key's other gates. So is unloading a
     // key a login provider's client secret still rests under, or
     // one on either's load chain: those providers are handed out
@@ -1069,11 +1154,11 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
     // So is unloading a key holding the kms flag: the Cores wrapped
     // under it cannot load their keys until it loads again (a
     // Memory key only once initialized).
-    if !client.is_super_admin_user()
+    if !client.is_admin_user()
       && query::encryption_key::is_kms_encryption_key(&self.id)
         .await?
     {
-      super_admin_for_kms(
+      admin_for_kms(
         client,
         "uninitialize a key holding the kms flag",
       )?;
@@ -1092,7 +1177,7 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
 /// rewrapped ([crate::encryption::rotate_key_contents]), then the
 /// rows only referencing `from` are re-pointed. Rotating off the
 /// app key, off a key holding a login provider's client secret, or
-/// off a key on either's load chain takes a super admin (checked
+/// off a key on either's load chain takes an admin (checked
 /// again at the write for the app secrets); the app flag then
 /// moves to `to` before any row does, so the app secrets keep
 /// following the app key. The default flag stays on `from`.
@@ -1110,7 +1195,10 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.ensure(Capability::EncryptionKeyRotate, &self.from)?;
+    // Everything under `from` moves onto `to`: the attach rule.
+    access.ensure(Capability::EncryptionKeyAttach, &self.to)?;
     if same_id(&self.from, &self.to) {
       return Err(
         anyhow!("Cannot rotate a key onto itself")
@@ -1119,15 +1207,15 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     }
     // Moving the app key (and so the app flag), a login provider's
     // client secret, or the credential of a provider the app
-    // secrets load through is a super admin's: a fast 403 before
+    // secrets load through is an admin's: a fast 403 before
     // anything moves. Read outside any lock, so the rotation checks
-    // again at the write: a plain admin's never moves a client
+    // again at the write: anyone else's never moves a client
     // secret, nor a TOTP secret off what became the app key
     // meanwhile ([crate::encryption::rotate_key_contents]).
     query::encryption_key::get_encryption_key(&self.from.0).await?;
     ensure_may_change_login_secret_key(client, &self.from, "rotate")
       .await?;
-    let super_admin = client.is_super_admin_user();
+    let admin = client.is_admin_user();
     // Nothing may move onto an archived key (its archive needs it
     // unused), and the key map cannot tell: a key archived on
     // another Core instance, or while a load of it was in flight,
@@ -1177,11 +1265,11 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     // Every app secret follows the app key: rotating off it moves
     // the flag onto `to` before any row moves, so app secrets
     // written during the rotation already land there. The default
-    // flag stays on `from`. Only a super admin's rotation moves it
-    // (a plain admin's passed the check above only while `from` was
+    // flag stays on `from`. Only an admin's rotation moves it
+    // (anyone else's passed the check above only while `from` was
     // not the app key); decided at the write, not by the read
     // above, so a key made the app key since takes its flag along.
-    if super_admin
+    if admin
       && query::encryption_key::move_app_flag(&self.from, &self.to)
         .await?
     {
@@ -1210,7 +1298,7 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       &self.from,
       &self.to,
       dependent_providers,
-      super_admin,
+      admin,
     )
     .await;
     // Login provider client secrets may have moved.
@@ -1256,8 +1344,8 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
 /// Purging an archived key needs no check, the database restricts
 /// the delete while anything (archived items included) references
 /// it. Archiving clears the default and app flags; archiving the app
-/// key, and archiving or purging a key holding the kms flag, take a
-/// super admin (checked under the same lock).
+/// key, and archiving or purging a key holding the kms flag, take an
+/// admin (checked under the same lock).
 impl Resolve<WriteArgs> for DeleteEncryptionKey {
   #[instrument(
     "DeleteEncryptionKey",
@@ -1271,7 +1359,26 @@ impl Resolve<WriteArgs> for DeleteEncryptionKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    // `:delete` archives an active one, `:purge` deletes an archived
+    // one for good (see delete_mode).
+    access.ensure_any(
+      &[
+        Capability::EncryptionKeyDelete,
+        Capability::EncryptionKeyPurge,
+      ],
+      &self.id,
+    )?;
+    // An archived key is purged by a client holding
+    // `encryption_key:purge` on it only (403 otherwise, see
+    // delete_mode).
+    let purge = delete_mode(
+      &access,
+      Capability::EncryptionKeyDelete,
+      Capability::EncryptionKeyPurge,
+      &self.id,
+      false,
+    );
     // Belt and braces to the archived key trigger: a provider sync
     // in flight on the key's filesystems finishes first, as for a
     // rotation (see key_sync_guard), rather than meet the archive.
@@ -1281,8 +1388,8 @@ impl Resolve<WriteArgs> for DeleteEncryptionKey {
     .await?;
     let deleted =
       query::encryption_key::batch_delete_encryption_keys_checked(
-        vec![self.id],
-        client.is_super_admin_user(),
+        vec![(self.id, purge)],
+        client.is_admin_user(),
       )
       .await?
       .pop()
@@ -1292,7 +1399,7 @@ impl Resolve<WriteArgs> for DeleteEncryptionKey {
     encryption_keys().remove(&deleted.id.0);
     // Archived or gone, so it never loads: `self_loading` stays
     // false.
-    Ok(convert_encryption_key(deleted))
+    Ok(written_one(&access, convert_encryption_key(deleted)))
   }
 }
 
@@ -1311,15 +1418,43 @@ impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    // The request's gate first: ids it may not act on are left
+    // out, but a client holding the capability nowhere gets 403.
+    access.require_any(&[
+      Capability::EncryptionKeyDelete,
+      Capability::EncryptionKeyPurge,
+    ])?;
+    let ids = access.permitted_any(
+      &[
+        Capability::EncryptionKeyDelete,
+        Capability::EncryptionKeyPurge,
+      ],
+      self.ids,
+    )?;
     // As DeleteEncryptionKey: the syncs on the keys' filesystems
     // finish first.
     let _syncs =
-      crate::filesystem_providers::key_sync_guard(&self.ids).await?;
+      crate::filesystem_providers::key_sync_guard(&ids).await?;
+    // Archived keys are purged where the client holds
+    // `encryption_key:purge` only: elsewhere they are left out like
+    // the ids it may not delete (see delete_mode).
     let mut deleted =
       query::encryption_key::batch_delete_encryption_keys_checked(
-        self.ids.clone(),
-        client.is_super_admin_user(),
+        ids
+          .iter()
+          .map(|id| {
+            let purge = delete_mode(
+              &access,
+              Capability::EncryptionKeyDelete,
+              Capability::EncryptionKeyPurge,
+              id,
+              true,
+            );
+            (id.clone(), purge)
+          })
+          .collect(),
+        client.is_admin_user(),
       )
       .await?
       .into_iter()
@@ -1329,8 +1464,8 @@ impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
         convert_encryption_key(key)
       })
       .collect::<Vec<_>>();
-    in_request_order(&mut deleted, &self.ids, |key| &key.id);
-    Ok(deleted)
+    in_request_order(&mut deleted, &ids, |key| &key.id);
+    Ok(written(&access, deleted))
   }
 }
 
@@ -1349,12 +1484,25 @@ impl Resolve<WriteArgs> for RestoreEncryptionKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.ensure(Capability::EncryptionKeyRestore, &self.id)?;
+    // A key holding the kms flag serves the users of a group of its
+    // name (implied access): its name coming back takes the wrap it
+    // grants, the naming rule.
+    if query::encryption_key::is_kms_encryption_key(&self.id).await? {
+      ensure_naming(
+        &access,
+        Capability::EncryptionKeyWrap,
+        &self.id,
+      )?;
+    }
     ensure_key_provider_active(&self.id).await?;
     let restored =
       query::encryption_key::restore_encryption_key(self.id).await?;
     initialize_restored_key(&restored).await;
-    encryption_key_entity(restored).await
+    encryption_key_entity(restored)
+      .await
+      .map(|key| written_one(&access, key))
   }
 }
 
@@ -1417,11 +1565,26 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    // The request's gate first: ids it may not act on are left
+    // out, but a client holding the capability nowhere gets 403.
+    access.require(Capability::EncryptionKeyRestore)?;
+    // Left out too: a key holding the kms flag the naming rule
+    // refuses (see RestoreEncryptionKey).
+    let mut ids = Vec::new();
+    for id in
+      access.permitted(Capability::EncryptionKeyRestore, self.ids)?
+    {
+      if may_name(&access, Capability::EncryptionKeyWrap, &id)
+        || !query::encryption_key::is_kms_encryption_key(&id).await?
+      {
+        ids.push(id);
+      }
+    }
     // Only the transaction's connection: a pool query here would
     // hold it while waiting on a second one. The restore checks the
     // provider itself, locked ([RestoreEncryptionKey]'s rule).
-    let restored = restore_all_in_tx(self.ids.clone(), |tx, id| {
+    let restored = restore_all_in_tx(ids.clone(), |tx, id| {
       Box::pin(query::encryption_key::restore_encryption_key_on(
         tx, id,
       ))
@@ -1434,8 +1597,8 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
       initialize_restored_key(key).await;
     }
     let mut restored = encryption_key_entities(restored).await?;
-    in_request_order(&mut restored, &self.ids, |key| &key.id);
-    Ok(restored)
+    in_request_order(&mut restored, &ids, |key| &key.id);
+    Ok(written(&access, restored))
   }
 }
 

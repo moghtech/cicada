@@ -20,15 +20,19 @@ export function ArchivedBadge({ archived }: { archived: boolean }) {
 export function RestoreButton({
   onClick,
   loading,
+  disabled,
 }: {
   onClick: () => void;
   loading: boolean;
+  /** A rule refuses the viewer the restore (the caller says why). */
+  disabled?: boolean;
 }) {
   return (
     <Button
       leftSection={<ICONS.Restore size="1rem" />}
       onClick={onClick}
       loading={loading}
+      disabled={disabled}
       variant="light"
     >
       Restore
@@ -38,32 +42,33 @@ export function RestoreButton({
 
 /**
  * The Status row of an archivable record's details: the badge,
- * then (for admins) the restore button while archived, or the
+ * then the restore button while archived (`canRestore`), or the
  * given actions (test, refresh) while active.
  */
 export function ArchiveStatusRow({
   archived,
-  isAdmin,
+  canRestore,
   onRestore,
   restorePending,
   actions,
 }: {
   archived: boolean;
-  isAdmin: boolean;
+  /** The viewer may restore the record. */
+  canRestore: boolean;
   onRestore: () => void;
   restorePending: boolean;
-  /** Rendered next to the badge while the record is active. */
+  /** Rendered next to the badge while the record is active (the
+   * caller leaves out what the viewer may not do). */
   actions?: ReactNode;
 }) {
   return (
     <InfoRow label="Status" align="center">
       <ArchivedBadge archived={archived} />
-      {isAdmin &&
-        (archived ? (
-          <RestoreButton onClick={onRestore} loading={restorePending} />
-        ) : (
-          actions
-        ))}
+      {archived
+        ? canRestore && (
+            <RestoreButton onClick={onRestore} loading={restorePending} />
+          )
+        : actions}
     </InfoRow>
   );
 }

@@ -99,7 +99,6 @@ mod tests {
       external_skip_2fa: true,
       groups: Vec::new(),
       admin: false,
-      super_admin: false,
       cidr_whitelist: Vec::new(),
       workload: None,
       sessions_valid_after: valid_after

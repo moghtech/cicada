@@ -128,7 +128,7 @@ describe("credential sources", () => {
     expect(credentialSourcesOf({})).toEqual(["Database", "File"]);
   });
 
-  it("blocks a plain admin's host sources", () => {
+  it("blocks the host sources of anyone but an admin", () => {
     expect(blockedHostSource("File", false)).toBe(true);
     expect(blockedHostSource("Identity", false)).toBe(true);
     expect(blockedHostSource("Database", false)).toBe(false);

@@ -1275,7 +1275,7 @@ mod tests {
       interpolation: Default::default(),
       encryption_key: None,
       unrotated_nodes: 0,
-      write: false,
+      capabilities: Vec::new(),
       provider: None,
       repo: None,
       link: None,

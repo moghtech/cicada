@@ -146,7 +146,7 @@ pub(super) async fn key_rotation_sync_suite() {
   let in_flight_guard = sync_lock(&provider.id.0).lock_owned().await;
   let in_flight = source().await;
   let prepared = prepare(&in_flight).await.unwrap();
-  let admin = write_args(super_admin_client("krs-admin").await);
+  let admin = write_args(admin_client("krs-admin").await);
   let rotation = tokio::spawn({
     let request = RotateEncryptionKey {
       from: old_key.id.clone(),
@@ -217,7 +217,7 @@ pub(super) async fn key_archive_sync_suite() {
   };
   use cicada_client::entities::encryption_key::EncryptionKeyId;
 
-  let admin = super_admin_client("kas-admin").await;
+  let admin = admin_client("kas-admin").await;
   let provider = fp::create_provider(fp::CreateProviderQuery {
     auth_endpoint: None,
     kms_id: None,

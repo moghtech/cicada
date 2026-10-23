@@ -2,6 +2,7 @@ use cicada_client::api::write::{
   BatchDeleteRecoveryKeys, CreateRecoveryKey,
   CreateRecoveryKeyResponse, DeleteRecoveryKey, RecoverDevice,
 };
+use cicada_client::entities::capability::Capability;
 use mogh_auth_server::rand::random_string;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
@@ -16,6 +17,7 @@ use crate::{
     query::{self, recovery_key::CreateRecoveryKeyQuery},
     sql::{expires_at_from_millis, id_uuid},
   },
+  permission::{Access, ensure_may_assign_groups},
   ws::registry,
 };
 
@@ -33,13 +35,20 @@ impl Resolve<WriteArgs> for CreateRecoveryKey {
     self,
     args @ WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::DeviceCredential)?;
     client.can_mint_credentials()?;
     // A credential outliving the session: from a session, a recent
     // login (D16).
     args.require_recent_login()?;
     // 404 on an unknown device, before a key is minted for it.
     let device = query::device::get_device(&self.device.0).await?;
+    access
+      .ensure_reaches(Capability::DeviceCredential, &device.groups)?;
+    // Whoever holds the key recovers the device, and everything its
+    // groups grant it: they grant nothing the caller does not hold
+    // (the subset rule, as at create).
+    ensure_may_assign_groups(&access, &device.groups, false).await?;
     let private_key = format!("R_{}_R", random_string(28));
     let public_key = EncodedKeyPair::from_private_key(
       mogh_pki::PkiKind::Signature,
@@ -73,8 +82,13 @@ impl Resolve<WriteArgs> for DeleteRecoveryKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
-    query::recovery_key::delete_recovery_key(&self.id).await
+    let access = Access::of(client).await?;
+    access.require(Capability::DeviceCredential)?;
+    query::recovery_key::delete_recovery_key(
+      &self.id,
+      access.ids(Capability::DeviceCredential),
+    )
+    .await
   }
 }
 
@@ -88,10 +102,14 @@ impl Resolve<WriteArgs> for BatchDeleteRecoveryKeys {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::DeviceCredential)?;
     let mut deleted =
-      query::recovery_key::batch_delete_recovery_keys(&self.ids)
-        .await?;
+      query::recovery_key::batch_delete_recovery_keys(
+        &self.ids,
+        access.ids(Capability::DeviceCredential),
+      )
+      .await?;
     in_request_order(&mut deleted, &self.ids, |key| &key.id);
     Ok(deleted)
   }

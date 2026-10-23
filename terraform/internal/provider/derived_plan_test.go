@@ -158,8 +158,8 @@ func failOn(t *testing.T, errors []string) {
 // the optional attributes whose default Core picks: removed from the
 // configuration, they keep the current value and plan no change (a
 // node keeps its mode, a provider's inline credential the bootstrap key
-// it rests under and the provider its settings). A user's `admin` /
-// `super_admin` are not among them: they default to false
+// it rests under and the provider its settings). A user's `admin` is
+// not among them: it defaults to false
 // (TestUserElevationDefaultsToFalse).
 func TestRemovedAttributesKeepTheirValue(t *testing.T) {
 	str := types.StringValue

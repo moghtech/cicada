@@ -45,10 +45,15 @@ function summary(res: Types.UpdateEnvironmentEnvFileResponse) {
 export default function EnvFileModal({
   environment,
   write,
+  deleteUnlisted: canDeleteUnlisted = write,
 }: {
   environment: string;
-  /** Without write access the modal only displays the file. */
+  /** Without write access (creating and updating secrets) the modal
+   * only displays the file. */
   write: boolean;
+  /** Whether saving may archive the secrets missing from the file
+   * (deleting secrets). Default: `write`. */
+  deleteUnlisted?: boolean;
 }) {
   const [opened, { open, close }] = useDisclosure(false);
   const inv = useInvalidate();
@@ -137,12 +142,14 @@ export default function EnvFileModal({
             )}
             {write && !loadError && (
               <Group justify="space-between" align="center">
-                <Checkbox
-                  label="Delete secrets missing from the file"
-                  description="Deleted secrets move to the Archive."
-                  checked={deleteUnlisted}
-                  onChange={(e) => setDeleteUnlisted(e.currentTarget.checked)}
-                />
+                {canDeleteUnlisted && (
+                  <Checkbox
+                    label="Delete secrets missing from the file"
+                    description="Deleted secrets move to the Archive."
+                    checked={deleteUnlisted}
+                    onChange={(e) => setDeleteUnlisted(e.currentTarget.checked)}
+                  />
+                )}
                 <Button
                   leftSection={<ICONS.Save size="1rem" />}
                   onClick={() =>
@@ -154,6 +161,7 @@ export default function EnvFileModal({
                   }
                   loading={saving}
                   disabled={edited === undefined && !deleteUnlisted}
+                  ml="auto"
                 >
                   Save
                 </Button>

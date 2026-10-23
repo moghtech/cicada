@@ -95,18 +95,17 @@ impl Grants {
 
   async fn update(&self) {
     query::policy::update_policy(UpdatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: None,
       id: self.policy.clone(),
       name: None,
       enabled: None,
       groups: None,
-      filesystems: Some(self.filesystems.clone()),
-      all_filesystems: None,
-      environments: Some(self.environments.clone()),
-      all_environments: None,
-      filesystem_write: None,
-      secret_write: None,
+      roles: None,
+      capabilities: None,
+      environments: scope(Some(self.environments.clone())),
+      filesystems: scope(Some(self.filesystems.clone())),
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
     .await
     .unwrap();
@@ -634,7 +633,6 @@ pub(super) async fn cicada_remote_suite() {
     enabled: true,
     groups: Some(vec![String::from("crs-remote-group")]),
     admin: Some(false),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -669,17 +667,17 @@ pub(super) async fn cicada_remote_suite() {
   let signing_file =
     credential_file("signing", &signing.private.as_pem());
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("crs-remote-policy"),
     enabled: true,
     groups: Some(vec![String::from("crs-remote-group")]),
-    filesystems: Some(Vec::new()),
-    all_filesystems: false,
+    // Reaching nothing until the grants below give it scopes.
+    roles: Some(vec![String::from("reader")]),
+    capabilities: None,
     environments: Some(Vec::new()),
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    filesystems: Some(Vec::new()),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -789,7 +787,6 @@ pub(super) async fn cicada_remote_suite() {
     enabled: Some(false),
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -820,8 +817,7 @@ async fn remote_kms(
   endpoint: &str,
   bootstrap: &EncryptionKeyId,
 ) {
-  let super_admin =
-    write_args(super_admin_client("crs-kms-super").await);
+  let super_admin = write_args(admin_client("crs-kms-super").await);
   // A real (Database kind) key holding the flag: wraps must
   // decrypt after a restart, so the seeded fixtures (fake
   // verification triples) do not do here.
@@ -869,14 +865,13 @@ async fn remote_kms(
     name: String::from("crs-kms-policy"),
     enabled: true,
     groups: Some(remote_user.groups.clone()),
-    filesystems: None,
-    all_filesystems: false,
+    roles: None,
+    capabilities: Some(vec![Capability::EncryptionKeyWrap]),
     environments: None,
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
-    encryption_keys: Some(vec![kms_key.id.clone()]),
-    all_encryption_keys: false,
+    filesystems: None,
+    encryption_keys: scope(Some(vec![kms_key.id.clone()])),
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -955,17 +950,16 @@ async fn remote_kms(
       name: None,
       enabled: None,
       groups: None,
-      filesystems: None,
-      all_filesystems: None,
+      roles: None,
+      capabilities: None,
       environments: None,
-      all_environments: None,
-      filesystem_write: None,
-      secret_write: None,
-      encryption_keys: Some(vec![
+      filesystems: None,
+      encryption_keys: scope(Some(vec![
         kms_key.id.clone(),
         plain.id.clone(),
-      ]),
-      all_encryption_keys: None,
+      ])),
+      providers: Default::default(),
+      managed_groups: Default::default(),
     },
   )
   .await
@@ -990,7 +984,7 @@ async fn remote_kms(
     .await
     .expect_err("an unknown key, admin");
   assert_eq!(refused.status, StatusCode::NOT_FOUND);
-  // Archiving a flagged key is a super admin's (it pauses every
+  // Archiving a flagged key is an admin's (it pauses every
   // Core wrapped under it).
   DeleteEncryptionKey {
     id: kms_key.id.clone(),

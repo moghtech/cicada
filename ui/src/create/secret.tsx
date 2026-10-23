@@ -1,12 +1,15 @@
 import { CreatePopover } from "@/components/create-draft-popover";
 import ResourceSelector from "@/components/resource-selector";
 import SecretTextarea from "@/components/secret-textarea";
-import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
+import { useInvalidate, useWrite } from "@/lib/hooks";
+import { holds, useMyAccess } from "@/lib/access";
 import { Button, Stack, Text, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import { validateEnvironmentName, validateSecretName } from "@/lib/names";
+import { has } from "@/lib/capabilities";
+import { Types } from "cicada_client";
 
 export default function CreateSecret({
   environment,
@@ -32,7 +35,9 @@ function CreateSecretForm({
   lockedEnvironment?: string;
 }) {
   const inv = useInvalidate();
-  const isAdmin = useUser().data?.admin ?? false;
+  // Naming a new environment inline creates it: that takes
+  // `environment:create` (global).
+  const canCreateEnvironment = holds(useMyAccess(), "environment:create");
   const { mutate: createSecret, isPending } = useWrite("CreateSecret", {
     onSuccess: () => {
       notifications.show({ message: "Created secret.", color: "green" });
@@ -58,16 +63,17 @@ function CreateSecretForm({
     },
     validate: {
       name: validateSecretName,
-      // Admins with no environment picked create one inline; other
-      // users must pick an existing granted environment.
+      // A client creating environments may create one inline when
+      // none is picked; the others must pick an existing granted
+      // environment.
       environment: (environment, values) =>
-        environment || (isAdmin && values.new_environment.trim())
+        environment || (canCreateEnvironment && values.new_environment.trim())
           ? null
-          : isAdmin
+          : canCreateEnvironment
             ? "Select an environment or name a new one below"
             : "Environment cannot be empty",
       new_environment: (new_environment, values) =>
-        values.environment || !isAdmin
+        values.environment || !canCreateEnvironment
           ? null
           : new_environment.trim()
             ? // The environment's own name rule (a root: one path
@@ -129,13 +135,17 @@ function CreateSecretForm({
           description="A secret name must be unique within an environment."
           selected={environment || undefined}
           onSelect={(id) => form.setFieldValue("environment", id)}
+          // Only where the client may create secrets.
+          filter={(option) =>
+            has(option as Types.EnvironmentRecord, "secret:create")
+          }
           placeholder={lockedEnvironment ? undefined : "Select environment"}
           withinPortal={false}
           clearable
           targetProps={{ variant: "default", w: "100%" }}
         />
       )}
-      {!lockedEnvironment && !environment && isAdmin && (
+      {!lockedEnvironment && !environment && canCreateEnvironment && (
         <>
           <Text size="sm" c="dimmed">
             No environment selected: a new one is created with the secret.

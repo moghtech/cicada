@@ -19,13 +19,15 @@ use crate::{
   request_body(content = ListOnboardingKeys),
   responses(
     (status = 200, description = "List of onboarding keys", body = [OnboardingKeyRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs an onboarding_key capability", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_onboarding_keys() {}
 
-/// List onboarding keys. Admin only.
+/// List the onboarding keys within the caller's managed groups.
+/// Needs `onboarding_key:read`, or any other `onboarding_key`
+/// capability, which shows the keys it reaches.
 /// Response: [ListOnboardingKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -40,6 +42,11 @@ pub struct ListOnboardingKeys {
   /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
+  /// Only list the onboarding keys giving at least one of these
+  /// groups. Empty: no group filter. At most 100 groups of at most
+  /// 256 characters each: more is a 400.
+  #[serde(default)]
+  pub groups: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.
   /// An explicit `0` disables pagination, returning all items.
   pub limit: Option<u32>,
@@ -69,14 +76,16 @@ pub type ListOnboardingKeysResponse = Vec<OnboardingKeyRecord>;
   request_body(content = GetOnboardingKey),
   responses(
     (status = 200, description = "The onboarding key", body = GetOnboardingKeyResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs an onboarding_key capability on the key", body = mogh_error::Serror),
     (status = 404, description = "Failed to find onboarding key with given id", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_onboarding_key() {}
 
-/// Get an onboarding key by id. Admin only.
+/// Get an onboarding key by id. Needs `onboarding_key:read` (or any
+/// other `onboarding_key` capability) on the key (within the
+/// caller's managed groups).
 /// Response: [OnboardingKeyRecord].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

@@ -139,6 +139,7 @@ pub(super) async fn encryption_keys_suite()
     Page::ALL,
     Default::default(),
     Some(&vault_provider.id),
+    None,
   )
   .await
   .unwrap();
@@ -161,12 +162,10 @@ pub(super) async fn encryption_keys_suite()
       CreateEncryptionKey, UpdateEncryptionKey,
     };
     use mogh_resolver::Resolve as _;
+    // Moving a key takes custody, which an admin holds (admin_gates'
+    // key_provider_gate_suite): the kind rule is the next refusal.
     let args =
       write_args(user_client("ek-kind-ops", true, Vec::new()).await);
-    // Moving a key takes a super admin (admin_gates'
-    // key_provider_gate_suite): the kind rule is the next refusal.
-    let super_args =
-      write_args(super_admin_client("ek-kind-ops-super").await);
     let refused = UpdateEncryptionKey {
       kms: None,
       id: vault.id.clone(),
@@ -177,7 +176,7 @@ pub(super) async fn encryption_keys_suite()
       app: None,
       cipher: None,
     }
-    .resolve(&super_args)
+    .resolve(&args)
     .await
     .expect_err("provider kind mismatch");
     assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
@@ -389,7 +388,7 @@ pub(super) async fn default_encryption_key_suite(
   // An archived key can't be chosen, like the default (400).
   {
     use mogh_resolver::Resolve as _;
-    let args = write_args(super_admin_client("ek-app-flag").await);
+    let args = write_args(admin_client("ek-app-flag").await);
     let refused = set_app_key(&d.id, true)
       .resolve(&args)
       .await
@@ -1383,9 +1382,8 @@ pub(super) async fn encryption_key_delete_suite() {
   use crate::db::sql::new_id;
   use crate::encryption::encryption_keys;
 
-  let admin = write_args(
-    user_client("delete-key-admin", true, Vec::new()).await,
-  );
+  let manager =
+    write_args(manager_client("delete-key-manager").await);
 
   let used = disk_key("delete-used").await;
   let free = disk_key("delete-free").await;
@@ -1411,7 +1409,7 @@ pub(super) async fn encryption_key_delete_suite() {
   let err = DeleteEncryptionKey {
     id: used.id.clone(),
   }
-  .resolve(&admin)
+  .resolve(&manager)
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
@@ -1423,7 +1421,7 @@ pub(super) async fn encryption_key_delete_suite() {
   let err = BatchDeleteEncryptionKeys {
     ids: vec![free.id.clone(), used.id.clone()],
   }
-  .resolve(&admin)
+  .resolve(&manager)
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
@@ -1442,7 +1440,7 @@ pub(super) async fn encryption_key_delete_suite() {
   let err = DeleteEncryptionKey {
     id: EncryptionKeyId(encode("enckey", new_id().as_u128())),
   }
-  .resolve(&admin)
+  .resolve(&manager)
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::NOT_FOUND);
@@ -1458,14 +1456,14 @@ pub(super) async fn encryption_key_delete_suite() {
   let archived = DeleteEncryptionKey {
     id: used.id.clone(),
   }
-  .resolve(&admin)
+  .resolve(&manager)
   .await
   .unwrap();
   assert!(archived.archived.is_some());
   DeleteEncryptionKey {
     id: used.id.clone(),
   }
-  .resolve(&admin)
+  .resolve(&manager)
   .await
   .unwrap();
   // The batch takes the same route: archive, then purge.
@@ -1473,7 +1471,7 @@ pub(super) async fn encryption_key_delete_suite() {
     BatchDeleteEncryptionKeys {
       ids: vec![free.id.clone()],
     }
-    .resolve(&admin)
+    .resolve(&manager)
     .await
     .unwrap();
   }
@@ -1497,11 +1495,9 @@ pub(super) async fn encryption_key_delete_suite() {
   let (key_file, other_file, missing) =
     (path("key"), path("other"), path("missing"));
   // A Disk key's path is a file on the Core host, which the create
-  // reads (adopting and returning the key it holds) or creates: a
-  // super admin's (403 for a plain admin, before the file is
-  // touched).
-  let super_admin =
-    write_args(super_admin_client("delete-key-super").await);
+  // reads (adopting and returning the key it holds) or creates: an
+  // admin's (403 for a manager, before the file is touched).
+  let admin = write_args(admin_client("delete-key-admin").await);
   let disk_create = |name: &str, path: &str| CreateEncryptionKey {
     kms: false,
     cipher: None,
@@ -1515,7 +1511,7 @@ pub(super) async fn encryption_key_delete_suite() {
     app: false,
   };
   let err = disk_create("delete-key-disk-refused", &key_file)
-    .resolve(&admin)
+    .resolve(&manager)
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
@@ -1535,7 +1531,7 @@ pub(super) async fn encryption_key_delete_suite() {
     default: false,
     app: false,
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let material =
@@ -1553,7 +1549,7 @@ pub(super) async fn encryption_key_delete_suite() {
     default: false,
     app: false,
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let update = |path: &str| UpdateEncryptionKey {
@@ -1566,19 +1562,18 @@ pub(super) async fn encryption_key_delete_suite() {
     default: None,
     app: None,
   };
-  // A plain admin can't point the key at another file (403 before
+  // A manager can't point the key at another file (403 before
   // the file is read), but re-sending the key's own path, or leaving
   // it out, changes nothing and stays open.
-  let err = update(&other_file).resolve(&admin).await.unwrap_err();
+  let err = update(&other_file).resolve(&manager).await.unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
-  update(&key_file).resolve(&admin).await.unwrap();
-  // A super admin may point the key elsewhere, but not at another
+  update(&key_file).resolve(&manager).await.unwrap();
+  // An admin may point the key elsewhere, but not at another
   // key's file: no two keys share one (409).
-  let err =
-    update(&other_file).resolve(&super_admin).await.unwrap_err();
+  let err = update(&other_file).resolve(&admin).await.unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
   // A path with no file at all is refused too (400).
-  let err = update(&missing).resolve(&super_admin).await.unwrap_err();
+  let err = update(&missing).resolve(&admin).await.unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
   assert_eq!(
     query::encryption_key::get_encryption_key(&created.id.0)
@@ -1592,7 +1587,7 @@ pub(super) async fn encryption_key_delete_suite() {
   // A copy of the key's own file is accepted.
   let copy = path("copy");
   tokio::fs::write(&copy, material.as_bytes()).await.unwrap();
-  let updated = update(&copy).resolve(&super_admin).await.unwrap();
+  let updated = update(&copy).resolve(&admin).await.unwrap();
   assert_eq!(updated.path.as_deref(), Some(copy.as_str()));
 
   for key in [&created.id, &other.id] {
@@ -2104,10 +2099,9 @@ pub(super) async fn vault_key_create_suite() {
   })
   .await
   .unwrap();
-  let admin =
-    write_args(user_client("vkc-admin", true, Vec::new()).await);
-  // Adopting a location's key returns its material: a super admin's.
-  let super_admin = write_args(super_admin_client("vkc-super").await);
+  let manager = write_args(manager_client("vkc-manager").await);
+  // Adopting a location's key returns its material: an admin's.
+  let admin = write_args(admin_client("vkc-admin").await);
   fn adoption_refused<T: std::fmt::Debug>(
     result: mogh_error::Result<T>,
     what: &str,
@@ -2116,7 +2110,7 @@ pub(super) async fn vault_key_create_suite() {
     assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}");
     assert!(
       format!("{:#}", e.error).contains(
-        "Only a super admin can create a key on a Vault location that \
+        "Only an admin can create a key on a Vault location that \
         already holds a key"
       ),
       "{what}: {:#}",
@@ -2140,7 +2134,7 @@ pub(super) async fn vault_key_create_suite() {
 
   // A fresh location: the key is written there, create-only.
   let fresh = create("vkc-fresh", "secret/vkc/fresh", None)
-    .resolve(&admin)
+    .resolve(&manager)
     .await
     .unwrap();
   let writes = vault.writes();
@@ -2152,24 +2146,24 @@ pub(super) async fn vault_key_create_suite() {
     Some(json!({ "key": fresh.key.as_deref().unwrap() }))
   );
 
-  // A location holding a key: adopted by a super admin, nothing
-  // written. A plain admin gets 403 and no key (nor material),
+  // A location holding a key: adopted by an admin, nothing
+  // written. A manager gets 403 and no key (nor material),
   // also with the key itself provided.
   adoption_refused(
     create("vkc-adopted", "secret/vkc/fresh", None)
-      .resolve(&admin)
+      .resolve(&manager)
       .await,
-    "a plain admin adopting a location's key",
+    "a manager adopting a location's key",
   );
   adoption_refused(
     create("vkc-adopted", "secret/vkc/fresh", fresh.key.clone())
-      .resolve(&admin)
+      .resolve(&manager)
       .await,
-    "a plain admin adopting a location's key it provides",
+    "a manager adopting a location's key it provides",
   );
   assert!(ek::find_encryption_key("vkc-adopted").await.is_err());
   let adopted = create("vkc-adopted", "secret/vkc/fresh", None)
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await
     .unwrap();
   assert_eq!(adopted.key, fresh.key);
@@ -2178,7 +2172,7 @@ pub(super) async fn vault_key_create_suite() {
   // A secret without a `key` field: refused, and left as it is.
   vault.put("secret/vkc/foreign", json!({ "foo": "bar" }));
   let refused = create("vkc-foreign", "secret/vkc/foreign", None)
-    .resolve(&admin)
+    .resolve(&manager)
     .await
     .expect_err("a secret without a key field");
   assert_eq!(
@@ -2197,20 +2191,20 @@ pub(super) async fn vault_key_create_suite() {
   // Another create's key lands between the read and the write: the
   // write is refused, and the key adopts the winner's material
   // instead of replacing it, so both keys hold what Vault holds.
-  // An adoption all the same: a plain admin's create gets 403.
+  // An adoption all the same: a manager's create gets 403.
   let winner = mogh_encryption::Key::generate().to_base64url();
   vault
     .race("secret/vkc/race-admin", json!({ "key": winner.as_str() }));
   adoption_refused(
     create("vkc-raced", "secret/vkc/race-admin", None)
-      .resolve(&admin)
+      .resolve(&manager)
       .await,
-    "a plain admin's create losing the race",
+    "a manager's create losing the race",
   );
   assert!(ek::find_encryption_key("vkc-raced").await.is_err());
   vault.race("secret/vkc/race", json!({ "key": winner.as_str() }));
   let raced = create("vkc-raced", "secret/vkc/race", None)
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await
     .unwrap();
   assert_eq!(raced.key.as_deref(), Some(winner.as_str()));
@@ -2236,7 +2230,7 @@ pub(super) async fn vault_key_create_suite() {
     "secret/vkc/race-provided",
     Some(provided.to_string()),
   )
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .expect_err("a provided key losing the race");
   assert_eq!(refused.status, StatusCode::BAD_REQUEST);
@@ -2256,7 +2250,7 @@ pub(super) async fn vault_key_create_suite() {
     "secret/v\tkc",
   ] {
     let refused = create("vkc-escape", path, None)
-      .resolve(&admin)
+      .resolve(&manager)
       .await
       .expect_err("a path escaping its mount");
     assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path:?}");
@@ -2273,7 +2267,7 @@ pub(super) async fn vault_key_create_suite() {
   vault.put("secret/vkc/deleted", json!({ "key": winner.as_str() }));
   vault.delete_current("secret/vkc/deleted");
   let refused = create("vkc-deleted", "secret/vkc/deleted", None)
-    .resolve(&admin)
+    .resolve(&manager)
     .await
     .expect_err("a deleted current version");
   assert_eq!(
@@ -2308,7 +2302,7 @@ pub(super) async fn plain_names_suite() {
   use mogh_error::StatusCode;
   use mogh_resolver::Resolve as _;
 
-  let admin = write_args(super_admin_client("pn-super").await);
+  let admin = write_args(admin_client("pn-admin").await);
   fn bad_request<T>(result: mogh_error::Result<T>, what: &str) {
     match result {
       Ok(_) => panic!("{what} must be refused"),
@@ -2432,4 +2426,124 @@ pub(super) async fn plain_names_suite() {
     "a blank filesystem provider name",
   );
   purge_key(&trimmed.id).await;
+}
+
+/// GetEncryptionKeyUsage serves each list on the caller's own
+/// listings: `encryption_key:read` alone shows where none of the
+/// key's data rests outside the caller's scopes, a list grant shows
+/// its resources, and an admin sees everything. `in_use` counts
+/// everything for everyone.
+pub(super) async fn encryption_key_usage_scope_suite() {
+  use cicada_client::{
+    api::{read::GetEncryptionKeyUsage, write::CreateEnvironment},
+    entities::capability::Capability,
+  };
+  use mogh_resolver::Resolve as _;
+
+  let key = seeded_memory_key("usage-scope-key", 161).await;
+  let fs = keyed_filesystem("usage-scope-fs", &key.id).await;
+  let env =
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: String::from("usage-scope-env"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap();
+  let mut policies = Vec::new();
+  for (group, capabilities, filesystems) in [
+    (
+      "usage-scope-key-readers",
+      &[Capability::EncryptionKeyRead][..],
+      None,
+    ),
+    (
+      "usage-scope-fs-listers",
+      &[Capability::FilesystemList],
+      Some(vec![fs.id.0.clone()]),
+    ),
+  ] {
+    policies.push(
+      query::policy::create_policy(CreatePolicy {
+        name: String::from(group),
+        enabled: true,
+        groups: Some(vec![String::from(group)]),
+        roles: None,
+        capabilities: Some(capabilities.to_vec()),
+        environments: None,
+        filesystems,
+        encryption_keys: Some(vec![key.id.0.clone()]),
+        providers: Default::default(),
+        managed_groups: Default::default(),
+      })
+      .await
+      .unwrap(),
+    );
+  }
+  let usage = async |client: &crate::auth::middleware::Client| {
+    GetEncryptionKeyUsage { id: key.id.clone() }
+      .resolve(&read_args(client.clone()))
+      .await
+      .unwrap()
+  };
+  let names = |usage: &cicada_client::api::read::GetEncryptionKeyUsageResponse| {
+    (
+      usage
+        .filesystems
+        .iter()
+        .map(|fs| fs.name.clone())
+        .collect::<Vec<_>>(),
+      usage
+        .environments
+        .iter()
+        .map(|env| env.name.clone())
+        .collect::<Vec<_>>(),
+    )
+  };
+
+  let reader = user_client(
+    "usage-scope-reader",
+    false,
+    vec![String::from("usage-scope-key-readers")],
+  )
+  .await;
+  let seen = usage(&reader).await;
+  assert_eq!(names(&seen), (Vec::new(), Vec::new()));
+  assert!(seen.in_use, "the count stays whole");
+
+  let lister = user_client(
+    "usage-scope-lister",
+    false,
+    vec![
+      String::from("usage-scope-key-readers"),
+      String::from("usage-scope-fs-listers"),
+    ],
+  )
+  .await;
+  assert_eq!(
+    names(&usage(&lister).await),
+    (vec![String::from("usage-scope-fs")], Vec::new())
+  );
+
+  let admin = admin_client("usage-scope-admin").await;
+  assert_eq!(
+    names(&usage(&admin).await),
+    (
+      vec![String::from("usage-scope-fs")],
+      vec![String::from("usage-scope-env")]
+    )
+  );
+
+  for client in [&reader, &lister] {
+    query::user::delete_user(client.as_user().unwrap().id.clone())
+      .await
+      .unwrap();
+  }
+  for policy in policies {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+  purge_fs(&fs.id).await;
+  purge_env(&env.id).await;
+  purge_key(&key.id).await;
 }

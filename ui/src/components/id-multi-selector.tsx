@@ -1,8 +1,20 @@
 import { useRead, useSelectorSearch } from "@/lib/hooks";
-import { MultiSelect, MultiSelectProps } from "@mantine/core";
+import {
+  CheckIcon,
+  type ComboboxItem,
+  type ComboboxLikeRenderOptionInput,
+  MultiSelect,
+  MultiSelectProps,
+  Text,
+} from "@mantine/core";
 import { Types } from "cicada_client";
 import { useEffect, useState } from "react";
 import { SCROLLING_PILLS } from "@/lib/form";
+import {
+  SUBTREE_SUFFIX,
+  subtreeAnchor,
+  subtreeEntry,
+} from "@/lib/capabilities";
 
 export type IdMultiSelectorType =
   | "Device"
@@ -10,6 +22,7 @@ export type IdMultiSelectorType =
   | "Environment"
   | "Filesystem"
   | "OnboardingKey"
+  | "Provider"
   | "User";
 
 /** The list item shape the selector renders as an option. */
@@ -19,6 +32,7 @@ type Item =
   | Types.EnvironmentRecord
   | Types.FilesystemRecord
   | Types.OnboardingKeyRecord
+  | Types.ProviderRecord
   | Types.UserListItem;
 
 interface Resource {
@@ -64,6 +78,12 @@ const RESOURCES: Record<IdMultiSelectorType, Resource> = {
     label: (item) => (item as Types.OnboardingKeyRecord).name,
     inputWidth: 160,
   },
+  Provider: {
+    list: "ListProviders",
+    placeholder: "Select providers",
+    label: (item) => (item as Types.ProviderRecord).name,
+    inputWidth: 160,
+  },
   User: {
     list: "ListUsers",
     placeholder: "Select users",
@@ -74,6 +94,47 @@ const RESOURCES: Record<IdMultiSelectorType, Resource> = {
 
 export interface IdMultiSelectorProps extends Omit<MultiSelectProps, "data"> {
   type: IdMultiSelectorType;
+  /** The options shown but not offered (eg. the ids a policy write
+   * may not grant on), by value. A selected one stays removable. */
+  optionDisabled?: (value: string) => boolean;
+  /** Offer each environment's subtree entry after it (`"<id>/*"`,
+   * shown as `<path>/*`): every environment below it, current and
+   * future, as a policy's environments take it. */
+  subtrees?: boolean;
+  /** Labels for the selected values the options do not list (eg. a
+   * saved policy's resolved names), by value. */
+  names?: Record<string, string>;
+}
+
+/** The check a picked option shows, as the dropdown's own. */
+const CHECK_STYLE = {
+  opacity: 0.4,
+  width: "0.8em",
+  minWidth: "0.8em",
+  height: "0.8em",
+};
+
+/** Renders an option. A subtree entry's says what it covers: the
+ * environments below, not the one it is anchored at. */
+function renderSubtreeOption({
+  option,
+  checked,
+}: ComboboxLikeRenderOptionInput<ComboboxItem>) {
+  return (
+    <>
+      {checked && <CheckIcon style={CHECK_STYLE} />}
+      <span>{option.label}</span>
+      {subtreeAnchor(option.value) !== undefined && (
+        // The space reads in the option's name; the gap lays it out.
+        <>
+          {" "}
+          <Text span fz="xs" c="inherit" opacity={0.6}>
+            everything below
+          </Text>
+        </>
+      )}
+    </>
+  );
 }
 
 /**
@@ -84,6 +145,9 @@ export default function IdMultiSelector({
   type,
   value,
   defaultValue,
+  optionDisabled,
+  subtrees,
+  names,
   ...props
 }: IdMultiSelectorProps) {
   const resource = RESOURCES[type];
@@ -95,6 +159,14 @@ export default function IdMultiSelector({
     useSelectorSearch(search),
   );
   const items = data as Item[] | undefined;
+  // An item's options: its id, then its subtree entry.
+  const optionsOf = (item: Item) => {
+    const label = resource.label(item);
+    const own = { value: item.id, label };
+    return subtrees
+      ? [own, { value: subtreeEntry(item.id), label: label + SUBTREE_SUFFIX }]
+      : [own];
+  };
 
   // Selected values must stay in `data` to keep their name labels
   // while the search narrows the options away from them, so every
@@ -105,17 +177,20 @@ export default function IdMultiSelector({
       setKnown((known) => ({
         ...known,
         ...Object.fromEntries(
-          items.map((item) => [item.id, resource.label(item)]),
+          items.flatMap(optionsOf).map(({ value, label }) => [value, label]),
         ),
       }));
     }
   }, [items]);
-  const options = items?.map((item) => ({
-    value: item.id,
-    label: resource.label(item),
+  const selected = value ?? defaultValue ?? [];
+  const options = items?.flatMap(optionsOf).map((option) => ({
+    ...option,
+    // Mantine offers no remove button on a disabled option's pill.
+    disabled:
+      !selected.includes(option.value) && !!optionDisabled?.(option.value),
   }));
-  const selectedOnly = (value ?? defaultValue ?? []).filter(
-    (id) => !items?.some((item) => item.id === id),
+  const selectedOnly = selected.filter(
+    (value) => !options?.some((option) => option.value === value),
   );
 
   return (
@@ -123,8 +198,12 @@ export default function IdMultiSelector({
       placeholder={resource.placeholder}
       data={[
         ...(options ?? []),
-        ...selectedOnly.map((id) => ({ value: id, label: known[id] ?? id })),
+        ...selectedOnly.map((value) => ({
+          value,
+          label: known[value] ?? names?.[value] ?? value,
+        })),
       ]}
+      renderOption={subtrees ? renderSubtreeOption : undefined}
       // Options are already narrowed by the server; filtering them
       // again against the un-debounced input would flash empty.
       filter={({ options }) => options}

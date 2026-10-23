@@ -265,9 +265,14 @@ pub(super) async fn nodes_suite()
     0,
   );
   // Only the root of the archived subtree shows in the archive
-  let roots = query::node::list_archived_nodes(None, &[], Page::ALL)
-    .await
-    .unwrap();
+  let roots = query::node::list_archived_nodes(
+    None,
+    Vec::new(),
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
   assert_eq!(roots.len(), 1);
   assert_eq!(roots[0].node.id.0, moved.id.0);
   // The root reports what restores / deletes along with it
@@ -288,10 +293,15 @@ pub(super) async fn nodes_suite()
     .unwrap();
   assert_eq!(left, 0, "no orphan nodes left");
   assert!(
-    query::node::list_archived_nodes(None, &[], Page::ALL)
-      .await
-      .unwrap()
-      .is_empty()
+    query::node::list_archived_nodes(
+      None,
+      Vec::new(),
+      &[],
+      Page::ALL
+    )
+    .await
+    .unwrap()
+    .is_empty()
   );
   let _ = sub;
 
@@ -788,17 +798,23 @@ pub(super) async fn node_writes_suite() {
   // the write must not have happened, since the request reports
   // failure (the audit record and change events follow it).
   let scoped_policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("copy-scoped-policy"),
     enabled: true,
     groups: Some(vec![String::from("copy-scoped-group")]),
-    filesystems: Some(vec![fs.id.clone()]),
-    all_filesystems: false,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::FileRead,
+      Capability::FileCreate,
+      Capability::FileUpdate,
+      Capability::FileMove,
+      Capability::FileDelete,
+      Capability::FileRestore,
+    ]),
     environments: None,
-    all_environments: false,
-    filesystem_write: true,
-    secret_write: false,
+    filesystems: scope(Some(vec![fs.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();

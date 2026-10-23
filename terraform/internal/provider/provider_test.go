@@ -12,6 +12,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -21,12 +23,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
@@ -73,6 +77,72 @@ func TestSchemas(t *testing.T) {
 		if diags := sres.Schema.ValidateImplementation(ctx); diags.HasError() {
 			t.Error(mres.TypeName, diags)
 		}
+	}
+}
+
+// TestOneAdminFlag checks the provider has the one user flag Cicada
+// has, `admin` on `cicada_user` (the resource and the data source), and
+// none of the fields Cicada dropped or refuses: no `super_admin`, no
+// login provider `admin_groups`, no `admin` on a trusted issuer rule or
+// on a user's external login (Cicada makes no one an admin through a
+// login or a workload). No description sends anyone to a super admin
+// either.
+func TestOneAdminFlag(t *testing.T) {
+	ctx := context.Background()
+	server := providerserver.NewProtocol6(New("test")())()
+	schemas, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	superAdmin := regexp.MustCompile(`(?i)super[-_ ]?admin|plain[-_ ]admin`)
+	described := func(at, description string) {
+		if superAdmin.MatchString(description) {
+			t.Errorf("%s: the description names a super admin: %s", at, description)
+		}
+	}
+	var admins []string
+	seen := map[string]bool{}
+	var walk func(at string, attributes []*tfprotov6.SchemaAttribute)
+	walk = func(at string, attributes []*tfprotov6.SchemaAttribute) {
+		for _, a := range attributes {
+			name := at + "." + a.Name
+			seen[name] = true
+			switch a.Name {
+			case "admin":
+				admins = append(admins, name)
+			case "super_admin", "admin_groups":
+				t.Errorf("%s: Cicada has no such field", name)
+			}
+			described(name, a.Description)
+			if a.NestedType != nil {
+				walk(name, a.NestedType.Attributes)
+			}
+		}
+	}
+	schemaOf := func(at string, s *tfprotov6.Schema) {
+		described(at, s.Block.Description)
+		walk(at, s.Block.Attributes)
+	}
+	schemaOf("provider", schemas.Provider)
+	for name, s := range schemas.ResourceSchemas {
+		schemaOf("resource "+name, s)
+	}
+	for name, s := range schemas.DataSourceSchemas {
+		schemaOf("data "+name, s)
+	}
+	// The walk reaches the nested attributes, where the dropped `admin`
+	// fields lived.
+	for _, nested := range []string{
+		"resource cicada_trusted_issuer.rules.groups", "data cicada_trusted_issuer.rules.groups",
+		"data cicada_user.external_logins.groups",
+	} {
+		if !seen[nested] {
+			t.Errorf("the walk missed %s", nested)
+		}
+	}
+	sort.Strings(admins)
+	if got := strings.Join(admins, ", "); got != "data cicada_user.admin, resource cicada_user.admin" {
+		t.Errorf("admin attributes: %s", got)
 	}
 }
 
@@ -600,6 +670,7 @@ func TestNameLengthCaps(t *testing.T) {
 	p := New("test")()
 	caps := map[string]int{
 		"cicada_filesystem": 255, "cicada_node": 255, "cicada_environment": 255, "cicada_secret": 1024,
+		"cicada_role": 255,
 	}
 	found := 0
 	for _, newRes := range p.Resources(ctx) {

@@ -444,9 +444,12 @@ var (
 // environmentId checks an attribute taking an environment id. The
 // API resolves a path (`app/prod`) there too, but reports the id
 // back, so a path would never match the applied state ("inconsistent
-// result after apply", then a replacement on every apply).
+// result after apply", then a replacement on every apply). An id is
+// its prefix and lowercase letters and digits (idSuffix), so no path
+// passes, nor a policy's subtree entry (`"<id>/*"`), which only
+// `cicada_policy.environments` takes (scopeEntry).
 var environmentId = stringvalidator.RegexMatches(
-	regexp.MustCompile(`^env_\S+$`),
+	regexp.MustCompile(`^env_`+idSuffix+`$`),
 	"must be an environment id (`env_...`), not a path: reference `cicada_environment.<name>.id` "+
 		"or the `cicada_environment` data source's `id`",
 )
@@ -874,8 +877,8 @@ const (
 // workloadIdentity is a provider's workload identity, the third
 // credential source next to an inline credential and the credential
 // files: the token file `jwt_path` (a JWT the platform issues and
-// rotates, read on use and sent to the endpoint like a credential, so a
-// super admin's to set, like the credential file paths), and the
+// rotates, read on use and sent to the endpoint like a credential, so
+// an admin's to set, like the credential file paths), and the
 // companions the kind's login takes (`Vault`'s JWT login `role`,
 // `Barbican`'s federated login settings). A provider on it holds no
 // credential and no bootstrap key.
@@ -957,14 +960,15 @@ func (w workloadIdentity) put(body map[string]any) {
 // from state: `jwt_path` when it changes (its switch off a stored
 // credential or the credential files, which Core then clears), when
 // `reentered` (the re-entry a new endpoint needs, which counts only
-// from a super admin, like a credential file path), and as "" when the
+// from an admin, like a credential file path), and as "" when the
 // configuration dropped it (Core clears it, and refuses the clear
 // unless the same request carries a credential, which the provider's
 // own rules send); the companions of the kind's login when they change,
 // "" for one removed (Core clears it; a companion `jwt_path` needs is
-// held to it at plan time). Setting or changing any of them takes a
-// super admin on a provider encryption keys live on, so an unchanged
-// one stays out.
+// held to it at plan time). Setting or changing any of them takes
+// `encryption_key:custody` on the keys living on the provider (and
+// `jwt_path` an admin on any provider), so an unchanged one stays
+// out.
 func (w workloadIdentity) putChanged(body map[string]any, state workloadIdentity, kind string, reentered bool) {
 	putChangedPath(body, jwtPathAttr, w.jwtPath, state.jwtPath, reentered && w.set())
 	prior := state.companions()
@@ -981,12 +985,12 @@ func (w workloadIdentity) putChanged(body map[string]any, state workloadIdentity
 // credential and its twins, the credential file paths, the bootstrap
 // key, `credential_id`), and its companions, each requiring `jwt_path`.
 // `credentials` names the credential attributes in `jwt_path`'s
-// description, `elevated` closes every description (the super-admin
-// rule while keys live on the provider).
-func workloadIdentityAttributes(conflicts []path.Expression, credentials, elevated string) map[string]schema.Attribute {
+// description, `custody` closes every description (the custody rule
+// while keys live on the provider).
+func workloadIdentityAttributes(conflicts []path.Expression, credentials, custody string) map[string]schema.Attribute {
 	companion := func(description string) schema.StringAttribute {
 		return schema.StringAttribute{
-			MarkdownDescription: description + elevated,
+			MarkdownDescription: description + custody,
 			Optional:            true,
 			Validators: []validator.String{
 				noSurroundingSpace, noControlCharacters{}, stringvalidator.AlsoRequires(path.MatchRoot(jwtPathAttr)),
@@ -1003,10 +1007,10 @@ func workloadIdentityAttributes(conflicts []path.Expression, credentials, elevat
 				"`Barbican` kind: the token is presented to Keystone's federated login (`federation_idp` and " +
 				"`project_id` required, no `credential_id`). Refused for `OvhKms` and `Git`. The provider then holds no " +
 				"credential: cannot be combined with " + credentials + " or `credential_id`. Setting or changing it " +
-				"needs a **super-admin** key (Core reads the file and sends the token to `endpoint`), like `token_path`, " +
+				"needs an **admin** key (Core reads the file and sends the token to `endpoint`), like `token_path`, " +
 				"and so does changing `endpoint` (or `auth_endpoint`) while keeping it (the path is sent again as the " +
 				"credential re-entry); removing it does not, but the same apply must then set a credential (Core " +
-				"refuses the clear without one)." + elevated,
+				"refuses the clear without one)." + custody,
 			Optional:   true,
 			Validators: []validator.String{noSurroundingSpace, stringvalidator.ConflictsWith(conflicts...)},
 		},
@@ -1024,8 +1028,8 @@ func workloadIdentityAttributes(conflicts []path.Expression, credentials, elevat
 
 // withWorkloadIdentity adds the workload identity's attributes to a
 // provider schema's attributes (see workloadIdentityAttributes).
-func withWorkloadIdentity(attributes map[string]schema.Attribute, conflicts []path.Expression, credentials, elevated string) map[string]schema.Attribute {
-	for name, attribute := range workloadIdentityAttributes(conflicts, credentials, elevated) {
+func withWorkloadIdentity(attributes map[string]schema.Attribute, conflicts []path.Expression, credentials, custody string) map[string]schema.Attribute {
+	for name, attribute := range workloadIdentityAttributes(conflicts, credentials, custody) {
 		attributes[name] = attribute
 	}
 	return attributes
@@ -1087,10 +1091,10 @@ type providerTarget struct {
 // the stored credential does not belong to) — carries the configured
 // credential again: Core refuses the change otherwise (400), so the
 // stored one never reaches the new endpoint, and a credential file path
-// counts only from a super-admin key, even unchanged. A provider on a
+// counts only from an admin key, even unchanged. A provider on a
 // workload identity re-sends its `jwt_path` the same way (the token
 // file's contents go to the endpoint like a credential), which counts
-// only from a super-admin key too. Any other update sends the
+// only from an admin key too. Any other update sends the
 // credential only when it changes, so an unrelated one (a rename)
 // neither re-verifies a `Cicada` provider against the remote nor
 // reverts a credential changed outside Terraform.
@@ -1107,11 +1111,13 @@ func credentialReentered(plan, state providerTarget) bool {
 // and `credential_id`) and its source (no credential file in state) all
 // stay as they are. Such a move goes through UpdateProviderEncryptionKey
 // (providerRequests), which re-encrypts the stored credential under
-// the new key without it being sent: any admin may do that (but on a
-// provider the app secrets load through), while Core counts a re-sent
+// the new key without it being sent: `provider:update` with
+// `encryption_key:attach` on the new key does (an admin on a provider
+// the app secrets load through), while Core counts a re-sent
 // credential as a credential change (on a provider encryption keys
-// live on, a super admin's), verifies it again against a `Cicada`
-// remote, and resyncs the provider's sourced filesystems.
+// live on, one taking `encryption_key:custody` on them), verifies it
+// again against a `Cicada` remote, and resyncs the provider's sourced
+// filesystems.
 func movedCredentialKey(planned, prior types.String, unchanged bool) string {
 	if !unchanged || planned.IsNull() || planned.IsUnknown() || prior.IsNull() || prior.IsUnknown() ||
 		planned.Equal(prior) {
@@ -1504,10 +1510,17 @@ var usernameRule = stringvalidator.RegexMatches(
 	"must be 1 to 100 characters of ASCII letters, digits, `.`, `_`, `-` and `@`",
 )
 
+// idSuffix is what follows the prefix of a Cicada id: lowercase
+// letters and digits (Core writes 26 of lowercase Crockford base32;
+// the tests' fake ids are shorter). Core takes capitals too but
+// reports the id back in lowercase, which would not match the applied
+// state.
+const idSuffix = `[0-9a-z]+`
+
 // filesystemId checks an attribute taking a filesystem id: Core
 // resolves only ids (`fs_...`) there, so a name fails the apply.
 var filesystemId = stringvalidator.RegexMatches(
-	regexp.MustCompile(`^fs_\S+$`),
+	regexp.MustCompile(`^fs_`+idSuffix+`$`),
 	"must be a filesystem id (`fs_...`), not a name: reference `cicada_filesystem.<name>.id` "+
 		"or the `cicada_filesystem` data source's `id`",
 )
@@ -1516,9 +1529,18 @@ var filesystemId = stringvalidator.RegexMatches(
 // Core resolves only ids (`enckey_...`) there, so a name fails the
 // apply.
 var encryptionKeyId = stringvalidator.RegexMatches(
-	regexp.MustCompile(`^enckey_\S+$`),
+	regexp.MustCompile(`^enckey_`+idSuffix+`$`),
 	"must be an encryption key id (`enckey_...`), not a name: reference `cicada_encryption_key.<name>.id` "+
 		"or the `cicada_encryption_key` data source's `id`",
+)
+
+// cicadaProviderId checks an attribute taking a provider id (named
+// apart from the `providerId` locals): Core resolves only ids
+// (`prov_...`) there, so a name fails the apply.
+var cicadaProviderId = stringvalidator.RegexMatches(
+	regexp.MustCompile(`^prov_`+idSuffix+`$`),
+	"must be a provider id (`prov_...`), not a name: reference `cicada_provider.<name>.id` "+
+		"or the `cicada_provider` data source's `id`",
 )
 
 // notBlank refuses a value Core would take for no value at all (empty

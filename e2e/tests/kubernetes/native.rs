@@ -184,8 +184,8 @@ fn fixtures(core: &Core, with_filesystem: bool) -> Fixtures {
   core
     .write_raw(
       "CreatePolicy",
-      json!({ "name": "k8s", "enabled": true, "groups": ["k8s"], "filesystems": filesystems, "all_filesystems": false,
-              "environments": [prod["id"]], "all_environments": false, "filesystem_write": false, "secret_write": false }),
+      json!({ "name": "k8s", "enabled": true, "groups": ["k8s"], "filesystems": filesystems, "roles": ["reader"],
+              "environments": [prod["id"]] }),
     )
     .unwrap();
   Fixtures {

@@ -23,7 +23,7 @@ use crate::{
   request_body(content = ListArchive),
   responses(
     (status = 200, description = "The archive listing", body = [ArchiveItem]),
-    (status = 403, description = "Users only", body = mogh_error::Serror),
+    (status = 403, description = "Needs archive:list (users only)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -33,12 +33,13 @@ pub fn list_archive() {}
 /// the client may see, across kinds, most recently archived first.
 /// Response: [ListArchiveResponse].
 ///
-/// User clients only — devices are rejected, like the other
-/// cross-kind aggregate reads (Search, GetCounts). Each kind keeps
-/// the permission rules of its ListArchived* request: filesystems /
-/// nodes / environments / secrets narrow to the client's grants,
-/// while the provider and encryption key sections are included only
-/// for admins (omitted for everyone else, not an error).
+/// Needs `archive:list`. User clients only — devices are rejected,
+/// like the other cross-kind aggregate reads (Search, GetCounts).
+/// Each kind keeps the permission rules of its ListArchived*
+/// request: filesystems / nodes / environments / secrets narrow to
+/// the client's grants, and the provider and encryption key
+/// sections to the ones it holds `provider:read` /
+/// `encryption_key:read` on (omitted without it, not an error).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -16,14 +16,18 @@ use crate::{
   request_body(content = ListGroups),
   responses(
     (status = 200, description = "List of groups", body = [GroupEntity]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs policy:read, an identity capability or a policy write", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_groups() {}
 
 /// List groups. Response: [ListGroupsResponse].
-/// Admin users only.
+/// Needs `policy:read`, which lists every group. A client holding
+/// identity capabilities (`device:*`, `onboarding_key:*`, `user:*`
+/// but `user:list`) or policy writes (`policy:create`, `update`,
+/// `delete`) without it lists the groups it manages, which its
+/// group pickers offer.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -37,6 +41,11 @@ pub struct ListGroups {
   /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
+  /// Only list the groups of these names, exactly. Empty: no name
+  /// list filter. At most 100 names of at most 256 characters each:
+  /// more is a 400.
+  #[serde(default)]
+  pub names: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.
   /// An explicit `0` disables pagination, returning all items.
   pub limit: Option<u32>,

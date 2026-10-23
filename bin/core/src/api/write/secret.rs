@@ -8,6 +8,7 @@ use cicada_client::{
     UpdateSecret, UpdateSecretData,
   },
   entities::{
+    capability::Capability,
     checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
     environment::{EnvironmentId, EnvironmentRecord},
@@ -23,10 +24,13 @@ use mogh_error::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{
-    KeyedContainer, WriteArgs, WriteRequestMethod,
-    container_write_key, in_request_order, restore_all_in_tx,
-    same_id,
+  api::{
+    requirement::secret_update,
+    write::{
+      KeyedContainer, WriteArgs, WriteRequestMethod,
+      container_write_key, in_request_order, restore_all_in_tx,
+      same_id,
+    },
   },
   audit::{self, AuditTarget},
   auth::middleware::Client,
@@ -45,11 +49,7 @@ use crate::{
   },
   env_file,
   names::validate_secret_name,
-  permission::{
-    client_secret_access, ensure_client_secret_permission,
-    ensure_client_secret_permissions, purge_mode,
-    writable_environment,
-  },
+  permission::{Access, delete_mode, permitted_environment},
 };
 
 /// The key a secret write in the environment encrypts under: the
@@ -60,16 +60,52 @@ async fn environment_write_key(
   container_write_key(KeyedContainer::Environment(environment)).await
 }
 
-/// The secret a write acts on, once the client may write secrets in
-/// its environment (403 otherwise, 404 for an unknown id).
+/// The secret a write acts on, once the client holds `capability`
+/// in its environment (403 otherwise, 404 for an unknown id).
 async fn writable_secret(
-  client: &Client,
+  access: &Access,
+  capabilities: &[Capability],
   id: &SecretId,
 ) -> mogh_error::Result<SecretRecord> {
+  // Before the lookup: a client holding none of them anywhere gets
+  // 403, never a 404 telling the ids apart.
+  access.require_any(capabilities)?;
   let secret = query::secret::get_secret(&id.0).await?;
-  ensure_client_secret_permission(client, &secret.environment, true)
-    .await?;
+  access.ensure_any(capabilities, &secret.environment)?;
   Ok(secret)
+}
+
+/// A write's answer: the secret with its value when the client
+/// holds `secret:read` in its environment, else without one (`data`
+/// null). Writing a secret does not grant reading it.
+async fn served_secret(
+  access: &Access,
+  secret: SecretRecord,
+) -> mogh_error::Result<SecretEntity> {
+  if access.allows(Capability::SecretRead, &secret.environment) {
+    decrypt_secret(secret).await
+  } else {
+    Ok(secret.into_entity(None))
+  }
+}
+
+/// [served_secret] for a batch's answer, decrypting lossily (see
+/// [decrypt_secrets_lossy]).
+async fn served_secrets_lossy(
+  access: &Access,
+  secrets: Vec<SecretRecord>,
+) -> Vec<SecretEntity> {
+  let (readable, unreadable): (Vec<_>, Vec<_>) =
+    secrets.into_iter().partition(|secret| {
+      access.allows(Capability::SecretRead, &secret.environment)
+    });
+  let mut served = decrypt_secrets_lossy(readable).await;
+  served.extend(
+    unreadable
+      .into_iter()
+      .map(|secret| secret.into_entity(None)),
+  );
+  served
 }
 
 impl Resolve<WriteArgs> for CreateSecret {
@@ -94,8 +130,8 @@ impl Resolve<WriteArgs> for CreateSecret {
     // unedited registers no change.
     self.description = normalize_env_description(&self.description);
 
-    ensure_client_secret_permission(client, &self.environment, true)
-      .await?;
+    let access = Access::of(client).await?;
+    access.ensure(Capability::SecretCreate, &self.environment)?;
 
     // The environment must exist and be active — and it carries
     // the environment-wide encryption key. Resolve and load the
@@ -155,7 +191,7 @@ impl Resolve<WriteArgs> for CreateSecret {
     )
     .await?;
 
-    decrypt_secret(secret).await
+    served_secret(&access, secret).await
   }
 }
 
@@ -184,18 +220,36 @@ impl Resolve<WriteArgs> for UpdateSecret {
     if let Some(description) = &self.description {
       self.description = Some(normalize_env_description(description));
     }
-    // Needs access to the current environment, and the new one
-    // when moving the secret between environments — checked before
-    // the destination is looked up, so a client cannot tell a
-    // missing destination from one it is not granted.
-    let current = query::secret::get_secret(&self.id.0).await?;
+    // A rename takes `secret:rename`, the description
+    // `secret:update` (the request opens with one, see
+    // secret_update), and a move between environments `secret:move`
+    // and `secret:read` here and `secret:create` in the new one —
+    // checked before the destination is looked up, so a client
+    // cannot tell a missing destination from one it is not granted.
+    // A move hands the value to the destination's readers, so it
+    // takes the read of it: without it, a client could move a
+    // secret it cannot read into an environment it reads.
+    let access = Access::of(client).await?;
+    let current =
+      writable_secret(&access, &secret_update(&self), &self.id)
+        .await?;
+    if self.description.is_some() {
+      access
+        .ensure(Capability::SecretUpdate, &current.environment)?;
+    }
+    // A name sent unchanged is no rename.
+    if self.name.as_ref().is_some_and(|name| *name != current.name) {
+      access
+        .ensure(Capability::SecretRename, &current.environment)?;
+    }
     let moving = self.environment.as_ref().filter(|environment| {
       !same_id(*environment, &current.environment)
     });
-    let mut environments = vec![current.environment.clone()];
-    environments.extend(moving.cloned());
-    ensure_client_secret_permissions(client, &environments, true)
-      .await?;
+    if let Some(destination) = moving {
+      access.ensure(Capability::SecretMove, &current.environment)?;
+      access.ensure(Capability::SecretRead, &current.environment)?;
+      access.ensure(Capability::SecretCreate, destination)?;
+    }
     // Archived (or in an archived environment): restore it first.
     query::secret::ensure_writable(
       &current.name,
@@ -243,7 +297,7 @@ impl Resolve<WriteArgs> for UpdateSecret {
         secret = query::secret::get_secret(&id.0).await?;
       }
     }
-    decrypt_secret(secret).await
+    served_secret(&access, secret).await
   }
 }
 
@@ -277,7 +331,13 @@ pub(crate) async fn update_secret_data(
   request: UpdateSecretData,
   expected_version: Option<i32>,
 ) -> mogh_error::Result<SecretEntity> {
-  let current = writable_secret(client, &request.id).await?;
+  let access = Access::of(client).await?;
+  let current = writable_secret(
+    &access,
+    &[Capability::SecretUpdate],
+    &request.id,
+  )
+  .await?;
   // Archived (or in an archived environment): restore it first.
   query::secret::ensure_writable(
     &current.name,
@@ -327,7 +387,7 @@ pub(crate) async fn update_secret_data(
   )
   .await?;
 
-  decrypt_secret(secret).await
+  served_secret(&access, secret).await
 }
 
 //
@@ -349,9 +409,16 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
     let entries = env_file::parse(&self.env_file)?;
 
     // The environment must exist and be active, by id or path,
-    // resolved once: every write below goes to its id.
-    let environment = writable_environment(
-      &client_secret_access(client).await?,
+    // resolved once: every write below goes to its id. The import
+    // diffs the file against the current values and reports the
+    // unchanged ones, which would tell a client that cannot read
+    // them whether a guess matches: it needs `secret:read` there,
+    // and the capabilities of the changes it makes (checked below,
+    // once they are known).
+    let access = Access::of(client).await?;
+    let environment = permitted_environment(
+      &access,
+      Capability::SecretRead,
       &self.environment.0,
     )
     .await?;
@@ -429,6 +496,15 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
     if creates.is_empty() && updates.is_empty() && deletes.is_empty()
     {
       return Ok(response);
+    }
+    for (needed, capability) in [
+      (!creates.is_empty(), Capability::SecretCreate),
+      (!updates.is_empty(), Capability::SecretUpdate),
+      (!deletes.is_empty(), Capability::SecretDelete),
+    ] {
+      if needed {
+        access.ensure(capability, &environment.id)?;
+      }
     }
 
     // A created name is held to the whole secret name rule: the
@@ -625,7 +701,10 @@ impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let mut secret = writable_secret(client, &self.id).await?;
+    let access = Access::of(client).await?;
+    let mut secret =
+      writable_secret(&access, &[Capability::SecretUpdate], &self.id)
+        .await?;
     // Archived (or in an archived environment): restore it first.
     query::secret::ensure_writable(
       &secret.name,
@@ -658,7 +737,7 @@ impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
     )
     .await?;
 
-    decrypt_secret(secret).await
+    served_secret(&access, secret).await
   }
 }
 
@@ -677,16 +756,29 @@ impl Resolve<WriteArgs> for DeleteSecret {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let secret = writable_secret(client, &self.id).await?;
-    // Archived by the delete's lock, it is purged by an admin only
-    // (403 otherwise, see purge_mode).
+    let access = Access::of(client).await?;
+    let secret = writable_secret(
+      &access,
+      &[Capability::SecretDelete, Capability::SecretPurge],
+      &self.id,
+    )
+    .await?;
+    // Archived by the delete's lock, it is purged by a client
+    // holding `secret:purge` there only (403 otherwise, see
+    // delete_mode).
     let deleted = query::secret::delete_secret_in_with(
       self.id,
       &secret.environment,
-      purge_mode(client, false),
+      delete_mode(
+        &access,
+        Capability::SecretDelete,
+        Capability::SecretPurge,
+        &secret.environment,
+        false,
+      ),
     )
     .await?;
-    decrypt_secret(deleted).await
+    served_secret(&access, deleted).await
   }
 }
 
@@ -705,38 +797,59 @@ impl Resolve<WriteArgs> for BatchDeleteSecrets {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let secrets = permitted_secrets(client, self.ids).await?;
+    let access = Access::of(client).await?;
+    let secrets = permitted_secrets(
+      &access,
+      &[Capability::SecretDelete, Capability::SecretPurge],
+      self.ids,
+    )
+    .await?;
     if secrets.is_empty() {
       return Ok(Vec::new());
     }
     let requested =
       secrets.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-    // Archived secrets are purged by an admin only: for anyone else
-    // they are left out like the ids the client may not write (see
-    // purge_mode).
+    // Archived secrets are purged where the client holds
+    // `secret:purge` only: elsewhere they are left out like the ids
+    // the client may not delete (see delete_mode).
     let deleted = query::secret::batch_delete_secrets_in_with(
-      secrets,
-      purge_mode(client, true),
+      secrets
+        .into_iter()
+        .map(|(id, environment)| {
+          let purge = delete_mode(
+            &access,
+            Capability::SecretDelete,
+            Capability::SecretPurge,
+            &environment,
+            true,
+          );
+          (id, environment, purge)
+        })
+        .collect(),
     )
     .await?;
-    let mut deleted = decrypt_secrets_lossy(deleted).await;
+    let mut deleted = served_secrets_lossy(&access, deleted).await;
     in_request_order(&mut deleted, &requested, |secret| &secret.id);
     Ok(deleted)
   }
 }
 
-/// The secret ids (request order kept) the client can write, each
-/// with the environment it was authorized on (which the batch
-/// delete / restore re-check under the row locks), for the batch
-/// delete / restore: one listing of the batch's secrets and the
-/// client's access resolved once, ids in environments the client
-/// cannot write dropped (the batch rule: only permission failures
-/// are skipped), while an unknown id fails the batch (404, as the
-/// single id request would).
+/// The secret ids (request order kept) whose environment the client
+/// holds `capability` in, each with the environment it was
+/// authorized on (which the batch delete / restore re-check under
+/// the row locks), for the batch delete / restore: one listing of
+/// the batch's secrets, ids in environments the client lacks it in
+/// dropped (the batch rule: only permission failures are skipped),
+/// while an unknown id fails the batch (404, as the single id
+/// request would).
 async fn permitted_secrets(
-  client: &Client,
+  access: &Access,
+  capabilities: &[Capability],
   ids: Vec<SecretId>,
 ) -> mogh_error::Result<Vec<(SecretId, EnvironmentId)>> {
+  // The batch's gate first: a client holding none of them anywhere
+  // gets 403, before any lookup.
+  access.require_any(capabilities)?;
   // The gate only needs each secret's environment. Keyed by the
   // decoded id: a request's id may differ in case (see same_id).
   let environments = query::secret::list_secrets_by_ids(&ids)
@@ -744,14 +857,16 @@ async fn permitted_secrets(
     .into_iter()
     .map(|secret| Ok((id_uuid(&secret.id)?, secret.environment)))
     .collect::<mogh_error::Result<HashMap<_, _>>>()?;
-  let access = client_secret_access(client).await?;
   let mut permitted = Vec::with_capacity(ids.len());
   for id in ids {
     let environment = environments
       .get(&id_uuid(&id)?)
       .context("Secret not found")
       .status_code(StatusCode::NOT_FOUND)?;
-    if access.can_write(environment) {
+    if capabilities
+      .iter()
+      .any(|capability| access.allows(*capability, environment))
+    {
       permitted.push((id, environment.clone()));
     }
   }
@@ -773,11 +888,17 @@ impl Resolve<WriteArgs> for RestoreSecret {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let secret = writable_secret(client, &self.id).await?;
+    let access = Access::of(client).await?;
+    let secret = writable_secret(
+      &access,
+      &[Capability::SecretRestore],
+      &self.id,
+    )
+    .await?;
     let restored =
       query::secret::restore_secret_in(self.id, &secret.environment)
         .await?;
-    decrypt_secret(restored).await
+    served_secret(&access, restored).await
   }
 }
 
@@ -796,7 +917,13 @@ impl Resolve<WriteArgs> for BatchRestoreSecrets {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let secrets = permitted_secrets(client, self.ids).await?;
+    let access = Access::of(client).await?;
+    let secrets = permitted_secrets(
+      &access,
+      &[Capability::SecretRestore],
+      self.ids,
+    )
+    .await?;
     let requested =
       secrets.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
     let restored =
@@ -808,7 +935,7 @@ impl Resolve<WriteArgs> for BatchRestoreSecrets {
         ))
       })
       .await?;
-    let mut restored = decrypt_secrets_lossy(restored).await;
+    let mut restored = served_secrets_lossy(&access, restored).await;
     in_request_order(&mut restored, &requested, |secret| &secret.id);
     Ok(restored)
   }

@@ -1,12 +1,16 @@
 import { useRead } from "@/lib/hooks";
 import { installDomShims, renderApp } from "@/test/render";
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { GroupPoliciesSection } from "./group-policies";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  /** The viewer: an admin, unless a test makes it a member. */
+  admin: true,
+  /** `GetMyAccess`'s grants for a member. */
+  grants: [] as unknown[],
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -16,7 +20,13 @@ vi.mock("mogh_auth_client", async (importOriginal) => ({
 }));
 vi.mock("cicada_client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("cicada_client")>();
-  return { ...actual, CicadaClient: () => ({ read: mocks.read }) };
+  return {
+    ...actual,
+    CicadaClient: () => ({
+      read: mocks.read,
+      getUser: async () => ({ id: "viewer", admin: mocks.admin }),
+    }),
+  };
 });
 
 const policy = (over: Partial<Types.PolicyRecord>): Types.PolicyRecord => ({
@@ -24,17 +34,19 @@ const policy = (over: Partial<Types.PolicyRecord>): Types.PolicyRecord => ({
   name: "policy",
   enabled: true,
   groups: [],
+  roles: [],
+  role_names: [],
+  capabilities: [],
+  effective_capabilities: [],
   environments: [],
   environment_names: [],
-  all_environments: false,
-  secret_write: false,
   filesystems: [],
   filesystem_names: [],
-  all_filesystems: false,
-  filesystem_write: false,
   encryption_keys: [],
   encryption_key_names: [],
-  all_encryption_keys: false,
+  providers: [],
+  provider_names: [],
+  managed_groups: [],
   created_at: "2026-10-08T10:00:00Z",
   updated_at: "2026-10-08T10:00:00Z",
   ...over,
@@ -57,9 +69,16 @@ const POLICIES = [
     id: "pol-deploy",
     name: "deploy",
     groups: ["ops"],
+    roles: ["writer", "kms-user"],
+    role_names: ["writer", "kms-user"],
+    effective_capabilities: [
+      Types.Capability.SecretRead,
+      Types.Capability.SecretCreate,
+      Types.Capability.SecretUpdate,
+      Types.Capability.EncryptionKeyWrap,
+    ],
     environments: ["env-prod"],
     environment_names: ["app1/prod"],
-    secret_write: true,
     encryption_keys: ["key-kms"],
     encryption_key_names: ["kms"],
   }),
@@ -68,6 +87,9 @@ const POLICIES = [
     name: "old",
     enabled: false,
     groups: ["ops", "elsewhere"],
+    roles: ["reader"],
+    role_names: ["reader"],
+    effective_capabilities: [Types.Capability.FileRead],
     filesystems: ["fs-configs"],
     filesystem_names: ["configs"],
   }),
@@ -91,7 +113,7 @@ const GROUPS = [
 ];
 
 /** The encryption keys the links fetch (by id). `plain` lacks the
- * kms flag: the api refuses it until a super admin flags it. */
+ * kms flag: the api refuses it until an admin flags it. */
 const KEYS = [
   { id: "key-app1", name: "app1", initialized: true, kms: true },
   { id: "key-signer", name: "signer", initialized: true, kms: true },
@@ -115,6 +137,8 @@ function serve({
 } = {}) {
   mocks.read.mockImplementation(async (type, params) => {
     switch (type) {
+      case "GetMyAccess":
+        return { admin: mocks.admin, grants: mocks.grants };
       case "GetEncryptionKey": {
         const { id } = params as { id: string };
         const key = KEYS.find((key) => key.id === id);
@@ -128,31 +152,63 @@ function serve({
           user_implied_group_access: users,
           device_implied_group_access: devices,
         };
-      case "ListPolicies":
-        return policies;
-      case "ListGroups":
+      case "ListPolicies": {
+        // Core's group filter: the policies naming one of the groups
+        // (`*` names the policies of every user), every policy
+        // without one.
+        const { groups = [] } = params as { groups?: string[] };
+        return groups.length
+          ? policies.filter((policy) =>
+              policy.groups.some((group) => groups.includes(group)),
+            )
+          : policies;
+      }
+      case "ListGroups": {
+        const { names = [] } = params as { names?: string[] };
+        const listed = names.length
+          ? GROUPS.filter((group) => names.includes(group.name))
+          : GROUPS;
         return users || devices
-          ? GROUPS
-          : GROUPS.map(
+          ? listed
+          : listed.map(
               ({ environment, filesystem, encryption_key, ...rest }) => rest,
             );
+      }
       default:
         throw new Error(`unexpected read ${type}`);
     }
   });
 }
 
-/** Shows once the section's reads are answered. The same queries,
- * so the section renders their data in the same pass: without it,
- * the policy wording (implied access unknown, so off) would pass
- * for the disabled case before Core's info arrives. */
-function Answered() {
+/** Shows once the section's reads are answered. The same queries
+ * (the policies of the groups, and for a user every user's; the
+ * groups by name), so the section renders their data in the same
+ * pass: without it, the policy wording (implied access unknown, so
+ * off) would pass for the disabled case before Core's info arrives.
+ * A query the section makes for no group is not awaited. */
+function Answered({
+  groups,
+  entity,
+}: {
+  groups: string[];
+  entity: "device" | "user";
+}) {
+  const policyGroups = entity === "user" ? [...groups, "*"] : groups;
   const reads = [
     useRead("GetCoreInfo", {}),
-    useRead("ListPolicies", { limit: 0 }),
-    useRead("ListGroups", { limit: 0 }),
+    useRead(
+      "ListPolicies",
+      { limit: 0, groups: policyGroups },
+      { enabled: policyGroups.length > 0 },
+    ),
+    useRead(
+      "ListGroups",
+      { limit: 0, names: groups },
+      { enabled: groups.length > 0 },
+    ),
   ];
-  return reads.every((read) => read.isSuccess) ? (
+  const awaited = [true, policyGroups.length > 0, groups.length > 0];
+  return reads.every((read, i) => !awaited[i] || read.isSuccess) ? (
     <span>reads answered</span>
   ) : null;
 }
@@ -163,7 +219,7 @@ async function renderSection(
 ) {
   renderApp(
     <>
-      <Answered />
+      <Answered groups={groups} entity={props.entity ?? "user"} />
       <GroupPoliciesSection
         tableKey="test-access-table"
         groups={groups}
@@ -192,7 +248,11 @@ function impliedRow(group: string) {
 }
 
 beforeAll(installDomShims);
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  mocks.admin = true;
+  mocks.grants = [];
+});
 
 describe("GroupPoliciesSection implied access", () => {
   it("lists the environment, filesystem and encryption key a group reaches by its name", async () => {
@@ -399,6 +459,9 @@ describe("GroupPoliciesSection policies", () => {
           id: "pol-signing",
           name: "signing",
           groups: ["ops"],
+          roles: ["kms-user"],
+          role_names: ["kms-user"],
+          effective_capabilities: [Types.Capability.EncryptionKeyWrap],
           encryption_keys: ["key-kms", "key-plain"],
           encryption_key_names: ["kms", "plain"],
         }),
@@ -434,9 +497,10 @@ describe("GroupPoliciesSection policies", () => {
           id: "pol-all-keys",
           name: "all-keys",
           groups: ["ops"],
-          all_encryption_keys: true,
-          encryption_keys: ["key-kms"],
-          encryption_key_names: ["kms"],
+          capabilities: [Types.Capability.EncryptionKeyWrap],
+          effective_capabilities: [Types.Capability.EncryptionKeyWrap],
+          encryption_keys: ["*"],
+          encryption_key_names: ["*"],
         }),
       ],
     });
@@ -450,6 +514,150 @@ describe("GroupPoliciesSection policies", () => {
     ).not.toBeInTheDocument();
     const reads = mocks.read.mock.calls.map(([type]) => type);
     expect(reads).not.toContain("GetEncryptionKey");
+  });
+
+  /** A subtree entry (`"<id>/*"`, named `<path>/*`) covers every
+   * environment below its anchor, not the anchor: the policy lists
+   * both to cover both. */
+  it("shows a subtree entry by the environment it is anchored at", async () => {
+    serve({
+      policies: [
+        policy({
+          id: "pol-app",
+          name: "app-team",
+          groups: ["ops"],
+          roles: ["reader"],
+          role_names: ["reader"],
+          effective_capabilities: [Types.Capability.SecretRead],
+          environments: ["env-app", "env-app/*"],
+          environment_names: ["app", "app/*"],
+        }),
+      ],
+    });
+    await renderSection(["ops"]);
+
+    const [row] = rowsWith("app-team");
+    expect(
+      within(row)
+        .getAllByRole("link")
+        .filter((link) =>
+          link.getAttribute("href")?.startsWith("/environments/"),
+        )
+        .map((link) => [link.textContent, link.getAttribute("href")]),
+    ).toEqual([
+      ["app", "/environments/env-app"],
+      ["app/*", "/environments/env-app"],
+    ]);
+    fireEvent.mouseEnter(within(row).getByRole("link", { name: "app/*" }));
+    expect(
+      await screen.findByText(
+        "Every environment below app, current and future, but not app itself.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(row).getByText("Read only")).toBeInTheDocument();
+    // Named by the record: nothing fetched.
+    const reads = mocks.read.mock.calls.map(([type]) => type);
+    expect(reads).not.toContain("GetEnvironment");
+  });
+
+  it("shows a path entry by its name, linking the filesystem it is inside", async () => {
+    serve({
+      policies: [
+        policy({
+          id: "pol-certs",
+          name: "cert-readers",
+          groups: ["ops"],
+          roles: ["reader"],
+          role_names: ["reader"],
+          effective_capabilities: [Types.Capability.FileRead],
+          filesystems: ["fs-configs/certs/*", "fs-configs/app.env"],
+          filesystem_names: ["configs/certs/*", "configs/app.env"],
+        }),
+      ],
+    });
+    await renderSection(["ops"]);
+
+    const [row] = rowsWith("cert-readers");
+    expect(
+      within(row)
+        .getAllByRole("link")
+        .filter((link) =>
+          link.getAttribute("href")?.startsWith("/filesystems/"),
+        )
+        .map((link) => [link.textContent, link.getAttribute("href")]),
+    ).toEqual([
+      ["configs/certs/*", "/filesystems/fs-configs"],
+      ["configs/app.env", "/filesystems/fs-configs"],
+    ]);
+    fireEvent.mouseEnter(
+      within(row).getByRole("link", { name: "configs/app.env" }),
+    );
+    expect(
+      await screen.findByText(
+        "The file or folder at app.env of configs alone: a folder's modes and settings, not its contents nor its name.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(row).getByText("Read only")).toBeInTheDocument();
+    // Named by the record: nothing fetched.
+    const reads = mocks.read.mock.calls.map(([type]) => type);
+    expect(reads).not.toContain("GetFilesystem");
+  });
+
+  /** Write does not imply read: the badge tells write-only access,
+   * and a scope its capabilities give nothing over. */
+  it("shows the access the policy's capabilities give over each scope", async () => {
+    serve({
+      policies: [
+        policy({
+          id: "pol-drop",
+          name: "drop-box",
+          groups: ["ops"],
+          capabilities: [Types.Capability.SecretCreate],
+          effective_capabilities: [Types.Capability.SecretCreate],
+          environments: ["*"],
+          environment_names: ["*"],
+          filesystems: ["fs-configs"],
+          filesystem_names: ["configs"],
+        }),
+      ],
+    });
+    await renderSection(["ops"]);
+
+    const [row] = rowsWith("drop-box");
+    expect(within(row).getByText("All environments")).toBeInTheDocument();
+    expect(within(row).getByText("Write only")).toBeInTheDocument();
+    // The filesystem is scoped, but no file capability reaches it.
+    expect(
+      within(row).getByRole("link", { name: "configs" }),
+    ).toBeInTheDocument();
+    expect(within(row).getByText("No capabilities")).toBeInTheDocument();
+  });
+});
+
+describe("GroupPoliciesSection all users", () => {
+  /** `groups = ["*"]` applies a policy to every user, whatever its
+   * groups, and to no device. */
+  const EVERYONE = policy({
+    id: "pol-everyone",
+    name: "everyone",
+    groups: ["*"],
+    roles: ["base"],
+    role_names: ["base"],
+  });
+
+  it("lists it for any user", async () => {
+    serve({ policies: [EVERYONE] });
+    await renderSection(["logs"], { entity: "user" });
+    const [row] = rowsWith("everyone");
+    expect(within(row).getByText("All users")).toBeInTheDocument();
+  });
+
+  it("leaves it off a device", async () => {
+    serve({ policies: [EVERYONE] });
+    await renderSection(["logs"], { entity: "device" });
+    expect(
+      screen.queryByRole("link", { name: "everyone" }),
+    ).not.toBeInTheDocument();
   });
 });
 
@@ -533,5 +741,93 @@ describe("GroupPoliciesSection descriptions", () => {
     expect(
       screen.queryByText(/gets through its groups/),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("GroupPoliciesSection granting nothing", () => {
+  it("marks a policy whose grants reach no scope", async () => {
+    serve({
+      policies: [
+        // The role's user capabilities have no managed groups.
+        policy({
+          id: "pol-empty",
+          name: "empty",
+          groups: ["ops"],
+          roles: ["user-manager"],
+          role_names: ["user-manager"],
+        }),
+        POLICIES[0],
+      ],
+    });
+    await renderSection(["ops"]);
+
+    const [empty] = rowsWith("empty");
+    expect(within(empty).getByText("No capabilities")).toBeInTheDocument();
+    // A policy granting something carries no mark.
+    const [deploy] = rowsWith("deploy");
+    expect(
+      within(deploy).queryByText("No capabilities"),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("GroupPoliciesSection policy:read", () => {
+  /** The section renders alone: its policy listing is never made. */
+  const renderAlone = (groups: string[], entity: "device" | "user") =>
+    renderApp(
+      <GroupPoliciesSection
+        tableKey="test-access-table"
+        groups={groups}
+        entity={entity}
+      />,
+    );
+
+  /** A user manager sees the user, not the policies. */
+  it("says the policies take policy:read, listing the implied access", async () => {
+    mocks.admin = false;
+    mocks.grants = [{ capability: "user:read", all: true, ids: [] }];
+    serve();
+    renderAlone(["app1", "ops"], "user");
+
+    expect(
+      await screen.findByText(
+        "Listing the policies applied to this user takes policy:read. The table shows the access its groups imply by their names.",
+      ),
+    ).toBeInTheDocument();
+    expect(impliedRow("app1")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "deploy" }),
+    ).not.toBeInTheDocument();
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "ListPolicies",
+      expect.anything(),
+    );
+  });
+
+  it("claims no access it cannot see", async () => {
+    mocks.admin = false;
+    mocks.grants = [{ capability: "device:read", all: true, ids: [] }];
+    serve({ implied: false });
+    renderAlone(["ops"], "device");
+
+    expect(
+      await screen.findByText(
+        "Listing the policies applied to this device takes policy:read.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/gets no access/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("lists the policies to a member holding policy:read", async () => {
+    mocks.admin = false;
+    mocks.grants = [{ capability: "policy:read", all: true, ids: [] }];
+    serve();
+    await renderSection(["app1", "ops"]);
+
+    expect(
+      await screen.findByRole("link", { name: "deploy" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/takes policy:read/)).not.toBeInTheDocument();
   });
 });

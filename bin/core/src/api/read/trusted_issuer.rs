@@ -3,9 +3,9 @@ use cicada_client::{
 };
 use mogh_resolver::Resolve;
 
-use crate::{api::read::ReadArgs, db::query};
+use crate::{api::read::ReadArgs, db::query, permission::Access};
 
-/// Super admin only, like the issuers' management (and
+/// Admin only, like the issuers' management (and
 /// ListLoginProviders): the records carry the issuers'
 /// configuration.
 impl Resolve<ReadArgs> for ListTrustedIssuers {
@@ -13,22 +13,26 @@ impl Resolve<ReadArgs> for ListTrustedIssuers {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.super_admin_only()?;
+    client.admin_only()?;
     query::trusted_issuer::list_trusted_issuer_records().await
   }
 }
 
-/// Admin only: ids, names and status of the issuers in force (as
-/// the auth server lists them, skipping the invalid) and their rules, with the onboarding
-/// key bound to each rule. Nothing of what a rule accepts, which
-/// stays with [ListTrustedIssuers] (super admins): what an admin
-/// binding an onboarding key picks from.
+/// Ids, names and status of the issuers in force (as the auth
+/// server lists them, skipping the invalid) and their rules, with
+/// whether an onboarding key is bound to each: what a client
+/// binding an onboarding key picks from, so any onboarding key
+/// capability lists them. Nothing of what a rule accepts, which
+/// stays with [ListTrustedIssuers] (admins). The bound key's id and
+/// name only where the client sees the key, like the keys' own
+/// listing: `bound` still tells a rule outside them is taken.
 impl Resolve<ReadArgs> for ListTrustedIssuerRules {
   async fn resolve(
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require_area("onboarding_key")?;
     let issuers =
       mogh_auth_server::provider::workload::list_trusted_issuers(
         &crate::auth::CicadaAuthImpl,
@@ -44,10 +48,12 @@ impl Resolve<ReadArgs> for ListTrustedIssuerRules {
             .rules
             .iter()
             .map(|rule| {
-              let key =
-                bound.iter().find(|(issuer_id, rule_id, _, _)| {
-                  *issuer_id == issuer.id && *rule_id == rule.id
-                });
+              let key = bound.iter().find(|key| {
+                key.issuer_id == issuer.id && key.rule_id == rule.id
+              });
+              let seen = key.filter(|key| {
+                access.sees("onboarding_key", &key.groups)
+              });
               TrustedIssuerRuleItem {
                 issuer_id: issuer.id.clone(),
                 issuer_name: issuer.name.clone(),
@@ -55,10 +61,9 @@ impl Resolve<ReadArgs> for ListTrustedIssuerRules {
                 rule_id: rule.id.clone(),
                 rule_name: rule.name.clone(),
                 rule_enabled: rule.enabled,
-                onboarding_key_id: key
-                  .map(|(_, _, id, _)| id.clone()),
-                onboarding_key_name: key
-                  .map(|(_, _, _, name)| name.clone()),
+                bound: key.is_some(),
+                onboarding_key_id: seen.map(|key| key.id.clone()),
+                onboarding_key_name: seen.map(|key| key.name.clone()),
               }
             })
             .collect::<Vec<_>>()

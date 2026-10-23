@@ -6,20 +6,29 @@ import {
   SortableHeader,
 } from "mogh_ui";
 import {
+  useImpliedGroupAccess,
   useInvalidate,
   useRead,
   useSetTitle,
-  useUser,
   useWriteAny,
   type WriteAny,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import type { CapabilityName } from "@/lib/capabilities";
+import {
+  allows,
+  allowsSubtree,
+  mayName,
+  type NamedRead,
+  RESTORE_NAMING_RULE,
+  useMyAccess,
+} from "@/lib/access";
 import { kindLabel } from "@/kinds/provider";
 import { splitPath } from "@/lib/environment";
 import BatchDelete from "@/components/batch-delete";
 import EnvironmentPath from "@/components/environment-path";
 import ConfirmDelete from "@/components/confirm-delete";
-import { Box, Button, Group, Menu, Text } from "@mantine/core";
+import { Box, Button, Group, Menu, Text, Tooltip } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
 import { Types, type WriteResponses } from "cicada_client";
@@ -49,9 +58,9 @@ type ArchivedRow = {
   /** The archived node itself, to link the location
    * to the parent folder. */
   node?: Types.NodeListItem;
-  /** Name of the folder containing an archived node,
-   * unset for nodes at the filesystem root. */
-  parentName?: string;
+  /** The path an archived node had (`certs/ca.pem`), and comes back
+   * to on a restore: what its restore and purge are decided by. */
+  path?: string;
   archived?: string;
   /** What restores / deletes along with the item: for folders the
    * archived folders / files nested underneath, for filesystems all
@@ -63,6 +72,40 @@ type ArchivedRow = {
   /** The provider an archived External key lives on (see
    * [BATCH_ORDER]). */
   provider?: string;
+  /** An archived key's kms flag: its restore takes the wrap its
+   * name gives ([NAMED_READS]). */
+  kms?: boolean;
+  /** What the capabilities restoring and purging the item are held
+   * on: a secret's environment, a node's filesystem, the item itself
+   * otherwise. */
+  scope: string;
+};
+
+/** The capabilities restoring and permanently deleting each archived
+ * type take. */
+const ARCHIVE_CAPABILITIES: Record<
+  ArchivedType,
+  { restore: CapabilityName; purge: CapabilityName }
+> = {
+  Filesystem: { restore: "filesystem:restore", purge: "filesystem:purge" },
+  Folder: { restore: "file:restore", purge: "file:purge" },
+  File: { restore: "file:restore", purge: "file:purge" },
+  Environment: { restore: "environment:restore", purge: "environment:purge" },
+  Secret: { restore: "secret:restore", purge: "secret:purge" },
+  Provider: { restore: "provider:restore", purge: "provider:purge" },
+  "Encryption Key": {
+    restore: "encryption_key:restore",
+    purge: "encryption_key:purge",
+  },
+};
+
+/** The read a restore gives a group by the item's name (Core's
+ * naming rule, [mayName]): an environment's secrets, a filesystem's
+ * files, a kms key's wrap. */
+const NAMED_READS: Partial<Record<ArchivedType, NamedRead>> = {
+  Environment: "secret:read",
+  Filesystem: "file:read",
+  "Encryption Key": "encryption_key:wrap",
 };
 
 /** What an archived item carries along, e.g. `2 folders, 3 files`. */
@@ -275,20 +318,23 @@ export function batchRequests(
   });
 }
 
-/** Location of an archived node, linking to the parent folder it would
- * restore into, eg. `fs1 / configs`, or to the filesystem root. The
- * parent name ships with the archive listing itself, so no extra
- * request is needed per row. */
+/** Where an archived node comes back to: its filesystem and the
+ * folder it restores into, as `<filesystem>/<folder path>` (eg.
+ * `configs/certs`), linking to that folder, or to the filesystem root.
+ * The path ships with the archive listing itself, so no extra request
+ * is needed per row. */
 function NodeLocationLink({
   node,
-  parentName,
+  path,
   filesystem,
 }: {
   node: Types.NodeListItem;
-  parentName: string | undefined;
+  /** The node's path: its folder is the path without its name. */
+  path: string;
   filesystem: string;
 }) {
-  const toFolder = node.parent !== 1 && !!parentName;
+  const folder = splitPath(path).ancestors.join("/");
+  const toFolder = node.parent !== 1 && !!folder;
   const Icon = toFolder ? ICONS.Folder : ICONS.Filesystem;
   return (
     <Group
@@ -304,10 +350,7 @@ function NodeLocationLink({
       className="hover-underline"
     >
       <Icon size="1rem" />
-      <Text>
-        {filesystem}
-        {toFolder ? ` / ${parentName}` : ""}
-      </Text>
+      <Text>{toFolder ? `${filesystem}/${folder}` : filesystem}</Text>
     </Group>
   );
 }
@@ -316,14 +359,44 @@ export default function ArchivePage() {
   useSetTitle("Archive");
 
   const inv = useInvalidate();
-  // Permanent deletes take an admin (Core refuses anyone else's): a
-  // policy writer archives and restores only.
-  const isAdmin = useUser().data?.admin ?? false;
+  // Each row's restore and permanent delete take its type's
+  // `:restore` / `:purge` where the item lives, `:purge` alone (admins
+  // hold them everywhere). An archived node takes them on the path it
+  // had, which it comes back to (the filesystem held whole, the
+  // node's own path entry, or a folder entry above it), and a folder
+  // on everything below it too, as its subtree comes back or goes
+  // with it ([allowsSubtree], Core's `allows_tree`).
+  const access = useMyAccess();
+  const where = (row: ArchivedRow, capability: CapabilityName) =>
+    row.node && row.path !== undefined
+      ? allowsSubtree(access, capability, row.scope, row.path, row.node.kind)
+      : allows(access, capability, row.scope);
+  const canRestore = (row: ArchivedRow) =>
+    where(row, ARCHIVE_CAPABILITIES[row.type].restore);
+  // Purging a key holding the kms flag pauses the Cores wrapped
+  // under it for good: an admin's (Core refuses a batch holding one,
+  // 403).
+  const canPurge = (row: ArchivedRow) =>
+    where(row, ARCHIVE_CAPABILITIES[row.type].purge) &&
+    (access.admin || row.type !== "Encryption Key" || !row.kms);
+  // Why the naming rule refuses the row's restore, if it does: an
+  // environment, a filesystem or a kms key coming back gives a group
+  // of its name the read, which the client must hold there while
+  // implied group access is on.
+  const implied = useImpliedGroupAccess();
+  const restoreLock = (row: ArchivedRow) => {
+    const read = NAMED_READS[row.type];
+    if (!read || (row.type === "Encryption Key" && !row.kms)) return undefined;
+    return mayName(access, read, row.scope, implied)
+      ? undefined
+      : RESTORE_NAMING_RULE[read];
+  };
+  const mayRestore = (row: ArchivedRow) => canRestore(row) && !restoreLock(row);
 
   // One request for the whole archive: names, locations and
-  // counts resolve server side, the admin-only sections are
-  // included only for admins, and the listing arrives sorted
-  // most recently archived first.
+  // counts resolve server side, each kind holds what the client
+  // lists of it (Core narrows them), and the listing arrives
+  // sorted most recently archived first.
   const { data: archive } = useRead("ListArchive", {});
 
   const rows: ArchivedRow[] = useMemo(
@@ -340,21 +413,22 @@ export default function ArchivePage() {
               archived: filesystem.archived,
               folders,
               files,
+              scope: filesystem.id,
             };
           }
           case "Node": {
-            const { node, filesystem_name, parent_name, folders, files } =
-              entry.item;
+            const { node, filesystem_name, path, folders, files } = entry.item;
             return {
               type: node.kind,
               id: node.id,
               name: node.name,
               location: filesystem_name,
               node,
-              parentName: parent_name,
+              path,
               archived: node.archived,
               folders,
               files,
+              scope: node.filesystem,
             };
           }
           case "Environment": {
@@ -369,6 +443,7 @@ export default function ArchivePage() {
               location: splitPath(path).ancestors.join("/"),
               archived: environment.archived,
               secrets: Number(secrets),
+              scope: environment.id,
             };
           }
           case "Secret":
@@ -378,6 +453,7 @@ export default function ArchivePage() {
               name: entry.item.name,
               location: entry.item.environment_name ?? "",
               archived: entry.item.archived,
+              scope: entry.item.environment,
             };
           case "Provider":
             return {
@@ -386,6 +462,7 @@ export default function ArchivePage() {
               name: entry.item.name,
               location: kindLabel(entry.item.kind),
               archived: entry.item.archived,
+              scope: entry.item.id,
             };
           case "EncryptionKey":
             return {
@@ -394,7 +471,9 @@ export default function ArchivePage() {
               name: entry.item.name,
               location: entry.item.kind,
               archived: entry.item.archived,
+              scope: entry.item.id,
               provider: entry.item.provider,
+              kms: entry.item.kms,
             };
         }
       }) ?? [],
@@ -504,8 +583,7 @@ export default function ArchivePage() {
       filterBySplit(
         rows,
         search,
-        (row) =>
-          `${row.name} ${row.location} ${row.parentName ?? ""} ${row.type}`,
+        (row) => `${row.name} ${row.location} ${row.path ?? ""} ${row.type}`,
       ),
     [rows, search],
   );
@@ -522,21 +600,27 @@ export default function ArchivePage() {
   // archived type, hit once per step of the selection in the
   // action's order (see [BATCH_ORDER]).
   const [batchPending, setBatchPending] = useState(false);
+  // The batch restores leave out the rows the naming rule refuses
+  // (Core would skip them too).
+  const restorable = selectedRows.filter(mayRestore);
+  const purgeable = selectedRows.filter(canPurge);
   const batch = async (
     action: "batchRestore" | "batchDelete",
     message: (count: number) => string,
   ) => {
+    // The rows the client can act on alone.
+    const rows = action === "batchRestore" ? restorable : purgeable;
     setBatchPending(true);
     try {
-      for (const { type, ids } of batchRequests(action, selectedRows)) {
+      for (const { type, ids } of batchRequests(action, rows)) {
         await batchWrite.write(ARCHIVE_KINDS[type][action], { ids });
       }
-      // The count is the selection size: for non-admins the batch
-      // endpoints silently filter unauthorized ids, so this can
-      // overstate what actually happened. Exact counting is not
+      // The count is the rows the client may act on: for non-admins
+      // the batch endpoints silently filter unauthorized ids, so this
+      // can overstate what actually happened. Exact counting is not
       // possible anyway — node restores return whole subtrees.
       notifications.show({
-        message: message(selectedRows.length),
+        message: message(rows.length),
         color: "green",
       });
       setSelected({});
@@ -571,18 +655,18 @@ export default function ArchivePage() {
               )
             }
             loading={batchPending}
-            disabled={!selectedRows.length}
+            disabled={!restorable.length}
             leftSection={<ICONS.Restore size="1rem" />}
             variant="light"
           >
             Restore
           </Button>
-          {isAdmin && (
+          {rows.some(canPurge) && (
             <BatchDelete
               action="Permanently Delete"
               entity="Item"
-              items={selectedRows}
-              selectedIds={selectedRows.map((row) => row.id)}
+              items={purgeable}
+              selectedIds={purgeable.map((row) => row.id)}
               label={(row) => `${row.type}: ${row.name}`}
               onDelete={() =>
                 batch(
@@ -607,7 +691,10 @@ export default function ArchivePage() {
         }}
         onRowContextMenu={(row, e) => {
           e.preventDefault();
-          setContextMenu({ row, x: e.clientX, y: e.clientY });
+          // Nothing to offer: no empty menu.
+          if (mayRestore(row) || canPurge(row)) {
+            setContextMenu({ row, x: e.clientX, y: e.clientY });
+          }
         }}
         columns={[
           {
@@ -644,7 +731,7 @@ export default function ArchivePage() {
               row.original.node ? (
                 <NodeLocationLink
                   node={row.original.node}
-                  parentName={row.original.parentName}
+                  path={row.original.path ?? row.original.name}
                   filesystem={row.original.location}
                 />
               ) : (
@@ -685,30 +772,46 @@ export default function ArchivePage() {
           {
             header: "Actions",
             accessorKey: "id",
-            cell: ({ row }) => (
-              <Group wrap="nowrap">
-                <Button
-                  onClick={() => restore(row.original)}
-                  loading={restorePending && restoringId === row.original.id}
-                  disabled={restorePending && restoringId !== row.original.id}
-                  leftSection={<ICONS.Restore size="1rem" />}
-                  variant="light"
-                >
-                  Restore
-                </Button>
-                {isAdmin && (
-                  <ConfirmDelete
-                    iconOnly
-                    action="Permanently Delete"
-                    entityType={row.original.type}
-                    name={row.original.name}
-                    info={purgeInfo(row.original)}
-                    onConfirm={() => purge(row.original)}
-                    loading={purgePending && purgingId === row.original.id}
-                  />
-                )}
-              </Group>
-            ),
+            cell: ({ row }) => {
+              const lock = restoreLock(row.original);
+              return (
+                <Group wrap="nowrap">
+                  {canRestore(row.original) && (
+                    <Tooltip label={lock} disabled={!lock} multiline maw={300}>
+                      {/* A disabled button fires no mouse events: the
+                        wrapper carries the tooltip. */}
+                      <div>
+                        <Button
+                          onClick={() => restore(row.original)}
+                          loading={
+                            restorePending && restoringId === row.original.id
+                          }
+                          disabled={
+                            !!lock ||
+                            (restorePending && restoringId !== row.original.id)
+                          }
+                          leftSection={<ICONS.Restore size="1rem" />}
+                          variant="light"
+                        >
+                          Restore
+                        </Button>
+                      </div>
+                    </Tooltip>
+                  )}
+                  {canPurge(row.original) && (
+                    <ConfirmDelete
+                      iconOnly
+                      action="Permanently Delete"
+                      entityType={row.original.type}
+                      name={row.original.name}
+                      info={purgeInfo(row.original)}
+                      onConfirm={() => purge(row.original)}
+                      loading={purgePending && purgingId === row.original.id}
+                    />
+                  )}
+                </Group>
+              );
+            },
           },
         ]}
       />
@@ -728,17 +831,19 @@ export default function ArchivePage() {
           />
         </Menu.Target>
         <Menu.Dropdown>
-          <Menu.Item
-            leftSection={<ICONS.Restore size="1rem" />}
-            onClick={() => contextMenu && restore(contextMenu.row)}
-          >
-            Restore
-          </Menu.Item>
-          {isAdmin && (
+          {contextMenu && mayRestore(contextMenu.row) && (
+            <Menu.Item
+              leftSection={<ICONS.Restore size="1rem" />}
+              onClick={() => restore(contextMenu.row)}
+            >
+              Restore
+            </Menu.Item>
+          )}
+          {contextMenu && canPurge(contextMenu.row) && (
             <Menu.Item
               color="red"
               leftSection={<ICONS.Delete size="1rem" />}
-              onClick={() => contextMenu && setPurgeTarget(contextMenu.row)}
+              onClick={() => setPurgeTarget(contextMenu.row)}
             >
               Permanently Delete
             </Menu.Item>

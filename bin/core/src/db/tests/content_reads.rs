@@ -205,34 +205,35 @@ pub(super) async fn content_read_guard_suite() {
     .await;
 
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("cread-policy"),
     enabled: true,
     groups: Some(vec![String::from("cread-group")]),
-    filesystems: Some(vec![fs_granted.id.clone()]),
-    all_filesystems: false,
-    environments: Some(vec![env_granted.clone()]),
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::FileRead,
+    ]),
+    environments: scope(Some(vec![env_granted.clone()])),
+    filesystems: scope(Some(vec![fs_granted.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
   let grant_environments = |environments: Vec<EnvironmentId>| {
     query::policy::update_policy(UpdatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled: None,
       groups: None,
+      roles: None,
+      capabilities: None,
+      environments: scope(Some(environments)),
       filesystems: None,
-      all_filesystems: None,
-      environments: Some(environments),
-      all_environments: None,
-      filesystem_write: None,
-      secret_write: None,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
   };
   let forbidden = |label: &str, result: mogh_error::Result<()>| {
@@ -1272,32 +1273,36 @@ pub(super) async fn archived_read_suite() {
 
   let policies = [
     query::policy::create_policy(CreatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: false,
       name: String::from("aread-policy"),
       enabled: true,
       groups: Some(vec![String::from("aread-group")]),
-      filesystems: Some(vec![fs.id.clone(), fs_x.id.clone()]),
-      all_filesystems: false,
-      environments: Some(vec![env.clone(), env_x.clone()]),
-      all_environments: false,
-      filesystem_write: false,
-      secret_write: false,
+      roles: None,
+      capabilities: Some(vec![
+        Capability::SecretRead,
+        Capability::FileRead,
+      ]),
+      environments: scope(Some(vec![env.clone(), env_x.clone()])),
+      filesystems: scope(Some(vec![fs.id.clone(), fs_x.id.clone()])),
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
     .await
     .unwrap(),
     query::policy::create_policy(CreatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: false,
       name: String::from("aread-all-policy"),
       enabled: true,
       groups: Some(vec![String::from("aread-all-group")]),
-      filesystems: None,
-      all_filesystems: true,
-      environments: None,
-      all_environments: true,
-      filesystem_write: false,
-      secret_write: false,
+      roles: None,
+      capabilities: Some(vec![
+        Capability::SecretRead,
+        Capability::FileRead,
+      ]),
+      environments: scope_all(),
+      filesystems: scope_all(),
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
     .await
     .unwrap(),

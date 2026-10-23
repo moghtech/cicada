@@ -25,13 +25,12 @@ use crate::{
 )]
 pub fn list_environments() {}
 
-/// List secret environments, each with the calling client's read /
-/// write access to it.
-/// Lists the active environments the client may read secrets in:
+/// List secret environments, each with the calling client's
+/// capabilities on it. Lists the active environments the client
+/// holds `environment:list` on (any capability there implies it):
 /// every environment for admins, the granted ones for everyone
-/// else, by policy or implied by a group of the environment's path
-/// (`read` is always true on a listed environment, `write` follows
-/// the policies). Response: [ListEnvironmentsResponse].
+/// else, by policy or implied by a group of the environment's path.
+/// Response: [ListEnvironmentsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -85,8 +84,8 @@ pub type ListEnvironmentsResponse = Vec<EnvironmentRecord>;
 pub fn get_environment() {}
 
 /// Get an active secret environment by id or path (`app/prod`),
-/// including the calling client's read / write access to it.
-/// FORBIDDEN (403) unless the client may read secrets in it.
+/// including the calling client's capabilities on it. FORBIDDEN
+/// (403) unless the client holds `environment:list` on it.
 /// Response: [GetEnvironmentResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

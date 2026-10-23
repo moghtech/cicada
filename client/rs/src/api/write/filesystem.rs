@@ -22,7 +22,7 @@ use crate::{
   request_body(content = CreateFilesystem),
   responses(
     (status = 200, description = "The created filesystem", body = CreateFilesystemResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs filesystem:create, encryption_key:attach on a chosen key, provider:attach on a source's provider", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -30,7 +30,12 @@ use crate::{
 )]
 pub fn create_filesystem() {}
 
-/// Create a filesystem. Admin only.
+/// Create a filesystem. Needs `filesystem:create`, with
+/// `encryption_key:attach` on a chosen key and `provider:attach` on
+/// a source's provider: the first source comes with the create, so
+/// no `filesystem:source` (which changes the source of an existing
+/// filesystem). While implied group access is on, a group of its
+/// name reads it, its source's files included.
 /// Response: [CreateFilesystemResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -114,7 +119,7 @@ pub type CreateFilesystemResponse = FilesystemRecord;
   request_body(content = UpdateFilesystem),
   responses(
     (status = 200, description = "The updated filesystem", body = UpdateFilesystemResponse),
-    (status = 403, description = "Filesystem write not granted, or an admin-only field", body = mogh_error::Serror),
+    (status = 403, description = "Needs filesystem:update (the source fields: filesystem:source and provider:attach; a new key: encryption_key:attach; a new name: filesystem:rename, and file:read while implied group access is on)", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -122,10 +127,17 @@ pub type CreateFilesystemResponse = FilesystemRecord;
 )]
 pub fn update_filesystem() {}
 
-/// Update a filesystem. Takes write permission on the filesystem
-/// (403 otherwise); the source fields, `encryption_key` and a
-/// rename (a `name` other than the current one) take an admin
-/// (403). Response: [UpdateFilesystemResponse].
+/// Update a filesystem. Each part needs its capability on the
+/// filesystem: the settings (`checkpointing`, `interpolation`,
+/// `encryption_key`) `filesystem:update`, the source fields and
+/// `clear_source` `filesystem:source`, a new name
+/// `filesystem:rename`. The request needs one of its parts'
+/// capabilities (403 otherwise); a name sent unchanged needs
+/// nothing more. The source fields also need `provider:attach` on
+/// the source's provider, a new `encryption_key`
+/// `encryption_key:attach` on it, and a rename `file:read` on the
+/// filesystem while implied group access is on (see `name`).
+/// Response: [UpdateFilesystemResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -143,9 +155,11 @@ pub struct UpdateFilesystem {
   /// selectors, and start the query of a `cicada://` path (400).
   /// At most 255 bytes (400).
   ///
-  /// A rename takes an admin (403 otherwise): devices mount the
-  /// filesystem by name, so it moves the mount on every device.
-  /// Re-sending the current name is no rename.
+  /// Devices mount the filesystem by name, so a rename moves the
+  /// mount on every device. A rename needs `filesystem:rename`, and
+  /// while implied group access is on `file:read` on the filesystem
+  /// too (403 otherwise): a group of its name reads it. Re-sending
+  /// the current name is no rename.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The default checkpointing mode
@@ -170,8 +184,8 @@ pub struct UpdateFilesystem {
   /// onto the key. A failure part way leaves the remaining nodes
   /// on their previous keys — surfaced by the record's
   /// `unrotated_nodes` count — and sending the key again (even
-  /// unchanged) rotates the remainder. Requires admin (like the
-  /// environment-wide key), not just filesystem write permission.
+  /// unchanged) rotates the remainder. A new key needs
+  /// `encryption_key:attach` on it, like the environment-wide key.
   /// It must be usable first, as at [CreateFilesystem] (409 / 503).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
@@ -182,34 +196,38 @@ pub struct UpdateFilesystem {
   /// syncs immediately after the update. An update that leaves
   /// the source unchanged skips both. A source kept with an
   /// unchanged provider / repo / ref / subpath keeps its sync
-  /// status. Requires admin.
+  /// status. Like every source field, it needs `filesystem:source`,
+  /// and `provider:attach` on the source's provider.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provider: Option<ProviderId>,
   /// Update the source on the provider (Git: the repository path;
-  /// Cicada: the remote filesystem id or name). Requires admin.
+  /// Cicada: the remote filesystem id or name). Needs
+  /// `filesystem:source`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub repo: Option<String>,
   /// Git only: update the branch / tag synced from. An empty
-  /// string clears it (back to the remote HEAD). Requires admin.
+  /// string clears it (back to the remote HEAD). Needs
+  /// `filesystem:source`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub git_ref: Option<String>,
   /// Update the source subfolder — or single file — to
   /// materialize. An empty string resets to the source root.
-  /// Requires admin.
+  /// Needs `filesystem:source`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub subpath: Option<String>,
   /// Cicada sources only: update the remote environments the
   /// remote Core renders the files with (see
   /// [CreateFilesystem::source_environments]). An empty list resets
   /// to raw contents. A changed list re-verifies and re-syncs, but
-  /// rewrites only files whose rendered bytes change. Requires
-  /// admin.
+  /// rewrites only files whose rendered bytes change. Needs
+  /// `filesystem:source`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub source_environments: Option<Vec<String>>,
   /// Clear the source (provider, repo, ref, subpath, source
   /// environments and sync status), releasing the filesystem back
   /// to an ordinary hand-managed one with its current content.
-  /// Cannot be combined with the source fields. Requires admin.
+  /// Cannot be combined with the source fields. Needs
+  /// `filesystem:source`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clear_source: Option<bool>,
 }
@@ -228,7 +246,7 @@ pub type UpdateFilesystemResponse = FilesystemRecord;
   request_body(content = RefreshFilesystem),
   responses(
     (status = 200, description = "The refreshed filesystem", body = RefreshFilesystemResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs filesystem:source", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -238,7 +256,8 @@ pub fn refresh_filesystem() {}
 /// of waiting for the provider's next poll. Errors if the
 /// filesystem has no source. The files encrypt under the
 /// filesystem's key, which must be usable before anything changes
-/// (409 / 503, as at [CreateFilesystem]). Admin only.
+/// (409 / 503, as at [CreateFilesystem]). Needs `filesystem:source`
+/// on it.
 /// Response: [RefreshFilesystemResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -265,19 +284,20 @@ pub type RefreshFilesystemResponse = FilesystemRecord;
   request_body(content = DeleteFilesystem),
   responses(
     (status = 200, description = "The deleted filesystem", body = DeleteFilesystemResponse),
-    (status = 403, description = "No write access to the filesystem, or it is archived and the client is not an admin", body = mogh_error::Serror),
+    (status = 403, description = "Needs filesystem:delete (an archived one: filesystem:purge)", body = mogh_error::Serror),
     (status = 404, description = "Filesystem not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_filesystem() {}
 
-/// Delete a filesystem. Response: [DeleteFilesystemResponse].
+/// Delete a filesystem. Needs `filesystem:delete` on an active one.
+/// Response: [DeleteFilesystemResponse].
 ///
 /// An active filesystem is moved to the archive, from which it can
 /// be restored ([RestoreFilesystem]) or deleted again. Deleting an
-/// already archived filesystem removes it permanently, which takes
-/// an admin: anyone else's is refused (403).
+/// already archived filesystem removes it permanently, which needs
+/// `filesystem:purge` on it (403 otherwise).
 ///
 /// WARNING. Permanent deletion also deletes all nodes on the
 /// filesystem, including archived ones.
@@ -306,6 +326,7 @@ pub type DeleteFilesystemResponse = FilesystemRecord;
   request_body(content = BatchDeleteFilesystems),
   responses(
     (status = 200, description = "The deleted filesystems", body = [FilesystemRecord]),
+    (status = 403, description = "Needs filesystem:delete or filesystem:purge", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -315,10 +336,11 @@ pub fn batch_delete_filesystems() {}
 /// semantics as [DeleteFilesystem] applied to each filesystem.
 /// Response: [BatchDeleteFilesystemsResponse].
 ///
-/// For non-admin clients, ids without filesystem write permission
-/// are filtered out (check the response for what actually
-/// deleted), and so are archived ids: only an admin purges. Ids
-/// matching no filesystem are ignored.
+/// Needs `filesystem:delete` or `filesystem:purge` (403 when neither
+/// is held anywhere). Active ids without `filesystem:delete` are
+/// left out (check the response for what actually deleted), and so
+/// are archived ids without `filesystem:purge`. Ids matching no
+/// filesystem are ignored.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -350,7 +372,10 @@ pub type BatchDeleteFilesystemsResponse = Vec<FilesystemRecord>;
 )]
 pub fn restore_filesystem() {}
 
-/// Restore an archived filesystem. Response: [RestoreFilesystemResponse].
+/// Restore an archived filesystem. Needs `filesystem:restore` on
+/// it, and while implied group access is on `file:read` on it (the
+/// naming rule): a group of its name reads it again.
+/// Response: [RestoreFilesystemResponse].
 ///
 /// If an active filesystem took the name in the meantime, the
 /// restored filesystem is renamed with a ` (restored)` suffix.
@@ -379,6 +404,7 @@ pub type RestoreFilesystemResponse = FilesystemRecord;
   request_body(content = BatchRestoreFilesystems),
   responses(
     (status = 200, description = "The restored filesystems", body = [FilesystemRecord]),
+    (status = 403, description = "Needs filesystem:restore", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -387,9 +413,11 @@ pub fn batch_restore_filesystems() {}
 /// Batch restore archived filesystems.
 /// Response: [BatchRestoreFilesystemsResponse].
 ///
-/// For non-admin clients, ids without filesystem write permission
-/// are filtered out (check the response for what actually
-/// restored). Restores then apply per id in order (see
+/// Needs `filesystem:restore` (403 when it is held nowhere). Ids
+/// without it are left out, and so are those without `file:read`
+/// while implied group access is on (check the response for what
+/// actually restored). Restores then apply per id
+/// in order (see
 /// [RestoreFilesystem]), all or nothing: any failure — an unknown
 /// id, or one that is not archived — rolls back the whole batch.
 #[typeshare]

@@ -289,7 +289,7 @@ fn opener(mode: InterpolationMode) -> &'static str {
 /// 🚨 Make sure to replace any files 'Inherit' mode from the filesystem before passing mode.
 ///
 /// 🚨 This does not check the client is permitted the environments,
-/// see [crate::permission::client_interpolation] (which also
+/// see [crate::permission::client_interpolation_with] (which also
 /// resolves the requested names to the ids passed here).
 pub async fn interpolate_secrets(
   data: Zeroizing<String>,

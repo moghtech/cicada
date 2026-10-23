@@ -27,10 +27,9 @@ use crate::{
 pub fn list_secrets() {}
 
 /// List secrets. Response: [ListSecretsResponse].
-/// Users only (devices are refused). Non admin users only see the
-/// environments they are granted: `environments` is narrowed
-/// to the granted ones, and an empty `environments` lists the
-/// granted ones.
+/// Users only (devices are refused). Clients only see the
+/// environments they hold `secret:list` on: `environments` is
+/// narrowed to those, and an empty `environments` lists them all.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -84,8 +83,8 @@ pub type ListSecretsResponse = Vec<SecretListItem>;
 )]
 pub fn get_secret() {}
 
-/// Get a secret, with its decrypted data. FORBIDDEN unless the
-/// client may read secrets in the secret's environment. An archived
+/// Get a secret, with its decrypted data. FORBIDDEN without
+/// `secret:read` on the secret's environment. An archived
 /// secret, or one in an archived environment, is served to admins
 /// only: to anyone else it is the 404 of a missing one.
 /// Response: [SecretEntity].
@@ -124,9 +123,9 @@ pub fn get_secret_info() {}
 /// Get a secret's list info (name, environment, encryption key) by
 /// id, without fetching or decrypting its data, for rendering
 /// references cheaply. Users only (devices are refused), like
-/// [ListSecrets]; FORBIDDEN unless the client may read secrets in
-/// the secret's environment. Archived secrets are admins only, as
-/// on [GetSecret]. Response: [GetSecretInfoResponse].
+/// [ListSecrets]; FORBIDDEN without `secret:list` on the secret's
+/// environment. Archived secrets are admins only, as on
+/// [GetSecret]. Response: [GetSecretInfoResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -2,23 +2,28 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
   entities::{
+    capability::Capability,
     provider::{ProviderKind, ProviderRecord},
     secret_mapping::{SecretMappingMode, SecretMappingRecord},
     typeid::ResourceId as _,
   },
 };
-use mogh_error::anyhow::anyhow;
+use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{
-    WriteArgs, in_request_order, provider_rules, same_id, trimmed,
+  api::{
+    requirement::mapping_update,
+    write::{
+      WriteArgs, in_request_order, provider_rules, same_id, trimmed,
+    },
   },
   db::{
     query::{self, secret_mapping::CreateSecretMappingQuery},
     sql::{i64_field, id_uuid, new_id},
   },
+  permission::{Access, permitted_environment},
   secret_providers::{provider_cache, test_mapping},
 };
 
@@ -169,14 +174,28 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::MappingCreate)?;
     let name = crate::names::validate_mapping_name(&self.name)?;
-    // The environment must exist and be active.
-    let environment =
-      query::environment::get_environment(&self.environment.0)
-        .await
-        .map_err(|e| e.error.context("Environment not found"))
-        .status_code(StatusCode::BAD_REQUEST)?;
+    // The environment must exist and be active, and the client hold
+    // `mapping:create` there (a missing one is the 403 of an
+    // ungranted one to a client holding it on some alone, see
+    // permitted_environment). The provider is attached.
+    let environment = permitted_environment(
+      &access,
+      Capability::MappingCreate,
+      &self.environment.0,
+    )
+    .await
+    .map_err(|e| {
+      let status = if e.status == StatusCode::NOT_FOUND {
+        StatusCode::BAD_REQUEST
+      } else {
+        e.status
+      };
+      e.error.context("Environment not found").status_code(status)
+    })?;
+    access.ensure(Capability::ProviderAttach, &self.provider)?;
     let position =
       i64_field(self.position.unwrap_or_default(), "position")?;
     let provider = active_provider(&self.provider).await?;
@@ -249,9 +268,31 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    // Moving the mapping out to another environment takes
+    // `mapping:move`, its other fields `mapping:update`: the request
+    // opens with one (see mapping_update) and takes each part it
+    // sets.
+    let access = Access::of(client).await?;
+    let parts = mapping_update(&self);
+    access.require_any(&parts)?;
     let mapping =
       query::secret_mapping::get_secret_mapping(&self.id.0).await?;
+    access.ensure_any(&parts, &mapping.environment)?;
+    if self.name.is_some()
+      || self.provider.is_some()
+      || self.position.is_some()
+      || self.mode.is_some()
+      || self.path.is_some()
+      || self.field.is_some()
+    {
+      access
+        .ensure(Capability::MappingUpdate, &mapping.environment)?;
+    }
+    if let Some(provider) = &self.provider
+      && !same_id(provider, &mapping.provider)
+    {
+      access.ensure(Capability::ProviderAttach, provider)?;
+    }
     if let Some(position) = self.position {
       i64_field(position, "position")?;
     }
@@ -260,15 +301,25 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
       self.name = Some(crate::names::validate_mapping_name(name)?);
     }
     // A destination environment must exist and be active, by id or
-    // path: the mapping moves to its id.
+    // path: the mapping moves to its id, which takes
+    // `mapping:create` there.
     if let Some(environment) = &self.environment
       && !same_id(environment, &mapping.environment)
     {
-      let destination =
-        query::environment::get_environment(&environment.0)
-          .await
-          .map_err(|e| e.error.context("Environment not found"))
-          .status_code(StatusCode::BAD_REQUEST)?;
+      let destination = permitted_environment(
+        &access,
+        Capability::MappingCreate,
+        &environment.0,
+      )
+      .await
+      .map_err(|e| {
+        let status = if e.status == StatusCode::NOT_FOUND {
+          StatusCode::BAD_REQUEST
+        } else {
+          e.status
+        };
+        e.error.context("Environment not found").status_code(status)
+      })?;
       self.environment = Some(destination.id);
     }
     let provider = active_provider(
@@ -292,6 +343,28 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
       self.path.as_deref().unwrap_or(&mapping.path),
       field.as_deref(),
     )?;
+    // Fetching something else, or serving it to another
+    // environment's readers, references the provider anew, like a
+    // create: `provider:attach` on it (the attach rule). Before the
+    // remote is reached. A rename or a new position fetches nothing
+    // new, and neither do fields sent unchanged.
+    // The destination is resolved to its id by now: a move by value.
+    // Moving the mapping out takes `mapping:move` here.
+    let moved =
+      self.environment.as_ref().is_some_and(|environment| {
+        !same_id(environment, &mapping.environment)
+      });
+    if moved {
+      access.ensure(Capability::MappingMove, &mapping.environment)?;
+    }
+    if provider.id.0 != mapping.provider.0
+      || mode != mapping.mode
+      || path != mapping.path
+      || field != mapping.field
+      || moved
+    {
+      access.ensure(Capability::ProviderAttach, &provider.id)?;
+    }
     // A changed provider, mode or path is verified against the
     // remote store before it is stored, as at create (fields left
     // null, or sent unchanged, never reach the remote).
@@ -337,9 +410,15 @@ impl Resolve<WriteArgs> for TestSecretMapping {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::MappingUpdate)?;
     let mapping =
       query::secret_mapping::get_secret_mapping(&self.id.0).await?;
+    access.ensure(Capability::MappingUpdate, &mapping.environment)?;
+    // The test answers the names the provider serves under the
+    // mapping: reaching the provider's content takes
+    // `provider:attach` on it (the attach rule), as the update does.
+    access.ensure(Capability::ProviderAttach, &mapping.provider)?;
     let provider =
       query::provider::get_provider(&mapping.provider.0).await?;
     // A Test reaches the remote even right after a refusal: the
@@ -374,9 +453,21 @@ impl Resolve<WriteArgs> for DeleteSecretMapping {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::MappingDelete)?;
+    let mapping =
+      query::secret_mapping::get_secret_mapping(&self.id.0).await?;
+    access.ensure(Capability::MappingDelete, &mapping.environment)?;
+    // Only while it stays in the environment checked.
     let deleted =
-      query::secret_mapping::delete_secret_mapping(self.id.0).await?;
+      query::secret_mapping::batch_delete_secret_mappings_in(
+        vec![mapping.id],
+        Some(std::slice::from_ref(&mapping.environment)),
+      )
+      .await?
+      .pop()
+      .context("Secret mapping moved concurrently, retry")
+      .status_code(StatusCode::CONFLICT)?;
     provider_cache().invalidate(&deleted.id.0);
     Ok(deleted)
   }
@@ -397,10 +488,14 @@ impl Resolve<WriteArgs> for BatchDeleteSecretMappings {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::MappingDelete)?;
+    // The mappings in the environments the client deletes them in:
+    // the others are left out (the batch rule).
     let mut deleted =
-      query::secret_mapping::batch_delete_secret_mappings(
+      query::secret_mapping::batch_delete_secret_mappings_in(
         self.ids.clone(),
+        access.granted(Capability::MappingDelete).as_deref(),
       )
       .await?;
     for mapping in &deleted {

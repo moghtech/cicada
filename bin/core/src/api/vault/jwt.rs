@@ -432,12 +432,7 @@ pub(super) mod tests {
     }
   }
 
-  fn rule(
-    id: &str,
-    name: &str,
-    repository_id: &str,
-    admin: bool,
-  ) -> WorkloadRule {
+  fn rule(id: &str, name: &str, repository_id: &str) -> WorkloadRule {
     WorkloadRule {
       id: String::from(id),
       name: String::from(name),
@@ -447,18 +442,19 @@ pub(super) mod tests {
         pattern: String::from(repository_id),
       }],
       groups: vec![String::from("vault-suite")],
-      admin,
+      admin: false,
       token_ttl_secs: 600,
     }
   }
 
   /// `auth/jwt/login` end to end against a stored trusted issuer
   /// with a static key set: a token matching a rule logs in as the
-  /// rule's user (Vault's auth envelope, `policies` naming `admin`
-  /// for an admin rule, not renewable), and its `client_token` is
-  /// accepted as `X-Vault-Token`. A named role must be one the
-  /// issuer has; a token the issuer did not sign, or of an issuer
-  /// nothing trusts, is a 400; failures are rate limited per ip.
+  /// rule's user (Vault's auth envelope, `policies` naming `default`
+  /// alone as a workload user is never an admin, not renewable),
+  /// and its `client_token` is accepted as `X-Vault-Token`. A named
+  /// role must be one the issuer has; a token the issuer did not
+  /// sign, or of an issuer nothing trusts, is a 400; failures are
+  /// rate limited per ip.
   /// Called from the Vault auth suite (db-backed).
   pub(in crate::api::vault) async fn jwt_login_suite() {
     const JWT_IP: IpAddr =
@@ -473,8 +469,8 @@ pub(super) mod tests {
       audiences: vec![String::from(AUDIENCE)],
       max_token_age_secs: 300,
       rules: vec![
-        rule("vaultSuiteDeploy", "Vault Deploy", "1234", false),
-        rule("vaultSuiteAdmin0", "Vault Admin", "9999", true),
+        rule("vaultSuiteDeploy", "Vault Deploy", "1234"),
+        rule("vaultSuiteOps000", "Vault Ops", "9999"),
       ],
     };
     ti::create_issuer(issuer.clone()).await.unwrap();
@@ -542,12 +538,11 @@ pub(super) mod tests {
     )
     .await
     else {
-      panic!("jwt login as the admin rule");
+      panic!("jwt login as the ops rule");
     };
-    assert_eq!(
-      auth(response).await["policies"],
-      json!(["default", "admin"])
-    );
+    let ops = auth(response).await;
+    assert_eq!(ops["metadata"]["role"], "Vault Ops");
+    assert_eq!(ops["policies"], json!(["default"]));
 
     // A role the issuer does not have: Vault's wording.
     assert_eq!(

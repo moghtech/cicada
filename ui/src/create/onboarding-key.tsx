@@ -15,6 +15,7 @@ import { Plus } from "lucide-react";
 import { RevealOnce } from "mogh_ui";
 import { useState } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
+import { groupsRequired, managedGroups, useMyAccess } from "@/lib/access";
 import TrustedIssuerRuleSelector from "@/components/trusted-issuer-rule-selector";
 import {
   deleteAfterDisconnectOption,
@@ -90,6 +91,14 @@ function CreateOnboardingKeyForm({
   setDraft: (draft: OnboardingKeyDraft) => void;
 }) {
   const inv = useInvalidate();
+  const access = useMyAccess();
+  // Without onboarding_key:create on every group, a new key takes a
+  // group.
+  const groupsRule = groupsRequired(
+    access,
+    "onboarding_key:create",
+    "an onboarding key",
+  );
   const [createdPrivateKey, setCreatedPrivateKey] = useState<string | null>(
     null,
   );
@@ -130,6 +139,7 @@ function CreateOnboardingKeyForm({
           : null,
       rule_id: (value, values) =>
         values.credential === "issuer" && !value.trim() ? "Pick a rule" : null,
+      groups: (groups) => (groups.length ? null : groupsRule),
     },
     // A pre-existing private key is the key devices onboard with:
     // it never sits in localStorage, so it is stripped from the
@@ -242,8 +252,12 @@ function CreateOnboardingKeyForm({
       <GroupMultiSelector
         {...form.getInputProps("groups")}
         label="Groups"
+        description={groupsRule ?? undefined}
         comboboxProps={{ withinPortal: false }}
         key={form.key("groups")}
+        // Only groups the client manages: Core refuses a new
+        // onboarding key outside them.
+        within={managedGroups(access, "onboarding_key:create")}
       />
       <CidrWhitelistInput
         {...form.getInputProps("cidr_whitelist")}

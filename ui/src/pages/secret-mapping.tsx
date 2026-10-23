@@ -7,13 +7,8 @@ import {
   validateMappingPath,
 } from "@/kinds/provider";
 import ResourceSelector from "@/components/resource-selector";
-import {
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useUser,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { allows, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
 import {
   Button,
@@ -46,7 +41,13 @@ export default function SecretMappingPage() {
     secretMapping: string;
   };
 
-  const isAdmin = useUser().data?.admin ?? false;
+  // The mapping capabilities are held on its environment: updating
+  // takes `mapping:update`, renaming too (a mapping's name is a
+  // label), moving it to another environment `mapping:move`,
+  // deleting `mapping:delete`. What the mapping reads through its
+  // provider (the provider, the mode, the path, the field, and a
+  // test) takes `provider:attach` on the provider as well.
+  const access = useMyAccess();
 
   const inv = useInvalidate();
   const nav = useNavigate();
@@ -54,6 +55,21 @@ export default function SecretMappingPage() {
   const { data: mapping, isPending } = useRead("GetSecretMapping", {
     id: _secretMapping,
   });
+  const canUpdate =
+    !!mapping && allows(access, "mapping:update", mapping.environment);
+  // A move serves the provider's secrets to another environment's
+  // readers: Core takes `provider:attach` on the provider too, and
+  // `mapping:create` in the other environment (the options follow
+  // it).
+  const canMove =
+    !!mapping &&
+    allows(access, "mapping:move", mapping.environment) &&
+    allows(access, "provider:attach", mapping.provider);
+  const canDelete =
+    !!mapping && allows(access, "mapping:delete", mapping.environment);
+  // The test answers the names the provider serves.
+  const canTest =
+    canUpdate && allows(access, "provider:attach", mapping.provider);
 
   useSetTitle(mapping ? mapping.name + " | Mappings" : undefined);
 
@@ -116,12 +132,12 @@ export default function SecretMappingPage() {
             icon={ICONS.SecretMapping}
             intent="Good"
             onRename={
-              isAdmin
+              canUpdate
                 ? async (name) => await updateMapping({ id: mapping.id, name })
                 : undefined
             }
             action={
-              isAdmin && (
+              canDelete && (
                 <ConfirmDelete
                   entityType="Secret Mapping"
                   name={mapping.name}
@@ -137,11 +153,12 @@ export default function SecretMappingPage() {
           <Config
             key={mapping.id}
             mapping={mapping}
-            editable={isAdmin}
+            editable={canUpdate}
+            movable={canMove}
             onSave={async (update) =>
               await updateMapping({ id: mapping.id, ...update })
             }
-            onTest={isAdmin ? () => test({ id: mapping.id }) : undefined}
+            onTest={canTest ? () => test({ id: mapping.id }) : undefined}
             testPending={testPending}
           />
 
@@ -151,6 +168,11 @@ export default function SecretMappingPage() {
     </PageGuard>
   );
 }
+
+/** Why the mode, path and field are disabled without
+ * `provider:attach` on the mapping's provider. */
+const ATTACH_NEEDED =
+  "Changing the mode, the path or the field takes provider:attach on the provider. So does testing the mapping.";
 
 /** The fields UpdateSecretMapping can change: only edited ones are
  * sent, so an untouched field stays as-is on the server. */
@@ -164,19 +186,24 @@ type ConfigUpdate = {
   field?: string;
 };
 
-/** The mapping's resolution rule, editable for admins: the
- * environment it serves (and its place in that environment's
- * fallback chain), the provider it resolves through, and the
- * remote location (mode + path + field). */
+/** The mapping's resolution rule: the environment it serves (and
+ * its place in that environment's fallback chain), the provider it
+ * resolves through, and the remote location (mode + path + field). */
 function Config({
   mapping,
   editable,
+  movable,
   onSave,
   onTest,
   testPending,
 }: {
   mapping: Types.SecretMappingRecord;
+  /** `mapping:update`: everything but the environment. The provider
+   * picks, and the mode, path and field, take `provider:attach` on
+   * the provider too. */
   editable: boolean;
+  /** `mapping:move`: the environment. */
+  movable: boolean;
   onSave: (update: ConfigUpdate) => Promise<unknown>;
   onTest?: () => void;
   testPending?: boolean;
@@ -186,9 +213,14 @@ function Config({
   // a save round-trips.
   const [edit, setEdit] = useState<ConfigUpdate>({});
   const [saving, setSaving] = useState(false);
+  const access = useMyAccess();
 
   const environment = edit.environment ?? mapping.environment;
   const provider = edit.provider ?? mapping.provider;
+  // Where the mapping reads (mode, path, field) is the provider's
+  // content: changing it takes `provider:attach` on the provider (a
+  // picked one offers only attachable providers).
+  const retargetable = editable && allows(access, "provider:attach", provider);
   const position = edit.position ?? Number(mapping.position);
   const mode = edit.mode ?? mapping.mode;
   const path = edit.path ?? mapping.path;
@@ -228,7 +260,7 @@ function Config({
       icon={<ICONS.Config size="1.3rem" />}
       description="Which remote location on the provider serves the environment. Names interpolated with the environment resolve through its mapping chain in position order, unless a local secret matches first."
       actions={
-        editable && (
+        (editable || movable) && (
           <>
             {onTest && (
               <Button
@@ -269,13 +301,19 @@ function Config({
       }
     >
       <Stack gap="md" maw={{ base: "100%", sm: 600 }}>
-        {editable ? (
+        {editable || movable ? (
           <>
             <ResourceSelector
               type="Environment"
               label="Environment"
               selected={environment}
               onSelect={(environment) => setEdit({ ...edit, environment })}
+              // A move creates the mapping in the other environment.
+              filter={(option) =>
+                option.id === mapping.environment ||
+                allows(access, "mapping:create", option.id)
+              }
+              disabled={!movable}
               targetProps={{ variant: "default", w: "100%" }}
             />
             <NumberInput
@@ -287,6 +325,7 @@ function Config({
               onChange={(value) =>
                 setEdit({ ...edit, position: Number(value) || 0 })
               }
+              disabled={!editable}
             />
             <ResourceSelector
               type="Provider"
@@ -294,6 +333,7 @@ function Config({
               label="Provider"
               selected={provider}
               onSelect={(provider) => setEdit({ ...edit, provider })}
+              disabled={!editable}
               targetProps={{ variant: "default", w: "100%" }}
             />
             <Select
@@ -310,6 +350,7 @@ function Config({
               }))}
               error={modeError}
               allowDeselect={false}
+              disabled={!retargetable}
             />
             <TextInput
               value={path}
@@ -322,6 +363,7 @@ function Config({
               description={pathInput.description}
               // One error at a time: the mode first.
               error={modeError ? undefined : pathError}
+              disabled={!retargetable}
             />
             {showField && (
               <TextInput
@@ -332,7 +374,13 @@ function Config({
                 label="Field (Optional)"
                 placeholder="value"
                 description="The key within each fetched KV secret holding the value. Empty: the `value` default."
+                disabled={!retargetable}
               />
+            )}
+            {editable && !retargetable && (
+              <Text c="dimmed" fz="sm">
+                {ATTACH_NEEDED}
+              </Text>
             )}
           </>
         ) : (
@@ -363,7 +411,7 @@ function Config({
           </Stack>
         )}
         <Stack gap="xs">
-          {editable && (
+          {(editable || movable) && (
             <InfoRow label="Provider Page">
               <ResourceLink type="Provider" id={mapping.provider} />
             </InfoRow>

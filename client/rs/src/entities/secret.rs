@@ -62,10 +62,12 @@ pub struct SecretEntity {
   /// An optional description for the secret
   pub description: String,
   /// The key the secret's data is currently wrapped under — the
-  /// environment's key, except mid key-rotation. If data is null,
-  /// it means the encryption key is not initialized.
+  /// environment's key, except mid key-rotation.
   pub encryption_key: Option<EncryptionKeyId>,
-  /// Data associated with the secret.
+  /// Data associated with the secret. Null when the encryption key
+  /// is not initialized, and in a write's answer to a client that
+  /// does not hold `secret:read` in the environment (writing does
+  /// not grant reading).
   pub data: Option<String>,
   /// When the secret was archived (moved to the archive by a
   /// delete), as ISO8601 timestamp. Null for active secrets.

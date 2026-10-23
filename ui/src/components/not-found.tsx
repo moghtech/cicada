@@ -1,8 +1,8 @@
 import { Anchor, Center, Stack, Text } from "@mantine/core";
 import { Link } from "react-router-dom";
 
-/** The 404 page: unknown routes, and admin pages opened by a user
- * who is not one. */
+/** The 404 page: unknown routes, and pages opened by a client
+ * lacking what they take (a capability, or an admin). */
 export default function NotFound() {
   return (
     <Center mt="20vh">

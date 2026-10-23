@@ -49,11 +49,33 @@ describe("MissingKeyNotice", () => {
     expect(screen.getByText("mem-key")).toBeInTheDocument();
   });
 
+  /** Initializing takes `encryption_key:initialize` on the key. */
+  it("lets a member holding encryption_key:initialize on it initialize it", async () => {
+    mocks.read.mockImplementation(async (type) =>
+      type === "GetMyAccess"
+        ? {
+            admin: false,
+            grants: [
+              {
+                capability: "encryption_key:initialize",
+                all: false,
+                ids: ["k1"],
+              },
+            ],
+          }
+        : MEMORY,
+    );
+    renderApp(<MissingKeyNotice encryptionKey={MEMORY} onInit={() => {}} />);
+    expect(
+      await screen.findByRole("button", { name: "Initialize Encryption Key" }),
+    ).toBeInTheDocument();
+  });
+
   it("never asks anyone else for the key material", async () => {
     mocks.read.mockResolvedValue(MEMORY);
     renderApp(<MissingKeyNotice encryptionKey={MEMORY} onInit={() => {}} />);
     expect(
-      await screen.findByText(/an admin has to initialize it again/),
+      await screen.findByText(/takes encryption_key:initialize on it/),
     ).toBeInTheDocument();
     await waitFor(() =>
       expect(

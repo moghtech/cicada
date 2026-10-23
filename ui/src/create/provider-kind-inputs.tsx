@@ -67,7 +67,7 @@ export function ProviderKindInputs<
   setCredentialSource,
   sourceDescriptions,
   fileOptionLabel,
-  superAdmin,
+  admin,
 }: {
   form: UseFormReturnType<V>;
   kinds: K[];
@@ -83,7 +83,7 @@ export function ProviderKindInputs<
     auth?: KindAuthModes;
     Fields: (props: {
       form: UseFormReturnType<V>;
-      superAdmin: boolean;
+      admin: boolean;
       credentialSource: S;
     }) => ReactNode;
   };
@@ -104,8 +104,8 @@ export function ProviderKindInputs<
   sourceDescriptions: Record<S, string>;
   /** The file credential source's option label. */
   fileOptionLabel: string;
-  /** Credential files on the Core host take a super admin. */
-  superAdmin: boolean;
+  /** Credential files on the Core host take an admin. */
+  admin: boolean;
 }) {
   // The shared fields, through the values every form holds.
   const values = form as unknown as UseFormReturnType<ProviderFormValues>;
@@ -162,11 +162,7 @@ export function ProviderKindInputs<
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
       />
-      <Fields
-        form={form}
-        superAdmin={superAdmin}
-        credentialSource={credentialSource}
-      />
+      <Fields form={form} admin={admin} credentialSource={credentialSource} />
       {module.auth && credentialSource !== "Identity" && (
         <AuthModeSelect
           auth={module.auth}
@@ -205,18 +201,18 @@ export function ProviderKindInputs<
         label="Credential Storage"
         description={hostPathDescription(
           sourceDescriptions[credentialSource],
-          superAdmin,
+          admin,
         )}
         key={form.key("credential_source")}
         data={credentialSources(values.getValues().kind as K).map(
           (source: AnyCredentialSource) =>
             source === "File"
-              ? hostFileOption(fileOptionLabel, superAdmin)
+              ? hostFileOption(fileOptionLabel, admin)
               : source === "Identity"
                 ? hostSourceOption(
                     "Identity",
                     CREDENTIAL_SOURCE_LABELS.Identity,
-                    superAdmin,
+                    admin,
                   )
                 : { value: source, label: CREDENTIAL_SOURCE_LABELS[source] },
         )}

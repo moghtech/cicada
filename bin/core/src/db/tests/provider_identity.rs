@@ -1,5 +1,5 @@
 //! Providers on a workload identity (`jwt_path`): the token file is
-//! a super admin's to set, exclusive with any credential, and the
+//! an admin's to set, exclusive with any credential, and the
 //! login's companions go with it. Switching a provider between its
 //! three sources (a stored credential, credential files, the
 //! identity) is one update each way, and leaving the identity
@@ -224,9 +224,8 @@ fn update_fp(id: &ProviderId) -> UpdateProvider {
 }
 
 pub(super) async fn provider_identity_suite() {
-  let admin =
-    write_args(user_client("pi-admin", true, Vec::new()).await);
-  let super_admin = write_args(super_admin_client("pi-super").await);
+  let manager = write_args(manager_client("pi-manager").await);
+  let admin = write_args(admin_client("pi-admin").await);
   let key = seeded_memory_key("pi-key", 191).await.id;
   let mock = MockCore::start().await;
   let jwt_file = host_file("token", "eyJ.pi.token\n");
@@ -245,7 +244,7 @@ pub(super) async fn provider_identity_suite() {
 
   // ==== SECRET PROVIDERS ====
 
-  // The token file is a host path: a plain admin is refused before
+  // The token file is a host path: a manager is refused before
   // anything reaches the Vault.
   refused(
     CreateProvider {
@@ -253,11 +252,11 @@ pub(super) async fn provider_identity_suite() {
       role: s("cicada"),
       ..create_sp("pi-sp", &mock.endpoint())
     }
-    .resolve(&admin)
+    .resolve(&manager)
     .await,
     StatusCode::FORBIDDEN,
-    "Only a super admin",
-    "a plain admin's jwt_path",
+    "Only an admin",
+    "a manager's jwt_path",
   );
   assert!(mock.seen_at("/v1/auth/kubernetes/login").is_empty());
   // The identity rules, before any request.
@@ -321,7 +320,7 @@ pub(super) async fn provider_identity_suite() {
     ),
   ] {
     refused(
-      request.resolve(&super_admin).await,
+      request.resolve(&admin).await,
       StatusCode::BAD_REQUEST,
       contains,
       what,
@@ -329,7 +328,7 @@ pub(super) async fn provider_identity_suite() {
   }
   assert!(mock.seen_at("/v1/auth/kubernetes/login").is_empty());
 
-  // Created by a super admin: the probe logs in with the token
+  // Created by an admin: the probe logs in with the token
   // file, and the provider holds no credential.
   vault_login();
   let vault = CreateProvider {
@@ -337,7 +336,7 @@ pub(super) async fn provider_identity_suite() {
     role: s("cicada"),
     ..create_sp("pi-sp", &mock.endpoint())
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   assert!(!vault.credential_set);
@@ -354,14 +353,14 @@ pub(super) async fn provider_identity_suite() {
   );
   let stored = async || sp::get_provider(&vault.id.0).await.unwrap();
 
-  // A plain admin re-sends the stored path with a rename, nothing
+  // A manager re-sends the stored path with a rename, nothing
   // else: another path is a host path change.
   UpdateProvider {
     name: s("pi-sp-renamed"),
     jwt_path: s(&jwt_file),
     ..update_sp(&vault.id)
   }
-  .resolve(&admin)
+  .resolve(&manager)
   .await
   .unwrap();
   refused(
@@ -369,11 +368,11 @@ pub(super) async fn provider_identity_suite() {
       jwt_path: s(&other_jwt_file),
       ..update_sp(&vault.id)
     }
-    .resolve(&admin)
+    .resolve(&manager)
     .await,
     StatusCode::FORBIDDEN,
-    "Only a super admin",
-    "a plain admin moving the token file",
+    "Only an admin",
+    "a manager moving the token file",
   );
   // A role cleared under the identity, or the identity cleared
   // alone, leaves the provider unusable: refused.
@@ -382,7 +381,7 @@ pub(super) async fn provider_identity_suite() {
       role: s(""),
       ..update_sp(&vault.id)
     }
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await,
     StatusCode::BAD_REQUEST,
     "needs 'role'",
@@ -393,7 +392,7 @@ pub(super) async fn provider_identity_suite() {
       jwt_path: s(""),
       ..update_sp(&vault.id)
     }
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await,
     StatusCode::BAD_REQUEST,
     "leaves the provider without a credential",
@@ -406,7 +405,7 @@ pub(super) async fn provider_identity_suite() {
       endpoint: s("https://vault.pi.invalid"),
       ..update_sp(&vault.id)
     }
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await,
     StatusCode::BAD_REQUEST,
     "needs the credential again",
@@ -417,7 +416,7 @@ pub(super) async fn provider_identity_suite() {
     jwt_path: s(&jwt_file),
     ..update_sp(&vault.id)
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   assert_eq!(stored().await.endpoint, "https://vault.pi.invalid");
@@ -429,7 +428,7 @@ pub(super) async fn provider_identity_suite() {
     token_path: s(&vault_token_file),
     ..update_sp(&vault.id)
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let on_file = stored().await;
@@ -444,7 +443,7 @@ pub(super) async fn provider_identity_suite() {
     role: s("cicada"),
     ..update_sp(&vault.id)
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let on_identity = stored().await;
@@ -461,7 +460,7 @@ pub(super) async fn provider_identity_suite() {
     encryption_key: Some(key.clone()),
     ..update_sp(&vault.id)
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let inline = stored().await;
@@ -478,7 +477,7 @@ pub(super) async fn provider_identity_suite() {
     role: s("cicada"),
     ..update_sp(&vault.id)
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let back = stored().await;
@@ -493,7 +492,7 @@ pub(super) async fn provider_identity_suite() {
       credential: s("hvs.inline"),
       ..update_sp(&vault.id)
     }
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await,
     StatusCode::BAD_REQUEST,
     "cannot be combined",
@@ -508,11 +507,11 @@ pub(super) async fn provider_identity_suite() {
       role: s("cicada"),
       ..create_kp("pi-kp", &mock.endpoint())
     }
-    .resolve(&admin)
+    .resolve(&manager)
     .await,
     StatusCode::FORBIDDEN,
-    "Only a super admin",
-    "a plain admin's key provider jwt_path",
+    "Only an admin",
+    "a manager's key provider jwt_path",
   );
   refused(
     CreateProvider {
@@ -521,7 +520,7 @@ pub(super) async fn provider_identity_suite() {
       encryption_key: Some(key.clone()),
       ..create_kp("pi-kp", &mock.endpoint())
     }
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await,
     StatusCode::BAD_REQUEST,
     "'encryption_key' only applies alongside",
@@ -533,7 +532,7 @@ pub(super) async fn provider_identity_suite() {
     role: s("cicada"),
     ..create_kp("pi-kp", &mock.endpoint())
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   assert!(!kp.credential_set);
@@ -547,7 +546,7 @@ pub(super) async fn provider_identity_suite() {
     token_path: s(&vault_token_file),
     ..update_kp(&kp.id)
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let on_file = stored_kp().await;
@@ -561,7 +560,7 @@ pub(super) async fn provider_identity_suite() {
     role: s("cicada"),
     ..update_kp(&kp.id)
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let on_identity = stored_kp().await;
@@ -575,7 +574,7 @@ pub(super) async fn provider_identity_suite() {
     encryption_key: Some(key.clone()),
     ..update_kp(&kp.id)
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let inline = stored_kp().await;
@@ -589,7 +588,7 @@ pub(super) async fn provider_identity_suite() {
     role: s("cicada"),
     ..update_kp(&kp.id)
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let back = stored_kp().await;
@@ -600,7 +599,7 @@ pub(super) async fn provider_identity_suite() {
       jwt_path: s(""),
       ..update_kp(&kp.id)
     }
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await,
     StatusCode::BAD_REQUEST,
     "leaves the provider without a credential",
@@ -619,7 +618,7 @@ pub(super) async fn provider_identity_suite() {
       jwt_path: s(&jwt_file),
       ..create_fp("pi-fp", &mock.endpoint())
     }
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await,
     StatusCode::BAD_REQUEST,
     "does not apply to 'Git'",
@@ -630,11 +629,11 @@ pub(super) async fn provider_identity_suite() {
       jwt_path: s(&jwt_file),
       ..create_fp("pi-fp", &mock.endpoint())
     }
-    .resolve(&admin)
+    .resolve(&manager)
     .await,
     StatusCode::FORBIDDEN,
-    "Only a super admin",
-    "a plain admin's filesystem provider jwt_path",
+    "Only an admin",
+    "a manager's filesystem provider jwt_path",
   );
   refused(
     CreateProvider {
@@ -642,7 +641,7 @@ pub(super) async fn provider_identity_suite() {
       credential_id: s(MOCK_API_KEY),
       ..create_fp("pi-fp", &mock.endpoint())
     }
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await,
     StatusCode::BAD_REQUEST,
     "does not apply with 'jwt_path'",
@@ -652,7 +651,7 @@ pub(super) async fn provider_identity_suite() {
     jwt_path: s(&jwt_file),
     ..create_fp("pi-fp", &mock.endpoint())
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   assert!(!fs.credential_set);
@@ -672,7 +671,7 @@ pub(super) async fn provider_identity_suite() {
     encryption_key: Some(key.clone()),
     ..update_fp(&fs.id)
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let on_key = stored_fp().await;
@@ -683,7 +682,7 @@ pub(super) async fn provider_identity_suite() {
     jwt_path: s(&jwt_file),
     ..update_fp(&fs.id)
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   let back = stored_fp().await;
@@ -700,7 +699,7 @@ pub(super) async fn provider_identity_suite() {
       jwt_path: s(""),
       ..update_fp(&fs.id)
     }
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await,
     StatusCode::BAD_REQUEST,
     "leaves the provider without a credential",

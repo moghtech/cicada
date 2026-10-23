@@ -6,7 +6,9 @@ use cicada_client::{
     FindNodeWithPath, GetFilesystemFiles, GetNode, GetNodeInfo,
     ListArchivedNodes, ListNodes,
   },
-  entities::{filesystem::FilesystemId, node::NodeKind},
+  entities::{
+    capability::Capability, filesystem::FilesystemId, node::NodeKind,
+  },
 };
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::Context as _,
@@ -26,35 +28,71 @@ use crate::{
   },
   filesystem_providers::{reconcile, validate_subpath},
   permission::{
-    client_access, client_interpolation_with,
-    ensure_client_filesystem_permission, granted_filesystems,
-    hide_archived,
+    Access, Listed, client_interpolation_with, denied, hide_archived,
   },
 };
 
-/// The preamble of the reads serving a node's contents (shared, so
-/// no read can forget a step): the client must be granted the
-/// filesystem (403, checked before any lookup by inode, name or
-/// path, so a scoped client cannot probe a filesystem it is not
-/// granted), and the requested interpolation resolves (see
-/// [client_interpolation_with]). Both from one resolution of the
-/// client's grants ([client_access]): a mount's every `lookup`,
-/// `getattr` and `open` comes through here.
+/// The path check of a node read, once the node is known: for its
+/// contents (`file:read`) the client holds the capability on the
+/// node, for its metadata (`file:list`) on the node or as the way
+/// down to a path it holds. 403 otherwise.
+async fn ensure_node_read(
+  access: &Access,
+  capability: Capability,
+  filesystem: &FilesystemId,
+  inode: u64,
+) -> mogh_error::Result<()> {
+  let path = query::node::node_path(filesystem, inode).await?;
+  if access.allows_path(capability, filesystem, &path)
+    || (capability == Capability::FileList
+      && access.on_way_to(capability, filesystem, &path))
+  {
+    return Ok(());
+  }
+  Err(denied(capability))
+}
+
+/// The path a lookup by path asks for, as the lookup walks it (its
+/// plain components), for the check before the lookup. None for a
+/// path the lookup refuses itself (`..`, a drive prefix).
+fn requested_path(path: &std::path::Path) -> Option<String> {
+  let mut components = Vec::new();
+  for component in path.components() {
+    match component {
+      std::path::Component::Normal(name) => {
+        components.push(name.to_str()?)
+      }
+      std::path::Component::RootDir
+      | std::path::Component::CurDir => {}
+      _ => return None,
+    }
+  }
+  Some(components.join("/"))
+}
+
+/// The preamble of the reads serving a node (shared, so no read can
+/// forget a step): the client must hold `capability` somewhere in
+/// the filesystem (`file:read` for the contents, `file:list` for the
+/// metadata; 403, checked before any lookup by inode, name or path,
+/// so a scoped client cannot probe a filesystem it is not granted;
+/// the node's own path is checked once it is known, see
+/// [ensure_node_read]), and the requested interpolation resolves
+/// (see [client_interpolation_with]). Both from one resolution of
+/// the client's grants: a mount's every `lookup`, `getattr` and
+/// `open` comes through here.
 async fn readable_interpolation(
   client: &Client,
+  capability: Capability,
   filesystem: &FilesystemId,
   interpolated: bool,
   environments: Vec<String>,
-) -> mogh_error::Result<Interpolation> {
-  let (filesystem_access, secret_access) =
-    client_access(client).await?;
-  filesystem_access.ensure(filesystem, false)?;
-  client_interpolation_with(
-    &secret_access,
-    interpolated,
-    environments,
-  )
-  .await
+) -> mogh_error::Result<(Access, Interpolation)> {
+  let access = Access::of(client).await?;
+  access.ensure_touches(capability, filesystem)?;
+  let interpolation =
+    client_interpolation_with(&access, interpolated, environments)
+      .await?;
+  Ok((access, interpolation))
 }
 
 impl Resolve<ReadArgs> for ListNodes {
@@ -62,19 +100,31 @@ impl Resolve<ReadArgs> for ListNodes {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    ensure_client_filesystem_permission(
-      client,
-      self.filesystem.clone(),
-      false,
-    )
-    .await?;
+    let access = Access::of(client).await?;
+    access.ensure_touches(Capability::FileList, &self.filesystem)?;
     // An empty listing must not stand for an archived (or missing)
     // filesystem: its nodes are served by nothing (404, like the
     // lookups by inode, name or path).
     query::filesystem::ensure_active(&self.filesystem).await?;
-    query::node::list_child_nodes(
+    // Through path entries, the children they cover and the way
+    // down to them; a folder nothing is held at or below is a 403.
+    let parent =
+      query::node::node_path(&self.filesystem, self.parent).await?;
+    let names = match access.names_under(
+      Capability::FileList,
+      &self.filesystem,
+      &parent,
+    ) {
+      Listed::All => None,
+      Listed::Names(names) => {
+        Some(names.into_iter().collect::<Vec<_>>())
+      }
+      Listed::Nothing => return Err(denied(Capability::FileList)),
+    };
+    query::node::list_child_nodes_named(
       self.filesystem,
       self.parent,
+      names.as_deref(),
       &self.terms,
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
@@ -91,11 +141,19 @@ impl Resolve<ReadArgs> for GetNode {
     // Not served from an archived filesystem.
     let node = query::node::get_served_node(&self.id.0).await?;
     // Don't know filesystem id for perm check until node query.
-    let interpolation = readable_interpolation(
+    let (access, interpolation) = readable_interpolation(
       client,
+      Capability::FileRead,
       &node.filesystem,
       self.interpolated,
       self.environments,
+    )
+    .await?;
+    ensure_node_read(
+      &access,
+      Capability::FileRead,
+      &node.filesystem,
+      node.inode,
     )
     .await?;
     // An archived node is the archive's: admins only.
@@ -120,10 +178,13 @@ impl Resolve<ReadArgs> for GetNodeInfo {
     // envelope (nothing is decrypted), and the read is not audited.
     let node =
       query::node::get_served_node_list_item(&self.id).await?;
-    ensure_client_filesystem_permission(
-      client,
-      node.filesystem.clone(),
-      false,
+    let access = Access::of(client).await?;
+    access.ensure_touches(Capability::FileList, &node.filesystem)?;
+    ensure_node_read(
+      &access,
+      Capability::FileList,
+      &node.filesystem,
+      node.inode,
     )
     .await?;
     hide_archived(
@@ -142,14 +203,22 @@ impl Resolve<ReadArgs> for FindNode {
       client, found_node, ..
     }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let interpolation = readable_interpolation(
+    let (access, interpolation) = readable_interpolation(
       client,
+      Capability::FileRead,
       &self.filesystem,
       self.interpolated,
       std::mem::take(&mut self.environments),
     )
     .await?;
     let node = query::node::find_node(self).await?;
+    ensure_node_read(
+      &access,
+      Capability::FileRead,
+      &node.filesystem,
+      node.inode,
+    )
+    .await?;
     // For the audit record, see ReadArgs::found_node.
     let _ = found_node.set(crate::audit::FoundNode::of(&node));
     read_node(node, &interpolation).await
@@ -161,8 +230,9 @@ impl Resolve<ReadArgs> for FindNodeMetadata {
     mut self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let interpolation = readable_interpolation(
+    let (access, interpolation) = readable_interpolation(
       client,
+      Capability::FileList,
       &self.filesystem,
       self.interpolated,
       std::mem::take(&mut self.environments),
@@ -174,10 +244,26 @@ impl Resolve<ReadArgs> for FindNodeMetadata {
     // size: the attribute reads of a mount (FUSE `lookup` /
     // `getattr`) never move a file's ciphertext out of Postgres.
     if !matches!(interpolation, Interpolation::Enabled { .. }) {
-      return query::node::find_node_list_item(self.into_find_node())
-        .await;
+      let item =
+        query::node::find_node_list_item(self.into_find_node())
+          .await?;
+      ensure_node_read(
+        &access,
+        Capability::FileList,
+        &item.filesystem,
+        item.inode,
+      )
+      .await?;
+      return Ok(item);
     }
     let node = query::node::find_node(self.into_find_node()).await?;
+    ensure_node_read(
+      &access,
+      Capability::FileList,
+      &node.filesystem,
+      node.inode,
+    )
+    .await?;
     let mut item = node.to_list_item();
     if node.kind == NodeKind::File
       && node.data.is_some()
@@ -197,13 +283,23 @@ impl Resolve<ReadArgs> for FindNodeWithPath {
       client, found_node, ..
     }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let interpolation = readable_interpolation(
+    let (access, interpolation) = readable_interpolation(
       client,
+      Capability::FileRead,
       &self.filesystem,
       self.interpolated,
       std::mem::take(&mut self.environments),
     )
     .await?;
+    // The path is the request's: checked before the lookup, so a
+    // path the client may not read is a 403 whether or not it exists.
+    if let Some(path) = requested_path(&self.path) {
+      access.ensure_path(
+        Capability::FileRead,
+        &self.filesystem,
+        &path,
+      )?;
+    }
     let node = query::node::find_node_with_path(self).await?;
     // For the audit record, see ReadArgs::found_node.
     let _ = found_node.set(crate::audit::FoundNode::of(&node));
@@ -216,12 +312,8 @@ impl Resolve<ReadArgs> for GetFilesystemFiles {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    ensure_client_filesystem_permission(
-      client,
-      self.filesystem.clone(),
-      false,
-    )
-    .await?;
+    let access = Access::of(client).await?;
+    access.ensure_touches(Capability::FileRead, &self.filesystem)?;
     let prefix = validate_subpath(&self.path)?;
     // The filesystem must exist and be active (404, like the sync
     // side): its nodes' rows are not archived with it, so listing
@@ -268,6 +360,15 @@ impl Resolve<ReadArgs> for GetFilesystemFiles {
       let Some(rest) = path.strip_prefix(base.as_str()) else {
         continue;
       };
+      // The files the client reads: a path entry's holder gets what
+      // it covers under the folder, nothing of the rest.
+      if !access.allows_path(
+        Capability::FileRead,
+        &self.filesystem,
+        path,
+      ) {
+        continue;
+      }
       paths.insert(node.id.0.as_str(), rest);
       ids.push(node.id.clone());
     }
@@ -319,20 +420,28 @@ impl Resolve<ReadArgs> for ListArchivedNodes {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let page = Page::api(self.limit, self.page);
-    // Non admin clients only see archived nodes on filesystems
-    // they are granted.
-    let filesystems = if let Some(filesystem) = self.filesystem {
-      ensure_client_filesystem_permission(
-        client,
-        filesystem.clone(),
-        false,
-      )
-      .await?;
-      Some(vec![filesystem])
-    } else {
-      granted_filesystems(client).await?
-    };
-    query::node::list_archived_nodes(filesystems, &self.terms, page)
-      .await
+    // Clients only see the archived nodes on filesystems whose
+    // files they list: whole, or the nodes their path entries cover
+    // (by the path the archived node had).
+    let access = Access::of(client).await?;
+    let mut scope = access.file_scope(Capability::FileList);
+    if let Some(filesystem) = self.filesystem {
+      access.ensure_touches(Capability::FileList, &filesystem)?;
+      if scope.whole(&filesystem) {
+        scope.filesystems = Some(vec![filesystem]);
+        scope.paths.clear();
+      } else {
+        scope.filesystems = Some(Vec::new());
+        scope.paths.retain(|held, _| *held == filesystem);
+      }
+    }
+    let nodes = scope.covered_nodes().await?;
+    query::node::list_archived_nodes(
+      scope.filesystems,
+      nodes,
+      &self.terms,
+      page,
+    )
+    .await
   }
 }

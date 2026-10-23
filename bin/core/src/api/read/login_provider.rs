@@ -3,14 +3,14 @@ use mogh_resolver::Resolve;
 
 use crate::{api::read::ReadArgs, db::query};
 
-/// Super admin only, like the providers' management: the records
+/// Admin only, like the providers' management: the records
 /// carry the providers' configuration.
 impl Resolve<ReadArgs> for ListLoginProviders {
   async fn resolve(
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.super_admin_only()?;
+    client.admin_only()?;
     query::login_provider::list_login_providers().await
   }
 }

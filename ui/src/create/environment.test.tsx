@@ -1,10 +1,13 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import CreateEnvironment from "./environment";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  /** Core's implied group access, for users and devices alike. */
+  implied: true,
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -19,16 +22,54 @@ vi.mock("cicada_client", async (importOriginal) => {
 
 const KEY = { id: "k1", name: "key-one", initialized: true, default: true };
 
+const { EnvironmentAttach, EnvironmentUpdate, SecretList, SecretRead } =
+  Types.Capability;
+
+/** An environment the parent picker lists, the client holding
+ * `capabilities` on it. */
+const environment = (
+  id: string,
+  path: string,
+  capabilities: Types.Capability[],
+) => ({ id, name: path, path, capabilities });
+
+/** The environments: one the client nests under whatever the
+ * configuration, one only while implied group access is off (it
+ * cannot read its secrets), and two it may not nest under at all. */
+const ENVIRONMENTS = [
+  environment("env-team", "team", [EnvironmentAttach, SecretList, SecretRead]),
+  environment("env-blind", "blind", [EnvironmentAttach]),
+  environment("env-read", "read-only", [SecretList, SecretRead]),
+  environment("env-edit", "edit-only", [EnvironmentUpdate, SecretRead]),
+];
+
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
+  mocks.implied = true;
 });
 
 async function openForm() {
-  mocks.read.mockImplementation(async (type) => {
+  mocks.read.mockImplementation(async (type, params) => {
     switch (type) {
+      case "GetCoreInfo":
+        return {
+          title: "Cicada",
+          implied_group_access: mocks.implied,
+          user_implied_group_access: mocks.implied,
+          device_implied_group_access: mocks.implied,
+        };
+      case "GetMyAccess":
+        return {
+          admin: false,
+          grants: [{ capability: "environment:create", all: true, ids: [] }],
+        };
       case "ListEnvironments":
-        return [];
+        return ENVIRONMENTS;
+      case "GetEnvironment":
+        return ENVIRONMENTS.find(
+          (env) => env.id === (params as { environment: string }).environment,
+        );
       case "ListEncryptionKeys":
         return [KEY];
       case "GetEncryptionKey":
@@ -47,6 +88,15 @@ const submit = () =>
   screen
     .getAllByRole("button", { name: "Create Environment" })
     .find((button) => button.getAttribute("type") === "submit")!;
+
+/** Opens the parent picker. */
+async function openParents() {
+  fireEvent.click(await screen.findByRole("button", { name: /^Parent/ }));
+}
+
+/** The parent picker's options, by their paths. */
+const parentOptions = () =>
+  screen.queryAllByRole("option").map((option) => option.textContent);
 
 describe("CreateEnvironment", () => {
   it("shows the name rule's message as the name is typed", async () => {
@@ -78,5 +128,37 @@ describe("CreateEnvironment", () => {
 
     fireEvent.change(name, { target: { value: " prod " } });
     expect(await screen.findByText("prod")).toBeInTheDocument();
+  });
+});
+
+describe("CreateEnvironment parent", () => {
+  /** A child serves its parent's secrets, and a group named like the
+   * new path reads it: Core takes both on the parent. */
+  it("offers the parents with environment:attach and secret:read while implied group access is on", async () => {
+    await openForm();
+    await openParents();
+    await waitFor(() => expect(parentOptions()).toEqual(["team"]));
+    expect(
+      screen.getByText(/takes environment:attach and secret:read on it\.$/),
+    ).toBeInTheDocument();
+  });
+
+  it("offers the parents with environment:attach alone while implied group access is off", async () => {
+    mocks.implied = false;
+    await openForm();
+    await openParents();
+    await waitFor(() => expect(parentOptions()).toEqual(["team", "blind"]));
+    expect(
+      screen.getByText(/takes environment:attach on it\.$/),
+    ).toBeInTheDocument();
+  });
+
+  it("previews the location under a picked parent", async () => {
+    const name = await openForm();
+    fireEvent.change(name, { target: { value: "prod" } });
+    await openParents();
+    await waitFor(() => expect(parentOptions()).toEqual(["team"]));
+    fireEvent.click(screen.getByRole("option", { name: "team" }));
+    expect(await screen.findByText("team/prod")).toBeInTheDocument();
   });
 });

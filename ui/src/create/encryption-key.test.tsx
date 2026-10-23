@@ -8,7 +8,9 @@ import CreateEncryptionKey from "./encryption-key";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
-  superAdmin: { value: false },
+  /** The signed in user's admin flag: an absolute key file path is an
+   * admin's alone. */
+  admin: { value: true },
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -26,11 +28,7 @@ vi.mock("cicada_client", async (importOriginal) => {
     CicadaClient: () => ({
       read: mocks.read,
       write: mocks.write,
-      getUser: async () => ({
-        id: "admin",
-        admin: true,
-        super_admin: mocks.superAdmin.value,
-      }),
+      getUser: async () => ({ id: "admin", admin: mocks.admin.value }),
     }),
   };
 });
@@ -53,7 +51,7 @@ function restoreDiskDraft() {
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
-  mocks.superAdmin.value = false;
+  mocks.admin.value = true;
   window.localStorage.clear();
 });
 
@@ -145,7 +143,8 @@ describe("CreateEncryptionKey pre-existing key", () => {
 });
 
 describe("CreateEncryptionKey Disk keys", () => {
-  it("keeps absolute paths to super admins, and takes the rest", async () => {
+  it("keeps absolute paths to admins, and takes the rest", async () => {
+    mocks.admin.value = false;
     mocks.write.mockResolvedValue({ id: "k1", name: "disk-key", key: "m" });
     restoreDiskDraft();
     await openForm();
@@ -155,10 +154,10 @@ describe("CreateEncryptionKey Disk keys", () => {
     expect(submit()).toBeDisabled();
     fireEvent.submit(submit().closest("form")!);
     expect(
-      await screen.findByText(/^Only a super admin can set an absolute path/),
+      await screen.findByText(/^Only an admin can set an absolute path/),
     ).toBeVisible();
     expect(mocks.write).not.toHaveBeenCalled();
-    // A file in the key directory is any admin's.
+    // A file in the key directory is anyone's who creates keys.
     fireEvent.change(path, { target: { value: "team/disk.ec" } });
     await waitFor(() => expect(submit()).toBeEnabled());
     // And so is none: Core names the file after the key.
@@ -177,15 +176,14 @@ describe("CreateEncryptionKey Disk keys", () => {
     expect(mocks.write.mock.calls[0][1]).not.toHaveProperty("path");
   });
 
-  it("lets a super admin name an absolute path", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin name an absolute path", async () => {
     restoreDiskDraft();
     await openForm();
     await waitFor(() =>
       expect(screen.getByLabelText(/Key File Path/)).toBeEnabled(),
     );
     expect(
-      screen.queryByText(/^Only a super admin can set an absolute path/),
+      screen.queryByText(/^Only an admin can set an absolute path/),
     ).not.toBeInTheDocument();
     expect(submit()).toBeEnabled();
   });

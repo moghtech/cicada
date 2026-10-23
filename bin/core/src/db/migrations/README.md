@@ -10,7 +10,7 @@ table, with a checksum per file.
 - **PostgreSQL 15+.** `0001_init.sql` uses `NULLS NOT DISTINCT`.
   `db::init` checks `server_version_num` before migrating and
   refuses older servers with a clear error.
-- **READ COMMITTED.** The key chain trigger, the super admin guard
+- **READ COMMITTED.** The key chain trigger, the last admin guard
   and the `FOR SHARE` checks rely on each statement reading a
   fresh snapshot once it holds its locks. Core pins
   `default_transaction_isolation` on its connections with a

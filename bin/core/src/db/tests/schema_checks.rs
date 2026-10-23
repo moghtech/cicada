@@ -55,7 +55,7 @@ async fn refused_check(
 }
 
 pub(super) async fn schema_checks_suite() {
-  let admin = write_args(super_admin_client("sc-super-admin").await);
+  let admin = write_args(admin_client("sc-admin").await);
 
   // 1.1: filesystem provider poll intervals stay within 100 years,
   // so the poller's interval arithmetic stays in range.
@@ -980,7 +980,7 @@ async fn log_target_kinds_and_node_perms() {
   let listed = |kind: LogTargetKind| match kind {
     Filesystem | Node | Secret | Environment | Provider
     | SecretMapping | LoginProvider | TrustedIssuer
-    | EncryptionKey | Checkpoint | Policy | User | Device
+    | EncryptionKey | Checkpoint | Policy | Role | User | Device
     | OnboardingKey | RecoveryKey | ApiKey | ApiToken
     | SigningKey => kind,
   };
@@ -996,6 +996,7 @@ async fn log_target_kinds_and_node_perms() {
     EncryptionKey,
     Checkpoint,
     Policy,
+    Role,
     User,
     Device,
     OnboardingKey,
@@ -1576,7 +1577,7 @@ async fn cicada_checks() {
 
   // Fields a key provider kind does not use are refused at create,
   // never silently dropped (matching the secret provider api).
-  let admin = write_args(super_admin_client("sc-kp-strict").await);
+  let admin = write_args(admin_client("sc-kp-strict").await);
   let kp_query = |kind: ProviderKind| CreateProvider {
     cache_ttl_secs: None,
     poll_interval_secs: None,

@@ -1,4 +1,5 @@
-import { useUser } from "@/lib/hooks";
+import { holds, holdsArea, type MyAccess, useMyAccess } from "@/lib/access";
+import type { AreaName, CapabilityName } from "@/lib/capabilities";
 import { ICONS } from "@/lib/icons";
 import { Button, ButtonProps, Divider, ScrollArea, Stack } from "@mantine/core";
 import { Fragment, ReactNode } from "react";
@@ -34,33 +35,64 @@ const PAGES: SidebarPage[][] = [
   [{ label: "Providers", to: "/providers", icon: ICONS.Provider }],
 ];
 
-/** The access pages list admin-only resources (the router 404s
- * them for everyone else). */
-const ADMIN_PAGES: SidebarPage[] = [
-  { label: "Users", to: "/users", icon: ICONS.User },
+/** What a page takes: the capability its listing needs, any
+ * capability of an area (`{ area }`: the device and onboarding key
+ * listings, which any of theirs opens), or an admin (the admin-only
+ * pages: login providers, trusted issuers, the supporter key). */
+export type PageRequirement = CapabilityName | { area: AreaName } | "admin";
+
+/** Whether the client may open a page requiring `requires`. The
+ * router 404s the others, and the sidebar and the search leave them
+ * out. */
+export function mayOpen(access: MyAccess, requires: PageRequirement) {
+  if (requires === "admin") return access.admin;
+  if (typeof requires === "object") return holdsArea(access, requires.area);
+  return holds(access, requires);
+}
+
+/** The access pages, each shown to the clients holding what its
+ * listing takes. */
+const ACCESS_PAGES: (SidebarPage & { requires: PageRequirement })[] = [
+  { label: "Users", to: "/users", icon: ICONS.User, requires: "user:read" },
   {
     label: "Login",
     to: "/logins",
     icon: ICONS.LoginProvider,
     children: ["/login-providers", "/trusted-issuers"],
+    requires: "admin",
   },
-  { label: "Devices", to: "/devices", icon: ICONS.Device },
+  {
+    label: "Devices",
+    to: "/devices",
+    icon: ICONS.Device,
+    requires: { area: "device" },
+  },
   {
     label: "Onboard",
     to: "/onboarding-keys",
     icon: ICONS.OnboardingKey,
+    requires: { area: "onboarding_key" },
   },
-  { label: "Policies", to: "/policies", icon: ICONS.Policy },
-  { label: "Logs", to: "/logs", icon: ICONS.Log },
+  {
+    label: "Policies",
+    to: "/policies",
+    icon: ICONS.Policy,
+    requires: "policy:read",
+  },
+  { label: "Roles", to: "/roles", icon: ICONS.Role, requires: "role:read" },
+  { label: "Logs", to: "/logs", icon: ICONS.Log, requires: "log:read" },
 ];
 
 export default function Sidebar({ close }: { close: () => void }) {
-  const isAdmin = useUser().data?.admin ?? false;
+  const access = useMyAccess();
   const { pathname } = useLocation();
 
   // "/environments/prod" => "/environments", "/" => "/"
   const root = "/" + pathname.split("/")[1];
-  const groups = isAdmin ? [...PAGES, ADMIN_PAGES] : PAGES;
+  const accessPages = ACCESS_PAGES.filter((page) =>
+    mayOpen(access, page.requires),
+  );
+  const groups = accessPages.length ? [...PAGES, accessPages] : PAGES;
 
   return (
     <Stack
@@ -91,16 +123,20 @@ export default function Sidebar({ close }: { close: () => void }) {
               ))}
             </Fragment>
           ))}
-          <Divider my="xs" />
-          <SidebarLink
-            selected={root === "/archive"}
-            to="/archive"
-            icon={ICONS.Archive}
-            close={close}
-          >
-            Archive
-          </SidebarLink>
-          {isAdmin && (
+          {mayOpen(access, "archive:list") && (
+            <>
+              <Divider my="xs" />
+              <SidebarLink
+                selected={root === "/archive"}
+                to="/archive"
+                icon={ICONS.Archive}
+                close={close}
+              >
+                Archive
+              </SidebarLink>
+            </>
+          )}
+          {mayOpen(access, "admin") && (
             <SidebarLink
               selected={root === "/supporter"}
               to="/supporter"

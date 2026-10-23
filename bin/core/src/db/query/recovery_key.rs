@@ -65,27 +65,50 @@ pub async fn create_recovery_key(
     .map(|row| recovery_key_record(&row))?
 }
 
+/// Deletes the recovery key when its device's groups all fall
+/// within `managed_groups` (None: every device): 404 otherwise, as
+/// for an unknown key.
 pub async fn delete_recovery_key(
   id: &RecoveryKeyId,
+  managed_groups: Option<std::collections::HashSet<String>>,
 ) -> mogh_error::Result<RecoveryKeyRecord> {
-  sqlx::query("DELETE FROM recovery_keys WHERE id = $1 RETURNING *")
-    .bind(parse_id::<RecoveryKeyId>(&id.0)?)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to delete recovery key")?
-    .as_ref()
-    .map(recovery_key_record)
-    .context("No recovery key matching given ID")
-    .status_code(StatusCode::NOT_FOUND)?
+  let managed_groups = managed_groups
+    .map(|groups| groups.into_iter().collect::<Vec<_>>());
+  sqlx::query(
+    "DELETE FROM recovery_keys r USING devices d
+     WHERE r.id = $1 AND d.id = r.device_id
+       AND ($2::text[] IS NULL
+         OR (d.groups <@ $2 AND cardinality(d.groups) > 0))
+     RETURNING r.*",
+  )
+  .bind(parse_id::<RecoveryKeyId>(&id.0)?)
+  .bind(managed_groups)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to delete recovery key")?
+  .as_ref()
+  .map(recovery_key_record)
+  .context("No recovery key matching given ID")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// [delete_recovery_key] for many keys: those of devices outside
+/// `managed_groups` are left out (the batch rule).
 pub async fn batch_delete_recovery_keys(
   ids: &[RecoveryKeyId],
+  managed_groups: Option<std::collections::HashSet<String>>,
 ) -> mogh_error::Result<Vec<RecoveryKeyRecord>> {
+  let managed_groups = managed_groups
+    .map(|groups| groups.into_iter().collect::<Vec<_>>());
   sqlx::query(
-    "DELETE FROM recovery_keys WHERE id = ANY($1) RETURNING *",
+    "DELETE FROM recovery_keys r USING devices d
+     WHERE r.id = ANY($1) AND d.id = r.device_id
+       AND ($2::text[] IS NULL
+         OR (d.groups <@ $2 AND cardinality(d.groups) > 0))
+     RETURNING r.*",
   )
   .bind(ids_uuid(ids)?)
+  .bind(managed_groups)
   .fetch_all(pool())
   .await
   .context("Failed to delete recovery keys")?

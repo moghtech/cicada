@@ -11,8 +11,8 @@ use cicada_client::{
       EnvironmentSecretEntry, FindNode, FindNodeMetadata,
       FindNodeWithPath, GetCounts, GetEncryptionKeyUsage,
       GetEncryptionKeyUsageResponse, GetEnvironmentEnvFile,
-      GetEnvironmentSecrets, GetEnvironmentsFingerprint, GetNode,
-      ListArchive, ListSecrets, ListUsers, Search,
+      GetEnvironmentSecrets, GetEnvironmentsFingerprint, GetHealth,
+      GetNode, ListArchive, ListSecrets, ListUsers, Search,
     },
     write::{
       CreateEnvironment, CreateFilesystem, CreatePolicy,
@@ -20,6 +20,7 @@ use cicada_client::{
     },
   },
   entities::{
+    capability::Capability,
     encryption_key::EncryptionKeyRecord,
     environment::EnvironmentId,
     filesystem::FilesystemId,
@@ -36,8 +37,11 @@ use crate::{
   db::{
     query::{self, log::LogFilters},
     records::NodeRecord,
-    sql::{MAX_SEARCH_TERM_CHARS, MAX_SEARCH_TERMS, Page},
-    tests::TEST_IP,
+    sql::{
+      MAX_FILTER_GROUPS, MAX_SEARCH_TERM_CHARS, MAX_SEARCH_TERMS,
+      Page,
+    },
+    tests::{TEST_IP, scope},
   },
 };
 
@@ -60,7 +64,6 @@ async fn user_client(
     enabled: true,
     groups: Some(groups),
     admin: Some(admin),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -194,6 +197,19 @@ async fn read(
 fn list_users(terms: Vec<String>) -> ReadRequest {
   ReadRequest::ListUsers(ListUsers {
     terms,
+    groups: Vec::new(),
+    limit: None,
+    page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
+  })
+}
+
+/// ListUsers of the users in any of `groups`.
+fn users_in(groups: Vec<String>) -> ReadRequest {
+  ReadRequest::ListUsers(ListUsers {
+    terms: Vec::new(),
+    groups,
     limit: None,
     page: None,
     sort_by: Default::default(),
@@ -216,8 +232,9 @@ fn list_secrets(terms: Vec<String>) -> ReadRequest {
 /// before the request resolves, for every client: more than
 /// MAX_SEARCH_TERMS listing terms, a term or a Search keyword
 /// longer than MAX_SEARCH_TERM_CHARS characters (a 2 MB keyword
-/// once cost Postgres ~140 ms per compared row). At the caps, the
-/// reads are served.
+/// once cost Postgres ~140 ms per compared row), and more than
+/// MAX_FILTER_GROUPS groups to filter a listing by, or one longer
+/// than a term. At the caps, the reads are served.
 pub(crate) async fn read_bounds_suite() {
   let admin = user_client("rbounds-admin", true, Vec::new()).await;
   let user = user_client("rbounds-user", false, Vec::new()).await;
@@ -228,6 +245,9 @@ pub(crate) async fn read_bounds_suite() {
     .await
     .unwrap();
   read(list_secrets(vec![longest.clone(); MAX_SEARCH_TERMS]), &user)
+    .await
+    .unwrap();
+  read(users_in(vec![longest.clone(); MAX_FILTER_GROUPS]), &admin)
     .await
     .unwrap();
   read(
@@ -250,6 +270,11 @@ pub(crate) async fn read_bounds_suite() {
       &user,
     ),
     (list_secrets(vec![too_long.clone()]), &user),
+    (
+      users_in(vec![String::from("rbounds"); MAX_FILTER_GROUPS + 1]),
+      &admin,
+    ),
+    (users_in(vec![too_long.clone()]), &admin),
     (
       ReadRequest::Search(Search {
         keyword: too_long.clone(),
@@ -324,17 +349,16 @@ pub(crate) async fn environment_list_suite() {
   )
   .await;
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("rlist-scoped"),
     enabled: true,
     groups: Some(vec![String::from("rlist-scoped")]),
+    roles: None,
+    capabilities: Some(vec![Capability::SecretRead]),
+    environments: scope(Some(vec![env_a.clone()])),
     filesystems: None,
-    all_filesystems: false,
-    environments: Some(vec![env_a.clone()]),
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -568,7 +592,13 @@ pub(crate) async fn environment_list_suite() {
       .unwrap();
   assert_eq!(usage.environments.len(), 2);
   for environment in &usage.environments {
-    assert!(environment.read && environment.write, "{environment:?}");
+    assert!(
+      environment.capabilities.contains(&Capability::SecretRead)
+        && environment
+          .capabilities
+          .contains(&Capability::SecretUpdate),
+      "{environment:?}"
+    );
   }
 
   query::policy::delete_policy(policy.id).await.unwrap();
@@ -797,7 +827,8 @@ pub(crate) async fn node_lookup_suite() {
 /// The reads needing both of a client's accesses resolve its grants
 /// once (one policy query, see `permission::client_access`): the
 /// node content reads interpolating (a mount's every `lookup`,
-/// `getattr` and `open`), Search, GetCounts and ListArchive.
+/// `getattr` and `open`), Search, GetCounts, GetHealth and
+/// ListArchive.
 /// Counted by the resolutions the request's own task makes.
 pub(crate) async fn grant_resolution_suite() {
   use crate::permission::GRANT_RESOLUTIONS;
@@ -826,17 +857,19 @@ pub(crate) async fn grant_resolution_suite() {
     .await
     .unwrap();
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("rgrants"),
     enabled: true,
     groups: Some(vec![String::from("rgrants")]),
-    filesystems: Some(vec![fs.id.clone()]),
-    all_filesystems: false,
-    environments: Some(vec![environment.id.clone()]),
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::FileRead,
+    ]),
+    environments: scope(Some(vec![environment.id.clone()])),
+    filesystems: scope(Some(vec![fs.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -877,6 +910,7 @@ pub(crate) async fn grant_resolution_suite() {
       keyword: String::from("rgrants"),
     }),
     ReadRequest::GetCounts(GetCounts {}),
+    ReadRequest::GetHealth(GetHealth {}),
     ReadRequest::ListArchive(ListArchive {}),
   ];
   for request in requests {
@@ -943,17 +977,16 @@ pub(crate) async fn node_info_suite() {
   .await
   .unwrap();
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("rinfo"),
     enabled: true,
     groups: Some(vec![String::from("rinfo")]),
-    filesystems: Some(vec![fs.id.clone()]),
-    all_filesystems: false,
+    roles: None,
+    capabilities: Some(vec![Capability::FileRead]),
     environments: None,
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    filesystems: scope(Some(vec![fs.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();

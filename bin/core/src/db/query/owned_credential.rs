@@ -31,14 +31,21 @@ impl OwnedCredentialId for SigningKeyId {
   const LABEL: &'static str = "signing key";
 }
 
-/// The owner of the credential with whether they are an admin (a
-/// super admin counts as one), None when no credential matches.
+/// A credential's owner as the rule managing it sees them.
+pub struct Owner {
+  pub id: UserId,
+  /// An admin (an admin counts as one).
+  pub admin: bool,
+  pub groups: Vec<String>,
+}
+
+/// The owner of the credential, None when no credential matches.
 pub async fn find_owner_role<Id: OwnedCredentialId>(
   id: &Id,
-) -> mogh_error::Result<Option<(UserId, bool)>> {
+) -> mogh_error::Result<Option<Owner>> {
   let owner = query_dyn(format!(
-    "SELECT u.id, (u.admin OR u.super_admin) AS admin FROM {} k \
-    JOIN users u ON u.id = k.user_id WHERE k.id = $1",
+    "SELECT u.id, u.admin, u.groups \
+    FROM {} k JOIN users u ON u.id = k.user_id WHERE k.id = $1",
     Id::TABLE
   ))
   .bind(id_uuid(id)?)
@@ -50,23 +57,27 @@ pub async fn find_owner_role<Id: OwnedCredentialId>(
   owner
     .map(|row| {
       let owner: uuid::Uuid = row.try_get("id")?;
-      Ok((UserId::from_u128(owner.as_u128()), row.try_get("admin")?))
+      Ok(Owner {
+        id: UserId::from_u128(owner.as_u128()),
+        admin: row.try_get("admin")?,
+        groups: row.try_get("groups")?,
+      })
     })
     .transpose()
 }
 
 /// [find_owner_role] for many credentials at once (a batch delete):
-/// the owner of each credential which exists and whether they are
-/// an admin, by credential id. One query for the batch.
+/// the owner of each credential which exists, by credential id. One
+/// query for the batch.
 pub async fn find_owner_roles<Id: OwnedCredentialId>(
   ids: &[Id],
-) -> mogh_error::Result<
-  std::collections::HashMap<uuid::Uuid, (UserId, bool)>,
-> {
+) -> mogh_error::Result<std::collections::HashMap<uuid::Uuid, Owner>>
+{
   let ids = ids_uuid(ids)?;
   query_dyn(format!(
-    "SELECT k.id, u.id AS owner, (u.admin OR u.super_admin) AS admin \
-    FROM {} k JOIN users u ON u.id = k.user_id WHERE k.id = ANY($1)",
+    "SELECT k.id, u.id AS owner, u.admin, \
+    u.groups FROM {} k JOIN users u ON u.id = k.user_id \
+    WHERE k.id = ANY($1)",
     Id::TABLE
   ))
   .bind(&ids)
@@ -81,7 +92,11 @@ pub async fn find_owner_roles<Id: OwnedCredentialId>(
     let owner: uuid::Uuid = row.try_get("owner")?;
     Ok((
       id,
-      (UserId::from_u128(owner.as_u128()), row.try_get("admin")?),
+      Owner {
+        id: UserId::from_u128(owner.as_u128()),
+        admin: row.try_get("admin")?,
+        groups: row.try_get("groups")?,
+      },
     ))
   })
   .collect()

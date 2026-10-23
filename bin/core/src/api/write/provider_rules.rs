@@ -133,7 +133,7 @@ pub(super) fn endpoint_moved(
 /// them (`endpoint`, a Barbican or OvhKms provider's
 /// `auth_endpoint`) on a provider holding a credential is refused
 /// (400) unless the same request enters the credential again
-/// (`reentered`): an inline credential, or, from a super admin
+/// (`reentered`): an inline credential, or, from an admin
 /// only, the credential file path(s). The stored credential is
 /// never sent to an endpoint the admin who sets it could not read
 /// it from. A provider holding no credential moves freely.
@@ -154,7 +154,7 @@ pub(super) fn ensure_credential_reentered(
     mogh_error::anyhow::anyhow!(
       "Changing the endpoint needs the credential again in the same \
       request (the stored one is never sent to a new endpoint): send \
-      'credential', or as a super admin the credential file path"
+      'credential', or as an admin the credential file path"
     )
     .status_code(StatusCode::BAD_REQUEST),
   )
@@ -200,8 +200,8 @@ fn ensure_credential_id_reentered(
     mogh_error::anyhow::anyhow!(
       "Changing 'credential_id' (the remote api key, or the auth \
       mode) needs the credential again in the same request (the \
-      stored one belongs to the old key): send 'credential', or as a \
-      super admin the credential file path"
+      stored one belongs to the old key): send 'credential', or as an \
+      admin the credential file path"
     )
     .status_code(StatusCode::BAD_REQUEST),
   )
@@ -256,7 +256,7 @@ struct CicadaIdentityUpdate<'a> {
   pub credential_id: Option<&'a str>,
   /// The request clears `credential_id` (an empty string).
   pub clear_credential_id: bool,
-  /// The request enters the credential again (inline, or a super
+  /// The request enters the credential again (inline, or an
   /// admin's credential file path).
   pub reentered: bool,
   /// The merged credential id the entered credential was parsed
@@ -318,7 +318,7 @@ pub(super) struct CicadaCredentialPlan {
   request_id: Option<String>,
   /// The request clears `credential_id` (an empty string).
   clear_id: bool,
-  /// The request enters the credential again (inline, or a super
+  /// The request enters the credential again (inline, or an
   /// admin's credential file path).
   reentered: bool,
   /// The request's `endpoint` (normalized, None = left out).

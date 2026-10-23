@@ -1,5 +1,5 @@
 //! The code follow-ups of the 0001_init.sql review (its section 6):
-//! host paths are a super admin's, id-or-name lookups prefer the
+//! host paths are an admin's, id-or-name lookups prefer the
 //! id, the new name / field rules, and the locks closing the
 //! races between concurrent writes (each shown with a deterministic
 //! interleaving: one side's transaction held open while the other
@@ -80,13 +80,13 @@ fn forbidden(err: mogh_error::Error, field: &str) {
   assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
   let message = format!("{:#}", err.error);
   assert!(message.contains(field), "{message}");
-  assert!(message.contains("super admin"), "{message}");
+  assert!(message.contains("admin"), "{message}");
 }
 
-/// 6.1: every field naming a path on the Core host is a super
-/// admin's to set or change (403 for a plain admin, before the file
+/// 6.1: every field naming a path on the Core host is an
+/// admin's to set or change (403 for a manager, before the file
 /// is read or the provider probed); leaving it out, re-sending the
-/// stored value or clearing it stays open to admins. A filesystem
+/// stored value or clearing it stays open to managers. A filesystem
 /// provider endpoint that is not https (a local path, file://)
 /// follows the same rule. (Disk key paths: see
 /// `encryption_key_delete_suite`.)
@@ -95,10 +95,8 @@ pub(super) async fn host_path_gate_suite() {
     provider as fp, provider as kp, provider as sp,
   };
 
-  let admin =
-    write_args(user_client("fu-path-admin", true, Vec::new()).await);
-  let super_admin =
-    write_args(super_admin_client("fu-path-super").await);
+  let manager = write_args(manager_client("fu-path-manager").await);
+  let admin = write_args(admin_client("fu-path-admin").await);
 
   // ==== SECRET PROVIDERS ====
   let create_sp = |token_path: &str| CreateProvider {
@@ -128,15 +126,15 @@ pub(super) async fn host_path_gate_suite() {
   };
   forbidden(
     create_sp("/etc/cicada/jwt-secret")
-      .resolve(&admin)
+      .resolve(&manager)
       .await
       .unwrap_err(),
     "token_path",
   );
-  // A super admin gets past the gate: to the probe, which fails on
+  // An admin gets past the gate: to the probe, which fails on
   // the missing file (400), never a 403.
   let err = create_sp("/run/secrets/fu-missing")
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
@@ -195,22 +193,22 @@ pub(super) async fn host_path_gate_suite() {
   };
   forbidden(
     update_sp(Some("/etc/shadow"))
-      .resolve(&admin)
+      .resolve(&manager)
       .await
       .unwrap_err(),
     "token_path",
   );
   // Re-sent unchanged (surrounding whitespace trimmed) or left
-  // out: open to an admin.
+  // out: open to a manager.
   for token_path in [Some(" /run/secrets/fu-sp "), None] {
-    update_sp(token_path).resolve(&admin).await.unwrap();
+    update_sp(token_path).resolve(&manager).await.unwrap();
   }
   // An empty string clears the path, which would leave the provider
   // without a credential: refused past the gate (400, not 403).
-  let err = update_sp(Some("")).resolve(&admin).await.unwrap_err();
+  let err = update_sp(Some("")).resolve(&manager).await.unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
   let updated = update_sp(Some("/run/secrets/fu-sp-2"))
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await
     .unwrap();
   assert_eq!(
@@ -247,21 +245,21 @@ pub(super) async fn host_path_gate_suite() {
     };
   forbidden(
     create_kp(ProviderKind::Vault, Some("/etc/passwd"), None)
-      .resolve(&admin)
+      .resolve(&manager)
       .await
       .unwrap_err(),
     "token_path",
   );
   forbidden(
     create_kp(ProviderKind::OvhKms, None, Some("/etc/fu.pem"))
-      .resolve(&admin)
+      .resolve(&manager)
       .await
       .unwrap_err(),
     "certificate_path",
   );
   let err =
     create_kp(ProviderKind::Vault, Some("/run/fu-missing"), None)
-      .resolve(&super_admin)
+      .resolve(&admin)
       .await
       .unwrap_err();
   assert_ne!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
@@ -319,18 +317,18 @@ pub(super) async fn host_path_gate_suite() {
   };
   forbidden(
     update_kp(Some("/etc/passwd"))
-      .resolve(&admin)
+      .resolve(&manager)
       .await
       .unwrap_err(),
     "token_path",
   );
   update_kp(Some("/run/secrets/fu-kp"))
-    .resolve(&admin)
+    .resolve(&manager)
     .await
     .unwrap();
-  update_kp(None).resolve(&admin).await.unwrap();
+  update_kp(None).resolve(&manager).await.unwrap();
   let updated = update_kp(Some("/run/secrets/fu-kp-2"))
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await
     .unwrap();
   assert_eq!(
@@ -373,7 +371,7 @@ pub(super) async fn host_path_gate_suite() {
       "https://git.fu.invalid",
       Some("/etc/passwd"),
     )
-    .resolve(&admin)
+    .resolve(&manager)
     .await
     .unwrap_err(),
     "token_path",
@@ -386,7 +384,7 @@ pub(super) async fn host_path_gate_suite() {
   ] {
     forbidden(
       create_fp("fu-fp-local", endpoint, None)
-        .resolve(&admin)
+        .resolve(&manager)
         .await
         .unwrap_err(),
       "endpoint",
@@ -394,18 +392,18 @@ pub(super) async fn host_path_gate_suite() {
   }
   // Cleartext http stays a 400 for everyone.
   let err = create_fp("fu-fp-http", "http://git.fu.invalid", None)
-    .resolve(&admin)
+    .resolve(&manager)
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
-  // https without a file is an admin's.
+  // https without a file is a manager's.
   let remote =
     create_fp("fu-fp-remote", "https://git.fu.invalid", None)
-      .resolve(&admin)
+      .resolve(&manager)
       .await
       .unwrap();
   let local = create_fp("fu-fp-local", "file:///srv/fu-repos", None)
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await
     .unwrap();
   let update_fp =
@@ -437,52 +435,52 @@ pub(super) async fn host_path_gate_suite() {
       jwt_path: None,
     };
   // The local endpoint re-sent unchanged (trailing slash trimmed
-  // like the create's), and a move to https: an admin's.
+  // like the create's), and a move to https: a manager's.
   update_fp(&local.id, Some("file:///srv/fu-repos/"), None)
-    .resolve(&admin)
+    .resolve(&manager)
     .await
     .unwrap();
   // Changing it to another local one, or the https one to a local
-  // one: a super admin's.
+  // one: an admin's.
   forbidden(
     update_fp(&local.id, Some("file:///etc"), None)
-      .resolve(&admin)
+      .resolve(&manager)
       .await
       .unwrap_err(),
     "endpoint",
   );
   forbidden(
     update_fp(&remote.id, Some("/srv/fu-repos"), None)
-      .resolve(&admin)
+      .resolve(&manager)
       .await
       .unwrap_err(),
     "endpoint",
   );
   update_fp(&local.id, Some("https://git2.fu.invalid"), None)
-    .resolve(&admin)
+    .resolve(&manager)
     .await
     .unwrap();
   forbidden(
     update_fp(&remote.id, None, Some("/etc/passwd"))
-      .resolve(&admin)
+      .resolve(&manager)
       .await
       .unwrap_err(),
     "token_path",
   );
   update_fp(&remote.id, None, Some("/run/secrets/fu-git"))
-    .resolve(&super_admin)
-    .await
-    .unwrap();
-  update_fp(&remote.id, None, Some("/run/secrets/fu-git"))
     .resolve(&admin)
     .await
     .unwrap();
-  // Dropping the file is an admin's.
+  update_fp(&remote.id, None, Some("/run/secrets/fu-git"))
+    .resolve(&manager)
+    .await
+    .unwrap();
+  // Dropping the file is a manager's.
   let cleared = UpdateProvider {
     clear_credential: Some(true),
     ..update_fp(&remote.id, None, None)
   }
-  .resolve(&admin)
+  .resolve(&manager)
   .await
   .unwrap();
   assert!(cleared.token_path.is_none());
@@ -534,7 +532,6 @@ pub(super) async fn lookup_and_validation_suite() {
     enabled: true,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -547,7 +544,6 @@ pub(super) async fn lookup_and_validation_suite() {
     enabled: true,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -572,17 +568,16 @@ pub(super) async fn lookup_and_validation_suite() {
   );
 
   let policy_body = |name: &str| CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from(name),
     enabled: true,
     groups: None,
-    filesystems: None,
-    all_filesystems: false,
+    roles: None,
+    capabilities: None,
     environments: None,
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    filesystems: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   };
   let policy = query::policy::create_policy(policy_body("fu-policy"))
     .await
@@ -614,38 +609,35 @@ pub(super) async fn lookup_and_validation_suite() {
   // ==== 6.9: duplicate grant ids are stored once ====
   let env = environment("fu-grant-env").await;
   let granted = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
-    environments: Some(vec![env.clone(), env.clone()]),
-    filesystems: Some(vec![fs.id.clone(), fs.id.clone()]),
+    environments: scope(Some(vec![env.clone(), env.clone()])),
+    filesystems: scope(Some(vec![fs.id.clone(), fs.id.clone()])),
     ..policy_body("fu-dup-policy")
   })
   .await
   .unwrap();
-  assert_eq!(granted.environments, std::slice::from_ref(&env));
-  assert_eq!(granted.filesystems, std::slice::from_ref(&fs.id));
+  assert_eq!(granted.environments, std::slice::from_ref(&env.0));
+  assert_eq!(granted.filesystems, std::slice::from_ref(&fs.id.0));
   let updated = query::policy::update_policy(UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
     id: granted.id.clone(),
     name: None,
     enabled: None,
     groups: None,
-    filesystems: Some(vec![
+    roles: None,
+    capabilities: None,
+    environments: scope(Some(vec![env.clone(), env.clone()])),
+    filesystems: scope(Some(vec![
       fs.id.clone(),
       fs.id.clone(),
       fs.id.clone(),
-    ]),
-    all_filesystems: None,
-    environments: Some(vec![env.clone(), env.clone()]),
-    all_environments: None,
-    filesystem_write: None,
-    secret_write: None,
+    ])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
-  assert_eq!(updated.environments, std::slice::from_ref(&env));
-  assert_eq!(updated.filesystems, std::slice::from_ref(&fs.id));
+  assert_eq!(updated.environments, std::slice::from_ref(&env.0));
+  assert_eq!(updated.filesystems, std::slice::from_ref(&fs.id.0));
 
   // ==== 6.9: 'Inherit' on a filesystem ====
   for (checkpointing, interpolation, field) in [
@@ -1465,7 +1457,6 @@ pub(super) async fn lock_races_suite() {
       external_id: String::from(external_id),
       report: ExternalUserReport {
         groups: Some(vec![String::from("fu-oidc-group")]),
-        admin: None,
       },
       stored_provider: true,
     };
@@ -1478,7 +1469,6 @@ pub(super) async fn lock_races_suite() {
       enabled: true,
       groups: Some(vec![String::from("fu-oidc-group")]),
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     }
   };
@@ -1554,7 +1544,6 @@ pub(super) async fn lock_races_suite() {
     true,
     ExternalUserReport {
       groups: Some(vec![String::from("fu-oidc-group")]),
-      admin: Some(true),
     },
   )
   .await
@@ -1569,7 +1558,7 @@ pub(super) async fn lock_races_suite() {
     .unwrap();
 
   // A user signed up through the stored provider, the link having
-  // recorded nothing yet (no groups / admin reported at sign up).
+  // recorded nothing yet (no groups reported at sign up).
   let linked_user = async |provider_id: &str, username: &str| {
     insert_provider(provider_id).await;
     let username = String::from(username);
@@ -1581,7 +1570,6 @@ pub(super) async fn lock_races_suite() {
         enabled: true,
         groups: None,
         admin: None,
-        super_admin: None,
         cidr_whitelist: None,
       },
       Some(ExternalLoginLink {
@@ -1595,7 +1583,6 @@ pub(super) async fn lock_races_suite() {
   };
   let granting_report = || ExternalUserReport {
     groups: Some(vec![String::from("fu-oidc-ops")]),
-    admin: Some(true),
   };
   // A sync mid-flight, as sync_external_user holds it: the stored
   // provider (FOR KEY SHARE), the user and the link locked, the
@@ -1629,13 +1616,12 @@ pub(super) async fn lock_races_suite() {
         true,
       ),
       (
-        "UPDATE users SET groups = '{fu-oidc-ops}', admin = TRUE \
-        WHERE id = $1",
+        "UPDATE users SET groups = '{fu-oidc-ops}' WHERE id = $1",
         false,
       ),
       (
-        "UPDATE external_logins SET groups = '{fu-oidc-ops}', \
-        admin = TRUE WHERE user_id = $1 AND provider_id = $2",
+        "UPDATE external_logins SET groups = '{fu-oidc-ops}' \
+        WHERE user_id = $1 AND provider_id = $2",
         true,
       ),
     ] {
@@ -1652,10 +1638,9 @@ pub(super) async fn lock_races_suite() {
   let assert_revoked = async |user_id: &str| {
     let user = query::user::get_user(user_id).await.unwrap();
     assert!(
-      user.groups.is_empty() && !user.admin,
-      "the grants went with the link: {:?} admin {}",
-      user.groups,
-      user.admin
+      user.groups.is_empty(),
+      "the grants went with the link: {:?}",
+      user.groups
     );
   };
 

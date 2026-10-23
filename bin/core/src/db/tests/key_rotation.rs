@@ -396,17 +396,16 @@ pub(super) async fn key_wide_rotation_suite() {
   // ==== RotateSecretEnvelopeKey: secret write on the environment ====
 
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("kw-policy"),
     enabled: true,
     groups: Some(vec![String::from("kw-group")]),
+    roles: None,
+    capabilities: Some(vec![Capability::SecretRead]),
+    environments: scope(Some(vec![env.id.clone()])),
     filesystems: None,
-    all_filesystems: false,
-    environments: Some(vec![env.id.clone()]),
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -423,18 +422,17 @@ pub(super) async fn key_wide_rotation_suite() {
   }
   assert_eq!(secret_dek(&secret.id).await, before);
   query::policy::update_policy(UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
     groups: None,
-    filesystems: None,
-    all_filesystems: None,
+    roles: Some(vec![String::from("writer")]),
+    capabilities: None,
     environments: None,
-    all_environments: None,
-    filesystem_write: None,
-    secret_write: Some(true),
+    filesystems: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();

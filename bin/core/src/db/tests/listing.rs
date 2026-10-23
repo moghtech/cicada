@@ -161,13 +161,14 @@ pub(super) async fn pagination_suite() {
     .len(),
   );
   assert_eq!(
-    query::encryption_key::count_encryption_keys()
+    query::encryption_key::count_encryption_keys(None)
       .await
       .unwrap() as usize,
     query::encryption_key::list_all_encryption_keys(
       &[],
       Page::ALL,
       Default::default(),
+      None,
       None
     )
     .await
@@ -495,17 +496,16 @@ pub(super) async fn search_suite() {
   .await
   .unwrap();
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("srch-admin-policy"),
     enabled: true,
     groups: None,
-    filesystems: None,
-    all_filesystems: false,
+    roles: None,
+    capabilities: None,
     environments: None,
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    filesystems: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -516,7 +516,6 @@ pub(super) async fn search_suite() {
     enabled: true,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -730,7 +729,6 @@ pub(super) async fn sorting_suite() {
     enabled: true,
     groups: None,
     admin: Some(false),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -747,7 +745,6 @@ pub(super) async fn sorting_suite() {
       enabled,
       groups: None,
       admin: Some(false),
-      super_admin: None,
       cidr_whitelist: None,
     })
     .await
@@ -872,17 +869,16 @@ pub(super) async fn sorting_suite() {
     ("sort-pol-c", true),
   ] {
     query::policy::create_policy(CreatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: false,
-      all_filesystems: false,
-      all_environments: false,
       name: String::from(name),
       enabled,
       groups: None,
-      filesystems: None,
+      roles: None,
+      capabilities: None,
       environments: None,
-      filesystem_write: enabled,
-      secret_write: false,
+      filesystems: None,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
     .await
     .unwrap();
@@ -1019,14 +1015,13 @@ pub(super) async fn sorting_suite() {
       UserSortBy::Username,
       UserSortBy::Enabled,
       UserSortBy::Admin,
-      UserSortBy::SuperAdmin,
       UserSortBy::CreatedAt,
       UserSortBy::UpdatedAt,
     ],
     true,
     |sort, page| {
       Box::pin(async move {
-        query::user::list_all_users(&[], page, sort)
+        query::user::list_all_users(&[], &[], page, sort, None)
           .await
           .unwrap()
           .into_iter()
@@ -1053,9 +1048,11 @@ pub(super) async fn sorting_suite() {
         Box::pin(async move {
           query::device::list_all_devices(
             &[],
+            &[],
             &[connected],
             page,
             sort,
+            None,
           )
           .await
           .unwrap()
@@ -1105,8 +1102,10 @@ pub(super) async fn sorting_suite() {
       Box::pin(async move {
         query::onboarding_key::list_all_onboarding_keys(
           &[],
+          &[],
           page,
           sort,
+          None,
         )
         .await
         .unwrap()
@@ -1132,6 +1131,7 @@ pub(super) async fn sorting_suite() {
           &[],
           page,
           sort,
+          None,
           None,
         )
         .await
@@ -1285,15 +1285,13 @@ pub(super) async fn sorting_suite() {
     &[
       PolicySortBy::Name,
       PolicySortBy::Enabled,
-      PolicySortBy::FilesystemWrite,
-      PolicySortBy::SecretWrite,
       PolicySortBy::CreatedAt,
       PolicySortBy::UpdatedAt,
     ],
     true,
     |sort, page| {
       Box::pin(async move {
-        query::policy::list_all_policies(&[], page, sort)
+        query::policy::list_all_policies(&[], &[], page, sort)
           .await
           .unwrap()
           .into_iter()
@@ -1331,12 +1329,18 @@ pub(super) async fn sorting_suite() {
     true,
     |sort, page| {
       Box::pin(async move {
-        sp::list_all_providers(&[], page, sort, Default::default())
-          .await
-          .unwrap()
-          .into_iter()
-          .map(|r| r.id.0)
-          .collect()
+        sp::list_all_providers(
+          &[],
+          page,
+          sort,
+          Default::default(),
+          None,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id.0)
+        .collect()
       })
     },
   )
@@ -1378,8 +1382,10 @@ pub(super) async fn sorting_suite() {
   let names = |sort: Sort<UserSortBy>| async move {
     query::user::list_all_users(
       &[String::from("sort-tie")],
+      &[],
       Page::ALL,
       sort,
+      None,
     )
     .await
     .unwrap()
@@ -1530,6 +1536,7 @@ pub(super) async fn sorting_suite() {
     Page::ALL,
     Default::default(),
     Default::default(),
+    None,
   )
   .await
   .unwrap();
@@ -1544,6 +1551,7 @@ pub(super) async fn sorting_suite() {
     Page::ALL,
     Default::default(),
     Default::default(),
+    None,
   )
   .await
   .unwrap();
@@ -1558,6 +1566,7 @@ pub(super) async fn sorting_suite() {
     Page::ALL,
     Default::default(),
     Default::default(),
+    None,
   )
   .await
   .unwrap();
@@ -1571,6 +1580,7 @@ pub(super) async fn sorting_suite() {
     &[String::from("sort-key")],
     Page::ALL,
     Default::default(),
+    None,
     None,
   )
   .await
@@ -1679,6 +1689,7 @@ pub(super) async fn sorting_suite() {
     async |terms, limit, page| {
       cicada_client::api::read::ListArchivedEncryptionKeys {
         terms,
+        provider: None,
         limit,
         page,
       }
@@ -1702,9 +1713,11 @@ pub(super) async fn sorting_suite() {
   let connected_sorted = async |desc| {
     query::device::list_all_devices(
       &[],
+      &[],
       &connected,
       Page::ALL,
       Sort::api(DeviceSortBy::Connected, desc),
+      None,
     )
     .await
     .unwrap()
@@ -1723,10 +1736,303 @@ pub(super) async fn sorting_suite() {
   let unconnected = query::device::list_all_devices(
     &[],
     &[],
+    &[],
     Page::ALL,
     Sort::api(DeviceSortBy::Connected, None),
+    None,
   )
   .await
   .unwrap();
   assert_ne!(unconnected.first().unwrap().id.0, connected_device.0);
+}
+
+/// The filters the listings apply in their query: the principals in
+/// any of the `groups`, the policies naming any of them (`*` naming
+/// the policies of every user), the groups of the `names`, and the
+/// archived keys on a `provider`.
+pub(super) async fn group_filters_suite() {
+  use cicada_client::{
+    api::{
+      read::{
+        ListArchivedEncryptionKeys, ListDevices, ListGroups,
+        ListOnboardingKeys, ListPolicies, ListUsers,
+      },
+      write::CreateDevice,
+    },
+    entities::{
+      encryption_key::EncryptionKeyKind, provider::ProviderKind,
+    },
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::db::{
+    query::{encryption_key as ek, provider as kp},
+    sql::{id_uuid, new_id},
+  };
+
+  let admin = read_args(admin_client("gf-admin").await);
+  let groups =
+    |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+  let mut users = Vec::new();
+  for (name, of) in [
+    ("gf-user-a", &["gf-a"][..]),
+    ("gf-user-b", &["gf-b"]),
+    ("gf-user-ac", &["gf-a", "gf-c"]),
+  ] {
+    users.push(user_client(name, false, groups(of)).await);
+  }
+  let mut devices = Vec::new();
+  for (name, of) in
+    [("gf-device-a", &["gf-a"][..]), ("gf-device-b", &["gf-b"])]
+  {
+    devices.push(
+      query::device::create_device(CreateDevice {
+        name: String::from(name),
+        public_keys: vec![test_public_key(name)],
+        enabled: true,
+        groups: groups(of),
+        cidr_whitelist: Vec::new(),
+        key_max_age_secs: 0,
+        delete_after_disconnect_secs: 0,
+      })
+      .await
+      .unwrap(),
+    );
+  }
+  let mut onboarding_keys = Vec::new();
+  for (name, of) in [
+    ("gf-onboarding-a", &["gf-a"][..]),
+    ("gf-onboarding-b", &["gf-b"]),
+  ] {
+    onboarding_keys.push(
+      query::onboarding_key::create_onboarding_key(
+        query::onboarding_key::CreateOnboardingKeyQuery {
+          name: String::from(name),
+          public_key: Some(test_public_key(name)),
+          issuer_id: None,
+          rule_id: None,
+          enabled: true,
+          expires_at: None,
+          groups: Some(groups(of)),
+          cidr_whitelist: Vec::new(),
+          device_key_max_age_secs: 0,
+          device_delete_after_disconnect_secs: 0,
+        },
+      )
+      .await
+      .unwrap(),
+    );
+  }
+  let mut policies = Vec::new();
+  for (name, of) in [
+    ("gf-policy-a", &["gf-a"][..]),
+    ("gf-policy-b", &["gf-b"]),
+    ("gf-policy-all", &["*"]),
+  ] {
+    policies.push(
+      query::policy::create_policy(CreatePolicy {
+        name: String::from(name),
+        enabled: true,
+        groups: Some(groups(of)),
+        roles: None,
+        capabilities: None,
+        environments: None,
+        filesystems: None,
+        encryption_keys: None,
+        providers: Default::default(),
+        managed_groups: Default::default(),
+      })
+      .await
+      .unwrap(),
+    );
+  }
+
+  // The usernames / names of a listing, sorted.
+  fn sorted(mut names: Vec<String>) -> Vec<String> {
+    names.sort();
+    names
+  }
+  let users_in = async |of: &[&str]| {
+    let listed = ListUsers {
+      terms: vec![String::from("gf-user")],
+      groups: groups(of),
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+    sorted(listed.into_iter().map(|user| user.username).collect())
+  };
+  assert_eq!(users_in(&["gf-a"]).await, ["gf-user-a", "gf-user-ac"]);
+  assert_eq!(
+    users_in(&["gf-c", "gf-b"]).await,
+    ["gf-user-ac", "gf-user-b"]
+  );
+  assert!(users_in(&["gf-none"]).await.is_empty());
+  assert_eq!(users_in(&[]).await.len(), 3, "no group filter");
+
+  let devices_in = async |of: &[&str]| {
+    let listed = ListDevices {
+      terms: vec![String::from("gf-device")],
+      groups: groups(of),
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+    sorted(listed.into_iter().map(|device| device.name).collect())
+  };
+  assert_eq!(devices_in(&["gf-b"]).await, ["gf-device-b"]);
+  assert_eq!(devices_in(&[]).await.len(), 2, "no group filter");
+
+  let onboarding_keys_in = async |of: &[&str]| {
+    let listed = ListOnboardingKeys {
+      terms: vec![String::from("gf-onboarding")],
+      groups: groups(of),
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+    sorted(listed.into_iter().map(|key| key.name).collect())
+  };
+  assert_eq!(
+    onboarding_keys_in(&["gf-a"]).await,
+    ["gf-onboarding-a"]
+  );
+
+  // A user's policies: those of its groups, and every user's.
+  let policies_naming = async |of: &[&str]| {
+    let listed = ListPolicies {
+      terms: vec![String::from("gf-policy")],
+      groups: groups(of),
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+    sorted(listed.into_iter().map(|policy| policy.name).collect())
+  };
+  assert_eq!(policies_naming(&["gf-a"]).await, ["gf-policy-a"]);
+  assert_eq!(
+    policies_naming(&["gf-a", "*"]).await,
+    ["gf-policy-a", "gf-policy-all"]
+  );
+
+  let named = ListGroups {
+    terms: Vec::new(),
+    names: groups(&["gf-a", "gf-c", "gf-none"]),
+    limit: Some(0),
+    page: None,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(
+    named
+      .into_iter()
+      .map(|group| group.name)
+      .collect::<Vec<_>>(),
+    ["gf-a", "gf-c"]
+  );
+
+  // The archived keys on one provider.
+  let provider = |name: &'static str| async move {
+    kp::create_provider(kp::CreateProviderQuery {
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
+      id: new_id(),
+      name: String::from(name),
+      kind: ProviderKind::Vault,
+      endpoint: String::from("http://127.0.0.1:8200"),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      // Never read: the listing alone.
+      token_path: Some(String::from("/run/secrets/gf-token")),
+      certificate_path: None,
+      certificate_key_path: None,
+      encryption_key: None,
+      credential: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
+    })
+    .await
+    .unwrap()
+  };
+  let holding = provider("gf-provider-holding").await;
+  let other = provider("gf-provider-other").await;
+  let key = ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+    kind: EncryptionKeyKind::External,
+    path: None,
+    key: Some(String::from("secret/cicada/gf-key")),
+    provider: Some(id_uuid(&holding.id).unwrap()),
+    ..disk_key_query("gf-archived-key")
+  })
+  .await
+  .unwrap();
+  ek::delete_encryption_key(key.id.0.clone()).await.unwrap();
+  let archived_on = async |provider| {
+    ListArchivedEncryptionKeys {
+      terms: vec![String::from("gf-archived")],
+      provider,
+      limit: Some(0),
+      page: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|key| key.name)
+    .collect::<Vec<_>>()
+  };
+  assert_eq!(
+    archived_on(Some(holding.id.clone())).await,
+    ["gf-archived-key"]
+  );
+  assert!(archived_on(Some(other.id.clone())).await.is_empty());
+  assert_eq!(archived_on(None).await, ["gf-archived-key"]);
+
+  // ==== cleanup ====
+
+  // Archived above: the second delete purges it.
+  ek::delete_encryption_key(key.id.0.clone()).await.unwrap();
+  for provider in [&holding, &other] {
+    kp::delete_provider(provider.id.0.clone()).await.unwrap();
+    kp::delete_provider(provider.id.0.clone()).await.unwrap();
+  }
+  for policy in policies {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+  for key in onboarding_keys {
+    query::onboarding_key::delete_onboarding_key(key.id.0)
+      .await
+      .unwrap();
+  }
+  for device in devices {
+    query::device::delete_device(device.id.0).await.unwrap();
+  }
+  for user in users {
+    query::user::delete_user(user.as_user().unwrap().id.clone())
+      .await
+      .unwrap();
+  }
 }

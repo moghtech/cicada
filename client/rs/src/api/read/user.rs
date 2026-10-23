@@ -17,13 +17,14 @@ use crate::{
   request_body(content = ListUsers),
   responses(
     (status = 200, description = "List of users", body = [UserListItem]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs user:read", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_users() {}
 
-/// List users. Admin only.
+/// List users. Needs `user:read`: an admin lists every user, anyone
+/// else the users without admin within its managed groups.
 /// Response: [ListUsersResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -38,6 +39,11 @@ pub struct ListUsers {
   /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
+  /// Only list the users in at least one of these groups. Empty: no
+  /// group filter. At most 100 groups of at most 256 characters
+  /// each: more is a 400.
+  #[serde(default)]
+  pub groups: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.
   /// An explicit `0` disables pagination, returning all items.
   pub limit: Option<u32>,
@@ -67,13 +73,14 @@ pub type ListUsersResponse = Vec<UserListItem>;
   request_body(content = GetUser),
   responses(
     (status = 200, description = "The requested user", body = UserEntity),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs user:read on the user's groups (an admin takes an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn get_user() {}
 
-/// Get a specific user by id or name. Admin only.
+/// Get a specific user by id or name. Needs `user:read` on the
+/// user's groups, and an admin for an admin (403 otherwise).
 /// Response: [GetUserResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

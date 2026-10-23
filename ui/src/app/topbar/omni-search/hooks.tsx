@@ -1,4 +1,6 @@
-import { useRead, useUser } from "@/lib/hooks";
+import { useRead } from "@/lib/hooks";
+import { holds, useMyAccess } from "@/lib/access";
+import { mayOpen } from "@/app/sidebar";
 import { capSearchChars } from "@/lib/search";
 import { ICONS } from "@/lib/icons";
 import { kindLabel } from "@/kinds/provider";
@@ -42,6 +44,9 @@ export function useOmniSearch(): {
   actions: SpotlightActionGroupData[];
   /** A query too short to search: the list hints at the minimum. */
   tooShort: boolean;
+  /** A query the client may not search (no `search:read`): only the
+   * pages match it. */
+  searchDenied: boolean;
 } {
   const navigate = useNavigate();
   const nav = useCallback(
@@ -73,12 +78,16 @@ export function useOmniSearch(): {
   // query the server would not search.
   const [debounced] = useDebouncedValue(search, 200);
   const tooShort = !!search.trim() && !searchable(search);
+  // The search takes `search:read`; the pages match without it.
+  const access = useMyAccess();
+  const canSearch = holds(access, "search:read");
+  const searchDenied = !canSearch && !!search.trim() && !tooShort;
   const { data: found } = useRead(
     "Search",
     {
       keyword: debounced,
     },
-    { enabled: searchable(debounced) },
+    { enabled: canSearch && searchable(debounced) },
   );
   // Not the results of a longer query the debounce still holds.
   const data = tooShort ? undefined : found;
@@ -90,9 +99,11 @@ export function useOmniSearch(): {
     { limit: 0 },
     { enabled: !!data?.nodes?.length },
   ).data;
-  // The access pages (and their search categories) are admin only,
-  // like the sidebar links.
-  const isAdmin = useUser().data?.admin ?? false;
+  // The access pages show as the sidebar links do: each to the
+  // clients holding what its listing takes. Their search categories
+  // come back empty to the others.
+  const page = (requires: Parameters<typeof mayOpen>[1]) =>
+    mayOpen(access, requires);
 
   const _actions = useMemo(() => {
     return [
@@ -129,49 +140,55 @@ export function useOmniSearch(): {
             leftSection: <ICONS.Provider size="1.3rem" />,
             onClick: () => nav("/providers"),
           },
-          isAdmin && {
+          page("admin") && {
             id: "Login",
             label: "Login",
             leftSection: <ICONS.LoginProvider size="1.3rem" />,
             onClick: () => nav("/logins"),
           },
-          isAdmin && {
+          page("user:read") && {
             id: "Users",
             label: "Users",
             leftSection: <ICONS.User size="1.3rem" />,
             onClick: () => nav("/users"),
           },
-          isAdmin && {
+          page({ area: "device" }) && {
             id: "Devices",
             label: "Devices",
             leftSection: <ICONS.Device size="1.3rem" />,
             onClick: () => nav("/devices"),
           },
-          isAdmin && {
+          page({ area: "onboarding_key" }) && {
             id: "Onboarding Keys",
             label: "Onboarding Keys",
             leftSection: <ICONS.OnboardingKey size="1.3rem" />,
             onClick: () => nav("/onboarding-keys"),
           },
-          isAdmin && {
+          page("policy:read") && {
             id: "Policies",
             label: "Policies",
             leftSection: <ICONS.Policy size="1.3rem" />,
             onClick: () => nav("/policies"),
           },
-          isAdmin && {
+          page("role:read") && {
+            id: "Roles",
+            label: "Roles",
+            leftSection: <ICONS.Role size="1.3rem" />,
+            onClick: () => nav("/roles"),
+          },
+          page("log:read") && {
             id: "Logs",
             label: "Logs",
             leftSection: <ICONS.Log size="1.3rem" />,
             onClick: () => nav("/logs"),
           },
-          {
+          page("archive:list") && {
             id: "Archive",
             label: "Archive",
             leftSection: <ICONS.Archive size="1.3rem" />,
             onClick: () => nav("/archive"),
           },
-          isAdmin && {
+          page("admin") && {
             id: "Supporter",
             label: "Supporter",
             leftSection: <ICONS.Supporter size="1.3rem" />,
@@ -285,8 +302,8 @@ export function useOmniSearch(): {
           })) ?? [],
       },
 
-      // The admin only categories: the server returns them empty
-      // for everyone else.
+      // The access categories: the server returns them empty to the
+      // clients without their listing's capability.
       {
         group: "Devices",
         actions:
@@ -331,7 +348,7 @@ export function useOmniSearch(): {
           })) ?? [],
       },
     ];
-  }, [data, filesystems, isAdmin, nav, searchTerms]);
+  }, [data, filesystems, access, nav, searchTerms]);
 
   // LIMIT the action count for performance.
   let count = 0;
@@ -358,5 +375,6 @@ export function useOmniSearch(): {
     setSearch,
     actions,
     tooShort,
+    searchDenied,
   };
 }

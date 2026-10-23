@@ -6,6 +6,7 @@ use cicada_client::api::write::{
 use cicada_client::api::ws::{
   CoreWsFrame, KICK_KEY_REMOVED, WsCommand,
 };
+use cicada_client::entities::capability::Capability;
 use cicada_client::entities::device::DeviceRecord;
 use mogh_auth_server::middleware::check_cidr_whitelist;
 use mogh_error::{
@@ -15,13 +16,17 @@ use mogh_error::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, in_request_order},
+  api::{
+    requirement::device_update,
+    write::{WriteArgs, in_request_order},
+  },
   auth::{
     middleware::Client, normalize_cidr_whitelist,
     normalize_opt_cidr_whitelist,
   },
   db::query,
-  names::{normalize_groups, validate_label},
+  names::{principal_groups, validate_label},
+  permission::{Access, ensure_may_assign_groups},
   ws::registry,
 };
 
@@ -41,10 +46,18 @@ impl Resolve<WriteArgs> for CreateDevice {
     mut self,
     args @ WriteArgs { client, ip, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    // Only allow onboarding keys and admin level users
+    // Only allow onboarding keys (onboarding their device) and the
+    // users holding `device:create`.
     client.not_device()?;
     client.not_recovery_key()?;
-    client.only_admin_users()?;
+    let access = match client {
+      Client::User(_) => {
+        let access = Access::of(client).await?;
+        access.require(Capability::DeviceCreate)?;
+        Some(access)
+      }
+      _ => None,
+    };
     // The device's public keys are credentials: from a session, a
     // recent login (D16; an onboarding key has no login).
     client.can_mint_credentials()?;
@@ -74,10 +87,18 @@ impl Resolve<WriteArgs> for CreateDevice {
         self.cidr_whitelist = key.cidr_whitelist.clone();
       }
     }
-    self.groups = normalize_groups(std::mem::take(&mut self.groups));
+    self.groups = principal_groups(std::mem::take(&mut self.groups))?;
     self.cidr_whitelist = normalize_cidr_whitelist(std::mem::take(
       &mut self.cidr_whitelist,
     ))?;
+    // A user creates the device within its managed groups, granted
+    // nothing the user does not hold (an onboarding key gives its
+    // own groups, which its creator was held to).
+    if let Some(access) = &access {
+      access
+        .ensure_reaches(Capability::DeviceCreate, &self.groups)?;
+      ensure_may_assign_groups(access, &self.groups, false).await?;
+    }
     // No self-lockout: a periphery onboarding with its own
     // whitelist must be inside it, otherwise the device it creates
     // is refused (403) on its very next request and it waits on a
@@ -118,20 +139,74 @@ impl Resolve<WriteArgs> for UpdateDevice {
     mut self,
     args @ WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    // New public keys take `device:credential`, the other fields
+    // `device:update`: the request opens with one (see
+    // device_update) and takes each part it sets.
+    let access = Access::of(client).await?;
+    access.require_any(&device_update(&self))?;
+    let settings = self.name.is_some()
+      || self.enabled.is_some()
+      || self.groups.is_some()
+      || self.cidr_whitelist.is_some()
+      || self.key_max_age_secs.is_some()
+      || self.delete_after_disconnect_secs.is_some();
     // New public keys are credentials (eg. the caller's own key on
     // an existing device): from a session, a recent login (D16).
     if self.public_keys.is_some() {
+      access.require(Capability::DeviceCredential)?;
       client.can_mint_credentials()?;
       args.require_recent_login()?;
     }
     if let Some(name) = self.name.as_deref() {
       self.name = Some(validate_label("device", name)?);
     }
-    self.groups = self.groups.take().map(normalize_groups);
+    self.groups =
+      self.groups.take().map(principal_groups).transpose()?;
     self.cidr_whitelist =
       normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
-    let device = query::device::update_device(self).await?;
+    // The device is within the caller's managed groups, before and
+    // after; the groups it gains grant nothing the caller does not
+    // hold. Checked against the groups read now, which the locked
+    // row must still hold (409 otherwise).
+    let current = query::device::get_device(&self.id.0).await?;
+    let mut needs = Vec::new();
+    if settings || self.public_keys.is_none() {
+      needs.push(Capability::DeviceUpdate);
+    }
+    if self.public_keys.is_some() {
+      needs.push(Capability::DeviceCredential);
+    }
+    if let Some(groups) = &self.groups {
+      access.ensure_reaches(Capability::DeviceUpdate, groups)?;
+    }
+    // New keys hand the caller the device and everything its groups
+    // grant it: then all its groups grant nothing the caller does not
+    // hold (the subset rule, as at create), not just the ones it
+    // gains.
+    let groups = self.groups.as_ref().unwrap_or(&current.groups);
+    let assigned = if self.public_keys.is_some() {
+      groups.clone()
+    } else {
+      groups
+        .iter()
+        .filter(|group| !current.groups.contains(group))
+        .cloned()
+        .collect::<Vec<_>>()
+    };
+    ensure_may_assign_groups(&access, &assigned, false).await?;
+    let regroups = self.groups.is_some();
+    let check = |groups: &[String]| {
+      for capability in &needs {
+        access.ensure_reaches(*capability, groups)?;
+      }
+      if regroups && groups != current.groups.as_slice() {
+        return Err(super::user::groups_changed());
+      }
+      Ok(())
+    };
+    check(&current.groups)?;
+    let device =
+      query::device::update_device_checked(self, check).await?;
     // Any update can affect the session (enabled, groups → policy
     // resolution, the key it was signed with): kick the live
     // connection so the reconnect re-authenticates against the
@@ -156,8 +231,13 @@ impl Resolve<WriteArgs> for DeleteDevice {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
-    let device = query::device::delete_device(self.id.0).await?;
+    let access = Access::of(client).await?;
+    access.require(Capability::DeviceDelete)?;
+    let device =
+      query::device::delete_device_checked(self.id.0, |groups| {
+        access.ensure_reaches(Capability::DeviceDelete, groups)
+      })
+      .await?;
     registry::kick(&device.id.0, "device deleted");
     Ok(device)
   }
@@ -176,9 +256,14 @@ impl Resolve<WriteArgs> for BatchDeleteDevices {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
-    let mut devices =
-      query::device::batch_delete_devices(self.ids.clone()).await?;
+    let access = Access::of(client).await?;
+    access.require(Capability::DeviceDelete)?;
+    // The devices outside the caller's managed groups are left out.
+    let mut devices = query::device::batch_delete_devices(
+      self.ids.clone(),
+      access.ids(Capability::DeviceDelete),
+    )
+    .await?;
     for device in &devices {
       registry::kick(&device.id.0, "device deleted");
     }
@@ -203,10 +288,13 @@ impl Resolve<WriteArgs> for SendDeviceCommand {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::DeviceCommand)?;
     // 404 on an unknown device id, distinct from a known device
     // that just is not connected.
     let device = query::device::get_device(&self.device.0).await?;
+    access
+      .ensure_reaches(Capability::DeviceCommand, &device.groups)?;
     let delivered = match registry::get(&device.id.0) {
       Some(conn) => conn
         .outbound

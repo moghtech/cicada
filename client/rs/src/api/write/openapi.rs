@@ -108,6 +108,12 @@ use crate::api::write;
     write::update_policy,
     write::delete_policy,
     write::batch_delete_policies,
+    // ROLE
+    write::create_role,
+    write::update_role,
+    write::reset_role,
+    write::delete_role,
+    write::batch_delete_roles,
     // API KEY
     write::update_api_key,
     write::batch_delete_api_keys,

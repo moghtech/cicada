@@ -52,7 +52,6 @@ pub(super) async fn login_providers_suite() {
         client_id: String::from("client-id"),
         client_secret: String::from(secret),
         groups_claim: String::from("groups"),
-        admin_groups: vec![String::from("idp-admins")],
         ..Default::default()
       }),
     }
@@ -302,6 +301,50 @@ pub(super) async fn login_providers_suite() {
     lp::update_provider(oidc("unknown", "x")).await.unwrap_err();
   assert_eq!(err.status, mogh_error::StatusCode::NOT_FOUND);
 
+  // A provider makes no admin: admin groups are refused (400) on the
+  // create and the update, before anything is stored.
+  let with_admin_groups = |id: &str| {
+    let mut provider = oidc(id, "s3cret");
+    if let ExternalLoginProviderConfig::Oidc(config) =
+      &mut provider.config
+    {
+      config.admin_groups = vec![String::from("idp-admins")];
+    }
+    provider
+  };
+  for err in [
+    lp::create_provider(with_admin_groups("lpOidcAdminGrp01"))
+      .await
+      .unwrap_err(),
+    lp::update_provider(with_admin_groups("lpOidc0000000001"))
+      .await
+      .unwrap_err(),
+  ] {
+    assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
+    assert!(
+      format!("{:#}", err.error)
+        .contains("a login provider makes no admin"),
+      "{:#}",
+      err.error
+    );
+  }
+  assert!(
+    lp::get_provider(String::from("lpOidcAdminGrp01"))
+      .await
+      .unwrap()
+      .is_none()
+  );
+  let ExternalLoginProviderConfig::Oidc(stored) =
+    lp::get_provider(String::from("lpOidc0000000001"))
+      .await
+      .unwrap()
+      .unwrap()
+      .config
+  else {
+    unreachable!()
+  };
+  assert!(stored.admin_groups.is_empty());
+
   // ==== encryption key integration ====
 
   let used = lpq::list_login_providers_by_encryption_key(&k1.id)
@@ -318,8 +361,8 @@ pub(super) async fn login_providers_suite() {
     .unwrap()
   );
 
-  let admin = user_client("login-prov-admin", true, Vec::new()).await;
-  let super_admin = super_admin_client("login-prov-super").await;
+  let manager = manager_client("login-prov-manager").await;
+  let admin = admin_client("login-prov-admin").await;
   let key_of =
     |id: cicada_client::entities::login_provider::LoginProviderId| async move {
       lpq::get_login_provider(&id.0)
@@ -330,10 +373,10 @@ pub(super) async fn login_providers_suite() {
     };
   let unrotated =
     |id: cicada_client::entities::encryption_key::EncryptionKeyId| {
-      let super_admin = super_admin.clone();
+      let admin = admin.clone();
       async move {
         GetEncryptionKey { id }
-          .resolve(&read_args(super_admin))
+          .resolve(&read_args(admin))
           .await
           .unwrap()
           .unrotated_app_secrets
@@ -401,13 +444,13 @@ pub(super) async fn login_providers_suite() {
   assert_eq!(key_of(created.id.clone()).await, Some(k1.id.0.clone()));
   assert_eq!(unrotated(k1.id.clone()).await, 1);
 
-  // Choosing the app key is the super admin's, even as a re-run
+  // Choosing the app key is the admin's, even as a re-run
   // on the holder, and moves every app secret onto it.
-  let err = set_app(&k2.id, &admin).await.unwrap_err();
+  let err = set_app(&k2.id, &manager).await.unwrap_err();
   assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
-  let err = set_app(&k1.id, &admin).await.unwrap_err();
+  let err = set_app(&k1.id, &manager).await.unwrap_err();
   assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
-  let chosen = set_app(&k2.id, &super_admin).await.unwrap();
+  let chosen = set_app(&k2.id, &admin).await.unwrap();
   assert!(chosen.app);
   assert_eq!(chosen.unrotated_app_secrets, 0);
   assert_eq!(key_of(created.id.clone()).await, Some(k2.id.0.clone()));
@@ -432,10 +475,10 @@ pub(super) async fn login_providers_suite() {
   // A source key that can't load: the move errors with the
   // remainder, keeps the flag, and the app key reports what is
   // left; setting it again once the cause is fixed finishes it.
-  set_app(&k1.id, &super_admin).await.unwrap();
+  set_app(&k1.id, &admin).await.unwrap();
   assert_eq!(totp_key().await, Some(k1.id.0.clone()));
   crate::encryption::encryption_keys().remove(&k1.id.0);
-  let err = set_app(&k2.id, &super_admin).await.unwrap_err();
+  let err = set_app(&k2.id, &admin).await.unwrap_err();
   assert!(
     format!("{:#}", err.error).contains("Moved 0 of 2 app secrets"),
     "{:#}",
@@ -453,7 +496,7 @@ pub(super) async fn login_providers_suite() {
     mogh_encryption::Key::from_bytes(&mut [71; 32]),
     Default::default(),
   );
-  let finished = set_app(&k2.id, &super_admin).await.unwrap();
+  let finished = set_app(&k2.id, &admin).await.unwrap();
   assert_eq!(finished.unrotated_app_secrets, 0);
   assert_eq!(key_of(created.id.clone()).await, Some(k2.id.0.clone()));
   assert_eq!(totp_key().await, Some(k2.id.0.clone()));
@@ -469,7 +512,7 @@ pub(super) async fn login_providers_suite() {
   )
   .await
   .unwrap();
-  let err = set_app(&unloaded.id, &super_admin).await.unwrap_err();
+  let err = set_app(&unloaded.id, &admin).await.unwrap_err();
   assert_eq!(err.status, mogh_error::StatusCode::CONFLICT);
   assert!(
     format!("{:#}", err.error).contains("initialize it first"),
@@ -488,13 +531,13 @@ pub(super) async fn login_providers_suite() {
   RotateLoginProviderEnvelopeKey {
     id: created.id.clone(),
   }
-  .resolve(&write_args(super_admin.clone()))
+  .resolve(&write_args(admin.clone()))
   .await
   .unwrap();
   assert_ne!(credential_key(&created.id).await, before);
   assert_eq!(key_of(created.id.clone()).await, Some(k2.id.0.clone()));
 
-  // The key-wide rotation off the app key is the super admin's; it
+  // The key-wide rotation off the app key is the admin's; it
   // carries the app flag to the target along with the secrets, and
   // only that one: a source holding both flags keeps the default.
   query::encryption_key::update_encryption_key(set_default_key(
@@ -508,14 +551,12 @@ pub(super) async fn login_providers_suite() {
   };
   let err = rotate
     .clone()
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await
     .unwrap_err();
   assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
-  let moved = rotate
-    .resolve(&write_args(super_admin.clone()))
-    .await
-    .unwrap();
+  let moved =
+    rotate.resolve(&write_args(admin.clone())).await.unwrap();
   assert_eq!((moved.login_providers, moved.users), (1, 1));
   let k1_now = query::encryption_key::get_encryption_key(&k1.id.0)
     .await
@@ -549,9 +590,9 @@ pub(super) async fn login_providers_suite() {
 
   // Uninitializing the key a provider's secret rests under drops
   // the provider cache: the provider is unusable at once. k1 is
-  // the app key, so it takes a super admin.
+  // the app key, so it takes an admin.
   UninitializeEncryptionKey { id: k1.id.clone() }
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(
@@ -657,7 +698,7 @@ pub(super) async fn login_providers_suite() {
   );
   lp::invalidate_cache();
   // The TOTP secret left on k2 moves home with the flag.
-  set_app(&k1.id, &super_admin).await.unwrap();
+  set_app(&k1.id, &admin).await.unwrap();
   assert_eq!(totp_key().await, Some(k1.id.0.clone()));
   query::user::update_user_totp(&totp_user.id.0, None, Vec::new())
     .await
@@ -670,7 +711,7 @@ pub(super) async fn login_providers_suite() {
   });
   assert_eq!(stale.unwrap().len(), 2);
 
-  // ==== group / admin mapping ====
+  // ==== group mapping ====
 
   async fn user(id: &str) -> crate::db::records::UserRecord {
     query::user::get_user(id).await.unwrap()
@@ -678,11 +719,8 @@ pub(super) async fn login_providers_suite() {
   fn groups(groups: &[&str]) -> Vec<String> {
     groups.iter().map(|group| group.to_string()).collect()
   }
-  fn sync(
-    groups: Option<Vec<String>>,
-    admin: Option<bool>,
-  ) -> ExternalUserReport {
-    ExternalUserReport { groups, admin }
+  fn sync(groups: Option<Vec<String>>) -> ExternalUserReport {
+    ExternalUserReport { groups }
   }
   let provider_id = String::from("lpOidc0000000001");
 
@@ -695,14 +733,13 @@ pub(super) async fn login_providers_suite() {
       enabled: true,
       groups: Some(groups(&["devs", "ops"])),
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     },
     Some(ExternalLoginLink {
       provider_id: provider_id.clone(),
       kind: ExternalLoginKind::Oidc,
       external_id: String::from("carol-sub"),
-      report: sync(Some(groups(&["devs", "ops"])), Some(false)),
+      report: sync(Some(groups(&["devs", "ops"]))),
       stored_provider: false,
     }),
     false,
@@ -713,7 +750,6 @@ pub(super) async fn login_providers_suite() {
     query::user::get_user_entity(carol.clone()).await.unwrap();
   assert_eq!(entity.external_logins[0].provider_id, provider_id);
   assert_eq!(entity.external_logins[0].groups, ["devs", "ops"]);
-  assert!(!entity.external_logins[0].admin);
 
   // A group granted inside Cicada.
   query::user::update_user(UpdateUser {
@@ -722,7 +758,6 @@ pub(super) async fn login_providers_suite() {
     enabled: None,
     groups: Some(groups(&["devs", "ops", "local"])),
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -735,28 +770,26 @@ pub(super) async fn login_providers_suite() {
     carol.clone(),
     provider_id.clone(),
     true,
-    sync(Some(groups(&["ops", "sec", "sec", "local"])), Some(true)),
+    sync(Some(groups(&["ops", "sec", "sec", "local"]))),
   )
   .await
   .unwrap();
   let synced = user(&carol).await;
   assert_eq!(synced.groups, ["ops", "local", "sec"]);
-  assert!(synced.admin);
-  assert!(!synced.super_admin);
+  // A provider makes no admin.
+  assert!(!synced.admin);
   let updated_at = synced.updated_at;
   let link = &query::user::get_user_entity(carol.clone())
     .await
     .unwrap()
     .external_logins[0];
   assert_eq!(link.groups, ["ops", "sec"]);
-  assert!(link.admin);
 
   // No information leaves everything as it is, and an unchanged
   // report writes nothing (updated_at is user visible).
-  for report in [
-    sync(None, None),
-    sync(Some(groups(&["ops", "sec", "local"])), Some(true)),
-  ] {
+  for report in
+    [sync(None), sync(Some(groups(&["ops", "sec", "local"])))]
+  {
     query::user::sync_external_user(
       carol.clone(),
       provider_id.clone(),
@@ -768,32 +801,29 @@ pub(super) async fn login_providers_suite() {
   }
   let synced = user(&carol).await;
   assert_eq!(synced.groups, ["ops", "local", "sec"]);
-  assert!(synced.admin);
   assert_eq!(synced.updated_at, updated_at);
 
-  // Out of the admin groups: demoted. An empty report takes every
-  // group the link put there, and only those: 'local' stays though
-  // the provider reported (and now dropped) it.
+  // An empty report takes every group the link put there, and only
+  // those: 'local' stays though the provider reported (and now
+  // dropped) it.
   query::user::sync_external_user(
     carol.clone(),
     provider_id.clone(),
     true,
-    sync(Some(Vec::new()), Some(false)),
+    sync(Some(Vec::new())),
   )
   .await
   .unwrap();
   let synced = user(&carol).await;
   assert_eq!(synced.groups, ["local"]);
-  assert!(!synced.admin);
 
-  // A super admin is never demoted by a provider.
+  // Nor does a provider take an admin's flag away.
   query::user::update_user(UpdateUser {
     id: UserId(carol.clone()),
     username: None,
     enabled: None,
     groups: None,
     admin: Some(true),
-    super_admin: Some(true),
     cidr_whitelist: None,
   })
   .await
@@ -802,23 +832,18 @@ pub(super) async fn login_providers_suite() {
     carol.clone(),
     provider_id.clone(),
     true,
-    sync(None, Some(false)),
+    sync(Some(groups(&["local"]))),
   )
   .await
   .unwrap();
   let synced = user(&carol).await;
-  assert!(synced.admin && synced.super_admin);
-  // Managing login providers is for acting super admins only.
+  assert!(synced.admin);
+  // Managing login providers is for acting admins only.
   assert!(crate::auth::AuthUser::from(synced).is_admin());
-  for (enabled, admin, super_admin) in [
-    (false, true, true),
-    (true, false, true),
-    (true, true, false),
-  ] {
+  for (enabled, admin) in [(false, true), (true, false)] {
     let mut user = user(&carol).await;
     user.enabled = enabled;
     user.admin = admin;
-    user.super_admin = super_admin;
     assert!(!crate::auth::AuthUser::from(user).is_admin());
   }
 
@@ -840,7 +865,7 @@ pub(super) async fn login_providers_suite() {
     carol.clone(),
     String::from("oidc"),
     false,
-    sync(Some(groups(&["shared", "static-only"])), None),
+    sync(Some(groups(&["shared", "static-only"]))),
   )
   .await
   .unwrap();
@@ -848,7 +873,7 @@ pub(super) async fn login_providers_suite() {
     carol.clone(),
     provider_id.clone(),
     true,
-    sync(Some(groups(&["shared", "stored-only"])), None),
+    sync(Some(groups(&["shared", "stored-only"]))),
   )
   .await
   .unwrap();
@@ -891,59 +916,6 @@ pub(super) async fn login_providers_suite() {
   .unwrap_err();
   assert_eq!(err.status, mogh_error::StatusCode::NOT_FOUND);
 
-  // The admin flag rests on the link that reported it: gone with
-  // the link, unless another link says the same. (carol is a super
-  // admin, never demoted: dave shows it.)
-  let dave = query::user::sign_up_user(
-    |_| CreateUser {
-      username: String::from("login-prov-dave"),
-      password: None,
-      avatar: None,
-      enabled: true,
-      groups: None,
-      admin: Some(true),
-      super_admin: None,
-      cidr_whitelist: None,
-    },
-    Some(ExternalLoginLink {
-      provider_id: provider_id.clone(),
-      kind: ExternalLoginKind::Oidc,
-      external_id: String::from("dave-sub"),
-      report: sync(None, Some(true)),
-      stored_provider: false,
-    }),
-    false,
-  )
-  .await
-  .unwrap();
-  query::user::link_external_login(
-    UserId(dave.clone()),
-    ExternalLoginLink {
-      provider_id: String::from("oidc"),
-      kind: ExternalLoginKind::Oidc,
-      external_id: String::from("dave-sub"),
-      report: Default::default(),
-      stored_provider: false,
-    },
-  )
-  .await
-  .unwrap();
-  query::user::sync_external_user(
-    dave.clone(),
-    String::from("oidc"),
-    false,
-    sync(None, Some(true)),
-  )
-  .await
-  .unwrap();
-  query::user::unlink_external_login(
-    dave.clone(),
-    String::from("oidc"),
-  )
-  .await
-  .unwrap();
-  assert!(user(&dave).await.admin, "the stored link still says so");
-
   // ==== delete ====
 
   // Deleting the provider deletes its links, and what they mapped.
@@ -951,9 +923,7 @@ pub(super) async fn login_providers_suite() {
     lp::delete_provider(provider_id.clone()).await.unwrap();
   assert_eq!(deleted.id.0, created.id.0);
   assert_eq!(user(&carol).await.groups, ["local"]);
-  // What the provider granted goes with it: dave's admin flag
-  // (carol's stays, she is a super admin).
-  assert!(!user(&dave).await.admin);
+  // An admin stays one: no provider made it.
   assert!(user(&carol).await.admin);
   assert!(
     query::user::get_user_entity(carol.clone())
@@ -1046,7 +1016,6 @@ pub(super) async fn login_providers_suite() {
     enabled: None,
     groups: None,
     admin: Some(false),
-    super_admin: Some(false),
     cidr_whitelist: None,
   })
   .await
@@ -1074,7 +1043,7 @@ pub(super) async fn login_providers_suite() {
 ///   finishes the move once the source loads.
 /// - RotateEncryptionKey off the app key with an app secret that
 ///   cannot move (a corrupt client secret envelope): the flag is on
-///   the target, the remainder counted there, and a super admin's
+///   the target, the remainder counted there, and an admin's
 ///   re-run finishes it.
 ///
 /// Runs on an instance holding no other app secret (the suite
@@ -1097,13 +1066,13 @@ pub(super) async fn app_key_remainder_suite() {
     auth::login_provider as lp, db::query::login_provider as lpq,
   };
 
-  let admin = user_client("app-rem-admin", true, Vec::new()).await;
-  let super_admin = super_admin_client("app-rem-super").await;
+  let manager = manager_client("app-rem-manager").await;
+  let admin = admin_client("app-rem-admin").await;
   let unrotated = |id: EncryptionKeyId| {
-    let super_admin = super_admin.clone();
+    let admin = admin.clone();
     async move {
       GetEncryptionKey { id }
-        .resolve(&read_args(super_admin))
+        .resolve(&read_args(admin))
         .await
         .unwrap()
         .unrotated_app_secrets
@@ -1161,7 +1130,7 @@ pub(super) async fn app_key_remainder_suite() {
     app: true,
     cipher: None,
   }
-  .resolve(&write_args(super_admin.clone()))
+  .resolve(&write_args(admin.clone()))
   .await
   .expect("a failed move only warns: the create answers");
   assert!(
@@ -1182,7 +1151,7 @@ pub(super) async fn app_key_remainder_suite() {
     Default::default(),
   );
   let finished = set_app_key(&created.id, true)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(finished.app);
@@ -1239,7 +1208,7 @@ pub(super) async fn app_key_remainder_suite() {
   };
   let err = rotate
     .clone()
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap_err();
   assert!(
@@ -1267,19 +1236,17 @@ pub(super) async fn app_key_remainder_suite() {
     "not the app key"
   );
 
-  // The cause fixed, the re-run is still a super admin's (the
+  // The cause fixed, the re-run is still an admin's (the
   // source holds a client secret) and finishes the move.
   set_wrapped(wrapped).await;
   let err = rotate
     .clone()
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await
     .unwrap_err();
   assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
-  let moved = rotate
-    .resolve(&write_args(super_admin.clone()))
-    .await
-    .unwrap();
+  let moved =
+    rotate.resolve(&write_args(admin.clone())).await.unwrap();
   assert_eq!((moved.login_providers, moved.users), (1, 0));
   assert_eq!(unrotated(to.id.clone()).await, 0);
   assert!(is_app(to.id.clone()).await);

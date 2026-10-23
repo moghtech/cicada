@@ -5,6 +5,7 @@
 //! Enforced at the api boundary (400) rather than the database,
 //! so the reason reaches the client.
 
+use cicada_client::entities::policy::SCOPE_ALL;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
@@ -107,6 +108,25 @@ pub(crate) fn normalize_groups(groups: Vec<String>) -> Vec<String> {
   )
 }
 
+/// [normalize_groups] for a user, a device or an onboarding key,
+/// refusing the group `*` (400): on a policy it stands for every
+/// user, so no principal is named it.
+pub(crate) fn principal_groups(
+  groups: Vec<String>,
+) -> mogh_error::Result<Vec<String>> {
+  let groups = normalize_groups(groups);
+  if groups.iter().any(|group| group == SCOPE_ALL) {
+    return Err(
+      anyhow!(
+        "'{SCOPE_ALL}' is no group name: on a policy it stands for \
+        every user"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(groups)
+}
+
 /// Validates a node name, returning it trimmed: the single path
 /// component rule filesystems ([validate_filesystem_name]) and
 /// environments ([validate_environment_name]) build on.
@@ -140,6 +160,28 @@ pub(crate) fn validate_name(
     );
   }
   Ok(name.to_string())
+}
+
+/// [validate_name] for a node (a file or a folder), which is never
+/// named `*` either (400): in a policy's path entry
+/// (`<filesystem id>/<path>/*`) a trailing `*` is everything below
+/// the folder, so no node may be one. A filesystem or environment
+/// may still be named `*`.
+pub(crate) fn validate_node_name(
+  name: &str,
+) -> mogh_error::Result<String> {
+  let name = validate_name("node", name)?;
+  if name == "*" {
+    return Err(
+      anyhow!(
+        "Invalid node name: \"*\". In a policy's path entry a \
+        trailing '*' is everything below the folder, so no file or \
+        folder is named it."
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(name)
 }
 
 /// The characters an environment name may not contain, on top of
@@ -588,11 +630,18 @@ mod tests {
     );
     for name in ["", "  ", "\n\t"] {
       assert_eq!(
-        validate_plain_name("provider", name)
-          .unwrap_err()
-          .status,
+        validate_plain_name("provider", name).unwrap_err().status,
         StatusCode::BAD_REQUEST
       );
     }
+  }
+
+  /// A node is never named `*`; a filesystem may be.
+  #[test]
+  fn node_names_refuse_the_wildcard() {
+    let err = validate_node_name("*").unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert_eq!(validate_node_name(" a* ").unwrap(), "a*");
+    assert_eq!(validate_filesystem_name("*").unwrap(), "*");
   }
 }

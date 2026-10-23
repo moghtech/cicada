@@ -4,7 +4,7 @@ import { useParams } from "react-router-dom";
 import LogsSection from "@/components/logs-table";
 import NotFound from "@/components/not-found";
 import { useRead, useSetTitle } from "@/lib/hooks";
-import SuperAdminOnly from "@/pages/access/super-admin-only";
+import AdminOnly from "@/pages/access/admin-only";
 
 /** One trusted issuer (workload identity), managed over the auth
  * api. The page is mogh_ui's; cicada mounts it, gates it like the
@@ -14,9 +14,9 @@ import SuperAdminOnly from "@/pages/access/super-admin-only";
 export default function TrustedIssuer() {
   const { trustedIssuer } = useParams() as { trustedIssuer: string };
   return (
-    <SuperAdminOnly what="trusted issuers">
+    <AdminOnly what="trusted issuers">
       <IssuerPage id={trustedIssuer} />
-    </SuperAdminOnly>
+    </AdminOnly>
   );
 }
 
@@ -25,11 +25,11 @@ export default function TrustedIssuer() {
  * issuer by (`issuer_…`, the log targets link with it), which its
  * record translates. */
 function IssuerPage({ id }: { id: string }) {
-  // Admin only: the page is super admin only, so never requested
-  // for anyone else.
+  // Behind the page's gate: never requested for anyone but an
+  // admin.
   const { data: groups } = useRead("ListGroups", { limit: 0 });
-  // Super admin only, like the page (and ListLoginProviders): the
-  // records carry the issuers' configuration.
+  // Admin only, like the page (and ListLoginProviders): the records
+  // carry the issuers' configuration.
   const { data: records } = useRead("ListTrustedIssuers", {});
   const record = records?.find(
     (record) => record.id === id || record.issuer_id === id,
@@ -45,11 +45,14 @@ function IssuerPage({ id }: { id: string }) {
   // without a record (and lock its logs by name).
   if (!records) return null;
   if (id.startsWith("issuer_") && !record) return <NotFound />;
+  // A rule makes no admin: Core refuses `admin: true` (400), so the
+  // switch is not offered.
   return (
     <TrustedIssuerPage
       id={record?.issuer_id ?? id}
       backTo="/logins"
       groupOptions={groups?.map((group) => group.name) ?? []}
+      ruleAdmin={false}
     >
       <IssuerLogs recordId={record?.id} name={name} />
     </TrustedIssuerPage>

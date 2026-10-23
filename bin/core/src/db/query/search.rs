@@ -1,8 +1,12 @@
 use cicada_client::{
   api::read::SearchResponse,
-  entities::{environment::EnvironmentId, filesystem::FilesystemId},
+  entities::{
+    encryption_key::EncryptionKeyId, environment::EnvironmentId,
+    filesystem::FilesystemId, provider::ProviderId,
+  },
 };
 use mogh_error::anyhow::Context as _;
+use uuid::Uuid;
 
 use crate::db::{
   pool,
@@ -41,6 +45,41 @@ fn searchable_keyword(keyword: &str) -> Option<String> {
   (!terms.is_empty()).then(|| terms.join(" "))
 }
 
+/// What a search shows of each category: the ids the client lists
+/// (None for every row), and for the identity categories the
+/// [Principals] it sees (None for none of them). Applied in SQL,
+/// before the per category limit, so permitted matches are never
+/// crowded out by unpermitted ones.
+#[derive(Debug, Default)]
+pub struct SearchScope {
+  /// The filesystems of the filesystem results: those the client
+  /// lists files in, whole or through a path entry.
+  pub filesystems: Option<Vec<FilesystemId>>,
+  /// The filesystems of the node results, held whole, and the nodes
+  /// a path entry covers elsewhere.
+  pub node_filesystems: Option<Vec<FilesystemId>>,
+  pub nodes: Vec<Uuid>,
+  /// The environments of the environment / secret / secret mapping
+  /// results.
+  pub environments: Option<Vec<EnvironmentId>>,
+  pub encryption_keys: Option<Vec<EncryptionKeyId>>,
+  pub providers: Option<Vec<ProviderId>>,
+  /// Whether policies are searched (`policy:read`).
+  pub policies: bool,
+  pub devices: Option<Principals>,
+  pub onboarding_keys: Option<Principals>,
+  pub users: Option<Principals>,
+}
+
+/// The principals of an identity category a client sees: those
+/// whose groups all fall within `groups` (None for any groups), and
+/// for users the admins only when `admins`.
+#[derive(Debug, Default)]
+pub struct Principals {
+  pub groups: Option<Vec<String>>,
+  pub admins: bool,
+}
+
 /// Top name matches for the keyword per category, matched and
 /// ranked in SQL via pg_trgm (the `*_trgm` indexes): a name matches
 /// when it contains the keyword as a (case insensitive) substring or is
@@ -53,18 +92,11 @@ fn searchable_keyword(keyword: &str) -> Option<String> {
 /// archived environment or the nodes of an archived filesystem
 /// (the parent's archive entry is what restores them).
 ///
-/// `filesystems` narrows filesystem / node results and
-/// `environments` the environment / secret / secret mapping
-/// results for non admin clients (None: no narrowing); applied in
-/// SQL, before the per category limit, so permitted matches are
-/// never crowded out by unpermitted ones. The admin-only
-/// categories (policies, devices, onboarding keys, users) are
-/// searched only when `include_admin`.
-pub async fn search(
+/// `scope` narrows every category to what the client sees (see
+/// [SearchScope]).
+pub async fn search_in(
   keyword: String,
-  filesystems: Option<Vec<FilesystemId>>,
-  environments: Option<Vec<EnvironmentId>>,
-  include_admin: bool,
+  scope: SearchScope,
 ) -> mogh_error::Result<SearchResponse> {
   let Some(keyword) = searchable_keyword(&keyword) else {
     return Ok(SearchResponse {
@@ -83,9 +115,18 @@ pub async fn search(
   };
   let pattern = like_pattern(&keyword);
   let filesystem_ids =
-    filesystems.as_deref().map(ids_uuid).transpose()?;
+    scope.filesystems.as_deref().map(ids_uuid).transpose()?;
+  let node_filesystem_ids = scope
+    .node_filesystems
+    .as_deref()
+    .map(ids_uuid)
+    .transpose()?;
   let environment_ids =
-    environments.as_deref().map(ids_uuid).transpose()?;
+    scope.environments.as_deref().map(ids_uuid).transpose()?;
+  let encryption_key_ids =
+    scope.encryption_keys.as_deref().map(ids_uuid).transpose()?;
+  let provider_ids =
+    scope.providers.as_deref().map(ids_uuid).transpose()?;
 
   // Batches of at most five: one search must not hold every pool
   // connection at once (the pool is small) while requests behind
@@ -94,20 +135,24 @@ pub async fn search(
     query_dyn(format!(
       "SELECT * FROM encryption_keys
          WHERE archived IS NULL
+           AND ($3::uuid[] IS NULL OR id = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
     ))
     .bind(pattern.clone())
     .bind(keyword.clone())
+    .bind(encryption_key_ids)
     .fetch_all(pool()),
     query_dyn(format!(
       "SELECT * FROM providers
          WHERE archived IS NULL
+           AND ($3::uuid[] IS NULL OR id = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
     ))
     .bind(pattern.clone())
     .bind(keyword.clone())
+    .bind(provider_ids)
     .fetch_all(pool()),
     query_dyn(format!(
       "SELECT {} FROM environments
@@ -178,59 +223,93 @@ pub async fn search(
              SELECT 1 FROM filesystems f
              WHERE f.id = nodes.filesystem
                AND f.archived IS NULL)
-           AND ($3::uuid[] IS NULL OR filesystem = ANY($3))
+           AND ($3::uuid[] IS NULL OR filesystem = ANY($3)
+             OR id = ANY($4))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
       ))
       .bind(pattern.clone())
       .bind(keyword.clone())
-      .bind(filesystem_ids.clone())
+      .bind(node_filesystem_ids)
+      .bind(scope.nodes.clone())
       .fetch_all(pool()),
     )
     .context("Failed to query database for search")?;
 
-  // The admin-only categories. Policies carry no `archived`
+  // The governance and identity categories, each searched only
+  // when the client sees any of it. Policies carry no `archived`
   // (deleted outright), nor do devices, onboarding keys or users.
-  let (policies, devices, onboarding_keys, users) = if include_admin {
-    tokio::try_join!(
-      query_dyn(format!(
-        "SELECT {cols} FROM policies
-         WHERE name ILIKE $1 OR name % $2
-         {RANKING}",
-        cols = super::policy::record_cols("policies"),
-      ))
-      .bind(pattern.clone())
-      .bind(keyword.clone())
-      .fetch_all(pool()),
-      query_dyn(format!(
-        "SELECT d.*, {PUBLIC_KEYS_COL} FROM devices d
-         WHERE name ILIKE $1 OR name % $2
-         {RANKING}"
-      ))
-      .bind(pattern.clone())
-      .bind(keyword.clone())
-      .fetch_all(pool()),
-      query_dyn(format!(
-        "SELECT * FROM onboarding_keys
-         WHERE name ILIKE $1 OR name % $2
-         {RANKING}"
-      ))
-      .bind(pattern.clone())
-      .bind(keyword.clone())
-      .fetch_all(pool()),
-      query_dyn(format!(
-        "SELECT * FROM users
-         WHERE username ILIKE $1 OR username % $2
-         {USERNAME_RANKING}"
-      ))
-      .bind(pattern.clone())
-      .bind(keyword.clone())
-      .fetch_all(pool()),
-    )
-    .context("Failed to query database for search")?
-  } else {
-    Default::default()
+  let policies = async {
+    if !scope.policies {
+      return Ok(Vec::new());
+    }
+    query_dyn(format!(
+      "SELECT {cols} FROM policies
+       WHERE name ILIKE $1 OR name % $2
+       {RANKING}",
+      cols = super::policy::record_cols("policies"),
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .fetch_all(pool())
+    .await
   };
+  let devices = async {
+    let Some(seen) = &scope.devices else {
+      return Ok(Vec::new());
+    };
+    query_dyn(format!(
+      "SELECT d.*, {PUBLIC_KEYS_COL} FROM devices d
+       WHERE ($3::text[] IS NULL
+         OR (groups <@ $3 AND cardinality(groups) > 0))
+         AND (name ILIKE $1 OR name % $2)
+       {RANKING}"
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .bind(seen.groups.clone())
+    .fetch_all(pool())
+    .await
+  };
+  let onboarding_keys = async {
+    let Some(seen) = &scope.onboarding_keys else {
+      return Ok(Vec::new());
+    };
+    query_dyn(format!(
+      "SELECT * FROM onboarding_keys
+       WHERE ($3::text[] IS NULL
+         OR (groups <@ $3 AND cardinality(groups) > 0))
+         AND (name ILIKE $1 OR name % $2)
+       {RANKING}"
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .bind(seen.groups.clone())
+    .fetch_all(pool())
+    .await
+  };
+  let users = async {
+    let Some(seen) = &scope.users else {
+      return Ok(Vec::new());
+    };
+    query_dyn(format!(
+      "SELECT * FROM users
+       WHERE ($3::text[] IS NULL
+         OR (groups <@ $3 AND cardinality(groups) > 0))
+         AND ($4 OR NOT admin)
+         AND (username ILIKE $1 OR username % $2)
+       {USERNAME_RANKING}"
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .bind(seen.groups.clone())
+    .bind(seen.admins)
+    .fetch_all(pool())
+    .await
+  };
+  let (policies, devices, onboarding_keys, users) =
+    tokio::try_join!(policies, devices, onboarding_keys, users)
+      .context("Failed to query database for search")?;
 
   Ok(SearchResponse {
     encryption_keys: crate::encryption::encryption_key_entities(
@@ -281,6 +360,41 @@ pub async fn search(
       .map(user_list_item)
       .collect::<mogh_error::Result<Vec<_>>>()?,
   })
+}
+
+/// [search_in] as the tests' fixture: `filesystems` /
+/// `environments` narrow their categories, and the governance and
+/// identity categories show every row with `include_admin`, none
+/// without.
+#[cfg(test)]
+pub async fn search(
+  keyword: String,
+  filesystems: Option<Vec<FilesystemId>>,
+  environments: Option<Vec<EnvironmentId>>,
+  include_admin: bool,
+) -> mogh_error::Result<SearchResponse> {
+  let every = || {
+    include_admin.then_some(Principals {
+      groups: None,
+      admins: true,
+    })
+  };
+  search_in(
+    keyword,
+    SearchScope {
+      node_filesystems: filesystems.clone(),
+      nodes: Vec::new(),
+      filesystems,
+      environments,
+      encryption_keys: None,
+      providers: None,
+      policies: include_admin,
+      devices: every(),
+      onboarding_keys: every(),
+      users: every(),
+    },
+  )
+  .await
 }
 
 /// The shared ranking / limit tail: substring matches first, then

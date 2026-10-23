@@ -8,6 +8,7 @@ import SecretMappingsTable from "./mappings";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  admin: true,
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -25,13 +26,15 @@ vi.mock("cicada_client", async (importOriginal) => {
     CicadaClient: () => ({
       read: mocks.read,
       write: mocks.write,
-      getUser: async () => ({ id: "admin", admin: true }),
+      getUser: async () => ({ id: "admin", admin: mocks.admin }),
     }),
   };
 });
 // The create form and the provider links have their own reads and
 // no part in these tests.
-vi.mock("@/create/secret-mapping", () => ({ default: () => null }));
+vi.mock("@/create/secret-mapping", () => ({
+  default: () => <button>Create Secret Mapping</button>,
+}));
 vi.mock("@/components/resource-link", () => ({
   default: ({ resource }: { resource?: { name: string } }) => (
     <span>{resource?.name}</span>
@@ -69,7 +72,10 @@ function EnvironmentMappings() {
 }
 
 beforeAll(installDomShims);
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  mocks.admin = true;
+});
 
 describe("SecretMappingsTable", () => {
   it("drops the selection when it moves on to another environment", async () => {
@@ -101,5 +107,64 @@ describe("SecretMappingsTable", () => {
       ).toBeDisabled(),
     );
     expect(mocks.write).not.toHaveBeenCalled();
+  });
+});
+
+describe("SecretMappingsTable capabilities", () => {
+  /** A member holding the mapping capabilities on `prod-id` alone,
+   * listing both environments' mappings (the provider page's
+   * table). */
+  function serve(capabilities: string[]) {
+    mocks.admin = false;
+    mocks.read.mockImplementation(async (type) => {
+      switch (type) {
+        case "GetMyAccess":
+          return {
+            admin: false,
+            grants: capabilities.map((capability) => ({
+              capability,
+              all: false,
+              ids: ["prod-id"],
+            })),
+          };
+        case "ListSecretMappings":
+          return MAPPINGS;
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+  }
+  const select = (name: string) =>
+    screen
+      .getByText(name)
+      .closest("tr")!
+      .querySelector("input[type=checkbox]") as HTMLInputElement;
+
+  it("offers the create where the client holds mapping:create", async () => {
+    serve(["mapping:create"]);
+    const { navigate } = renderApp(<EnvironmentMappings />, {
+      path: "/environments/:environment",
+      at: "/environments/prod-id",
+    });
+    expect(
+      await screen.findByRole("button", { name: "Create Secret Mapping" }),
+    ).toBeInTheDocument();
+    await navigate("/environments/app-id");
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Create Secret Mapping" }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("lets select only the mappings the client may delete", async () => {
+    serve(["mapping:delete"]);
+    renderApp(<SecretMappingsTable provider="sp1" />);
+    await screen.findByText("prod-vault");
+    await waitFor(() => expect(select("prod-vault")).toBeEnabled());
+    expect(select("app-vault")).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "Create Secret Mapping" }),
+    ).not.toBeInTheDocument();
   });
 });

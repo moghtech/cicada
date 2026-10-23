@@ -461,9 +461,10 @@ pub(super) async fn uninitialized_key_node_read_suite() {
 /// Refused (400) on other kinds, or written with surrounding
 /// slashes / whitespace, a dot or empty segment, an AppRole mount
 /// outside `auth/`. Unset reads back null; an update leaves a field
-/// it does not send, clears one sent as "". Non-admins read them
-/// redacted. On a key provider keys live on, changing one is a
-/// super admin's, like the endpoint.
+/// it does not send, clears one sent as "". Readers without
+/// `provider:read` get them redacted. On a key provider keys live
+/// on, changing one takes `encryption_key:custody`, like the
+/// endpoint.
 pub(super) async fn vault_settings_suite() {
   use cicada_client::{
     api::read::GetProvider,
@@ -483,9 +484,9 @@ pub(super) async fn vault_settings_suite() {
   ));
   std::fs::write(&token, "test-token").unwrap();
   let token = token.to_string_lossy().to_string();
-  let admin =
-    write_args(user_client("vs-admin", true, Vec::new()).await);
-  let super_admin = write_args(super_admin_client("vs-super").await);
+  let no_custody =
+    write_args(custody_free_client("vs-no-custody").await);
+  let admin = write_args(admin_client("vs-admin").await);
   let reader =
     read_args(user_client("vs-reader", false, Vec::new()).await);
 
@@ -541,7 +542,7 @@ pub(super) async fn vault_settings_suite() {
       ProviderKind::Barbican,
       [Some("admin"), None, None],
     )
-    .resolve(&super_admin)
+    .resolve(&admin)
     .await,
   );
   assert!(
@@ -567,7 +568,7 @@ pub(super) async fn vault_settings_suite() {
     bad_request(
       &format!("{field} {value:?}"),
       secret_provider("vs-malformed", ProviderKind::Vault, settings)
-        .resolve(&super_admin)
+        .resolve(&admin)
         .await,
     );
   }
@@ -575,7 +576,7 @@ pub(super) async fn vault_settings_suite() {
   let message = bad_request(
     "no namespace",
     secret_provider("vs-root", ProviderKind::Vault, [None; 3])
-      .resolve(&super_admin)
+      .resolve(&admin)
       .await,
   );
   assert!(message.contains("verification failed"), "{message}");
@@ -589,7 +590,7 @@ pub(super) async fn vault_settings_suite() {
       Some("auth/team-approle"),
     ],
   )
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   assert_eq!(
@@ -616,7 +617,7 @@ pub(super) async fn vault_settings_suite() {
     path: Some(String::from("app")),
     field: None,
   }
-  .resolve(&admin)
+  .resolve(&no_custody)
   .await
   .unwrap();
   let entries = crate::secret_providers::fetch_mapping_entries(
@@ -625,7 +626,8 @@ pub(super) async fn vault_settings_suite() {
   .await
   .unwrap();
   assert_eq!(entries.keys().collect::<Vec<_>>(), ["A"]);
-  // Non-admins read the connection config redacted.
+  // Readers without `provider:read` get the connection config
+  // redacted.
   let read = GetProvider {
     id: provider.id.clone(),
   }
@@ -670,7 +672,7 @@ pub(super) async fn vault_settings_suite() {
     name: Some(String::from("vs-secret-renamed")),
     ..update(None, None, None)
   }
-  .resolve(&admin)
+  .resolve(&no_custody)
   .await
   .unwrap();
   assert_eq!(
@@ -685,14 +687,16 @@ pub(super) async fn vault_settings_suite() {
       Some("auth/team-approle")
     )
   );
-  let updated =
-    update(None, None, Some("")).resolve(&admin).await.unwrap();
+  let updated = update(None, None, Some(""))
+    .resolve(&no_custody)
+    .await
+    .unwrap();
   assert_eq!(updated.auth_mount, None);
   assert_eq!(updated.kv_mount.as_deref(), Some("teams/a"));
   bad_request(
     "a dot segment on update",
     update(Some("admin/../root"), None, None)
-      .resolve(&admin)
+      .resolve(&no_custody)
       .await,
   );
 
@@ -723,7 +727,7 @@ pub(super) async fn vault_settings_suite() {
     project_id: None,
     jwt_path: None,
   }
-  .resolve(&super_admin)
+  .resolve(&admin)
   .await
   .unwrap();
   assert_eq!(key_provider.auth_mount, None);
@@ -739,7 +743,7 @@ pub(super) async fn vault_settings_suite() {
     kms: false,
     cipher: None,
   }
-  .resolve(&admin)
+  .resolve(&no_custody)
   .await
   .unwrap();
   assert!(vault.get("teams/a/keys/k1").is_some());
@@ -762,8 +766,8 @@ pub(super) async fn vault_settings_suite() {
   .await
   .unwrap();
   assert_eq!(read.kv_mount, None);
-  // A key lives on it: the mounts and namespace are a super
-  // admin's, like the endpoint (they relocate every key).
+  // A key lives on it: the mounts and namespace take custody, like
+  // the endpoint (they relocate every key).
   let move_mount = |kv_mount: &str| UpdateProvider {
     clear_credential: None,
     cache_ttl_secs: None,
@@ -790,14 +794,13 @@ pub(super) async fn vault_settings_suite() {
     jwt_path: None,
   };
   let err = move_mount("teams/b")
-    .resolve(&admin)
+    .resolve(&no_custody)
     .await
-    .expect_err("a plain admin moved the mount keys live under");
+    .expect_err("moved the mount keys live under without custody");
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  let moved =
-    move_mount("teams/b").resolve(&super_admin).await.unwrap();
+  let moved = move_mount("teams/b").resolve(&admin).await.unwrap();
   assert_eq!(moved.kv_mount.as_deref(), Some("teams/b"));
-  move_mount("teams/a").resolve(&super_admin).await.unwrap();
+  move_mount("teams/a").resolve(&admin).await.unwrap();
 
   // Cleanup.
   query::secret_mapping::delete_secret_mapping(mapping.id.0.clone())
@@ -917,13 +920,13 @@ pub(super) async fn nested_path_state_suite() {
 }
 
 /// D16 (C2-2 / C2-8): the writes minting lasting access (an admin
-/// or super admin user, onboarding and recovery keys, devices and
+/// or admin user, onboarding and recovery keys, devices and
 /// device keys) and the ones widening an existing credential's
 /// reach (enabling a user, an api key or a signing key again,
 /// widening a whitelist, granting admin) need, from a SESSION, a
 /// login within `reauthentication_window_seconds`, as the auth
 /// management api asks for its credential changes: a leaked
-/// session jwt does not mint a super admin or an onboarding key
+/// session jwt does not mint an admin or an onboarding key
 /// hours later. The automation credentials (api keys, their
 /// tokens, signing keys) have no login and stay unaffected, and
 /// narrowing stays open to everyone. Over HTTP here: the login
@@ -943,7 +946,6 @@ pub(super) async fn recent_login_http_suite() {
     enabled: true,
     groups: None,
     admin: Some(true),
-    super_admin: Some(true),
     cidr_whitelist: None,
   })
   .await
@@ -1074,7 +1076,7 @@ pub(super) async fn recent_login_suite() {
   }
 
   let now = chrono::Utc::now().timestamp() as u64;
-  let caller = super_admin_client("rl-super").await;
+  let caller = admin_client("rl-admin").await;
   let caller_id = caller.as_user().unwrap().id.clone();
   let session = |at: u64| WriteArgs {
     authenticated_at: Some(at),
@@ -1090,7 +1092,6 @@ pub(super) async fn recent_login_suite() {
     enabled: true,
     groups: None,
     admin,
-    super_admin: None,
     cidr_whitelist: None,
   };
 
@@ -1119,7 +1120,6 @@ pub(super) async fn recent_login_suite() {
     enabled: None,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   };
   // Narrowing, and what grants nothing, from the stale session.
@@ -1177,13 +1177,6 @@ pub(super) async fn recent_login_suite() {
       "admin",
       UpdateUser {
         admin: Some(true),
-        ..update_user()
-      },
-    ),
-    (
-      "super admin",
-      UpdateUser {
-        super_admin: Some(true),
         ..update_user()
       },
     ),

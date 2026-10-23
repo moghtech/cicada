@@ -85,6 +85,7 @@ func TestNamesCoreRefuses(t *testing.T) {
 			map[string]tftypes.Value{"public_keys": tfStringSet(testPublicKey)}},
 		{"cicada_onboarding_key", &onboardingKeyResource{}, "name", []string{"app", "app key"}, controlled("", "app "), nil},
 		{"cicada_policy", &policyResource{}, "name", []string{"readers", "read ers"}, controlled("", " readers"), nil},
+		{"cicada_role", &roleResource{}, "name", []string{"release-manager", "release managers é"}, controlled("", "release "), nil},
 		{"cicada_secret_mapping", &secretMappingResource{}, "name", []string{"vault", "café / prod"}, controlled("", " vault"),
 			map[string]tftypes.Value{"environment": tfString("env_1"), "provider_id": tfString("prov_1")}},
 		{"cicada_encryption_key", &encryptionKeyResource{}, "name", []string{"main", "main key"}, controlled("", "main\n"),

@@ -20,7 +20,7 @@ use crate::{
   request_body(content = CreateEnvironment),
   responses(
     (status = 200, description = "The created environment", body = CreateEnvironmentResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs environment:create, environment:attach on the parent (and secret:read on it while implied group access is on), encryption_key:attach on a chosen key", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -28,7 +28,13 @@ use crate::{
 )]
 pub fn create_environment() {}
 
-/// Create a secret environment. Admin only.
+/// Create a secret environment. Needs `environment:create`, and
+/// `encryption_key:attach` on a chosen key. A parent needs
+/// `environment:attach` on it, and while implied group access is
+/// on `secret:read` on it too (the naming rule): a group named like
+/// the new path reads the environment, which serves its parent's
+/// secrets. A new environment at the root is empty and needs
+/// nothing more.
 /// Response: [CreateEnvironmentResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -77,7 +83,7 @@ pub type CreateEnvironmentResponse = EnvironmentRecord;
   request_body(content = UpdateEnvironment),
   responses(
     (status = 200, description = "The updated environment", body = UpdateEnvironmentResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs environment:update (a new name: environment:rename; a new parent: environment:move and secret:read on every moved environment, and environment:attach and secret:read on the parent; while implied group access is on, secret:read on the renamed subtree), encryption_key:attach on a new key", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -85,7 +91,19 @@ pub type CreateEnvironmentResponse = EnvironmentRecord;
 )]
 pub fn update_environment() {}
 
-/// Update a secret environment. Admin only.
+/// Update a secret environment. Each part needs its capability on
+/// the environment: the description and key `environment:update`, a
+/// new name `environment:rename`, a new parent `environment:move`.
+/// The request needs one of its parts' capabilities (403
+/// otherwise); a name or parent sent unchanged needs nothing more.
+/// A new key needs `encryption_key:attach` on it. A new parent
+/// needs `environment:attach` and `secret:read` on it: the moved
+/// environments' readers start reading what it serves. A move also
+/// needs `secret:read` on the environment and every one below it:
+/// it hands them to the holders of the subtree entries (`<id>/*`)
+/// above the new parent. While implied group access is on, a rename
+/// needs that read too (the naming rule): a group named like a new
+/// path reads that environment.
 /// Response: [UpdateEnvironmentResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -105,10 +123,13 @@ pub struct UpdateEnvironment {
   pub name: Option<String>,
   /// Move the environment under another parent (id or path), or
   /// to the root with an empty string. The subtree moves along,
-  /// and every path in it changes. Refused under the environment
-  /// itself or one of its descendants (400), under an archived
-  /// parent (409), or where the parent's active secrets already
-  /// use the name as a `/` folder (400).
+  /// and every path in it changes. Policies granting the
+  /// environment, or a subtree anchored in it, keep their grants;
+  /// those holding a subtree above its old or new place lose or
+  /// gain it. Refused under the environment itself or one of its
+  /// descendants (400), under an archived parent (409), or where
+  /// the parent's active secrets already use the name as a `/`
+  /// folder (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub parent: Option<EnvironmentId>,
   /// A description for the environment
@@ -139,21 +160,22 @@ pub type UpdateEnvironmentResponse = EnvironmentRecord;
   request_body(content = DeleteEnvironment),
   responses(
     (status = 200, description = "The deleted environment", body = DeleteEnvironmentResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs environment:delete (an archived one: environment:purge)", body = mogh_error::Serror),
     (status = 404, description = "Environment not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_environment() {}
 
-/// Delete a secret environment. Admin only.
-/// Response: [DeleteEnvironmentResponse].
+/// Delete a secret environment. Needs `environment:delete` on an
+/// active one. Response: [DeleteEnvironmentResponse].
 ///
 /// An active environment is moved to the archive, from which it
 /// can be restored ([RestoreEnvironment]) or deleted again. While
 /// archived it stops resolving (interpolation and the Vault API
 /// skip it); its secrets stay put. Deleting an already archived
-/// environment removes it permanently.
+/// environment removes it permanently, which needs
+/// `environment:purge` on it (403 otherwise).
 ///
 /// An environment with active children is not archived (409):
 /// archive the children first (or in the same batch). Likewise a
@@ -187,13 +209,16 @@ pub type DeleteEnvironmentResponse = EnvironmentRecord;
   request_body(content = BatchDeleteEnvironments),
   responses(
     (status = 200, description = "The deleted environments", body = [EnvironmentRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs environment:delete or environment:purge", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_environments() {}
 
-/// Batch delete environments. Admin only.
+/// Batch delete environments. Needs `environment:delete` or
+/// `environment:purge` (403 when neither is held anywhere): active
+/// ids without `environment:delete` are left out, and so are
+/// archived ones without `environment:purge`.
 /// Response: [BatchDeleteEnvironmentsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -220,14 +245,16 @@ pub type BatchDeleteEnvironmentsResponse = Vec<EnvironmentRecord>;
   request_body(content = RestoreEnvironment),
   responses(
     (status = 200, description = "The restored environment", body = RestoreEnvironmentResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs environment:restore, and secret:read on it while implied group access is on", body = mogh_error::Serror),
     (status = 404, description = "Environment not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn restore_environment() {}
 
-/// Restore an archived environment. Admin only.
+/// Restore an archived environment. Needs `environment:restore` on
+/// it, and while implied group access is on `secret:read` on it
+/// (the naming rule): a group named like its path reads it again.
 /// Response: [RestoreEnvironmentResponse].
 ///
 /// If an active sibling took the name in the meantime, the
@@ -259,13 +286,16 @@ pub type RestoreEnvironmentResponse = EnvironmentRecord;
   request_body(content = BatchRestoreEnvironments),
   responses(
     (status = 200, description = "The restored environments", body = [EnvironmentRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs environment:restore, and secret:read on it while implied group access is on", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_restore_environments() {}
 
-/// Batch restore archived environments. Admin only.
+/// Batch restore archived environments. Needs
+/// `environment:restore` (403 when it is held nowhere): the ids
+/// without it are left out, and so are those without `secret:read`
+/// while implied group access is on (see [RestoreEnvironment]).
 /// Response: [BatchRestoreEnvironmentsResponse].
 ///
 /// Restores apply parents first (see [RestoreEnvironment]: a child

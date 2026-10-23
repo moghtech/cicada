@@ -27,13 +27,13 @@ pub struct UserListItem {
   /// environment and the filesystem named like each of them
   /// (implied group access).
   pub groups: Vec<String>,
-  /// User has full API access as an administrator.
+  /// The user is an admin, who holds every capability on
+  /// everything and the powers no capability grants (acting on
+  /// other admins and the admin flag, the login providers and
+  /// trusted issuers, paths on the Core host, the app key, the kms
+  /// flag, the supporter key). Users cannot change their own flag.
+  /// The first user to sign up is one.
   pub admin: bool,
-  /// User can grant and revoke other users' `admin` and
-  /// `super_admin` flags, and is the only kind of user who can
-  /// edit or delete a super admin. Users cannot change their own
-  /// flags. The first user to sign up is one.
-  pub super_admin: bool,
   /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
   /// from which this user's logins and api calls are accepted.
   /// Empty means all ips allowed.
@@ -88,13 +88,13 @@ pub struct UserEntity {
   /// environment and the filesystem named like each of them
   /// (implied group access).
   pub groups: Vec<String>,
-  /// User has full API access as an administrator.
+  /// The user is an admin, who holds every capability on
+  /// everything and the powers no capability grants (acting on
+  /// other admins and the admin flag, the login providers and
+  /// trusted issuers, paths on the Core host, the app key, the kms
+  /// flag, the supporter key). Users cannot change their own flag.
+  /// The first user to sign up is one.
   pub admin: bool,
-  /// User can grant and revoke other users' `admin` and
-  /// `super_admin` flags, and is the only kind of user who can
-  /// edit or delete a super admin. Users cannot change their own
-  /// flags. The first user to sign up is one.
-  pub super_admin: bool,
   // ===========
   // = NETWORK =
   // ===========
@@ -123,16 +123,17 @@ pub struct UserEntity {
 /// `POST /auth/token`, and act as this user.
 ///
 /// There is one such user per rule, created on the rule's first
-/// use and deleted with the rule. Its `groups`, `admin` flag and
-/// `enabled` state are the rule's, applied whenever the rule is
+/// use and deleted with the rule. Its `groups` and `enabled` state
+/// are the rule's, applied whenever the rule is
 /// saved (and at Core startup for the Core config's issuers), and
 /// cannot be edited on the user. Disabling the rule, or its whole
 /// issuer, disables the user: the tokens it was issued are refused
 /// on their next request, and it gets no new ones. Enabled again,
 /// the same user works again. It holds no login credential of its
 /// own (no password, 2FA, api keys or linked logins), and is never
-/// a super admin. Its `cidr_whitelist` (the admin's) restricts
-/// where its workloads may come from.
+/// an admin: a rule grants access through its groups and the
+/// policies naming them. Its `cidr_whitelist` (set under
+/// `user:update`) restricts where its workloads may come from.
 ///
 /// Narrowing a rule's `claims` only stops new exchanges: Cicada
 /// tokens carry no claims, so those issued to workloads the rule no
@@ -174,8 +175,6 @@ pub enum UserSortBy {
   Enabled,
   /// Sort by admin, admins first.
   Admin,
-  /// Sort by super admin, super admins first.
-  SuperAdmin,
   /// Sort by creation time, newest first.
   CreatedAt,
   /// Sort by last update time, most recent first.

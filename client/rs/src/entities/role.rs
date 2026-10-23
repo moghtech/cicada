@@ -1,0 +1,494 @@
+use std::{collections::BTreeSet, sync::LazyLock};
+
+use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
+
+use crate::entities::{
+  Iso8601Timestamp,
+  capability::Capability::{self, *},
+  policy::PolicyId,
+};
+
+#[typeshare(serialized_as = "string")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RoleId(pub String);
+
+crate::resource_id!(RoleId, "role");
+
+/// A role: a named set of capabilities policies grant on their
+/// scopes. A built-in role ([BUILTIN_ROLES]) is granted by its name
+/// and kept at its definition while `auto_update` holds; a custom
+/// role is granted by its id.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RoleEntity {
+  /// The unique role id.
+  pub id: RoleId,
+  /// The role's name, unique among roles. A built-in role's is
+  /// reserved: no custom role takes it.
+  pub name: String,
+  /// What the role is for.
+  pub description: String,
+  /// Whether the role is built into Cicada. Policies grant a
+  /// built-in role by its name, a custom one by its id.
+  pub builtin: bool,
+  /// For a built-in role: whether Core keeps it at its built-in
+  /// definition, resetting it at startup. Editing the role turns
+  /// this off (the role then shows as modified), and ResetRole
+  /// turns it on again. Always false on a custom role.
+  pub auto_update: bool,
+  /// For a built-in role kept at its definition: the built-in roles
+  /// whose capabilities it holds as well. Empty otherwise.
+  pub includes: Vec<String>,
+  /// Every capability the role holds, in catalog order.
+  pub capabilities: Vec<Capability>,
+  /// The policies granting the role.
+  pub policies: Vec<PolicyId>,
+  /// Created at as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub created_at: Iso8601Timestamp,
+  /// Updated at as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub updated_at: Iso8601Timestamp,
+}
+
+/// A role built into Cicada: a named set of capabilities a policy
+/// grants by name. Roles are unioned with the policy's explicit
+/// capabilities, and apply to the policy's scopes. See
+/// [BUILTIN_ROLES].
+#[derive(Debug)]
+pub struct BuiltinRole {
+  /// The name policies grant the role by.
+  pub name: &'static str,
+  /// What the role is for.
+  pub description: &'static str,
+  /// The roles whose capabilities this one holds as well, by name.
+  pub includes: &'static [&'static str],
+  /// The capabilities this role adds to its includes.
+  pub capabilities: &'static [Capability],
+}
+
+/// Every built-in role, the one table they are defined in. Core
+/// keeps a row for each (its `roles` table, which policies are
+/// evaluated from), reset to this definition at startup unless the
+/// row was edited. Nothing else spells a role's capabilities. A
+/// role builds on others through `includes`, which
+/// [BuiltinRole::flattened] resolves.
+pub const BUILTIN_ROLES: &[BuiltinRole] = &[
+  BuiltinRole {
+    name: "base",
+    description: "What every user needs to find their way: the \
+      names of providers, encryption keys and users, search, the \
+      dashboard counts and health, and the archive overview, each \
+      within what the other capabilities show.",
+    includes: &[],
+    capabilities: &[
+      ProviderList,
+      EncryptionKeyList,
+      UserList,
+      SearchRead,
+      CountRead,
+      HealthRead,
+      ArchiveList,
+    ],
+  },
+  BuiltinRole {
+    name: "reader",
+    description: "Read secret values and file contents.",
+    includes: &[],
+    capabilities: &[SecretRead, FileRead],
+  },
+  BuiltinRole {
+    name: "editor",
+    description: "Read and update existing secrets and files.",
+    includes: &["reader"],
+    capabilities: &[SecretUpdate, FileUpdate],
+  },
+  BuiltinRole {
+    name: "writer",
+    description: "Read, create, update, rename, move, archive and \
+      restore secrets and files.",
+    includes: &["editor"],
+    capabilities: &[
+      SecretCreate,
+      SecretRename,
+      SecretMove,
+      SecretDelete,
+      SecretRestore,
+      FileCreate,
+      FileRename,
+      FileMove,
+      FileDelete,
+      FileRestore,
+    ],
+  },
+  BuiltinRole {
+    name: "maintainer",
+    description: "Everything a writer does, plus managing the \
+      environments, filesystems, secret mappings and checkpoints. \
+      Nothing is purged.",
+    includes: &["writer"],
+    capabilities: &[
+      EnvironmentCreate,
+      EnvironmentUpdate,
+      EnvironmentRename,
+      EnvironmentMove,
+      EnvironmentAttach,
+      EnvironmentDelete,
+      EnvironmentRestore,
+      FilesystemCreate,
+      FilesystemUpdate,
+      FilesystemRename,
+      FilesystemSource,
+      FilesystemDelete,
+      FilesystemRestore,
+      MappingCreate,
+      MappingUpdate,
+      MappingMove,
+      MappingDelete,
+      CheckpointUpdate,
+      CheckpointDelete,
+    ],
+  },
+  BuiltinRole {
+    name: "key-operator",
+    description: "Load encryption keys.",
+    includes: &[],
+    capabilities: &[EncryptionKeyInitialize],
+  },
+  BuiltinRole {
+    name: "key-admin",
+    description: "Manage encryption keys, except purging them, \
+      taking custody of them and using them through WrapKey / \
+      UnwrapKey.",
+    includes: &["key-operator"],
+    capabilities: &[
+      EncryptionKeyRead,
+      EncryptionKeyCreate,
+      EncryptionKeyUpdate,
+      EncryptionKeyRename,
+      EncryptionKeyUninitialize,
+      EncryptionKeyRotate,
+      EncryptionKeyAttach,
+      EncryptionKeyDelete,
+      EncryptionKeyRestore,
+    ],
+  },
+  BuiltinRole {
+    name: "provider-admin",
+    description: "Manage providers, except purging them.",
+    includes: &[],
+    capabilities: &[
+      ProviderRead,
+      ProviderCreate,
+      ProviderUpdate,
+      ProviderConnect,
+      ProviderAttach,
+      ProviderDelete,
+      ProviderRestore,
+    ],
+  },
+  BuiltinRole {
+    name: "kms-user",
+    description: "Use encryption keys through WrapKey / UnwrapKey.",
+    includes: &[],
+    capabilities: &[EncryptionKeyWrap],
+  },
+  BuiltinRole {
+    name: "device-manager",
+    description: "Manage devices and onboarding keys.",
+    includes: &[],
+    capabilities: &[
+      DeviceRead,
+      DeviceCreate,
+      DeviceUpdate,
+      DeviceCredential,
+      DeviceCommand,
+      DeviceDelete,
+      OnboardingKeyRead,
+      OnboardingKeyCreate,
+      OnboardingKeyUpdate,
+      OnboardingKeyDelete,
+    ],
+  },
+  BuiltinRole {
+    name: "user-manager",
+    description: "Manage the users without admin.",
+    includes: &[],
+    capabilities: &[
+      UserRead,
+      UserCreate,
+      UserUpdate,
+      UserSession,
+      UserCredential,
+      UserDelete,
+    ],
+  },
+  BuiltinRole {
+    name: "auditor",
+    description: "Read the audit log and the metadata of every \
+      entity, never secret values or file contents.",
+    includes: &[],
+    capabilities: &[
+      LogRead,
+      SearchRead,
+      CountRead,
+      HealthRead,
+      ArchiveList,
+      SecretList,
+      FileList,
+      MappingList,
+      EnvironmentList,
+      FilesystemList,
+      EncryptionKeyRead,
+      ProviderRead,
+      DeviceRead,
+      OnboardingKeyRead,
+      UserRead,
+      PolicyRead,
+      RoleRead,
+    ],
+  },
+  BuiltinRole {
+    name: "manager",
+    description: "Every capability, purging and key custody \
+      included.",
+    includes: &[
+      "maintainer",
+      "key-admin",
+      "provider-admin",
+      "kms-user",
+      "device-manager",
+      "user-manager",
+      "auditor",
+    ],
+    capabilities: &[
+      EncryptionKeyCustody,
+      SecretPurge,
+      FilePurge,
+      EnvironmentPurge,
+      FilesystemPurge,
+      EncryptionKeyPurge,
+      ProviderPurge,
+      PolicyCreate,
+      PolicyUpdate,
+      PolicyDelete,
+      RoleCreate,
+      RoleUpdate,
+      RoleDelete,
+    ],
+  },
+];
+
+/// The built-in role of the name.
+pub fn builtin_role(name: &str) -> Option<&'static BuiltinRole> {
+  BUILTIN_ROLES.iter().find(|role| role.name == name)
+}
+
+/// Each [BUILTIN_ROLES] entry's flattened capabilities, index
+/// aligned with the table.
+static FLATTENED: LazyLock<Vec<Vec<Capability>>> =
+  LazyLock::new(|| {
+    BUILTIN_ROLES
+      .iter()
+      .map(|role| {
+        let mut capabilities = BTreeSet::new();
+        flatten_into(role, &mut Vec::new(), &mut capabilities);
+        capabilities.into_iter().collect()
+      })
+      .collect()
+  });
+
+/// Adds `role`'s capabilities and its includes' to `capabilities`.
+/// `path` holds the roles being flattened, so a cycle stops instead
+/// of recursing forever (the table's tests refuse one). An unknown
+/// include adds nothing (refused there too).
+fn flatten_into(
+  role: &'static BuiltinRole,
+  path: &mut Vec<&'static str>,
+  capabilities: &mut BTreeSet<Capability>,
+) {
+  if path.contains(&role.name) {
+    return;
+  }
+  path.push(role.name);
+  capabilities.extend(role.capabilities);
+  for include in
+    role.includes.iter().filter_map(|name| builtin_role(name))
+  {
+    flatten_into(include, path, capabilities);
+  }
+  path.pop();
+}
+
+impl BuiltinRole {
+  /// Every capability the role holds, its includes' included,
+  /// deduped and in catalog order.
+  pub fn flattened(&self) -> &'static [Capability] {
+    BUILTIN_ROLES
+      .iter()
+      .position(|role| role.name == self.name)
+      .map_or(&[], |index| &FLATTENED[index])
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::HashSet;
+
+  use strum::IntoEnumIterator as _;
+
+  use super::*;
+
+  /// The admin-only powers' areas. A capability in one of them would let
+  /// a policy grant an admin-only power, so the catalog never has one.
+  const ROOT_AREAS: &[&str] = &[
+    "admin",
+    "login_provider",
+    "trusted_issuer",
+    "supporter_key",
+    "app_key",
+    "host_path",
+    "kms_flag",
+    "custody",
+  ];
+
+  fn role(name: &str) -> &'static BuiltinRole {
+    builtin_role(name).unwrap_or_else(|| panic!("no role {name}"))
+  }
+
+  /// The names are unique and in kebab case, and each role says
+  /// what it is for.
+  #[test]
+  fn names_are_unique() {
+    let mut names = HashSet::new();
+    for role in BUILTIN_ROLES {
+      assert!(names.insert(role.name), "{} twice", role.name);
+      assert!(
+        !role.name.is_empty()
+          && role
+            .name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c == '-'),
+        "{}",
+        role.name
+      );
+      assert!(!role.description.is_empty(), "{}", role.name);
+    }
+  }
+
+  /// Every include names a role, and no role includes itself
+  /// through any chain.
+  #[test]
+  fn includes_exist_without_cycles() {
+    fn visit(role: &BuiltinRole, path: &mut Vec<&'static str>) {
+      for include in role.includes {
+        assert!(
+          !path.contains(include),
+          "cycle: {} -> {include}",
+          path.join(" -> ")
+        );
+        let included = builtin_role(include).unwrap_or_else(|| {
+          panic!("{} includes unknown role {include}", role.name)
+        });
+        path.push(included.name);
+        visit(included, path);
+        path.pop();
+      }
+    }
+    for role in BUILTIN_ROLES {
+      visit(role, &mut vec![role.name]);
+    }
+  }
+
+  /// A role lists neither a capability twice nor one its includes
+  /// already hold: the table stays minimal.
+  #[test]
+  fn no_redundant_capabilities() {
+    for role in BUILTIN_ROLES {
+      let mut own = HashSet::new();
+      for capability in role.capabilities {
+        assert!(own.insert(capability), "{} {capability}", role.name);
+      }
+      for include in role.includes {
+        for capability in builtin_role(include).unwrap().flattened() {
+          assert!(
+            !own.contains(capability),
+            "{} lists {capability}, which {include} holds",
+            role.name
+          );
+        }
+      }
+    }
+  }
+
+  /// Flattening unions the includes, transitively.
+  #[test]
+  fn flattening() {
+    assert_eq!(
+      role("reader").flattened(),
+      [Capability::SecretRead, Capability::FileRead]
+    );
+    let writer = role("writer").flattened();
+    for capability in role("editor").flattened() {
+      assert!(writer.contains(capability), "{capability}");
+    }
+    assert!(writer.contains(&Capability::SecretRead));
+    assert!(writer.contains(&Capability::FileMove));
+    let maintainer = role("maintainer").flattened();
+    assert!(maintainer.contains(&Capability::SecretRead));
+    assert!(maintainer.contains(&Capability::FilesystemSource));
+  }
+
+  /// `manager` holds every capability, purge included, counting
+  /// the lists its capabilities imply.
+  #[test]
+  fn manager_holds_everything() {
+    let manager = role("manager").flattened();
+    let held = manager
+      .iter()
+      .flat_map(|capability| capability.implied_lists())
+      .chain(manager.iter().copied())
+      .collect::<HashSet<_>>();
+    for capability in Capability::iter() {
+      assert!(held.contains(&capability), "{capability}");
+    }
+  }
+
+  /// `reader` and `base` hold reads and lists alone, and no role
+  /// but `manager` purges or takes custody of keys.
+  #[test]
+  fn reader_writes_nothing() {
+    for name in ["reader", "base"] {
+      for capability in role(name).flattened() {
+        assert!(
+          ["read", "list"].contains(&capability.verb()),
+          "{name}: {capability}"
+        );
+      }
+    }
+    for role in BUILTIN_ROLES.iter().filter(|r| r.name != "manager") {
+      for capability in role.flattened() {
+        assert!(
+          !["purge", "custody"].contains(&capability.verb()),
+          "{}: {capability}",
+          role.name
+        );
+      }
+    }
+  }
+
+  /// No role holds an admin-only power: the catalog has no capability in a
+  /// admin-only area, and roles hold catalog capabilities alone.
+  #[test]
+  fn no_admin_only_powers() {
+    for capability in Capability::iter() {
+      assert!(
+        !ROOT_AREAS.contains(&capability.area()),
+        "{capability} would grant an admin-only power"
+      );
+    }
+  }
+}

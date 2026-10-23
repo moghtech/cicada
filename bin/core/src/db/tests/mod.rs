@@ -19,11 +19,13 @@ use cicada_client::{
   },
   entities::{
     EncryptedData,
+    capability::Capability,
     checkpoint::{CheckpointId, CheckpointTarget},
     environment::EnvironmentId,
     external_login::ExternalLoginKind,
     node::{NodeId, NodeKind},
-    typeid::ResourceId as _,
+    policy::SCOPE_ALL,
+    typeid::ResourceId,
     user::UserId,
   },
 };
@@ -34,12 +36,90 @@ use crate::db::{
   sql::{Page, Sort},
 };
 
+/// A policy scope (`CreatePolicy::environments` and the like) of
+/// typed ids.
+pub(crate) fn scope<Id: ResourceId>(
+  ids: Option<Vec<Id>>,
+) -> Option<Vec<String>> {
+  ids.map(|ids| {
+    ids.into_iter().map(|id| id.id_str().to_string()).collect()
+  })
+}
+
+/// The permission suites' check of a filesystem: `file:read`, or
+/// with `write` `file:update`.
+pub(crate) async fn ensure_client_filesystem_permission(
+  client: &crate::auth::middleware::Client,
+  filesystem: cicada_client::entities::filesystem::FilesystemId,
+  write: bool,
+) -> mogh_error::Result<()> {
+  let capability = if write {
+    Capability::FileUpdate
+  } else {
+    Capability::FileRead
+  };
+  crate::permission::ensure_permission(
+    client,
+    capability,
+    &filesystem,
+  )
+  .await
+}
+
+/// The permission suites' check of an environment: `secret:read`,
+/// or with `write` `secret:update`.
+pub(crate) async fn ensure_client_secret_permission(
+  client: &crate::auth::middleware::Client,
+  environment: &EnvironmentId,
+  write: bool,
+) -> mogh_error::Result<()> {
+  let capability = if write {
+    Capability::SecretUpdate
+  } else {
+    Capability::SecretRead
+  };
+  crate::permission::ensure_permission(
+    client,
+    capability,
+    environment,
+  )
+  .await
+}
+
+/// The secret writes short of the purge (what `writer` holds on
+/// secrets).
+pub(crate) const SECRET_WRITES: &[Capability] = &[
+  Capability::SecretCreate,
+  Capability::SecretUpdate,
+  Capability::SecretRename,
+  Capability::SecretMove,
+  Capability::SecretDelete,
+  Capability::SecretRestore,
+];
+
+/// The file writes short of the purge (what `writer` holds on
+/// files).
+pub(crate) const FILE_WRITES: &[Capability] = &[
+  Capability::FileCreate,
+  Capability::FileUpdate,
+  Capability::FileRename,
+  Capability::FileMove,
+  Capability::FileDelete,
+  Capability::FileRestore,
+];
+
+/// The policy scope of everything of a kind: `["*"]`.
+pub(crate) fn scope_all() -> Option<Vec<String>> {
+  Some(vec![String::from(SCOPE_ALL)])
+}
+
 /// The request ip the auth suites present when the whitelist is
 /// not under test (every whitelist here is either empty or names
 /// this ip).
 pub(crate) const TEST_IP: std::net::IpAddr =
   std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 2, 3));
 
+mod access_inspection;
 mod admin_gates;
 mod archive;
 mod auth;
@@ -52,6 +132,7 @@ mod cipher_conversion;
 mod content_reads;
 mod core_id;
 mod decisions;
+mod delegation;
 mod devices;
 mod encryption;
 mod encryption_keys;
@@ -62,6 +143,7 @@ mod first_key;
 mod folder_sync;
 mod followups;
 mod guards;
+mod health;
 mod init_admin;
 mod key_archive_races;
 mod key_providers;
@@ -73,6 +155,7 @@ mod login_providers;
 mod logs;
 mod nodes;
 mod onboarding_tokens;
+mod paths;
 mod policies;
 mod provider_credentials;
 mod provider_identity;
@@ -80,12 +163,14 @@ mod provider_kinds;
 mod read_gates;
 mod recovery_keys;
 mod rewrap_races;
+mod roles;
 mod rotation_sync;
 mod runner;
 mod schema_checks;
 mod secret_mappings;
 mod secret_providers;
 mod signing_keys;
+mod subtrees;
 mod supporter;
 mod tokens;
 mod users;
@@ -94,6 +179,7 @@ mod workload_identity;
 mod write_api;
 mod ws;
 
+use access_inspection::*;
 use admin_gates::*;
 use archive::*;
 use auth::*;
@@ -105,6 +191,7 @@ use cipher_conversion::*;
 use content_reads::*;
 use core_id::*;
 use decisions::*;
+use delegation::*;
 use devices::*;
 use encryption::*;
 use encryption_keys::*;
@@ -117,6 +204,7 @@ use followups::*;
 // For the Vault suites, which live in `api::vault`.
 pub(crate) use followups::assert_blocked;
 use guards::*;
+use health::*;
 use init_admin::*;
 use key_archive_races::*;
 use key_providers::*;
@@ -128,6 +216,7 @@ use login_providers::*;
 use logs::*;
 use nodes::*;
 use onboarding_tokens::*;
+use paths::*;
 use policies::*;
 use provider_credentials::*;
 use provider_identity::*;
@@ -135,11 +224,13 @@ use provider_kinds::*;
 use read_gates::*;
 use recovery_keys::*;
 use rewrap_races::*;
+use roles::*;
 use rotation_sync::*;
 use schema_checks::*;
 use secret_mappings::*;
 use secret_providers::*;
 use signing_keys::*;
+use subtrees::*;
 use supporter::*;
 use tokens::*;
 use users::*;
@@ -467,7 +558,7 @@ async fn purge_env(id: &EnvironmentId) {
 
 /// Two-stage delete (archive, then purge) of an encryption key,
 /// dropping any seeded key material with it.
-async fn purge_key(
+pub(crate) async fn purge_key(
   id: &cicada_client::entities::encryption_key::EncryptionKeyId,
 ) {
   query::encryption_key::delete_encryption_key(id.0.clone())
@@ -569,10 +660,13 @@ async fn full_db_suite(pool: PgPool) {
       environment_list_suite, grant_resolution_suite,
       node_info_suite, node_lookup_suite, read_bounds_suite,
     },
-    vault_auth_suite, vault_kv_suite,
+    vault_auth_suite, vault_capability_suite, vault_kv_suite,
   };
 
   crate::db::set_pool(pool);
+  // The built-in role rows, as Core writes them at startup: the
+  // suites' policies grant built-in roles by name.
+  crate::db::query::role::sync_builtin_roles().await.unwrap();
 
   // Stack: this one future is only ~18 KiB, but in unoptimized
   // builds every level of the poll chain keeps all of its
@@ -589,6 +683,10 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, first_key_suite());
   // On the empty users table of a new install, left empty.
   suite!(suites, init_admin_suite());
+  // On the empty policies table of a new install: the base policy
+  // the other suites' users hold, as every user of a new install
+  // does.
+  suite!(suites, base_policy_suite());
   // Reads the catalog only.
   suite!(suites, core_id_suite());
   suite!(suites, bootstrap_race_suite());
@@ -603,6 +701,7 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, list_api_tokens_suite());
   suite!(suites, pagination_suite());
   suite!(suites, search_suite());
+  suite!(suites, group_filters_suite());
   suite!(suites, secret_providers_suite());
   suite!(suites, key_providers_suite());
   suite!(suites, key_chain_suite());
@@ -641,6 +740,14 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, purge_gate_suite());
   suite!(suites, cross_filesystem_move_suite());
   suite!(suites, policies_suite(&filesystem));
+  suite!(suites, write_only_suite());
+  suite!(suites, delegation_suite());
+  suite!(suites, subtree_scopes_suite());
+  suite!(suites, path_scopes_suite());
+  suite!(suites, roles_suite());
+  suite!(suites, access_inspection_suite());
+  suite!(suites, encryption_key_usage_scope_suite());
+  suite!(suites, health_suite());
   suite!(suites, groups_suite());
   suite!(suites, username_suite());
   suite!(suites, logs_suite());
@@ -745,6 +852,7 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, recent_login_http_suite());
   suite!(suites, recent_login_suite());
   suite!(suites, vault_kv_suite());
+  suite!(suites, vault_capability_suite());
   suite!(suites, vault_auth_suite());
   suite!(suites, workload_identity_suite());
   suite!(suites, auth_audit_suite());
@@ -754,7 +862,7 @@ async fn full_db_suite(pool: PgPool) {
   // workload user without a rule, the one here included).
   suite!(suites, signing_keys_suite());
   suite!(suites, workload_sync_audit_suite());
-  // Last: they leave more super admins behind. The remainder
+  // Last: they leave more admins behind. The remainder
   // suite needs an instance holding no other app secret, which the
   // login providers suite leaves.
   suite!(suites, login_providers_suite());
@@ -778,7 +886,6 @@ async fn user_client(
     enabled: true,
     groups: Some(groups),
     admin: Some(admin),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -799,7 +906,6 @@ pub(crate) async fn orphan_workload_user(
   rule_id: &str,
   rule_name: &str,
   groups: &[&str],
-  admin: bool,
   subject: &str,
 ) -> (crate::db::records::UserRecord, bool) {
   use mogh_auth_client::config::{
@@ -822,7 +928,7 @@ pub(crate) async fn orphan_workload_user(
         pattern: String::from("orphan"),
       }],
       groups: groups.iter().map(|group| group.to_string()).collect(),
-      admin,
+      admin: false,
       token_ttl_secs: 900,
     }],
   })
@@ -847,9 +953,87 @@ pub(crate) async fn orphan_workload_user(
   user
 }
 
-/// A super admin client (usernames must be unique across suites).
-/// Stays a super admin: the last one can't be stood down.
-async fn super_admin_client(
+/// A non-admin holding every grantable capability on everything:
+/// the `manager` role over every scope, through a policy of its own
+/// (usernames must be unique across suites, and so are the
+/// `{username}-managers` group and policy). What only root does
+/// stays refused to it.
+async fn manager_client(
+  username: &str,
+) -> crate::auth::middleware::Client {
+  let user = manager_user(username).await;
+  crate::auth::middleware::Client::User(
+    query::user::get_user_entity(user.id.0).await.unwrap(),
+  )
+}
+
+/// [manager_client]'s user, as its record.
+async fn manager_user(
+  username: &str,
+) -> crate::db::records::UserRecord {
+  let group = format!("{username}-managers");
+  query::policy::create_policy(CreatePolicy {
+    name: group.clone(),
+    enabled: true,
+    groups: Some(vec![group.clone()]),
+    roles: Some(vec![String::from("manager")]),
+    capabilities: None,
+    environments: scope_all(),
+    filesystems: scope_all(),
+    encryption_keys: scope_all(),
+    providers: scope_all(),
+    managed_groups: scope_all(),
+  })
+  .await
+  .unwrap();
+  query::user::create_user(CreateUser {
+    username: String::from(username),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: Some(vec![group]),
+    admin: None,
+    cidr_whitelist: None,
+  })
+  .await
+  .unwrap()
+}
+
+/// A non-admin holding every capability but
+/// `encryption_key:custody`, on every scope, through a policy of
+/// its own (the `{username}-no-custody` group and policy): the
+/// custody gates' refused caller, as a manager holds custody.
+async fn custody_free_client(
+  username: &str,
+) -> crate::auth::middleware::Client {
+  use strum::IntoEnumIterator as _;
+  let group = format!("{username}-no-custody");
+  query::policy::create_policy(CreatePolicy {
+    name: group.clone(),
+    enabled: true,
+    groups: Some(vec![group.clone()]),
+    roles: None,
+    capabilities: Some(
+      Capability::iter()
+        .filter(|capability| {
+          *capability != Capability::EncryptionKeyCustody
+        })
+        .collect(),
+    ),
+    environments: scope_all(),
+    filesystems: scope_all(),
+    encryption_keys: scope_all(),
+    providers: scope_all(),
+    managed_groups: scope_all(),
+  })
+  .await
+  .unwrap();
+  user_client(username, false, vec![group]).await
+}
+
+/// An admin client, root (usernames must be unique across suites).
+/// Stays an admin: the last one can't be stood down.
+async fn admin_client(
   username: &str,
 ) -> crate::auth::middleware::Client {
   let user = query::user::create_user(CreateUser {
@@ -859,7 +1043,6 @@ async fn super_admin_client(
     enabled: true,
     groups: None,
     admin: Some(true),
-    super_admin: Some(true),
     cidr_whitelist: None,
   })
   .await
@@ -872,7 +1055,7 @@ async fn super_admin_client(
 /// A Memory-kind encryption key seeded straight into the process
 /// key map (the initialization API's job in production), so
 /// encrypt / decrypt paths work against it.
-async fn seeded_memory_key(
+pub(crate) async fn seeded_memory_key(
   name: &str,
   byte: u8,
 ) -> cicada_client::entities::encryption_key::EncryptionKeyRecord {

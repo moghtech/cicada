@@ -280,7 +280,7 @@ func TestWriteOnlyTwinsPlan(t *testing.T) {
 			Enabled: types.BoolValue(true), RegistrationDisabled: types.BoolValue(false), ClientId: str("client"),
 			ProviderUrl: str("https://sso.example.com"), RedirectHost: str(""), UseFullEmail: types.BoolValue(false),
 			AutoRedirect: types.BoolValue(false), AdditionalAudiences: mustSet(t), AdditionalScopes: mustSet(t),
-			GroupsClaim: str(""), AllowedGroups: mustSet(t), AdminGroups: mustSet(t), TokenExchangeEnabled: types.BoolValue(false),
+			GroupsClaim: str(""), AllowedGroups: mustSet(t), TokenExchangeEnabled: types.BoolValue(false),
 			TokenExchangeAudiences: mustSet(t), TokenExchangeMaxTokenAgeSecs: types.Int64Value(0), EncryptionKey: str("enckey_app"),
 			RedirectUri: str("https://cicada/auth/external/sso/callback"), CreatedAt: str(testTime), UpdatedAt: str(testTime),
 		},
@@ -304,7 +304,7 @@ func TestWriteOnlyTwinsPlan(t *testing.T) {
 	// cicada_user
 	user := withNullCollections(userModel{
 		Id: str("user_1"), Username: str("alice"), PasswordWoVersion: version(1), Avatar: str(""), Enabled: types.BoolValue(true),
-		Groups: mustSet(t), Admin: types.BoolValue(false), SuperAdmin: types.BoolValue(false), CidrWhitelist: mustSet(t),
+		Groups: mustSet(t), Admin: types.BoolValue(false), CidrWhitelist: mustSet(t),
 		CreatedAt: str(testTime), UpdatedAt: str(testTime),
 	})
 	plainUser := user
@@ -584,7 +584,7 @@ func TestWriteOnlyTwinsApply(t *testing.T) {
 	newUser := withNullCollections(userModel{
 		Id: types.StringUnknown(), Username: str("alice"), PasswordWo: str("initial-password"), PasswordWoVersion: version(1),
 		Avatar: types.StringUnknown(), Enabled: types.BoolValue(true), Groups: mustSet(t), Admin: types.BoolValue(false),
-		SuperAdmin: types.BoolValue(false), CidrWhitelist: mustSet(t), CreatedAt: types.StringUnknown(), UpdatedAt: types.StringUnknown(),
+		CidrWhitelist: mustSet(t), CreatedAt: types.StringUnknown(), UpdatedAt: types.StringUnknown(),
 	})
 	userOut, _, diags := runCreate(t, &userResource{baseResource{client: c}}, newUser)
 	if diags.HasError() {

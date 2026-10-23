@@ -8,6 +8,7 @@ use cicada_client::api::read::{
 };
 use cicada_client::entities::{
   Iso8601Timestamp,
+  capability::Capability,
   environment::{EnvironmentId, EnvironmentRecord},
 };
 use mogh_error::{
@@ -25,9 +26,8 @@ use crate::{
   encryption::{decrypt_secret, into_plain, strict_secret_value},
   env_file::EnvFileEntry,
   permission::{
-    client_secret_access, ensure_client_secret_permission,
-    granted_environments, hide_archived_in_environment,
-    readable_environment,
+    Access, ensure_permission, hide_archived_in_environment,
+    permitted_environment,
   },
 };
 
@@ -36,7 +36,7 @@ use crate::{
 /// first reference no active environment has (to an unscoped
 /// client), or the 403 of every reference the client may not read
 /// (to a scoped client, missing ones included, see
-/// [readable_environment]), each named once as the request gave
+/// [permitted_environment]), each named once as the request gave
 /// it. The client reads the error as it always did; the read
 /// dispatch finds it in the error to record each refusal on the
 /// refused environment's own record (see
@@ -123,7 +123,7 @@ impl EnvironmentRefusal {
 /// read on every one, refused as an [EnvironmentRefusal] naming
 /// each refused reference once. To a scoped client a missing
 /// environment is refused just like an ungranted one (403, see
-/// [readable_environment]) unless it is an id the client is
+/// [permitted_environment]) unless it is an id the client is
 /// granted; those, and unscoped clients, get the 404. An
 /// environment named again stays in the list: where it counts is
 /// the reader's rule (see [last_places], [expand_requested]).
@@ -131,17 +131,24 @@ async fn resolve_permitted_environments(
   client: &Client,
   references: &[String],
 ) -> mogh_error::Result<Vec<EnvironmentRecord>> {
-  let access = client_secret_access(client).await?;
+  let access = Access::of(client).await?;
   let resolved =
     query::environment::resolve_environment_refs(references).await?;
   let mut environments = Vec::with_capacity(references.len());
   let mut denied: Vec<String> = Vec::new();
   for (reference, environment) in references.iter().zip(resolved) {
     match environment {
-      Some(environment) if access.can_read(&environment.id) => {
+      Some(environment)
+        if access.allows(Capability::SecretRead, &environment.id) =>
+      {
         environments.push(environment)
       }
-      None if !access.hides_missing(reference) => {
+      None
+        if !access.hides_missing::<EnvironmentId>(
+          Capability::SecretRead,
+          reference,
+        ) =>
+      {
         return Err(
           EnvironmentRefusal::Missing(reference.clone()).into_error(),
         );
@@ -190,30 +197,30 @@ impl Resolve<ReadArgs> for ListSecrets {
     // A UI listing: periphery reads rendered content (env files,
     // interpolated nodes), never the secret inventory.
     client.users_only()?;
-    // Non admin clients only list secrets in the environments
-    // they are granted: a request naming environments is
-    // narrowed to the granted ones, a request naming none lists
-    // the granted ones (and nothing when there are none — an
-    // empty filter would mean every environment).
-    let environments = match client_secret_access(client).await?.read
-    {
-      None => self.environments,
-      Some(granted) => {
-        let environments = if self.environments.is_empty() {
-          granted.into_iter().map(EnvironmentId).collect()
-        } else {
-          self
-            .environments
-            .into_iter()
-            .filter(|environment| granted.contains(&environment.0))
-            .collect::<Vec<_>>()
-        };
-        if environments.is_empty() {
-          return Ok(Vec::new());
+    // Clients only list secrets in the environments they hold
+    // `secret:list` on: a request naming environments is narrowed
+    // to those, a request naming none lists them all (and nothing
+    // when there are none — an empty filter would mean every
+    // environment).
+    let environments =
+      match Access::of(client).await?.ids(Capability::SecretList) {
+        None => self.environments,
+        Some(granted) => {
+          let environments = if self.environments.is_empty() {
+            granted.into_iter().map(EnvironmentId).collect()
+          } else {
+            self
+              .environments
+              .into_iter()
+              .filter(|environment| granted.contains(&environment.0))
+              .collect::<Vec<_>>()
+          };
+          if environments.is_empty() {
+            return Ok(Vec::new());
+          }
+          environments
         }
-        environments
-      }
-    };
+      };
     query::secret::list_secrets(
       &environments,
       &self.terms,
@@ -234,10 +241,10 @@ impl Resolve<ReadArgs> for GetSecretInfo {
     client.users_only()?;
     let secret =
       query::secret::get_secret_list_item(&self.id.0).await?;
-    ensure_client_secret_permission(
+    ensure_permission(
       client,
+      Capability::SecretList,
       &secret.environment,
-      false,
     )
     .await?;
     // An archived secret (or one in an archived environment) is
@@ -259,10 +266,10 @@ impl Resolve<ReadArgs> for GetSecret {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let secret = query::secret::get_secret(&self.id.0).await?;
-    ensure_client_secret_permission(
+    ensure_permission(
       client,
+      Capability::SecretRead,
       &secret.environment,
-      false,
     )
     .await?;
     // An archived secret (or one in an archived environment) is
@@ -286,9 +293,13 @@ impl Resolve<ReadArgs> for FindSecret {
     // Resolve the environment first so the permission check runs
     // before the secret lookup can disclose existence, and look the
     // secret up in the very environment the check passed on.
-    let access = client_secret_access(client).await?;
-    let environment =
-      readable_environment(&access, &self.environment).await?;
+    let access = Access::of(client).await?;
+    let environment = permitted_environment(
+      &access,
+      Capability::SecretRead,
+      &self.environment,
+    )
+    .await?;
     let secret =
       query::secret::find_secret(&self.name, &environment.id).await?;
     decrypt_secret(secret).await
@@ -692,10 +703,11 @@ impl Resolve<ReadArgs> for ListArchivedSecrets {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    // Non admin clients only see archived secrets in environments
-    // they are granted.
-    let environments = granted_environments(client)
+    // Clients only see the archived secrets of the environments
+    // they hold `secret:list` on.
+    let environments = Access::of(client)
       .await?
+      .granted::<EnvironmentId>(Capability::SecretList)
       .as_deref()
       .map(ids_uuid)
       .transpose()?;

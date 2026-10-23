@@ -156,7 +156,7 @@ fn check_server_version(num: i32) -> mogh_error::Result<()> {
 
 /// Pins every pool connection to READ COMMITTED, whatever
 /// `default_transaction_isolation` the database or role sets (the
-/// startup option wins over both). The key chain trigger, the super
+/// startup option wins over both). The key chain trigger, the
 /// admin guard and several `FOR SHARE` checks rely on each
 /// statement taking a fresh snapshot after its locks: under
 /// REPEATABLE READ two crossing key chain edits can both commit a

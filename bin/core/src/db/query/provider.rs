@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::credential::ProviderTable;
 use crate::db::sql::{
-  archive_or_purge, bind_terms, i64_field, id_uuid, ids_uuid,
+  Purge, archive_or_purge, bind_terms, i64_field, id_uuid, ids_uuid,
   parse_id, query_dyn, terms_clause,
 };
 use crate::db::{
@@ -111,27 +111,31 @@ impl ProviderFilter {
 }
 
 /// A page of the active providers matching every term (and the
-/// filter), in `sort`'s order.
+/// filter), in `sort`'s order, only those of `ids` (None for every
+/// provider: the listing of a client seeing them all).
 pub async fn list_all_providers(
   terms: &[String],
   page: Page,
   sort: Sort<ProviderSortBy>,
   filter: ProviderFilter,
+  ids: Option<&[ProviderId]>,
 ) -> mogh_error::Result<Vec<ProviderRecord>> {
   let (limit, offset) = page.binds();
   let order = sort.order();
-  let terms_sql = terms_clause("name", 4, terms);
+  let terms_sql = terms_clause("name", 5, terms);
   bind_terms(
     query_dyn(format!(
       "SELECT * FROM providers \
       WHERE archived IS NULL \
-        AND ($3::text[] IS NULL OR kind = ANY($3)){terms_sql} \
+        AND ($3::text[] IS NULL OR kind = ANY($3)) \
+        AND ($4::uuid[] IS NULL OR id = ANY($4)){terms_sql} \
       ORDER BY {order} \
       LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)
     .bind(offset)
-    .bind(filter.kinds()),
+    .bind(filter.kinds())
+    .bind(ids.map(ids_uuid).transpose()?),
     terms,
   )
   .fetch_all(pool())
@@ -142,18 +146,38 @@ pub async fn list_all_providers(
   .collect()
 }
 
+/// Archived providers, only those of `ids` (None for every
+/// provider).
 pub async fn list_archived_providers(
   terms: &[String],
   page: Page,
+  ids: Option<&[ProviderId]>,
 ) -> mogh_error::Result<Vec<ProviderRecord>> {
   ProviderTable::Provider
-    .list_archived(terms, page, provider_record)
+    .list_archived(
+      terms,
+      page,
+      ids.map(ids_uuid).transpose()?,
+      provider_record,
+    )
     .await
 }
 
-/// Active provider count.
-pub async fn count_providers() -> mogh_error::Result<i64> {
-  ProviderTable::Provider.count_active().await
+/// Active provider count, of `ids` only (None for every
+/// provider): a client counts what its listing shows it.
+pub async fn count_providers(
+  ids: Option<&[ProviderId]>,
+) -> mogh_error::Result<i64> {
+  Ok(
+    sqlx::query_scalar::<_, i64>(
+      "SELECT COUNT(*) FROM providers WHERE archived IS NULL
+       AND ($1::uuid[] IS NULL OR id = ANY($1))",
+    )
+    .bind(ids.map(ids_uuid).transpose()?)
+    .fetch_one(pool())
+    .await
+    .context("Failed to count providers")?,
+  )
 }
 
 pub async fn get_provider(
@@ -191,9 +215,41 @@ where
   .map_err(Into::into)
 }
 
-/// [provider_keys_exist] on the pool: the suites, and the early
-/// read of UpdateProvider's super-admin gate (decided again on the
-/// locked row, see [update_provider]).
+/// The encryption keys living on the provider, archived ones
+/// included: whose custody a change of its connection needs (see
+/// [update_provider]).
+async fn provider_key_ids<'e, E>(
+  executor: E,
+  id: Uuid,
+) -> mogh_error::Result<Vec<EncryptionKeyId>>
+where
+  E: sqlx::Executor<'e, Database = Postgres>,
+{
+  Ok(
+    sqlx::query_scalar::<_, Uuid>(
+      "SELECT id FROM encryption_keys WHERE provider = $1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(executor)
+    .await
+    .context("Failed to query provider key usage")?
+    .into_iter()
+    .map(|id| EncryptionKeyId::from_u128(id.as_u128()))
+    .collect(),
+  )
+}
+
+/// [provider_key_ids] on the pool: the early read of
+/// UpdateProvider's custody gate (decided again on the locked row,
+/// see [update_provider]).
+pub async fn provider_keys(
+  id: &ProviderId,
+) -> mogh_error::Result<Vec<EncryptionKeyId>> {
+  provider_key_ids(pool(), id_uuid(id)?).await
+}
+
+/// [provider_keys_exist] on the pool: the fixture for tests.
+#[cfg(test)]
 pub async fn provider_in_use(
   id: &ProviderId,
   archived_keys: bool,
@@ -447,7 +503,10 @@ pub async fn update_provider(
   body: UpdateProvider,
   credential: UpdateCredential,
   clears: ClearFields,
-  guard: impl FnOnce(&ProviderRecord, bool) -> mogh_error::Result<()>,
+  guard: impl FnOnce(
+    &ProviderRecord,
+    &[EncryptionKeyId],
+  ) -> mogh_error::Result<()>,
   check: impl FnOnce(&ProviderRecord) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<ProviderRecord> {
   let id = id_uuid(&body.id)?;
@@ -465,8 +524,8 @@ pub async fn update_provider(
       .map(provider_record)
       .context("No provider found with given ID")
       .status_code(StatusCode::NOT_FOUND)??;
-  let keys = provider_keys_exist(&mut *tx, id, true).await?;
-  guard(&locked, keys)?;
+  let keys = provider_key_ids(&mut *tx, id).await?;
+  guard(&locked, &keys)?;
   let mut update = UpdateBuilder::new("providers");
   // The path columns the body or the clears set: a source switch
   // below nulls the rest of the other sources' columns in this
@@ -722,10 +781,19 @@ pub struct ProviderDeletes {
 /// the providers' sync locks take them for every id
 /// ([sync_locks](crate::filesystem_providers::sync_locks)): a
 /// guess read before this decides nothing.
-pub async fn batch_delete_providers(
-  ids: Vec<ProviderId>,
+///
+/// An archived provider is purged, skipped or refused as its
+/// [Purge] says, decided on the locked row.
+pub async fn batch_delete_providers_with(
+  providers: Vec<(ProviderId, Purge)>,
 ) -> mogh_error::Result<ProviderDeletes> {
-  let uuids = ids_uuid(&ids)?;
+  let purges = providers
+    .iter()
+    .map(|(id, purge)| Ok((id_uuid(id)?, *purge)))
+    .collect::<mogh_error::Result<
+      std::collections::HashMap<Uuid, Purge>,
+    >>()?;
+  let requested = purges.keys().copied().collect::<Vec<_>>();
   let mut tx = pool()
     .begin()
     .await
@@ -734,12 +802,18 @@ pub async fn batch_delete_providers(
     "SELECT id, name, archived IS NOT NULL FROM providers \
     WHERE id = ANY($1) ORDER BY id FOR UPDATE",
   )
-  .bind(&uuids)
+  .bind(&requested)
   .fetch_all(&mut *tx)
   .await
   .context("Failed to lock providers")?;
+  let mut uuids = Vec::with_capacity(locked.len());
   let mut archived = Vec::new();
   for (id, name, purging) in locked {
+    let purge = purges.get(&id).copied().unwrap_or(Purge::SKIPPED);
+    if !purge.acts_on(purging, &format!("Provider '{name}'"))? {
+      continue;
+    }
+    uuids.push(id);
     if provider_keys_exist(&mut *tx, id, purging).await? {
       return Err(
         anyhow!(
@@ -777,6 +851,18 @@ pub async fn batch_delete_providers(
       .map(|id| ProviderId::from_u128(id.as_u128()))
       .collect(),
   })
+}
+
+/// [batch_delete_providers_with] purging the archived providers:
+/// the fixture for tests.
+#[cfg(test)]
+pub async fn batch_delete_providers(
+  ids: Vec<ProviderId>,
+) -> mogh_error::Result<ProviderDeletes> {
+  batch_delete_providers_with(
+    ids.into_iter().map(|id| (id, Purge::ALLOWED)).collect(),
+  )
+  .await
 }
 
 /// Restore an archived provider, renaming with a ` (restored)`

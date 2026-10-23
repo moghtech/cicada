@@ -10,7 +10,7 @@ export type CredentialSource = "Database" | "File" | "Identity";
 export type AnyCredentialSource = "None" | CredentialSource;
 
 /** The credential sources naming a file on the Core host (credential
- * files, a workload identity token file): a super admin's, like any
+ * files, a workload identity token file): an admin's, like any
  * host path (see `lib/host-paths.ts`). */
 export const HOST_SOURCES: readonly AnyCredentialSource[] = [
   "File",
@@ -18,13 +18,13 @@ export const HOST_SOURCES: readonly AnyCredentialSource[] = [
 ];
 
 /** Whether a restored draft's credential source names a file on the
- * Core host the viewer may not set (anyone but a super admin): its
+ * Core host the viewer may not set (anyone but an admin): its
  * inputs stay hidden, and the form cannot be submitted. */
 export function blockedHostSource(
   source: AnyCredentialSource,
-  superAdmin: boolean,
+  admin: boolean,
 ): boolean {
-  return !superAdmin && HOST_SOURCES.includes(source);
+  return !admin && HOST_SOURCES.includes(source);
 }
 
 /** The create form's Credential Storage option labels (File's is the

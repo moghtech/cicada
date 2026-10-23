@@ -6,7 +6,11 @@ export type ReadResponses = {
   GetUsername: Types.GetUsernameResponse;
   Search: Types.SearchResponse;
   GetCounts: Types.GetCountsResponse;
+  GetHealth: Types.GetHealthResponse;
   ListArchive: Types.ListArchiveResponse;
+  GetMyAccess: Types.GetMyAccessResponse;
+  GetEffectiveAccess: Types.GetEffectiveAccessResponse;
+  ExplainAccess: Types.ExplainAccessResponse;
 
   // ==== GROUP ====
   ListGroups: Types.ListGroupsResponse;
@@ -30,6 +34,11 @@ export type ReadResponses = {
   // ==== POLICY ====
   ListPolicies: Types.ListPoliciesResponse;
   GetPolicy: Types.GetPolicyResponse;
+
+  // ==== ROLE ====
+  ListRoles: Types.ListRolesResponse;
+  GetRole: Types.GetRoleResponse;
+  ListCapabilities: Types.ListCapabilitiesResponse;
 
   // ==== FILESYSTEM ====
   ListFilesystems: Types.ListFilesystemsResponse;
@@ -217,6 +226,13 @@ export type WriteResponses = {
   UpdatePolicy: Types.UpdatePolicyResponse;
   DeletePolicy: Types.DeletePolicyResponse;
   BatchDeletePolicies: Types.BatchDeletePoliciesResponse;
+
+  // ==== ROLE ====
+  CreateRole: Types.CreateRoleResponse;
+  UpdateRole: Types.UpdateRoleResponse;
+  ResetRole: Types.ResetRoleResponse;
+  DeleteRole: Types.DeleteRoleResponse;
+  BatchDeleteRoles: Types.BatchDeleteRolesResponse;
 
   // ==== API KEY ====
   UpdateApiKey: Types.UpdateApiKeyResponse;

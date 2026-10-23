@@ -9,6 +9,9 @@ import CreateOnboardingKey from "./onboarding-key";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  /** The signed in user's admin flag: off for a member holding
+   * onboarding_key:create on the ops group alone. */
+  admin: true,
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -26,7 +29,7 @@ vi.mock("cicada_client", async (importOriginal) => {
     CicadaClient: () => ({
       read: mocks.read,
       write: mocks.write,
-      getUser: async () => ({ id: "me", admin: true }),
+      getUser: async () => ({ id: "me", admin: mocks.admin }),
     }),
   };
 });
@@ -43,7 +46,10 @@ const DRAFT_KEY = draftStorageKey(
 );
 
 beforeAll(installDomShims);
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  mocks.admin = true;
+});
 
 /** The rules of the issuers in force, as `ListTrustedIssuerRules`
  * lists them for admins. */
@@ -63,8 +69,19 @@ const RULES = [
     rule_id: "workers",
     rule_name: "Workers",
     rule_enabled: true,
+    bound: true,
     onboarding_key_id: "ok9",
     onboarding_key_name: "worker-pods",
+  },
+  {
+    issuer_id: "k8s",
+    issuer_name: "Kubernetes",
+    issuer_enabled: true,
+    rule_id: "builders",
+    rule_name: "Builders",
+    rule_enabled: true,
+    // Bound to a key out of the client's sight: no id, no name.
+    bound: true,
   },
 ];
 async function openForm() {
@@ -76,6 +93,18 @@ async function openForm() {
         return [];
       case "ListTrustedIssuerRules":
         return RULES;
+      case "GetMyAccess":
+        return {
+          admin: false,
+          grants: [
+            {
+              capability: "onboarding_key:create",
+              all: false,
+              ids: ["ops"],
+              all_kinds: [],
+            },
+          ],
+        };
       default:
         throw new Error(`unexpected read ${type}`);
     }
@@ -366,8 +395,43 @@ describe("CreateOnboardingKey bound to a trusted issuer rule", () => {
       name: /Workers \(workers\) · bound to worker-pods/,
     });
     expect(taken).toHaveAttribute("aria-disabled", "true");
+    // A new key is none of the bound ones, those out of sight too.
+    expect(
+      screen.getByRole("option", { name: "Builders (builders) · bound" }),
+    ).toHaveAttribute("aria-disabled", "true");
     expect(
       screen.getByRole("option", { name: "Periphery pods (periphery)" }),
     ).not.toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+describe("CreateOnboardingKey groups", () => {
+  /** Core reaches a key of no group with onboarding_key:create on
+   * every group alone. */
+  it("takes a group from a manager of some groups", async () => {
+    mocks.admin = false;
+    await openForm();
+    expect(
+      await screen.findByText(
+        "Pick at least one group. Only onboarding_key:create on every group reaches an onboarding key of no group.",
+      ),
+    ).toBeInTheDocument();
+    expect(submit()).toBeDisabled();
+    fireEvent.click(await screen.findByRole("combobox", { name: "Groups" }));
+    fireEvent.click(await screen.findByRole("option", { name: "ops" }));
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateOnboardingKey",
+        expect.objectContaining({ name: "fleet", groups: ["ops"] }),
+      ),
+    );
+  });
+
+  it("asks no group of an admin", async () => {
+    await openForm();
+    await waitFor(() => expect(submit()).toBeEnabled());
+    expect(screen.queryByText(/Pick at least one group/)).toBeNull();
   });
 });

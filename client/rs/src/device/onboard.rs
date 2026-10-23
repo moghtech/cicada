@@ -93,7 +93,7 @@ impl Device {
             Ok(())
           }
           CicadaClientState::NotAuthenticated => Err(anyhow!(
-            "A device named '{name}' already exists on Core under another key: this device's key was lost or replaced. An admin can create a recovery key on the device page for recovery_key (CICADA_RECOVERY_KEY), or delete the device so it onboards anew"
+            "A device named '{name}' already exists on Core under another key: this device's key was lost or replaced. Create a recovery key on the device page for recovery_key (CICADA_RECOVERY_KEY), or delete the device so it onboards anew"
           )),
           // Whether it is this device, Core did not say.
           CicadaClientState::RateLimited => Err(

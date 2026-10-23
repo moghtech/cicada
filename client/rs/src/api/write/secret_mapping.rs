@@ -24,7 +24,7 @@ use crate::{
   request_body(content = CreateSecretMapping),
   responses(
     (status = 200, description = "The created secret mapping", body = CreateSecretMappingResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs mapping:create on the environment, and provider:attach on the provider", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -33,7 +33,8 @@ pub fn create_secret_mapping() {}
 /// Create a secret mapping: one resolution rule on a secret
 /// provider — which remote location (mode + path) serves the
 /// environment. The mapping is verified against the remote store
-/// before it is created. Admin only.
+/// before it is created. Needs `mapping:create` on the environment,
+/// and `provider:attach` on the provider.
 /// Response: [CreateSecretMappingResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -85,7 +86,7 @@ pub type CreateSecretMappingResponse = SecretMappingRecord;
   request_body(content = UpdateSecretMapping),
   responses(
     (status = 200, description = "The updated secret mapping", body = UpdateSecretMappingResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs mapping:update on the environment (a move: mapping:move there and mapping:create on the new one; a change of provider, mode, path, field or environment: provider:attach on the provider)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -97,7 +98,15 @@ pub fn update_secret_mapping() {}
 /// [CreateSecretMapping] does (a failure is a 400 and changes
 /// nothing); the other fields, and those three left null or sent
 /// with their current value, never reach the remote. Updating drops
-/// the mapping's cached values. Admin only.
+/// the mapping's cached values. The fields need `mapping:update` on
+/// the mapping's environment. A move to another environment needs
+/// `mapping:move` on it instead, and `mapping:create` on the new
+/// one. The request needs one of its parts' capabilities (403
+/// otherwise); an environment sent unchanged needs nothing more.
+/// Changing what the mapping fetches or
+/// where it serves it (its provider, mode, path, field or
+/// environment) references the provider anew, which needs
+/// `provider:attach` on it (the new one, for a new provider).
 /// Response: [UpdateSecretMappingResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -113,7 +122,9 @@ pub struct UpdateSecretMapping {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Move the mapping into another environment, by id or path
-  /// (`app/prod`). The mapping stores its id.
+  /// (`app/prod`). The mapping stores its id. Needs `mapping:move`
+  /// on the current environment and `mapping:create` on the new
+  /// one.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub environment: Option<EnvironmentId>,
   /// Move the mapping onto another provider serving secrets.
@@ -152,7 +163,7 @@ pub type UpdateSecretMappingResponse = SecretMappingRecord;
   responses(
     (status = 200, description = "The test result", body = TestSecretMappingResponse),
     (status = 400, description = "The verification failed: the remote refused, or could not be reached", body = mogh_error::Serror),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs mapping:update on the environment and provider:attach on the provider", body = mogh_error::Serror),
     (status = 409, description = "The stored credential rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -164,7 +175,9 @@ pub fn test_secret_mapping() {}
 /// names it holds; Path mode verifies authentication. A failed
 /// verification is a 400 (the remote refused, or could not be
 /// reached), a provider credential under an encryption key
-/// awaiting initialization a 409. Admin only.
+/// awaiting initialization a 409. Needs `mapping:update` on the
+/// mapping's environment, and `provider:attach` on its provider:
+/// the test answers the names the provider serves.
 /// Response: [TestSecretMappingResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -197,7 +210,7 @@ pub struct TestSecretMappingResponse {
   request_body(content = DeleteSecretMapping),
   responses(
     (status = 200, description = "The deleted secret mapping", body = DeleteSecretMappingResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs mapping:delete on the environment", body = mogh_error::Serror),
     (status = 404, description = "Secret mapping not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -206,7 +219,8 @@ pub fn delete_secret_mapping() {}
 
 /// Delete a secret mapping (its environment falls back to the
 /// remaining chain). Mappings are configuration and delete
-/// directly, without an archive stop. Admin only.
+/// directly, without an archive stop. Needs `mapping:delete` on the
+/// mapping's environment.
 /// Response: [DeleteSecretMappingResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -233,13 +247,14 @@ pub type DeleteSecretMappingResponse = SecretMappingRecord;
   request_body(content = BatchDeleteSecretMappings),
   responses(
     (status = 200, description = "The deleted secret mappings", body = [SecretMappingRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs mapping:delete", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_secret_mappings() {}
 
-/// Batch delete secret mappings. Admin only.
+/// Batch delete secret mappings. Needs `mapping:delete`: the
+/// mappings of environments it is not held on are left out.
 /// Response: [BatchDeleteSecretMappingsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

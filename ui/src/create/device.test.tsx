@@ -7,6 +7,9 @@ import CreateDevice from "./device";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  admin: true,
+  /** The groups `device:create` reaches for a member (GetMyAccess). */
+  managed: ["ops", "dev"],
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -25,7 +28,7 @@ vi.mock("cicada_client", async (importOriginal) => {
     CicadaClient: () => ({
       read: mocks.read,
       write: mocks.write,
-      getUser: async () => ({ id: "me", admin: true }),
+      getUser: async () => ({ id: "me", admin: mocks.admin }),
     }),
   };
 });
@@ -39,15 +42,26 @@ const PUBLIC = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
 const DRAFT_KEY = draftStorageKey("test-user", "create-device-draft-v1");
 
 beforeAll(installDomShims);
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  mocks.admin = true;
+  localStorage.clear();
+});
 
 async function openForm() {
   mocks.read.mockImplementation(async (type) => {
     switch (type) {
       case "GetCoreInfo":
         return { title: "Cicada" };
+      case "GetMyAccess":
+        return {
+          admin: false,
+          grants: [
+            { capability: "device:create", all: false, ids: mocks.managed },
+          ],
+        };
       case "ListGroups":
-        return [];
+        return [{ name: "prod" }];
       default:
         throw new Error(`unexpected read ${type}`);
     }
@@ -102,6 +116,62 @@ describe("CreateDevice", () => {
       ),
     ).toBeVisible();
     expect(mocks.write).not.toHaveBeenCalled();
+  });
+});
+
+describe("CreateDevice groups", () => {
+  /** A member creates devices within its managed groups alone: the
+   * picker offers them, and no new group. */
+  it("offers a member its managed groups alone", async () => {
+    mocks.admin = false;
+    await openForm();
+    fireEvent.change(publicKeyInput(), { target: { value: PUBLIC } });
+    // A device of no group takes device:create on every group.
+    expect(
+      await screen.findByText(
+        "Pick at least one group. Only device:create on every group reaches a device of no group.",
+      ),
+    ).toBeInTheDocument();
+    expect(submit()).toBeDisabled();
+    const groups = await screen.findByRole("combobox", { name: "Groups" });
+    fireEvent.click(groups);
+    expect(
+      (await screen.findAllByRole("option")).map((o) => o.textContent),
+    ).toEqual(["dev", "ops"]);
+    fireEvent.change(groups, { target: { value: "prod" } });
+    expect(screen.queryByRole("option", { name: "prod" })).toBeNull();
+    fireEvent.change(groups, { target: { value: "" } });
+    fireEvent.click(await screen.findByRole("option", { name: "ops" }));
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateDevice",
+        expect.objectContaining({ groups: ["ops"] }),
+      ),
+    );
+  });
+
+  /** An admin (`all`) names any group, a new one included: the
+   * free-form input. */
+  it("lets an admin name any group", async () => {
+    await openForm();
+    const groups = await screen.findByPlaceholderText(
+      "Select or create groups",
+    );
+    // It takes input only while focused.
+    groups.focus();
+    fireEvent.change(groups, { target: { value: "brand-new" } });
+    fireEvent.keyDown(groups, { key: "Enter" });
+    fireEvent.change(publicKeyInput(), { target: { value: PUBLIC } });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateDevice",
+        expect.objectContaining({ groups: ["brand-new"] }),
+      ),
+    );
   });
 });
 

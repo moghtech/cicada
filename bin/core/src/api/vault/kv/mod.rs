@@ -33,6 +33,7 @@ use axum::{
 };
 use cicada_client::entities::{
   Iso8601Timestamp,
+  capability::Capability,
   checkpoint::CheckpointTarget,
   environment::{EnvironmentId, EnvironmentRecord},
   secret::SecretId,
@@ -43,10 +44,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-  api::write::WriteArgs,
-  auth::middleware::Client,
-  db::query,
-  permission::{SecretAccess, client_secret_access},
+  api::write::WriteArgs, auth::middleware::Client, db::query,
+  permission::Access,
 };
 
 use super::{VaultError, VaultPath, VaultQuery};
@@ -65,7 +64,7 @@ pub use list::metadata_root;
 
 /// Db-backed handler suite, see [tests].
 #[cfg(test)]
-pub(crate) use tests::vault_kv_suite;
+pub(crate) use tests::{vault_capability_suite, vault_kv_suite};
 
 /// The checkpoint version queries are keyed by [CheckpointTarget].
 fn target(secret: &SecretId) -> CheckpointTarget {
@@ -108,7 +107,7 @@ fn path_segments(path: &str) -> Result<Vec<&str>, VaultError> {
 /// What a path under `data/` etc. resolved to: the addressed
 /// environment, the rest of the path as the secret name, and the
 /// client's access (loaded once for the whole request).
-type Resolved = (EnvironmentRecord, Option<String>, SecretAccess);
+type Resolved = (EnvironmentRecord, Option<String>, Access);
 
 /// The active environment at the longest prefix of the path under
 /// `data/` etc., and the rest as the secret name (which may itself
@@ -123,12 +122,10 @@ async fn resolve_path(
   path: &str,
 ) -> Result<Resolved, VaultError> {
   let segments = path_segments(path)?;
-  let access = client_secret_access(client)
-    .await
-    .map_err(VaultError::from)?;
+  let access = Access::of(client).await.map_err(VaultError::from)?;
   let candidates =
     query::environment::find_path_prefixes(&segments).await?;
-  // The longest prefix the client can read wins: an environment
+  // The longest prefix the client lists secrets of wins: an environment
   // the client is not granted never changes how a path it can use
   // resolves (a secret named after an ungranted child cannot
   // exist in the parent, so the fallback finds nothing there, the
@@ -137,7 +134,9 @@ async fn resolve_path(
   // before.
   let (environment, consumed) = candidates
     .iter()
-    .find(|(environment, _)| access.can_read(&environment.id))
+    .find(|(environment, _)| {
+      access.allows(Capability::SecretList, &environment.id)
+    })
     .or_else(|| candidates.first())
     .cloned()
     .ok_or_else(|| no_environment(&access))?;
@@ -163,7 +162,7 @@ fn refuse_untrimmed_name(
   match name {
     Some(name)
       if name.trim() != name.as_str()
-        && access.can_read(&environment.id) =>
+        && access.allows(Capability::SecretList, &environment.id) =>
     {
       Err(VaultError::bad_request(
         "invalid secret name: secret names never begin or end with \
@@ -189,16 +188,14 @@ async fn resolve_list_path(
   path: &str,
 ) -> Result<(Resolved, Option<Vec<String>>), VaultError> {
   let segments = path_segments(path)?;
-  let access = client_secret_access(client)
-    .await
-    .map_err(VaultError::from)?;
+  let access = Access::of(client).await.map_err(VaultError::from)?;
   let granted = granted_paths(&access).await?;
   let candidates =
     query::environment::find_path_prefixes(&segments).await?;
   let (environment, consumed) = candidates
     .iter()
     .find(|(environment, consumed)| {
-      access.can_read(&environment.id)
+      access.allows(Capability::SecretList, &environment.id)
         || (*consumed == segments.len()
           && !folders_below(&granted, &environment.path).is_empty())
     })
@@ -216,18 +213,18 @@ fn split_name(
   segments: &[&str],
   environment: EnvironmentRecord,
   consumed: usize,
-  access: SecretAccess,
+  access: Access,
 ) -> Resolved {
   let name = segments[consumed..].join("/");
   (environment, (!name.is_empty()).then_some(name), access)
 }
 
 /// The answer for a path under no active environment: a 404 for
-/// an unscoped client (admin / `all_environments`, which sees
+/// an unscoped client (admin / `environments = ["*"]`, which sees
 /// every environment anyway), and for a scoped one exactly the
 /// refusal of an environment it is not granted.
-fn no_environment(access: &SecretAccess) -> VaultError {
-  if access.granted().is_some() {
+fn no_environment(access: &Access) -> VaultError {
+  if access.ids(Capability::SecretList).is_some() {
     VaultError::from(denied())
   } else {
     VaultError::not_found()
@@ -241,41 +238,44 @@ fn denied() -> mogh_error::Error {
 }
 
 /// The permission check of every handler, on the access
-/// [resolve_path] loaded: read or write on the addressed
+/// [resolve_path] loaded: one of `capabilities` on the addressed
 /// environment (a grant covers what the environment inherits).
 fn permit(
-  access: &SecretAccess,
+  access: &Access,
   environment: &EnvironmentId,
-  write: bool,
+  capabilities: &[Capability],
 ) -> mogh_error::Result<()> {
-  let permitted = if write {
-    access.can_write(environment)
+  if capabilities
+    .iter()
+    .any(|capability| access.allows(*capability, environment))
+  {
+    Ok(())
   } else {
-    access.can_read(environment)
-  };
-  if permitted { Ok(()) } else { Err(denied()) }
+    Err(denied())
+  }
 }
 
-/// [permit] read, run before a handler looks at the rest of the
-/// request (a missing name, the body): an environment the client
-/// is not granted answers the 403 a missing one does (see
-/// [no_environment]), never a 400 / 404 / 405 disclosing that it
-/// exists.
+/// [permit] `secret:list`, run before a handler looks at the rest
+/// of the request (a missing name, the body): an environment the
+/// client does not list secrets of answers the 403 a missing one
+/// does (see [no_environment]), never a 400 / 404 / 405 disclosing
+/// that it exists.
 fn visible(
-  access: &SecretAccess,
+  access: &Access,
   environment: &EnvironmentRecord,
 ) -> Result<(), VaultError> {
-  permit(access, &environment.id, false).map_err(VaultError::from)
+  permit(access, &environment.id, &[Capability::SecretList])
+    .map_err(VaultError::from)
 }
 
-/// The paths of the environments a scoped client is granted,
-/// `None` for an unscoped one (admin / `all_environments`): what
-/// the LISTs descend towards through environments the client
-/// cannot read themselves.
+/// The paths of the environments a scoped client lists secrets of,
+/// `None` for an unscoped one (admin / `environments = ["*"]`):
+/// what the LISTs descend towards through environments the client
+/// cannot list themselves.
 async fn granted_paths(
-  access: &SecretAccess,
+  access: &Access,
 ) -> mogh_error::Result<Option<Vec<String>>> {
-  match access.granted() {
+  match access.granted::<EnvironmentId>(Capability::SecretList) {
     None => Ok(None),
     Some(ids) => Ok(Some(query::environment::paths_of(&ids).await?)),
   }

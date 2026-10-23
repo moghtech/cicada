@@ -1,4 +1,7 @@
 use cicada_client::api::read::*;
+use cicada_client::entities::{
+  capability::Capability, environment::EnvironmentId,
+};
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -8,8 +11,7 @@ use crate::{
     sql::{Page, Sort, ids_uuid},
   },
   permission::{
-    ensure_client_secret_permission, granted_environments,
-    hide_archived_in_environment,
+    Access, ensure_permission, hide_archived_in_environment,
   },
 };
 
@@ -19,13 +21,14 @@ impl Resolve<ReadArgs> for ListSecretMappings {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.users_only()?;
-    // Mappings hang off environments: non-admins see exactly the
-    // mappings of environments they are granted, scoped in
-    // SQL before paging and terms. Those of an archived
-    // environment are the archive's (they go with its purge), so
-    // admins only, as GetSecretMapping has it.
-    let granted = granted_environments(client)
+    // Mappings hang off environments: clients see the mappings of
+    // the environments they hold `mapping:list` on, scoped in SQL
+    // before paging and terms. Those of an archived environment are
+    // the archive's (they go with its purge), so admins only, as
+    // GetSecretMapping has it.
+    let granted = Access::of(client)
       .await?
+      .granted::<EnvironmentId>(Capability::MappingList)
       .as_deref()
       .map(ids_uuid)
       .transpose()?;
@@ -50,10 +53,10 @@ impl Resolve<ReadArgs> for GetSecretMapping {
     client.users_only()?;
     let mapping =
       query::secret_mapping::get_secret_mapping(&self.id.0).await?;
-    ensure_client_secret_permission(
+    ensure_permission(
       client,
+      Capability::MappingList,
       &mapping.environment,
-      false,
     )
     .await?;
     // A mapping of an archived environment is the archive's (it

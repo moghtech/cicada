@@ -192,9 +192,9 @@ pub struct LogTarget {
 /// resolved to (a snapshot: records outlive the environment and
 /// survive renames), and the id is missing when no active
 /// environment matched — the name is then the reference as the
-/// request gave it, surrounding `/` dropped. A non admin request
-/// naming such a reference fails with the attempt recorded, an
-/// admin's skips it.
+/// request gave it, surrounding `/` dropped. A request naming such
+/// a reference fails with the attempt recorded, unless the client
+/// holds `secret:read` on every environment: its request skips it.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -235,6 +235,7 @@ pub enum LogTargetKind {
   EncryptionKey,
   Checkpoint,
   Policy,
+  Role,
   User,
   Device,
   OnboardingKey,
@@ -254,7 +255,7 @@ impl LogTargetKind {
       filesystem::FilesystemId, login_provider::LoginProviderId,
       node::NodeId, onboarding_key::OnboardingKeyId,
       policy::PolicyId, provider::ProviderId,
-      recovery_key::RecoveryKeyId, secret::SecretId,
+      recovery_key::RecoveryKeyId, role::RoleId, secret::SecretId,
       secret_mapping::SecretMappingId, signing_key::SigningKeyId,
       trusted_issuer::TrustedIssuerId, user::UserId,
     };
@@ -270,6 +271,7 @@ impl LogTargetKind {
       LogTargetKind::EncryptionKey => EncryptionKeyId::PREFIX,
       LogTargetKind::Checkpoint => CheckpointId::PREFIX,
       LogTargetKind::Policy => PolicyId::PREFIX,
+      LogTargetKind::Role => RoleId::PREFIX,
       LogTargetKind::User => UserId::PREFIX,
       LogTargetKind::Device => DeviceId::PREFIX,
       LogTargetKind::OnboardingKey => OnboardingKeyId::PREFIX,

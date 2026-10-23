@@ -1,15 +1,15 @@
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
-import { useUser } from "@/lib/hooks";
+import { allows, useMyAccess } from "@/lib/access";
 import { Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 
 /**
  * What a page shows in place of data it could not decrypt, its
  * encryption key not being loaded (a Memory key after a Core restart,
- * an unreachable KMS). A Memory key takes its material again here, from
- * an admin only (Core refuses InitializeEncryptionKey to anyone else,
- * so nobody else is asked for the key material): everyone else is told
- * an admin has to.
+ * an unreachable KMS). A Memory key takes its material again here,
+ * from a client holding `encryption_key:initialize` on it only (Core
+ * refuses InitializeEncryptionKey to anyone else, so nobody else is
+ * asked for the key material): everyone else is told what it takes.
  */
 export default function MissingKeyNotice({
   encryptionKey,
@@ -20,7 +20,7 @@ export default function MissingKeyNotice({
   /** After an initialization: read the data again. */
   onInit: () => void;
 }) {
-  const isAdmin = useUser().data?.admin ?? false;
+  const access = useMyAccess();
   const memory = encryptionKey?.kind === Types.EncryptionKeyKind.Memory;
   return (
     <>
@@ -30,7 +30,7 @@ export default function MissingKeyNotice({
       </Text>
       {memory &&
         encryptionKey &&
-        (isAdmin ? (
+        (allows(access, "encryption_key:initialize", encryptionKey.id) ? (
           <Group>
             <InitializeEncryptionKey
               key_id={encryptionKey.id}
@@ -39,8 +39,8 @@ export default function MissingKeyNotice({
           </Group>
         ) : (
           <Text c="dimmed">
-            The key is kept in Core&apos;s memory only: an admin has to
-            initialize it again with its key material.
+            The key is kept in Core&apos;s memory only. Initializing it again
+            takes encryption_key:initialize on it, with its key material.
           </Text>
         ))}
     </>

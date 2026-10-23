@@ -308,7 +308,7 @@ pub fn token_revoke_self() {}
   responses(
     (status = 200, description = "`data.data` holds the value(s), `data.metadata` the version", body = VaultEnvelope),
     (status = 400, description = "A path over 4096 bytes, a name with surrounding whitespace, or an unparseable `version`", body = VaultErrors),
-    (status = 403, description = "Environment not granted", body = VaultErrors),
+    (status = 403, description = "Needs secret:read on the environment", body = VaultErrors),
     (status = 404, description = "No secret at the path, or an archived secret's version to a non-admin (empty `errors`), or a deleted / destroyed version (its metadata, `data` null)", body = VaultErrors),
   ),
 )]
@@ -327,7 +327,7 @@ pub fn read_kv_secret() {}
   responses(
     (status = 200, description = "The created version's metadata", body = VaultEnvelope),
     (status = 400, description = "Bad payload, check-and-set mismatch, a path over 4096 bytes, or a name with surrounding whitespace", body = VaultErrors),
-    (status = 403, description = "Environment write not granted", body = VaultErrors),
+    (status = 403, description = "Needs secret:create (a new secret) or secret:update on the environment", body = VaultErrors),
   ),
 )]
 pub fn write_kv_secret() {}
@@ -344,7 +344,7 @@ pub fn write_kv_secret() {}
   responses(
     (status = 204, description = "Archived"),
     (status = 400, description = "A path over 4096 bytes, or a name with surrounding whitespace", body = VaultErrors),
-    (status = 403, description = "Environment write not granted", body = VaultErrors),
+    (status = 403, description = "Needs secret:delete on the environment", body = VaultErrors),
     (status = 404, description = "No active secret at the path", body = VaultErrors),
   ),
 )]
@@ -363,7 +363,7 @@ pub fn delete_kv_secret() {}
   responses(
     (status = 200, description = "`data.versions`, `data.current_version` — or `data.keys` for LIST", body = VaultEnvelope),
     (status = 400, description = "A path over 4096 bytes, a name with surrounding whitespace (but for LIST), or an unparseable query", body = VaultErrors),
-    (status = 403, description = "Environment not granted (for LIST: nor any environment below it)", body = VaultErrors),
+    (status = 403, description = "Needs secret:list on the environment (for LIST: or on one below it)", body = VaultErrors),
     (status = 404, description = "Nothing at the path, or an archived secret's metadata to a non-admin (empty `errors`)", body = VaultErrors),
   ),
 )]
@@ -398,7 +398,7 @@ pub fn list_kv_environments() {}
   responses(
     (status = 204, description = "Archived, or permanently removed"),
     (status = 400, description = "A path over 4096 bytes, or a name with surrounding whitespace", body = VaultErrors),
-    (status = 403, description = "Environment write not granted, or the permanent removal of an archived secret by a non-admin (it takes an admin)", body = VaultErrors),
+    (status = 403, description = "Needs secret:delete on the environment, and secret:purge to remove an archived secret", body = VaultErrors),
     (status = 404, description = "Nothing at the path", body = VaultErrors),
   ),
 )]
@@ -417,7 +417,7 @@ pub fn delete_kv_metadata() {}
   responses(
     (status = 204, description = "Archived"),
     (status = 400, description = "A non-current version was targeted, a path over 4096 bytes, or a name with surrounding whitespace", body = VaultErrors),
-    (status = 403, description = "Environment write not granted", body = VaultErrors),
+    (status = 403, description = "Needs secret:delete on the environment", body = VaultErrors),
     (status = 404, description = "No active secret at the path", body = VaultErrors),
   ),
 )]
@@ -437,7 +437,7 @@ pub fn delete_kv_versions() {}
     (status = 204, description = "Restored"),
     (status = 200, description = "Restored under a ` (restored)` name, see `warnings`", body = VaultEnvelope),
     (status = 400, description = "A path over 4096 bytes, or a name with surrounding whitespace", body = VaultErrors),
-    (status = 403, description = "Environment write not granted", body = VaultErrors),
+    (status = 403, description = "Needs secret:restore on the environment", body = VaultErrors),
     (status = 404, description = "No archived secret at the path", body = VaultErrors),
   ),
 )]
@@ -456,7 +456,7 @@ pub fn undelete_kv_secret() {}
   responses(
     (status = 204, description = "Versions destroyed"),
     (status = 400, description = "The current version was targeted, a path over 4096 bytes, or a name with surrounding whitespace", body = VaultErrors),
-    (status = 403, description = "Environment write not granted, or not an admin (destroying versions takes one)", body = VaultErrors),
+    (status = 403, description = "Needs secret:purge on the environment (destroying versions removes their data for good)", body = VaultErrors),
     (status = 404, description = "No secret at the path", body = VaultErrors),
   ),
 )]

@@ -21,6 +21,7 @@ use crate::{
   request_body(content = CreateNode),
   responses(
     (status = 200, description = "The created node", body = CreateNodeResponse),
+    (status = 403, description = "Needs file:create covering the new node's path", body = mogh_error::Serror),
     (status = 400, description = "An invalid name, a perm above 0o7777, or a parent that is no active folder", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
@@ -29,7 +30,9 @@ use crate::{
 )]
 pub fn create_node() {}
 
-/// Create filesystem node. A file's data encrypts under the
+/// Create filesystem node. Needs `file:create` covering the new
+/// node's path: the filesystem, or a path entry on the parent or
+/// above it (403). A file's data encrypts under the
 /// filesystem's key, which must be usable first, so no file is
 /// left without data: 409 for an archived key or one awaiting
 /// initialization, 503 for one failing to load (its KMS / key
@@ -147,12 +150,24 @@ pub type CreateNodeResponse = NodeEntity;
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeResponse),
     (status = 400, description = "The node is archived, or on an archived filesystem: restore it first; an invalid name or a perm above 0o7777", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:update on the node (a new name: file:rename, and file:read and file:create at the new path; a new parent: file:move, file:read and file:create at the destination)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_node() {}
 
 /// Update a filesystem node. Response: [UpdateNodeResponse].
+///
+/// Each part needs its capability on the node (its filesystem, or
+/// a path entry covering it; a folder's rename or move needs it on
+/// everything below the folder too): `perm`, `checkpointing` and
+/// `interpolation` `file:update`, a new name `file:rename`, a new
+/// parent `file:move`. A rename or a move lands the node at a new
+/// path, which hands it to that path's readers: it also takes
+/// `file:read` on the node (a folder's subtree included) and
+/// `file:create` covering the new path. The request needs one of
+/// its parts' capabilities (403 otherwise); a name or parent sent
+/// unchanged needs nothing more.
 ///
 /// An archived node, or a node on an archived filesystem, is a 400:
 /// restore it first.
@@ -551,12 +566,18 @@ pub type RotateNodeEnvelopeKeyResponse = NodeEntity;
   request_body(content = MoveNode),
   responses(
     (status = 200, description = "The moved node", body = MoveNodeResponse),
+    (status = 403, description = "Needs file:move and file:read on the node (a folder's subtree included), and file:create covering the destination", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn move_node() {}
 
 /// Move a filesystem node, including between filesystems. Response: [MoveNodeResponse].
+///
+/// Move a node to another folder, or another filesystem. Needs
+/// `file:move` and `file:read` on the node (a folder's subtree
+/// included), and `file:create` covering the destination (403):
+/// the move hands the node to the destination's readers.
 ///
 /// A move into another filesystem re-homes the whole subtree
 /// (fresh inodes there) and re-wraps its file data under the
@@ -583,7 +604,10 @@ pub struct MoveNode {
   pub id: NodeId,
   /// Move the node onto this filesystem. It must exist and not be
   /// archived (404); passing the node's own filesystem is a plain
-  /// reparent, keeping every inode in the subtree.
+  /// reparent, keeping every inode in the subtree. Another
+  /// filesystem needs `file:create` there and `file:read` on the
+  /// node's own: the move hands the files to the destination's
+  /// readers.
   pub filesystem: Option<FilesystemId>,
   /// parent inode number, or 1 for filesystem root. Must be an
   /// active folder on the destination filesystem (404).
@@ -614,13 +638,17 @@ pub type MoveNodeResponse = NodeEntity;
   request_body(content = CopyNode),
   responses(
     (status = 200, description = "The root of the copy", body = CopyNodeResponse),
+    (status = 403, description = "Needs file:read on the source (a folder's subtree included) and file:create covering the copy's path", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given id", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn copy_node() {}
 
-/// Copy a node. Folders copy recursively with everything under
+/// Copy a node. Needs `file:read` on the source (a folder's subtree
+/// included) and `file:create` covering where the copy lands (403):
+/// a copy hands the source's contents to the destination's readers.
+/// Folders copy recursively with everything under
 /// them, entirely server side, from a snapshot of the source tree
 /// (a copy landing inside the tree is not picked up again). File
 /// data is decrypted and re-encrypted per copy: envelopes bind to
@@ -663,20 +691,23 @@ pub type CopyNodeResponse = NodeEntity;
   request_body(content = DeleteNode),
   responses(
     (status = 200, description = "The deleted nodes", body = [NodeEntity]),
-    (status = 403, description = "No write access to the filesystem, or the node is archived and the client is not an admin", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:delete on the node and its subtree (an archived node: file:purge; move_children: file:move, file:read and file:create at the destination)", body = mogh_error::Serror),
     (status = 404, description = "Node not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_node() {}
 
-/// Delete a filesystem node. Response: [DeleteNodeResponse].
+/// Delete a filesystem node. Needs `file:delete` on an active one
+/// (a folder's subtree included). Response: [DeleteNodeResponse].
 ///
 /// An active node is moved to the archive (folders take their whole
-/// subtree along, unless `move_children` is passed), from which it
+/// subtree along, unless `move_children` is passed, which is a move
+/// of each child: `file:move` and `file:read` on them, and
+/// `file:create` covering where they land), from which it
 /// can be restored ([RestoreNode]) or deleted again. Deleting an
 /// already archived node removes it (and its subtree) permanently,
-/// which takes an admin: anyone else's is refused (403).
+/// which needs `file:purge` on it (403 otherwise).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -722,6 +753,7 @@ pub type DeleteNodeResponse = Vec<NodeEntity>;
   request_body(content = BatchDeleteNodes),
   responses(
     (status = 200, description = "The deleted files / folders", body = [NodeEntity]),
+    (status = 403, description = "Needs file:delete or file:purge", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -731,9 +763,11 @@ pub fn batch_delete_nodes() {}
 ///
 /// Note. Not compatible with 'move_children'.
 ///
-/// For non-admin clients, ids without filesystem write permission
-/// are filtered out (check the response for what actually
-/// deleted), and so are archived ids: only an admin purges. Any
+/// Needs `file:delete` or `file:purge` (403 when neither is held
+/// anywhere). Active ids on filesystems the client holds no
+/// `file:delete` on are left out (check the response for what
+/// actually deleted), and so are archived ids on filesystems it
+/// holds no `file:purge` on. Any
 /// other failure — an unknown id, or an active node on a
 /// provider-managed filesystem — refuses the whole request before
 /// anything is deleted.
@@ -780,7 +814,9 @@ pub type BatchDeleteNodesResponse = Vec<NodeEntity>;
 pub fn restore_node() {}
 
 /// Restore an archived node, along with all its archived
-/// descendants. Response: [RestoreNodeResponse].
+/// descendants. Needs `file:restore` on the node by the path it
+/// comes back to, a folder's subtree included (403).
+/// Response: [RestoreNodeResponse].
 ///
 /// If an active sibling took a restored node's name in the meantime,
 /// the restored node is renamed with a ` (restored)` suffix (before
@@ -824,6 +860,7 @@ pub type RestoreNodeResponse = Vec<NodeEntity>;
   request_body(content = BatchRestoreNodes),
   responses(
     (status = 200, description = "The restored nodes", body = [NodeEntity]),
+    (status = 403, description = "Needs file:restore", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -832,9 +869,10 @@ pub fn batch_restore_nodes() {}
 /// Batch restore archived nodes, each along with all its archived
 /// descendants. Response: [BatchRestoreNodesResponse].
 ///
-/// For non-admin clients, ids without filesystem write permission
-/// are filtered out (check the response for what actually
-/// restored). An unknown id, or one on a provider-managed
+/// Needs `file:restore` (403 when it is held nowhere). Ids on
+/// filesystems the client holds no `file:restore` on are left out
+/// (check the response for what actually restored). An
+/// unknown id, or one on a provider-managed
 /// filesystem, refuses the whole request before anything is
 /// restored. Restores then apply per id in order (see
 /// [RestoreNode]), all or nothing: any failure rolls back the
@@ -931,7 +969,10 @@ crate::redact::debug_redacting!(SyncFilesystemFile {
 /// alone unless `delete_unlisted` is set, which deletes them with
 /// the usual archive-before-delete semantics.
 ///
-/// Filesystems populated by a provider refuse the sync
+/// Needs `file:read` covering the target folder and everything
+/// below it (403), then `file:create`, `file:update` and
+/// `file:delete` covering it for what the sync adds, changes and
+/// archives. Filesystems populated by a provider refuse the sync
 /// (400): their files change through the source. Creates encrypt
 /// under the filesystem's key, which must be usable before any
 /// write (409 / 503, as at [CreateNode]).

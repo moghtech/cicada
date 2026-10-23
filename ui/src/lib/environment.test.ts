@@ -1,8 +1,13 @@
+import { Types } from "cicada_client";
 import { describe, expect, it } from "vitest";
 import {
   environmentHref,
+  environmentTree,
   isInSubtree,
   listedAncestors,
+  mayCreateUnder,
+  mayMove,
+  mayMoveUnder,
   splitPath,
   validateRemoteEnvironmentRef,
 } from "./environment";
@@ -126,6 +131,86 @@ describe("isInSubtree", () => {
     ["App/prod", "app"],
   ])("keeps %j out of %j", (path, root) => {
     expect(isInSubtree(path, root)).toBe(false);
+  });
+});
+
+describe("nesting under a parent", () => {
+  const { EnvironmentAttach, EnvironmentUpdate, SecretList, SecretRead } =
+    Types.Capability;
+  /** A parent's record, the client holding `capabilities` on it. */
+  const parent = (...capabilities: Types.Capability[]) => ({ capabilities });
+
+  it("creates with environment:attach, and secret:read while implied group access is on", () => {
+    expect(mayCreateUnder(parent(EnvironmentAttach), false)).toBe(true);
+    expect(mayCreateUnder(parent(EnvironmentAttach), true)).toBe(false);
+    expect(mayCreateUnder(parent(EnvironmentAttach, SecretRead), true)).toBe(
+      true,
+    );
+    // Reading or updating it is no attach.
+    expect(
+      mayCreateUnder(parent(SecretList, SecretRead, EnvironmentUpdate), false),
+    ).toBe(false);
+    expect(mayCreateUnder(undefined, false)).toBe(false);
+  });
+
+  it("moves with environment:attach and secret:read in every configuration", () => {
+    expect(mayMoveUnder(parent(EnvironmentAttach, SecretRead))).toBe(true);
+    expect(mayMoveUnder(parent(EnvironmentAttach))).toBe(false);
+    expect(mayMoveUnder(parent(SecretRead, EnvironmentUpdate))).toBe(false);
+  });
+});
+
+describe("moving an environment", () => {
+  const { EnvironmentMove, EnvironmentUpdate, SecretList, SecretRead } =
+    Types.Capability;
+  /** The moved environment's record, the client holding
+   * `capabilities` on it. */
+  const moved = (...capabilities: Types.Capability[]) => ({ capabilities });
+
+  /** A move hands what it moves to the policies granting everything
+   * below the new parent or one of its ancestors: Core takes the
+   * read, implied group access on or off. */
+  it("takes environment:move and secret:read on it", () => {
+    expect(mayMove(moved(EnvironmentMove, SecretRead))).toBe(true);
+    expect(mayMove(moved(EnvironmentMove, SecretList))).toBe(false);
+    expect(mayMove(moved(SecretRead, EnvironmentUpdate))).toBe(false);
+    expect(mayMove(undefined)).toBe(false);
+  });
+});
+
+describe("environmentTree", () => {
+  const ENVIRONMENTS = [
+    { id: "env_app", path: "app" },
+    { id: "env_prod", path: "app/prod", parent: "env_app" },
+    { id: "env_eu", path: "app/prod/eu", parent: "env_prod" },
+    { id: "env_app2", path: "app2" },
+  ];
+
+  it("tells an environment at or below another by their paths", () => {
+    const tree = environmentTree(ENVIRONMENTS);
+    expect(tree("env_app", "env_app")).toBe(true);
+    expect(tree("env_prod", "env_app")).toBe(true);
+    expect(tree("env_eu", "env_app")).toBe(true);
+    expect(tree("env_eu", "env_prod")).toBe(true);
+    expect(tree("env_app", "env_prod")).toBe(false);
+    // A sibling sharing the name as a prefix.
+    expect(tree("env_app2", "env_app")).toBe(false);
+  });
+
+  /** A subtree held on app lists the environments below it, not
+   * app. */
+  it("reads an anchor out of sight through its children", () => {
+    const tree = environmentTree(ENVIRONMENTS.slice(1));
+    expect(tree("env_eu", "env_app")).toBe(true);
+    expect(tree("env_app2", "env_app")).toBe(false);
+    // Out of sight without children: below none.
+    expect(tree("env_eu", "env_gone")).toBe(false);
+  });
+
+  it("knows nothing of an environment out of sight", () => {
+    expect(environmentTree(ENVIRONMENTS)("env_archived", "env_app")).toBe(
+      undefined,
+    );
   });
 });
 

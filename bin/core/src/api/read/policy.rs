@@ -1,4 +1,5 @@
 use cicada_client::api::read::{GetPolicy, ListPolicies};
+use cicada_client::entities::capability::Capability;
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -14,9 +15,10 @@ impl Resolve<ReadArgs> for ListPolicies {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    client.require(Capability::PolicyRead).await?;
     list_all_policies(
       &self.terms,
+      &self.groups,
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
     )
@@ -29,7 +31,7 @@ impl Resolve<ReadArgs> for GetPolicy {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    client.require(Capability::PolicyRead).await?;
     query::policy::get_policy(self.id).await
   }
 }

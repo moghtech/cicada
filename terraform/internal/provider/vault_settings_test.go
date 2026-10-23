@@ -252,8 +252,9 @@ func TestVaultSettingsDataSource(t *testing.T) {
 // provider's `namespace` or `kv_mount` warns, on that attribute, that
 // every encryption key living on the provider relocates (Core never
 // rewrites a key's stored `path`) and every mapping's path is
-// reinterpreted, saying from what to what and that the change is a
-// super admin's while keys live on it; and that nothing else warns: an
+// reinterpreted, saying from what to what and that the change takes
+// `encryption_key:custody` on the keys living on it; and that nothing
+// else warns: an
 // unchanged plan, a rename, `auth_mount` (which moves no key), a create
 // and a replacement (a new `kind`). A value known only at apply may
 // change, so it warns too. The warning never refuses the plan nor
@@ -286,7 +287,7 @@ func TestVaultRelocationWarning(t *testing.T) {
 		{"renamed", &prior, set("name", tfString("vault-2")), "", nil},
 		{"approle mount changed", &prior, set("auth_mount", tfString("auth/other")), "", nil},
 		{"kv mount changed", &prior, set("kv_mount", tfString("teams/b")), "kv_mount",
-			[]string{"from `teams/a` to `teams/b`", "never rewrites a stored `path`", "super-admin key", "every secret mapping"}},
+			[]string{"from `teams/a` to `teams/b`", "never rewrites a stored `path`", "`encryption_key:custody` on them", "every secret mapping"}},
 		{"kv mount removed", &prior, set("kv_mount", omit), "kv_mount",
 			[]string{"from `teams/a` to unset (the first segment of a key's or mapping's `path` names the mount)"}},
 		{"kv mount set", &noMount, config, "kv_mount", []string{"from unset (the first segment of a key's or mapping's `path` " +
@@ -332,7 +333,7 @@ func TestVaultRelocationWarning(t *testing.T) {
 		{"namespace", "reinterprets every secret mapping's `path`"},
 		{"kv_mount", "relocates every encryption key"},
 		{"kv_mount", "reinterprets every secret mapping's `path`"},
-		{"auth_mount", "**super-admin** key while encryption keys live on the provider"},
+		{"auth_mount", "`encryption_key:custody` on the encryption keys living on the provider"},
 	} {
 		attr := resourceSchemaOf(t, &providerResource{}).Attributes[c.attr]
 		if !strings.Contains(attr.GetMarkdownDescription(), c.says) {

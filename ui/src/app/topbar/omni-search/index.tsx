@@ -46,7 +46,8 @@ export default function OmniSearch() {
  * Spotlight follows Mantine's one default store, so a second would
  * open with the first, stacked under it. */
 export function OmniSearchSpotlight() {
-  const { search, setSearch, actions, tooShort } = useOmniSearch();
+  const { search, setSearch, actions, tooShort, searchDenied } =
+    useOmniSearch();
   useShiftKeyListener("S", () => spotlight.open());
   // Whether closing the search empties its query, remembered per
   // browser.
@@ -78,6 +79,11 @@ export function OmniSearchSpotlight() {
           <Text c="dimmed" size="sm" px="md" py="xs">
             Type at least {MIN_SEARCH_TERM_LENGTH} letters or digits in a row to
             search.
+          </Text>
+        )}
+        {searchDenied && (
+          <Text c="dimmed" size="sm" px="md" py="xs">
+            Searching the resources takes search:read: only the pages match.
           </Text>
         )}
         {actions.map((group) => (

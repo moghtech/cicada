@@ -1,3 +1,5 @@
+import type { Types } from "cicada_client";
+
 /*
  * Core's name rules (bin/core/src/names.rs), mirrored so a form shows
  * Core's refusal while the name is typed rather than after a round
@@ -56,6 +58,29 @@ export function labelError(name: string): string | null {
 }
 
 /**
+ * A role's name (`custom_role_name`): a label ({@link labelError})
+ * no other role has. A built-in role's name is reserved (400),
+ * another custom role's taken (409). `roles` are the roles listed
+ * (none known while they load), `own` the id of the role being
+ * renamed, whose own name is no clash.
+ */
+export function roleNameError(
+  name: string,
+  roles: Types.RoleEntity[] | undefined,
+  own?: string,
+): string | null {
+  const error = labelError(name);
+  if (error) return error;
+  const clash = roles?.find(
+    (role) => role.name === name.trim() && role.id !== own,
+  );
+  if (!clash) return null;
+  return clash.builtin
+    ? "A built-in role has this name"
+    : "A role of this name exists";
+}
+
+/**
  * A single path component (`validate_name`): a node's name, and the
  * rule filesystem and environment names build on. On a device each is
  * one directory entry, so not empty, not `.` or `..`, without `/` or
@@ -70,6 +95,46 @@ export function pathComponentError(name: string): string | null {
   if (trimmed.includes("/")) return "Name cannot contain '/'";
   if (trimmed.includes("\0")) return "Name cannot contain NUL characters";
   return nameLengthError(trimmed, MAX_NAME_BYTES);
+}
+
+/**
+ * A node's name, a file's or a folder's (`validate_node_name`): a
+ * path component ({@link pathComponentError}) other than `*`. In a
+ * policy's path entry (`<filesystem id>/<path>/*`) a trailing `*` is
+ * everything below the folder, so no node is named it. A filesystem
+ * or an environment may still be.
+ */
+export function nodeNameError(name: string): string | null {
+  const component = pathComponentError(name);
+  if (component) return component;
+  if (name.trim() === "*") {
+    return "Name cannot be '*' (in a policy's path entry a trailing '*' is everything below the folder)";
+  }
+  return null;
+}
+
+/**
+ * Core's rule for the path of a policy's path entry
+ * (`<filesystem id>/<path>`, see `ScopeInput::filesystems`): node
+ * names ({@link nodeNameError}) joined by `/`, each as written. So no
+ * empty component (no leading, trailing or doubled `/`), none `.`,
+ * `..` or `*`, and none padded with whitespace, which Core refuses
+ * rather than trims. The path need not exist. Returns the error
+ * message to show, or null when Core takes the path.
+ */
+export function entryPathError(path: string): string | null {
+  if (!path) return "Enter a path inside the filesystem, like certs/ca.pem";
+  for (const component of path.split("/")) {
+    if (!component) {
+      return "A path cannot start or end with '/', nor repeat it";
+    }
+    if (component.trim() !== component) {
+      return `The component '${component}' has surrounding whitespace`;
+    }
+    const error = nodeNameError(component);
+    if (error) return `'${component}': ${error}`;
+  }
+  return null;
 }
 
 /**

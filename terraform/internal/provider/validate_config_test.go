@@ -108,8 +108,9 @@ func TestTrustedIssuerValidateConfig(t *testing.T) {
 }
 
 // TestOnboardingKeyValidateConfig checks the binding rules at plan
-// time, before a partial change could plan a replacement: both of
-// `issuer_id` / `rule_id` or neither, and no `private_key` with them.
+// time, before a partial change could plan a replacement: `issuer_id`
+// only with `rule_id` (which alone binds the key, its issuer taken
+// from the rule), and no `private_key` with them.
 func TestOnboardingKeyValidateConfig(t *testing.T) {
 	base := map[string]tftypes.Value{"name": tfString("pods")}
 	runValidateConfig(t, &onboardingKeyResource{}, []validateCase{
@@ -117,7 +118,7 @@ func TestOnboardingKeyValidateConfig(t *testing.T) {
 		{"key pair with a key", merge(base, map[string]tftypes.Value{"private_key": tfString(testSigningKey)}), true},
 		{"bound", merge(base, map[string]tftypes.Value{"issuer_id": tfString("k8s"), "rule_id": tfString("periphery")}), true},
 		{"issuer only", merge(base, map[string]tftypes.Value{"issuer_id": tfString("k8s")}), false},
-		{"rule only", merge(base, map[string]tftypes.Value{"rule_id": tfString("periphery")}), false},
+		{"rule only", merge(base, map[string]tftypes.Value{"rule_id": tfString("periphery")}), true},
 		{"bound with a key", merge(base, map[string]tftypes.Value{"issuer_id": tfString("k8s"), "rule_id": tfString("periphery"), "private_key": tfString(testSigningKey)}), false},
 		{"bound to an issuer of the same apply", merge(base, map[string]tftypes.Value{"issuer_id": tfUnknownString(), "rule_id": tfUnknownString()}), true},
 		{"unknown issuer without a rule", merge(base, map[string]tftypes.Value{"issuer_id": tfUnknownString()}), false},
@@ -839,6 +840,24 @@ func TestNormalizedValueValidators(t *testing.T) {
 		{"environment path", environmentId, "app/prod", false},
 		{"environment root name", environmentId, "app", false},
 		{"padded environment id", environmentId, "env_01j9 ", false},
+		// Core reads an id back in lowercase.
+		{"environment id in capitals", environmentId, "env_01J9ZQ3V6SK2M8F4D0C7B5A3E1", false},
+		// A path under a root named like an id.
+		{"environment path under env_", environmentId, "env_app/prod", false},
+		// Only a policy's `environments` take subtree entries
+		// (TestPolicyScopeEntries).
+		{"environment subtree entry", environmentId, "env_01j9zq3v6sk2m8f4d0c7b5a3e1/*", false},
+		{"filesystem id", filesystemId, "fs_01j9zq3v6sk2m8f4d0c7b5a3e1", true},
+		{"filesystem subtree entry", filesystemId, "fs_01j9zq3v6sk2m8f4d0c7b5a3e1/*", false},
+		// A path entry is a policy's `filesystems` entry (scopeEntry,
+		// TestPolicyScopeEntries), never a filesystem id.
+		{"filesystem path entry", filesystemId, "fs_01j9zq3v6sk2m8f4d0c7b5a3e1/certs/*", false},
+		{"encryption key id", encryptionKeyId, "enckey_01j9zq3v6sk2m8f4d0c7b5a3e1", true},
+		{"encryption key name", encryptionKeyId, "main", false},
+		{"encryption key subtree entry", encryptionKeyId, "enckey_01j9zq3v6sk2m8f4d0c7b5a3e1/*", false},
+		{"provider id", cicadaProviderId, "prov_01j9zq3v6sk2m8f4d0c7b5a3e1", true},
+		{"provider name", cicadaProviderId, "vault", false},
+		{"provider subtree entry", cicadaProviderId, "prov_01j9zq3v6sk2m8f4d0c7b5a3e1/*", false},
 	}
 	for _, c := range cases {
 		var res validator.StringResponse
@@ -887,6 +906,8 @@ func TestNormalizedAttributesAreGuarded(t *testing.T) {
 		&deviceResource{}:        {"name": space},
 		&onboardingKeyResource{}: {"name": space},
 		&policyResource{}:        {"name": space},
+		&roleResource{}:          {"name": space},
+		&builtinRoleResource{}:   {"name": space},
 	}
 	for r, attrs := range guarded {
 		s := resourceSchemaOf(t, r)
@@ -903,12 +924,31 @@ func TestNormalizedAttributesAreGuarded(t *testing.T) {
 		}
 	}
 
-	// A set of environment ids guards each element.
-	want := setvalidator.ValueStringsAre(environmentId)
+	// A policy scope of environment ids guards each element (`"*"`
+	// and the subtree entries aside), and the filesystem scope each
+	// element (`"*"` and the path entries aside).
+	want := setvalidator.ValueStringsAre(scopeEntry{id: envId, subtrees: true})
 	attr := resourceSchemaOf(t, &policyResource{}).Attributes["environments"]
 	sa, ok := attr.(interface{ SetValidators() []validator.Set })
 	if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
 		t.Errorf("policy environments: not guarded by %q", want.Description(ctx))
+	}
+	want = setvalidator.ValueStringsAre(scopeEntry{id: filesystemId, paths: true})
+	attr = resourceSchemaOf(t, &policyResource{}).Attributes["filesystems"]
+	sa, ok = attr.(interface{ SetValidators() []validator.Set })
+	if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
+		t.Errorf("policy filesystems: not guarded by %q", want.Description(ctx))
+	}
+	// So do the other scopes of ids, which take neither.
+	for name, id := range map[string]validator.String{
+		"encryption_keys": encryptionKeyId, "providers": cicadaProviderId,
+	} {
+		want := setvalidator.ValueStringsAre(scopeEntry{id: id})
+		attr := resourceSchemaOf(t, &policyResource{}).Attributes[name]
+		sa, ok := attr.(interface{ SetValidators() []validator.Set })
+		if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
+			t.Errorf("policy %s: not guarded by %q", name, want.Description(ctx))
+		}
 	}
 
 	// So does every set of groups, which Core trims.
@@ -919,6 +959,17 @@ func TestNormalizedAttributesAreGuarded(t *testing.T) {
 		if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
 			t.Errorf("%T.groups: not guarded by %q", r, want.Description(ctx))
 		}
+	}
+	attr = resourceSchemaOf(t, &policyResource{}).Attributes["managed_groups"]
+	sa, ok = attr.(interface{ SetValidators() []validator.Set })
+	if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
+		t.Errorf("policy managed_groups: not guarded by %q", want.Description(ctx))
+	}
+	// And a policy's roles, which Core trims before resolving them.
+	attr = resourceSchemaOf(t, &policyResource{}).Attributes["roles"]
+	sa, ok = attr.(interface{ SetValidators() []validator.Set })
+	if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
+		t.Errorf("policy roles: not guarded by %q", want.Description(ctx))
 	}
 }
 

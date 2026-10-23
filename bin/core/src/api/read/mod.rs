@@ -9,7 +9,12 @@ use tracing::Instrument as _;
 use typeshare::typeshare;
 use ulid::Ulid;
 
-use cicada_client::entities::log::{LogOperation, LogTargetKind};
+use cicada_client::entities::{
+  capability::Capability,
+  log::{LogOperation, LogTargetKind},
+  typeid::ResourceId,
+};
+use mogh_error::{AddStatusCodeError as _, StatusCode};
 
 use crate::config::{core_config, core_id};
 use crate::{
@@ -20,10 +25,14 @@ use crate::{
   },
   db::{
     query::user::get_user,
-    sql::{check_search_term, check_search_terms},
+    sql::{
+      check_group_filter, check_search_term, check_search_terms,
+    },
   },
+  permission::Access,
 };
 
+pub mod access;
 pub mod api_key;
 pub mod api_token;
 pub mod archive;
@@ -34,6 +43,7 @@ pub mod encryption_key;
 pub mod environment;
 pub mod filesystem;
 pub mod group;
+pub mod health;
 pub mod log;
 pub mod login_provider;
 pub mod node;
@@ -41,6 +51,7 @@ pub mod onboarding_key;
 pub mod policy;
 pub mod provider;
 pub mod recovery_key;
+pub mod role;
 pub mod search;
 pub mod secret;
 pub mod secret_mapping;
@@ -67,25 +78,38 @@ pub struct ReadArgs {
   pub(crate) found_node: std::sync::OnceLock<audit::FoundNode>,
 }
 
-/// A record whose connection config only admins read: the
-/// providers (endpoints, credential ids, token and certificate
-/// paths) and the encryption keys (key locations). What goes is the
-/// record's own `redact_config`, next to its fields in
-/// cicada_client; every read serving these records (their List /
-/// Get reads, Search) applies it through [redact_for_client] /
-/// [served_record], so the tier is decided in one place and a new
-/// kind or surface takes it by implementing this.
-pub(crate) trait AdminConfig {
+/// A record whose connection config takes its `:read` capability:
+/// the providers (endpoints, credential ids, token and certificate
+/// paths) and the encryption keys (key locations). Any capability
+/// on one lists it (its `:list`, implied by the others), redacted
+/// to the record's own `redact_config`, next to its fields in
+/// cicada_client. Every surface serving these records (their List /
+/// Get reads, Search, the writes' answers) applies it through
+/// [redact_unread] / [served_record], so the tier is decided in one
+/// place and a new kind or surface takes it by implementing this.
+pub(crate) trait ConfigRecord {
+  type Id: ResourceId;
+  /// The capability listing the record.
+  const LIST: Capability;
+  /// The capability its full record needs.
+  const READ: Capability;
+  fn id(&self) -> &Self::Id;
   /// Strips the connection config, keeping the identity and status
   /// the UI resolves references and renders selectors with.
   fn redact(&mut self);
-  /// Whether the record is archived (the archive's: admins only).
+  /// Whether the record is archived (the archive's: `:read` only).
   fn archived(&self) -> bool;
 }
 
-macro_rules! admin_config {
-  ($($record:ty),* $(,)?) => {$(
-    impl AdminConfig for $record {
+macro_rules! config_record {
+  ($($record:ty => $id:ty, $list:ident, $read:ident);* $(;)?) => {$(
+    impl ConfigRecord for $record {
+      type Id = $id;
+      const LIST: Capability = Capability::$list;
+      const READ: Capability = Capability::$read;
+      fn id(&self) -> &$id {
+        &self.id
+      }
       fn redact(&mut self) {
         self.redact_config()
       }
@@ -96,53 +120,66 @@ macro_rules! admin_config {
   )*};
 }
 
-admin_config!(
-  cicada_client::entities::provider::ProviderRecord,
-  cicada_client::entities::encryption_key::EncryptionKeyEntity,
+config_record!(
+  cicada_client::entities::provider::ProviderRecord =>
+    cicada_client::entities::provider::ProviderId,
+    ProviderList,
+    ProviderRead;
+  cicada_client::entities::encryption_key::EncryptionKeyEntity =>
+    cicada_client::entities::encryption_key::EncryptionKeyId,
+    EncryptionKeyList,
+    EncryptionKeyRead;
 );
 
-/// The redaction tier of the reads serving [AdminConfig] records:
-/// admins get them whole, every other client redacted.
-pub(crate) fn redact_for_client<T: AdminConfig>(
-  client: &Client,
+/// The redaction tier of [ConfigRecord] records: whole where the
+/// client holds their `:read`, redacted elsewhere.
+pub(crate) fn redact_unread<T: ConfigRecord>(
+  access: &Access,
   records: &mut [T],
 ) {
-  if client.is_admin_user() {
-    return;
-  }
   for record in records {
-    record.redact();
+    if !access.allows(T::READ, record.id()) {
+      record.redact();
+    }
   }
 }
 
-/// The Get of an [AdminConfig] record: an archived one is the
-/// archive's (a non admin gets the 404 of a missing one, `missing`
-/// the lookup's own message, see [hide_archived]), and the rest is
-/// served on the tier of [redact_for_client].
-pub(crate) fn served_record<T: AdminConfig>(
-  client: &Client,
+/// The Get of a [ConfigRecord] record. One the client does not
+/// list is the 404 of a missing one (`missing` the lookup's own
+/// message), so it cannot probe which ids exist, and so is an
+/// archived one without its `:read` (the archive's). The rest is
+/// served on the tier of [redact_unread].
+pub(crate) fn served_record<T: ConfigRecord>(
+  access: &Access,
   mut record: T,
   missing: &str,
 ) -> mogh_error::Result<T> {
-  crate::permission::hide_archived(
-    client,
-    record.archived(),
-    missing,
-  )?;
-  redact_for_client(client, std::slice::from_mut(&mut record));
+  let visible = if record.archived() {
+    access.allows(T::READ, record.id())
+  } else {
+    access.allows(T::LIST, record.id())
+  };
+  if !visible {
+    return Err(
+      mogh_error::anyhow::anyhow!("{missing}")
+        .status_code(StatusCode::NOT_FOUND),
+    );
+  }
+  redact_unread(access, std::slice::from_mut(&mut record));
   Ok(record)
 }
 
-/// The sort for a listing whose rows are redacted for non admins:
-/// sorting by the redacted column (`redacted`) would leak the
-/// hidden values' relative order through the row order, so for
-/// non-admin clients it falls back to the default sort.
-pub(crate) fn admin_sort<T: Default + PartialEq + Copy>(
-  client: &Client,
+/// The sort for a listing whose rows may be redacted: sorting by
+/// the redacted column (`redacted`) would leak the hidden values'
+/// relative order through the row order, so a client not reading
+/// every record (`read` on everything) gets the default sort.
+pub(crate) fn config_sort<T: Default + PartialEq + Copy>(
+  access: &Access,
+  read: Capability,
   by: T,
   redacted: T,
 ) -> T {
-  if by == redacted && !client.is_admin_user() {
+  if by == redacted && !access.everywhere(read) {
     T::default()
   } else {
     by
@@ -169,6 +206,7 @@ pub(crate) enum ReadRequest {
   GetUsername(GetUsername),
   Search(Search),
   GetCounts(GetCounts),
+  GetHealth(GetHealth),
   ListArchive(ListArchive),
 
   // ==== GROUP ====
@@ -191,6 +229,14 @@ pub(crate) enum ReadRequest {
   // ==== POLICY ====
   ListPolicies(ListPolicies),
   GetPolicy(GetPolicy),
+
+  // ==== ROLE ====
+  ListRoles(ListRoles),
+  GetRole(GetRole),
+  ListCapabilities(ListCapabilities),
+  GetMyAccess(GetMyAccess),
+  GetEffectiveAccess(GetEffectiveAccess),
+  ExplainAccess(ExplainAccess),
 
   // ==== FILESYSTEM ====
   ListFilesystems(ListFilesystems),
@@ -291,6 +337,7 @@ impl ReadRequest {
       | GetUsername(_)
       | Search(_)
       | GetCounts(_)
+      | GetHealth(_)
       | ListArchive(_)
       | ListGroups(_)
       | ListUsers(_)
@@ -303,6 +350,12 @@ impl ReadRequest {
       | ListRecoveryKeys(_)
       | ListPolicies(_)
       | GetPolicy(_)
+      | ListRoles(_)
+      | GetRole(_)
+      | ListCapabilities(_)
+      | GetMyAccess(_)
+      | GetEffectiveAccess(_)
+      | ExplainAccess(_)
       | ListFilesystems(_)
       | GetFilesystem(_)
       | ListArchivedFilesystems(_)
@@ -405,7 +458,9 @@ impl ReadRequest {
   /// before anything about it is recorded): the List* reads'
   /// search `terms`, each one an `ILIKE` per row, the Search
   /// keyword, a trigram comparison per row (see
-  /// [check_search_terms]), and the environments a read names
+  /// [check_search_terms]), the group filters of the principal,
+  /// policy and group listings ([check_group_filter]), and the
+  /// environments a read names
   /// (see [check_environment_references]). Exhaustive on purpose,
   /// like [Self::audit_targets]: a new read taking such input must
   /// bound it here.
@@ -436,11 +491,26 @@ impl ReadRequest {
         check_environment_references(&r.environments)
       }
 
-      ListGroups(r) => check_search_terms(&r.terms),
-      ListUsers(r) => check_search_terms(&r.terms),
-      ListDevices(r) => check_search_terms(&r.terms),
-      ListOnboardingKeys(r) => check_search_terms(&r.terms),
-      ListPolicies(r) => check_search_terms(&r.terms),
+      ListGroups(r) => {
+        check_search_terms(&r.terms)?;
+        check_group_filter(&r.names)
+      }
+      ListUsers(r) => {
+        check_search_terms(&r.terms)?;
+        check_group_filter(&r.groups)
+      }
+      ListDevices(r) => {
+        check_search_terms(&r.terms)?;
+        check_group_filter(&r.groups)
+      }
+      ListOnboardingKeys(r) => {
+        check_search_terms(&r.terms)?;
+        check_group_filter(&r.groups)
+      }
+      ListPolicies(r) => {
+        check_search_terms(&r.terms)?;
+        check_group_filter(&r.groups)
+      }
       ListFilesystems(r) => check_search_terms(&r.terms),
       ListArchivedFilesystems(r) => check_search_terms(&r.terms),
       ListNodes(r) => check_search_terms(&r.terms),
@@ -465,6 +535,7 @@ impl ReadRequest {
       | GetCoreInfo(_)
       | GetUsername(_)
       | GetCounts(_)
+      | GetHealth(_)
       | ListArchive(_)
       | GetUser(_)
       | GetDevice(_)
@@ -472,6 +543,12 @@ impl ReadRequest {
       | GetOnboardingKey(_)
       | ListRecoveryKeys(_)
       | GetPolicy(_)
+      | ListRoles(_)
+      | GetRole(_)
+      | ListCapabilities(_)
+      | GetMyAccess(_)
+      | GetEffectiveAccess(_)
+      | ExplainAccess(_)
       | GetFilesystem(_)
       | GetNodeInfo(_)
       | GetFilesystemFiles(_)
@@ -683,7 +760,8 @@ async fn handler(
         parent: None,
         "ReadRequest",
         %method,
-        client = %client
+        client = %client,
+        requires = %request.requirement()
       )
     },
   );
@@ -837,6 +915,19 @@ impl Resolve<ReadArgs> for GetUsername {
     // usernames.
     client.users_only()?;
     let user = get_user(&self.user_id).await?;
+    // The own name needs nothing, another user's `user:list` within
+    // its groups (the base policy grants it over every group).
+    let own = client.as_user().is_ok_and(|caller| {
+      super::write::same_id(&caller.id, &user.id)
+    });
+    if !own {
+      crate::permission::Access::of(client)
+        .await?
+        .ensure_reaches(
+          cicada_client::entities::capability::Capability::UserList,
+          &user.groups,
+        )?;
+    }
     Ok(GetUsernameResponse {
       username: user.username,
       // Stored as an empty string when the user has none.
@@ -855,7 +946,6 @@ mod tests {
     filesystem::FilesystemId,
     node::NodeId,
     secret::SecretId,
-    typeid::ResourceId as _,
   };
 
   use super::*;

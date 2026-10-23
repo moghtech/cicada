@@ -29,7 +29,7 @@ vi.mock("cicada_client", async (importOriginal) => {
     ...actual,
     CicadaClient: () => ({
       read: mocks.read,
-      getUser: async () => ({ id: "user", admin: false, super_admin: false }),
+      getUser: async () => ({ id: "user", admin: false }),
     }),
   };
 });

@@ -167,17 +167,19 @@ pub(super) async fn ws_interest_suite() {
   let env_a = environment("ws-interest-env-a").await;
   let env_b = environment("ws-interest-env-b").await;
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("ws-interest-policy"),
     enabled: true,
     groups: Some(vec![String::from("ws-interest-group")]),
-    filesystems: Some(vec![fs_a.id.clone()]),
-    all_filesystems: false,
-    environments: Some(vec![env_a.clone()]),
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::FileRead,
+    ]),
+    environments: scope(Some(vec![env_a.clone()])),
+    filesystems: scope(Some(vec![fs_a.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -223,24 +225,30 @@ pub(super) async fn ws_interest_suite() {
   assert_eq!(interest.environments, set(&[&env_a.0]));
 
   // Widening the policy widens the interest on re-resolution:
-  // all_filesystems / all_environments subscribe the same mounts
-  // to both filesystems and both environments (the lists are
-  // bypassed, not consulted), and the permitted set becomes None
-  // — the wildcard then matches any environment.
+  // `["*"]` scopes subscribe the same mounts to both filesystems
+  // and both environments, and the permitted set becomes None —
+  // the wildcard then matches any environment.
   let set_all = |enabled: Option<bool>, all: Option<bool>| {
+    let (environments, filesystems) = match all {
+      Some(true) => (scope_all(), scope_all()),
+      Some(false) => (
+        scope(Some(vec![env_a.clone()])),
+        scope(Some(vec![fs_a.id.clone()])),
+      ),
+      None => (None, None),
+    };
     query::policy::update_policy(UpdatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled,
       groups: None,
-      filesystems: None,
-      all_filesystems: all,
-      environments: None,
-      all_environments: all,
-      filesystem_write: None,
-      secret_write: None,
+      roles: None,
+      capabilities: None,
+      environments,
+      filesystems,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
   };
   set_all(None, Some(true)).await.unwrap();
@@ -249,7 +257,7 @@ pub(super) async fn ws_interest_suite() {
   assert_eq!(interest.environments, set(&[&env_a.0, &env_b.0]));
   assert!(interest.env_wildcard);
   assert_eq!(interest.permitted_environments, None);
-  // Back to the lists: the previous scope returns.
+  // Back to the lists.
   set_all(None, Some(false)).await.unwrap();
   let interest = resolve_interest(&device, &mounts).await;
   assert_eq!(interest.filesystems, set(&[&fs_a.id.0]));
@@ -283,18 +291,17 @@ pub(super) async fn ws_interest_suite() {
     .await
     .unwrap();
   query::policy::update_policy(UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
     groups: None,
+    roles: None,
+    capabilities: None,
+    environments: scope(Some(vec![child.id.clone()])),
     filesystems: None,
-    all_filesystems: None,
-    environments: Some(vec![child.id.clone()]),
-    all_environments: None,
-    filesystem_write: None,
-    secret_write: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -322,18 +329,17 @@ pub(super) async fn ws_interest_suite() {
   .await;
   assert!(interest.environments.is_empty());
   query::policy::update_policy(UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
     groups: None,
+    roles: None,
+    capabilities: None,
+    environments: scope(Some(vec![env_a.clone(), child.id.clone()])),
     filesystems: None,
-    all_filesystems: None,
-    environments: Some(vec![env_a.clone(), child.id.clone()]),
-    all_environments: None,
-    filesystem_write: None,
-    secret_write: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -355,18 +361,17 @@ pub(super) async fn ws_interest_suite() {
   .await;
   assert_eq!(interest.environments, set(&[&env_a.0]));
   query::policy::update_policy(UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
     groups: None,
+    roles: None,
+    capabilities: None,
+    environments: scope(Some(vec![env_a.clone()])),
     filesystems: None,
-    all_filesystems: None,
-    environments: Some(vec![env_a.clone()]),
-    all_environments: None,
-    filesystem_write: None,
-    secret_write: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -651,17 +656,19 @@ async fn ws_policy_change_suite() {
 
   // A policy granting device a's mounts: device a only.
   dispatch(WriteRequest::CreatePolicy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("ws-pc-policy"),
     enabled: true,
     groups: Some(vec![String::from("ws-pc-group-a")]),
-    filesystems: Some(vec![fs_a.id.clone()]),
-    all_filesystems: false,
-    environments: Some(vec![env_a.clone()]),
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::FileRead,
+    ]),
+    environments: scope(Some(vec![env_a.clone()])),
+    filesystems: scope(Some(vec![fs_a.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   }))
   .await;
   assert_eq!(pending(&conn_a), all);
@@ -678,18 +685,17 @@ async fn ws_policy_change_suite() {
 
   let update = |change: fn(&mut UpdatePolicy)| {
     let mut update = UpdatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled: None,
       groups: None,
-      filesystems: None,
-      all_filesystems: None,
+      roles: None,
+      capabilities: None,
       environments: None,
-      all_environments: None,
-      filesystem_write: None,
-      secret_write: None,
+      filesystems: None,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     };
     change(&mut update);
     WriteRequest::UpdatePolicy(update)
@@ -699,18 +705,17 @@ async fn ws_policy_change_suite() {
   // access: its mounts are served the same, so nothing is sent
   // (the stored interest still picks the new grant up).
   let mut grant = UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
     groups: None,
+    roles: Some(vec![String::from("writer")]),
+    capabilities: None,
+    environments: scope(Some(vec![env_a.clone(), env_other.clone()])),
     filesystems: None,
-    all_filesystems: None,
-    environments: Some(vec![env_a.clone(), env_other.clone()]),
-    all_environments: None,
-    filesystem_write: Some(true),
-    secret_write: Some(true),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   };
   dispatch(WriteRequest::UpdatePolicy(grant.clone())).await;
   assert!(pending(&conn_a).is_empty());
@@ -724,7 +729,8 @@ async fn ws_policy_change_suite() {
   );
 
   // Granting the second filesystem device a mounts: device a.
-  grant.filesystems = Some(vec![fs_a.id.clone(), fs_b.id.clone()]);
+  grant.filesystems =
+    scope(Some(vec![fs_a.id.clone(), fs_b.id.clone()]));
   dispatch(WriteRequest::UpdatePolicy(grant)).await;
   assert_eq!(pending(&conn_a), all);
   assert!(pending(&conn_b).is_empty());
@@ -744,17 +750,16 @@ async fn ws_policy_change_suite() {
   // A second policy for device b granting nothing it mounts, and
   // its delete: nothing.
   dispatch(WriteRequest::CreatePolicy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("ws-pc-unrelated"),
     enabled: true,
     groups: Some(vec![String::from("ws-pc-group-b")]),
+    roles: None,
+    capabilities: Some(vec![Capability::SecretRead]),
+    environments: scope(Some(vec![env_other.clone()])),
     filesystems: None,
-    all_filesystems: false,
-    environments: Some(vec![env_other.clone()]),
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   }))
   .await;
   let unrelated =
@@ -782,18 +787,17 @@ async fn ws_policy_change_suite() {
   // write, and its publish, with a connect or a repeat Hello in
   // between.
   let with_filesystems = |filesystems| UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
     groups: None,
-    filesystems: Some(filesystems),
-    all_filesystems: None,
+    roles: None,
+    capabilities: None,
     environments: None,
-    all_environments: None,
-    filesystem_write: None,
-    secret_write: None,
+    filesystems: scope(Some(filesystems)),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   };
   // A repeat Hello, as the reader handles it.
   let redeclare = async |conn: &DeviceConnection,

@@ -1,3 +1,6 @@
+use mogh_error::StatusCode;
+use mogh_resolver::Resolve as _;
+
 use super::*;
 
 pub(super) async fn policies_suite(
@@ -5,73 +8,227 @@ pub(super) async fn policies_suite(
 ) {
   let base_env = environment("base").await;
   let prod_env = environment("prod").await;
+  // `writer` on the environment alone: its file capabilities reach
+  // nothing, and the explicit purge adds to it.
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
-    all_filesystems: false,
-    all_environments: false,
     name: String::from("dev-access"),
     enabled: true,
     groups: Some(vec![String::from("devs")]),
-    filesystems: Some(vec![filesystem.id.clone()]),
-    environments: Some(vec![base_env.clone()]),
-    filesystem_write: true,
-    secret_write: true,
+    roles: Some(vec![String::from("writer")]),
+    capabilities: Some(vec![Capability::SecretPurge]),
+    environments: scope(Some(vec![base_env.clone()])),
+    filesystems: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
   assert_eq!(policy.groups.len(), 1);
-  assert_eq!(policy.filesystems.len(), 1);
+  assert_eq!(policy.roles, ["writer"]);
+  assert_eq!(policy.role_names, ["writer"]);
+  assert_eq!(policy.capabilities, [Capability::SecretPurge]);
   assert_eq!(
-    policy.environments.iter().map(|e| &e.0).collect::<Vec<_>>(),
-    vec![&base_env.0]
+    policy.effective_capabilities,
+    [
+      Capability::SecretRead,
+      Capability::SecretCreate,
+      Capability::SecretUpdate,
+      Capability::SecretRename,
+      Capability::SecretMove,
+      Capability::SecretDelete,
+      Capability::SecretRestore,
+      Capability::SecretPurge,
+    ]
   );
+  assert_eq!(policy.environments, std::slice::from_ref(&base_env.0));
   // The grant lists come back with their names resolved, from
   // create as well as from reads.
-  assert_eq!(policy.environment_names, vec!["base"]);
-  assert_eq!(policy.filesystem_names, vec![filesystem.name.clone()]);
+  assert_eq!(policy.environment_names, ["base"]);
+  assert!(policy.filesystems.is_empty());
 
   let fetched = query::policy::get_policy(String::from("dev-access"))
     .await
     .unwrap();
-  assert_eq!(fetched.filesystems.len(), 1);
+  assert_eq!(fetched.effective_capabilities.len(), 8);
 
-  // A None filesystem list leaves the join table untouched
+  // A None list leaves its scope or field untouched; the
+  // filesystems given bring the role's file capabilities to life.
   let updated = query::policy::update_policy(UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
-    all_filesystems: None,
-    all_environments: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
     groups: None,
-    filesystems: None,
-    environments: Some(vec![base_env.clone(), prod_env.clone()]),
-    filesystem_write: Some(false),
-    secret_write: None,
+    roles: None,
+    capabilities: None,
+    environments: scope(Some(vec![
+      base_env.clone(),
+      prod_env.clone(),
+    ])),
+    filesystems: scope(Some(vec![filesystem.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
-  assert!(updated.secret_write);
-  assert_eq!(updated.filesystems.len(), 1);
-  assert_eq!(updated.environments.len(), 2);
-  // Names stay index aligned with the ids, ordered by name.
-  assert_eq!(updated.environment_names, vec!["base", "prod"]);
-  assert_eq!(
+  assert_eq!(updated.roles, ["writer"]);
+  assert_eq!(updated.capabilities, [Capability::SecretPurge]);
+  assert!(
     updated
-      .environments
-      .iter()
-      .map(|e| &e.0)
-      .collect::<Vec<_>>(),
-    vec![&base_env.0, &prod_env.0]
+      .effective_capabilities
+      .contains(&Capability::FileMove)
   );
-  assert!(!updated.filesystem_write);
+  // Names stay index aligned with the ids, ordered by name.
+  assert_eq!(updated.environment_names, ["base", "prod"]);
+  assert_eq!(
+    updated.environments,
+    [base_env.0.clone(), prod_env.0.clone()]
+  );
+  assert_eq!(
+    updated.filesystem_names,
+    std::slice::from_ref(&filesystem.name)
+  );
+
+  // `"*"` stands for every resource of its kind, names included.
+  let all = query::policy::update_policy(UpdatePolicy {
+    environments: scope_all(),
+    ..update(&policy.id)
+  })
+  .await
+  .unwrap();
+  assert_eq!(all.environments, ["*"]);
+  assert_eq!(all.environment_names, ["*"]);
+  // ...and alone: next to ids it is a 400.
+  let err = query::policy::update_policy(UpdatePolicy {
+    environments: Some(vec![String::from("*"), base_env.0.clone()]),
+    ..update(&policy.id)
+  })
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  // An id of no row, or no id at all, is a 400.
+  for environments in [
+    vec![EnvironmentId::from_u128(1).0],
+    vec![String::from("not-an-id")],
+  ] {
+    let err = query::policy::update_policy(UpdatePolicy {
+      environments: Some(environments),
+      ..update(&policy.id)
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  }
+  // An explicit capability without its scope is a 400, an update
+  // emptying the scope it needs included; nothing of the refused
+  // writes landed.
+  let err = query::policy::update_policy(UpdatePolicy {
+    environments: Some(Vec::new()),
+    ..update(&policy.id)
+  })
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  let err = query::policy::update_policy(UpdatePolicy {
+    capabilities: Some(vec![Capability::EncryptionKeyWrap]),
+    ..update(&policy.id)
+  })
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  let current = query::policy::get_policy(policy.id.0.clone())
+    .await
+    .unwrap();
+  assert_eq!(current.environments, ["*"]);
+  assert_eq!(current.capabilities, [Capability::SecretPurge]);
+  // A role's capability without a scope is inert, not refused.
+  let keyless = query::policy::update_policy(UpdatePolicy {
+    roles: Some(vec![String::from("kms-user")]),
+    ..update(&policy.id)
+  })
+  .await
+  .unwrap();
+  assert!(
+    !keyless
+      .effective_capabilities
+      .contains(&Capability::EncryptionKeyWrap)
+  );
+
+  // The policy writes' own checks: an unknown role, and an
+  // explicit capability without a scope of its kind, are 400;
+  // repeats are stored once. Control-plane roles and global
+  // capabilities are grants like any other.
+  let admin = user_client("policies-admin", true, Vec::new()).await;
+  let create =
+    |roles: &[&str], capabilities: &[Capability]| CreatePolicy {
+      name: String::from("policies-refused"),
+      enabled: true,
+      groups: None,
+      roles: Some(
+        roles.iter().map(|role| role.to_string()).collect(),
+      ),
+      capabilities: Some(capabilities.to_vec()),
+      environments: scope_all(),
+      filesystems: None,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
+    };
+  for (roles, capabilities) in [
+    (&["no-such-role"][..], &[][..]),
+    (&[][..], &[Capability::UserRead][..]),
+  ] {
+    let err = create(roles, capabilities)
+      .resolve(&write_args(admin.clone()))
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{roles:?}");
+  }
+  for (roles, capabilities) in [
+    (&["maintainer"][..], &[][..]),
+    (&[][..], &[Capability::EnvironmentCreate][..]),
+  ] {
+    let accepted = create(roles, capabilities)
+      .resolve(&write_args(admin.clone()))
+      .await
+      .unwrap();
+    query::policy::delete_policy(accepted.id).await.unwrap();
+  }
+  let created = create(
+    &["reader", " reader "],
+    &[Capability::SecretCreate, Capability::SecretCreate],
+  )
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(created.roles, ["reader"]);
+  assert_eq!(created.capabilities, [Capability::SecretCreate]);
+  query::policy::delete_policy(created.id).await.unwrap();
 
   let deleted = query::policy::delete_policy(policy.id.clone())
     .await
     .unwrap();
   assert_eq!(deleted.id.0, policy.id.0);
+}
+
+/// An UpdatePolicy changing nothing, for the struct update syntax.
+fn update(
+  id: &cicada_client::entities::policy::PolicyId,
+) -> UpdatePolicy {
+  UpdatePolicy {
+    id: id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    roles: None,
+    capabilities: None,
+    environments: None,
+    filesystems: None,
+    encryption_keys: None,
+    providers: None,
+    managed_groups: None,
+  }
 }
 
 /// Policy-driven permission checks (`crate::permission`):
@@ -96,10 +253,7 @@ pub(super) async fn permissions_suite() {
       provider as fp,
     },
     encryption::Interpolation,
-    permission::{
-      client_interpolation, ensure_client_filesystem_permission,
-      ensure_client_secret_permission, list_filesystems_for_client,
-    },
+    permission::{client_interpolation, list_filesystems_for_client},
   };
 
   let admin = user_client("perm-admin", true, Vec::new()).await;
@@ -135,39 +289,48 @@ pub(super) async fn permissions_suite() {
   let env_b = environment("perm-env-b").await;
 
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
-    all_filesystems: false,
-    all_environments: false,
     name: String::from("perm-policy"),
     enabled: true,
     groups: Some(vec![String::from("perm-devs")]),
-    filesystems: Some(vec![fs_a.id.clone()]),
-    environments: Some(vec![env_a.clone()]),
-    filesystem_write: true,
-    secret_write: false,
+    roles: None,
+    capabilities: Some(
+      [Capability::SecretRead, Capability::FileRead]
+        .into_iter()
+        .chain(FILE_WRITES.iter().copied())
+        .collect(),
+    ),
+    environments: scope(Some(vec![env_a.clone()])),
+    filesystems: scope(Some(vec![fs_a.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
+  // The policy's capabilities: the reads, and the file and secret
+  // writes as asked.
+  let capabilities = |file_writes: bool, secret_writes: bool| {
+    let mut capabilities =
+      vec![Capability::SecretRead, Capability::FileRead];
+    if file_writes {
+      capabilities.extend(FILE_WRITES);
+    }
+    if secret_writes {
+      capabilities.extend(SECRET_WRITES);
+    }
+    Some(capabilities)
+  };
   let set_policy = |enabled: Option<bool>,
-                    secret_write: Option<bool>| {
+                    secret_writes: Option<bool>| {
     UpdatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: None,
-      all_filesystems: None,
-      all_environments: None,
-      id: policy.id.clone(),
-      name: None,
       enabled,
-      groups: None,
-      filesystems: None,
-      environments: None,
-      filesystem_write: None,
-      secret_write,
+      capabilities: secret_writes
+        .and_then(|secret_writes| capabilities(true, secret_writes)),
+      ..update(&policy.id)
     }
   };
 
-  // The granted filesystem: read and (filesystem_write) write,
+  // The granted filesystem: read and (the file writes) write,
   // for the user and the device sharing the group alike.
   ensure_client_filesystem_permission(&user, fs_a.id.clone(), false)
     .await
@@ -192,7 +355,7 @@ pub(super) async fn permissions_suite() {
     .unwrap();
 
   // Secret reads need the environment granted; writes also need
-  // secret_write on a granting policy.
+  // the write capability on a granting policy.
   ensure_client_secret_permission(&user, &env_a, false)
     .await
     .unwrap();
@@ -207,7 +370,7 @@ pub(super) async fn permissions_suite() {
   ensure_client_secret_permission(&admin, &env_b, true)
     .await
     .unwrap();
-  // Granting secret_write turns writes on.
+  // Granting the secret writes turns writes on.
   query::policy::update_policy(set_policy(None, Some(true)))
     .await
     .unwrap();
@@ -235,33 +398,16 @@ pub(super) async fn permissions_suite() {
     .await
     .unwrap();
 
-  // all_filesystems / all_environments bypass the lists: the
-  // ungranted filesystem and environment open up, the write flags
-  // still gate writes, the scoped listing goes unscoped, and
-  // unknown interpolation names resolve to nothing, as for admins.
-  let set_all = |all_filesystems: Option<bool>,
-                 all_environments: Option<bool>,
-                 filesystem_write: Option<bool>| {
-    UpdatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: None,
-      id: policy.id.clone(),
-      name: None,
-      enabled: None,
-      groups: None,
-      filesystems: None,
-      all_filesystems,
-      environments: None,
-      all_environments,
-      filesystem_write,
-      secret_write: None,
-    }
-  };
-  query::policy::update_policy(set_all(
-    Some(true),
-    Some(true),
-    Some(false),
-  ))
+  // `["*"]` scopes cover everything: the ungranted filesystem and
+  // environment open up, the capabilities still gate writes, the
+  // scoped listing goes unscoped, and unknown interpolation names
+  // resolve to nothing, as for admins.
+  query::policy::update_policy(UpdatePolicy {
+    environments: scope_all(),
+    filesystems: scope_all(),
+    capabilities: capabilities(false, true),
+    ..update(&policy.id)
+  })
   .await
   .unwrap();
   ensure_client_filesystem_permission(&user, fs_b.id.clone(), false)
@@ -275,13 +421,17 @@ pub(super) async fn permissions_suite() {
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  query::policy::update_policy(set_all(None, None, Some(true)))
-    .await
-    .unwrap();
+  query::policy::update_policy(UpdatePolicy {
+    capabilities: capabilities(true, true),
+    ..update(&policy.id)
+  })
+  .await
+  .unwrap();
   ensure_client_filesystem_permission(&device, fs_b.id.clone(), true)
     .await
     .unwrap();
-  // secret_write is on since above: reads and writes everywhere.
+  // The secret writes are on since above: reads and writes
+  // everywhere.
   ensure_client_secret_permission(&user, &env_b, true)
     .await
     .unwrap();
@@ -315,25 +465,18 @@ pub(super) async fn permissions_suite() {
     }
     other => panic!("expected enabled interpolation, got {other:?}"),
   }
-  // The bypassed lists are kept, and switching the toggles off
-  // restores the previous scope.
+  // The record reads back `["*"]`; back to the lists, the
+  // previous scope returns.
   let record = query::policy::get_policy(policy.id.0.clone())
     .await
     .unwrap();
-  assert!(record.all_filesystems && record.all_environments);
-  assert_eq!(
-    record.filesystems.iter().map(|f| &f.0).collect::<Vec<_>>(),
-    vec![&fs_a.id.0]
-  );
-  assert_eq!(
-    record.environments.iter().map(|e| &e.0).collect::<Vec<_>>(),
-    vec![&env_a.0]
-  );
-  query::policy::update_policy(set_all(
-    Some(false),
-    Some(false),
-    None,
-  ))
+  assert_eq!(record.filesystems, ["*"]);
+  assert_eq!(record.environments, ["*"]);
+  query::policy::update_policy(UpdatePolicy {
+    environments: scope(Some(vec![env_a.clone()])),
+    filesystems: scope(Some(vec![fs_a.id.clone()])),
+    ..update(&policy.id)
+  })
   .await
   .unwrap();
   let err = ensure_client_filesystem_permission(
@@ -443,18 +586,17 @@ pub(super) async fn permissions_suite() {
     .unwrap();
   let grant = |environments: Vec<EnvironmentId>| {
     query::policy::update_policy(UpdatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled: None,
       groups: None,
+      roles: None,
+      capabilities: None,
+      environments: scope(Some(environments)),
       filesystems: None,
-      all_filesystems: None,
-      environments: Some(environments),
-      all_environments: None,
-      filesystem_write: None,
-      secret_write: None,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
   };
   let resolved = |interpolation: Interpolation| match interpolation {
@@ -672,7 +814,15 @@ pub(super) async fn permissions_suite() {
         environments
           .into_iter()
           .map(|environment| {
-            (environment.path, environment.read, environment.write)
+            (
+              environment.path,
+              environment
+                .capabilities
+                .contains(&Capability::SecretRead),
+              environment
+                .capabilities
+                .contains(&Capability::SecretUpdate),
+            )
           })
           .collect::<Vec<_>>()
       })
@@ -1038,18 +1188,17 @@ pub(super) async fn permissions_suite() {
   // descending sort reverses, and the provider filter keeps the
   // sourced one.
   query::policy::update_policy(UpdatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
     groups: None,
-    filesystems: Some(vec![fs_a.id.clone(), fs_b.id.clone()]),
-    all_filesystems: None,
+    roles: None,
+    capabilities: None,
     environments: None,
-    all_environments: None,
-    filesystem_write: None,
-    secret_write: None,
+    filesystems: scope(Some(vec![fs_a.id.clone(), fs_b.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -1228,50 +1377,58 @@ pub(super) async fn filesystem_write_flag_suite() {
     ("wflag-writes", &writable, true),
   ] {
     query::policy::create_policy(CreatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: false,
       name: String::from(name),
       enabled: true,
       groups: Some(vec![String::from("wflag-group")]),
-      filesystems: Some(vec![granted.id.clone()]),
-      all_filesystems: false,
+      roles: Some(vec![String::from(if filesystem_write {
+        "writer"
+      } else {
+        "reader"
+      })]),
+      capabilities: None,
       environments: None,
-      all_environments: false,
-      filesystem_write,
-      secret_write: false,
+      filesystems: scope(Some(vec![granted.id.clone()])),
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
     .await
     .unwrap();
   }
+  // Whether the client holds `file:update` on the filesystem, by
+  // the record's per-client capabilities.
+  let writes = |record: &FilesystemRecord| {
+    record.capabilities.contains(&Capability::FileUpdate)
+  };
   // The flags of the two filesystems among `records`, (read only,
   // writable); None when one is not listed.
   let flags = |records: Vec<&FilesystemRecord>| {
     let flag = |id: &FilesystemId| {
-      records.iter().find(|r| r.id == *id).map(|r| r.write)
+      records.iter().find(|r| r.id == *id).map(|r| writes(r))
     };
     (flag(&read_only.id), flag(&writable.id))
   };
 
   // By id.
   let get = async |client: &Client, id: &FilesystemId| {
-    GetFilesystem { id: id.0.clone() }
-      .resolve(&read_args(client.clone()))
-      .await
-      .unwrap()
-      .write
+    writes(
+      &GetFilesystem { id: id.0.clone() }
+        .resolve(&read_args(client.clone()))
+        .await
+        .unwrap(),
+    )
   };
   assert!(!get(&member, &read_only.id).await);
   assert!(get(&member, &writable.id).await);
   // By name too.
-  assert!(
-    !GetFilesystem {
+  assert!(!writes(
+    &GetFilesystem {
       id: String::from("wflag-read")
     }
     .resolve(&read_args(member.clone()))
     .await
     .unwrap()
-    .write
-  );
+  ));
   assert!(get(&admin, &read_only.id).await);
   assert!(get(&admin, &writable.id).await);
 
@@ -1308,8 +1465,10 @@ pub(super) async fn filesystem_write_flag_suite() {
     (Some(false), Some(true))
   );
 
-  // The writer's own writes answer the flag set.
-  let updated = UpdateFilesystem {
+  // The filesystem's own settings, archive and restore are the
+  // control plane's: refused to the member's file capabilities,
+  // and the admin's writes answer every capability.
+  let update = UpdateFilesystem {
     id: writable.id.clone(),
     name: None,
     checkpointing: Some(CheckpointingMode::Disabled),
@@ -1321,24 +1480,32 @@ pub(super) async fn filesystem_write_flag_suite() {
     subpath: None,
     source_environments: None,
     clear_source: None,
-  }
-  .resolve(&write_args(member.clone()))
-  .await
-  .unwrap();
-  assert!(updated.write);
-  let archived = DeleteFilesystem {
+  };
+  let err = update
+    .clone()
+    .resolve(&write_args(member.clone()))
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
+  let updated =
+    update.resolve(&write_args(admin.clone())).await.unwrap();
+  assert!(writes(&updated));
+  let err = DeleteFilesystem {
     id: writable.id.clone(),
   }
   .resolve(&write_args(member.clone()))
   .await
-  .unwrap();
-  assert!(archived.archived.is_some() && archived.write);
-  DeleteFilesystem {
-    id: read_only.id.clone(),
+  .unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
+  for filesystem in [&writable, &read_only] {
+    let archived = DeleteFilesystem {
+      id: filesystem.id.clone(),
+    }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+    assert!(archived.archived.is_some() && writes(&archived));
   }
-  .resolve(&write_args(admin.clone()))
-  .await
-  .unwrap();
 
   // The archive listings, for the member's grants.
   let archived = ListArchivedFilesystems {
@@ -1370,19 +1537,15 @@ pub(super) async fn filesystem_write_flag_suite() {
     (Some(false), Some(true))
   );
 
-  let restored = RestoreFilesystem {
-    id: writable.id.clone(),
+  for filesystem in [&writable, &read_only] {
+    let restored = RestoreFilesystem {
+      id: filesystem.id.clone(),
+    }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+    assert!(restored.archived.is_none() && writes(&restored));
   }
-  .resolve(&write_args(member.clone()))
-  .await
-  .unwrap();
-  assert!(restored.archived.is_none() && restored.write);
-  RestoreFilesystem {
-    id: read_only.id.clone(),
-  }
-  .resolve(&write_args(admin.clone()))
-  .await
-  .unwrap();
 }
 
 /// Implied group access ([query::group::ImpliedGrants]): a group
@@ -1409,10 +1572,9 @@ pub(super) async fn implied_access_suite() {
     db::query::filesystem::SourceChange,
     encryption::Interpolation,
     permission::{
-      ImpliedGroupAccess, client_grants_with, client_interpolation,
-      client_secret_access, ensure_client_filesystem_permission,
-      ensure_client_secret_permission, grants_of,
-      list_filesystems_for_client, readable_environment,
+      Access, ImpliedGroupAccess, client_grants_with,
+      client_interpolation, grants_of, list_filesystems_for_client,
+      permitted_environment,
     },
   };
 
@@ -1511,7 +1673,12 @@ pub(super) async fn implied_access_suite() {
   assert_eq!(
     listed
       .iter()
-      .map(|f| (f.id.0.as_str(), f.write))
+      .map(|f| {
+        (
+          f.id.0.as_str(),
+          f.capabilities.contains(&Capability::FileUpdate),
+        )
+      })
       .collect::<Vec<_>>(),
     [(fs.id.0.as_str(), false)]
   );
@@ -1529,7 +1696,13 @@ pub(super) async fn implied_access_suite() {
   assert_eq!(
     environments
       .iter()
-      .map(|e| (e.path.as_str(), e.read, e.write))
+      .map(|e| {
+        (
+          e.path.as_str(),
+          e.capabilities.contains(&Capability::SecretRead),
+          e.capabilities.contains(&Capability::SecretUpdate),
+        )
+      })
       .collect::<Vec<_>>(),
     [("imp-app", true, false)]
   );
@@ -1661,23 +1834,22 @@ pub(super) async fn implied_access_suite() {
   // implied it, where a policy grant (by id, outliving the archive)
   // answers the NOT_FOUND of a missing environment.
   let archive_policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("implied-archive-grant"),
     enabled: true,
     groups: Some(vec![String::from("imp-archive-grant")]),
+    roles: None,
+    capabilities: Some(vec![Capability::SecretRead]),
+    environments: scope(Some(vec![prod.clone()])),
     filesystems: None,
-    all_filesystems: false,
-    environments: Some(vec![prod.clone()]),
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
   let by_id = async |client: &Client| {
-    let access = client_secret_access(client).await.unwrap();
-    readable_environment(&access, &prod.0)
+    let access = Access::of(client).await.unwrap();
+    permitted_environment(&access, Capability::SecretRead, &prod.0)
       .await
       .map(|_| ())
       .map_err(|e| e.status)
@@ -1701,17 +1873,28 @@ pub(super) async fn implied_access_suite() {
 
   // A policy adds write on top, and its removal leaves the read.
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("implied-writers"),
     enabled: true,
     groups: Some(vec![String::from("imp-app")]),
-    filesystems: Some(vec![fs.id.clone()]),
-    all_filesystems: false,
-    environments: Some(vec![env.clone()]),
-    all_environments: false,
-    filesystem_write: true,
-    secret_write: true,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::SecretCreate,
+      Capability::SecretUpdate,
+      Capability::SecretDelete,
+      Capability::SecretRestore,
+      Capability::FileRead,
+      Capability::FileCreate,
+      Capability::FileUpdate,
+      Capability::FileMove,
+      Capability::FileDelete,
+      Capability::FileRestore,
+    ]),
+    environments: scope(Some(vec![env.clone()])),
+    filesystems: scope(Some(vec![fs.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -1723,12 +1906,12 @@ pub(super) async fn implied_access_suite() {
 
   // `disable_implied_group_access`: the policies alone grant.
   let groups = [String::from("imp-app")];
-  let on = grants_of(&groups, true).await.unwrap();
-  assert!(on.secret_access().can_read(&env));
-  assert!(on.filesystem_access().can_read(&fs.id));
-  let off = grants_of(&groups, false).await.unwrap();
-  assert!(!off.secret_access().can_read(&env));
-  assert!(!off.filesystem_access().can_read(&fs.id));
+  let on = grants_of(&groups, true, false).await.unwrap();
+  assert!(on.access().allows(Capability::SecretRead, &env));
+  assert!(on.access().allows(Capability::FileRead, &fs.id));
+  let off = grants_of(&groups, false, false).await.unwrap();
+  assert!(!off.access().allows(Capability::SecretRead, &env));
+  assert!(!off.access().allows(Capability::FileRead, &fs.id));
 
   // `disable_user_implied_group_access` /
   // `disable_device_implied_group_access`: the client's kind picks
@@ -1748,8 +1931,14 @@ pub(super) async fn implied_access_suite() {
     (devices_only, &member, true),
   ] {
     let grants = client_grants_with(client, implied).await.unwrap();
-    assert_eq!(grants.secret_access().can_read(&env), expected);
-    assert_eq!(grants.filesystem_access().can_read(&fs.id), expected);
+    assert_eq!(
+      grants.access().allows(Capability::SecretRead, &env),
+      expected
+    );
+    assert_eq!(
+      grants.access().allows(Capability::FileRead, &fs.id),
+      expected
+    );
   }
 
   for id in [&prod, &env, &other_env] {
@@ -1760,9 +1949,10 @@ pub(super) async fn implied_access_suite() {
 }
 
 /// The user side of the WrapKey / UnwrapKey grant
-/// ([crate::permission::client_kms_access]): a flagged key serves
-/// admins, the users a policy grants it (by list, or every key with
-/// `all_encryption_keys`) and the members of a group of its name
+/// ([crate::permission::usable_kms_key]): a flagged key serves
+/// admins, the users a policy grants `encryption_key:wrap` on it (by
+/// list, or every key with `["*"]`) and the members of a group of
+/// its name
 /// (implied access), while everyone else is refused with 403 — the
 /// same 403 as for a key that does not exist, so a scoped user
 /// cannot probe the keys outside its grants (an unscoped one gets
@@ -1788,7 +1978,7 @@ pub(super) async fn kms_grant_suite() {
     permission::{ImpliedGroupAccess, client_grants_with},
   };
 
-  let super_admin = super_admin_client("kms-grant-super").await;
+  let super_admin = admin_client("kms-grant-super").await;
   let admin = user_client("kms-grant-admin", true, Vec::new()).await;
   // Seeded keys hold real material in the registry, so they wrap.
   let kek = seeded_memory_key("kms-grant-kek", 121).await;
@@ -1804,28 +1994,22 @@ pub(super) async fn kms_grant_suite() {
     name: String::from("kms-grant-policy"),
     enabled: true,
     groups: Some(vec![String::from("kms-grant-readers")]),
-    filesystems: None,
-    all_filesystems: false,
+    roles: Some(vec![String::from("kms-user")]),
+    capabilities: None,
     environments: None,
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    filesystems: None,
     // A repeated id is stored once.
-    encryption_keys: Some(vec![kek.id.clone(), kek.id.clone()]),
-    all_encryption_keys: false,
+    encryption_keys: scope(Some(vec![
+      kek.id.clone(),
+      kek.id.clone(),
+    ])),
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
-  assert_eq!(
-    policy
-      .encryption_keys
-      .iter()
-      .map(|k| &k.0)
-      .collect::<Vec<_>>(),
-    vec![&kek.id.0]
-  );
+  assert_eq!(policy.encryption_keys, std::slice::from_ref(&kek.id.0));
   assert_eq!(policy.encryption_key_names, vec!["kms-grant-kek"]);
-  assert!(!policy.all_encryption_keys);
   let granted = user_client(
     "kms-grant-user",
     false,
@@ -1922,40 +2106,26 @@ pub(super) async fn kms_grant_suite() {
   // The grant comes first, the flag second: a granted key without
   // the flag is the flag's 403, which may name the key.
   let update = |enabled: Option<bool>,
-                encryption_keys: Option<Vec<EncryptionKeyId>>,
-                all: Option<bool>| UpdatePolicy {
-    id: policy.id.clone(),
-    name: None,
-    enabled,
-    groups: None,
-    filesystems: None,
-    all_filesystems: None,
-    environments: None,
-    all_environments: None,
-    filesystem_write: None,
-    secret_write: None,
-    encryption_keys,
-    all_encryption_keys: all,
+                encryption_keys: Option<Vec<String>>| {
+    UpdatePolicy {
+      enabled,
+      encryption_keys,
+      ..update(&policy.id)
+    }
   };
-  let widened = query::policy::update_policy(update(
-    None,
-    Some(vec![unflagged.id.clone(), kek.id.clone()]),
-    None,
-  ))
-  .await
-  .unwrap();
+  let both =
+    || scope(Some(vec![unflagged.id.clone(), kek.id.clone()]));
+  let widened = query::policy::update_policy(update(None, both()))
+    .await
+    .unwrap();
   // Names ordered, index aligned with the ids.
   assert_eq!(
     widened.encryption_key_names,
     vec!["kms-grant-kek", "kms-grant-unflagged"]
   );
   assert_eq!(
-    widened
-      .encryption_keys
-      .iter()
-      .map(|k| &k.0)
-      .collect::<Vec<_>>(),
-    vec![&kek.id.0, &unflagged.id.0]
+    widened.encryption_keys,
+    [kek.id.0.clone(), unflagged.id.0.clone()]
   );
   let unserved =
     wrap(&granted, "kms-grant-unflagged").await.err().unwrap();
@@ -1984,8 +2154,11 @@ pub(super) async fn kms_grant_suite() {
   )
   .await
   .unwrap()
-  .kms_access();
-  assert!(on.can_use(&other.id) && !on.can_use(&kek.id));
+  .access();
+  assert!(
+    on.allows(Capability::EncryptionKeyWrap, &other.id)
+      && !on.allows(Capability::EncryptionKeyWrap, &kek.id)
+  );
   let off = client_grants_with(
     &namesake,
     ImpliedGroupAccess {
@@ -1995,8 +2168,8 @@ pub(super) async fn kms_grant_suite() {
   )
   .await
   .unwrap()
-  .kms_access();
-  assert!(!off.can_use(&other.id));
+  .access();
+  assert!(!off.allows(Capability::EncryptionKeyWrap, &other.id));
   // The implied grant is read from the groups, so `ListGroups`
   // names the key.
   let groups = query::group::list_groups(
@@ -2015,15 +2188,12 @@ pub(super) async fn kms_grant_suite() {
     Some(other.id.0.as_str())
   );
 
-  // `all_encryption_keys`: every key, current and future, the list
-  // kept for when it goes back off; the user is unscoped meanwhile
-  // (a missing key is its 404).
-  let all =
-    query::policy::update_policy(update(None, None, Some(true)))
-      .await
-      .unwrap();
-  assert!(all.all_encryption_keys);
-  assert_eq!(all.encryption_keys.len(), 2);
+  // `["*"]`: every key, current and future; the user is unscoped
+  // meanwhile (a missing key is its 404).
+  let all = query::policy::update_policy(update(None, scope_all()))
+    .await
+    .unwrap();
+  assert_eq!(all.encryption_keys, ["*"]);
   wrap(&granted, "kms-grant-other").await.unwrap();
   assert_eq!(
     status(wrap(&granted, "kms-grant-missing").await),
@@ -2033,20 +2203,18 @@ pub(super) async fn kms_grant_suite() {
     status(wrap(&stranger, "kms-grant-other").await),
     denied
   );
-  let narrowed =
-    query::policy::update_policy(update(None, None, Some(false)))
-      .await
-      .unwrap();
-  assert!(!narrowed.all_encryption_keys);
+  let narrowed = query::policy::update_policy(update(None, both()))
+    .await
+    .unwrap();
   assert_eq!(narrowed.encryption_keys.len(), 2);
   assert_eq!(status(wrap(&granted, "kms-grant-other").await), denied);
 
   // A disabled policy grants nothing.
-  query::policy::update_policy(update(Some(false), None, None))
+  query::policy::update_policy(update(Some(false), None))
     .await
     .unwrap();
   assert_eq!(status(wrap(&granted, "kms-grant-kek").await), denied);
-  query::policy::update_policy(update(Some(true), None, None))
+  query::policy::update_policy(update(Some(true), None))
     .await
     .unwrap();
   wrap(&granted, "kms-grant-kek").await.unwrap();
@@ -2149,12 +2317,8 @@ pub(super) async fn kms_grant_suite() {
     .await
     .unwrap();
   assert_eq!(
-    purged
-      .encryption_keys
-      .iter()
-      .map(|k| &k.0)
-      .collect::<Vec<_>>(),
-    vec![&unflagged.id.0]
+    purged.encryption_keys,
+    std::slice::from_ref(&unflagged.id.0)
   );
   assert_eq!(
     purged.encryption_key_names,
@@ -2174,4 +2338,158 @@ pub(super) async fn kms_grant_suite() {
     archive(&key.id).await;
     archive(&key.id).await;
   }
+}
+
+/// Write does not imply read. A write-only grant (`secret:create` /
+/// `secret:update`, `file:create`) writes, sees the names its
+/// capabilities imply, and is answered without the values: the
+/// reads of the values, and the writes diffing against them (the
+/// env file import), are refused.
+pub(super) async fn write_only_suite() {
+  use cicada_client::{
+    api::{
+      read::{GetNode, GetSecret, ListNodes, ListSecrets},
+      write::{
+        CreateNode, CreateSecret, UpdateEnvironmentEnvFile,
+        UpdateSecretData,
+      },
+    },
+    entities::node::NodeKind,
+  };
+
+  let key = seeded_memory_key("wo-key", 131).await;
+  let env =
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: String::from("wo-env"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap()
+    .id;
+  let fs = keyed_filesystem("wo-fs", &key.id).await;
+  let policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("wo-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("wo")]),
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretCreate,
+      Capability::SecretUpdate,
+      Capability::FileCreate,
+    ]),
+    environments: scope(Some(vec![env.clone()])),
+    filesystems: scope(Some(vec![fs.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
+  })
+  .await
+  .unwrap();
+  let writer =
+    user_client("wo-user", false, vec![String::from("wo")]).await;
+  let forbidden = StatusCode::FORBIDDEN;
+
+  // Secrets: written, answered without the value.
+  let created = CreateSecret {
+    name: String::from("WO_SECRET"),
+    environment: env.clone(),
+    description: String::new(),
+    data: Some(String::from("hidden")),
+    checkpoint_name: None,
+    checkpoint_description: None,
+  }
+  .resolve(&write_args(writer.clone()))
+  .await
+  .unwrap();
+  assert_eq!(created.data, None);
+  let updated = UpdateSecretData {
+    id: created.id.clone(),
+    data: String::from("hidden-2"),
+    checkpoint_name: None,
+    checkpoint_description: None,
+  }
+  .resolve(&write_args(writer.clone()))
+  .await
+  .unwrap();
+  assert_eq!(updated.data, None);
+  // The names: `secret:list` comes with the writes.
+  let listed = ListSecrets {
+    environments: vec![env.clone()],
+    terms: Vec::new(),
+    limit: Some(0),
+    page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
+  }
+  .resolve(&read_args(writer.clone()))
+  .await
+  .unwrap();
+  assert_eq!(listed.len(), 1);
+  // Never the value, read or diffed.
+  let err = GetSecret {
+    id: created.id.clone(),
+  }
+  .resolve(&read_args(writer.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, forbidden);
+  let err = UpdateEnvironmentEnvFile {
+    environment: env.clone(),
+    env_file: String::from("WO_SECRET=hidden-2\n"),
+    delete_unlisted: false,
+  }
+  .resolve(&write_args(writer.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, forbidden);
+  // The value landed all the same.
+  let stored = crate::encryption::decrypt_secret(
+    query::secret::get_secret(&created.id.0).await.unwrap(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(stored.data.as_deref(), Some("hidden-2"));
+
+  // Files: created, answered without the contents.
+  let file = CreateNode {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("wo.txt"),
+    kind: NodeKind::File,
+    data: Some(String::from("contents")),
+    ..Default::default()
+  }
+  .resolve(&write_args(writer.clone()))
+  .await
+  .unwrap();
+  assert_eq!(file.data, None);
+  let listed = ListNodes {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    terms: Vec::new(),
+    limit: Some(0),
+    page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
+  }
+  .resolve(&read_args(writer.clone()))
+  .await
+  .unwrap();
+  assert_eq!(listed.len(), 1);
+  let err = GetNode {
+    id: file.id.clone(),
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&read_args(writer.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, forbidden);
+
+  query::policy::delete_policy(policy.id).await.unwrap();
+  purge_env(&env).await;
+  purge_fs(&fs.id).await;
+  purge_key(&key.id).await;
 }

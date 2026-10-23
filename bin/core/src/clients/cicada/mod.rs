@@ -17,7 +17,7 @@
 //! headers along), capped response reads, and errors that echo
 //! only the remote's own error message (capped), never a url or an
 //! arbitrary body — `last_error` and interpolation errors reach
-//! non-admins.
+//! readers without `provider:read`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -1170,8 +1170,6 @@ impl RemoteCicada {
       username: String,
       #[serde(default)]
       admin: bool,
-      #[serde(default)]
-      super_admin: bool,
     }
     let this_core = || {
       anyhow!(
@@ -1206,7 +1204,7 @@ impl RemoteCicada {
       )
       .await
       && let Ok(user) = serde_json::from_slice::<RemoteUser>(&bytes)
-      && (user.admin || user.super_admin)
+      && user.admin
     {
       warn!(
         "Remote Cicada user '{}' is an admin: a provider's remote \
@@ -1649,8 +1647,8 @@ fn sensitive(value: &str) -> anyhow::Result<HeaderValue> {
   Ok(value)
 }
 
-/// A transport error, without the url (the endpoint is admin-only
-/// config, the errors reach non-admins).
+/// A transport error, without the url (the endpoint is connection
+/// config, the errors reach readers without `provider:read`).
 fn transport_error(e: reqwest::Error) -> anyhow::Error {
   let timeout = e.is_timeout();
   let e = anyhow::Error::from(e.without_url());
@@ -1688,8 +1686,8 @@ async fn remote_message(response: reqwest::Response) -> String {
 
 /// The remote is not configured with the host of the endpoint,
 /// which the requests are signed for. Without the host, and without
-/// the remote's message, which names it: the endpoint is admin-only
-/// config, and this error reaches non-admins.
+/// the remote's message, which names it: the endpoint is connection
+/// config, and this error reaches readers without `provider:read`.
 const HOST_REFUSED: &str = "The remote Cicada Core does not take \
   signed requests for the host of this provider's endpoint: add the \
   endpoint's address to the remote's extra_hosts (or use the address \

@@ -22,7 +22,7 @@ use crate::{
   responses(
     (status = 200, description = "The created provider", body = CreateProviderResponse),
     (status = 400, description = "Invalid config (eg. a field the kind does not take, a Vault namespace / mount written with surrounding slashes, a workload identity `jwt_path` combined with a credential or without its kind's companions), or the verification failed", body = mogh_error::Serror),
-    (status = 403, description = "Admin only (the credential file paths, `jwt_path` and a Git endpoint that is not an https URL take a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:create, and encryption_key:attach on a chosen key (the credential file paths, `jwt_path` and a Git endpoint that is not an https URL take an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -39,10 +39,11 @@ pub fn create_provider() {}
 /// [crate::api::write::CreateEncryptionKey], secret mappings with
 /// [crate::api::write::CreateSecretMapping], filesystems with
 /// [crate::api::write::CreateFilesystem].
-/// Admin only; the fields naming a path on the Core host
+/// Needs `provider:create`, and `encryption_key:attach` on a chosen
+/// `encryption_key`. The fields naming a path on the Core host
 /// (`token_path`, `certificate_path`, `certificate_key_path`,
-/// `jwt_path`, a Git endpoint that is not an https URL) take a
-/// super admin.
+/// `jwt_path`, a Git endpoint that is not an https URL) take an
+/// admin.
 /// Response: [CreateProviderResponse].
 #[typeshare]
 #[derive(Clone, Serialize, Deserialize, Resolve)]
@@ -64,19 +65,19 @@ pub struct CreateProvider {
   /// For Cicada kind (required), the remote Core's address,
   /// eg. `https://cicada.example.com` (`http://` is allowed, but
   /// then the secret values, file contents and key material travel
-  /// unencrypted; never a local path, even for a super admin).
+  /// unencrypted; never a local path, even for an admin).
   /// For Git kind (required), the base https URL repository paths
   /// are appended to, eg. `https://github.com`.
   ///
   /// Endpoints must not carry URL userinfo
   /// (`scheme://user:password@host`): 400. The credential belongs
   /// in `credential` / `token_path`. An endpoint is far less
-  /// guarded (it reaches error messages and non-admin reads).
+  /// guarded (it reaches error messages and `provider:read` reads).
   ///
   /// Git: cleartext `http://` is refused (the token would go out
   /// unencrypted), and an endpoint that is not an https URL (a
   /// local path or a `file://` URL, which git clones straight off
-  /// the Core host) is super admin only (403 for other admins): it
+  /// the Core host) is admin only (403 otherwise): it
   /// names a location on the Core host. The other kinds allow
   /// `http://` (an in-cluster OpenBao over plain http is a common
   /// and contained deployment), warned on.
@@ -171,22 +172,22 @@ pub struct CreateProvider {
   /// store the credential inline: see `credential`.
   ///
   /// The credential file path fields (this, `certificate_path`,
-  /// `certificate_key_path`) are super admin only (403 for other
-  /// admins): Core reads the files and sends their contents to
-  /// `endpoint` / `auth_endpoint`, so a path could otherwise pass
-  /// on any file Core can read, such as its own JWT secret,
-  /// database password or Disk key files.
+  /// `certificate_key_path`) are admin only (403 otherwise): Core
+  /// reads the files and sends their contents to `endpoint` /
+  /// `auth_endpoint`, so a path could otherwise pass on any file
+  /// Core can read, such as its own JWT secret, database password
+  /// or Disk key files.
   pub token_path: Option<String>,
   /// OvhKms kind only (one of `token_path` / `certificate_path`
   /// required). Path to a PEM file on the Core host containing the
   /// mTLS access certificate. May also hold the private key
   /// (combined PEM) when `certificate_key_path` is not set.
-  /// Super admin only (403), like `token_path`.
+  /// Admin only (403), like `token_path`.
   pub certificate_path: Option<String>,
   /// OvhKms kind only (optional). Path to a PEM file on the Core
   /// host containing the private key for the mTLS access
   /// certificate, when it is not combined into `certificate_path`.
-  /// Super admin only (403), like `token_path`.
+  /// Admin only (403), like `token_path`.
   pub certificate_key_path: Option<String>,
   /// Barbican kind only, with `jwt_path` (required then): the
   /// identity provider id of Keystone's federated login.
@@ -210,7 +211,7 @@ pub struct CreateProvider {
   /// (`federation_idp` and `project_id` required, `credential_id`
   /// absent). 400 on OvhKms and Git. Cannot be combined with
   /// `credential` / `certificate` or the credential file paths:
-  /// the provider holds no credential. Super admin only (403),
+  /// the provider holds no credential. Admin only (403),
   /// like the credential file paths: Core sends the file's
   /// contents to the endpoint.
   pub jwt_path: Option<String>,
@@ -271,7 +272,7 @@ pub type CreateProviderResponse = ProviderRecord;
   responses(
     (status = 200, description = "The updated provider", body = UpdateProviderResponse),
     (status = 400, description = "Invalid config (eg. a field the kind does not take, a Vault namespace / mount written with surrounding slashes, a workload identity `jwt_path` combined with a credential, or cleared without one), or a new endpoint without the credential", body = mogh_error::Serror),
-    (status = 403, description = "Admin only (some changes take a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:update; a connection change provider:connect instead, and encryption_key:custody on every key living on the provider (path fields, and a provider the app secrets load through, take an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -287,34 +288,42 @@ pub fn update_provider() {}
 /// when the stored credential changed since it was read, or, when
 /// it sends `endpoint` / `auth_endpoint`, the endpoint moved since
 /// it was read (the kept part would reach an endpoint it was never
-/// entered for). A plain admin's update re-sending a connection
-/// field unchanged is refused (409, retry) when a concurrent
-/// update changed that field, so the stale value never reverts
-/// it. Changes apply the next time a key on the provider loads
-/// (keys already loaded stay cached; Uninitialize one to force a
-/// reload), drop the cached values of the provider's mappings, and
-/// sync the filesystems sourced from it when they change how the
-/// repositories are reached.
-/// Admin only; setting or changing a field that names a path on
-/// the Core host (a credential file path, `jwt_path`, a Git
-/// endpoint that is not an https URL) takes a super admin (403),
-/// clearing one (an empty string) does not.
-/// While any encryption key lives on the provider (archived ones
-/// included), changing its connection or credential takes a super
-/// admin too (403): `endpoint`, `auth_endpoint`, `credential_id`,
-/// the Vault `namespace`, `kv_mount` and `auth_mount`, the
+/// entered for). An update by anyone but an admin re-sending a
+/// connection field unchanged is refused (409, retry) when a
+/// concurrent update changed that field, so the stale value never
+/// reverts it. Changes apply the next time a key on the provider
+/// loads (keys already loaded stay cached; Uninitialize one to force
+/// a reload), drop the cached values of the provider's mappings,
+/// and sync the filesystems sourced from it when they change how
+/// the repositories are reached.
+///
+/// Each part needs its capability on the provider: the name, the
+/// cache and poll intervals and the bootstrap `encryption_key`
+/// `provider:update`, a change of its connection or credential
+/// `provider:connect`. The connection is `endpoint`,
+/// `auth_endpoint`, `credential_id`, the Vault `namespace`,
+/// `kv_mount` and `auth_mount`, the login settings (`role`,
+/// `federation_idp`, `federation_protocol`, `project_id`), the
 /// inline `credential` / `certificate` / `certificate_key` (any
-/// sent, cleared included) and the credential file paths.
-/// Every load of those keys goes through its endpoint, which is
-/// handed their location on the KMS (a Cicada provider: the
-/// wrapped key blob). A rename, the cache and poll intervals, and
-/// moving the stored credential to another bootstrap key
-/// ([UpdateProviderEncryptionKey]) stay any admin's. Changing
-/// anything but the name of a provider the app key (or a key
-/// holding a login provider's client secret) loads through,
-/// directly or down its chain, takes a super admin too (403): it
-/// decides whether the login providers' client secrets can be
-/// read.
+/// sent, cleared included), the credential file paths, `jwt_path`
+/// and `clear_credential`. The request needs one of its parts'
+/// capabilities (403 otherwise). While any encryption key lives on
+/// the provider (archived ones included), a connection change also
+/// needs `encryption_key:custody` on each of them (403): every load
+/// of those keys goes through its endpoint, which is handed their
+/// location on the KMS (a Cicada provider: the wrapped key blob).
+/// A new bootstrap `encryption_key` needs `encryption_key:attach`
+/// on it. A rename and the cache and poll intervals need nothing
+/// more.
+///
+/// Setting or changing a field that names a path on the Core host
+/// (a credential file path, `jwt_path`, a Git endpoint that is not
+/// an https URL) takes an admin (403); clearing one (an empty
+/// string) does not. Changing anything but the name and the cache
+/// and poll intervals of a provider the app key (or a key holding a
+/// login provider's client secret) loads through, directly or down
+/// its chain, takes an admin too (403): it decides whether the
+/// login providers' client secrets can be read.
 ///
 /// Changing `endpoint`, or a Barbican or OvhKms provider's
 /// `auth_endpoint`, needs the credential again in the same
@@ -329,16 +338,16 @@ pub fn update_provider() {}
 /// the provider is on files. With the endpoint moving, the stored
 /// OvhKms parts are not merged in: the parts sent replace the
 /// stored credential, so a token sent alone drops a stored
-/// certificate. Or, from a super admin, the credential file paths,
+/// certificate. Or, from an admin, the credential file paths,
 /// even unchanged: every path the provider stores (`token_path`,
 /// `certificate_path`, `certificate_key_path`) sent again or
 /// cleared (an empty string), since one left out would still be
 /// sent to the new endpoint. Or, on a Git provider, dropping the
 /// credential with `clear_credential: true` (nothing stored then
 /// reaches the new endpoint). Otherwise the update is refused
-/// (400, not naming a missing path). A plain admin cannot send a
-/// path (the stored one sent back is no change, but does not
-/// count), so re-enters the credential inline.
+/// (400, not naming a missing path). Only an admin sends a path
+/// (the stored one sent back is no change, but does not count), so
+/// anyone else re-enters the credential inline.
 ///
 /// Cicada providers: changing `credential_id` (another remote api
 /// key, or the auth mode: setting it on a provider in signing key
@@ -364,7 +373,7 @@ pub struct UpdateProvider {
   /// (`scheme://user:password@host`): 400, the credential belongs
   /// in `credential` / `token_path`. Git: cleartext `http://` is
   /// refused with 400, and an endpoint that is not an https URL
-  /// (a local path or a `file://` URL) is super admin only (403),
+  /// (a local path or a `file://` URL) is admin only (403),
   /// like at create. Cicada: `http://` or `https://`, never a
   /// local path.
   ///
@@ -467,22 +476,21 @@ pub struct UpdateProvider {
   /// an inline credential to files; clearing one does not.
   ///
   /// Setting or changing a credential file path (this,
-  /// `certificate_path`, `certificate_key_path`) is super admin
-  /// only (403 for other admins), like at create; any admin may
-  /// clear one.
+  /// `certificate_path`, `certificate_key_path`) is admin only
+  /// (403 otherwise), like at create; clearing one is not.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
   /// OvhKms kind only. Update the path to the mTLS access
   /// certificate PEM file on the Core host. An empty string clears
   /// it: `token_path` must remain, and `certificate_key_path` be
   /// cleared along with it (or unset), else 400. Setting or
-  /// changing it takes a super admin (403), like `token_path`.
+  /// changing it takes an admin (403), like `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate_path: Option<String>,
   /// OvhKms kind only. Update the path to the mTLS access
   /// certificate's private key PEM file on the Core host. An empty
   /// string clears it (the certificate PEM file then holds the
-  /// private key combined). Setting or changing it takes a super
+  /// private key combined). Setting or changing it takes an
   /// admin (403), like `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate_key_path: Option<String>,
@@ -508,7 +516,7 @@ pub struct UpdateProvider {
   /// be set or kept.
   /// An empty string clears it: the request must then store a
   /// credential or set a credential file path. Setting or changing
-  /// it takes a super admin (403); any admin may clear it. A new
+  /// it takes an admin (403); clearing it does not. A new
   /// endpoint on a provider holding one needs it sent again, like
   /// a credential.
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -516,10 +524,10 @@ pub struct UpdateProvider {
   /// Git kind only (400 on the others, which always need a
   /// credential): drop the credential entirely (public
   /// repositories): clears any stored inline credential and
-  /// `token_path` (any admin). Accepted alongside a new `endpoint`
-  /// in place of the credential, since nothing stored is left to
-  /// reach it. Cannot be combined with `credential` / `token_path`
-  /// (400).
+  /// `token_path` (no admin needed). Accepted alongside a new
+  /// `endpoint` in place of the credential, since nothing stored is
+  /// left to reach it. Cannot be combined with `credential` /
+  /// `token_path` (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clear_credential: Option<bool>,
   /// Update how long fetched values are served from the Core
@@ -575,7 +583,7 @@ pub type UpdateProviderResponse = ProviderRecord;
   request_body(content = UpdateProviderEncryptionKey),
   responses(
     (status = 200, description = "The updated provider", body = UpdateProviderEncryptionKeyResponse),
-    (status = 403, description = "Admin only (a provider app secrets load through takes a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:update, and encryption_key:attach on the key (a provider the app secrets load through takes an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -586,9 +594,10 @@ pub fn update_provider_encryption_key() {}
 /// master key. The key may be any kind whose own load chain does
 /// not pass through this provider (400 otherwise: the key would
 /// load through itself). No-op for providers storing no inline
-/// credential. Admin only; a super admin's (403) on a provider the
-/// app key, or a key holding a login provider's client secret,
-/// loads through (see [UpdateProvider]).
+/// credential. Needs `provider:update` on the provider, and
+/// `encryption_key:attach` on the key. On a provider the app key,
+/// or a key holding a login provider's client secret, loads
+/// through, it takes an admin (403 otherwise, see [UpdateProvider]).
 ///
 /// Compare-and-swap on the credential it read: an
 /// [UpdateProvider] storing a fresh credential in between makes
@@ -622,7 +631,7 @@ pub type UpdateProviderEncryptionKeyResponse = ProviderRecord;
   request_body(content = RotateProviderEnvelopeKey),
   responses(
     (status = 200, description = "The updated provider", body = RotateProviderEnvelopeKeyResponse),
-    (status = 403, description = "Admin only (a provider app secrets load through takes a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:update (a provider the app secrets load through takes an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -630,9 +639,10 @@ pub fn rotate_provider_envelope_key() {}
 
 /// Re-encrypt a provider's stored inline credential with a
 /// freshly generated envelope key. No-op for providers storing no
-/// inline credential. Admin only; a super admin's (403) on a
-/// provider the app key, or a key holding a login provider's client
-/// secret, loads through (see [UpdateProvider]).
+/// inline credential. Needs `provider:update` on the provider. On
+/// a provider the app key, or a key holding a login provider's
+/// client secret, loads through, it takes an admin (403 otherwise,
+/// see [UpdateProvider]).
 ///
 /// Compare-and-swap on the credential it read: an
 /// [UpdateProvider] storing a fresh credential in between makes
@@ -665,7 +675,7 @@ pub type RotateProviderEnvelopeKeyResponse = ProviderRecord;
   responses(
     (status = 200, description = "The test result", body = TestProviderResponse),
     (status = 400, description = "The verification failed: the remote refused, or could not be reached (a Git provider is tested per repository, see TestRepository)", body = mogh_error::Serror),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:update", body = mogh_error::Serror),
     (status = 409, description = "The stored credential rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -684,7 +694,7 @@ pub fn test_provider() {}
 /// a mapping's remote location. A failed verification is a 400
 /// (the remote refused, or could not be reached), a stored
 /// credential under an encryption key awaiting initialization a
-/// 409. Admin only.
+/// 409. Needs `provider:update` on the provider.
 /// Response: [TestProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -715,7 +725,7 @@ pub struct TestProviderResponse {}
   responses(
     (status = 200, description = "The test result", body = TestRepositoryResponse),
     (status = 400, description = "The verification failed: the remote refused, or could not be reached; or the provider serves no filesystems", body = mogh_error::Serror),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:update", body = mogh_error::Serror),
     (status = 409, description = "The stored credential rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -729,7 +739,8 @@ pub fn test_repository() {}
 /// remote Core, and that the remote filesystem is readable (`refs`
 /// is then empty). A failed verification is a 400 (the remote
 /// refused, or could not be reached), a stored credential under an
-/// encryption key awaiting initialization a 409. Admin only.
+/// encryption key awaiting initialization a 409. Needs
+/// `provider:update` on the provider.
 /// Response: [TestRepositoryResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -767,7 +778,7 @@ pub struct TestRepositoryResponse {
   responses(
     (status = 200, description = "The provider, after the sync", body = RefreshProviderResponse),
     (status = 400, description = "The provider is archived, serves no filesystems, or a source failed to sync", body = mogh_error::Serror),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:update", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -777,7 +788,8 @@ pub fn refresh_provider() {}
 /// sourced from it now, instead of waiting for the next poll
 /// (Git, Cicada kinds; 400 on a provider serving no filesystems).
 /// Per-filesystem failures land in the sources' status and
-/// summarize into the returned error. Admin only.
+/// summarize into the returned error. Needs `provider:update` on
+/// the provider.
 /// Response: [RefreshProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -804,14 +816,16 @@ pub type RefreshProviderResponse = ProviderRecord;
   request_body(content = DeleteProvider),
   responses(
     (status = 200, description = "The deleted provider", body = DeleteProviderResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:delete (an archived one: provider:purge)", body = mogh_error::Serror),
     (status = 404, description = "Provider not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_provider() {}
 
-/// Delete a provider. Response: [DeleteProviderResponse].
+/// Delete a provider. Needs `provider:delete` on an active one, and
+/// `provider:purge` on an archived one (403 otherwise).
+/// Response: [DeleteProviderResponse].
 ///
 /// An active provider is moved to the archive, from which it can
 /// be restored ([RestoreProvider]) or deleted again. While
@@ -827,7 +841,7 @@ pub fn delete_provider() {}
 /// A provider can only be archived while no active encryption key
 /// lives on it (delete the keys first); archived keys keep pinning
 /// it, so the permanent delete is refused until they are purged
-/// too. Admin only.
+/// too.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -853,15 +867,17 @@ pub type DeleteProviderResponse = ProviderRecord;
   request_body(content = BatchDeleteProviders),
   responses(
     (status = 200, description = "The deleted providers", body = [ProviderRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:delete or provider:purge", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_providers() {}
 
 /// Batch delete providers, with the same archive-before-delete
-/// semantics as [DeleteProvider] applied to each provider. Admin
-/// only.
+/// semantics as [DeleteProvider] applied to each provider. Needs
+/// `provider:delete` or `provider:purge` (403 when neither is held
+/// anywhere): active ids without `provider:delete` are left out,
+/// and so are archived ones without `provider:purge`.
 /// Response: [BatchDeleteProvidersResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -888,7 +904,7 @@ pub type BatchDeleteProvidersResponse = Vec<ProviderRecord>;
   request_body(content = RestoreProvider),
   responses(
     (status = 200, description = "The restored provider", body = RestoreProviderResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:restore", body = mogh_error::Serror),
     (status = 404, description = "Provider not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -901,7 +917,7 @@ pub fn restore_provider() {}
 /// keys on it can be restored afterwards. If an active provider
 /// took the name, the restored provider is renamed with a
 /// ` (restored)` suffix.
-/// Admin only. Response: [RestoreProviderResponse].
+/// Needs `provider:restore` on it. Response: [RestoreProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -927,13 +943,14 @@ pub type RestoreProviderResponse = ProviderRecord;
   request_body(content = BatchRestoreProviders),
   responses(
     (status = 200, description = "The restored providers", body = [ProviderRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:restore", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_restore_providers() {}
 
-/// Batch restore archived providers. Admin only.
+/// Batch restore archived providers. Needs `provider:restore` (403
+/// when it is held nowhere): the ids without it are left out.
 /// Response: [BatchRestoreProvidersResponse].
 ///
 /// Restores apply per id in order (see [RestoreProvider]), all or

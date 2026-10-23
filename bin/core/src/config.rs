@@ -211,6 +211,11 @@ fn load_core_config(
     .init_admin_username
     .map(|username| username.trim().to_string())
     .filter(|username| !username.is_empty());
+  // A PEM key ends in a newline; an empty one is no key.
+  config.init_admin_signing_key = config
+    .init_admin_signing_key
+    .map(|key| key.trim().to_string())
+    .filter(|key| !key.is_empty());
   config.extra_hosts = config
     .extra_hosts
     .into_iter()

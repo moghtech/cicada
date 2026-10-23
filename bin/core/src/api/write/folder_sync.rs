@@ -8,6 +8,7 @@ use cicada_client::{
   api::write::{SyncFilesystemFiles, SyncFilesystemFilesResponse},
   entities::{
     CheckpointingMode, InterpolationMode,
+    capability::Capability,
     checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
     log::LogTargetKind,
@@ -42,7 +43,8 @@ use crate::{
     CreateBatch, CreatedNode, SYNC_CHUNK_BYTES, SYNC_CHUNK_NODES,
     reconcile, surviving_folders, validate_subpath,
   },
-  names::validate_name,
+  names::validate_node_name,
+  permission::Access,
 };
 
 /// One declared path of a folder sync, held to the node name rule
@@ -51,7 +53,7 @@ use crate::{
 /// renamed, so the caller's paths round trip byte for byte.
 fn validate_sync_path(path: &str) -> mogh_error::Result<()> {
   for component in path.split('/') {
-    let validated = validate_name("node", component)
+    let validated = validate_node_name(component)
       .map_err(|e| e.error.context(format!("Invalid path {path:?}")))
       .status_code(StatusCode::BAD_REQUEST)?;
     if validated != component {
@@ -98,8 +100,21 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
     self,
     WriteArgs { client, ip, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    ensure_writable_filesystem(client, &self.filesystem, true)
-      .await?;
+    // The sync diffs the declared files against the current
+    // contents and reports the unchanged ones, which would tell a
+    // client that cannot read them whether a guess matches: it needs
+    // `file:read` on the target folder and everything below it
+    // (checked once the folder is known; a filesystem it reads
+    // nothing in is a 403 before that), and the capabilities of the
+    // changes it makes (checked below, once they are known).
+    let access = Access::of(client).await?;
+    ensure_writable_filesystem(
+      &access,
+      Capability::FileRead,
+      &self.filesystem,
+      true,
+    )
+    .await?;
 
     // The target folder (trimmed, plain components) and the
     // declared paths, all held to the exact name rule up front.
@@ -107,6 +122,11 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
     if !prefix.is_empty() {
       validate_sync_path(&prefix)?;
     }
+    access.ensure_below(
+      Capability::FileRead,
+      &self.filesystem,
+      &prefix,
+    )?;
     let mut declared: HashMap<
       &str,
       &cicada_client::api::write::SyncFilesystemFile,
@@ -334,6 +354,20 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
         encryption_key,
         checkpointing: record.checkpointing,
       });
+    }
+
+    let creates = !plan.create_files.is_empty()
+      || !plan.create_folders.is_empty()
+      || (!prefix.is_empty() && !all.contains_key(&prefix));
+    for (needed, capability) in [
+      (creates, Capability::FileCreate),
+      (!updates.is_empty(), Capability::FileUpdate),
+      (!plan.archive.is_empty(), Capability::FileDelete),
+    ] {
+      // Everything the sync changes sits below the target folder.
+      if needed {
+        access.ensure_below(capability, &filesystem.id, &prefix)?;
+      }
     }
 
     // Apply the changes — archives first (freeing conflicting

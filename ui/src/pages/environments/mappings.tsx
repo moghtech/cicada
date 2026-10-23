@@ -1,7 +1,7 @@
 import { ListToolbar, useEntityList } from "@/components/entity-list";
 import { DataTable, SortableHeader } from "mogh_ui";
 import CreateSecretMapping from "@/create/secret-mapping";
-import { useUser } from "@/lib/hooks";
+import { allows, holds, useMyAccess } from "@/lib/access";
 import { updatedAtColumn } from "@/lib/list";
 import { Text } from "@mantine/core";
 import { Types } from "cicada_client";
@@ -23,7 +23,12 @@ const SecretMappingsTable = ({
    * where another create button holds the shortcut. */
   disableCreateShortcut?: boolean;
 }) => {
-  const isAdmin = useUser().data?.admin ?? false;
+  // The mapping capabilities are held per environment: creating in
+  // the locked one (or any), deleting each row's.
+  const access = useMyAccess();
+  const canCreate = environment
+    ? allows(access, "mapping:create", environment)
+    : holds(access, "mapping:create");
 
   const list = useEntityList({
     list: "ListSecretMappings",
@@ -48,6 +53,14 @@ const SecretMappingsTable = ({
     () => (
       <DataTable
         {...table}
+        selectOptions={
+          table.selectOptions && {
+            ...table.selectOptions,
+            // The selection serves the batch delete.
+            canSelectRow: (row) =>
+              allows(access, "mapping:delete", row.original.environment),
+          }
+        }
         columns={[
           {
             header: ({ column }) => (
@@ -118,7 +131,7 @@ const SecretMappingsTable = ({
         ]}
       />
     ),
-    [table, environment],
+    [table, environment, access],
   );
 
   return (
@@ -126,14 +139,14 @@ const SecretMappingsTable = ({
       <ListToolbar
         list={list}
         create={
-          isAdmin && (
+          canCreate && (
             <CreateSecretMapping
               environment={environment}
               disableKeyboardShortcut={disableCreateShortcut}
             />
           )
         }
-        canDelete={isAdmin}
+        canDelete={holds(access, "mapping:delete")}
         deleteNote="The mappings are deleted immediately; their environments fall back to the remaining chain. This cannot be undone."
       />
       {Table}

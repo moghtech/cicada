@@ -18,6 +18,7 @@ use cicada_client::{
     environment::{EnvironmentId, EnvironmentRecord},
     log::{LogOperation, LogTargetKind},
     node::NodeKind,
+    role::RoleId,
     typeid::ResourceId,
   },
 };
@@ -218,8 +219,9 @@ pub struct AuditTarget {
   /// ancestors too.
   inherits: bool,
   /// An Environment target referenced by path (see
-  /// [AuditTarget::environment_ref]): enrichment resolves it to the
-  /// environment's id.
+  /// [AuditTarget::environment_ref]), or a Role target by a built-in
+  /// role's name ([AuditTarget::role_ref]): enrichment resolves it
+  /// to the id.
   resolves: bool,
 }
 
@@ -267,6 +269,23 @@ impl AuditTarget {
     .or_else(|| {
       let mut target =
         AuditTarget::name(LogTargetKind::Environment, reference)?;
+      target.resolves = true;
+      Some(target)
+    })
+  }
+
+  /// A Role target referenced by id, or a built-in role by its name
+  /// (UpdateRole, ResetRole): a name resolves to the role's id in
+  /// enrichment, so the role's own trail (filtered by id) finds the
+  /// request.
+  pub fn role_ref(reference: &str) -> Option<AuditTarget> {
+    AuditTarget::id(
+      LogTargetKind::Role,
+      &RoleId(reference.to_string()),
+    )
+    .or_else(|| {
+      let mut target =
+        AuditTarget::name(LogTargetKind::Role, reference)?;
       target.resolves = true;
       Some(target)
     })
@@ -978,6 +997,28 @@ pub(crate) async fn enrich(
       ),
       Err(e) => error!(
         "Failed to enrich audit log target ancestors: {:#}",
+        e.error
+      ),
+    }
+  }
+  // A built-in role referenced by name (see [AuditTarget::role_ref])
+  // resolves to its id the same way. Built-in roles keep their
+  // names, so whether this runs before or after the write does not
+  // matter.
+  for target in &mut targets {
+    if target.kind != LogTargetKind::Role
+      || !target.resolves
+      || target.id.is_some()
+    {
+      continue;
+    }
+    let Some(name) = &target.name else {
+      continue;
+    };
+    match crate::db::query::role::builtin_role_id(name).await {
+      Ok(id) => target.id = id,
+      Err(e) => error!(
+        "Failed to resolve audit log target role: {:#}",
         e.error
       ),
     }

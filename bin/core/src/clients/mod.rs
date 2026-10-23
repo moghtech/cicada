@@ -355,8 +355,8 @@ pub(crate) fn http_client(
 
 /// Send the request. A transport error (unreachable, refused,
 /// timed out) comes back as "Failed to reach {remote}" without the
-/// url: the endpoint is admin-only config (redacted from non-admin
-/// reads of the provider), the path names the mapping's location
+/// url: the endpoint is connection config (redacted from reads
+/// without `provider:read`), the path names the mapping's location
 /// and the secret, and these errors reach every reader of an
 /// interpolated file, the audit log and the logs.
 pub(crate) async fn send_request(
@@ -514,8 +514,8 @@ fn grow_wiped(
   *buffer = grown;
 }
 
-/// A failed body read, without the url: the endpoint is admin-only
-/// config, and these errors reach non-admins.
+/// A failed body read, without the url: the endpoint is connection
+/// config, and these errors reach readers without `provider:read`.
 fn body_error(e: reqwest::Error) -> mogh_error::anyhow::Error {
   mogh_error::anyhow::Error::from(e.without_url())
     .context("Failed to read the response")

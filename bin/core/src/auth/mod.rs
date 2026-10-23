@@ -463,15 +463,13 @@ impl AuthUserImpl for AuthUser {
     self.record.enabled
   }
 
-  /// Who may manage the stored external login providers over the
-  /// auth api: acting super admins only. A provider under someone's
-  /// control can sign up users and, through its admin groups, make
-  /// them admins, and granting the admin flag is the super admin's
-  /// privilege everywhere else (see `api::write::user`).
+  /// Who may manage the stored external login providers and the
+  /// trusted issuers over the auth api: acting admins only. A
+  /// provider under someone's control signs up users and maps their
+  /// groups, and an issuer hands its workloads the access of its
+  /// rules' groups.
   fn is_admin(&self) -> bool {
-    self.record.enabled
-      && self.record.admin
-      && self.record.super_admin
+    self.record.enabled && self.record.admin
   }
 
   /// The user of a workload identity rule. The auth server then
@@ -521,14 +519,14 @@ pub fn normalize_opt_cidr_whitelist(
 
 /// The [CreateUser] body of a registration through the auth
 /// surface, shared by the local and the external sign up flows.
-/// The very first user of an instance is created enabled
-/// and as the super admin. Every user after it follows `enable_new_users`
-/// and carries no flags.
+/// The very first user of an instance is created enabled and as an
+/// admin. Every user after it follows `enable_new_users` and is no
+/// admin.
 ///
 /// Whether this really is the first user is decided inside the
 /// insert's transaction (see [sign_up_user]) rather than by the
 /// auth server's earlier check, so two concurrent first sign ups
-/// cannot both take the flags.
+/// cannot both take the flag.
 fn sign_up_user_body(
   username: String,
   password: Option<String>,
@@ -540,7 +538,6 @@ fn sign_up_user_body(
     avatar,
     enabled: no_users_exist || core_config().enable_new_users,
     admin: Some(no_users_exist),
-    super_admin: Some(no_users_exist),
     groups: None,
     cidr_whitelist: None,
   }
@@ -605,7 +602,6 @@ fn external_login_link(info: ExternalLoginInfo) -> ExternalLoginLink {
     external_id: info.external_id,
     report: ExternalUserReport {
       groups: info.groups,
-      admin: info.admin,
     },
   }
 }
@@ -926,7 +922,7 @@ impl AuthImpl for CicadaAuthImpl {
   /// unenroll 2FA or mint replacement credentials. Both are
   /// accepted here, and the auth server lets them do what needs no
   /// login: chiefly the login provider and trusted issuer
-  /// management (super admins, for Terraform and scripts), plus the
+  /// management (admins, for Terraform and scripts), plus the
   /// caller's id, the provider / issuer listings and deleting an
   /// api key or signing key. It refuses them every account request
   /// (403), whatever `reauthentication_window_seconds` says. A
@@ -1259,10 +1255,9 @@ impl AuthImpl for CicadaAuthImpl {
   /// closed for a provider removed meanwhile).
   ///
   /// The groups the provider reports (OIDC group mapping) become
-  /// the new user's groups, and a user in one of the provider's
-  /// admin groups is created as an enabled admin, whatever
-  /// `enable_new_users` says: onboarding admins through the
-  /// provider is what the admin groups are for.
+  /// the new user's groups, which grant the access of the policies
+  /// naming them. A provider makes no admin: whatever it reports of
+  /// one is ignored (stored providers refuse admin groups).
   fn sign_up_external_user(
     &self,
     username: String,
@@ -1283,19 +1278,13 @@ impl AuthImpl for CicadaAuthImpl {
       let registration_disabled = provider.is_none_or(|provider| {
         CicadaAuthImpl.external_registration_disabled(&provider)
       });
-      let admin = info.admin == Some(true);
       let groups = info.groups.clone();
       let body =
         sign_up_user_body(username, None, info.avatar_url.clone());
       let created = sign_up_user(
-        move |no_users_exist| {
-          let body = body(no_users_exist);
-          CreateUser {
-            enabled: body.enabled || admin,
-            admin: Some(no_users_exist || admin),
-            groups,
-            ..body
-          }
+        move |no_users_exist| CreateUser {
+          groups,
+          ..body(no_users_exist)
         },
         Some(external_login_link(info)),
         registration_disabled,
@@ -1306,8 +1295,8 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
-  /// Maps the provider's groups / admin groups onto the user on
-  /// every external login, see [sync_external_user_recorded].
+  /// Maps the provider's groups onto the user on every external
+  /// login, see [sync_external_user_recorded].
   fn sync_external_user(
     &self,
     user_id: String,
@@ -1318,7 +1307,6 @@ impl AuthImpl for CicadaAuthImpl {
       info.provider_id,
       ExternalUserReport {
         groups: info.groups,
-        admin: info.admin,
       },
     ))
   }

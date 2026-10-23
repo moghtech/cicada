@@ -1,4 +1,5 @@
 import ConfirmDelete from "@/components/confirm-delete";
+import { EffectiveAccessSection } from "@/components/effective-access";
 import { GroupPoliciesSection } from "@/components/group-policies";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
@@ -12,6 +13,13 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import {
+  groupsRequired,
+  holds,
+  managedGroups,
+  manages,
+  useMyAccess,
+} from "@/lib/access";
 import { Badge, Group, Text } from "@mantine/core";
 import { useDraft } from "@/lib/drafts";
 import { notifications } from "@mantine/notifications";
@@ -34,6 +42,7 @@ export default function UserPage() {
   const nav = useNavigate();
 
   const client = useUser().data;
+  const access = useMyAccess();
   const { data: user, isPending } = useRead("GetUser", { id: _user });
   const impliedGroupAccess = useImpliedGroupAccess();
 
@@ -44,7 +53,14 @@ export default function UserPage() {
 
   const { mutateAsync: updateUser } = useWrite("UpdateUser", {
     onSuccess: () => {
-      inv(["ListUsers"], ["GetUser"], ["ListGroups"]);
+      // Its groups and enabled state decide its effective access.
+      inv(
+        ["ListUsers"],
+        ["GetUser"],
+        ["ListGroups"],
+        ["GetEffectiveAccess"],
+        ["ExplainAccess"],
+      );
       notifications.show({
         message: "User updated.",
         color: "green",
@@ -67,14 +83,16 @@ export default function UserPage() {
   );
 
   // The server side rules, mirrored so the controls read as they
-  // behave: users cannot disable / demote / delete themselves,
-  // only a super admin can change admin flags, and only a super
-  // admin can edit or delete another admin at all (admins manage
-  // the users without admin).
+  // behave: users cannot disable / demote / delete themselves, only
+  // an admin can change the admin flag or edit or delete another
+  // admin at all, and `user:update` / `user:delete` reach the users
+  // without admin whose groups all fall within their managed groups.
   const isSelf = !!user && client?.id === user.id;
-  const callerSuperAdmin = client?.super_admin ?? false;
-  const locked =
-    !!user && (user.admin || user.super_admin) && !callerSuperAdmin && !isSelf;
+  const locked = !!user && !manages(access, "user:update", user);
+  const deletable = !!user && !isSelf && manages(access, "user:delete", user);
+  // Without user:update on every group, the user keeps a group: Core
+  // refuses one of no group (403).
+  const groupsRule = groupsRequired(access, "user:update", "a user");
 
   return (
     <PageGuard
@@ -95,14 +113,16 @@ export default function UserPage() {
                 : (username) => updateUser({ id: user.id, username })
             }
             action={
-              <ConfirmDelete
-                entityType="User"
-                name={user.username}
-                onConfirm={async () => deleteUser({ id: user.id })}
-                loading={deleteUserPending}
-                disabled={isSelf || locked}
-                iconOnly
-              />
+              holds(access, "user:delete") && (
+                <ConfirmDelete
+                  entityType="User"
+                  name={user.username}
+                  onConfirm={async () => deleteUser({ id: user.id })}
+                  loading={deleteUserPending}
+                  disabled={!deletable}
+                  iconOnly
+                />
+              )
             }
           />
 
@@ -186,12 +206,12 @@ export default function UserPage() {
             entity="user"
             description={
               user.admin
-                ? `This user is ${
-                    user.super_admin ? "a super admin" : "an admin"
-                  } with full access. The access their groups grant is listed for reference only.`
+                ? "This user is an admin with full access. The access their groups grant is listed for reference only."
                 : undefined
             }
           />
+
+          <EffectiveAccessSection principal={{ type: "User", id: user.id }} />
 
           <Config
             title="Config"
@@ -199,7 +219,15 @@ export default function UserPage() {
             original={user}
             update={update}
             setUpdate={setUpdate}
-            onSave={() => updateUser({ id: user.id, ...update })}
+            onSave={async () => {
+              // Throwing keeps the draft (and the field's error).
+              const { groups } = update as { groups?: string[] };
+              if (groups?.length === 0 && groupsRule) {
+                notifications.show({ message: groupsRule, color: "red" });
+                throw new Error("No groups");
+              }
+              await updateUser({ id: user.id, ...update });
+            }}
             disabled={locked}
             groups={{
               "": [
@@ -224,29 +252,16 @@ export default function UserPage() {
                   fields: {
                     admin: {
                       description:
-                        "Admins have full API access, regardless of policies." +
+                        "Admins hold every capability on everything, regardless of policies. Only admins manage other admins, the login providers and trusted issuers, paths on the Core host, the app key, the kms flag and the supporter key. The last enabled admin cannot be demoted, disabled or deleted." +
                         (isSelf
-                          ? " You cannot change your own flags."
-                          : callerSuperAdmin
+                          ? " You cannot change your own flag."
+                          : access.admin
                             ? ""
-                            : " Only a super admin can change this.") +
+                            : " Only an admin can change this.") +
                         (user.workload
-                          ? " Set by the workload identity rule."
+                          ? " A workload user is never an admin."
                           : ""),
-                      disabled: isSelf || !callerSuperAdmin || !!user.workload,
-                    },
-                    super_admin: {
-                      description:
-                        "Super admins grant and revoke admin flags, and are the only users who can edit or delete another admin. The last super admin cannot be demoted, disabled or deleted." +
-                        (isSelf
-                          ? " You cannot change your own flags."
-                          : callerSuperAdmin
-                            ? ""
-                            : " Only a super admin can change this.") +
-                        (user.workload
-                          ? " A workload user is never a super admin."
-                          : ""),
-                      disabled: isSelf || !callerSuperAdmin || !!user.workload,
+                      disabled: isSelf || !access.admin || !!user.workload,
                     },
                   },
                 },
@@ -271,6 +286,12 @@ export default function UserPage() {
                           onChange={(groups) => set({ groups })}
                           w={{ base: "100%", sm: "400" }}
                           disabled={locked || !!user.workload}
+                          // Only into groups the client manages: Core
+                          // refuses a user outside them.
+                          within={managedGroups(access, "user:update")}
+                          error={
+                            !locked && !groups.length ? groupsRule : undefined
+                          }
                         />
                       </ConfigItem>
                     ),

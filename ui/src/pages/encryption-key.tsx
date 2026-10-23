@@ -9,16 +9,15 @@ import { kindLabel } from "@/kinds/provider";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import {
+  useImpliedGroupAccess,
   useInvalidate,
   useRead,
   useSetTitle,
-  useUser,
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { DISK_PATH_SUPER_ADMIN, hostPathDescription } from "@/lib/host-paths";
+import { DISK_PATH_ADMIN, hostPathDescription } from "@/lib/host-paths";
 import { formatBytes } from "@/lib/format";
-import { PROVIDER_MOVE_SUPER_ADMIN } from "@/lib/provider";
 import { Alert, Badge, Button, Group, Stack, Text } from "@mantine/core";
 import { useDraft } from "@/lib/drafts";
 import { notifications } from "@mantine/notifications";
@@ -46,6 +45,18 @@ import {
 } from "@/components/record-details";
 import LogsSection from "@/components/logs-table";
 import { keyedByParam } from "@/lib/keyed-page";
+import {
+  allows,
+  mayName,
+  RENAME_NAMING_RULE,
+  RESTORE_NAMING_RULE,
+  useMyAccess,
+} from "@/lib/access";
+import type { CapabilityName } from "@/lib/capabilities";
+
+/** Why the provider of an External key is locked to the viewer. */
+const PROVIDER_MOVE_CUSTODY =
+  "Moving a key to another provider takes encryption_key:custody on it: every load of the key goes through its provider, which is handed the key's location on the KMS (or its wrapped material).";
 
 /** Keyed by the key id ([keyedByParam]): the bulk move's picked
  * target and source belong to one key. */
@@ -56,15 +67,35 @@ function EncryptionKeyPage() {
     encryptionKey: string;
   };
 
-  const user = useUser().data;
-  const isAdmin = user?.admin ?? false;
-  // Only super admins choose or move the app key (the secrets
-  // under it decide who can log in), and name an absolute path on
-  // the Core host for a Disk key's file.
-  const superAdmin = user?.super_admin ?? false;
+  // The capabilities the client holds on this key decide what the
+  // page offers (admins hold them all).
+  const access = useMyAccess();
+  // Only admins choose or move the app key (the secrets under it
+  // decide who can log in), set the kms flag, and name an absolute
+  // path on the Core host for a Disk key's file.
+  const admin = access.admin;
+  const can = (capability: CapabilityName) =>
+    allows(access, capability, _encryptionKey);
+  // The full record and its usage: anyone else sees the name and
+  // the status (Core redacts the rest).
+  const canRead = can("encryption_key:read");
+  const canUpdate = can("encryption_key:update");
+  // Another Core may address the key by its name (WrapKey /
+  // UnwrapKey): renaming it is apart from the settings.
+  const canRename = can("encryption_key:rename");
+  const canInitialize = can("encryption_key:initialize");
+  const canUninitialize = can("encryption_key:uninitialize");
+  const canRestore = can("encryption_key:restore");
+  // Moving an External key onto another provider.
+  const canCustody = can("encryption_key:custody");
+  // A bulk move takes `:rotate` on its source and `:attach` on its
+  // target.
+  const canRotate = can("encryption_key:rotate");
+  const canAttach = can("encryption_key:attach");
 
   const inv = useInvalidate();
   const nav = useNavigate();
+  const impliedGroupAccess = useImpliedGroupAccess();
 
   const { data: encryptionKey, isPending } = useRead("GetEncryptionKey", {
     id: _encryptionKey,
@@ -75,7 +106,7 @@ function EncryptionKeyPage() {
     {
       id: _encryptionKey,
     },
-    { enabled: isAdmin },
+    { enabled: canRead },
   );
 
   const total = useMemo(() => (usage ? usageTotal(usage) : 0), [usage]);
@@ -164,7 +195,7 @@ function EncryptionKeyPage() {
   const manageable = !!encryptionKey && kindInitializable(encryptionKey.kind);
   const unrotatedApp = Number(encryptionKey?.unrotated_app_secrets ?? 0);
   const unconverted = Number(encryptionKey?.unconverted_items ?? 0);
-  // Uninitializing the app key takes a super admin: it leaves TOTP
+  // Uninitializing the app key takes an admin: it leaves TOTP
   // (recovery codes aside) and every stored login provider unusable
   // for everyone until it loads again. So does a key a login
   // provider's client secret still rests under (and a key either
@@ -172,12 +203,24 @@ function EncryptionKeyPage() {
   // and a key holding the kms flag (the Cores wrapped under it
   // cannot load their keys meanwhile).
   const holdsClientSecrets = (usage?.login_providers.length ?? 0) > 0;
-  const uninitLocked =
-    (!!encryptionKey?.app || holdsClientSecrets) && !superAdmin;
-  const kmsLocked = !!encryptionKey?.kms && !superAdmin;
-  // Moving an External key onto another provider always takes a
-  // super admin: every load of the key goes through its provider.
-  const providerLocked = !superAdmin;
+  const uninitLocked = (!!encryptionKey?.app || holdsClientSecrets) && !admin;
+  const kmsLocked = !!encryptionKey?.kms && !admin;
+  // A key holding the kms flag serves the users of the group named
+  // like it (implied group access): a new name, or its name coming
+  // back, takes the wrap it grants (Core's naming rule).
+  const namingLocked =
+    !!encryptionKey?.kms &&
+    !mayName(access, "encryption_key:wrap", _encryptionKey, impliedGroupAccess);
+  const restoreLocked = namingLocked;
+  // Said once the client's access is in: until then its wrap is
+  // unknown.
+  const renameLocked =
+    canRename && !archived && namingLocked && (access.loaded || admin);
+  // Deleting an active key archives it; deleting an archived one is
+  // for good.
+  const canDelete = can(
+    archived ? "encryption_key:purge" : "encryption_key:delete",
+  );
 
   return (
     <PageGuard
@@ -203,13 +246,13 @@ function EncryptionKeyPage() {
                   : "Good"
             }
             onRename={
-              isAdmin && !archived
+              canRename && !archived && !namingLocked
                 ? async (name) =>
                     await updateEncryptionKey({ id: encryptionKey.id, name })
                 : undefined
             }
             action={
-              isAdmin && (
+              canDelete && (
                 <ConfirmDelete
                   entityType="Encryption Key"
                   name={encryptionKey?.name ?? "Unknown"}
@@ -227,16 +270,19 @@ function EncryptionKeyPage() {
                   // Archiving waits only on active items (usage
                   // lists archived ones too); the purge of an
                   // archived key on anything still referencing it.
-                  // Archiving the app key takes a super admin, and
-                  // so do archiving and purging a kms key.
+                  // Archiving the app key takes an admin, and so
+                  // do archiving and purging a kms key. Without
+                  // `:read` the usage is unknown here: Core refuses
+                  // what is still in use.
                   disabled={
                     usage
                       ? kmsLocked ||
                         (archived
                           ? total > 0
-                          : usage.in_use ||
-                            (!!encryptionKey.app && !superAdmin))
-                      : true
+                          : usage.in_use || (!!encryptionKey.app && !admin))
+                      : canRead ||
+                        kmsLocked ||
+                        (!archived && !!encryptionKey.app && !admin)
                   }
                   iconOnly
                 />
@@ -244,15 +290,21 @@ function EncryptionKeyPage() {
             }
           />
 
+          {renameLocked && (
+            <Text c="dimmed" fz="sm">
+              {RENAME_NAMING_RULE["encryption_key:wrap"]}
+            </Text>
+          )}
+
           {!archived && encryptionKey.app && unrotatedApp > 0 && (
             <UnfinishedAppMove
               encryptionKey={encryptionKey}
               unrotated={unrotatedApp}
-              superAdmin={superAdmin}
+              admin={admin}
             />
           )}
 
-          {isAdmin && !archived && unconverted > 0 && (
+          {canUpdate && !archived && unconverted > 0 && (
             <UnfinishedConversion
               encryptionKey={encryptionKey}
               unconverted={unconverted}
@@ -284,92 +336,114 @@ function EncryptionKeyPage() {
                     KMS
                   </Badge>
                 )}
-                {isAdmin &&
-                  (archived ? (
-                    <RestoreButton
-                      onClick={() => restore({ id: encryptionKey.id })}
-                      loading={restorePending}
-                    />
-                  ) : (
-                    manageable &&
-                    (encryptionKey.initialized ? (
-                      <ConfirmButton
-                        icon={<ICONS.Clear size="1rem" />}
-                        onClick={() => uninit({ id: encryptionKey.id })}
-                        loading={uninitPending}
-                        disabled={uninitLocked || kmsLocked}
-                        confirmProps={{ variant: "filled", color: "red" }}
-                      >
-                        Uninitialize
-                      </ConfirmButton>
-                    ) : (
-                      <InitializeEncryptionKey key_id={encryptionKey.id} />
-                    ))
-                  ))}
+                {archived
+                  ? canRestore && (
+                      <RestoreButton
+                        onClick={() => restore({ id: encryptionKey.id })}
+                        loading={restorePending}
+                        disabled={restoreLocked}
+                      />
+                    )
+                  : manageable &&
+                    (encryptionKey.initialized
+                      ? canUninitialize && (
+                          <ConfirmButton
+                            icon={<ICONS.Clear size="1rem" />}
+                            onClick={() => uninit({ id: encryptionKey.id })}
+                            loading={uninitPending}
+                            disabled={uninitLocked || kmsLocked}
+                            confirmProps={{ variant: "filled", color: "red" }}
+                          >
+                            Uninitialize
+                          </ConfirmButton>
+                        )
+                      : canInitialize && (
+                          <InitializeEncryptionKey key_id={encryptionKey.id} />
+                        ))}
               </InfoRow>
-              {isAdmin &&
+              {canUninitialize &&
                 !archived &&
                 manageable &&
                 encryptionKey.initialized &&
                 (uninitLocked || kmsLocked) && (
                   <Text size="sm" c="dimmed">
                     {encryptionKey.app
-                      ? "This is the app key: uninitializing it takes a super admin."
+                      ? "This is the app key: uninitializing it takes an admin."
                       : uninitLocked
-                        ? "Login provider client secrets rest under this key: uninitializing it takes a super admin."
-                        : "Other Cores wrap their keys under this key (kms flag): uninitializing it takes a super admin."}
+                        ? "Login provider client secrets rest under this key: uninitializing it takes an admin."
+                        : "Other Cores wrap their keys under this key (kms flag): uninitializing it takes an admin."}
                   </Text>
                 )}
-              <EncryptionKeyKindInfo
-                encryptionKey={encryptionKey}
-                providerKind={providerKind}
-              />
+              {canRestore && archived && restoreLocked && (
+                <Text size="sm" c="dimmed">
+                  {RESTORE_NAMING_RULE["encryption_key:wrap"]}
+                </Text>
+              )}
+              {/* The kind's details come with the full record. */}
+              {canRead && (
+                <EncryptionKeyKindInfo
+                  encryptionKey={encryptionKey}
+                  providerKind={providerKind}
+                />
+              )}
               {encryptionKey.provider && (
                 <InfoRow label="Provider">
                   <ResourceLink type="Provider" id={encryptionKey.provider} />
                 </InfoRow>
               )}
-              {external && !archived && !loadsByItself(encryptionKey) && (
-                <InfoRow label="Loads by Itself" align="center">
-                  <Badge color="Warning" variant="light">
-                    No
-                  </Badge>
-                  <Text size="sm" c="dimmed">
-                    Its provider chain ends at a Memory key (or runs through an
-                    archived one): after a restart it waits for that key.
-                  </Text>
-                </InfoRow>
-              )}
+              {canRead &&
+                external &&
+                !archived &&
+                !loadsByItself(encryptionKey) && (
+                  <InfoRow label="Loads by Itself" align="center">
+                    <Badge color="Warning" variant="light">
+                      No
+                    </Badge>
+                    <Text size="sm" c="dimmed">
+                      Its provider chain ends at a Memory key (or runs through
+                      an archived one): after a restart it waits for that key.
+                    </Text>
+                  </InfoRow>
+                )}
               <TimestampRows record={encryptionKey} />
             </Stack>
           </Section>
 
-          {isAdmin && !archived && usage && (
+          {!archived && usage && (canRotate || canAttach) && (
             <BulkMove
               encryptionKey={encryptionKey}
               inUse={total > 0}
               totpUsers={usage.users.length}
               loginProviders={usage.login_providers.length}
               supporterKey={usage.supporter_key}
-              superAdmin={superAdmin}
+              admin={admin}
+              canMoveOut={canRotate}
+              canMoveIn={canAttach}
             />
           )}
 
-          <EncryptionKeyConfig
-            encryptionKey={encryptionKey}
-            providerKind={providerKind}
-            update={update}
-            setUpdate={setUpdate}
-            disabled={!isAdmin || archived}
-            superAdmin={superAdmin}
-            providerLocked={providerLocked}
-            reencrypted={usage && reencryptedVolume(usage)}
-            onSave={() =>
-              updateEncryptionKey({ id: encryptionKey.id, ...update })
-            }
-          />
+          {/* The settings show with the full record, and to a client
+              changing them (`:update` or custody) without it: write
+              does not imply read. */}
+          {(canRead || canUpdate || canCustody) && (
+            <EncryptionKeyConfig
+              encryptionKey={encryptionKey}
+              providerKind={providerKind}
+              update={update}
+              setUpdate={setUpdate}
+              disabled={!(canUpdate || canCustody) || archived}
+              updatable={canUpdate}
+              fullRecord={canRead}
+              admin={admin}
+              providerLocked={!canCustody}
+              reencrypted={usage && reencryptedVolume(usage)}
+              onSave={() =>
+                updateEncryptionKey({ id: encryptionKey.id, ...update })
+              }
+            />
+          )}
 
-          {isAdmin && !archived && usage && (
+          {!archived && usage && (
             <EncryptionKeyUsage usage={usage} total={total} />
           )}
 
@@ -391,7 +465,9 @@ function EncryptionKeyConfig({
   update,
   setUpdate,
   disabled,
-  superAdmin,
+  updatable,
+  fullRecord,
+  admin,
   providerLocked,
   reencrypted,
   onSave,
@@ -400,19 +476,25 @@ function EncryptionKeyConfig({
   /** The current provider's kind (External keys), once loaded:
    * the server only moves a key between providers of one kind. */
   providerKind: Types.ProviderKind | undefined;
-  /** Only a super admin moves an External key onto another
-   * provider. */
+  /** Moving an External key onto another provider takes
+   * `encryption_key:custody`. */
   providerLocked: boolean;
   update: Partial<Types.EncryptionKeyEntity>;
   setUpdate: React.Dispatch<
     React.SetStateAction<Partial<Types.EncryptionKeyEntity>>
   >;
   disabled: boolean;
-  /** Only a super admin changes the app flag or sets an absolute
+  /** `encryption_key:update`: the default flag, the cipher and the
    * key file path. */
-  superAdmin: boolean;
+  updatable: boolean;
+  /** The Disk key's file path comes with the full record
+   * (`encryption_key:read`): Core redacts it from anyone else. */
+  fullRecord: boolean;
+  /** Only an admin changes the app and kms flags or sets an
+   * absolute key file path. */
+  admin: boolean;
   /** What a change of the cipher re-encrypts, once the usage is
-   * loaded (admins only). */
+   * loaded (`encryption_key:read`). */
   reencrypted: ReencryptedVolume | undefined;
   onSave: () => Promise<unknown>;
 }) {
@@ -447,23 +529,24 @@ function EncryptionKeyConfig({
                 label: "Default Key",
                 description:
                   "Used for newly encrypted data when no key is picked. Turning it on takes the flag off the current default key.",
+                disabled: !updatable,
               },
               app: {
                 label: "App Key",
                 type: "boolean",
-                description: `Used for encryption of app-level data, like login providers. Requires super admin to change.${
+                description: `Used for encryption of app-level data, like login providers. Only an admin can change it.${
                   selfLoading
                     ? ""
                     : ` This key ${NOT_SELF_LOADING}. ${restartConsequence("it", memory)}`
                 }`,
-                disabled: !superAdmin,
+                disabled: !admin,
               },
               kms: {
                 label: "KMS (WrapKey / UnwrapKey)",
                 type: "boolean",
                 description:
-                  "Other Cicada Cores can wrap their keys under this key. The users a policy grants the key, or a group of the key's name, may call the WrapKey / UnwrapKey API against it. Requires super admin to change.",
-                disabled: !superAdmin,
+                  "Other Cicada Cores can wrap their keys under this key. The users a policy grants the key, or a group of the key's name, may call the WrapKey / UnwrapKey API against it. Only an admin can change it.",
+                disabled: !admin,
               },
             },
           },
@@ -475,6 +558,7 @@ function EncryptionKeyConfig({
                 label: "Cipher",
                 description: cipherDescription(reencrypted),
                 options: CIPHER_OPTIONS,
+                disabled: !updatable,
               },
             },
           },
@@ -485,14 +569,18 @@ function EncryptionKeyConfig({
             fields: {
               path: {
                 label: "Key File",
-                placeholder: "<name>.ec",
+                placeholder: fullRecord ? "<name>.ec" : "Hidden",
                 description: hostPathDescription(
-                  "The key file, relative to Core's key directory or an absolute path on the Core host. It must already hold this key.",
-                  superAdmin,
-                  DISK_PATH_SUPER_ADMIN,
+                  "The key file, relative to Core's key directory or an absolute path on the Core host. It must already hold this key." +
+                    (fullRecord
+                      ? ""
+                      : " The current one stays hidden: reading it takes encryption_key:read."),
+                  admin,
+                  DISK_PATH_ADMIN,
                 ),
                 type: "string",
                 hidden: !disk,
+                disabled: !updatable,
               },
             },
           },
@@ -509,7 +597,7 @@ function EncryptionKeyConfig({
                       providerLabel
                         ? `Move key initialization to another ${providerLabel} provider's credentials.`
                         : "Move key initialization to another provider of the same kind's credentials."
-                    }${providerLocked ? ` ${PROVIDER_MOVE_SUPER_ADMIN}` : ""}`}
+                    }${providerLocked ? ` ${PROVIDER_MOVE_CUSTODY}` : ""}`}
                   >
                     <ResourceSelector
                       type="Provider"
@@ -761,11 +849,11 @@ function EncryptionKeyUsage({
 function UnfinishedAppMove({
   encryptionKey,
   unrotated,
-  superAdmin,
+  admin,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
   unrotated: number;
-  superAdmin: boolean;
+  admin: boolean;
 }) {
   const inv = useInvalidate();
   const { mutate: finish, isPending } = useWrite("UpdateEncryptionKey", {
@@ -794,11 +882,9 @@ function UnfinishedAppMove({
             : `${unrotated} app secrets (user TOTP secrets, login provider client secrets, the supporter key) are still under their previous keys`}
           : the last move onto the app key failed part way. Fix the cause, then
           finish the move
-          {superAdmin
-            ? "."
-            : " (setting the app key again takes a super admin)."}
+          {admin ? "." : " (setting the app key again takes an admin)."}
         </Text>
-        {superAdmin && (
+        {admin && (
           <Button
             size="xs"
             color="yellow"
@@ -982,17 +1068,23 @@ function BulkMove({
   totpUsers,
   loginProviders,
   supporterKey,
-  superAdmin,
+  admin,
+  canMoveOut,
+  canMoveIn,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
   inUse: boolean;
+  /** `encryption_key:rotate` on this key: moving its items away. */
+  canMoveOut: boolean;
+  /** `encryption_key:attach` on this key: moving items onto it. */
+  canMoveIn: boolean;
   /** Users whose TOTP secret rests under this key. */
   totpUsers: number;
   /** Login providers whose client secret rests under this key. */
   loginProviders: number;
   /** Whether the supporter key rests under this key. */
   supporterKey: boolean;
-  superAdmin: boolean;
+  admin: boolean;
 }) {
   const inv = useInvalidate();
   const [target, setTarget] = useState<string | undefined>(undefined);
@@ -1021,10 +1113,13 @@ function BulkMove({
   const thisNotSelfLoading = !loadsByItself(encryptionKey);
   const thisMemory = encryptionKey.kind === Types.EncryptionKeyKind.Memory;
   // Moving the app key, or a login provider's client secret, away
-  // takes a super admin. A source's login provider secrets are
-  // unknown here: the server refuses those.
-  const outLocked = !superAdmin && (isApp || loginProviders > 0);
-  const inLocked = !superAdmin && sourceApp;
+  // takes an admin. A source's login provider secrets are unknown
+  // here: the server refuses those.
+  const outLocked = !admin && (isApp || loginProviders > 0);
+  const inLocked = !admin && sourceApp;
+  // The source of a move onto this key is rotated: it takes
+  // `encryption_key:rotate` there.
+  const access = useMyAccess();
 
   const { mutate: rotate, isPending } = useWrite("RotateEncryptionKey", {
     onSuccess: (moved) => {
@@ -1070,7 +1165,7 @@ function BulkMove({
           selected={target}
           onSelect={setTarget}
           placeholder="Select target key"
-          disabled={!inUse}
+          disabled={!inUse || !canMoveOut}
           targetProps={{ w: { base: "100%", xs: 300 } }}
         />
         <ConfirmButton
@@ -1080,7 +1175,11 @@ function BulkMove({
           }
           loading={isPending}
           disabled={
-            !inUse || outLocked || !target || target === encryptionKey.id
+            !canMoveOut ||
+            !inUse ||
+            outLocked ||
+            !target ||
+            target === encryptionKey.id
           }
         >
           Move
@@ -1089,8 +1188,8 @@ function BulkMove({
       {outLocked && (
         <Text size="sm" c="dimmed">
           {isApp
-            ? "This is the app key: moving it takes a super admin."
-            : "Login provider client secrets rest under this key: moving them takes a super admin."}
+            ? "This is the app key: moving it takes an admin."
+            : "Login provider client secrets rest under this key: moving them takes an admin."}
         </Text>
       )}
       {!!target && target !== encryptionKey.id && (
@@ -1111,6 +1210,11 @@ function BulkMove({
           selected={source}
           onSelect={setSource}
           placeholder="Select source key"
+          // The source is rotated away from, not attached: it takes
+          // `encryption_key:rotate` there.
+          attaches={false}
+          filter={(key) => allows(access, "encryption_key:rotate", key.id)}
+          disabled={!canMoveIn}
           targetProps={{ w: { base: "100%", xs: 300 } }}
         />
         <ConfirmButton
@@ -1119,14 +1223,16 @@ function BulkMove({
             source && rotate({ from: source, to: encryptionKey.id })
           }
           loading={isPending}
-          disabled={inLocked || !source || source === encryptionKey.id}
+          disabled={
+            !canMoveIn || inLocked || !source || source === encryptionKey.id
+          }
         >
           Move
         </ConfirmButton>
       </Group>
       {inLocked && (
         <Text size="sm" c="dimmed">
-          The source is the app key: moving it takes a super admin.
+          The source is the app key: moving it takes an admin.
         </Text>
       )}
       {!!source && source !== encryptionKey.id && (

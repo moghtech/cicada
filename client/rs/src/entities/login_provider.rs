@@ -15,7 +15,7 @@ use crate::entities::{
 /// encryption key its client secret rests under.
 ///
 /// The providers themselves — name, configuration, client secret —
-/// are managed by super admins over the auth api
+/// are managed by admins over the auth api
 /// (`/auth/manage/{List, Create, Update, Delete}ExternalLoginProvider`),
 /// which owns the shape of their configuration; any number can
 /// exist next to the ones from the Core config (`oidc`,
@@ -58,8 +58,8 @@ pub struct LoginProviderRecord {
   pub token_exchange: TokenExchangeConfig,
   /// The provider's configuration as the auth api holds it (the
   /// kind's parameters), with the client secret blanked:
-  /// `secret_set` says whether one is stored. For super admins, who
-  /// manage the providers; null where an admin sees the record
+  /// `secret_set` says whether one is stored. For admins, who
+  /// manage the providers; null where anyone else sees the record
   /// (an encryption key's usage).
   pub config: Option<ExternalLoginProviderConfig>,
   /// The redirect / callback URI to register at the provider

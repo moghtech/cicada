@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CREDENTIAL_ID_REENTRY_ERROR } from "./cicada";
 import { ENDPOINT_REENTRY_ERROR } from "./endpoint-reentry";
-import { HOST_PATH_SUPER_ADMIN } from "./host-paths";
+import { HOST_PATH_ADMIN } from "./host-paths";
 import {
   connectionError,
   credentialMove,
@@ -145,7 +145,7 @@ describe("planIdentity", () => {
       draft: undefined,
       credentialSent: false,
       resend: false,
-      superAdmin: true,
+      admin: true,
       ...over,
     });
 
@@ -156,16 +156,17 @@ describe("planIdentity", () => {
     expect(plan({ draft: "" })).toEqual({ on: false });
   });
 
-  it("sets a new path, a super admin's", () => {
+  it("sets a new path, an admin's", () => {
     expect(plan({ draft: PATH })).toEqual({ on: true, jwt_path: PATH });
-    expect(plan({ draft: PATH, superAdmin: false })).toEqual({
+    expect(plan({ draft: PATH, admin: false })).toEqual({
       on: true,
-      error: HOST_PATH_SUPER_ADMIN,
+      error: HOST_PATH_ADMIN,
     });
-    // The stored path sent back by a plain admin is no change.
-    expect(
-      plan({ stored: PATH, draft: ` ${PATH} `, superAdmin: false }),
-    ).toEqual({ on: true, jwt_path: ` ${PATH} ` });
+    // The stored path sent back by anyone else is no change.
+    expect(plan({ stored: PATH, draft: ` ${PATH} `, admin: false })).toEqual({
+      on: true,
+      jwt_path: ` ${PATH} `,
+    });
   });
 
   it("refuses a path next to a credential", () => {
@@ -196,13 +197,13 @@ describe("planIdentity", () => {
       on: false,
       error: IDENTITY_CLEAR_NEEDS_CREDENTIAL,
     });
-    // Any admin may clear it.
+    // Anyone else may clear it.
     expect(
       plan({
         stored: PATH,
         draft: "",
         credentialSent: true,
-        superAdmin: false,
+        admin: false,
       }),
     ).toEqual({ on: false, jwt_path: "" });
   });

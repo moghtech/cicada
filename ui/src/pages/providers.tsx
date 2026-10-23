@@ -3,7 +3,8 @@ import { DataTable, SortableHeader, Page } from "mogh_ui";
 import CreateProvider from "@/create/provider";
 import ServesBadges from "@/components/provider-serves";
 import { kindLabel, SERVES_LABELS } from "@/kinds/provider";
-import { useSetTitle, useUser } from "@/lib/hooks";
+import { useSetTitle } from "@/lib/hooks";
+import { allows, holds, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
 import { timestampColumns } from "@/lib/list";
 import { providerServes } from "@/lib/provider";
@@ -27,7 +28,7 @@ const SERVES = Object.values(Types.ProviderResource).map((value) => ({
 const ProvidersPage = () => {
   useSetTitle("Providers");
 
-  const isAdmin = useUser().data?.admin ?? false;
+  const access = useMyAccess();
 
   // The server side filters: one kind, or the kinds serving one
   // resource type.
@@ -61,6 +62,13 @@ const ProvidersPage = () => {
     () => (
       <DataTable
         {...table}
+        selectOptions={{
+          ...table.selectOptions,
+          // The selection serves the batch archive: the providers the
+          // client may archive.
+          canSelectRow: (row) =>
+            allows(access, "provider:delete", row.original.id),
+        }}
         columns={[
           {
             header: ({ column }) => (
@@ -132,15 +140,15 @@ const ProvidersPage = () => {
         ]}
       />
     ),
-    [table],
+    [table, access],
   );
 
   return (
     <Page title="Providers" icon={ICONS.Provider}>
       <ListToolbar
         list={list}
-        create={isAdmin && <CreateProvider />}
-        canDelete={isAdmin}
+        create={holds(access, "provider:create") && <CreateProvider />}
+        canDelete={holds(access, "provider:delete")}
         deleteNote="A provider with encryption keys on it cannot be deleted. Its mappings stop resolving and its sourced filesystems stop syncing until it is permanently deleted."
       >
         <Select

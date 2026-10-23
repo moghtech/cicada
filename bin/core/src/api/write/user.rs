@@ -3,7 +3,7 @@ use cicada_client::{
     BatchDeleteUsers, CreateUser, DeleteUser, EndUserSessions,
     UpdateUser,
   },
-  entities::NoData,
+  entities::{NoData, capability::Capability},
 };
 use mogh_auth_server::{AuthImpl, middleware::check_cidr_whitelist};
 use mogh_encryption::Zeroizing;
@@ -18,26 +18,28 @@ use crate::{
     CicadaAuthImpl, middleware::Client, normalize_opt_cidr_whitelist,
   },
   db::{query, records::UserRecord},
-  names::normalize_groups,
+  names::principal_groups,
+  permission::{Access, ensure_may_assign_groups},
 };
 
-/// Whether the user is an admin, a super admin counting as one.
-/// Admins manage the users without admin; any other admin is a
-/// super admin's to manage.
-fn is_admin(user: &UserRecord) -> bool {
-  user.admin || user.super_admin
+/// The 409 of a principal whose groups changed between the check of
+/// a group assignment and the write's lock on its row: the
+/// assignment was checked against groups it no longer holds.
+pub(super) fn groups_changed() -> mogh_error::Error {
+  anyhow!("The groups changed concurrently, try again")
+    .status_code(StatusCode::CONFLICT)
 }
 
-/// Only a super admin may delete an admin, a super admin included
-/// (as only a super admin may grant or revoke the flags): FORBIDDEN
-/// otherwise.
+/// Only an admin may delete an admin (as only an admin may grant or
+/// revoke the flag): the identity capabilities never reach one.
+/// FORBIDDEN otherwise.
 fn ensure_deletable(
   client: &Client,
   target: &UserRecord,
 ) -> mogh_error::Result<()> {
-  if is_admin(target) && !client.is_super_admin_user() {
+  if target.admin && !client.is_admin_user() {
     return Err(
-      anyhow!("Only a super admin can delete an admin")
+      anyhow!("Only an admin can delete an admin")
         .status_code(StatusCode::FORBIDDEN),
     );
   }
@@ -46,29 +48,28 @@ fn ensure_deletable(
 
 /// The rules of an update that depend on the target's row. They
 /// run on the row read up front (the early refusal), and again on
-/// the row the update locks under the super admin guard
+/// the row the update locks under the admin guard
 /// ([query::user::update_user_checked]): a target promoted in
-/// between must not let a plain admin's edit through.
-/// `rule_fields`: the update sets `enabled`, `groups`, `admin` or
-/// `super_admin`.
+/// between must not let a non-admin's edit through.
+/// `rule_fields`: the update sets `enabled`, `groups` or `admin`.
 fn ensure_may_update_target(
   client: &Client,
   rule_fields: bool,
   target: &UserRecord,
 ) -> mogh_error::Result<()> {
   let caller = client.as_user()?;
-  // Any edit of another admin, a super admin included, is the super
-  // admin's privilege: admins manage the users without admin.
-  // Disabling (or renaming / regrouping) an admin would otherwise
-  // be a lockout by the back door. The last super admin can only be
-  // demoted or disabled by another super admin, and never by
-  // themselves (self edits strip the flags).
+  // Any edit of an admin is an admin's privilege: the identity
+  // capabilities manage the users without admin. Disabling (or
+  // renaming / regrouping) an admin would otherwise be a lockout by
+  // the back door. The last admin can only be demoted or disabled
+  // by another admin, and never by themselves (self edits strip the
+  // flag).
   if !same_id(&target.id, &caller.id)
-    && !client.is_super_admin_user()
-    && is_admin(target)
+    && !client.is_admin_user()
+    && target.admin
   {
     return Err(
-      anyhow!("Only a super admin can update another admin")
+      anyhow!("Only an admin can update another admin")
         .status_code(StatusCode::FORBIDDEN),
     );
   }
@@ -78,14 +79,13 @@ fn ensure_may_update_target(
   // one. That includes `enabled`, the state of the rule and its
   // issuer (disable the rule to stop its workloads): a user
   // disabled here would be enabled again by the next save of any
-  // rule of its issuer. The super admin flag is never a
-  // workload's. Renaming it and its ip whitelist stay the
-  // admin's.
+  // rule of its issuer. The admin flag is never a workload's (by
+  // CHECK). Renaming it and its ip whitelist stay editable.
   if target.workload.is_some() && rule_fields {
     return Err(
       anyhow!(
-        "The groups, admin flag and enabled state of a workload \
-        user are set by its trusted issuer rule"
+        "The groups and enabled state of a workload user are set \
+        by its trusted issuer rule, and it is never an admin"
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
@@ -93,21 +93,16 @@ fn ensure_may_update_target(
   Ok(())
 }
 
-/// Granting the admin / super admin flags is the super admin's
-/// privilege, on creation as on update: FORBIDDEN otherwise.
-fn ensure_can_grant_flags(
+/// Granting the admin flag is an admin's privilege, on creation as
+/// on update: FORBIDDEN otherwise.
+fn ensure_can_grant_admin(
   client: &Client,
   admin: Option<bool>,
-  super_admin: Option<bool>,
 ) -> mogh_error::Result<()> {
-  if (admin == Some(true) || super_admin == Some(true))
-    && !client.is_super_admin_user()
-  {
+  if admin == Some(true) && !client.is_admin_user() {
     return Err(
-      anyhow!(
-        "Only a super admin can grant the admin or super admin flags"
-      )
-      .status_code(StatusCode::FORBIDDEN),
+      anyhow!("Only an admin can grant the admin flag")
+        .status_code(StatusCode::FORBIDDEN),
     );
   }
   Ok(())
@@ -123,7 +118,6 @@ impl Resolve<WriteArgs> for CreateUser {
       enabled = self.enabled,
       groups = ?self.groups,
       admin = self.admin,
-      super_admin = self.super_admin,
       cidr_whitelist = ?self.cidr_whitelist,
     )
   )]
@@ -131,17 +125,17 @@ impl Resolve<WriteArgs> for CreateUser {
     mut self,
     args @ WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::UserCreate)?;
     // A password is a credential.
     if self.password.is_some() {
       client.can_mint_credentials()?;
     }
-    // Otherwise a plain admin mints a super admin and acts
-    // through it.
-    ensure_can_grant_flags(client, self.admin, self.super_admin)?;
+    // Otherwise a user manager mints an admin and acts through it.
+    ensure_can_grant_admin(client, self.admin)?;
     // An admin outlives the session creating it: from a session, a
     // recent login (D16).
-    if self.admin == Some(true) || self.super_admin == Some(true) {
+    if self.admin == Some(true) {
       args.require_recent_login()?;
     }
 
@@ -150,9 +144,15 @@ impl Resolve<WriteArgs> for CreateUser {
     // admin names a user).
     CicadaAuthImpl.validate_username(&self.username)?;
     CicadaAuthImpl.validate_new_username(&self.username)?;
-    self.groups = self.groups.take().map(normalize_groups);
+    self.groups =
+      self.groups.take().map(principal_groups).transpose()?;
     self.cidr_whitelist =
       normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
+    // Created within the caller's managed groups, granted nothing
+    // the caller does not hold.
+    let groups = self.groups.as_deref().unwrap_or_default();
+    access.ensure_reaches(Capability::UserCreate, groups)?;
+    ensure_may_assign_groups(&access, groups, true).await?;
 
     // Without a password (the empty hash: no password login) the
     // user cannot log in at all: no request sets another user's
@@ -201,7 +201,6 @@ impl Resolve<WriteArgs> for UpdateUser {
       enabled = self.enabled,
       groups = ?self.groups,
       admin = self.admin,
-      super_admin = self.super_admin,
       cidr_whitelist = ?self.cidr_whitelist,
     )
   )]
@@ -209,24 +208,25 @@ impl Resolve<WriteArgs> for UpdateUser {
     mut self,
     args @ WriteArgs { client, ip, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::UserUpdate)?;
     // A rename follows CreateUser's rule, as the auth surface's
     // own rename does.
     if let Some(username) = &self.username {
       CicadaAuthImpl.validate_username(username)?;
       CicadaAuthImpl.validate_new_username(username)?;
     }
-    self.groups = self.groups.take().map(normalize_groups);
+    self.groups =
+      self.groups.take().map(principal_groups).transpose()?;
     self.cidr_whitelist =
       normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
     let caller = client.as_user()?;
     let target = query::user::get_user(&self.id.0).await?;
     if same_id(&self.id, &caller.id) {
       // Users cannot disable themselves or change their own admin
-      // / super admin flags: silently dropped, the rest applies.
+      // flag: silently dropped, the rest applies.
       self.enabled = None;
       self.admin = None;
-      self.super_admin = None;
       // ...nor whitelist themselves out: the request would be the
       // last one to get through (no self-lockout, like the flags,
       // but refused rather than dropped, since a partial list is
@@ -242,41 +242,51 @@ impl Resolve<WriteArgs> for UpdateUser {
           .status_code(StatusCode::BAD_REQUEST),
         );
       }
-    } else if !client.is_super_admin_user()
-      && (self.admin.is_some() || self.super_admin.is_some())
-    {
-      // Granting and revoking another user's admin / super admin
-      // flags is the super admin's privilege (and so is any edit
-      // of another admin, see ensure_may_update_target).
+    } else if !client.is_admin_user() && self.admin.is_some() {
+      // Granting and revoking another user's admin flag is an
+      // admin's privilege (and so is any edit of another admin, see
+      // ensure_may_update_target).
       return Err(
-        anyhow!(
-          "Only a super admin can change another user's admin or \
-          super admin flags"
-        )
-        .status_code(StatusCode::FORBIDDEN),
+        anyhow!("Only an admin can change another user's admin flag")
+          .status_code(StatusCode::FORBIDDEN),
       );
     }
     let rule_fields = self.enabled.is_some()
       || self.groups.is_some()
-      || self.admin.is_some()
-      || self.super_admin.is_some();
+      || self.admin.is_some();
     // What the update grants: from a session, widening the user's
     // reach needs a recent login (D16), decided on the stored user
     // (again on the row the update locks). Enabling a disabled user,
-    // granting admin or super admin, letting a new network in: a
-    // self update only has its whitelist left (the flags are
-    // dropped above). Narrowing stays open.
-    let (enables, grants_admin, grants_super_admin) = (
-      self.enabled == Some(true),
-      self.admin == Some(true),
-      self.super_admin == Some(true),
-    );
+    // granting admin, letting a new network in: a self update only
+    // has its whitelist left (the flag is dropped above). Narrowing
+    // stays open.
+    let (enables, grants_admin) =
+      (self.enabled == Some(true), self.admin == Some(true));
     let new_whitelist = self.cidr_whitelist.clone();
+    // The user is within the caller's managed groups, before and
+    // after; the groups it gains grant nothing the caller does not
+    // hold. Checked against the groups read now, which the locked
+    // row must still hold (409 otherwise).
+    let new_groups = self.groups.clone();
+    if let Some(groups) = &new_groups {
+      access.ensure_reaches(Capability::UserUpdate, groups)?;
+      let added = groups
+        .iter()
+        .filter(|group| !target.groups.contains(group))
+        .cloned()
+        .collect::<Vec<_>>();
+      ensure_may_assign_groups(&access, &added, true).await?;
+    }
+    let read_groups = target.groups.clone();
     let check = |target: &UserRecord| {
+      access
+        .ensure_reaches(Capability::UserUpdate, &target.groups)?;
+      if new_groups.is_some() && target.groups != read_groups {
+        return Err(groups_changed());
+      }
       ensure_may_update_target(client, rule_fields, target)?;
       let widens = (enables && !target.enabled)
         || (grants_admin && !target.admin)
-        || (grants_super_admin && !target.super_admin)
         || new_whitelist.as_deref().is_some_and(|new| {
           whitelist_widened(&target.cidr_whitelist, new)
         });
@@ -306,7 +316,8 @@ impl Resolve<WriteArgs> for DeleteUser {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::UserDelete)?;
     let caller = client.as_user()?;
     if same_id(&caller.id, &self.id) {
       return Err(
@@ -316,8 +327,11 @@ impl Resolve<WriteArgs> for DeleteUser {
     }
     // Checked on the row read now for the early refusal, and again
     // on the row the delete locks (see ensure_may_update_target).
-    let check =
-      |target: &UserRecord| ensure_deletable(client, target);
+    let check = |target: &UserRecord| {
+      access
+        .ensure_reaches(Capability::UserDelete, &target.groups)?;
+      ensure_deletable(client, target)
+    };
     check(&query::user::get_user(&self.id.0).await?)?;
     let user =
       query::user::delete_user_checked(self.id, check).await?;
@@ -340,7 +354,8 @@ impl Resolve<WriteArgs> for BatchDeleteUsers {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::UserDelete)?;
     let caller = client.as_user()?;
     // Ensure user doesn't delete self
     let ids = self
@@ -349,14 +364,15 @@ impl Resolve<WriteArgs> for BatchDeleteUsers {
       .filter(|id| !same_id(id, &caller.id))
       .collect::<Vec<_>>();
     // Like the other batch deletes, ids the caller cannot delete —
-    // admins, for a caller who is not a super admin — are filtered
-    // out rather than refusing the batch, by the delete itself on
-    // the rows it finds under the super admin guard (see
-    // ensure_deletable). Ids matching no user stay ignored by the
-    // delete.
+    // admins, for a caller who is not one — are filtered out rather
+    // than refusing the batch, by the delete itself on the rows it
+    // finds under the admin guard (see ensure_deletable). Ids
+    // matching no user stay ignored by the delete.
+    // So are the users outside the caller's managed groups.
     let users = query::user::batch_delete_users(
       ids.clone(),
-      !client.is_super_admin_user(),
+      !client.is_admin_user(),
+      access.ids(Capability::UserDelete),
     )
     .await?;
     let mut users = users
@@ -388,17 +404,15 @@ impl Resolve<WriteArgs> for EndUserSessions {
       None => caller.id.clone(),
       Some(id) if same_id(&id, &caller.id) => caller.id.clone(),
       Some(id) => {
-        client.admin_only().map_err(|_| {
-          anyhow!("Only an admin can end another user's sessions")
-            .status_code(StatusCode::FORBIDDEN)
-        })?;
+        let access = Access::of(client).await?;
+        access.require(Capability::UserSession)?;
         let target = query::user::get_user(&id.0).await?;
-        if is_admin(&target) && !client.is_super_admin_user() {
+        access
+          .ensure_reaches(Capability::UserSession, &target.groups)?;
+        if target.admin && !client.is_admin_user() {
           return Err(
-            anyhow!(
-              "Only a super admin can end another admin's sessions"
-            )
-            .status_code(StatusCode::FORBIDDEN),
+            anyhow!("Only an admin can end another admin's sessions")
+              .status_code(StatusCode::FORBIDDEN),
           );
         }
         target.id

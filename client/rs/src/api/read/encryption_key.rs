@@ -30,13 +30,16 @@ use crate::{
   request_body(content = ListEncryptionKeys),
   responses(
     (status = 200, description = "List of encryption keys", body = [EncryptionKeyEntity]),
-    (status = 403, description = "Users only", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:list (users only)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_encryption_keys() {}
 
-/// List encryption keys. Users only (devices are refused).
+/// List the encryption keys the client holds `encryption_key:list`
+/// on (any key capability implies it). Users only (devices are
+/// refused). Connection config is redacted without
+/// `encryption_key:read` on the key.
 /// Response: [ListEncryptionKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -84,14 +87,15 @@ pub type ListEncryptionKeysResponse = Vec<EncryptionKeyEntity>;
   request_body(content = ListArchivedEncryptionKeys),
   responses(
     (status = 200, description = "List of archived encryption keys", body = [EncryptionKeyEntity]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:read", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_archived_encryption_keys() {}
 
 /// List encryption keys in the archive (deleted once, not yet
-/// restored or fully deleted). Admin only.
+/// restored or fully deleted), those the client holds
+/// `encryption_key:read` on.
 /// Response: [ListArchivedEncryptionKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -106,6 +110,10 @@ pub struct ListArchivedEncryptionKeys {
   /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
+  /// Only list remote keys on this provider.
+  /// Default: no provider filter.
+  #[serde(default)]
+  pub provider: Option<ProviderId>,
   /// Paginate, with `limit` items per page. Default: `30`.
   /// An explicit `0` disables pagination, returning all items.
   pub limit: Option<u32>,
@@ -128,16 +136,18 @@ pub type ListArchivedEncryptionKeysResponse =
   request_body(content = GetEncryptionKey),
   responses(
     (status = 200, description = "The encryption key", body = GetEncryptionKeyResponse),
-    (status = 403, description = "Users only", body = mogh_error::Serror),
-    (status = 404, description = "Failed to find encryption key with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:list (users only)", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find encryption key with given id (or one the client does not list, or archived without encryption_key:read)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_encryption_key() {}
 
-/// Get an encryption key. Users only (devices are refused).
-/// An archived key is served to admins only: to anyone else it is
-/// the 404 of a missing one. Response: [EncryptionKeyEntity].
+/// Get an encryption key. Users only (devices are refused), with
+/// `encryption_key:list` on it: one the client does not list is the
+/// 404 of a missing one. An archived key is served with
+/// `encryption_key:read` on it alone, and connection config is
+/// redacted without it. Response: [EncryptionKeyEntity].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -163,7 +173,7 @@ pub type GetEncryptionKeyResponse = EncryptionKeyEntity;
   request_body(content = GetEncryptionKeyUsage),
   responses(
     (status = 200, description = "The encryption key usage", body = GetEncryptionKeyUsageResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:read on the key", body = mogh_error::Serror),
     (status = 404, description = "Failed to find encryption key with given id", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
@@ -172,7 +182,15 @@ pub fn get_encryption_key_usage() {}
 
 /// Get everything encrypted with an encryption key,
 /// including archived items still holding encrypted data.
-/// Admin only. Response: [GetEncryptionKeyUsageResponse].
+/// Needs `encryption_key:read` on the key. Each list holds what the
+/// caller's own listings show it: the filesystems and environments
+/// it lists, the nodes and secrets (and their checkpoints) of the
+/// ones whose files and secrets it lists, the providers it lists
+/// (redacted without `provider:read`), and the users its `user:read`
+/// reaches. The login providers come without their configuration to
+/// anyone but an admin. `in_use` and `stored_bytes` count
+/// everything.
+/// Response: [GetEncryptionKeyUsageResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -232,25 +250,27 @@ pub struct GetEncryptionKeyUsageResponse {
   request_body(content = WrapKey),
   responses(
     (status = 200, description = "The wrapped blob", body = WrapKeyResponse),
-    (status = 403, description = "Not a user client, or the key does not hold the kms flag", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:wrap on the key (users only), which must hold the kms flag", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn wrap_key() {}
 
 /// Wrap key material under an encryption key holding the `kms`
-/// flag: this Core acting as another Cicada Core's KMS (its Cicada
-/// Cicada providers wrap their External keys' master keys here; only
-/// their wrapped blobs rest on the caller). The plaintext never
-/// rests on this Core, and the blob is only usable through
+/// flag: this Core acting as another Cicada Core's KMS (that Core's
+/// providers of the Cicada kind wrap their External keys' master
+/// keys here; only the wrapped blobs rest on it). The plaintext
+/// never rests on this Core, and the blob is only usable through
 /// [UnwrapKey] with the same key.
 ///
-/// A user granted the key may call this naming a flagged key: an
-/// admin, a user whose policy lists the key (or grants every key
-/// with `all_encryption_keys`), or a member of a group of the
-/// key's name (implied access). Devices are refused (403), and so
-/// is a user without a grant (403, the same answer as for a key
-/// that does not exist); a key without the flag is refused (403),
+/// The other Core calls this as a user, with a user's api key or
+/// signing key, or a workload identity. A user granted the key may
+/// call this naming a flagged key: an admin, a user whose policy
+/// grants `encryption_key:wrap` on the key (or on every key,
+/// `encryption_keys = ["*"]`), or a member of a group of the key's
+/// name (implied access). Devices are refused (403), and so is a
+/// user without a grant (403, the same answer as for a key that
+/// does not exist); a key without the flag is refused (403),
 /// an archived one too (409 by id; names address active keys, so
 /// its name is that 403, or 404 to an admin or a user granted
 /// every key — either way wrap / unwrap resume on restore).
@@ -306,7 +326,7 @@ crate::redact::debug_redacting!(WrapKeyResponse { blob: secret });
   request_body(content = UnwrapKey),
   responses(
     (status = 200, description = "The unwrapped key material", body = UnwrapKeyResponse),
-    (status = 403, description = "Not a user client, or the key does not hold the kms flag", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:wrap on the key (users only), which must hold the kms flag", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

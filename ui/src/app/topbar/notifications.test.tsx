@@ -7,6 +7,8 @@ import TopbarNotifications from "./notifications";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   user: { admin: true },
+  /** The global capabilities `GetMyAccess` lists for a member. */
+  grants: [] as string[],
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -29,6 +31,7 @@ beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
   mocks.user.admin = true;
+  mocks.grants = [];
 });
 
 const SEEN_KEY = "user_me-notifications-seen-v1";
@@ -78,6 +81,16 @@ const secret = (name: string): Types.LogTarget => ({
 function serve(logs: Types.LogRecord[]) {
   mocks.read.mockImplementation(async (type) => {
     if (type === "ListLogs") return logs;
+    if (type === "GetMyAccess") {
+      return {
+        admin: false,
+        grants: mocks.grants.map((capability) => ({
+          capability,
+          all: true,
+          ids: [],
+        })),
+      };
+    }
     throw new Error(`unexpected read ${type}`);
   });
 }
@@ -189,15 +202,26 @@ describe("topbar notifications", () => {
     );
   });
 
-  it("shows no bell to a user who is not an admin, and reads nothing", async () => {
+  it("shows no bell to a member without log:read, and reads no logs", async () => {
     mocks.user.admin = false;
     serve([write(1)]);
     renderApp(<TopbarNotifications />);
-    // Give the user time to load: an admin's bell would show up.
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    // Give the access time to load: a granted bell would show up.
     await expect(
       screen.findByRole("button", {}, { timeout: 200 }),
     ).rejects.toThrow();
-    expect(mocks.read).not.toHaveBeenCalled();
+    expect(mocks.read).not.toHaveBeenCalledWith("ListLogs", expect.anything());
+  });
+
+  it("shows the bell to a member holding log:read", async () => {
+    mocks.user.admin = false;
+    mocks.grants = ["log:read"];
+    serve([write(1)]);
+    renderApp(<TopbarNotifications />);
+    expect(await bell()).toBeInTheDocument();
   });
 });
 

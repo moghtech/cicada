@@ -7,7 +7,7 @@
 //! stores the issuers, and keeps one user per rule.
 //!
 //! The issuers live in the `trusted_issuers` table, managed by
-//! super admins over the auth api (unlike the login providers, none
+//! admins over the auth api (unlike the login providers, none
 //! come from the Core config). Nothing about an issuer is secret,
 //! so unlike a login provider it is stored as it arrives.
 //!
@@ -165,10 +165,32 @@ pub fn ensure_issuer_urls(
   Ok(())
 }
 
+/// Refuses (400) an issuer with a rule setting `admin`: a rule
+/// grants its workloads the access of its groups, through the
+/// policies naming them, and never makes an admin. The auth
+/// server's rules carry the flag for the apps that use it.
+pub fn ensure_no_admin_rules(
+  issuer: &TrustedIssuer,
+) -> mogh_error::Result<()> {
+  if let Some(rule) = issuer.rules.iter().find(|rule| rule.admin) {
+    return Err(
+      anyhow!(
+        "The rule '{}' sets 'admin': a trusted issuer rule makes no \
+        admin. Give the rule groups, and grant them access with a \
+        policy",
+        rule.name
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
 pub async fn create_issuer(
   issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
   ensure_issuer_urls(&issuer)?;
+  ensure_no_admin_rules(&issuer)?;
   let created = query::create_trusted_issuer(&issuer).await;
   CACHE.invalidate();
   created
@@ -186,6 +208,7 @@ pub async fn update_issuer(
   issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
   ensure_issuer_urls(&issuer)?;
+  ensure_no_admin_rules(&issuer)?;
   let updated = query::update_trusted_issuer(&issuer).await;
   CACHE.invalidate();
   let (id, sync) = updated?;
@@ -231,8 +254,7 @@ fn user_targets(users: &[WorkloadUserChange]) -> Vec<AuditTarget> {
 /// One record per workload user a sync disabled or enabled again
 /// (`Update`) or deleted (`Delete`), for the request (the issuer's
 /// save, by its caller) or Core's startup sync (the `System`
-/// actor) it runs in. A change of groups or admin flag alone is
-/// not recorded. Each change is reported only by the statement
+/// actor) it runs in. A change of groups alone is not recorded. Each change is reported only by the statement
 /// which made it (see [WorkloadSync]), after its commit: the
 /// re-sync following a save, or a second Core instance's startup
 /// sync, finds nothing left to record.
@@ -272,8 +294,8 @@ pub async fn get_or_create_workload_user(
     .and_then(|subject| subject.as_str())
     .unwrap_or_default()
     .to_string();
-  // The rule's groups and admin flag are applied as stored, under
-  // the issuer's lock, not as the auth server matched them.
+  // The rule's groups are applied as stored, under the issuer's
+  // lock, not as the auth server matched them.
   get_or_create(WorkloadUser {
     issuer_id: identity.issuer_id,
     rule_id: identity.rule_id,
@@ -310,8 +332,8 @@ pub async fn sync_workload_users(
 /// Last, the auth server hands the issuers and rules in effect to
 /// [remove_workload_users_except], which deletes the users of any
 /// other. Spawned once at Core startup; a failure is logged: the
-/// next exchange of a rule still applies its groups and admin flag,
-/// but its user's enabled state waits for the next start (or the
+/// next exchange of a rule still applies its groups, but its
+/// user's enabled state waits for the next start (or the
 /// issuer's next save).
 ///
 /// ⚠️ It enables the users of every enabled rule of an enabled

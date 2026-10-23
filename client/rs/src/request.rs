@@ -384,7 +384,7 @@ macro_rules! client {
       /// with it (`X-API-TYPE: User`), the key itself is never sent.
       /// [auth_manage](Self::auth_manage) is signed too: Core lets a
       /// signing key do what an api key may there (the login
-      /// provider / trusted issuer management of a super admin,
+      /// provider / trusted issuer management of an admin,
       /// deleting a key), not the account requests.
       pub fn signing_key(
         address: impl Into<String>,
@@ -464,7 +464,7 @@ macro_rules! client {
       /// accepts a user's signing key there
       /// ([CicadaClient::signing_key]) for what the auth server lets
       /// credentials without a login do: the caller's id, the login
-      /// provider / trusted issuer listings and management (a super
+      /// provider / trusted issuer listings and management (an
       /// admin's key), deleting an api key or signing key. The
       /// account requests (passwords, 2fa, new keys) need a session
       /// (403), and device, onboarding and recovery keys are refused

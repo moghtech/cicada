@@ -2,13 +2,27 @@ import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import EncryptionKeyPage from "./encryption-key";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
-  superAdmin: { value: false },
+  /** Whether the user is an admin (every capability and the
+   * admin-only powers). */
+  admin: { value: true },
+  /** What a non-admin holds (`GetMyAccess`). */
+  grants: [] as { capability: string; all: boolean; ids: string[] }[],
+  /** Core's implied group access (`GetCoreInfo`). */
+  implied: { users: false, devices: false },
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -25,8 +39,7 @@ vi.mock("cicada_client", async (importOriginal) => {
       write: mocks.write,
       getUser: async () => ({
         id: "admin",
-        admin: true,
-        super_admin: mocks.superAdmin.value,
+        admin: mocks.admin.value,
       }),
     }),
   };
@@ -168,10 +181,53 @@ function serve(
         return [key, other];
       case "ListProviders":
         return [PROVIDER];
+      case "GetMyAccess":
+        return { admin: mocks.admin.value, grants: mocks.grants };
+      case "GetCoreInfo":
+        return {
+          title: "Cicada",
+          implied_group_access: mocks.implied.users || mocks.implied.devices,
+          user_implied_group_access: mocks.implied.users,
+          device_implied_group_access: mocks.implied.devices,
+        };
       default:
         throw new Error(`unexpected read ${type}`);
     }
   });
+}
+
+/** A non-admin holding `capabilities` on the keys `ids`. */
+function member(capabilities: string[], ids = ["k1"]) {
+  mocks.admin.value = false;
+  mocks.grants = capabilities.map((capability) => ({
+    capability,
+    all: false,
+    ids,
+  }));
+}
+
+/** A non-admin holding every key capability on both keys: all a
+ * policy grants, which leaves out the admin-only powers (the app and kms
+ * flags, an absolute key file path). */
+function keyManager() {
+  member(
+    [
+      "encryption_key:list",
+      "encryption_key:read",
+      "encryption_key:update",
+      "encryption_key:rename",
+      "encryption_key:initialize",
+      "encryption_key:uninitialize",
+      "encryption_key:rotate",
+      "encryption_key:attach",
+      "encryption_key:custody",
+      "encryption_key:wrap",
+      "encryption_key:delete",
+      "encryption_key:restore",
+      "encryption_key:purge",
+    ],
+    ["k1", "k2"],
+  );
 }
 
 /** The header's delete button (an icon button), once the page and
@@ -209,7 +265,9 @@ function renderKey() {
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
-  mocks.superAdmin.value = false;
+  mocks.admin.value = true;
+  mocks.grants = [];
+  mocks.implied = { users: false, devices: false };
 });
 
 describe("EncryptionKeyPage delete", () => {
@@ -269,8 +327,7 @@ async function appKeySwitch() {
 describe("EncryptionKeyPage app key", () => {
   const APP_KEY = { ...KEY, app: true, unrotated_app_secrets: 3 };
 
-  it("finishes an unfinished app secret move for a super admin", async () => {
-    mocks.superAdmin.value = true;
+  it("finishes an unfinished app secret move for an admin", async () => {
     mocks.write.mockResolvedValue({ ...APP_KEY, unrotated_app_secrets: 0 });
     serve(APP_KEY, emptyUsage());
     renderKey();
@@ -289,11 +346,12 @@ describe("EncryptionKeyPage app key", () => {
     await waitFor(() => expect(appKey).toBeEnabled());
   });
 
-  it("leaves the app key to super admins", async () => {
+  it("leaves the app key to admins", async () => {
+    keyManager();
     serve(APP_KEY, emptyUsage());
     renderKey();
-    // The delete button shows once the (admin) user is in: nothing
-    // uses the key, but archiving the app key takes a super admin.
+    // The delete button shows once the member's access is in:
+    // nothing uses the key, but archiving the app key takes an admin.
     const button = await deleteButton();
     await screen.findByText(/^Nothing uses this key yet/);
     expect(button).toBeDisabled();
@@ -304,7 +362,7 @@ describe("EncryptionKeyPage app key", () => {
     expect(await appKeySwitch()).toBeDisabled();
     // So does a bulk move off it (it carries the flag).
     expect(
-      screen.getByText("This is the app key: moving it takes a super admin."),
+      screen.getByText("This is the app key: moving it takes an admin."),
     ).toBeInTheDocument();
   });
 
@@ -389,10 +447,11 @@ describe("EncryptionKeyPage kms flag", () => {
     return input as unknown as HTMLInputElement;
   }
 
-  it("leaves the kms flag to super admins, badge for everyone", async () => {
+  it("leaves the kms flag to admins, badge for everyone", async () => {
+    keyManager();
     serve({ ...KEY, kms: true }, emptyUsage());
     renderKey();
-    // The (admin) user is in: the gate below is the super admin one.
+    // The member's access is in: the gate below is the admin one.
     await deleteButton();
     expect(await screen.findByText("KMS")).toBeInTheDocument();
     expect(await kmsSwitch()).toBeDisabled();
@@ -404,7 +463,8 @@ describe("EncryptionKeyPage kms flag", () => {
     expect(await screen.findByText("KMS")).toBeInTheDocument();
   });
 
-  it("leaves archiving and purging a kms key to super admins", async () => {
+  it("leaves archiving and purging a kms key to admins", async () => {
+    keyManager();
     serve({ ...KEY, kms: true }, emptyUsage());
     renderKey();
     const button = await deleteButton();
@@ -412,34 +472,32 @@ describe("EncryptionKeyPage kms flag", () => {
     expect(button).toBeDisabled();
   });
 
-  it("leaves purging an archived kms key to super admins", async () => {
+  it("leaves purging an archived kms key to admins", async () => {
+    keyManager();
     serve({ ...KEY, kms: true, archived: ARCHIVED_AT }, emptyUsage());
     renderKey();
     const button = await deleteButton();
-    // The (admin) user is in, and nothing references the key.
+    // The member's access is in, and nothing references the key.
     await screen.findByRole("button", { name: "Restore" });
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(button).toBeDisabled();
   });
 
-  it("lets a super admin purge an archived kms key", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin purge an archived kms key", async () => {
     serve({ ...KEY, kms: true, archived: ARCHIVED_AT }, emptyUsage());
     renderKey();
     const button = await deleteButton();
     await waitFor(() => expect(button).toBeEnabled());
   });
 
-  it("lets a super admin archive a kms key", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin archive a kms key", async () => {
     serve({ ...KEY, kms: true }, emptyUsage());
     renderKey();
     const button = await deleteButton();
     await waitFor(() => expect(button).toBeEnabled());
   });
 
-  it("lets a super admin set the kms flag", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin set the kms flag", async () => {
     mocks.write.mockResolvedValue({ ...KEY, kms: true });
     serve(KEY, emptyUsage());
     renderKey();
@@ -458,6 +516,124 @@ describe("EncryptionKeyPage kms flag", () => {
         kms: true,
       }),
     );
+  });
+});
+
+describe("EncryptionKeyPage restore", () => {
+  const ARCHIVED_KMS_KEY = { ...KEY, kms: true, archived: ARCHIVED_AT };
+  const LOCKED =
+    "Users in the group named like the key use it through WrapKey / UnwrapKey without a policy (kms flag): restoring it takes encryption_key:wrap on it.";
+
+  // A title left by an earlier test would pass for this one's.
+  beforeEach(() => {
+    document.title = "";
+  });
+
+  /** Core's info is read: the title follows it, as the implied group
+   * access flags do. */
+  const coreInfoRead = () =>
+    waitFor(() => expect(document.title).toBe("key-one | Encryption | Cicada"));
+
+  /** A group of the key's name uses it while implied group access is
+   * on for users: its name coming back takes the wrap it gives. */
+  it("locks restoring a kms key without encryption_key:wrap on it", async () => {
+    member(["encryption_key:list", "encryption_key:restore"]);
+    mocks.implied = { users: true, devices: true };
+    serve(ARCHIVED_KMS_KEY, emptyUsage());
+    renderKey();
+    await coreInfoRead();
+    const restore = await screen.findByRole("button", { name: "Restore" });
+    await waitFor(() => expect(restore).toBeDisabled());
+    expect(screen.getByText(LOCKED)).toBeInTheDocument();
+  });
+
+  it("restores a kms key with encryption_key:wrap on it", async () => {
+    member([
+      "encryption_key:list",
+      "encryption_key:restore",
+      "encryption_key:wrap",
+    ]);
+    mocks.implied = { users: true, devices: true };
+    mocks.write.mockResolvedValue(KEY);
+    serve(ARCHIVED_KMS_KEY, emptyUsage());
+    renderKey();
+    await coreInfoRead();
+    const restore = await screen.findByRole("button", { name: "Restore" });
+    await waitFor(() => expect(restore).toBeEnabled());
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+    fireEvent.click(restore);
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("RestoreEncryptionKey", {
+        id: "k1",
+      }),
+    );
+  });
+
+  /** The WrapKey / UnwrapKey API refuses devices. */
+  it("restores a kms key while implied group access is off for users", async () => {
+    member(["encryption_key:list", "encryption_key:restore"]);
+    mocks.implied = { users: false, devices: true };
+    serve(ARCHIVED_KMS_KEY, emptyUsage());
+    renderKey();
+    await coreInfoRead();
+    expect(
+      await screen.findByRole("button", { name: "Restore" }),
+    ).toBeEnabled();
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+  });
+
+  it("restores a key without the kms flag", async () => {
+    member(["encryption_key:list", "encryption_key:restore"]);
+    mocks.implied = { users: true, devices: true };
+    serve({ ...KEY, archived: ARCHIVED_AT }, emptyUsage());
+    renderKey();
+    await coreInfoRead();
+    expect(
+      await screen.findByRole("button", { name: "Restore" }),
+    ).toBeEnabled();
+  });
+});
+
+describe("EncryptionKeyPage rename", () => {
+  const KMS_KEY = { ...KEY, kms: true };
+  const LOCKED =
+    "Users in the group named like the key use it through WrapKey / UnwrapKey without a policy (kms flag): renaming it takes encryption_key:wrap on it.";
+
+  // A title left by an earlier test would pass for this one's.
+  beforeEach(() => {
+    document.title = "";
+  });
+
+  /** A group of the key's name uses it while implied group access is
+   * on for users: a new name takes the wrap it gives. */
+  it("locks renaming a kms key without encryption_key:wrap on it", async () => {
+    member(["encryption_key:list", "encryption_key:rename"]);
+    mocks.implied = { users: true, devices: true };
+    serve(KMS_KEY, emptyUsage());
+    renderKey();
+    expect(await screen.findByText(LOCKED)).toBeInTheDocument();
+    expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
+  });
+
+  it("renames a kms key with encryption_key:wrap on it", async () => {
+    member([
+      "encryption_key:list",
+      "encryption_key:rename",
+      "encryption_key:wrap",
+    ]);
+    mocks.implied = { users: true, devices: true };
+    serve(KMS_KEY, emptyUsage());
+    renderKey();
+    expect(await screen.findByTitle("Rename")).toBeInTheDocument();
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+  });
+
+  it("renames a key without the kms flag", async () => {
+    member(["encryption_key:list", "encryption_key:rename"]);
+    mocks.implied = { users: true, devices: true };
+    serve(KEY, emptyUsage());
+    renderKey();
+    expect(await screen.findByTitle("Rename")).toBeInTheDocument();
   });
 });
 
@@ -512,7 +688,6 @@ describe("EncryptionKeyPage restart warnings", () => {
   });
 
   it("warns on moving the app key onto a key which doesn't load by itself", async () => {
-    mocks.superAdmin.value = true;
     serve({ ...KEY, app: true }, archivedUsage(true), {
       ...CHAINED_KEY,
       id: "k2",
@@ -534,7 +709,6 @@ describe("EncryptionKeyPage restart warnings", () => {
   });
 
   it("only notes the flag when the app key moves onto a key which loads by itself", async () => {
-    mocks.superAdmin.value = true;
     serve({ ...KEY, app: true }, archivedUsage(true));
     renderKey();
     fireEvent.click(
@@ -567,42 +741,44 @@ describe("EncryptionKeyPage uninitialize", () => {
   const uninitializeButton = () =>
     screen.findByRole("button", { name: "Uninitialize" });
 
-  it("leaves uninitializing the app key to super admins", async () => {
+  it("leaves uninitializing the app key to admins", async () => {
+    keyManager();
     serve({ ...MEMORY_KEY, app: true }, emptyUsage());
     renderKey();
     await deleteButton();
     expect(await uninitializeButton()).toBeDisabled();
     expect(
       screen.getByText(
-        "This is the app key: uninitializing it takes a super admin.",
+        "This is the app key: uninitializing it takes an admin.",
       ),
     ).toBeInTheDocument();
   });
 
-  it("lets a super admin uninitialize the app key", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin uninitialize the app key", async () => {
     serve({ ...MEMORY_KEY, app: true }, emptyUsage());
     renderKey();
     await deleteButton();
     await waitFor(async () => expect(await uninitializeButton()).toBeEnabled());
     expect(
-      screen.queryByText(/uninitializing it takes a super admin/),
+      screen.queryByText(/uninitializing it takes an admin/),
     ).not.toBeInTheDocument();
   });
 
-  it("leaves uninitializing a kms key to super admins", async () => {
+  it("leaves uninitializing a kms key to admins", async () => {
+    keyManager();
     serve({ ...MEMORY_KEY, kms: true }, emptyUsage());
     renderKey();
     await deleteButton();
     expect(await uninitializeButton()).toBeDisabled();
     expect(
       screen.getByText(
-        "Other Cores wrap their keys under this key (kms flag): uninitializing it takes a super admin.",
+        "Other Cores wrap their keys under this key (kms flag): uninitializing it takes an admin.",
       ),
     ).toBeInTheDocument();
   });
 
-  it("lets an admin uninitialize any other key", async () => {
+  it("lets encryption_key:uninitialize uninitialize any other key", async () => {
+    keyManager();
     serve(MEMORY_KEY, emptyUsage());
     renderKey();
     await deleteButton();
@@ -618,67 +794,251 @@ describe("EncryptionKeyPage Disk key file", () => {
     path: "/var/lib/cicada/disk.key",
   };
 
-  it("lets an admin move the key file within the key directory", async () => {
+  it("lets encryption_key:update move the key file within the key directory", async () => {
+    keyManager();
     serve(DISK_KEY, emptyUsage());
     renderKey();
-    // The delete button shows once the (admin) user is in.
+    // The delete button shows once the member's access is in.
     await deleteButton();
     expect(
       await screen.findByDisplayValue("/var/lib/cicada/disk.key"),
     ).toBeEnabled();
     expect(
-      screen.getByText(/Only a super admin can set an absolute path/),
+      screen.getByText(/Only an admin can set an absolute path/),
     ).toBeInTheDocument();
   });
 
-  it("lets a super admin move the key file anywhere", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin move the key file anywhere", async () => {
     serve(DISK_KEY, emptyUsage());
     renderKey();
     await deleteButton();
     const path = await screen.findByDisplayValue("/var/lib/cicada/disk.key");
     await waitFor(() => expect(path).toBeEnabled());
     expect(
-      screen.queryByText(/Only a super admin can set an absolute path/),
+      screen.queryByText(/Only an admin can set an absolute path/),
     ).not.toBeInTheDocument();
   });
 });
 
 describe("EncryptionKeyPage key provider move", () => {
   const LOCKED =
-    /Only a super admin can move a key to another provider: every load of the key goes through its provider/;
+    /Moving a key to another provider takes encryption_key:custody on it: every load of the key goes through its provider/;
   /** An External key on PROVIDER which loads by itself. */
   const EXTERNAL_KEY = { ...CHAINED_KEY, self_loading: true };
 
-  it("leaves moving any External key to super admins", async () => {
+  it("leaves moving an External key to encryption_key:custody", async () => {
+    member(["encryption_key:read", "encryption_key:update"]);
     serve(EXTERNAL_KEY, emptyUsage());
     renderKey();
     expect(await screen.findByText(LOCKED)).toBeInTheDocument();
   });
 
-  it("leaves moving the app key to super admins", async () => {
-    serve({ ...EXTERNAL_KEY, app: true }, emptyUsage());
-    renderKey();
-    expect(await screen.findByText(LOCKED)).toBeInTheDocument();
-  });
-
-  it("lets a super admin move a key", async () => {
-    mocks.superAdmin.value = true;
+  it("lets a custody holder move it", async () => {
+    member(["encryption_key:read", "encryption_key:custody"]);
     serve(EXTERNAL_KEY, emptyUsage());
     renderKey();
+    expect(
+      await screen.findByText(/Move key initialization to another/),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+  });
+
+  /** Custody stands alone: the move shows without the full record. */
+  it("lets a custody holder move it without encryption_key:read", async () => {
+    member(["encryption_key:list", "encryption_key:custody"]);
+    serve(EXTERNAL_KEY, emptyUsage());
+    renderKey();
+    expect(
+      await screen.findByText(/Move key initialization to another/),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+    // The usage takes the read.
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "GetEncryptionKeyUsage",
+      expect.anything(),
+    );
+  });
+
+  it("lets an admin move a key: an admin holds custody", async () => {
+    serve(EXTERNAL_KEY, emptyUsage());
+    renderKey();
+    await deleteButton();
     await screen.findByText(/Move key initialization to another/);
-    await appKeySwitch();
     await waitFor(async () => expect(await appKeySwitch()).toBeEnabled());
     expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
   });
 
-  it("lets a super admin move the app key", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin move the app key", async () => {
     serve({ ...EXTERNAL_KEY, app: true }, emptyUsage());
     renderKey();
     await appKeySwitch();
     await waitFor(async () => expect(await appKeySwitch()).toBeEnabled());
     expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+  });
+});
+
+describe("EncryptionKeyPage settings without the read", () => {
+  /** Write does not imply read: encryption_key:update alone changes
+   * the settings, the redacted file path unseen. */
+  it("offers the settings to encryption_key:update alone", async () => {
+    member(["encryption_key:list", "encryption_key:update"]);
+    serve({ ...KEY, kind: Types.EncryptionKeyKind.Disk }, emptyUsage());
+    renderKey();
+    expect(await screen.findByPlaceholderText("Hidden")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /The current one stays hidden: reading it takes encryption_key:read\./,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("shows no settings to a client listing the key alone", async () => {
+    member(["encryption_key:list"]);
+    serve({ ...KEY, kind: Types.EncryptionKeyKind.Disk }, emptyUsage());
+    renderKey();
+    await screen.findAllByText("key-one", { exact: false });
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(screen.queryByText("Config")).not.toBeInTheDocument();
+  });
+});
+
+describe("EncryptionKeyPage capabilities", () => {
+  /** Renders `id`'s page once the client's access is in. */
+  async function renderAt(id: string) {
+    renderApp(<EncryptionKeyPage />, {
+      path: "/encryption-keys/:encryptionKey",
+      at: `/encryption-keys/${id}`,
+    });
+    await screen.findAllByText(id === "k1" ? "key-one" : "key-two", {
+      exact: false,
+    });
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+  }
+  const trash = () => document.querySelector("[class*='lucide-trash']");
+  /** The Default Key switch of the config section. */
+  async function defaultSwitch() {
+    const label = await screen.findByText("Default Key");
+    let input: HTMLInputElement | null = null;
+    let node: HTMLElement | null = label;
+    while (node && !input) {
+      input = node.querySelector("input[type='checkbox']");
+      node = node.parentElement;
+    }
+    expect(input).not.toBeNull();
+    return input as unknown as HTMLInputElement;
+  }
+
+  it("edits only the keys encryption_key:update reaches", async () => {
+    member(["encryption_key:read", "encryption_key:update"]);
+    serve(KEY, emptyUsage());
+    await renderAt("k1");
+    expect(await defaultSwitch()).toBeEnabled();
+    // Renaming takes encryption_key:rename, deleting
+    // encryption_key:delete.
+    expect(screen.queryByTitle("Rename")).toBeNull();
+    expect(trash()).toBeNull();
+  });
+
+  /** Another Core may address a key by its name (WrapKey /
+   * UnwrapKey): renaming it is apart from the settings. */
+  it("renames only the keys encryption_key:rename reaches", async () => {
+    member(["encryption_key:read", "encryption_key:rename"]);
+    serve(KEY, emptyUsage());
+    mocks.write.mockResolvedValue({ ...KEY, name: "key-uno" });
+    await renderAt("k1");
+    // The settings are encryption_key:update's.
+    expect(await defaultSwitch()).toBeDisabled();
+    fireEvent.click(screen.getByTitle("Rename"));
+    const input = screen.getByPlaceholderText("Enter name");
+    fireEvent.change(input, { target: { value: "key-uno" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateEncryptionKey", {
+        id: "k1",
+        name: "key-uno",
+      }),
+    );
+  });
+
+  it("is view only on a key it may not update", async () => {
+    member([
+      "encryption_key:read",
+      "encryption_key:update",
+      "encryption_key:rename",
+    ]);
+    serve(OTHER_KEY, emptyUsage(), KEY);
+    mocks.grants = mocks.grants.map((grant) =>
+      grant.capability === "encryption_key:read"
+        ? { ...grant, ids: ["k1", "k2"] }
+        : grant,
+    );
+    await renderAt("k2");
+    expect(await defaultSwitch()).toBeDisabled();
+    expect(screen.queryByTitle("Rename")).toBeNull();
+    expect(trash()).toBeNull();
+  });
+
+  /** The full record and its usage come with encryption_key:read:
+   * anyone else sees the name and the status. */
+  it("shows the name and status alone without encryption_key:read", async () => {
+    member(["encryption_key:list"]);
+    serve(KEY, emptyUsage());
+    await renderAt("k1");
+    expect(screen.getByText("Ready")).toBeInTheDocument();
+    expect(screen.queryByText("Config")).toBeNull();
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "GetEncryptionKeyUsage",
+      expect.anything(),
+    );
+  });
+
+  it("offers the delete with encryption_key:delete", async () => {
+    member([
+      "encryption_key:read",
+      "encryption_key:delete",
+      "encryption_key:uninitialize",
+    ]);
+    serve(MEMORY_KEY, emptyUsage());
+    await renderAt("k1");
+    await waitFor(() => expect(trash()).not.toBeNull());
+    expect(
+      await screen.findByRole("button", { name: "Uninitialize" }),
+    ).toBeEnabled();
+  });
+
+  it("offers no uninitialize without encryption_key:uninitialize", async () => {
+    member(["encryption_key:read", "encryption_key:update"]);
+    serve(MEMORY_KEY, emptyUsage());
+    await renderAt("k1");
+    expect(await defaultSwitch()).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Uninitialize" })).toBeNull();
+  });
+
+  /** A bulk move takes `:rotate` on its source, `:attach` on its
+   * target. */
+  it("offers the bulk move away with encryption_key:rotate alone", async () => {
+    member(["encryption_key:read", "encryption_key:rotate"]);
+    serve(KEY, archivedUsage(true));
+    await renderAt("k1");
+    // The mocked selectors pick key-two.
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select target key" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Select source key" }));
+    const [out, onto] = screen.getAllByRole("button", { name: "Move" });
+    expect(out).toBeEnabled();
+    // Moving onto this key takes encryption_key:attach on it.
+    expect(onto).toBeDisabled();
   });
 });
 
@@ -747,7 +1107,6 @@ describe("EncryptionKeyPage supporter key", () => {
   });
 
   it("names it in the bulk move", async () => {
-    mocks.superAdmin.value = true;
     serve(KEY, supporterUsage());
     mocks.write.mockResolvedValue({
       filesystems: 0,

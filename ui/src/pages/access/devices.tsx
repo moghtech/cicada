@@ -11,11 +11,19 @@ import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
 import CreateDevice from "@/create/device";
+import {
+  groupsRequired,
+  holds,
+  managedGroups,
+  manages,
+  useMyAccess,
+} from "@/lib/access";
 
 export default function DevicesPage() {
   useSetTitle("Devices");
 
   const inv = useInvalidate();
+  const access = useMyAccess();
   const list = useEntityList({
     list: "ListDevices",
     tableKey: "devices-table-v2",
@@ -38,10 +46,20 @@ export default function DevicesPage() {
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
   // rows or selection change.
-  const Table = useMemo(
-    () => (
+  const Table = useMemo(() => {
+    // `device:update` / `device:delete` reach the devices whose groups
+    // all fall within their managed groups (an admin's: every
+    // device).
+    const locked = (device: Types.DeviceRecord) =>
+      !manages(access, "device:update", device);
+    return (
       <DataTable
         {...table}
+        selectOptions={{
+          ...table.selectOptions,
+          // The selection serves the batch delete.
+          canSelectRow: (row) => manages(access, "device:delete", row.original),
+        }}
         columns={[
           {
             header: ({ column }) => (
@@ -99,6 +117,7 @@ export default function DevicesPage() {
                 onCheckedChange={(enabled) =>
                   updateDevice({ id: row.original.id, enabled })
                 }
+                disabled={locked(row.original)}
                 redDisabled={false}
               />
             ),
@@ -109,10 +128,23 @@ export default function DevicesPage() {
             cell: ({ row }) => (
               <GroupMultiSelector
                 value={row.original.groups}
-                onChange={(groups) =>
-                  updateDevice({ id: row.original.id, groups })
-                }
+                onChange={(groups) => {
+                  // Core refuses a device of no group without
+                  // device:update on every group.
+                  const refused = groups.length
+                    ? null
+                    : groupsRequired(access, "device:update", "a device");
+                  if (refused) {
+                    notifications.show({ message: refused, color: "red" });
+                    return;
+                  }
+                  updateDevice({ id: row.original.id, groups });
+                }}
                 onClick={(e) => e.stopPropagation()}
+                disabled={locked(row.original)}
+                // Only into groups the client manages: Core refuses
+                // a device outside them.
+                within={managedGroups(access, "device:update")}
               />
             ),
           },
@@ -128,18 +160,22 @@ export default function DevicesPage() {
                   updateDevice({ id: row.original.id, cidr_whitelist })
                 }
                 onClick={(e) => e.stopPropagation()}
+                disabled={locked(row.original)}
               />
             ),
           },
           ...timestampColumns<Types.DeviceRecord>(Types.DeviceSortBy),
         ]}
       />
-    ),
-    [table],
-  );
+    );
+  }, [table, access]);
   return (
     <Page title="Devices" icon={ICONS.Device}>
-      <ListToolbar list={list} create={<CreateDevice />} />
+      <ListToolbar
+        list={list}
+        create={holds(access, "device:create") && <CreateDevice />}
+        canDelete={holds(access, "device:delete")}
+      />
       {Table}
     </Page>
   );

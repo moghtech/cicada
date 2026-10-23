@@ -25,6 +25,7 @@ impl Resolve<ReadArgs> for ListCheckpoints {
     ensure_client_checkpoint_target_permission(
       client,
       &self.target,
+      false,
       match &self.target {
         CheckpointTarget::Node(_) => "No node found with given ID",
         CheckpointTarget::Secret(_) => {
@@ -55,6 +56,7 @@ impl Resolve<ReadArgs> for GetCheckpointInfo {
     ensure_client_checkpoint_target_permission(
       client,
       &checkpoint.target,
+      false,
       "No checkpoint found with given ID",
     )
     .await?;
@@ -74,6 +76,7 @@ impl Resolve<ReadArgs> for GetCheckpoint {
     ensure_client_checkpoint_target_permission(
       client,
       &checkpoint.target,
+      true,
       "No checkpoint found with given ID",
     )
     .await?;

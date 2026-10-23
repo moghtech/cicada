@@ -93,13 +93,13 @@ export function cacheTtlError(value: string | number): string | null {
  * credential has its own field); a Cicada endpoint is the remote
  * Core's http(s) address (see [cicadaEndpointError]); a Git endpoint
  * that is not an https url names a location on the Core host (git
- * clones straight off it), a super admin's (`superAdmin`, 403 for
- * other admins). `null` when Core takes it.
+ * clones straight off it), an admin's (`admin`, 403 for anyone
+ * else). `null` when Core takes it.
  */
 export function endpointError(
   kind: Types.ProviderKind,
   endpoint: string,
-  superAdmin: boolean,
+  admin: boolean,
 ): string | null {
   switch (kind) {
     case Cicada:
@@ -107,7 +107,7 @@ export function endpointError(
     case Git:
       return endpoint.trim()
         ? (endpointUserinfoError(endpoint) ??
-            localEndpointError(endpoint, superAdmin))
+            localEndpointError(endpoint, admin))
         : "Endpoint cannot be empty";
     case Vault:
       return endpoint.trim()
@@ -166,22 +166,16 @@ export function providerHttpWarning(
   return null;
 }
 
-/** Why moving an External key onto another provider is disabled for
- * anyone but a super admin (the server answers 403): every load of
- * the key goes through its provider, which is handed the key's
- * location on the KMS (or its wrapped material). */
-export const PROVIDER_MOVE_SUPER_ADMIN =
-  "Only a super admin can move a key to another provider: every load of the key goes through its provider, which is handed the key's location on the KMS (or its wrapped material).";
-
 /** Why the connection and credential inputs of a provider encryption
- * keys live on (archived ones included) are disabled for anyone but
- * a super admin (the server answers 403): every load of those keys
- * goes through its endpoint, which a plain admin could otherwise
- * point at a server capturing them. Renaming the provider, its cache
- * and poll intervals, and moving its stored credential to another
- * bootstrap key stay any admin's. */
-export const KEYS_LIVE_ON_SUPER_ADMIN =
-  "Only a super admin can change it: encryption keys live on this provider (archived ones included), and every load of them goes through its endpoint.";
+ * keys live on (archived ones included) are disabled without
+ * `encryption_key:custody` on each of them (the server answers 403):
+ * every load of those keys goes through its endpoint, which anyone
+ * else could point at a server capturing them. Renaming the
+ * provider, its cache and poll intervals, and moving its stored
+ * credential to another bootstrap key take `provider:update`
+ * alone. */
+export const KEYS_LIVE_ON_CUSTODY =
+  "Changing it takes encryption_key:custody on every key living on this provider (archived ones included): every load of them goes through its endpoint.";
 
 /** Whether encryption keys live on the provider, as the lists show
  * them: an active key on it (`active`: the provider filtered
@@ -337,8 +331,8 @@ export function providerHoldsCredential(
  * request applies (or is refused) as a whole. A provider holding no
  * credential (a Git provider for public repositories) moves freely.
  * Endpoints compare trimmed and without trailing slashes, as the
- * server stores them; a Git endpoint that is not an https url is a
- * super admin's (`superAdmin`), and a Barbican provider's Keystone
+ * server stores them; a Git endpoint that is not an https url is an
+ * admin's (`admin`), and a Barbican provider's Keystone
  * endpoint cannot be blanked. New inline material goes with the
  * bootstrap key picked, if any: without one the server seals it under
  * the provider's current key, else the default key.
@@ -348,9 +342,9 @@ export function providerHoldsCredential(
  * material and file paths, a credential sent while the provider is
  * on one clears it along (`jwt_path: ""`), clearing it needs a
  * credential, and an endpoint change needs the path again (new, or
- * resent like a file path). Setting or changing it takes a super
- * admin. A Vault provider's identity needs its role, a Barbican
- * provider's its federation idp and project.
+ * resent like a file path). Setting or changing it takes an admin.
+ * A Vault provider's identity needs its role, a Barbican provider's
+ * its federation idp and project.
  *
  * A Cicada provider's auth follows the draft's `auth_mode` (see
  * [planCicadaAuth]): changing its `credential_id` (another remote
@@ -367,7 +361,7 @@ export function providerHoldsCredential(
 export function planProviderSave(
   provider: Types.ProviderRecord,
   draft: Partial<ProviderConfig>,
-  superAdmin = true,
+  admin = true,
 ): ProviderSave {
   const {
     credential,
@@ -443,7 +437,7 @@ export function planProviderSave(
     draft: jwt_path,
     credentialSent: inline || files || clearing,
     resend,
-    superAdmin,
+    admin,
   });
   const paths = { ...filePaths, jwt_path: identity.jwt_path };
   const missing = filesEntered
@@ -473,7 +467,7 @@ export function planProviderSave(
   const endpoint = normalizeEndpoint(rest.endpoint, true);
   const invalid = connectionError({
     fieldError:
-      (endpoint !== undefined && endpointError(kind, endpoint, superAdmin)) ||
+      (endpoint !== undefined && endpointError(kind, endpoint, admin)) ||
       (barbican &&
         rest.auth_endpoint !== undefined &&
         !rest.auth_endpoint?.trim() &&
@@ -616,9 +610,9 @@ function ovhServiceAccountError(
 
 /** The app key's load chain as the lists show it: the app key, the
  * provider it loads through, that provider's bootstrap key, and so
- * on (the server's `encryption_key_chain` from the app key). Only a
- * super admin changes the connection or credential of a provider on
- * it (403 otherwise).
+ * on (the server's `encryption_key_chain` from the app key). Only an
+ * admin changes the connection or credential of a provider on it
+ * (403 otherwise).
  *
  * The server guards more than the lists show: the chains of keys a
  * login provider's client secret still rests under, and archived

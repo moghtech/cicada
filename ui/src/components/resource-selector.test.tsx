@@ -26,10 +26,22 @@ const KEYS = [
   { id: "k2", name: "key-two", initialized: true, default: true },
 ];
 
-/** Serves the encryption keys. */
-function serveKeys() {
+/** Serves the encryption keys, the client holding
+ * `encryption_key:attach` on `attach` (every key by default). */
+function serveKeys(attach: "all" | string[] = "all") {
   mocks.read.mockImplementation(async (type, params) => {
     switch (type) {
+      case "GetMyAccess":
+        return {
+          admin: false,
+          grants: [
+            {
+              capability: "encryption_key:attach",
+              all: attach === "all",
+              ids: attach === "all" ? [] : attach,
+            },
+          ],
+        };
       case "ListEncryptionKeys":
         return KEYS;
       case "GetEncryptionKey":
@@ -153,11 +165,70 @@ describe("ResourceSelector auto selection", () => {
     expect(await screen.findByText("k1")).toBeInTheDocument();
   });
 
+  /** Picking a key references it: only the keys the client may
+   * attach are options. */
+  it("picks among the keys the client may attach", async () => {
+    serveKeys(["k1"]);
+    renderApp(<Picker autoSelect="default" />);
+    expect(await screen.findByText("k1")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Key/ }));
+    expect(
+      await screen.findByRole("option", { name: /key-one/ }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /key-two/ })).toBeNull();
+  });
+
   it("picks again once the selection empties (a cleared draft)", async () => {
     serveKeys();
     renderApp(<Picker autoSelect="default" />);
     await screen.findByText("k2");
     act(() => picked(""));
     expect(await screen.findByText("k2")).toBeInTheDocument();
+  });
+});
+
+describe("ResourceSelector users", () => {
+  const USERS = [
+    { id: "user_ann", username: "ann", enabled: true, admin: true },
+    { id: "user_ben", username: "ben", enabled: false, admin: false },
+  ];
+
+  /** Users are named by their username, which the search matches. */
+  it("offers users by username, and resolves the pick by id", async () => {
+    mocks.read.mockImplementation(async (type, params) => {
+      switch (type) {
+        case "GetMyAccess":
+          return { admin: true, grants: [] };
+        case "ListUsers":
+          return USERS;
+        case "GetUser":
+          return USERS.find(
+            (user) => user.id === (params as { id: string }).id,
+          );
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+    const onSelect = vi.fn();
+    renderApp(
+      <ResourceSelector
+        type="User"
+        label="Target"
+        selected="user_ben"
+        onSelect={onSelect}
+      />,
+    );
+    const target = await screen.findByRole("button", { name: "Target ben" });
+    await waitFor(() => expect(target).toBeEnabled());
+    fireEvent.click(target);
+    const ann = await screen.findByRole("option", { name: /ann/ });
+    // An admin is marked.
+    expect(ann).toHaveTextContent("annAdmin");
+    fireEvent.click(ann);
+    expect(onSelect).toHaveBeenCalledWith("user_ann");
+    expect(mocks.read).toHaveBeenCalledWith("ListUsers", {
+      terms: [],
+      limit: 10,
+    });
   });
 });

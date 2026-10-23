@@ -494,13 +494,13 @@ pub async fn update_filesystem(
 
 /// Archive-before-delete: an already archived filesystem is deleted
 /// for real (cascading its nodes) as `purge` allows (see [Purge]:
-/// an admin's delete purges, anyone else's is refused), an active
-/// one is archived.
+/// the delete of a client holding `filesystem:purge` on it purges,
+/// anyone else's is refused), an active one is archived.
 pub async fn delete_filesystem_with(
   id: FilesystemId,
   purge: Purge,
 ) -> mogh_error::Result<FilesystemRecord> {
-  batch_delete_filesystems_with(vec![id], purge)
+  batch_delete_filesystems_with(vec![(id, purge)])
     .await?
     .pop()
     .context("No Filesystem matching given ID")
@@ -513,26 +513,31 @@ pub async fn delete_filesystem_with(
 pub async fn delete_filesystem(
   id: FilesystemId,
 ) -> mogh_error::Result<FilesystemRecord> {
-  delete_filesystem_with(id, Purge::Allowed).await
+  delete_filesystem_with(id, Purge::ALLOWED).await
 }
 
 /// See [delete_filesystem_with]: already archived ids are deleted
-/// for real as `purge` allows (a batch by a client that may not
-/// purge leaves them out), active ids are archived, in one
-/// transaction. Short of purging, the rows are locked first (in id
-/// order, FOR NO KEY UPDATE like the archive itself, so node
-/// inserts checking their filesystem key are not held up), and the
-/// decision is made on their state under the lock.
+/// for real as each one's `purge` allows (where the client may not
+/// purge, a batch leaves them out), active ids are archived, in one
+/// transaction. Short of purging everything, the rows are locked
+/// first (in id order, FOR NO KEY UPDATE like the archive itself,
+/// so node inserts checking their filesystem key are not held up),
+/// and the decision is made on their state under the lock.
 pub async fn batch_delete_filesystems_with(
-  ids: Vec<FilesystemId>,
-  purge: Purge,
+  filesystems: Vec<(FilesystemId, Purge)>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
-  let mut ids = ids_uuid(&ids)?;
+  let purges = filesystems
+    .iter()
+    .map(|(id, purge)| Ok((id_uuid(id)?, *purge)))
+    .collect::<mogh_error::Result<
+      std::collections::HashMap<uuid::Uuid, Purge>,
+    >>()?;
+  let mut ids = purges.keys().copied().collect::<Vec<_>>();
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin database transaction")?;
-  if purge != Purge::Allowed {
+  if purges.values().any(|purge| *purge != Purge::ALLOWED) {
     let locked: Vec<(uuid::Uuid, String, bool)> = sqlx::query_as(
       "SELECT id, name, archived IS NOT NULL FROM filesystems
        WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
@@ -543,6 +548,7 @@ pub async fn batch_delete_filesystems_with(
     .context("Failed to lock filesystems")?;
     ids.clear();
     for (id, name, archived) in locked {
+      let purge = purges.get(&id).copied().unwrap_or(Purge::SKIPPED);
       if purge.acts_on(archived, &format!("Filesystem '{name}'"))? {
         ids.push(id);
       }
@@ -569,7 +575,10 @@ pub async fn batch_delete_filesystems_with(
 pub async fn batch_delete_filesystems(
   ids: Vec<FilesystemId>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
-  batch_delete_filesystems_with(ids, Purge::Allowed).await
+  batch_delete_filesystems_with(
+    ids.into_iter().map(|id| (id, Purge::ALLOWED)).collect(),
+  )
+  .await
 }
 
 /// Restore an archived filesystem, renaming it with a ` (restored)`

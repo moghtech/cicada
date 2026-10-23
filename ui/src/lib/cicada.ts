@@ -313,7 +313,7 @@ export function cicadaCredentialError(
  * `https://` or `http://` url (http is allowed, like for Vault, and
  * warned of: see [httpEndpointWarning]) with a host, and no
  * userinfo, query or fragment. A path prefix is fine; a local path
- * never is, even for a super admin. */
+ * never is, even for an admin. */
 export function cicadaEndpointError(
   value: string | null | undefined,
 ): string | null {
@@ -368,7 +368,7 @@ export function httpEndpointWarning(
  * word for word. The stored credential belongs to the old key or
  * mode. */
 export const CREDENTIAL_ID_REENTRY_ERROR =
-  "Changing 'credential_id' (the remote api key, or the auth mode) needs the credential again in the same request (the stored one belongs to the old key): send 'credential', or as a super admin the credential file path";
+  "Changing 'credential_id' (the remote api key, or the auth mode) needs the credential again in the same request (the stored one belongs to the old key): send 'credential', or as an admin the credential file path";
 
 /** What a Cicada provider's config draft does to its auth: the
  * mode it leaves, and the `credential_id` to send. */

@@ -59,6 +59,42 @@ func TestEnumsMatchTheApiTypes(t *testing.T) {
 	}
 }
 
+// TestCapabilityCatalogMatchesTheApiTypes checks the embedded
+// capability catalog (capabilities.json) against the Capability and
+// ScopeKind enums of types.ts: both are written from the Rust code, so
+// a mismatch means one of them is stale.
+func TestCapabilityCatalogMatchesTheApiTypes(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "client", "ts", "src", "types.ts")
+	source, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skipf("%s not found: not inside the cicada repository", path)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	enums := tsEnums(string(source))
+	var names, kinds []string
+	for _, entry := range policyCapabilities.entries {
+		names = append(names, entry.Capability)
+		if !slices.Contains(kinds, entry.ScopeKind) {
+			kinds = append(kinds, entry.ScopeKind)
+		}
+	}
+	if want := enums["Capability"]; !slices.Equal(names, want) {
+		t.Errorf("capabilities.json lists %q, but types.ts' Capability gives %q (rerun the catalog test with CICADA_WRITE_CATALOG=1)", names, want)
+	}
+	for _, kind := range kinds {
+		if !slices.Contains(enums["ScopeKind"], kind) {
+			t.Errorf("capabilities.json scope kind %q is not in types.ts' ScopeKind %q", kind, enums["ScopeKind"])
+		}
+	}
+	for kind := range capabilityScopes {
+		if !slices.Contains(enums["ScopeKind"], kind) {
+			t.Errorf("capabilityScopes maps %q, not in types.ts' ScopeKind %q", kind, enums["ScopeKind"])
+		}
+	}
+}
+
 var (
 	tsEnumPattern       = regexp.MustCompile(`(?ms)^export enum (\w+) \{\n(.*?)^\}`)
 	tsEnumMemberPattern = regexp.MustCompile(`(?m)^\s*\w+ = "([^"]*)",?$`)

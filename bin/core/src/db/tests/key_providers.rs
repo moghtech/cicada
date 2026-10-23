@@ -359,12 +359,12 @@ pub(super) async fn key_providers_suite() {
 
   // A key moves between providers of its kind (the KMS location
   // stays); the listing filter follows it.
-  let before = kp::count_providers().await.unwrap();
+  let before = kp::count_providers(None).await.unwrap();
   let provider2 =
     kp::create_provider(provider_query("vault-prov-2", None, None))
       .await
       .unwrap();
-  assert_eq!(kp::count_providers().await.unwrap(), before + 1);
+  assert_eq!(kp::count_providers(None).await.unwrap(), before + 1);
   let mut remote_query = disk_key_query("remote-vault-2");
   remote_query.kind = EncryptionKeyKind::External;
   remote_query.path = None;
@@ -392,7 +392,8 @@ pub(super) async fn key_providers_suite() {
       &[],
       Page::ALL,
       Default::default(),
-      Some(&provider.id)
+      Some(&provider.id),
+      None
     )
     .await
     .unwrap()
@@ -403,7 +404,8 @@ pub(super) async fn key_providers_suite() {
       &[],
       Page::ALL,
       Default::default(),
-      Some(&provider2.id)
+      Some(&provider2.id),
+      None
     )
     .await
     .unwrap()
@@ -452,7 +454,7 @@ pub(super) async fn key_providers_suite() {
     .any(|p| p.id.0 == provider2.id.0)
   );
   assert_eq!(
-    kp::list_archived_providers(&[], Page::ALL)
+    kp::list_archived_providers(&[], Page::ALL, None)
       .await
       .unwrap()
       .len(),
@@ -465,7 +467,7 @@ pub(super) async fn key_providers_suite() {
     .await
     .expect_err("purged key provider should be gone");
   assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND);
-  assert_eq!(kp::count_providers().await.unwrap(), before);
+  assert_eq!(kp::count_providers(None).await.unwrap(), before);
 
   // Purging a bootstrap key is database-restricted (FK) while a
   // provider's credential still references it.
@@ -577,8 +579,7 @@ pub(super) async fn key_providers_suite() {
   // any connection is attempted.
   use cicada_client::api::write::CreateProvider;
   use mogh_resolver::Resolve as _;
-  let args =
-    write_args(super_admin_client("kp-endpoint-admin").await);
+  let args = write_args(admin_client("kp-endpoint-admin").await);
   let create_with_userinfo = |endpoint: &str| CreateProvider {
     cache_ttl_secs: None,
     poll_interval_secs: None,
@@ -1562,6 +1563,7 @@ pub(super) async fn self_loading_suite() {
   assert!(!got.self_loading, "a chain through an archived key");
   let archived = ListArchivedEncryptionKeys {
     terms: vec![String::from("selfload-disk")],
+    provider: None,
     limit: Some(0),
     page: None,
   }

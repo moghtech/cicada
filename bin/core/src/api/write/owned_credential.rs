@@ -2,7 +2,7 @@
 //! share: api keys and signing keys are credentials a user owns,
 //! managed by the same rule.
 
-use cicada_client::entities::user::UserId;
+use cicada_client::entities::capability::Capability;
 use mogh_auth_server::AuthImpl as _;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
@@ -15,25 +15,26 @@ use crate::{
   },
   db::{
     query::owned_credential::{
-      CredentialAccess, OwnedCredentialId, find_owner_role,
+      CredentialAccess, OwnedCredentialId, Owner, find_owner_role,
       find_owner_roles,
     },
     sql::id_uuid,
   },
+  permission::Access,
 };
 
 /// Api keys and signing keys are managed by the user who owns them,
-/// by an admin when the owner is not an admin, and by a super
+/// by a client holding `user:credential` on the owner (within its
+/// managed groups) when the owner is not an admin, and by an
 /// admin. The user's profile page has to be able to rename,
 /// disable, restrict and delete the keys a user minted for
-/// themselves, and admins manage the keys of the users without
-/// admin.
+/// themselves.
 ///
-/// Another admin's keys are a super admin's, disabling and deleting
-/// included: one admin does not manage another admin's credentials,
-/// like the admin flag itself is a super admin's (UpdateUser). A
-/// super admin's keys also manage the login providers and trusted
-/// issuers over `/auth/manage` (Terraform).
+/// An admin's keys are an admin's alone, disabling and deleting
+/// included: no capability reaches an admin, like the admin flag
+/// itself is an admin's (UpdateUser). An admin's keys also manage
+/// the login providers and trusted issuers over `/auth/manage`
+/// (Terraform).
 ///
 /// A key the caller may not manage is FORBIDDEN whether it exists
 /// or not. A 404 would tell a user which of another user's key ids
@@ -45,9 +46,16 @@ pub(crate) async fn ensure_owned_credential_permission<
   client: &Client,
   id: &Id,
 ) -> mogh_error::Result<()> {
-  client.as_user()?;
+  let user = client.as_user()?;
   let owner = find_owner_role(id).await?;
-  owned_credential_rule::<Id>(client, owner.as_ref())
+  // The caller's own key, and an admin, need no grants resolved.
+  if owner.as_ref().is_some_and(|owner| owner.id.0 == user.id.0)
+    || client.is_admin_user()
+  {
+    return Ok(());
+  }
+  let access = Access::of(client).await?;
+  owned_credential_rule::<Id>(client, &access, owner.as_ref())
 }
 
 /// The ids of a batch delete (a revoke) the caller may manage, in
@@ -62,14 +70,29 @@ pub(crate) async fn permitted_owned_credentials<
   client: &Client,
   ids: Vec<Id>,
 ) -> mogh_error::Result<Vec<Id>> {
-  if client.as_user().is_err() {
+  let Ok(user) = client.as_user() else {
     return Ok(Vec::new());
-  }
+  };
   let owners = find_owner_roles(&ids).await?;
+  // Only another user's keys need the grants resolved: the rule
+  // passes the caller's own and an admin's before it looks at them,
+  // so an access granting nothing stands in.
+  let others = !client.is_admin_user()
+    && ids.iter().any(|id| {
+      id_uuid(id)
+        .ok()
+        .and_then(|uuid| owners.get(&uuid))
+        .is_none_or(|owner| owner.id.0 != user.id.0)
+    });
+  let access = if others {
+    Access::of(client).await?
+  } else {
+    Access::Granted(Default::default())
+  };
   let mut permitted = Vec::with_capacity(ids.len());
   for id in ids {
     let owner = owners.get(&id_uuid(&id)?);
-    match owned_credential_rule::<Id>(client, owner) {
+    match owned_credential_rule::<Id>(client, &access, owner) {
       Ok(()) => permitted.push(id),
       Err(e) if e.status == StatusCode::FORBIDDEN => {}
       Err(e) => return Err(e),
@@ -79,25 +102,35 @@ pub(crate) async fn permitted_owned_credentials<
 }
 
 /// [ensure_owned_credential_permission]'s rule on the credential's
-/// owner and whether the owner is an admin (None: no such
-/// credential).
+/// owner (None: no such credential).
 fn owned_credential_rule<Id: OwnedCredentialId>(
   client: &Client,
-  owner: Option<&(UserId, bool)>,
+  access: &Access,
+  owner: Option<&Owner>,
 ) -> mogh_error::Result<()> {
   let user = client.as_user()?;
   match owner {
-    Some((owner, _)) if owner.0 == user.id.0 => Ok(()),
-    _ if client.is_super_admin_user() => Ok(()),
-    Some((_, true)) if user.admin => Err(
-      anyhow!(
-        "Only a super admin can manage another admin's {}. Admins \
-        manage their own keys and those of users without admin",
-        Id::LABEL
+    Some(owner) if owner.id.0 == user.id.0 => Ok(()),
+    _ if client.is_admin_user() => Ok(()),
+    Some(owner)
+      if owner.admin && access.holds(Capability::UserCredential) =>
+    {
+      Err(
+        anyhow!(
+          "Only an admin can manage another admin's {}. Others \
+          manage their own keys and those of users without admin",
+          Id::LABEL
+        )
+        .status_code(StatusCode::FORBIDDEN),
       )
-      .status_code(StatusCode::FORBIDDEN),
-    ),
-    _ if user.admin => Ok(()),
+    }
+    Some(owner)
+      if !owner.admin
+        && access
+          .reaches(Capability::UserCredential, &owner.groups) =>
+    {
+      Ok(())
+    }
     _ => Err(
       anyhow!("This {} belongs to another user", Id::LABEL)
         .status_code(StatusCode::FORBIDDEN),

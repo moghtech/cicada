@@ -13,6 +13,7 @@ use axum::{
 use cicada_client::{
   api::write::{DeleteSecret, RestoreSecret},
   entities::{
+    capability::Capability,
     environment::{EnvironmentId, EnvironmentRecord},
     log::{LogOperation, LogTargetKind},
   },
@@ -26,7 +27,7 @@ use crate::{
   audit::{self, AuditTarget},
   auth::middleware::Client,
   db::{query, records::SecretRecord},
-  permission::SecretAccess,
+  permission::Access,
 };
 
 use super::{
@@ -42,7 +43,7 @@ use super::{
 /// stage delete).
 pub(super) async fn archive_secret(
   client: Client,
-  access: &SecretAccess,
+  access: &Access,
   ip: IpAddr,
   environment: &EnvironmentRecord,
   name: String,
@@ -92,16 +93,17 @@ async fn archive_found_secret(
 /// The addressed secret, local to the addressed environment (an
 /// inherited name is not found: deletes never reach an ancestor):
 /// only the active row for data deletes (`active_only`), the
-/// archived one as well for metadata deletes. The write
-/// permission check runs before the secret lookup can disclose
-/// existence.
+/// archived one as well for metadata deletes. The `secret:delete`
+/// check runs before the secret lookup can disclose existence (the
+/// delete itself checks `secret:purge` for an archived one).
 async fn find_any(
-  access: &SecretAccess,
+  access: &Access,
   environment: &EnvironmentRecord,
   name: &str,
   active_only: bool,
 ) -> Result<(EnvironmentId, SecretRecord), VaultError> {
-  permit(access, &environment.id, true).map_err(VaultError::from)?;
+  permit(access, &environment.id, &[Capability::SecretDelete])
+    .map_err(VaultError::from)?;
   let secret = if active_only {
     query::secret::find_active_secret(&environment.id, name).await?
   } else {
@@ -213,7 +215,8 @@ pub async fn undelete(
       "undelete targets undelete/<environment>/<name>",
     ));
   };
-  permit(&access, &environment.id, true).map_err(VaultError::from)?;
+  permit(&access, &environment.id, &[Capability::SecretRestore])
+    .map_err(VaultError::from)?;
   let secret =
     query::secret::find_archived_secret(&environment.id, &name)
       .await?
@@ -255,10 +258,10 @@ pub async fn undelete(
 /// an undelete restores the secret, never destroyed data. The
 /// current version is refused — the current value lives on the
 /// secret itself, so destroying its checkpoint would not remove
-/// it; delete the secret instead. Like every permanent removal
-/// (the purge of an archived secret, the native checkpoint
-/// deletes) it takes an admin: a secret writer gets Vault's 403,
-/// and soft deletes / undeletes instead.
+/// it; delete the secret instead. Like the purge of an archived
+/// secret it takes `secret:purge` on the environment: a secret
+/// writer without it gets Vault's 403, and soft deletes /
+/// undeletes instead.
 pub async fn destroy(
   method: Method,
   Extension(client): Extension<Client>,
@@ -281,13 +284,12 @@ pub async fn destroy(
     ));
   };
   let body = versions_body(&body)?;
-  permit(&access, &environment.id, true).map_err(VaultError::from)?;
-  if !client.is_admin_user() {
+  if !access.allows(Capability::SecretPurge, &environment.id) {
     return Err(VaultError::new(
       StatusCode::FORBIDDEN,
       "permission denied: destroying versions removes their data \
-       for good, which takes an admin (delete/ archives the secret \
-       instead)",
+       for good, which takes secret:purge (delete/ archives the \
+       secret instead)",
     ));
   }
   let secret = query::secret::find_secret_any(&environment.id, &name)

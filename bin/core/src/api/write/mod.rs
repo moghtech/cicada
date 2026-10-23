@@ -48,6 +48,7 @@ pub mod policy;
 pub mod provider;
 mod provider_rules;
 pub mod recovery_key;
+pub mod role;
 pub mod secret;
 pub mod secret_mapping;
 pub mod signing_key;
@@ -157,12 +158,6 @@ pub(crate) mod span {
       .collect::<Vec<_>>()
       .join(",")
   }
-
-  pub(crate) fn opt_ids(
-    list: &Option<Vec<impl ResourceId>>,
-  ) -> Option<String> {
-    list.as_deref().map(ids)
-  }
 }
 
 /// Whether two ids of one resource type name the same resource. Ids
@@ -177,6 +172,24 @@ pub(crate) fn same_id<T: ResourceId>(a: &T, b: &T) -> bool {
     (Ok(a), Ok(b)) => a == b,
     _ => a.id_str() == b.id_str(),
   }
+}
+
+/// The attach rule on a reference to a key (an environment's, a
+/// filesystem's, a checkpoint's): `encryption_key:attach` on it,
+/// unless it is `current`, the key already there, which an update
+/// may send again.
+pub(crate) fn ensure_may_attach_key(
+  access: &crate::permission::Access,
+  key: &EncryptionKeyId,
+  current: Option<&EncryptionKeyId>,
+) -> mogh_error::Result<()> {
+  if current.is_some_and(|current| same_id(current, key)) {
+    return Ok(());
+  }
+  access.ensure(
+    cicada_client::entities::capability::Capability::EncryptionKeyAttach,
+    key,
+  )
 }
 
 /// The order of every batch write's answer (each BatchDelete* and
@@ -267,7 +280,7 @@ pub(crate) fn trimmed(field: Option<String>) -> Option<String> {
   })
 }
 
-/// Paths on the Core host are a super admin's to set: the fields
+/// Paths on the Core host are an admin's to set: the fields
 /// naming a file Core reads (a provider's `token_path`,
 /// `certificate_path` / `certificate_key_path`, a Disk key's
 /// absolute `path`: a relative one stays inside the key directory)
@@ -275,7 +288,7 @@ pub(crate) fn trimmed(field: Option<String>) -> Option<String> {
 /// that is not an https url). Core sends a credential file's
 /// contents to the provider's endpoint (a Vault token header, a
 /// Barbican / KMS request, git basic auth), which the admin also
-/// picks: any readable file (the JWT secret, enough to forge a super
+/// picks: any readable file (the JWT secret, enough to forge an
 /// admin session; the database password; Disk key files) would
 /// leave the host. A Disk key reads (and adopts) an existing key
 /// file, or writes a new one.
@@ -294,12 +307,12 @@ pub(crate) fn ensure_host_path_allowed(
   let Some(new) = new.filter(|new| !new.is_empty()) else {
     return Ok(());
   };
-  if current == Some(new) || client.is_super_admin_user() {
+  if current == Some(new) || client.is_admin_user() {
     return Ok(());
   }
   Err(
     mogh_error::anyhow::anyhow!(
-      "Only a super admin can set '{field}': it names a file on the \
+      "Only an admin can set '{field}': it names a file on the \
       Core host for Core to read (a provider's credential file is \
       sent on to the provider's endpoint)"
     )
@@ -475,6 +488,13 @@ pub(crate) enum WriteRequest {
   UpdatePolicy(UpdatePolicy),
   DeletePolicy(DeletePolicy),
   BatchDeletePolicies(BatchDeletePolicies),
+
+  // ==== ROLE ====
+  CreateRole(CreateRole),
+  UpdateRole(UpdateRole),
+  ResetRole(ResetRole),
+  DeleteRole(DeleteRole),
+  BatchDeleteRoles(BatchDeleteRoles),
 
   // ==== API KEY ====
   UpdateApiKey(UpdateApiKey),
@@ -730,6 +750,16 @@ impl WriteRequest {
         return AuditTarget::ids(Policy, &r.ids);
       }
 
+      // ==== ROLE ====
+      CreateRole(r) => AuditTarget::name(Role, &r.name),
+      // By id, or a built-in role by its name.
+      UpdateRole(r) => AuditTarget::role_ref(&r.id.0),
+      ResetRole(r) => AuditTarget::role_ref(&r.id.0),
+      DeleteRole(r) => AuditTarget::id(Role, &r.id),
+      BatchDeleteRoles(r) => {
+        return AuditTarget::ids(Role, &r.ids);
+      }
+
       // ==== API KEY ====
       UpdateApiKey(r) => AuditTarget::id(ApiKey, &r.id),
       BatchDeleteApiKeys(r) => {
@@ -770,9 +800,8 @@ impl WriteRequest {
       | CreateRecoveryKey | CreateFilesystem | CreateNode
       | CopyNode | CreateEnvironment | CreateSecret
       | CreateSecretMapping | CreateProvider
-      | CreateEncryptionKey | CreatePolicy | CreateApiToken => {
-        LogOperation::Create
-      }
+      | CreateEncryptionKey | CreatePolicy | CreateRole
+      | CreateApiToken => LogOperation::Create,
 
       // Requests removing (or, for archivable kinds, archiving) a
       // resource.
@@ -802,6 +831,8 @@ impl WriteRequest {
       | BatchDeleteEncryptionKeys
       | DeletePolicy
       | BatchDeletePolicies
+      | DeleteRole
+      | BatchDeleteRoles
       | BatchDeleteApiKeys
       | BatchDeleteSigningKeys
       | RevokeApiToken => LogOperation::Delete,
@@ -858,6 +889,8 @@ impl WriteRequest {
       | RestoreEncryptionKey
       | BatchRestoreEncryptionKeys
       | UpdatePolicy
+      | UpdateRole
+      | ResetRole
       | UpdateApiKey
       | UpdateSigningKey
       | RenewApiToken => LogOperation::Update,
@@ -927,7 +960,8 @@ async fn handler(
         parent: None,
         "WriteRequest",
         %method,
-        client = %client
+        client = %client,
+        requires = %request.requirement()
       )
     },
   );

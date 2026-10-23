@@ -256,6 +256,10 @@ mod tests {
     "CICADA_LOCAL_AUTH" = "true" => |c| c.local_auth;
     "CICADA_INIT_ADMIN_USERNAME" = " env-admin " => |c| c.init_admin_username.as_deref() == Some("env-admin");
     "CICADA_INIT_ADMIN_PASSWORD" = "env-admin-password" => |c| c.init_admin_password == "env-admin-password";
+    "CICADA_INIT_ADMIN_SIGNING_KEY" = "MCowBQYDK2VwAyEAenvpublickey" => |c| c.init_admin_signing_key.as_deref() == Some("MCowBQYDK2VwAyEAenvpublickey");
+    "CICADA_INIT_ADMIN_SIGNING_KEY_NAME" = "terraform" => |c| c.init_admin_signing_key_name == "terraform";
+    "CICADA_INIT_ADMIN_SIGNING_KEY_EXPIRES" = "90d" => |c| c.init_admin_signing_key_expires == "90d";
+    "CICADA_INIT_ADMIN_SIGNING_KEY_CIDR_WHITELIST" = "10.0.0.0/8, 192.168.1.1" => |c| c.init_admin_signing_key_cidr_whitelist == ["10.0.0.0/8", "192.168.1.1"];
     "CICADA_DISABLE_USER_REGISTRATION" = "true" => |c| c.disable_user_registration;
     "CICADA_ENABLE_NEW_USERS" = "true" => |c| c.enable_new_users;
     "CICADA_LOCK_LOGIN_CREDENTIALS_FOR" = "demo, admin" => |c| c.lock_login_credentials_for == ["demo", "admin"];
@@ -270,7 +274,6 @@ mod tests {
     "CICADA_OIDC_ADDITIONAL_SCOPES" = "groups,roles" => |c| c.oidc.additional_scopes == ["groups", "roles"];
     "CICADA_OIDC_GROUPS_CLAIM" = "realm_access.roles" => |c| c.oidc.groups_claim == "realm_access.roles";
     "CICADA_OIDC_ALLOWED_GROUPS" = " users ,ops," => |c| c.oidc.allowed_groups == ["users", "ops"];
-    "CICADA_OIDC_ADMIN_GROUPS" = "admins" => |c| c.oidc.admin_groups == ["admins"];
     "CICADA_GITHUB_OAUTH_ENABLED" = "true" => |c| c.github_oauth.enabled;
     "CICADA_GITHUB_OAUTH_CLIENT_ID" = "env-github-id" => |c| c.github_oauth.client_id == "env-github-id";
     "CICADA_GITHUB_OAUTH_CLIENT_SECRET" = "env-github-secret" => |c| c.github_oauth.client_secret == "env-github-secret";
@@ -315,6 +318,7 @@ mod tests {
     "CICADA_REPO_CACHE_DIRECTORY" = "/env/repo-cache" => |c| c.repo_cache_directory == "/env/repo-cache";
     "CICADA_KEY_DIRECTORY" = "/env/keys" => |c| c.key_directory == "/env/keys";
     "CICADA_SKIP_FIRST_KEY_CREATION" = "true" => |c| c.skip_first_key_creation;
+    "CICADA_SKIP_BASE_POLICY_CREATION" = "true" => |c| c.skip_base_policy_creation;
     "CICADA_UI_DIRECTORY" = "/env/ui" => |c| c.ui_directory == "/env/ui";
     "CICADA_UI_INDEX_FORCE_NO_CACHE" = "true" => |c| c.ui_index_force_no_cache;
   };
@@ -651,6 +655,33 @@ mod tests {
       config.init_admin_username.as_deref(),
       Some("file-admin")
     );
+  }
+
+  /// Kept after the load: the init admin's signing key is trimmed
+  /// (a PEM key ends in a newline), and an empty one names no key.
+  #[test]
+  fn the_init_admin_signing_key_is_trimmed_and_empty_is_none() {
+    let dir = TestDir::new("init-admin-signing-key");
+    assert_eq!(load(&[]).unwrap().init_admin_signing_key, None);
+    dir
+      .write("core.config.toml", "init_admin_signing_key = \"  \"\n");
+    let config =
+      load(&[("CICADA_CONFIG_PATHS", &dir.path())]).unwrap();
+    assert_eq!(config.init_admin_signing_key, None);
+    let pem = "-----BEGIN PUBLIC KEY-----\n\
+      MCowBQYDK2VwAyEAfilepublickey\n\
+      -----END PUBLIC KEY-----";
+    let file = dir.write("signing-key.pem", &format!("{pem}\n\n"));
+    let config = load(&[
+      ("CICADA_INIT_ADMIN_SIGNING_KEY", "plain-key"),
+      ("CICADA_INIT_ADMIN_SIGNING_KEY_FILE", &file),
+    ])
+    .unwrap();
+    assert_eq!(config.init_admin_signing_key.as_deref(), Some(pem));
+    // The other key settings keep their defaults.
+    assert_eq!(config.init_admin_signing_key_name, "init-admin");
+    assert_eq!(config.init_admin_signing_key_expires, "0");
+    assert!(config.init_admin_signing_key_cidr_whitelist.is_empty());
   }
 
   /// Kept after the load: the entries of `extra_hosts` are trimmed

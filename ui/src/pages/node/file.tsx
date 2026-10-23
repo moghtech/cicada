@@ -6,12 +6,18 @@ import {
   permString,
   syncFailing,
 } from "@/lib/filesystem";
+import { has } from "@/lib/capabilities";
+import {
+  fileAccess,
+  NODE_LANDING_RULE,
+  useMyAccess,
+  useNodePath,
+} from "@/lib/access";
 import {
   requestErrorMessage,
   useInvalidate,
   useRead,
   useSetTitle,
-  useUser,
   useWrite,
 } from "@/lib/hooks";
 import {
@@ -29,7 +35,7 @@ import {
 import { useNavigate } from "react-router-dom";
 import { History } from "lucide-react";
 import { useDraft } from "@/lib/drafts";
-import { pathComponentError } from "@/lib/names";
+import { nodeNameError } from "@/lib/names";
 import { checkedRename } from "@/lib/rename";
 import ConfirmDelete from "@/components/confirm-delete";
 import SyncFilesystem from "@/components/sync-filesystem";
@@ -68,6 +74,7 @@ interface FileConfig {
 export default function FilePage({
   filesystem,
   node,
+  contents,
   nodeError,
   interpolated,
   toggleInterpolated,
@@ -75,7 +82,11 @@ export default function FilePage({
   setEnvironments,
 }: {
   filesystem: Types.FilesystemRecord | undefined;
-  node: Types.NodeEntity | undefined;
+  /** The file's metadata (FindNodeMetadata). */
+  node: Types.NodeListItem | undefined;
+  /** Its raw contents: null while its encryption key awaits
+   * initialization, undefined unread (without `file:read`). */
+  contents: string | null | undefined;
   nodeError: { result?: unknown } | undefined;
   interpolated: boolean;
   toggleInterpolated: () => void;
@@ -86,6 +97,15 @@ export default function FilePage({
 
   const inv = useInvalidate();
   const nav = useNavigate();
+  // The capabilities the client holds on the file, by its path
+  // ([fileAccess]): the filesystem record marks the whole-filesystem
+  // grants, the client's path entries the rest.
+  const access = useMyAccess();
+  const files = fileAccess(access, filesystem);
+  const { path, parent: parentPath } = useNodePath(node);
+  // Write does not imply read: a client may replace contents it
+  // cannot see.
+  const canRead = files.on("file:read", path);
 
   // The contents draft lives only in memory: file contents can
   // hold secret material, which never sits in localStorage (see
@@ -114,7 +134,8 @@ export default function FilePage({
   );
 
   // Interpolated contents, fetched separately so failures
-  // (missing secrets / environments not granted) show inline.
+  // (missing secrets / environments not granted) show inline. They
+  // read the contents: `file:read`.
   const { data: interpolatedNode, error: interpolatedError } = useRead(
     "FindNode",
     {
@@ -123,27 +144,39 @@ export default function FilePage({
       interpolated: true,
       environments,
     },
-    { enabled: interpolated && !!node && node.data !== null, retry: false },
+    {
+      enabled: interpolated && !!node && typeof contents === "string",
+      retry: false,
+    },
   );
   const interpolatedErrorMessage = interpolatedError
     ? requestErrorMessage(interpolatedError, "Failed to interpolate the file.")
     : undefined;
 
-  const missingKey = useRead("ListEncryptionKeys", { limit: 0 }).data?.find(
-    (key) =>
-      !!node && typeof node.data !== "string" && key.id === node.encryption_key,
+  // The file's key, and whether it is loaded: a reader learns it
+  // from the contents read (null while the key awaits
+  // initialization), anyone else from the key listing.
+  const encryptionKey = useRead("ListEncryptionKeys", { limit: 0 }).data?.find(
+    (key) => !!node && key.id === node.encryption_key,
   );
+  const keyMissing = canRead
+    ? contents === null
+    : encryptionKey?.initialized === false;
+  const keyLoaded = canRead
+    ? typeof contents === "string"
+    : encryptionKey?.initialized === true;
 
   const { mutateAsync: updateNode } = useWrite("UpdateNode", {
     onSuccess: () => {
-      inv(["ListNodes"], ["FindNode"]);
+      inv(["ListNodes"], ["FindNode"], ["FindNodeMetadata"]);
       notifications.show({ message: "Saved changes to node.", color: "green" });
     },
   });
 
   const { mutateAsync: updateNodeData } = useWrite("UpdateNodeData", {
     onSuccess: () => {
-      inv(["FindNode"], ["GetNode"], ["ListCheckpoints"]);
+      // A save moves the file onto the filesystem's key.
+      inv(["FindNode"], ["GetNode"], ["FindNodeMetadata"], ["ListCheckpoints"]);
       notifications.show({ message: "Saved changes to file.", color: "green" });
       setEdit({ data: undefined });
     },
@@ -155,7 +188,7 @@ export default function FilePage({
     "RotateNodeEnvelopeKey",
     {
       onSuccess: () => {
-        inv(["ListNodes"], ["FindNode"], ["GetNode"]);
+        inv(["ListNodes"], ["FindNode"], ["GetNode"], ["FindNodeMetadata"]);
         notifications.show({
           message: "Rotated the file's envelope.",
           color: "green",
@@ -181,17 +214,25 @@ export default function FilePage({
   const useInterpolatedNode =
     interpolated && !interpolatedErrorMessage && !!interpolatedNode;
 
-  // Without write access to the filesystem (its `write`, from the
-  // client's grants), the file is view only.
-  const write = filesystem?.write ?? false;
+  // The capabilities the client holds on the file decide what the
+  // page offers: `file:update` the contents and settings,
+  // `file:rename` the name, `file:delete` the delete.
+  const canUpdate = files.on("file:update", path);
   // A filesystem sourced from a provider changes at the source: the
   // file's contents, name and permission are read only here.
   const managed = !!filesystem?.provider;
-  // The node tree takes writes: contents, name, permission, delete.
-  const editable = write && !managed;
-  // A manual sync takes an admin (filesystem write is not enough), as
-  // on the folder page.
-  const isAdmin = useUser().data?.admin ?? false;
+  // The node tree takes writes: contents, permission.
+  const editable = canUpdate && !managed;
+  // A rename lands the file at a new path, which hands it to that
+  // path's readers: it takes `file:read` on the file and
+  // `file:create` covering the new path too (Core's landing rule).
+  const holdsRename = files.on("file:rename", path) && !managed;
+  const renamable =
+    holdsRename && canRead && files.below("file:create", parentPath);
+  const deletable = files.on("file:delete", path);
+  // A manual sync takes `filesystem:source` (the file capabilities
+  // are not enough), as on the folder page.
+  const canSync = has(filesystem, "filesystem:source");
   // Another Cicada Core also sets the files' interpolation modes
   // (the remote file's own, or Disabled for rendered files): the
   // server refuses a change here.
@@ -224,21 +265,21 @@ export default function FilePage({
         status={<FilesystemSourceLink filesystem={filesystem} />}
         icon={ICONS.File}
         intent={
-          node?.data === null
+          keyMissing
             ? "Critical"
             : pendingRotation || syncFailing(filesystem)
               ? "Warning"
               : "Good"
         }
         onRename={
-          editable && node
-            ? checkedRename(pathComponentError, (name) =>
+          renamable && node
+            ? checkedRename(nodeNameError, (name) =>
                 updateNode({ id: node.id, name }),
               )
             : undefined
         }
         action={
-          write && (
+          deletable && (
             <ConfirmDelete
               entityType="File"
               name={node?.name ?? "Unknown"}
@@ -251,8 +292,14 @@ export default function FilePage({
           )
         }
       />
+      {/* The rename held, the rest of its rule lacked. */}
+      {holdsRename && !renamable && (
+        <Text c="dimmed" fz="sm">
+          {NODE_LANDING_RULE}
+        </Text>
+      )}
       <Group>
-        {filesystem && managed && isAdmin && (
+        {filesystem && managed && canSync && (
           <SyncFilesystem filesystem={filesystem.id} />
         )}
         {editable && (
@@ -268,7 +315,8 @@ export default function FilePage({
             </Button>
             <ConfirmCheckpointSave
               name={node?.name}
-              original={node?.data}
+              // The diff shows the contents only to a reader.
+              original={contents}
               data={data}
               onSave={async (save) =>
                 node && (await updateNodeData({ id: node.id, ...save }))
@@ -276,60 +324,65 @@ export default function FilePage({
             />
           </>
         )}
-        <EnvironmentNameMultiSelector
-          value={environments}
-          onChange={setEnvironments}
-          placeholder="Interpolate Envs"
-          leftSection={
-            <HoverCard position="bottom-start" offset={12}>
+        {/* Interpolating reads the contents: `file:read`. */}
+        {canRead && (
+          <>
+            <EnvironmentNameMultiSelector
+              value={environments}
+              onChange={setEnvironments}
+              placeholder="Interpolate Envs"
+              leftSection={
+                <HoverCard position="bottom-start" offset={12}>
+                  <HoverCard.Target>
+                    <Badge px="0.15rem" py="0.1rem">
+                      <Center>
+                        <ICONS.Environment size="0.9rem" />
+                      </Center>
+                    </Badge>
+                  </HoverCard.Target>
+                  <HoverCard.Dropdown>
+                    <Text>Select the environments for interpolation</Text>
+                  </HoverCard.Dropdown>
+                </HoverCard>
+              }
+            />
+
+            <Tabs
+              value={interpolated ? "Interpolated" : "Raw"}
+              onChange={(value) =>
+                (value === "Interpolated" ? !interpolated : interpolated) &&
+                toggleInterpolated()
+              }
+              w="fit-content"
+              color="orange"
+            >
+              <Tabs.List>
+                <Tabs.Tab value="Raw" w="110">
+                  Before
+                </Tabs.Tab>
+                <Tabs.Tab value="Interpolated" w="110">
+                  After
+                </Tabs.Tab>
+              </Tabs.List>
+            </Tabs>
+            <HoverCard position="bottom" offset={12}>
               <HoverCard.Target>
-                <Badge px="0.15rem" py="0.1rem">
+                <Badge px="0.25rem" py="0.8rem">
                   <Center>
-                    <ICONS.Environment size="0.9rem" />
+                    <ICONS.Info size="1rem" />
                   </Center>
                 </Badge>
               </HoverCard.Target>
               <HoverCard.Dropdown>
-                <Text>Select the environments for interpolation</Text>
+                <Text>Show before or after secret interpolation.</Text>
+                <Text>
+                  Environments are applied in order: on secret name collisions,
+                  later environments win.
+                </Text>
               </HoverCard.Dropdown>
             </HoverCard>
-          }
-        />
-
-        <Tabs
-          value={interpolated ? "Interpolated" : "Raw"}
-          onChange={(value) =>
-            (value === "Interpolated" ? !interpolated : interpolated) &&
-            toggleInterpolated()
-          }
-          w="fit-content"
-          color="orange"
-        >
-          <Tabs.List>
-            <Tabs.Tab value="Raw" w="110">
-              Before
-            </Tabs.Tab>
-            <Tabs.Tab value="Interpolated" w="110">
-              After
-            </Tabs.Tab>
-          </Tabs.List>
-        </Tabs>
-        <HoverCard position="bottom" offset={12}>
-          <HoverCard.Target>
-            <Badge px="0.25rem" py="0.8rem">
-              <Center>
-                <ICONS.Info size="1rem" />
-              </Center>
-            </Badge>
-          </HoverCard.Target>
-          <HoverCard.Dropdown>
-            <Text>Show before or after secret interpolation.</Text>
-            <Text>
-              Environments are applied in order: on secret name collisions,
-              later environments win.
-            </Text>
-          </HoverCard.Dropdown>
-        </HoverCard>
+          </>
+        )}
       </Group>
 
       {nodeError ? (
@@ -345,9 +398,9 @@ export default function FilePage({
             readOnly
           />
         </Stack>
-      ) : node?.data === null ? (
+      ) : keyMissing ? (
         <MissingKeyNotice
-          encryptionKey={missingKey}
+          encryptionKey={encryptionKey}
           onInit={() => inv(["FindNode"])}
         />
       ) : (
@@ -365,21 +418,29 @@ export default function FilePage({
               </Alert>
             )}
 
-            <MonacoEditor
-              key={useInterpolatedNode ? "after" : "before"}
-              language={languageFromPath(node.name)}
-              value={
-                useInterpolatedNode
-                  ? (interpolatedNode.data ?? "")
-                  : (data ?? node.data ?? "")
-              }
-              onValueChange={
-                useInterpolatedNode || !editable
-                  ? undefined
-                  : (data) => setEdit({ data })
-              }
-              readOnly={useInterpolatedNode || !editable}
-            />
+            {canRead || editable ? (
+              <MonacoEditor
+                key={useInterpolatedNode ? "after" : "before"}
+                language={languageFromPath(node.name)}
+                // Write-only (no `file:read`): new contents replace the
+                // hidden ones, so the editor starts empty.
+                value={
+                  useInterpolatedNode
+                    ? (interpolatedNode.data ?? "")
+                    : (data ?? contents ?? "")
+                }
+                onValueChange={
+                  useInterpolatedNode || !editable
+                    ? undefined
+                    : (data) => setEdit({ data })
+                }
+                readOnly={useInterpolatedNode || !editable}
+              />
+            ) : (
+              <Text c="dimmed">
+                The contents stay hidden: reading them takes file:read.
+              </Text>
+            )}
 
             <CheckpointTable target={{ type: "Node", id: node.id }} mt="md" />
           </>
@@ -413,7 +474,7 @@ export default function FilePage({
               });
             }
           }}
-          disabled={!write}
+          disabled={!canUpdate}
           groups={{
             "": [
               // The permission comes from the source (the git
@@ -441,7 +502,7 @@ export default function FilePage({
                               }
                               placeholder="0o644"
                               error={permError(perm)}
-                              disabled={!write}
+                              disabled={!canUpdate}
                               w={{ base: "100%", sm: "400" }}
                             />
                           </ConfigItem>
@@ -474,7 +535,7 @@ export default function FilePage({
                             value={checkpointing}
                             onChange={(checkpointing) => set({ checkpointing })}
                             inherit={filesystem?.checkpointing}
-                            disabled={!write}
+                            disabled={!canUpdate}
                             w={{ base: "100%", sm: "400" }}
                           />
                         </ConfigItem>
@@ -500,7 +561,7 @@ export default function FilePage({
                         value={interpolation}
                         onChange={(interpolation) => set({ interpolation })}
                         inherit={filesystem?.interpolation}
-                        disabled={remoteModes || !write}
+                        disabled={remoteModes || !canUpdate}
                         w={{ base: "100%", sm: "400" }}
                       />
                     </ConfigItem>
@@ -532,15 +593,13 @@ export default function FilePage({
                         )}
                         {/* Nothing to rotate without contents, nor
                             while the key is not loaded. */}
-                        {write &&
-                          node.encryption_key &&
-                          typeof node.data === "string" && (
-                            <RotateEnvelopeButton
-                              target="file"
-                              onRotate={() => rotateEnvelope({ id: node.id })}
-                              loading={rotateEnvelopePending}
-                            />
-                          )}
+                        {canUpdate && node.encryption_key && keyLoaded && (
+                          <RotateEnvelopeButton
+                            target="file"
+                            onRotate={() => rotateEnvelope({ id: node.id })}
+                            loading={rotateEnvelopePending}
+                          />
+                        )}
                       </Group>
                     </ConfigItem>
                   ),

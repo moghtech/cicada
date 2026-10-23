@@ -914,7 +914,7 @@ impl RotationTally {
         .collect::<Vec<_>>()
         .join(" and ");
       let mut message = format!(
-        "Only a super admin can rotate the app secrets off the key: \
+        "Only an admin can rotate the app secrets off the key: \
         {refused} under it guard logins (the key became the app key, \
         or took a login provider's client secret, after the rotation \
         was checked) and keep their key. Everything else moved"
@@ -962,17 +962,17 @@ impl RotationTally {
 /// providers bootstrapped by `from`. Both keys must already be loaded and usable. See
 /// [RotationTally] for the failure posture.
 ///
-/// The resolver's super admin check reads before anything moves,
+/// The resolver's admin check reads before anything moves,
 /// so the app secrets are checked again here, at the write, for a
-/// caller who is not a `super_admin`: the login providers' client
+/// caller who is not a `admin`: the login providers' client
 /// secrets under `from` are never theirs to move (the resolver
 /// only let them through while there were none), nor the users'
 /// TOTP secrets once `from` is the app key. Either set, when found
 /// at its listing, moves nothing and fails the rotation with a 403
 /// ([RotationTally::refuse]); a row landing under `from` after the
-/// listing is never moved (only listed rows move). So a key a super
-/// admin makes the app key, or seals a client secret under, while a
-/// plain admin's rotation off it runs keeps those secrets.
+/// listing is never moved (only listed rows move). So a key an
+/// admin makes the app key, or seals a client secret under, while
+/// anyone else's rotation off it runs keeps those secrets.
 ///
 /// Unlike the filesystem / environment wide rotations this moves
 /// checkpoints by their own key, not per owning entity: a
@@ -982,7 +982,7 @@ pub async fn rotate_key_contents(
   from: &EncryptionKeyId,
   to: &EncryptionKeyId,
   dependent_providers: Vec<ProviderRecord>,
-  super_admin: bool,
+  admin: bool,
 ) -> mogh_error::Result<KeyContentsMoved> {
   let mut moved = KeyContentsMoved::default();
   let mut tally = RotationTally::default();
@@ -1024,7 +1024,7 @@ pub async fn rotate_key_contents(
       from,
     )
     .await?;
-  if !super_admin && !login_providers.is_empty() {
+  if !admin && !login_providers.is_empty() {
     tally.refuse(LoginProviderRecord::NOUN, login_providers.len());
   } else {
     rotate_set(
@@ -1041,7 +1041,7 @@ pub async fn rotate_key_contents(
   let users =
     query::user::list_user_records_by_totp_encryption_key(from)
       .await?;
-  if !super_admin
+  if !admin
     && !users.is_empty()
     && query::encryption_key::is_app_encryption_key(from).await?
   {
@@ -1049,14 +1049,14 @@ pub async fn rotate_key_contents(
   } else {
     rotate_set(users, from, to, &mut tally, &mut moved.users).await;
   }
-  // The supporter key, an app secret like the TOTP secrets: not a
-  // plain admin's to move off the app key either.
+  // The supporter key, an app secret like the TOTP secrets: not
+  // anyone's but an admin's to move off the app key either.
   let supporter_key =
     query::supporter_key::supporter_key_by_encryption_key(from)
       .await?
       .into_iter()
       .collect::<Vec<_>>();
-  if !super_admin
+  if !admin
     && !supporter_key.is_empty()
     && query::encryption_key::is_app_encryption_key(from).await?
   {

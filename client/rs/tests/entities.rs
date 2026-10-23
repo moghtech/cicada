@@ -14,6 +14,8 @@ use std::path::Path;
 const NOT_API_TYPES: &[&str] = &[
   // The parse error of `typeid`.
   "InvalidId",
+  // The row type of the static built-in role table.
+  "BuiltinRole",
 ];
 
 /// The type a top level `pub struct` / `pub enum` / `pub type` line

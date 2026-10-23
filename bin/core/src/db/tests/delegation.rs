@@ -1,0 +1,2147 @@
+use super::*;
+
+/// The base policy of a new install
+/// ([create_base_policy](crate::base_policy::create_base_policy)):
+/// created only while no policy exists, applying the `base` role to
+/// every user and to no device. Runs early, on the empty policies
+/// table, and leaves the policy in place: the other suites' users
+/// hold it, as every user of a new install does.
+pub(super) async fn base_policy_suite() {
+  use cicada_client::entities::{
+    capability::Capability, policy::SCOPE_ALL,
+  };
+
+  use crate::base_policy::{BASE_POLICY_NAME, create_base_policy};
+
+  assert!(!query::policy::any_policy().await.unwrap());
+  let policy = create_base_policy()
+    .await
+    .unwrap()
+    .expect("a new install gets the base policy");
+  let all = [String::from(SCOPE_ALL)];
+  assert_eq!(policy.name, BASE_POLICY_NAME);
+  assert_eq!(policy.groups, all);
+  assert_eq!(policy.roles, [BASE_POLICY_NAME]);
+  assert_eq!(policy.encryption_keys, all);
+  assert_eq!(policy.providers, all);
+  assert_eq!(policy.managed_groups, all);
+  // Once: a policy exists now.
+  assert!(create_base_policy().await.unwrap().is_none());
+  // Deleted once a user exists, it stays deleted: only a new install
+  // gets it.
+  let user = user_client("base-policy-user", false, Vec::new()).await;
+  query::policy::delete_policy(policy.id.clone())
+    .await
+    .unwrap();
+  assert!(create_base_policy().await.unwrap().is_none());
+  query::user::delete_user(user.as_user().unwrap().id.clone())
+    .await
+    .unwrap();
+  // No policy and no user again is a new install: back for the
+  // other suites' users.
+  create_base_policy()
+    .await
+    .unwrap()
+    .expect("a new install gets the base policy");
+  // Recorded as Core's own work, then dropped for the log suites,
+  // which count every row.
+  let recorded = wait_logs("CreateBasePolicy", 2).await;
+  assert_eq!(recorded.len(), 2, "{recorded:?}");
+  assert_eq!(
+    recorded[0].actor.kind,
+    cicada_client::entities::ClientType::System
+  );
+  sqlx::query("DELETE FROM logs WHERE method = 'CreateBasePolicy'")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+
+  // Every user holds the base role, a groupless one included, and
+  // the base role alone: names and listings, nothing to manage.
+  // (No user is created: the users suites start from none.)
+  let access = crate::permission::grants_of(&[], true, true)
+    .await
+    .unwrap()
+    .access();
+  for capability in [
+    Capability::ProviderList,
+    Capability::EncryptionKeyList,
+    Capability::UserList,
+    Capability::SearchRead,
+    Capability::CountRead,
+    Capability::HealthRead,
+    Capability::ArchiveList,
+  ] {
+    assert!(access.everywhere(capability), "{capability}");
+  }
+  for capability in [
+    Capability::UserRead,
+    Capability::ProviderRead,
+    Capability::EncryptionKeyRead,
+    Capability::PolicyRead,
+    Capability::SecretList,
+  ] {
+    assert!(!access.holds(capability), "{capability}");
+  }
+  assert_eq!(access.managed_groups(), None);
+  // A device holds none of it: the control plane.
+  let device = crate::permission::grants_of(&[], true, false)
+    .await
+    .unwrap()
+    .access();
+  assert!(!device.holds(Capability::SearchRead));
+  // ListGroups names no group `*`.
+  let groups = query::group::list_groups(&[], Page::ALL, false)
+    .await
+    .unwrap();
+  assert!(!groups.iter().any(|group| group.name == SCOPE_ALL));
+}
+
+/// A policy for the delegation suite: `groups` hold `roles` and
+/// `capabilities` on the scopes (`None` for none of a kind).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn grant(
+  name: &str,
+  groups: &[&str],
+  roles: &[&str],
+  capabilities: &[cicada_client::entities::capability::Capability],
+  environments: &[&EnvironmentId],
+  filesystems: &[&cicada_client::entities::filesystem::FilesystemId],
+  encryption_keys: &[&cicada_client::entities::encryption_key::EncryptionKeyId],
+  managed_groups: &[&str],
+) -> cicada_client::entities::policy::PolicyRecord {
+  let strings = |list: &[&str]| {
+    Some(
+      list
+        .iter()
+        .map(|entry| entry.to_string())
+        .collect::<Vec<_>>(),
+    )
+  };
+  query::policy::create_policy(CreatePolicy {
+    name: String::from(name),
+    enabled: true,
+    groups: strings(groups),
+    roles: strings(roles),
+    capabilities: Some(capabilities.to_vec()),
+    environments: scope(Some(
+      environments.iter().map(|id| (*id).clone()).collect(),
+    )),
+    filesystems: scope(Some(
+      filesystems.iter().map(|id| (*id).clone()).collect(),
+    )),
+    encryption_keys: scope(Some(
+      encryption_keys.iter().map(|id| (*id).clone()).collect(),
+    )),
+    providers: None,
+    managed_groups: strings(managed_groups),
+  })
+  .await
+  .unwrap()
+}
+
+/// Holds a row lock (`lock`, a `SELECT ... FOR UPDATE` on the row a
+/// guarded write locks), waits until `write` queues behind it, then
+/// runs `change` (binding `id`) in the same transaction and lets the
+/// write go: the write's checks see the changed row, not the one
+/// its early read did. Like guards' `promoted_meanwhile`, on a row
+/// lock.
+pub(super) async fn changed_meanwhile<T>(
+  lock: &str,
+  change: &str,
+  id: uuid::Uuid,
+  write: impl std::future::Future<Output = T>,
+) -> T {
+  let pool = crate::db::pool();
+  let mut tx = pool.begin().await.unwrap();
+  sqlx::query(sqlx::AssertSqlSafe(lock.to_string()))
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+  let done = std::sync::atomic::AtomicBool::new(false);
+  let write = async {
+    let result = write.await;
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    result
+  };
+  let change = async {
+    let mut polls = 0;
+    // A row lock's waiter waits on the holder's transaction id,
+    // which pg_locks lists without a database: ask the sessions.
+    while sqlx::query_scalar::<_, i64>(
+      "SELECT COUNT(*) FROM pg_stat_activity
+       WHERE datname = current_database()
+       AND wait_event_type = 'Lock'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+      == 0
+    {
+      assert!(
+        !done.load(std::sync::atomic::Ordering::SeqCst),
+        "the write finished without queueing for the lock"
+      );
+      polls += 1;
+      assert!(polls < 500, "the write never queued for the lock");
+      tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sqlx::query(sqlx::AssertSqlSafe(change.to_string()))
+      .bind(id)
+      .execute(&mut *tx)
+      .await
+      .unwrap();
+    tx.commit().await.unwrap();
+  };
+  tokio::join!(write, change).0
+}
+
+/// The delegation rules turned into tests, one escalation each:
+/// whoever manages part of Core grants nothing beyond what they
+/// hold, reaches no principal outside their managed groups, and
+/// references no key or provider they may not attach. Checked
+/// again on the locked rows, shown with deterministic
+/// interleavings.
+pub(super) async fn delegation_suite() {
+  use axum::http::StatusCode;
+  use cicada_client::{
+    api::{
+      read::ListDevices,
+      write::{
+        BatchDeletePolicies, BatchRestoreEncryptionKeys,
+        BatchRestoreEnvironments, BatchRestoreFilesystems,
+        CreateDevice, CreateRecoveryKey, CreateSecretMapping,
+        DeleteDevice, DeletePolicy, MoveNode, RestoreEncryptionKey,
+        RestoreEnvironment, RestoreFilesystem, TestSecretMapping,
+        UpdateDevice, UpdateEnvironment, UpdateFilesystem,
+        UpdateOnboardingKey, UpdatePolicy, UpdateSecret,
+        UpdateSecretMapping, UpdateUser,
+      },
+    },
+    entities::{
+      capability::Capability, node::NodeKind, policy::PolicyId,
+    },
+  };
+  use mogh_resolver::Resolve as _;
+  use strum::IntoEnumIterator as _;
+
+  use crate::permission::Access;
+
+  let list_devices = || ListDevices {
+    terms: Vec::new(),
+    groups: Vec::new(),
+    limit: None,
+    page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
+  };
+
+  fn forbidden<T>(result: mogh_error::Result<T>, what: &str) {
+    match result {
+      Ok(_) => panic!("{what} must be refused"),
+      Err(e) => assert_eq!(
+        e.status,
+        StatusCode::FORBIDDEN,
+        "{what}: {:#}",
+        e.error
+      ),
+    }
+  }
+
+  /// [forbidden], for the reason naming `missing`.
+  fn forbidden_for<T>(
+    result: mogh_error::Result<T>,
+    what: &str,
+    missing: &str,
+  ) {
+    match result {
+      Ok(_) => panic!("{what} must be refused"),
+      Err(e) => {
+        let message = format!("{:#}", e.error);
+        assert_eq!(
+          e.status,
+          StatusCode::FORBIDDEN,
+          "{what}: {message}"
+        );
+        assert!(message.contains(missing), "{what}: {message}");
+      }
+    }
+  }
+
+  // ==== identity scope ====
+
+  // A manager of devices, onboarding keys and users within `dlg-ops`
+  // (and `dlg-readers`, whose policy grants what the manager lacks).
+  let ops_env = environment("dlg-ops-env").await;
+  let readers_env = environment("dlg-readers-env").await;
+  grant(
+    "dlg-managers",
+    &["dlg-manager"],
+    &["device-manager", "user-manager"],
+    &[],
+    &[],
+    &[],
+    &[],
+    &["dlg-ops", "dlg-readers"],
+  )
+  .await;
+  grant(
+    "dlg-readers",
+    &["dlg-readers"],
+    &["reader"],
+    &[],
+    &[&readers_env],
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  let manager = user_client(
+    "dlg-manager",
+    false,
+    vec![String::from("dlg-manager")],
+  )
+  .await;
+  let margs = || write_args(manager.clone());
+  let device_body = |name: &str, groups: &[&str]| CreateDevice {
+    name: String::from(name),
+    public_keys: vec![test_public_key(name)],
+    enabled: true,
+    groups: groups.iter().map(|group| group.to_string()).collect(),
+    cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
+  };
+  let update_device =
+    |id: &cicada_client::entities::device::DeviceId| UpdateDevice {
+      id: id.clone(),
+      name: None,
+      public_keys: None,
+      enabled: None,
+      groups: None,
+      cidr_whitelist: None,
+      key_max_age_secs: None,
+      delete_after_disconnect_secs: None,
+    };
+
+  // Putting a device in a group the manager does not cover.
+  forbidden(
+    device_body("dlg-device-dev", &["dlg-dev"])
+      .resolve(&margs())
+      .await,
+    "a device created outside the managed groups",
+  );
+  let ops_device = device_body("dlg-device-ops", &["dlg-ops"])
+    .resolve(&margs())
+    .await
+    .unwrap();
+  forbidden(
+    UpdateDevice {
+      groups: Some(vec![
+        String::from("dlg-ops"),
+        String::from("dlg-dev"),
+      ]),
+      ..update_device(&ops_device.id)
+    }
+    .resolve(&margs())
+    .await,
+    "a device moved into an unmanaged group",
+  );
+  // A managed group granting what the manager lacks: the subset
+  // rule.
+  forbidden(
+    UpdateDevice {
+      groups: Some(vec![String::from("dlg-readers")]),
+      ..update_device(&ops_device.id)
+    }
+    .resolve(&margs())
+    .await,
+    "a device given a group granting more than the manager holds",
+  );
+  // A device outside the managed groups is neither listed nor
+  // reached.
+  let dev_device = query::device::create_device(device_body(
+    "dlg-device-dev",
+    &["dlg-dev"],
+  ))
+  .await
+  .unwrap();
+  forbidden(
+    UpdateDevice {
+      enabled: Some(false),
+      ..update_device(&dev_device.id)
+    }
+    .resolve(&margs())
+    .await,
+    "a device outside the managed groups updated",
+  );
+  forbidden(
+    DeleteDevice {
+      id: dev_device.id.clone(),
+    }
+    .resolve(&margs())
+    .await,
+    "a device outside the managed groups deleted",
+  );
+  let listed = list_devices()
+    .resolve(&read_args(manager.clone()))
+    .await
+    .unwrap();
+  assert!(listed.iter().any(|device| device.id.0 == ops_device.id.0));
+  assert!(
+    !listed.iter().any(|device| device.id.0 == dev_device.id.0)
+  );
+
+  // ==== credential takeovers ====
+
+  // New public keys, a recovery key or a re-keyed onboarding key
+  // hand the caller everything the principal's groups grant: all of
+  // them must grant nothing the caller lacks, not only the groups
+  // a write adds. The settings of the same principals stay the
+  // manager's.
+  let readers_device = query::device::create_device(device_body(
+    "dlg-device-readers",
+    &["dlg-readers"],
+  ))
+  .await
+  .unwrap();
+  forbidden(
+    UpdateDevice {
+      public_keys: Some(vec![test_public_key(
+        "dlg-device-readers-2",
+      )]),
+      ..update_device(&readers_device.id)
+    }
+    .resolve(&margs())
+    .await,
+    "new public keys on a device whose groups grant more than the \
+    manager holds",
+  );
+  forbidden(
+    CreateRecoveryKey {
+      device: readers_device.id.clone(),
+      expires: 0,
+    }
+    .resolve(&margs())
+    .await,
+    "a recovery key for a device whose groups grant more than the \
+    manager holds",
+  );
+  UpdateDevice {
+    enabled: Some(false),
+    ..update_device(&readers_device.id)
+  }
+  .resolve(&margs())
+  .await
+  .unwrap();
+  UpdateDevice {
+    public_keys: Some(vec![test_public_key("dlg-device-ops-2")]),
+    ..update_device(&ops_device.id)
+  }
+  .resolve(&margs())
+  .await
+  .unwrap();
+  CreateRecoveryKey {
+    device: ops_device.id.clone(),
+    expires: 0,
+  }
+  .resolve(&margs())
+  .await
+  .unwrap();
+  let onboarding_key = |name: &str, groups: &[&str]| {
+    query::onboarding_key::create_onboarding_key(
+      query::onboarding_key::CreateOnboardingKeyQuery {
+        name: String::from(name),
+        public_key: Some(test_public_key(name)),
+        issuer_id: None,
+        rule_id: None,
+        enabled: true,
+        expires_at: None,
+        groups: Some(
+          groups.iter().map(|group| group.to_string()).collect(),
+        ),
+        cidr_whitelist: Vec::new(),
+        device_key_max_age_secs: 0,
+        device_delete_after_disconnect_secs: 0,
+      },
+    )
+  };
+  let update_onboarding_key =
+    |id: &cicada_client::entities::onboarding_key::OnboardingKeyId| {
+      UpdateOnboardingKey {
+        id: id.clone(),
+        name: None,
+        public_key: None,
+        enabled: None,
+        groups: None,
+        cidr_whitelist: None,
+        device_key_max_age_secs: None,
+        device_delete_after_disconnect_secs: None,
+        issuer_id: None,
+        rule_id: None,
+      }
+    };
+  let readers_key =
+    onboarding_key("dlg-onboarding-readers", &["dlg-readers"])
+      .await
+      .unwrap();
+  forbidden(
+    UpdateOnboardingKey {
+      public_key: Some(test_public_key("dlg-onboarding-readers-2")),
+      ..update_onboarding_key(&readers_key.id)
+    }
+    .resolve(&margs())
+    .await,
+    "a new public key on an onboarding key whose groups grant more \
+    than the manager holds",
+  );
+  UpdateOnboardingKey {
+    enabled: Some(false),
+    ..update_onboarding_key(&readers_key.id)
+  }
+  .resolve(&margs())
+  .await
+  .unwrap();
+  // A key out of reach is a 403 before anything else answers about
+  // it: rebinding a key pair to a rule would be a 400.
+  let dev_key = onboarding_key("dlg-onboarding-dev", &["dlg-dev"])
+    .await
+    .unwrap();
+  forbidden(
+    UpdateOnboardingKey {
+      rule_id: Some(String::from("dlg-no-such-rule")),
+      ..update_onboarding_key(&dev_key.id)
+    }
+    .resolve(&margs())
+    .await,
+    "an onboarding key out of reach rebound",
+  );
+
+  // `device:credential` stands alone: it re-keys the devices it
+  // reaches without `device:update`, which their settings take.
+  grant(
+    "dlg-credentials",
+    &["dlg-credential-holder"],
+    &[],
+    &[Capability::DeviceCredential],
+    &[],
+    &[],
+    &[],
+    &["dlg-ops"],
+  )
+  .await;
+  let credentials = write_args(
+    user_client(
+      "dlg-credential-user",
+      false,
+      vec![String::from("dlg-credential-holder")],
+    )
+    .await,
+  );
+  UpdateDevice {
+    public_keys: Some(vec![test_public_key("dlg-device-ops-3")]),
+    ..update_device(&ops_device.id)
+  }
+  .resolve(&credentials)
+  .await
+  .unwrap();
+  CreateRecoveryKey {
+    device: ops_device.id.clone(),
+    expires: 0,
+  }
+  .resolve(&credentials)
+  .await
+  .unwrap();
+  forbidden(
+    UpdateDevice {
+      enabled: Some(true),
+      ..update_device(&ops_device.id)
+    }
+    .resolve(&credentials)
+    .await,
+    "a device's settings with device:credential alone",
+  );
+  for device in [&readers_device, &dev_device] {
+    query::device::delete_device(device.id.0.clone())
+      .await
+      .unwrap();
+  }
+  for key in [&readers_key, &dev_key] {
+    query::onboarding_key::delete_onboarding_key(key.id.0.clone())
+      .await
+      .unwrap();
+  }
+
+  // ==== archived grants ====
+
+  // A group's grants on archived resources count when it is
+  // assigned: a restore would bring them back, so the manager must
+  // hold them too.
+  let shelved_env = environment("dlg-shelved-env").await;
+  let shelf_managers = grant(
+    "dlg-shelf-managers",
+    &["dlg-manager"],
+    &["device-manager"],
+    &[],
+    &[],
+    &[],
+    &[],
+    &["dlg-shelved"],
+  )
+  .await;
+  let shelved_grants = grant(
+    "dlg-shelved-grants",
+    &["dlg-shelved"],
+    &["reader"],
+    &[],
+    &[&shelved_env],
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  query::environment::delete_environment(shelved_env.clone())
+    .await
+    .unwrap();
+  forbidden(
+    device_body("dlg-device-shelved", &["dlg-shelved"])
+      .resolve(&margs())
+      .await,
+    "a device given a group granting on an archived environment",
+  );
+  query::policy::delete_policy(shelved_grants.id)
+    .await
+    .unwrap();
+  let shelved_device =
+    device_body("dlg-device-shelved", &["dlg-shelved"])
+      .resolve(&margs())
+      .await
+      .unwrap();
+  query::device::delete_device(shelved_device.id.0.clone())
+    .await
+    .unwrap();
+  query::environment::delete_environment(shelved_env.clone())
+    .await
+    .unwrap();
+  query::policy::delete_policy(shelf_managers.id)
+    .await
+    .unwrap();
+
+  // GetMyAccess serves the manager the same access: its managed
+  // groups, and what every user holds.
+  let mine = cicada_client::api::read::GetMyAccess {}
+    .resolve(&read_args(manager.clone()))
+    .await
+    .unwrap();
+  assert!(!mine.admin);
+  let device_update = mine
+    .grants
+    .iter()
+    .find(|grant| grant.capability == Capability::DeviceUpdate)
+    .expect("the manager updates devices");
+  assert!(!device_update.all);
+  assert_eq!(device_update.ids, ["dlg-ops", "dlg-readers"]);
+  assert!(mine.grants.iter().any(|grant| {
+    grant.capability == Capability::SearchRead && grant.all
+  }));
+  assert!(
+    !mine
+      .grants
+      .iter()
+      .any(|grant| grant.capability == Capability::SecretRead)
+  );
+
+  // Assigning yourself a group: the manager's own groups are not
+  // managed, so it cannot reach itself at all.
+  let manager_id = match &manager {
+    crate::auth::middleware::Client::User(user) => user.id.clone(),
+    _ => unreachable!(),
+  };
+  let update_user =
+    |id: &cicada_client::entities::user::UserId| UpdateUser {
+      id: id.clone(),
+      username: None,
+      enabled: None,
+      groups: None,
+      admin: None,
+      cidr_whitelist: None,
+    };
+  forbidden(
+    UpdateUser {
+      groups: Some(vec![
+        String::from("dlg-manager"),
+        String::from("dlg-readers"),
+      ]),
+      ..update_user(&manager_id)
+    }
+    .resolve(&margs())
+    .await,
+    "a manager assigning itself a group",
+  );
+  // A managed user given the readers' group: more than the
+  // manager holds.
+  let ops_user =
+    user_client("dlg-ops-user", false, vec![String::from("dlg-ops")])
+      .await;
+  let ops_user_id = match &ops_user {
+    crate::auth::middleware::Client::User(user) => user.id.clone(),
+    _ => unreachable!(),
+  };
+  forbidden(
+    UpdateUser {
+      groups: Some(vec![
+        String::from("dlg-ops"),
+        String::from("dlg-readers"),
+      ]),
+      ..update_user(&ops_user_id)
+    }
+    .resolve(&margs())
+    .await,
+    "a user given a group granting more than the manager holds",
+  );
+  // A group named like an environment reads it (implied access):
+  // the subset rule counts it.
+  let implied_env = environment("dlg-ops-implied").await;
+  forbidden(
+    UpdateUser {
+      groups: Some(vec![
+        String::from("dlg-ops"),
+        String::from("dlg-ops-implied"),
+      ]),
+      ..update_user(&ops_user_id)
+    }
+    .resolve(&margs())
+    .await,
+    "a user given a group of an environment's path",
+  );
+  // `*` is no group name.
+  let err = UpdateUser {
+    groups: Some(vec![String::from("*")]),
+    ..update_user(&ops_user_id)
+  }
+  .resolve(&margs())
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  // Within the managed groups and granting nothing new: fine.
+  UpdateUser {
+    enabled: Some(false),
+    ..update_user(&ops_user_id)
+  }
+  .resolve(&margs())
+  .await
+  .unwrap();
+
+  // A device holding a control-plane capability: never, whatever
+  // its policies say.
+  grant(
+    "dlg-device-managers",
+    &["dlg-device-group"],
+    &["device-manager", "reader"],
+    &[],
+    &[&ops_env],
+    &[],
+    &[],
+    &["*"],
+  )
+  .await;
+  let device_client = crate::auth::middleware::Client::Device(
+    query::device::create_device(device_body(
+      "dlg-device-client",
+      &["dlg-device-group"],
+    ))
+    .await
+    .unwrap(),
+  );
+  let device_access = Access::of(&device_client).await.unwrap();
+  assert!(device_access.allows(Capability::SecretRead, &ops_env));
+  for capability in Capability::iter()
+    .filter(|capability| capability.area() == "device")
+  {
+    assert!(!device_access.holds(capability), "{capability}");
+  }
+  forbidden(
+    list_devices().resolve(&read_args(device_client)).await,
+    "a device listing devices",
+  );
+
+  // ==== naming, parent and attach rules ====
+
+  let key = seeded_memory_key("dlg-key", 71).await;
+  let other_key = seeded_memory_key("dlg-other-key", 72).await;
+  let renamed = environment("dlg-renamed").await;
+  let parent = environment("dlg-parent").await;
+  let fs = filesystem("dlg-fs").await;
+  grant(
+    "dlg-renamers",
+    &["dlg-renamer"],
+    &[],
+    &[
+      Capability::EnvironmentUpdate,
+      Capability::EnvironmentRename,
+      Capability::EnvironmentMove,
+      Capability::EnvironmentCreate,
+      Capability::FilesystemUpdate,
+      Capability::FilesystemRename,
+      Capability::EncryptionKeyAttach,
+    ],
+    &[&renamed],
+    &[&fs.id],
+    &[&key.id],
+    &[],
+  )
+  .await;
+  let renamer = user_client(
+    "dlg-renamer-user",
+    false,
+    vec![String::from("dlg-renamer")],
+  )
+  .await;
+  let rargs = || write_args(renamer.clone());
+  let update_env = |id: &EnvironmentId| UpdateEnvironment {
+    id: id.clone(),
+    name: None,
+    parent: None,
+    description: None,
+    encryption_key: None,
+  };
+  // Renaming something into your own group's name: implied access
+  // would hand the renamer its secrets.
+  forbidden(
+    UpdateEnvironment {
+      name: Some(String::from("dlg-renamer")),
+      ..update_env(&renamed)
+    }
+    .resolve(&rargs())
+    .await,
+    "an environment renamed into a group's name",
+  );
+  forbidden(
+    UpdateFilesystem {
+      source_environments: None,
+      id: fs.id.clone(),
+      name: Some(String::from("dlg-renamer")),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+      clear_source: None,
+    }
+    .resolve(&rargs())
+    .await,
+    "a filesystem renamed into a group's name",
+  );
+  // A new root environment holds nothing a name could grant: its
+  // create needs `environment:create` alone, even named like the
+  // creator's own group.
+  let named_root = CreateEnvironment {
+    parent: None,
+    name: String::from("dlg-renamer"),
+    description: String::new(),
+    encryption_key: None,
+  }
+  .resolve(&rargs())
+  .await
+  .unwrap();
+  // Attaching a key you don't hold.
+  forbidden(
+    UpdateEnvironment {
+      encryption_key: Some(other_key.id.clone()),
+      ..update_env(&renamed)
+    }
+    .resolve(&rargs())
+    .await,
+    "an environment put on a key without attach",
+  );
+  UpdateEnvironment {
+    encryption_key: Some(key.id.clone()),
+    description: Some(String::from("attached")),
+    ..update_env(&renamed)
+  }
+  .resolve(&rargs())
+  .await
+  .unwrap();
+  // A child serves its parent's secrets. Nesting one takes
+  // `environment:attach` on the parent, and `secret:read` on it too:
+  // on a create while implied access is on (a group named like the
+  // new path reads the child), on a move always (the moved
+  // environment's readers read the parent).
+  let child = |name: &str| CreateEnvironment {
+    parent: Some(parent.clone()),
+    name: String::from(name),
+    description: String::new(),
+    encryption_key: None,
+  };
+  let move_under_parent = || UpdateEnvironment {
+    parent: Some(parent.clone()),
+    ..update_env(&renamed)
+  };
+  forbidden_for(
+    child("dlg-child").resolve(&rargs()).await,
+    "a child created under a parent without environment:attach",
+    "'environment:attach'",
+  );
+  forbidden_for(
+    move_under_parent().resolve(&rargs()).await,
+    "an environment moved under a parent without environment:attach",
+    "'environment:attach'",
+  );
+  let attachers = grant(
+    "dlg-attachers",
+    &["dlg-renamer"],
+    &[],
+    &[Capability::EnvironmentAttach],
+    &[&parent],
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  forbidden_for(
+    child("dlg-child").resolve(&rargs()).await,
+    "a child created under a parent it does not read",
+    "'secret:read'",
+  );
+  // A parent the renamer may not attach to answers the same 403
+  // whether it exists or not: the parent path tells nothing.
+  for path in ["dlg-ops-env", "dlg-no-such-parent/below"] {
+    let unseen = || Some(EnvironmentId(String::from(path)));
+    forbidden_for(
+      CreateEnvironment {
+        parent: unseen(),
+        ..child("dlg-probe")
+      }
+      .resolve(&rargs())
+      .await,
+      "a child created under an unseen parent",
+      "'environment:attach'",
+    );
+    forbidden_for(
+      UpdateEnvironment {
+        parent: unseen(),
+        ..update_env(&renamed)
+      }
+      .resolve(&rargs())
+      .await,
+      "an environment moved under an unseen parent",
+      "'environment:attach'",
+    );
+  }
+  forbidden_for(
+    move_under_parent().resolve(&rargs()).await,
+    "an environment moved under a parent it does not read",
+    "'secret:read'",
+  );
+  let parent_readers = grant(
+    "dlg-parent-readers",
+    &["dlg-renamer"],
+    &[],
+    &[Capability::SecretRead],
+    &[&parent],
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  let nested = child("dlg-child").resolve(&rargs()).await.unwrap();
+  assert_eq!(nested.path, "dlg-parent/dlg-child");
+  // A move hands the moved environment to the holders of the
+  // subtrees above its new parent: it takes `secret:read` on it,
+  // whatever the implied access (its new path is a name too).
+  forbidden_for(
+    move_under_parent().resolve(&rargs()).await,
+    "an environment moved without secret:read on it",
+    "this needs the 'secret:read' capability",
+  );
+  for policy in [attachers, parent_readers] {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+  for id in [nested.id, named_root.id] {
+    purge_env(&id).await;
+  }
+
+  // A restore gives a name back, which a group could have joined
+  // while the resource sat in the archive: while implied access is
+  // on, it takes the read that name grants.
+  let admin = admin_client("dlg-restore-admin").await;
+  let archived_env = environment("dlg-archived").await;
+  query::environment::delete_environment(archived_env.clone())
+    .await
+    .unwrap();
+  let archived_fs = filesystem("dlg-archived-fs").await;
+  query::filesystem::delete_filesystem(archived_fs.id.clone())
+    .await
+    .unwrap();
+  let kms_key = seeded_memory_key("dlg-kms-key", 73).await;
+  set_kms_key(&kms_key.id, true)
+    .resolve(&write_args(admin))
+    .await
+    .unwrap();
+  query::encryption_key::delete_encryption_key(kms_key.id.0.clone())
+    .await
+    .unwrap();
+  let restorers = grant(
+    "dlg-restorers",
+    &["dlg-restorer"],
+    &[],
+    &[
+      Capability::EnvironmentRestore,
+      Capability::FilesystemRestore,
+      Capability::EncryptionKeyRestore,
+    ],
+    &[&archived_env],
+    &[&archived_fs.id],
+    &[&kms_key.id],
+    &[],
+  )
+  .await;
+  let restorer = user_client(
+    "dlg-restorer-user",
+    false,
+    vec![String::from("dlg-restorer")],
+  )
+  .await;
+  let stargs = || write_args(restorer.clone());
+  forbidden_for(
+    RestoreEnvironment {
+      id: archived_env.clone(),
+    }
+    .resolve(&stargs())
+    .await,
+    "an environment restored without secret:read on it",
+    "a group of this name",
+  );
+  forbidden_for(
+    RestoreFilesystem {
+      id: archived_fs.id.clone(),
+    }
+    .resolve(&stargs())
+    .await,
+    "a filesystem restored without file:read on it",
+    "a group of this name",
+  );
+  forbidden_for(
+    RestoreEncryptionKey {
+      id: kms_key.id.clone(),
+    }
+    .resolve(&stargs())
+    .await,
+    "a kms key restored without encryption_key:wrap on it",
+    "a group of this name",
+  );
+  // The batches leave them out.
+  assert!(
+    BatchRestoreEnvironments {
+      ids: vec![archived_env.clone()],
+    }
+    .resolve(&stargs())
+    .await
+    .unwrap()
+    .is_empty()
+  );
+  assert!(
+    BatchRestoreFilesystems {
+      ids: vec![archived_fs.id.clone()],
+    }
+    .resolve(&stargs())
+    .await
+    .unwrap()
+    .is_empty()
+  );
+  assert!(
+    BatchRestoreEncryptionKeys {
+      ids: vec![kms_key.id.clone()],
+    }
+    .resolve(&stargs())
+    .await
+    .unwrap()
+    .is_empty()
+  );
+  let restore_readers = grant(
+    "dlg-restore-readers",
+    &["dlg-restorer"],
+    &[],
+    &[
+      Capability::SecretRead,
+      Capability::FileRead,
+      Capability::EncryptionKeyWrap,
+    ],
+    &[&archived_env],
+    &[&archived_fs.id],
+    &[&kms_key.id],
+    &[],
+  )
+  .await;
+  RestoreEnvironment {
+    id: archived_env.clone(),
+  }
+  .resolve(&stargs())
+  .await
+  .unwrap();
+  let restored = BatchRestoreFilesystems {
+    ids: vec![archived_fs.id.clone()],
+  }
+  .resolve(&stargs())
+  .await
+  .unwrap();
+  assert_eq!(restored.len(), 1);
+  RestoreEncryptionKey {
+    id: kms_key.id.clone(),
+  }
+  .resolve(&stargs())
+  .await
+  .unwrap();
+  for policy in [restorers, restore_readers] {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+  purge_env(&archived_env).await;
+  purge_fs(&archived_fs.id).await;
+  set_kms_key(&kms_key.id, false)
+    .resolve(&write_args(admin_client("dlg-unflag-admin").await))
+    .await
+    .unwrap();
+  purge_key(&kms_key.id).await;
+
+  // A mapping on a provider you can't attach.
+  let provider = crate::db::query::provider::create_provider(
+    crate::db::query::provider::CreateProviderQuery {
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
+      id: crate::db::sql::new_id(),
+      name: String::from("dlg-provider"),
+      kind: cicada_client::entities::provider::ProviderKind::Vault,
+      endpoint: String::from("http://127.0.0.1:1"),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      token_path: Some(String::from("/nonexistent/dlg-token")),
+      certificate_path: None,
+      certificate_key_path: None,
+      encryption_key: None,
+      credential: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
+    },
+  )
+  .await
+  .unwrap();
+  grant(
+    "dlg-mappers",
+    &["dlg-mapper"],
+    &[],
+    &[Capability::MappingCreate],
+    &[&ops_env],
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  let mapper = user_client(
+    "dlg-mapper-user",
+    false,
+    vec![String::from("dlg-mapper")],
+  )
+  .await;
+  forbidden(
+    CreateSecretMapping {
+      name: String::from("dlg-mapping"),
+      environment: ops_env.clone(),
+      provider: provider.id.clone(),
+      position: None,
+      mode: None,
+      path: Some(String::from("dlg")),
+      field: None,
+    }
+    .resolve(&write_args(mapper.clone()))
+    .await,
+    "a mapping on a provider without attach",
+  );
+  // A mapping someone else attached: updating it without
+  // `provider:attach` may rename or reorder it, but not change what
+  // it fetches or where it serves it, which references the provider
+  // anew.
+  let mapping = query::secret_mapping::create_secret_mapping(
+    query::secret_mapping::CreateSecretMappingQuery {
+      id: crate::db::sql::new_id(),
+      name: String::from("dlg-attached-mapping"),
+      environment: crate::db::sql::id_uuid(&ops_env).unwrap(),
+      provider: crate::db::sql::id_uuid(&provider.id).unwrap(),
+      position: 0,
+      mode: cicada_client::entities::secret_mapping::SecretMappingMode::Map,
+      path: String::from("secret/dlg"),
+      field: None,
+    },
+  )
+  .await
+  .unwrap();
+  let mapping_updaters = grant(
+    "dlg-mapping-updaters",
+    &["dlg-mapper"],
+    &[],
+    // A move also takes `mapping:move` (granted below) and
+    // `mapping:create` at the destination.
+    &[Capability::MappingUpdate, Capability::MappingCreate],
+    &[&ops_env, &readers_env],
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  let update_mapping = || UpdateSecretMapping {
+    id: mapping.id.clone(),
+    name: None,
+    environment: None,
+    provider: None,
+    position: None,
+    mode: None,
+    path: None,
+    field: None,
+  };
+  let margs_mapper = || write_args(mapper.clone());
+  UpdateSecretMapping {
+    name: Some(String::from("dlg-renamed-mapping")),
+    position: Some(1),
+    path: Some(String::from("secret/dlg")),
+    ..update_mapping()
+  }
+  .resolve(&margs_mapper())
+  .await
+  .unwrap();
+  for (what, update) in [
+    (
+      "a mapping path changed without provider:attach",
+      UpdateSecretMapping {
+        path: Some(String::from("secret/other-team")),
+        ..update_mapping()
+      },
+    ),
+    (
+      "a mapping field changed without provider:attach",
+      UpdateSecretMapping {
+        field: Some(String::from("password")),
+        ..update_mapping()
+      },
+    ),
+  ] {
+    forbidden_for(
+      update.resolve(&margs_mapper()).await,
+      what,
+      "'provider:attach'",
+    );
+  }
+  // A test answers the names the provider serves under the mapping:
+  // it takes the attach too.
+  let test_mapping = || TestSecretMapping {
+    id: mapping.id.clone(),
+  };
+  forbidden_for(
+    test_mapping().resolve(&margs_mapper()).await,
+    "a mapping tested without provider:attach",
+    "'provider:attach'",
+  );
+  // Moving it out takes `mapping:move`, apart from its updates, and
+  // the provider's attach as well.
+  let move_mapping = || UpdateSecretMapping {
+    environment: Some(readers_env.clone()),
+    ..update_mapping()
+  };
+  forbidden_for(
+    move_mapping().resolve(&margs_mapper()).await,
+    "a mapping moved with mapping:update alone",
+    "'mapping:move'",
+  );
+  crate::db::query::policy::update_policy(UpdatePolicy {
+    id: mapping_updaters.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::MappingUpdate,
+      Capability::MappingMove,
+      Capability::MappingCreate,
+    ]),
+    environments: None,
+    filesystems: None,
+    encryption_keys: None,
+    providers: None,
+    managed_groups: None,
+  })
+  .await
+  .unwrap();
+  forbidden_for(
+    move_mapping().resolve(&margs_mapper()).await,
+    "a mapping moved to another environment without provider:attach",
+    "'provider:attach'",
+  );
+  // With the attach, the change goes on to the remote: this one is
+  // unreachable, so the verification fails instead (400).
+  let attachers = query::policy::create_policy(CreatePolicy {
+    name: String::from("dlg-provider-attachers"),
+    enabled: true,
+    groups: Some(vec![String::from("dlg-mapper")]),
+    roles: None,
+    capabilities: Some(vec![Capability::ProviderAttach]),
+    environments: None,
+    filesystems: None,
+    encryption_keys: None,
+    providers: scope(Some(vec![provider.id.clone()])),
+    managed_groups: None,
+  })
+  .await
+  .unwrap();
+  let err = UpdateSecretMapping {
+    path: Some(String::from("secret/other-team")),
+    ..update_mapping()
+  }
+  .resolve(&margs_mapper())
+  .await
+  .unwrap_err();
+  assert_ne!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  if let Err(err) = test_mapping().resolve(&margs_mapper()).await {
+    assert_ne!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  }
+  // Each count follows its own listing: listing the mappings of
+  // `ops_env` and the secrets of `readers_env`, the counter counts
+  // the mapping and the secret there, not the secret of `ops_env`.
+  // Both environments count, a content list implying its
+  // container's.
+  let mut counted = Vec::new();
+  for (env, name) in [
+    (&ops_env, "DLG_COUNT_OPS"),
+    (&readers_env, "DLG_COUNT_READERS"),
+  ] {
+    counted.push(
+      query::secret::create_secret_without_data(
+        query::secret::CreateSecretQuery {
+          name: String::from(name),
+          environment: env.clone(),
+          description: String::new(),
+        },
+      )
+      .await
+      .unwrap()
+      .id,
+    );
+  }
+  let counters = [
+    grant(
+      "dlg-mapping-counters",
+      &["dlg-counter"],
+      &[],
+      &[Capability::CountRead, Capability::MappingList],
+      &[&ops_env],
+      &[],
+      &[],
+      &[],
+    )
+    .await,
+    grant(
+      "dlg-secret-counters",
+      &["dlg-counter"],
+      &[],
+      &[Capability::SecretList],
+      &[&readers_env],
+      &[],
+      &[],
+      &[],
+    )
+    .await,
+  ];
+  let counter = user_client(
+    "dlg-counter-user",
+    false,
+    vec![String::from("dlg-counter")],
+  )
+  .await;
+  let counts = cicada_client::api::read::GetCounts {}
+    .resolve(&read_args(counter))
+    .await
+    .unwrap();
+  assert_eq!(
+    (counts.environments, counts.secrets, counts.secret_mappings),
+    (2, 1, 1)
+  );
+  for policy in counters {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+  for id in counted {
+    for _ in 0..2 {
+      query::secret::delete_secret(id.0.clone()).await.unwrap();
+    }
+  }
+  for policy in [mapping_updaters, attachers] {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+  query::secret_mapping::delete_secret_mapping(mapping.id.0.clone())
+    .await
+    .unwrap();
+
+  // Moving a secret into an environment without `secret:create`.
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("dlg-secret"),
+      environment: ops_env.clone(),
+      description: String::new(),
+    },
+  )
+  .await
+  .unwrap();
+  grant(
+    "dlg-movers",
+    &["dlg-mover"],
+    &[],
+    &[
+      Capability::SecretUpdate,
+      Capability::SecretMove,
+      Capability::FileMove,
+      Capability::FileDelete,
+    ],
+    &[&ops_env],
+    &[&fs.id],
+    &[],
+    &[],
+  )
+  .await;
+  let mover = user_client(
+    "dlg-mover-user",
+    false,
+    vec![String::from("dlg-mover")],
+  )
+  .await;
+  forbidden(
+    UpdateSecret {
+      id: secret.id.clone(),
+      name: None,
+      environment: Some(readers_env.clone()),
+      description: None,
+    }
+    .resolve(&write_args(mover.clone()))
+    .await,
+    "a secret moved into an environment without secret:create",
+  );
+  // Moving a file to another filesystem without `file:create` there.
+  let other_fs = filesystem("dlg-other-fs").await;
+  let file = node(&fs.id, 1, "dlg-file", NodeKind::File).await;
+  forbidden(
+    MoveNode {
+      id: file.id.clone(),
+      filesystem: Some(other_fs.id.clone()),
+      ..Default::default()
+    }
+    .resolve(&write_args(mover.clone()))
+    .await,
+    "a file moved to a filesystem without file:create",
+  );
+  // A move hands the value to the destination's readers: it takes
+  // the read of the source, even with create (and read) at the
+  // destination.
+  grant(
+    "dlg-mover-destinations",
+    &["dlg-mover"],
+    &[],
+    &[
+      Capability::SecretCreate,
+      Capability::SecretRead,
+      Capability::FileCreate,
+      Capability::FileRead,
+    ],
+    &[&readers_env],
+    &[&other_fs.id],
+    &[],
+    &[],
+  )
+  .await;
+  let mover = user_client(
+    "dlg-mover-user-2",
+    false,
+    vec![String::from("dlg-mover")],
+  )
+  .await;
+  let err = UpdateSecret {
+    id: secret.id.clone(),
+    name: None,
+    environment: Some(readers_env.clone()),
+    description: None,
+  }
+  .resolve(&write_args(mover.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert!(
+    format!("{:#}", err.error).contains("'secret:read'"),
+    "{:#}",
+    err.error
+  );
+  let err = MoveNode {
+    id: file.id.clone(),
+    filesystem: Some(other_fs.id.clone()),
+    ..Default::default()
+  }
+  .resolve(&write_args(mover))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert!(
+    format!("{:#}", err.error).contains("'file:read'"),
+    "{:#}",
+    err.error
+  );
+
+  // ==== renames and moves ====
+
+  // A name or a parent is an address (mounts, paths, interpolation,
+  // the Vault API find things by it): changing one takes its own
+  // capability, apart from the other fields.
+  let tree = environment("dlg-tree").await;
+  let tree_child = query::environment::create_environment(
+    cicada_client::api::write::CreateEnvironment {
+      parent: Some(tree.clone()),
+      name: String::from("child"),
+      description: String::new(),
+      encryption_key: None,
+    },
+  )
+  .await
+  .unwrap();
+  let tree_fs = filesystem("dlg-tree-fs").await;
+  let tree_file =
+    node(&tree_fs.id, 1, "file.txt", NodeKind::File).await;
+  let tree_folder =
+    node(&tree_fs.id, 1, "folder", NodeKind::Folder).await;
+  let tree_secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("DLG_TREE"),
+      environment: tree.clone(),
+      description: String::new(),
+    },
+  )
+  .await
+  .unwrap();
+  let tree_key = seeded_memory_key("dlg-tree-key", 74).await;
+  let tree_editors = grant(
+    "dlg-tree-editors",
+    &["dlg-tree-editor"],
+    &[],
+    &[
+      Capability::EnvironmentUpdate,
+      Capability::FilesystemUpdate,
+      Capability::EncryptionKeyUpdate,
+      Capability::SecretRead,
+      Capability::SecretUpdate,
+      Capability::FileRead,
+      Capability::FileUpdate,
+    ],
+    &[&tree, &tree_child.id],
+    &[&tree_fs.id],
+    &[&tree_key.id],
+    &[],
+  )
+  .await;
+  let tree_editor = user_client(
+    "dlg-tree-editor-user",
+    false,
+    vec![String::from("dlg-tree-editor")],
+  )
+  .await;
+  let targs = || write_args(tree_editor.clone());
+  let rename_env = |name: &str| UpdateEnvironment {
+    name: Some(String::from(name)),
+    ..update_env(&tree)
+  };
+  let rename_fs = || UpdateFilesystem {
+    source_environments: None,
+    id: tree_fs.id.clone(),
+    name: Some(String::from("dlg-tree-fs-renamed")),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: None,
+    provider: None,
+    repo: None,
+    git_ref: None,
+    subpath: None,
+    clear_source: None,
+  };
+  let update_node = |parent: Option<u64>, name: Option<&str>| {
+    cicada_client::api::write::UpdateNode {
+      id: tree_file.id.clone(),
+      parent,
+      name: name.map(String::from),
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+      interpolated: None,
+      environments: Vec::new(),
+    }
+  };
+  let update_secret =
+    |name: Option<&str>, environment: Option<&EnvironmentId>| {
+      UpdateSecret {
+        id: tree_secret.id.clone(),
+        name: name.map(String::from),
+        environment: environment.cloned(),
+        description: None,
+      }
+    };
+  let rename_key =
+    || cicada_client::api::write::UpdateEncryptionKey {
+      kms: None,
+      cipher: None,
+      id: tree_key.id.clone(),
+      name: Some(String::from("dlg-tree-key-renamed")),
+      path: None,
+      provider: None,
+      default: None,
+      app: None,
+    };
+  // `:update` covers the other fields, never a rename or a move.
+  UpdateEnvironment {
+    description: Some(String::from("edited")),
+    ..update_env(&tree)
+  }
+  .resolve(&targs())
+  .await
+  .unwrap();
+  forbidden_for(
+    rename_env("dlg-tree-renamed").resolve(&targs()).await,
+    "an environment renamed with environment:update alone",
+    "'environment:rename'",
+  );
+  forbidden_for(
+    rename_fs().resolve(&targs()).await,
+    "a filesystem renamed with filesystem:update alone",
+    "'filesystem:rename'",
+  );
+  forbidden_for(
+    update_node(None, Some("renamed.txt"))
+      .resolve(&targs())
+      .await,
+    "a file renamed with file:update alone",
+    "'file:rename'",
+  );
+  forbidden_for(
+    update_secret(Some("DLG_TREE_RENAMED"), None)
+      .resolve(&targs())
+      .await,
+    "a secret renamed with secret:update alone",
+    "'secret:rename'",
+  );
+  forbidden_for(
+    rename_key().resolve(&targs()).await,
+    "a key renamed with encryption_key:update alone",
+    "'encryption_key:rename'",
+  );
+  // A name sent unchanged is no rename: the other fields go through
+  // on `:update`.
+  UpdateSecret {
+    description: Some(String::from("edited")),
+    ..update_secret(Some("DLG_TREE"), None)
+  }
+  .resolve(&targs())
+  .await
+  .unwrap();
+  cicada_client::api::write::UpdateNode {
+    perm: Some(0o640),
+    ..update_node(None, Some("file.txt"))
+  }
+  .resolve(&targs())
+  .await
+  .unwrap();
+  // `:rename` renames in place. A file's rename also lands it at a
+  // new path: `file:create` covering it, on top of the read.
+  let tree_renamers = grant(
+    "dlg-tree-renamers",
+    &["dlg-tree-editor"],
+    &[],
+    &[
+      Capability::EnvironmentRename,
+      Capability::FilesystemRename,
+      Capability::FileRename,
+      Capability::SecretRename,
+      Capability::EncryptionKeyRename,
+    ],
+    &[&tree],
+    &[&tree_fs.id],
+    &[&tree_key.id],
+    &[],
+  )
+  .await;
+  rename_fs().resolve(&targs()).await.unwrap();
+  forbidden_for(
+    update_node(None, Some("renamed.txt"))
+      .resolve(&targs())
+      .await,
+    "a file renamed without file:create at the new path",
+    "'file:create'",
+  );
+  let tree_creators = grant(
+    "dlg-tree-creators",
+    &["dlg-tree-editor"],
+    &[],
+    &[Capability::FileCreate],
+    &[],
+    &[&tree_fs.id],
+    &[],
+    &[],
+  )
+  .await;
+  update_node(None, Some("renamed.txt"))
+    .resolve(&targs())
+    .await
+    .unwrap();
+  update_secret(Some("DLG_TREE_RENAMED"), None)
+    .resolve(&targs())
+    .await
+    .unwrap();
+  rename_key().resolve(&targs()).await.unwrap();
+  // A move takes `:move`, which a rename does not give.
+  forbidden_for(
+    update_node(Some(tree_folder.inode), None)
+      .resolve(&targs())
+      .await,
+    "a file moved with file:rename alone",
+    "'file:move'",
+  );
+  forbidden_for(
+    update_secret(None, Some(&tree_child.id))
+      .resolve(&targs())
+      .await,
+    "a secret moved with secret:rename alone",
+    "'secret:move'",
+  );
+  // `file:move` moves within the filesystem, even with the request
+  // naming it: only another filesystem takes `file:create`.
+  let tree_movers = grant(
+    "dlg-tree-movers",
+    &["dlg-tree-editor"],
+    &[],
+    &[Capability::FileMove],
+    &[],
+    &[&tree_fs.id],
+    &[],
+    &[],
+  )
+  .await;
+  let moved = cicada_client::api::write::MoveNode {
+    id: tree_file.id.clone(),
+    filesystem: Some(tree_fs.id.clone()),
+    parent: Some(tree_folder.inode),
+    interpolated: None,
+    environments: Vec::new(),
+  }
+  .resolve(&targs())
+  .await
+  .unwrap();
+  assert_eq!(moved.parent, tree_folder.inode);
+  query::policy::delete_policy(tree_movers.id).await.unwrap();
+  // An environment's rename changes its descendants' paths too: it
+  // takes the rename on each of them.
+  forbidden_for(
+    rename_env("dlg-tree-renamed").resolve(&targs()).await,
+    "an environment renamed without environment:rename on its child",
+    "'environment:rename'",
+  );
+  crate::db::query::policy::update_policy(UpdatePolicy {
+    id: tree_renamers.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    roles: None,
+    capabilities: None,
+    environments: scope(Some(vec![
+      tree.clone(),
+      tree_child.id.clone(),
+    ])),
+    filesystems: None,
+    encryption_keys: None,
+    providers: None,
+    managed_groups: None,
+  })
+  .await
+  .unwrap();
+  let renamed_tree = rename_env("dlg-tree-renamed")
+    .resolve(&targs())
+    .await
+    .unwrap();
+  assert_eq!(renamed_tree.path, "dlg-tree-renamed");
+  // A parent sent unchanged, by id or by path, is no move: the
+  // rename takes neither `environment:move` nor the parent's
+  // attach.
+  for (name, parent) in [
+    ("child-2", tree.clone()),
+    ("child-3", EnvironmentId(String::from("dlg-tree-renamed"))),
+  ] {
+    let child = UpdateEnvironment {
+      name: Some(String::from(name)),
+      parent: Some(parent),
+      ..update_env(&tree_child.id)
+    }
+    .resolve(&targs())
+    .await
+    .unwrap();
+    assert_eq!(child.path, format!("dlg-tree-renamed/{name}"));
+  }
+  for policy in [tree_editors, tree_renamers, tree_creators] {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+  purge_fs(&tree_fs.id).await;
+  for id in [tree_child.id, tree] {
+    purge_env(&id).await;
+  }
+  purge_key(&tree_key.id).await;
+
+  // ==== the subset rule on policies ====
+
+  grant(
+    "dlg-policy-writers",
+    &["dlg-policy-writer"],
+    &["editor"],
+    &[Capability::PolicyCreate, Capability::PolicyUpdate],
+    &[&ops_env],
+    &[],
+    &[],
+    &["dlg-granted"],
+  )
+  .await;
+  let writer = user_client(
+    "dlg-policy-writer-user",
+    false,
+    vec![String::from("dlg-policy-writer")],
+  )
+  .await;
+  let policy_body =
+    |name: &str, roles: &[&str], env: &EnvironmentId| CreatePolicy {
+      name: String::from(name),
+      enabled: true,
+      groups: Some(vec![String::from("dlg-granted")]),
+      roles: Some(
+        roles.iter().map(|role| role.to_string()).collect(),
+      ),
+      capabilities: None,
+      environments: scope(Some(vec![env.clone()])),
+      filesystems: None,
+      encryption_keys: None,
+      providers: None,
+      managed_groups: None,
+    };
+  // A grant you don't hold: another environment, or more than the
+  // editor role holds.
+  forbidden(
+    policy_body("dlg-grant-elsewhere", &["reader"], &readers_env)
+      .resolve(&write_args(writer.clone()))
+      .await,
+    "a policy granting on an environment the writer lacks",
+  );
+  forbidden(
+    policy_body("dlg-grant-more", &["maintainer"], &ops_env)
+      .resolve(&write_args(writer.clone()))
+      .await,
+    "a policy granting a role beyond the writer's",
+  );
+  let within = policy_body("dlg-grant-within", &["reader"], &ops_env)
+    .resolve(&write_args(writer.clone()))
+    .await
+    .unwrap();
+  // An update widening the grant: checked on what it adds (roles
+  // stand in for a role edit until roles are entities).
+  forbidden(
+    UpdatePolicy {
+      id: within.id.clone(),
+      name: None,
+      enabled: None,
+      groups: None,
+      roles: Some(vec![String::from("maintainer")]),
+      capabilities: None,
+      environments: None,
+      filesystems: None,
+      encryption_keys: None,
+      providers: None,
+      managed_groups: None,
+    }
+    .resolve(&write_args(writer.clone()))
+    .await,
+    "a policy update adding a role beyond the writer's",
+  );
+  // Every user's policy (`groups = ["*"]`) is out of reach of a
+  // writer managing some groups, and would be checked whole.
+  forbidden(
+    UpdatePolicy {
+      id: within.id.clone(),
+      name: None,
+      enabled: None,
+      groups: Some(vec![String::from("*")]),
+      roles: None,
+      capabilities: None,
+      environments: Some(vec![readers_env.0.clone()]),
+      filesystems: None,
+      encryption_keys: None,
+      providers: None,
+      managed_groups: None,
+    }
+    .resolve(&write_args(writer))
+    .await,
+    "a policy given to every user on an environment the writer lacks",
+  );
+  query::policy::delete_policy(within.id).await.unwrap();
+
+  // ==== policy scope ====
+
+  // A team lead writes the policies of its managed groups alone,
+  // granting what it holds: the subset rule still applies.
+  let leads = grant(
+    "dlg-leads",
+    &["dlg-lead"],
+    &["reader"],
+    &[
+      Capability::PolicyCreate,
+      Capability::PolicyUpdate,
+      Capability::PolicyDelete,
+    ],
+    &[&ops_env],
+    &[],
+    &[],
+    &["dlg-team"],
+  )
+  .await;
+  let lead = user_client(
+    "dlg-lead-user",
+    false,
+    vec![String::from("dlg-lead")],
+  )
+  .await;
+  let largs = || write_args(lead.clone());
+  let team_policy = |name: &str, groups: &[&str]| CreatePolicy {
+    name: String::from(name),
+    enabled: true,
+    groups: Some(
+      groups.iter().map(|group| group.to_string()).collect(),
+    ),
+    roles: Some(vec![String::from("reader")]),
+    capabilities: None,
+    environments: scope(Some(vec![ops_env.clone()])),
+    filesystems: None,
+    encryption_keys: None,
+    providers: None,
+    managed_groups: None,
+  };
+  let policy_update = |id: &PolicyId| UpdatePolicy {
+    id: id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    roles: None,
+    capabilities: None,
+    environments: None,
+    filesystems: None,
+    encryption_keys: None,
+    providers: None,
+    managed_groups: None,
+  };
+  let own = team_policy("dlg-team-policy", &["dlg-team"])
+    .resolve(&largs())
+    .await
+    .unwrap();
+  forbidden_for(
+    team_policy("dlg-other-policy", &["dlg-other"])
+      .resolve(&largs())
+      .await,
+    "a policy for a group outside the managed groups",
+    "your managed groups",
+  );
+  forbidden_for(
+    team_policy("dlg-everyone-policy", &["*"])
+      .resolve(&largs())
+      .await,
+    "a policy for every user",
+    "every user",
+  );
+  forbidden_for(
+    team_policy("dlg-nobody-policy", &[])
+      .resolve(&largs())
+      .await,
+    "a policy of no group",
+    "no group",
+  );
+  forbidden_for(
+    UpdatePolicy {
+      groups: Some(vec![
+        String::from("dlg-team"),
+        String::from("dlg-other"),
+      ]),
+      ..policy_update(&own.id)
+    }
+    .resolve(&largs())
+    .await,
+    "a policy given a group outside the managed groups",
+    "your managed groups",
+  );
+  // Another team's policy: neither disabled nor deleted.
+  let other_team = grant(
+    "dlg-other-team",
+    &["dlg-other"],
+    &["reader"],
+    &[],
+    &[&ops_env],
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  forbidden_for(
+    UpdatePolicy {
+      enabled: Some(false),
+      ..policy_update(&other_team.id)
+    }
+    .resolve(&largs())
+    .await,
+    "another team's policy disabled",
+    "your managed groups",
+  );
+  forbidden_for(
+    DeletePolicy {
+      id: other_team.id.clone(),
+    }
+    .resolve(&largs())
+    .await,
+    "another team's policy deleted",
+    "your managed groups",
+  );
+  // Moved out of reach between the early read and the write:
+  // refused on the locked row.
+  let raced = team_policy("dlg-raced-policy", &["dlg-team"])
+    .resolve(&largs())
+    .await
+    .unwrap();
+  let result = changed_meanwhile(
+    "SELECT 1 FROM policies WHERE id = $1 FOR UPDATE",
+    "UPDATE policies SET groups = ARRAY['dlg-other'] WHERE id = $1",
+    crate::db::sql::id_uuid(&raced.id).unwrap(),
+    UpdatePolicy {
+      enabled: Some(false),
+      ..policy_update(&raced.id)
+    }
+    .resolve(&largs()),
+  )
+  .await;
+  assert_eq!(result.unwrap_err().status, StatusCode::FORBIDDEN);
+  // A batch delete leaves out what is out of reach.
+  let deleted = BatchDeletePolicies {
+    ids: vec![
+      own.id.clone(),
+      other_team.id.clone(),
+      raced.id.clone(),
+    ],
+  }
+  .resolve(&largs())
+  .await
+  .unwrap();
+  assert_eq!(
+    deleted
+      .iter()
+      .map(|policy| policy.id.0.as_str())
+      .collect::<Vec<_>>(),
+    [own.id.0.as_str()]
+  );
+  for policy in [other_team, raced, leads] {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+
+  // ==== races on the locked rows ====
+
+  // The device moved out of the managed groups between the early
+  // read and the write: refused on the locked row, left unchanged.
+  let raced_device = device_body("dlg-device-raced", &["dlg-ops"])
+    .resolve(&margs())
+    .await
+    .unwrap();
+  let result = changed_meanwhile(
+    "SELECT 1 FROM devices WHERE id = $1 FOR UPDATE",
+    "UPDATE devices SET groups = ARRAY['dlg-dev'] WHERE id = $1",
+    crate::db::sql::id_uuid(&raced_device.id).unwrap(),
+    UpdateDevice {
+      enabled: Some(false),
+      ..update_device(&raced_device.id)
+    }
+    .resolve(&margs()),
+  )
+  .await;
+  let err = result.unwrap_err();
+  assert!(
+    matches!(
+      err.status,
+      StatusCode::FORBIDDEN | StatusCode::CONFLICT
+    ),
+    "{:#}",
+    err.error
+  );
+  assert!(
+    query::device::get_device(&raced_device.id.0)
+      .await
+      .unwrap()
+      .enabled
+  );
+  // Likewise a user.
+  let raced_user = user_client(
+    "dlg-raced-user",
+    false,
+    vec![String::from("dlg-ops")],
+  )
+  .await;
+  let raced_user_id = match &raced_user {
+    crate::auth::middleware::Client::User(user) => user.id.clone(),
+    _ => unreachable!(),
+  };
+  let result = changed_meanwhile(
+    "SELECT 1 FROM users WHERE id = $1 FOR UPDATE",
+    "UPDATE users SET groups = ARRAY['dlg-dev'] WHERE id = $1",
+    crate::db::sql::id_uuid(&raced_user_id).unwrap(),
+    UpdateUser {
+      enabled: Some(false),
+      ..update_user(&raced_user_id)
+    }
+    .resolve(&margs()),
+  )
+  .await;
+  let err = result.unwrap_err();
+  assert!(
+    matches!(
+      err.status,
+      StatusCode::FORBIDDEN | StatusCode::CONFLICT
+    ),
+    "{:#}",
+    err.error
+  );
+  assert!(
+    query::user::get_user(&raced_user_id.0)
+      .await
+      .unwrap()
+      .enabled
+  );
+
+  // Clean up what the other suites may count.
+  for name in [
+    "dlg-managers",
+    "dlg-readers",
+    "dlg-credentials",
+    "dlg-device-managers",
+    "dlg-renamers",
+    "dlg-mappers",
+    "dlg-movers",
+    "dlg-policy-writers",
+  ] {
+    let policy =
+      query::policy::get_policy(String::from(name)).await.unwrap();
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+  let _ = implied_env;
+}

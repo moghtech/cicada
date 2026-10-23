@@ -291,7 +291,7 @@ func TestProviderEncryptionKeyPlan(t *testing.T) {
 // when they change; the credential source — the inline parts with
 // their `encryption_key`, the file paths, or the workload identity
 // `jwt_path` with its companions — only when it changes, switches the
-// source (setting or changing a file path takes a super admin), or
+// source (setting or changing a file path takes an admin), or
 // goes along with a new `endpoint` / `auth_endpoint` / `Cicada`
 // `credential_id` as the credential re-entry Core requires for it; a
 // `Git` provider dropping its credential sends `clear_credential`; a
@@ -529,7 +529,7 @@ func TestProviderUpdateBody(t *testing.T) {
 // TestProviderUpdateClearsDroppedFields checks an `OvhKms` credential
 // part or file path removed from the config is sent as "", which Core
 // clears, and an unchanged path stays out (setting or changing one
-// takes a super admin). Null means unchanged there: the dropped path
+// takes an admin). Null means unchanged there: the dropped path
 // would stay in effect (and read back into state, failing the apply as
 // inconsistent), and a dropped `OvhKms` token / certificate would be
 // merged back from the stored credential. The inline parts are never
@@ -785,7 +785,7 @@ func TestProviderUpdateResendsCredentialOnNewEndpoint(t *testing.T) {
 			map[string]*string{"credential": token, "certificate": cert, "certificate_key": nil, "encryption_key": ptr("enckey_1")},
 		},
 		{
-			// A plain admin's way to repoint a file-based provider.
+			// The way to repoint a file-based provider without an admin key.
 			"files to inline",
 			ovhProviderValue(nil, nil, tokenPath, nil, nil),
 			moved(ovhProviderValue(token, nil, nil, nil, nil)),
@@ -819,16 +819,17 @@ func TestProviderUpdateResendsCredentialOnNewEndpoint(t *testing.T) {
 	}
 }
 
-// TestProviderRenameNeedsNoSuperAdmin runs updates against a Core that
+// TestProviderRenameNeedsNoElevation runs updates against a Core that
 // refuses (403) any connection or credential field on the provider, as
-// it does for a plain admin on one encryption keys live on (the field
-// changing; any sent inline part counts) or one the app key loads
-// through (the field sent at all): a rename of every kind and
-// credential source goes through, and so do a new per-resource setting
-// and a new bootstrap key for an inline credential (moved by
-// UpdateProviderEncryptionKey, which any admin may send on a provider
+// it does for a caller without `encryption_key:custody` on the keys
+// living on it (the field changing; any sent inline part counts), or
+// without admin on one the app key loads through (the field sent at
+// all): a rename of every kind and credential source goes through, and
+// so do a new per-resource setting and a new bootstrap key for an
+// inline credential (moved by UpdateProviderEncryptionKey, which takes
+// `provider:update` and `encryption_key:attach` alone on a provider
 // keys live on), while a new endpoint is refused.
-func TestProviderRenameNeedsNoSuperAdmin(t *testing.T) {
+func TestProviderRenameNeedsNoElevation(t *testing.T) {
 	guarded := []string{
 		"endpoint", "auth_endpoint", "credential_id", "credential", "certificate", "certificate_key",
 		"encryption_key", "token_path", "certificate_path", "certificate_key_path",
@@ -839,7 +840,7 @@ func TestProviderRenameNeedsNoSuperAdmin(t *testing.T) {
 			for _, field := range guarded {
 				// Null deserializes as absent.
 				if v, sent := params[field]; sent && v != nil {
-					return http.StatusForbidden, map[string]any{"error": "Only a super admin can change the endpoint, credential or credential files of provider 'okms': encryption keys live on it"}
+					return http.StatusForbidden, map[string]any{"error": "Permission denied: changing the endpoint, credential, credential files or Vault namespace / mounts of provider 'okms' needs 'encryption_key:custody' on every key living on it (archived ones included)"}
 				}
 			}
 			record := providerRecord("Vault", params["name"].(string), "https://vault.example.com")

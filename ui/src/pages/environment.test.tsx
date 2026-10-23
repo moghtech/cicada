@@ -18,6 +18,10 @@ const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   admin: true,
+  /** The global capabilities `GetMyAccess` lists for a member. */
+  grants: [] as string[],
+  /** Core's implied group access, for users and devices alike. */
+  implied: false,
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -59,7 +63,7 @@ const environment = (
     path,
     description: "",
     encryption_key: "k1",
-    write: true,
+    capabilities: Object.values(Types.Capability),
   }) as Types.EnvironmentRecord;
 
 /** The environments Core holds, fresh per test (saves change them). */
@@ -73,6 +77,15 @@ beforeEach(() => {
   ];
 });
 
+/** The environments as a reader of their secrets sees them: no
+ * `environment:*` capability. */
+function asReader() {
+  ENVIRONMENTS = ENVIRONMENTS.map((environment) => ({
+    ...environment,
+    capabilities: [Types.Capability.SecretList, Types.Capability.SecretRead],
+  }));
+}
+
 /** Core's reads over the fixtures. `forbidden` environments (by id
  * or path) are refused as to a client without a grant on them. */
 function serve(forbidden: string[] = []) {
@@ -80,7 +93,21 @@ function serve(forbidden: string[] = []) {
     const p = params as Record<string, unknown>;
     switch (type) {
       case "GetCoreInfo":
-        return { title: "Cicada" };
+        return {
+          title: "Cicada",
+          implied_group_access: mocks.implied,
+          user_implied_group_access: mocks.implied,
+          device_implied_group_access: mocks.implied,
+        };
+      case "GetMyAccess":
+        return {
+          admin: false,
+          grants: mocks.grants.map((capability) => ({
+            capability,
+            all: true,
+            ids: [],
+          })),
+        };
       case "GetEnvironment": {
         const found = ENVIRONMENTS.find(
           (e) => e.id === p.environment || e.path === p.environment,
@@ -171,6 +198,7 @@ beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
   mocks.admin = true;
+  mocks.implied = false;
   focusManager.setFocused(undefined);
 });
 
@@ -263,6 +291,7 @@ describe("EnvironmentPage configuration", () => {
 
   it("shows a member the description, without the input", async () => {
     mocks.admin = false;
+    asReader();
     ENVIRONMENTS[1] = {
       ...ENVIRONMENTS[1],
       description: "Production overrides",
@@ -285,6 +314,41 @@ describe("EnvironmentPage configuration", () => {
     );
     await screen.findByRole("option", { name: "other" });
     for (const path of ["app", "app/prod", "app/prod/eu"]) {
+      expect(
+        screen.queryByRole("option", { name: path }),
+      ).not.toBeInTheDocument();
+    }
+  });
+
+  /** The moved environments' readers start reading what the new
+   * parent serves: Core takes environment:attach and secret:read on
+   * it, implied group access on or off. */
+  it("offers as new parents only those with environment:attach and secret:read", async () => {
+    const { EnvironmentAttach, EnvironmentUpdate, SecretList, SecretRead } =
+      Types.Capability;
+    // A member: an admin's records carry every capability.
+    mocks.admin = false;
+    ENVIRONMENTS = [
+      ...ENVIRONMENTS,
+      {
+        ...environment("blind-id", "blind"),
+        capabilities: [EnvironmentAttach, EnvironmentUpdate],
+      },
+      {
+        ...environment("reader-id", "reader"),
+        capabilities: [SecretList, SecretRead, EnvironmentUpdate],
+      },
+    ];
+    serve();
+    renderPage("/environments/prod-id");
+
+    const parent = await configRow("Parent");
+    fireEvent.click(await parent.findByRole("button", { name: "app" }));
+    await screen.findByRole("option", { name: "other" });
+    expect(
+      screen.getAllByRole("option").map((option) => option.textContent),
+    ).toEqual(["app", "other"]);
+    for (const path of ["blind", "reader"]) {
       expect(
         screen.queryByRole("option", { name: path }),
       ).not.toBeInTheDocument();
@@ -323,6 +387,7 @@ describe("EnvironmentPage configuration", () => {
 
   it("names the parent from the path for a client granted only the child", async () => {
     mocks.admin = false;
+    asReader();
     serve(["app-id"]);
     renderPage("/environments/prod-id");
 
@@ -379,6 +444,218 @@ describe("EnvironmentPage configuration", () => {
       "/environments/app",
     );
   });
+});
+
+describe("EnvironmentPage capabilities", () => {
+  const {
+    SecretList,
+    SecretRead,
+    EnvironmentUpdate,
+    EnvironmentRename,
+    EnvironmentMove,
+    EnvironmentAttach,
+    EnvironmentDelete,
+  } = Types.Capability;
+  /** Why a move is not offered without secret:read. */
+  const MOVE_READ =
+    "Moving it takes secret:read on it and on every environment below it: the move hands them to the policies granting everything below the new parent or one of its ancestors.";
+  /** The environments with `capabilities` on each. */
+  const holding = (capabilities: Types.Capability[]) => {
+    ENVIRONMENTS = ENVIRONMENTS.map((environment) => ({
+      ...environment,
+      capabilities,
+    }));
+  };
+
+  afterEach(() => {
+    mocks.grants = [];
+  });
+
+  it("offers the description and the key with environment:update", async () => {
+    mocks.admin = false;
+    holding([SecretList, SecretRead, EnvironmentUpdate]);
+    serve();
+    renderPage("/environments/prod-id");
+    const description = await configRow("Description");
+    expect(description.getByRole("textbox")).toBeInTheDocument();
+    const key = await configRow("Encryption Key");
+    expect(key.getByRole("button", { name: "key-one" })).toBeInTheDocument();
+    // The path is not environment:update's: renaming takes
+    // environment:rename, moving environment:move.
+    expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
+    const parent = await configRow("Parent");
+    expect(parent.getByRole("link", { name: "app" })).toBeInTheDocument();
+    expect(parent.queryByRole("button")).not.toBeInTheDocument();
+    // Archiving takes environment:delete.
+    expect(
+      screen.queryByRole("button", { name: "Delete Environment" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("offers the rename alone with environment:rename", async () => {
+    mocks.admin = false;
+    holding([SecretList, SecretRead, EnvironmentRename]);
+    serve();
+    renderPage("/environments/prod-id");
+    fireEvent.click(await screen.findByTitle("Rename"));
+    const input = screen.getByPlaceholderText("Enter name");
+    fireEvent.change(input, { target: { value: "staging" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await vi.waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateEnvironment", {
+        id: "prod-id",
+        name: "staging",
+      }),
+    );
+    const description = await configRow("Description");
+    expect(description.queryByRole("textbox")).not.toBeInTheDocument();
+    const parent = await configRow("Parent");
+    expect(parent.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("offers the parent alone with environment:move", async () => {
+    mocks.admin = false;
+    holding([SecretList, SecretRead]);
+    // The environment moves, under one taking it (attach and read).
+    ENVIRONMENTS[1].capabilities = [SecretList, SecretRead, EnvironmentMove];
+    ENVIRONMENTS[3].capabilities = [SecretList, SecretRead, EnvironmentAttach];
+    serve();
+    renderPage("/environments/prod-id");
+    const parent = await configRow("Parent");
+    await pick(parent, "app", "other");
+    fireEvent.click(parent.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateEnvironment", {
+        id: "prod-id",
+        parent: "other-id",
+      }),
+    );
+    expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
+    const description = await configRow("Description");
+    expect(description.queryByRole("textbox")).not.toBeInTheDocument();
+    const key = await configRow("Encryption Key");
+    expect(key.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  /** A group named like the environment's path reads it without a
+   * policy: while implied group access is on, a new name takes
+   * secret:read on it (Core's naming rule). A move takes it anyway. */
+  it("leaves the rename and the move to secret:read while implied group access is on", async () => {
+    mocks.admin = false;
+    mocks.implied = true;
+    holding([SecretList, EnvironmentRename, EnvironmentMove]);
+    serve();
+    renderPage("/environments/prod-id");
+    expect(
+      await screen.findByText(
+        "A group named like the environment's path reads it without a policy: renaming it takes secret:read on it and on every environment below it.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText(MOVE_READ)).toBeInTheDocument();
+    expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
+    const parent = await configRow("Parent");
+    expect(parent.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  /** A move hands what it moves to the policies granting everything
+   * below the new parent or one of its ancestors: Core takes
+   * secret:read on it, implied group access on or off. A rename takes
+   * nothing more while it is off. */
+  it("leaves the move to secret:read while implied group access is off", async () => {
+    mocks.admin = false;
+    holding([SecretList, EnvironmentRename, EnvironmentMove]);
+    serve();
+    renderPage("/environments/prod-id");
+    expect(await screen.findByText(MOVE_READ)).toBeInTheDocument();
+    expect(screen.getByTitle("Rename")).toBeInTheDocument();
+    expect(screen.queryByText(/renaming it takes/)).toBeNull();
+    const parent = await configRow("Parent");
+    expect(parent.getByRole("link", { name: "app" })).toBeInTheDocument();
+    expect(parent.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("offers the rename and the move holding secret:read there", async () => {
+    mocks.admin = false;
+    mocks.implied = true;
+    mocks.grants = ["secret:read"];
+    holding([SecretList, SecretRead, EnvironmentRename, EnvironmentMove]);
+    serve();
+    renderPage("/environments/prod-id");
+    expect(await screen.findByTitle("Rename")).toBeInTheDocument();
+    const parent = await configRow("Parent");
+    expect(parent.getByRole("button", { name: "app" })).toBeInTheDocument();
+    expect(screen.queryByText(/renaming it takes/)).toBeNull();
+    expect(screen.queryByText(MOVE_READ)).toBeNull();
+  });
+
+  it("offers the delete with environment:delete alone", async () => {
+    mocks.admin = false;
+    holding([SecretList, SecretRead, EnvironmentDelete]);
+    serve();
+    renderPage("/environments/prod-id");
+    expect(
+      await screen.findByRole("button", { name: "Delete Environment" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
+    const description = await configRow("Description");
+    expect(description.queryByRole("textbox")).not.toBeInTheDocument();
+  });
+
+  /** Creating is global: `GetMyAccess` says whether the client
+   * holds it. Nesting under this environment takes
+   * environment:attach on it. */
+  it.each([
+    [[], false],
+    [["environment:create"], true],
+  ])("offers a child's create with %j: %s", async (grants, offered) => {
+    mocks.admin = false;
+    mocks.grants = grants;
+    holding([SecretList, SecretRead, EnvironmentAttach]);
+    serve();
+    renderPage("/environments/prod-id");
+    await configRow("Description");
+    await vi.waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    await act(async () => {});
+    expect(!!screen.queryByRole("button", { name: "Create Environment" })).toBe(
+      offered,
+    );
+  });
+
+  /** A child serves this environment's secrets, and a group named
+   * like its path reads it while implied group access is on: Core
+   * takes environment:attach here, and secret:read then too. */
+  it.each([
+    [[EnvironmentAttach], false, true],
+    [[EnvironmentAttach], true, false],
+    [[EnvironmentAttach, SecretRead], true, true],
+    [[SecretList, SecretRead, EnvironmentUpdate], false, false],
+  ])(
+    "offers a child's create holding %j here, implied group access %s: %s",
+    async (capabilities, implied, offered) => {
+      // A title left by an earlier case would pass for this one's.
+      document.title = "";
+      mocks.admin = false;
+      mocks.grants = ["environment:create"];
+      mocks.implied = implied;
+      holding(capabilities);
+      serve();
+      renderPage("/environments/prod-id");
+      await configRow("Description");
+      // Core's info is in: the title and the implied access follow it.
+      await vi.waitFor(() =>
+        expect(document.title).toBe("app/prod | Environment | Cicada"),
+      );
+      await vi.waitFor(() =>
+        expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+      );
+      await act(async () => {});
+      expect(
+        !!screen.queryByRole("button", { name: "Create Environment" }),
+      ).toBe(offered);
+    },
+  );
 });
 
 describe("EnvironmentPage rename", () => {

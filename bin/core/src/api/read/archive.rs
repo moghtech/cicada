@@ -1,8 +1,9 @@
-use cicada_client::api::read::{
-  ArchiveItem, ListArchive, ListArchivedEncryptionKeys,
-  ListArchivedProviders,
+use cicada_client::api::read::{ArchiveItem, ListArchive};
+use cicada_client::entities::{
+  Iso8601Timestamp, capability::Capability,
+  encryption_key::EncryptionKeyId, environment::EnvironmentId,
+  provider::ProviderId,
 };
-use cicada_client::entities::Iso8601Timestamp;
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -11,15 +12,16 @@ use crate::{
     query,
     sql::{Page, ids_uuid},
   },
-  permission::client_access,
+  encryption::convert_encryption_key,
+  permission::Access,
 };
 
 /// The whole archive in one request, merged most recently archived
 /// first. The policy scoped kinds (filesystems, nodes,
 /// environments, secrets) are listed with exactly the narrowing of
 /// their ListArchived* resolvers, from the client's filesystem /
-/// secret access resolved once instead of once per resolver; the
-/// admin-only kinds delegate to theirs.
+/// secret access resolved once instead of once per resolver, and so
+/// are the providers and encryption keys.
 impl Resolve<ReadArgs> for ListArchive {
   async fn resolve(
     self,
@@ -29,16 +31,21 @@ impl Resolve<ReadArgs> for ListArchive {
     // Like the other cross-family aggregate reads (Search,
     // GetCounts): a user surface, not for devices.
     client.users_only()?;
-    // Non admin clients only see the archives of filesystems /
-    // environments they are granted (see
+    // Clients only see the archives of the filesystems /
+    // environments whose contents they list (see
     // ListArchivedFilesystems, ListArchivedNodes,
-    // ListArchivedEnvironments and ListArchivedSecrets), both from
-    // one resolution of the client's grants.
-    let (filesystem_access, secret_access) =
-      client_access(client).await?;
-    let filesystems = filesystem_access.granted();
-    let environments = secret_access
-      .granted()
+    // ListArchivedEnvironments and ListArchivedSecrets), from one
+    // resolution of the client's grants.
+    let access = Access::of(client).await?;
+    access.require(Capability::ArchiveList)?;
+    // The filesystems whose files the client lists, whole or
+    // through a path entry, and the archived nodes its path entries
+    // cover.
+    let files = access.file_scope(Capability::FileList);
+    let nodes = files.covered_nodes().await?;
+    let filesystems = files.touched();
+    let environments = access
+      .granted::<EnvironmentId>(Capability::SecretList)
       .as_deref()
       .map(ids_uuid)
       .transpose()?;
@@ -50,7 +57,12 @@ impl Resolve<ReadArgs> for ListArchive {
         &[],
         Page::ALL,
       ),
-      query::node::list_archived_nodes(filesystems, &[], Page::ALL),
+      query::node::list_archived_nodes(
+        files.filesystems.clone(),
+        nodes,
+        &[],
+        Page::ALL
+      ),
       query::environment::list_archived_environments(
         environments.clone(),
         &[],
@@ -62,9 +74,10 @@ impl Resolve<ReadArgs> for ListArchive {
         Page::ALL
       ),
     )?;
-    filesystem_access
-      .mark(filesystems.iter_mut().map(|item| &mut item.filesystem));
-    mark_archived_access(&mut environments, &secret_access);
+    access.mark_filesystems(
+      filesystems.iter_mut().map(|item| &mut item.filesystem),
+    );
+    mark_archived_access(&mut environments, &access);
     let mut items = Vec::new();
     items
       .extend(filesystems.into_iter().map(ArchiveItem::Filesystem));
@@ -72,29 +85,46 @@ impl Resolve<ReadArgs> for ListArchive {
     items
       .extend(environments.into_iter().map(ArchiveItem::Environment));
     items.extend(secrets.into_iter().map(ArchiveItem::Secret));
-    // The provider / encryption key archives are admin surfaces:
-    // omitted for everyone else, not an error.
-    if client.is_admin_user() {
-      let all = Some(0);
-      let (providers, encryption_keys) = tokio::try_join!(
-        ListArchivedProviders {
-          terms: Vec::new(),
-          limit: all,
-          page: None,
+    // The provider / encryption key archives: those the client
+    // holds the `:read` of (see ListArchivedProviders /
+    // ListArchivedEncryptionKeys), omitted without it, not an error.
+    let provider_ids =
+      access.granted::<ProviderId>(Capability::ProviderRead);
+    let key_ids = access
+      .granted::<EncryptionKeyId>(Capability::EncryptionKeyRead);
+    let (providers, encryption_keys) = tokio::try_join!(
+      async {
+        if !access.holds(Capability::ProviderRead) {
+          return Ok(Vec::new());
         }
-        .resolve(args),
-        ListArchivedEncryptionKeys {
-          terms: Vec::new(),
-          limit: all,
-          page: None,
+        query::provider::list_archived_providers(
+          &[],
+          Page::ALL,
+          provider_ids.as_deref(),
+        )
+        .await
+      },
+      async {
+        if !access.holds(Capability::EncryptionKeyRead) {
+          return Ok(Vec::new());
         }
-        .resolve(args),
-      )?;
-      items.extend(providers.into_iter().map(ArchiveItem::Provider));
-      items.extend(
-        encryption_keys.into_iter().map(ArchiveItem::EncryptionKey),
-      );
-    }
+        query::encryption_key::list_archived_encryption_keys(
+          &[],
+          Page::ALL,
+          None,
+          key_ids.as_deref(),
+        )
+        .await
+      },
+    )?;
+    items.extend(providers.into_iter().map(ArchiveItem::Provider));
+    // Archived keys never load: `self_loading` stays false.
+    items.extend(
+      encryption_keys
+        .into_iter()
+        .map(convert_encryption_key)
+        .map(ArchiveItem::EncryptionKey),
+    );
     items.sort_by_key(|item| std::cmp::Reverse(archived(item)));
     Ok(items)
   }

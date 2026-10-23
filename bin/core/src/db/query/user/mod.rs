@@ -7,8 +7,8 @@
 //!   / admin mapping of a provider's report.
 //! - [workload]: the users of workload identity rules.
 //! - [second_factor]: TOTP and passkey.
-//! - [guarded]: the [SuperAdminGuard], and the writes that can stand
-//!   a super admin down (UpdateUser, the user deletes) inside it.
+//! - [guarded]: the [AdminGuard], and the writes that can stand
+//!   an admin down (UpdateUser, the user deletes) inside it.
 //!   [sign_up_user] and [create_first_user] take it for its lock
 //!   alone, so only one of them hands out the first user's flags.
 //!

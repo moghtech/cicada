@@ -296,7 +296,8 @@ async fn a_remote_with_another_id_changes_nothing() {
 /// address is missing from its `host` / `extra_hosts`) refuses every
 /// signed request for it, whatever the key: the error says what to
 /// change on the remote, rather than blaming the signing key, and
-/// names neither the host nor the endpoint (it reaches non-admins).
+/// names neither the host nor the endpoint (it reaches readers
+/// without `provider:read`).
 /// Not retried, and backed off like a refused credential: nothing
 /// gets through until the remote's hosts change.
 #[tokio::test]
@@ -965,8 +966,9 @@ fn response(
 }
 
 /// Only the remote's own error message (a mogh Serror) is echoed,
-/// capped: `last_error` and interpolation errors reach non-admins,
-/// and a proxy's page or an arbitrary body must never land there.
+/// capped: `last_error` and interpolation errors reach readers
+/// without `provider:read`, and a proxy's page or an arbitrary body
+/// must never land there.
 #[tokio::test]
 async fn remote_messages_echo_only_capped_serrors() {
   let page = "<html>SECRET-ECHO</html>";

@@ -20,6 +20,7 @@ pub mod owned_credential;
 pub mod policy;
 pub mod provider;
 pub mod recovery_key;
+pub mod role;
 pub mod search;
 pub mod secret;
 pub mod secret_mapping;

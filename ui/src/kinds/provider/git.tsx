@@ -16,16 +16,16 @@ const GIT_LABELS: ProviderKindLabels = {
   tokenPathPlaceholder: "/path/to/token",
 };
 
-/** The endpoint input's description, noting the local path option a
- * super admin has. */
-export function gitEndpointDescription(superAdmin: boolean): string {
-  return superAdmin
+/** The endpoint input's description, noting the local path option an
+ * admin has. */
+export function gitEndpointDescription(admin: boolean): string {
+  return admin
     ? GIT_LABELS.endpointDescription!
-    : `${GIT_LABELS.endpointDescription} Only a super admin can use a local path on the Core host instead.`;
+    : `${GIT_LABELS.endpointDescription} Only an admin can use a local path on the Core host instead.`;
 }
 
 /** Everything git host specific in the frontend: an https base URL
- * (or a super admin's local path) and an optional https token.
+ * (or an admin's local path) and an optional https token.
  * Filesystems name the repository (and ref / subpath) themselves. */
 export const Git: ProviderKindModule = {
   description:
@@ -37,12 +37,12 @@ export const Git: ProviderKindModule = {
   validate: {
     ...credentialValidators<CreateProviderValues>(() => undefined),
   },
-  Fields: ({ form, superAdmin }) => (
+  Fields: ({ form, admin }) => (
     <TextInput
       {...form.getInputProps("endpoint")}
       withAsterisk
       label={GIT_LABELS.endpoint}
-      description={gitEndpointDescription(superAdmin)}
+      description={gitEndpointDescription(admin)}
       placeholder={GIT_LABELS.endpointPlaceholder}
       key={form.key("endpoint")}
     />

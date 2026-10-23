@@ -3,6 +3,7 @@ import CreateDraftPopover, {
 } from "@/components/create-draft-popover";
 import { fmtUpperCamelcase } from "mogh_ui";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import { allows, useMyAccess } from "@/lib/access";
 import {
   allowedModes,
   mappingPathInput,
@@ -77,6 +78,7 @@ function CreateSecretMappingForm({
   lockedEnvironment?: string;
 }) {
   const inv = useInvalidate();
+  const access = useMyAccess();
   const { mutate: createSecretMapping, isPending } = useWrite(
     "CreateSecretMapping",
     {
@@ -196,6 +198,8 @@ function CreateSecretMappingForm({
           onSelect={(environment) =>
             form.setFieldValue("environment", environment)
           }
+          // Only where the client may create mappings.
+          filter={(option) => allows(access, "mapping:create", option.id)}
           withinPortal={false}
           targetProps={{ variant: "default", w: "100%" }}
         />

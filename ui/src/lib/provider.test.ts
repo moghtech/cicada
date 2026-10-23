@@ -2,7 +2,7 @@ import { Types } from "cicada_client";
 import { describe, expect, it } from "vitest";
 import { CREDENTIAL_ID_REENTRY_ERROR } from "./cicada";
 import { ENDPOINT_REENTRY_ERROR } from "./endpoint-reentry";
-import { HOST_PATH_SUPER_ADMIN } from "./host-paths";
+import { HOST_PATH_ADMIN } from "./host-paths";
 import {
   OVH_CLIENT_ID_WITH_CERTIFICATE,
   OVH_TOKEN_ENDPOINT_NEEDS_CLIENT_ID,
@@ -122,8 +122,8 @@ describe("endpointError", () => {
     },
   );
 
-  it("leaves a local path endpoint to a super admin, on Git only", () => {
-    expect(endpointError(Git, "/srv/git", false)).toMatch(/super admin/);
+  it("leaves a local path endpoint to an admin, on Git only", () => {
+    expect(endpointError(Git, "/srv/git", false)).toMatch(/^Only an admin/);
     expect(endpointError(Git, "file:///srv/git", true)).toBeNull();
     expect(endpointError(Git, "https://github.com", false)).toBeNull();
     // A Cicada endpoint is the remote Core's url, for anyone.
@@ -745,14 +745,14 @@ describe("planProviderSave for Git providers", () => {
     ).toBe(CLEAR_CREDENTIAL_CONFLICT);
   });
 
-  it("refuses a local endpoint from a plain admin", () => {
+  it("refuses a local endpoint from anyone but an admin", () => {
     expect(
       planProviderSave(
         git({ credential_set: false }),
         { endpoint: "/srv/git" },
         false,
       ).error,
-    ).toMatch(/super admin/);
+    ).toMatch(/^Only an admin/);
     expect(
       planProviderSave(
         git({ credential_set: false }),
@@ -915,7 +915,7 @@ describe("planProviderSave for Cicada providers", () => {
     ["a file url", "file:///srv/cicada", /https/],
     ["a query", "https://cicada.other/?q=1", /query/],
   ])(
-    "refuses an endpoint with %s, even for a super admin",
+    "refuses an endpoint with %s, even for an admin",
     (_, endpoint, message) => {
       const plan = planProviderSave(
         cicada(),
@@ -1180,13 +1180,13 @@ describe("planProviderSave workload identity", () => {
     expect(renewed.update).toMatchObject({ jwt_path: "/run/other-token" });
   });
 
-  it("is a super admin's to set, any admin's to clear", () => {
+  it("is an admin's to set, anyone's to clear", () => {
     expect(
       planProviderSave(inlineVault, { jwt_path: PATH, role: "r" }, false).error,
-    ).toBe(HOST_PATH_SUPER_ADMIN);
+    ).toBe(HOST_PATH_ADMIN);
     expect(
       planProviderSave(onIdentity, { jwt_path: "/run/other" }, false).error,
-    ).toBe(HOST_PATH_SUPER_ADMIN);
+    ).toBe(HOST_PATH_ADMIN);
     expect(
       planProviderSave(
         onIdentity,

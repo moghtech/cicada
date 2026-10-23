@@ -77,7 +77,7 @@ use crate::db::{
 /// Its key is the (int4, int4) form: a class for node trees, then
 /// the filesystem id folded to 32 bits. That key space is separate
 /// from the single bigint one Core's other advisory locks use (the
-/// super admin guard, the key chain trigger, sqlx's migration lock),
+/// admin guard, the key chain trigger, sqlx's migration lock),
 /// so it cannot collide with them; two filesystems folding to the
 /// same key only share a lock.
 ///

@@ -16,18 +16,18 @@ use crate::{
 #[utoipa::path(
   post,
   path = "/read/ListLogs",
-  description = "List audit logs, at most 1000 per page. Admin only.",
+  description = "List audit logs, at most 1000 per page. Needs log:read.",
   request_body(content = ListLogs),
   responses(
     (status = 200, description = "List of audit logs", body = [LogRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs log:read", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_logs() {}
 
 /// List audit logs, most recent first, at most 1000 per page (see
-/// `limit`). Admin only.
+/// `limit`). Needs `log:read`.
 /// Response: [ListLogsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -124,11 +124,11 @@ pub type ListLogsResponse = Vec<LogRecord>;
 #[utoipa::path(
   post,
   path = "/read/GetActivity",
-  description = "Summarize recent activity from the audit logs. Admin only.",
+  description = "Summarize recent activity from the audit logs. Needs log:read.",
   request_body(content = GetActivity),
   responses(
     (status = 200, description = "The activity summary", body = GetActivityResponse),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs log:read", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -141,7 +141,7 @@ pub fn get_activity() {}
 /// its `count`, and a request addressing several resources (a
 /// batch delete, a secret create recorded against the secret and
 /// its environment) counts once per resource. Failed requests are
-/// counted separately as errors. Admin only, like [ListLogs].
+/// counted separately as errors. Needs `log:read`, like [ListLogs].
 /// Response: [GetActivityResponse].
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]

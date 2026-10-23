@@ -51,10 +51,11 @@ pub async fn seal_app_secret<A: AssociatedData>(
 
 /// [seal_app_secret] for a login provider's client secret, which
 /// rests only under an explicitly chosen app key, never the
-/// fallback: choosing the app key takes a super admin, like
-/// managing the providers, while the fallback (the default key, or
-/// the newest self-loading one) is any admin's choice. 409 while no
-/// app key is chosen, with the other refusals of [seal_app_secret].
+/// fallback: choosing the app key takes an admin, like managing the
+/// providers, while the fallback (the default key, or the newest
+/// self-loading one) is the choice of anyone holding
+/// `encryption_key:update`. 409 while no app key is chosen, with the
+/// other refusals of [seal_app_secret].
 pub async fn seal_login_provider_secret<A: AssociatedData>(
   plaintext: &[u8],
   associated_data: &A,
@@ -65,7 +66,7 @@ pub async fn seal_login_provider_secret<A: AssociatedData>(
     .context(
       "No app key is chosen: choose an app key first. A login \
       provider's client secret rests only under the app key \
-      (choosing it takes a super admin), never under a fallback key",
+      (choosing it takes an admin), never under a fallback key",
     )
     .status_code(StatusCode::CONFLICT)?;
   seal_under(encryption_key, plaintext, associated_data).await

@@ -4,7 +4,8 @@ import { PageBreadcrumbs, PageBreadcrumbsProps } from "mogh_ui";
 
 export interface NodePathProps extends Omit<PageBreadcrumbsProps, "items"> {
   filesystem: Types.FilesystemRecord | undefined;
-  node: Types.NodeEntity | undefined;
+  /** The node's metadata: the path needs no contents. */
+  node: Types.NodeListItem | undefined;
   includeFinalNodeTo?: boolean;
 }
 

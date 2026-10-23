@@ -1,7 +1,9 @@
 import { ListToolbar, useEntityList } from "@/components/entity-list";
 import { DataTable, SortableHeader, Page } from "mogh_ui";
 import CreateFilesystem from "@/create/filesystem";
-import { useSetTitle, useUser } from "@/lib/hooks";
+import { useSetTitle } from "@/lib/hooks";
+import { holds, useMyAccess } from "@/lib/access";
+import { has } from "@/lib/capabilities";
 import { ICONS } from "@/lib/icons";
 import { timestampColumns } from "@/lib/list";
 import ResourceLink from "@/components/resource-link";
@@ -23,7 +25,9 @@ export default function FilesystemsPage() {
 /** The filesystems list, optionally narrowed to the ones sourced
  * from one provider (the provider page's filesystems section). */
 export function FilesystemsTable({ provider }: { provider?: string }) {
-  const isAdmin = useUser().data?.admin ?? false;
+  // Creating takes `filesystem:create` (global), archiving
+  // `filesystem:delete` on each filesystem.
+  const access = useMyAccess();
 
   const list = useEntityList({
     list: "ListFilesystems",
@@ -47,6 +51,13 @@ export function FilesystemsTable({ provider }: { provider?: string }) {
     () => (
       <DataTable
         {...table}
+        selectOptions={
+          table.selectOptions && {
+            ...table.selectOptions,
+            // The selection serves the batch delete.
+            canSelectRow: (row) => has(row.original, "filesystem:delete"),
+          }
+        }
         columns={[
           {
             header: ({ column }) => (
@@ -106,7 +117,11 @@ export function FilesystemsTable({ provider }: { provider?: string }) {
 
   return (
     <>
-      <ListToolbar list={list} create={isAdmin && <CreateFilesystem />} />
+      <ListToolbar
+        list={list}
+        create={holds(access, "filesystem:create") && <CreateFilesystem />}
+        canDelete={holds(access, "filesystem:delete")}
+      />
       {Table}
     </>
   );

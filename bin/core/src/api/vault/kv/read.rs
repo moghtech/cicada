@@ -11,6 +11,7 @@ use std::net::IpAddr;
 use axum::{http::StatusCode, response::Response};
 use cicada_client::entities::{
   Iso8601Timestamp,
+  capability::Capability,
   environment::EnvironmentRecord,
   log::{LogOperation, LogTargetKind},
   secret::SecretId,
@@ -34,7 +35,7 @@ use crate::{
     decrypt_checkpoint, decrypt_secret, into_plain,
     strict_secret_value,
   },
-  permission::{SecretAccess, hide_archived},
+  permission::{Access, hide_archived},
 };
 
 use super::{
@@ -82,7 +83,7 @@ enum SecretRead {
 /// else gets the 404 of a missing secret.
 pub(super) async fn read_secret(
   client: Client,
-  access: &SecretAccess,
+  access: &Access,
   ip: IpAddr,
   environment: &EnvironmentRecord,
   name: String,
@@ -189,12 +190,14 @@ fn missing() -> mogh_error::Error {
 /// (see [query::secret::find_secret_any_in_chain]).
 async fn resolve_read(
   client: &Client,
-  access: &SecretAccess,
+  access: &Access,
   environment: &EnvironmentRecord,
   name: &str,
   version: Option<i64>,
 ) -> (Option<SecretId>, mogh_error::Result<SecretRead>) {
-  if let Err(e) = permit(access, &environment.id, false) {
+  if let Err(e) =
+    permit(access, &environment.id, &[Capability::SecretRead])
+  {
     return (None, Err(e));
   }
   let secret = match find_effective(environment, name).await {
@@ -356,7 +359,7 @@ async fn read_version(
 /// only.
 pub(super) async fn read_environment(
   client: Client,
-  access: &SecretAccess,
+  access: &Access,
   ip: IpAddr,
   environment: &EnvironmentRecord,
 ) -> Result<Response, VaultError> {
@@ -392,13 +395,13 @@ pub(super) async fn read_environment(
 /// ([environment_state]), the same `GET metadata/<environment>`
 /// reports.
 async fn read_environment_map(
-  access: &SecretAccess,
+  access: &Access,
   environment: &EnvironmentRecord,
 ) -> mogh_error::Result<(
   serde_json::Map<String, Value>,
   EnvironmentState,
 )> {
-  permit(access, &environment.id, false)?;
+  permit(access, &environment.id, &[Capability::SecretRead])?;
   // The export's own resolution, strict like it (a stored secret
   // decrypts or fails the read, a mapping resolves or fails it): a
   // 200 with a secret silently omitted (an unreachable KMS or
@@ -430,10 +433,11 @@ async fn read_environment_map(
 /// nothing is decrypted or fetched for it, so it is not audited,
 /// like the metadata reads of secrets and the native fingerprint.
 pub(super) async fn read_environment_metadata(
-  access: &SecretAccess,
+  access: &Access,
   environment: &EnvironmentRecord,
 ) -> Result<Response, VaultError> {
-  permit(access, &environment.id, false).map_err(VaultError::from)?;
+  permit(access, &environment.id, &[Capability::SecretList])
+    .map_err(VaultError::from)?;
   let state = environment_state(environment).await?;
   if !state.populated {
     return Err(VaultError::not_found());
@@ -454,11 +458,12 @@ pub(super) async fn read_environment_metadata(
 /// the 404 of a missing secret (see [read_secret]).
 pub(super) async fn read_metadata(
   client: &Client,
-  access: &SecretAccess,
+  access: &Access,
   environment: &EnvironmentRecord,
   name: String,
 ) -> Result<Response, VaultError> {
-  permit(access, &environment.id, false).map_err(VaultError::from)?;
+  permit(access, &environment.id, &[Capability::SecretList])
+    .map_err(VaultError::from)?;
   let secret =
     match find_effective(environment, &name).await.map_err(kv_err)? {
       Some(Effective::Mapped(mapped)) => {

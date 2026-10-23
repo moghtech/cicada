@@ -168,8 +168,8 @@ pub async fn lock_rule_grant(
 /// What each rule of the issuer currently grants its user, from
 /// the auth server's [WorkloadAccess::of_issuer] (what it hands
 /// `sync_workload_users`), so Cicada's own syncs can't diverge from
-/// the library's: the rule's groups and admin flag while the rule
-/// and the whole issuer are enabled, else a disabled user granted
+/// the library's: the rule's groups while the rule and the whole
+/// issuer are enabled, else a disabled user granted
 /// nothing. A rule without a valid id is left out (its user is
 /// removed), and rules sharing an id get one disabled grant.
 pub fn rule_grants(issuer: &TrustedIssuer) -> Vec<WorkloadRuleGrant> {
@@ -181,8 +181,8 @@ pub fn rule_grants(issuer: &TrustedIssuer) -> Vec<WorkloadRuleGrant> {
 
 /// Brings the users of the issuer's rules in line with `grants`,
 /// in the caller's transaction: the users of rules not among them
-/// are deleted, the others get their rule's groups, admin flag and
-/// enabled state ([apply_workload_rules]). No user is created.
+/// are deleted, the others get their rule's groups and enabled
+/// state ([apply_workload_rules]). No user is created.
 /// Returns what changed.
 async fn sync_rule_users(
   tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -245,8 +245,8 @@ pub async fn sync_workload_users(
 /// to `jwt_ttl`) and not just their next exchange:
 ///
 /// - the users of rules it no longer has are deleted,
-/// - the users of the rules it keeps get the rule's groups, admin
-///   flag and enabled state as they are now: disabled (and granted
+/// - the users of the rules it keeps get the rule's groups and
+///   enabled state as they are now: disabled (and granted
 ///   nothing) while the rule or the issuer is disabled, the way to
 ///   stop a compromised workload.
 ///

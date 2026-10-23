@@ -548,7 +548,6 @@ async fn handle(
         (&Method::GET, "/user") => Json(serde_json::json!({
           "username": "mock-user",
           "admin": false,
-          "super_admin": false,
         }))
         .into_response(),
         (&Method::POST, "/read/GetEnvironmentSecrets") => {

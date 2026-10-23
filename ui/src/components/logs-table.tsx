@@ -26,7 +26,8 @@ import { Link, useSearchParams } from "react-router-dom";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import IdMultiSelector from "@/components/id-multi-selector";
 import { TablePagination } from "@/components/pagination";
-import { requestErrorBody, useRead, useUser } from "@/lib/hooks";
+import { requestErrorBody, useRead } from "@/lib/hooks";
+import { holds, useMyAccess } from "@/lib/access";
 import { useListPage } from "@/lib/list";
 import { ICONS } from "@/lib/icons";
 import {
@@ -172,7 +173,7 @@ const MULTI_SELECT_STYLES = { ...SCROLLING_PILLS, inputField: { width: 160 } };
  *   by name, since it has no id (a login provider or trusted issuer
  *   from the Core config, whose logins are recorded against it).
  * - `involving`: both, for a resource that acts and is acted on (a
- *   device: its own requests, next to the admin's changes to it and
+ *   device: its own requests, next to the changes made to it and
  *   the recovery key that recovered it). The selectors stay, to
  *   narrow within.
  * - `operation`: one operation class, eg. the logins.
@@ -541,8 +542,8 @@ export function LogsTable({
               ),
           },
           // A failure's message is in the row, cut to the column,
-          // whole on hover: it is what an admin comes to the trail
-          // for after the dashboard counted the error.
+          // whole on hover: it is what a log reader comes to the
+          // trail for after the dashboard counted the error.
           {
             id: "status",
             header: "Status",
@@ -723,12 +724,12 @@ export interface LogsSectionProps extends SectionProps {
 
 /**
  * The logs of one resource, as a section of its page. The listing
- * is admin only (`ListLogs`), so the section renders nothing for
- * other users rather than an erroring table.
+ * takes `log:read` (`ListLogs`), so the section renders nothing for
+ * the other clients rather than an erroring table.
  */
 export default function LogsSection({ lock, ...props }: LogsSectionProps) {
-  const isAdmin = useUser().data?.admin ?? false;
-  if (!isAdmin) return null;
+  const access = useMyAccess();
+  if (!holds(access, "log:read")) return null;
   const byActor = "actor" in lock;
   const byOperation = "operation" in lock;
   return (

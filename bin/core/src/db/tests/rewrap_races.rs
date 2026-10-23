@@ -91,9 +91,9 @@ fn conflict<T>(result: mogh_error::Result<T>, what: &str) {
 }
 
 pub(super) async fn rewrap_races_suite() {
-  let admin_client = user_client("rr-admin", true, Vec::new()).await;
-  let admin = write_args(admin_client.clone());
-  let super_admin = super_admin_client("rr-super").await;
+  let admin_user = user_client("rr-admin", true, Vec::new()).await;
+  let admin = write_args(admin_user.clone());
+  let super_admin = admin_client("rr-super").await;
   let key = seeded_memory_key("rr-key", 171).await;
   let other = seeded_memory_key("rr-other", 172).await;
 
@@ -119,7 +119,7 @@ pub(super) async fn rewrap_races_suite() {
   let holder =
     envelope_write_in_flight("nodes", file_uuid, &key.id, v2).await;
   let task = {
-    let args = write_args(admin_client.clone());
+    let args = write_args(admin_user.clone());
     let rotate = RotateNodeEnvelopeKey {
       id: file.id.clone(),
       interpolated: false,
@@ -170,7 +170,7 @@ pub(super) async fn rewrap_races_suite() {
     envelope_write_in_flight("secrets", secret_uuid, &key.id, s2)
       .await;
   let task = {
-    let args = write_args(admin_client.clone());
+    let args = write_args(admin_user.clone());
     let rotate = RotateSecretEnvelopeKey {
       id: secret.id.clone(),
     };
@@ -235,7 +235,7 @@ pub(super) async fn rewrap_races_suite() {
     )
     .await;
     let task = {
-      let args = write_args(admin_client.clone());
+      let args = write_args(admin_user.clone());
       let id = checkpoint.id.clone();
       // Onto `from` again: the key the concurrent move leaves.
       let from = from.clone();
@@ -337,7 +337,7 @@ pub(super) async fn rewrap_races_suite() {
   .unwrap();
   let provider_uuid = id_uuid(&provider.id).unwrap();
   // A plain admin's inline credential (entered for the endpoint it
-  // saw) commits while a super admin's move onto new files waits:
+  // saw) commits while an admin's move onto new files waits:
   // its early read saw no inline credential to clear.
   let mut holder = pool().begin().await.unwrap();
   let inline = encrypted_data("rr-kp-inline");
@@ -403,7 +403,7 @@ pub(super) async fn rewrap_races_suite() {
   );
 
   // ==== provider credential moves ====
-  provider_credential_moves(&admin_client, &key.id, &other.id).await;
+  provider_credential_moves(&admin_user, &key.id, &other.id).await;
 
   // ==== CLEANUP ====
   for _ in 0..2 {
@@ -424,7 +424,7 @@ pub(super) async fn rewrap_races_suite() {
 /// and the target key is checked active in the database (400), not
 /// by the process key map, which still serves an archived key.
 async fn provider_credential_moves(
-  admin_client: &crate::auth::middleware::Client,
+  admin_user: &crate::auth::middleware::Client,
   key: &EncryptionKeyId,
   other: &EncryptionKeyId,
 ) {
@@ -435,7 +435,7 @@ async fn provider_credential_moves(
 
   use crate::db::query::{provider as fp, provider as sp};
 
-  let admin = write_args(admin_client.clone());
+  let admin = write_args(admin_user.clone());
   let third = seeded_memory_key("rr-third", 173).await;
   let provider_uuid = new_id();
   let provider_id = ProviderId::from_u128(provider_uuid.as_u128());
@@ -539,7 +539,7 @@ async fn provider_credential_moves(
   .await
   .unwrap();
   let task = {
-    let args = write_args(admin_client.clone());
+    let args = write_args(admin_user.clone());
     let request = UpdateProviderEncryptionKey {
       id: provider.id.clone(),
       encryption_key: other.clone(),

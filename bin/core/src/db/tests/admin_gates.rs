@@ -26,14 +26,17 @@ use crate::{
 
 /// What a write request checks before it touches any row.
 enum Gate {
-  /// `admin_only()` first thing (CreateDevice: `not_device()` +
-  /// `only_admin_users()`, which let onboarding keys through as
-  /// well): a user without admin and a device get 403 before any
-  /// lookup. Carries a request whose ids do not exist, and whose
-  /// create bodies name `gatecheck-*` rows.
+  /// `client.require(capability)` first thing, for a control-plane
+  /// capability (CreateDevice: `not_device()` first, and the
+  /// requirement on users alone, which lets onboarding keys through
+  /// as well): a user whose policies grant data-plane capabilities
+  /// alone and a device get 403 before any lookup. Carries a request
+  /// whose ids do not exist, and whose create bodies name
+  /// `gatecheck-*` rows.
+  ControlPlane(WriteRequest),
+  /// `admin_only()` first thing: a manager (every capability, on
+  /// every scope) gets 403 too.
   Admin(WriteRequest),
-  /// `super_admin_only()` first thing: a plain admin gets 403 too.
-  SuperAdmin(WriteRequest),
   /// Gated by the caller's scope (filesystem / secret permission),
   /// its own session (device keys, api tokens, recovery), its
   /// ownership (api keys) or, for UpdateFilesystem, conditionally
@@ -44,11 +47,10 @@ enum Gate {
 }
 
 /// The gate of every write request, as an exhaustive match: a new
-/// request fails to compile here until it is classified, and an
-/// admin-only one must bring a request for [admin_gate_suite] to
-/// send.
+/// request fails to compile here until it is classified, and a
+/// gated one must bring a request for [admin_gate_suite] to send.
 fn gate(method: WriteRequestMethod) -> Gate {
-  use Gate::{Admin, Other, SuperAdmin};
+  use Gate::{Admin, ControlPlane, Other};
   use WriteRequest as R;
   use WriteRequestMethod as M;
 
@@ -63,6 +65,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
   let login_provider = || LoginProviderId::from_u128(1);
   let onboarding_key = || OnboardingKeyId::from_u128(1);
   let policy = || PolicyId::from_u128(1);
+  let role = || cicada_client::entities::role::RoleId::from_u128(1);
   let recovery_key = || RecoveryKeyId::from_u128(1);
   let mapping = || SecretMappingId::from_u128(1);
   let secret_provider = || ProviderId::from_u128(1);
@@ -71,37 +74,37 @@ fn gate(method: WriteRequestMethod) -> Gate {
 
   match method {
     // ==== USER ====
-    M::CreateUser => Admin(R::CreateUser(CreateUser {
+    M::CreateUser => ControlPlane(R::CreateUser(CreateUser {
       username: name("user"),
       password: None,
       avatar: None,
       enabled: true,
       groups: Some(vec![name("group")]),
       admin: Some(true),
-      super_admin: None,
       cidr_whitelist: None,
     })),
-    M::UpdateUser => Admin(R::UpdateUser(UpdateUser {
+    M::UpdateUser => ControlPlane(R::UpdateUser(UpdateUser {
       id: user(),
       username: Some(name("renamed-user")),
       enabled: None,
       groups: None,
       admin: Some(true),
-      super_admin: None,
       cidr_whitelist: None,
     })),
-    M::DeleteUser => Admin(R::DeleteUser(DeleteUser { id: user() })),
+    M::DeleteUser => {
+      ControlPlane(R::DeleteUser(DeleteUser { id: user() }))
+    }
     // A user's own sessions are theirs to end: covered by
     // end_user_sessions_suite.
     M::EndUserSessions => Other,
     M::BatchDeleteUsers => {
-      Admin(R::BatchDeleteUsers(BatchDeleteUsers {
+      ControlPlane(R::BatchDeleteUsers(BatchDeleteUsers {
         ids: vec![user()],
       }))
     }
 
     // ==== DEVICE ====
-    M::CreateDevice => Admin(R::CreateDevice(CreateDevice {
+    M::CreateDevice => ControlPlane(R::CreateDevice(CreateDevice {
       name: name("device"),
       public_keys: vec![test_public_key(&name("device-pk"))],
       enabled: true,
@@ -110,7 +113,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       key_max_age_secs: 0,
       delete_after_disconnect_secs: 0,
     })),
-    M::UpdateDevice => Admin(R::UpdateDevice(UpdateDevice {
+    M::UpdateDevice => ControlPlane(R::UpdateDevice(UpdateDevice {
       id: device(),
       name: Some(name("renamed-device")),
       public_keys: None,
@@ -121,15 +124,15 @@ fn gate(method: WriteRequestMethod) -> Gate {
       delete_after_disconnect_secs: None,
     })),
     M::DeleteDevice => {
-      Admin(R::DeleteDevice(DeleteDevice { id: device() }))
+      ControlPlane(R::DeleteDevice(DeleteDevice { id: device() }))
     }
     M::BatchDeleteDevices => {
-      Admin(R::BatchDeleteDevices(BatchDeleteDevices {
+      ControlPlane(R::BatchDeleteDevices(BatchDeleteDevices {
         ids: vec![device()],
       }))
     }
     M::SendDeviceCommand => {
-      Admin(R::SendDeviceCommand(SendDeviceCommand {
+      ControlPlane(R::SendDeviceCommand(SendDeviceCommand {
         device: device(),
         command: DeviceCommand::RotateKey {},
       }))
@@ -139,7 +142,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
 
     // ==== ONBOARDING KEY ====
     M::CreateOnboardingKey => {
-      Admin(R::CreateOnboardingKey(CreateOnboardingKey {
+      ControlPlane(R::CreateOnboardingKey(CreateOnboardingKey {
         name: name("onboarding-key"),
         private_key: None,
         enabled: true,
@@ -153,7 +156,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::UpdateOnboardingKey => {
-      Admin(R::UpdateOnboardingKey(UpdateOnboardingKey {
+      ControlPlane(R::UpdateOnboardingKey(UpdateOnboardingKey {
         id: onboarding_key(),
         name: Some(name("renamed-onboarding-key")),
         public_key: None,
@@ -167,53 +170,68 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::DeleteOnboardingKey => {
-      Admin(R::DeleteOnboardingKey(DeleteOnboardingKey {
+      ControlPlane(R::DeleteOnboardingKey(DeleteOnboardingKey {
         id: onboarding_key(),
       }))
     }
-    M::BatchDeleteOnboardingKeys => {
-      Admin(R::BatchDeleteOnboardingKeys(BatchDeleteOnboardingKeys {
+    M::BatchDeleteOnboardingKeys => ControlPlane(
+      R::BatchDeleteOnboardingKeys(BatchDeleteOnboardingKeys {
         ids: vec![onboarding_key()],
-      }))
-    }
+      }),
+    ),
 
     // ==== RECOVERY KEY ====
     M::CreateRecoveryKey => {
-      Admin(R::CreateRecoveryKey(CreateRecoveryKey {
+      ControlPlane(R::CreateRecoveryKey(CreateRecoveryKey {
         device: device(),
         expires: 0,
       }))
     }
     M::DeleteRecoveryKey => {
-      Admin(R::DeleteRecoveryKey(DeleteRecoveryKey {
+      ControlPlane(R::DeleteRecoveryKey(DeleteRecoveryKey {
         id: recovery_key(),
       }))
     }
-    M::BatchDeleteRecoveryKeys => {
-      Admin(R::BatchDeleteRecoveryKeys(BatchDeleteRecoveryKeys {
+    M::BatchDeleteRecoveryKeys => ControlPlane(
+      R::BatchDeleteRecoveryKeys(BatchDeleteRecoveryKeys {
         ids: vec![recovery_key()],
-      }))
-    }
+      }),
+    ),
     // The recovery key's own session.
     M::RecoverDevice => Other,
 
     // ==== FILESYSTEM ====
     M::CreateFilesystem => {
-      Admin(R::CreateFilesystem(filesystem_body(&name("fs"))))
+      ControlPlane(R::CreateFilesystem(filesystem_body(&name("fs"))))
     }
     M::RefreshFilesystem => {
-      Admin(R::RefreshFilesystem(RefreshFilesystem {
+      ControlPlane(R::RefreshFilesystem(RefreshFilesystem {
         id: filesystem(),
       }))
     }
-    // Conditional (source / key changes take an admin), see
-    // [filesystem_update_gate_suite].
+    // Conditional (a part's capability: settings, the source, the
+    // name, the key), see [filesystem_update_gate_suite].
     M::UpdateFilesystem => Other,
-    // Filesystem write permission.
-    M::DeleteFilesystem
-    | M::BatchDeleteFilesystems
-    | M::RestoreFilesystem
-    | M::BatchRestoreFilesystems => Other,
+    M::DeleteFilesystem => {
+      ControlPlane(R::DeleteFilesystem(DeleteFilesystem {
+        id: filesystem(),
+      }))
+    }
+    M::BatchDeleteFilesystems => ControlPlane(
+      R::BatchDeleteFilesystems(BatchDeleteFilesystems {
+        ids: vec![filesystem()],
+      }),
+    ),
+    M::RestoreFilesystem => {
+      ControlPlane(R::RestoreFilesystem(RestoreFilesystem {
+        id: filesystem(),
+      }))
+    }
+    M::BatchRestoreFilesystems => ControlPlane(
+      R::BatchRestoreFilesystems(BatchRestoreFilesystems {
+        ids: vec![filesystem()],
+      }),
+    ),
 
     // ==== NODE ==== (filesystem permission)
     M::CreateNode
@@ -231,14 +249,14 @@ fn gate(method: WriteRequestMethod) -> Gate {
 
     // ==== CHECKPOINT ====
     M::UpdateCheckpoint => {
-      Admin(R::UpdateCheckpoint(UpdateCheckpoint {
+      ControlPlane(R::UpdateCheckpoint(UpdateCheckpoint {
         id: checkpoint(),
         name: Some(name("checkpoint")),
         description: None,
       }))
     }
     M::UpdateCheckpointEncryptionKey => {
-      Admin(R::UpdateCheckpointEncryptionKey(
+      ControlPlane(R::UpdateCheckpointEncryptionKey(
         UpdateCheckpointEncryptionKey {
           id: checkpoint(),
           encryption_key: key(),
@@ -246,24 +264,24 @@ fn gate(method: WriteRequestMethod) -> Gate {
       ))
     }
     M::RotateCheckpointEnvelopeKey => {
-      Admin(R::RotateCheckpointEnvelopeKey(
+      ControlPlane(R::RotateCheckpointEnvelopeKey(
         RotateCheckpointEnvelopeKey { id: checkpoint() },
       ))
     }
     M::DeleteCheckpoint => {
-      Admin(R::DeleteCheckpoint(DeleteCheckpoint {
+      ControlPlane(R::DeleteCheckpoint(DeleteCheckpoint {
         id: checkpoint(),
       }))
     }
-    M::BatchDeleteCheckpoints => {
-      Admin(R::BatchDeleteCheckpoints(BatchDeleteCheckpoints {
+    M::BatchDeleteCheckpoints => ControlPlane(
+      R::BatchDeleteCheckpoints(BatchDeleteCheckpoints {
         ids: vec![checkpoint()],
-      }))
-    }
+      }),
+    ),
 
     // ==== ENVIRONMENT ====
     M::CreateEnvironment => {
-      Admin(R::CreateEnvironment(CreateEnvironment {
+      ControlPlane(R::CreateEnvironment(CreateEnvironment {
         name: name("env"),
         parent: None,
         description: String::new(),
@@ -271,7 +289,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::UpdateEnvironment => {
-      Admin(R::UpdateEnvironment(UpdateEnvironment {
+      ControlPlane(R::UpdateEnvironment(UpdateEnvironment {
         id: environment(),
         name: Some(name("renamed-env")),
         parent: None,
@@ -280,25 +298,25 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::DeleteEnvironment => {
-      Admin(R::DeleteEnvironment(DeleteEnvironment {
+      ControlPlane(R::DeleteEnvironment(DeleteEnvironment {
         id: environment(),
       }))
     }
-    M::BatchDeleteEnvironments => {
-      Admin(R::BatchDeleteEnvironments(BatchDeleteEnvironments {
+    M::BatchDeleteEnvironments => ControlPlane(
+      R::BatchDeleteEnvironments(BatchDeleteEnvironments {
         ids: vec![environment()],
-      }))
-    }
+      }),
+    ),
     M::RestoreEnvironment => {
-      Admin(R::RestoreEnvironment(RestoreEnvironment {
+      ControlPlane(R::RestoreEnvironment(RestoreEnvironment {
         id: environment(),
       }))
     }
-    M::BatchRestoreEnvironments => {
-      Admin(R::BatchRestoreEnvironments(BatchRestoreEnvironments {
+    M::BatchRestoreEnvironments => ControlPlane(
+      R::BatchRestoreEnvironments(BatchRestoreEnvironments {
         ids: vec![environment()],
-      }))
-    }
+      }),
+    ),
 
     // ==== SECRET ==== (environment secret permission)
     M::CreateSecret
@@ -312,97 +330,109 @@ fn gate(method: WriteRequestMethod) -> Gate {
     | M::BatchRestoreSecrets => Other,
 
     // ==== PROVIDER ====
-    M::CreateProvider => Admin(R::CreateProvider(CreateProvider {
-      kms_id: None,
-      auth_endpoint: None,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      certificate: None,
-      certificate_key: None,
-      certificate_path: None,
-      certificate_key_path: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      cache_ttl_secs: None,
-      credential_id: None,
-      name: name("fp"),
-      kind: ProviderKind::Git,
-      endpoint: String::from("https://git.gatecheck.invalid"),
-      poll_interval_secs: None,
-      credential: None,
-      encryption_key: None,
-      token_path: None,
-      jwt_path: None,
-    })),
-    M::UpdateProvider => Admin(R::UpdateProvider(UpdateProvider {
-      auth_endpoint: None,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      certificate: None,
-      certificate_key: None,
-      certificate_path: None,
-      certificate_key_path: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      cache_ttl_secs: None,
-      credential_id: None,
-      id: fs_provider(),
-      name: Some(name("renamed-fp")),
-      endpoint: None,
-      poll_interval_secs: None,
-      credential: None,
-      encryption_key: None,
-      token_path: None,
-      clear_credential: None,
-      jwt_path: None,
-    })),
-    M::UpdateProviderEncryptionKey => Admin(
+    M::CreateProvider => {
+      ControlPlane(R::CreateProvider(CreateProvider {
+        kms_id: None,
+        auth_endpoint: None,
+        namespace: None,
+        kv_mount: None,
+        auth_mount: None,
+        role: None,
+        certificate: None,
+        certificate_key: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        cache_ttl_secs: None,
+        credential_id: None,
+        name: name("fp"),
+        kind: ProviderKind::Git,
+        endpoint: String::from("https://git.gatecheck.invalid"),
+        poll_interval_secs: None,
+        credential: None,
+        encryption_key: None,
+        token_path: None,
+        jwt_path: None,
+      }))
+    }
+    M::UpdateProvider => {
+      ControlPlane(R::UpdateProvider(UpdateProvider {
+        auth_endpoint: None,
+        namespace: None,
+        kv_mount: None,
+        auth_mount: None,
+        role: None,
+        certificate: None,
+        certificate_key: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        cache_ttl_secs: None,
+        credential_id: None,
+        id: fs_provider(),
+        name: Some(name("renamed-fp")),
+        endpoint: None,
+        poll_interval_secs: None,
+        credential: None,
+        encryption_key: None,
+        token_path: None,
+        clear_credential: None,
+        jwt_path: None,
+      }))
+    }
+    M::UpdateProviderEncryptionKey => ControlPlane(
       R::UpdateProviderEncryptionKey(UpdateProviderEncryptionKey {
         id: fs_provider(),
         encryption_key: key(),
       }),
     ),
     M::RotateProviderEnvelopeKey => {
-      Admin(R::RotateProviderEnvelopeKey(RotateProviderEnvelopeKey {
+      ControlPlane(R::RotateProviderEnvelopeKey(
+        RotateProviderEnvelopeKey { id: fs_provider() },
+      ))
+    }
+    M::RefreshProvider => {
+      ControlPlane(R::RefreshProvider(RefreshProvider {
         id: fs_provider(),
       }))
     }
-    M::RefreshProvider => {
-      Admin(R::RefreshProvider(RefreshProvider { id: fs_provider() }))
+    M::TestRepository => {
+      ControlPlane(R::TestRepository(TestRepository {
+        provider: fs_provider(),
+        repo: String::from("org/repo"),
+      }))
     }
-    M::TestRepository => Admin(R::TestRepository(TestRepository {
-      provider: fs_provider(),
-      repo: String::from("org/repo"),
+    M::TestProvider => ControlPlane(R::TestProvider(TestProvider {
+      id: fs_provider(),
     })),
-    M::TestProvider => {
-      Admin(R::TestProvider(TestProvider { id: fs_provider() }))
-    }
     M::DeleteProvider => {
-      Admin(R::DeleteProvider(DeleteProvider { id: fs_provider() }))
+      ControlPlane(R::DeleteProvider(DeleteProvider {
+        id: fs_provider(),
+      }))
     }
     M::BatchDeleteProviders => {
-      Admin(R::BatchDeleteProviders(BatchDeleteProviders {
+      ControlPlane(R::BatchDeleteProviders(BatchDeleteProviders {
         ids: vec![fs_provider()],
       }))
     }
     M::RestoreProvider => {
-      Admin(R::RestoreProvider(RestoreProvider { id: fs_provider() }))
+      ControlPlane(R::RestoreProvider(RestoreProvider {
+        id: fs_provider(),
+      }))
     }
     M::BatchRestoreProviders => {
-      Admin(R::BatchRestoreProviders(BatchRestoreProviders {
+      ControlPlane(R::BatchRestoreProviders(BatchRestoreProviders {
         ids: vec![fs_provider()],
       }))
     }
 
     // ==== SECRET MAPPING ====
     M::CreateSecretMapping => {
-      Admin(R::CreateSecretMapping(CreateSecretMapping {
+      ControlPlane(R::CreateSecretMapping(CreateSecretMapping {
         name: name("mapping"),
         environment: environment(),
         provider: secret_provider(),
@@ -413,7 +443,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::UpdateSecretMapping => {
-      Admin(R::UpdateSecretMapping(UpdateSecretMapping {
+      ControlPlane(R::UpdateSecretMapping(UpdateSecretMapping {
         id: mapping(),
         name: None,
         environment: None,
@@ -425,22 +455,24 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::TestSecretMapping => {
-      Admin(R::TestSecretMapping(TestSecretMapping { id: mapping() }))
-    }
-    M::DeleteSecretMapping => {
-      Admin(R::DeleteSecretMapping(DeleteSecretMapping {
+      ControlPlane(R::TestSecretMapping(TestSecretMapping {
         id: mapping(),
       }))
     }
-    M::BatchDeleteSecretMappings => {
-      Admin(R::BatchDeleteSecretMappings(BatchDeleteSecretMappings {
-        ids: vec![mapping()],
+    M::DeleteSecretMapping => {
+      ControlPlane(R::DeleteSecretMapping(DeleteSecretMapping {
+        id: mapping(),
       }))
     }
+    M::BatchDeleteSecretMappings => ControlPlane(
+      R::BatchDeleteSecretMappings(BatchDeleteSecretMappings {
+        ids: vec![mapping()],
+      }),
+    ),
 
     // ==== LOGIN PROVIDER ====
     M::RotateLoginProviderEnvelopeKey => {
-      SuperAdmin(R::RotateLoginProviderEnvelopeKey(
+      Admin(R::RotateLoginProviderEnvelopeKey(
         RotateLoginProviderEnvelopeKey {
           id: login_provider(),
         },
@@ -449,7 +481,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
 
     // ==== ENCRYPTION KEY ====
     M::CreateEncryptionKey => {
-      Admin(R::CreateEncryptionKey(CreateEncryptionKey {
+      ControlPlane(R::CreateEncryptionKey(CreateEncryptionKey {
         kms: false,
         name: name("key"),
         kind: EncryptionKeyKind::Memory,
@@ -463,7 +495,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::UpdateEncryptionKey => {
-      Admin(R::UpdateEncryptionKey(UpdateEncryptionKey {
+      ControlPlane(R::UpdateEncryptionKey(UpdateEncryptionKey {
         kms: None,
         id: key(),
         name: Some(name("renamed-key")),
@@ -474,77 +506,105 @@ fn gate(method: WriteRequestMethod) -> Gate {
         cipher: None,
       }))
     }
-    M::InitializeEncryptionKey => {
-      Admin(R::InitializeEncryptionKey(InitializeEncryptionKey {
+    M::InitializeEncryptionKey => ControlPlane(
+      R::InitializeEncryptionKey(InitializeEncryptionKey {
         id: key(),
         key: String::from("gatecheck-not-a-key"),
-      }))
-    }
+      }),
+    ),
     M::UninitializeEncryptionKey => {
-      Admin(R::UninitializeEncryptionKey(UninitializeEncryptionKey {
-        id: key(),
-      }))
+      ControlPlane(R::UninitializeEncryptionKey(
+        UninitializeEncryptionKey { id: key() },
+      ))
     }
     M::RotateEncryptionKey => {
-      Admin(R::RotateEncryptionKey(RotateEncryptionKey {
+      ControlPlane(R::RotateEncryptionKey(RotateEncryptionKey {
         from: key(),
         to: EncryptionKeyId::from_u128(2),
       }))
     }
     M::DeleteEncryptionKey => {
-      Admin(R::DeleteEncryptionKey(DeleteEncryptionKey { id: key() }))
-    }
-    M::BatchDeleteEncryptionKeys => {
-      Admin(R::BatchDeleteEncryptionKeys(BatchDeleteEncryptionKeys {
-        ids: vec![key()],
+      ControlPlane(R::DeleteEncryptionKey(DeleteEncryptionKey {
+        id: key(),
       }))
     }
+    M::BatchDeleteEncryptionKeys => {
+      ControlPlane(R::BatchDeleteEncryptionKeys(
+        BatchDeleteEncryptionKeys { ids: vec![key()] },
+      ))
+    }
     M::RestoreEncryptionKey => {
-      Admin(R::RestoreEncryptionKey(RestoreEncryptionKey {
+      ControlPlane(R::RestoreEncryptionKey(RestoreEncryptionKey {
         id: key(),
       }))
     }
     M::BatchRestoreEncryptionKeys => {
-      Admin(R::BatchRestoreEncryptionKeys(
+      ControlPlane(R::BatchRestoreEncryptionKeys(
         BatchRestoreEncryptionKeys { ids: vec![key()] },
       ))
     }
 
     // ==== POLICY ====
     // The worst case: a policy granting its own group everything.
-    M::CreatePolicy => Admin(R::CreatePolicy(CreatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: false,
+    M::CreatePolicy => ControlPlane(R::CreatePolicy(CreatePolicy {
       name: name("policy"),
       enabled: true,
       groups: Some(vec![name("group")]),
-      filesystems: None,
-      all_filesystems: true,
-      environments: None,
-      all_environments: true,
-      filesystem_write: true,
-      secret_write: true,
+      roles: Some(vec![String::from("writer")]),
+      capabilities: Some(vec![
+        Capability::SecretPurge,
+        Capability::FilePurge,
+        Capability::EncryptionKeyWrap,
+      ]),
+      environments: scope_all(),
+      filesystems: scope_all(),
+      encryption_keys: scope_all(),
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })),
-    M::UpdatePolicy => Admin(R::UpdatePolicy(UpdatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: None,
+    M::UpdatePolicy => ControlPlane(R::UpdatePolicy(UpdatePolicy {
       id: policy(),
       name: None,
       enabled: Some(true),
       groups: Some(vec![name("group")]),
-      filesystems: None,
-      all_filesystems: Some(true),
-      environments: None,
-      all_environments: Some(true),
-      filesystem_write: Some(true),
-      secret_write: Some(true),
+      roles: Some(vec![String::from("writer")]),
+      capabilities: None,
+      environments: scope_all(),
+      filesystems: scope_all(),
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })),
     M::DeletePolicy => {
-      Admin(R::DeletePolicy(DeletePolicy { id: policy() }))
+      ControlPlane(R::DeletePolicy(DeletePolicy { id: policy() }))
     }
     M::BatchDeletePolicies => {
-      Admin(R::BatchDeletePolicies(BatchDeletePolicies {
+      ControlPlane(R::BatchDeletePolicies(BatchDeletePolicies {
         ids: vec![policy()],
+      }))
+    }
+
+    // ==== ROLE ====
+    M::CreateRole => ControlPlane(R::CreateRole(CreateRole {
+      name: name("role"),
+      description: String::new(),
+      capabilities: Vec::new(),
+    })),
+    M::UpdateRole => ControlPlane(R::UpdateRole(UpdateRole {
+      id: role(),
+      name: None,
+      description: Some(name("role")),
+      capabilities: None,
+    })),
+    M::ResetRole => {
+      ControlPlane(R::ResetRole(ResetRole { id: role() }))
+    }
+    M::DeleteRole => {
+      ControlPlane(R::DeleteRole(DeleteRole { id: role() }))
+    }
+    M::BatchDeleteRoles => {
+      ControlPlane(R::BatchDeleteRoles(BatchDeleteRoles {
+        ids: vec![role()],
       }))
     }
 
@@ -557,28 +617,39 @@ fn gate(method: WriteRequestMethod) -> Gate {
   }
 }
 
-/// Every admin-only write, walked from [WriteRequestMethod] and
-/// classified by [gate]: refused (403) for a user without admin
-/// and for a device — even when a policy grants their group every
-/// filesystem and environment with write — and, for the super
-/// admin ones, for a plain admin. The refusal comes before any
-/// lookup (none of the ids exist, a 404 would be an existence
-/// oracle), and none of the create bodies left a row behind.
+/// Every gated write, walked from [WriteRequestMethod] and
+/// classified by [gate]: refused (403) for a user without the
+/// capability and for a device — even when a policy grants their
+/// group every filesystem and environment with write — and, for the
+/// root ones, for a manager. The refusal comes before any lookup
+/// (none of the ids exist, a 404 would be an existence oracle), and
+/// none of the create bodies left a row behind.
 pub(super) async fn admin_gate_suite() {
   // Scope must not stand in for admin: the refused clients hold a
   // policy granting everything, with write.
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("admin-gate-all-policy"),
     enabled: true,
     groups: Some(vec![String::from("admin-gate-group")]),
-    filesystems: None,
-    all_filesystems: true,
-    environments: None,
-    all_environments: true,
-    filesystem_write: true,
-    secret_write: true,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::SecretCreate,
+      Capability::SecretUpdate,
+      Capability::SecretDelete,
+      Capability::SecretRestore,
+      Capability::FileRead,
+      Capability::FileCreate,
+      Capability::FileUpdate,
+      Capability::FileMove,
+      Capability::FileDelete,
+      Capability::FileRestore,
+    ]),
+    environments: scope_all(),
+    filesystems: scope_all(),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -588,7 +659,7 @@ pub(super) async fn admin_gate_suite() {
     vec![String::from("admin-gate-group")],
   )
   .await;
-  let admin = user_client("admin-gate-admin", true, Vec::new()).await;
+  let manager = manager_client("admin-gate-manager").await;
   let device = Client::Device(
     query::device::create_device(CreateDevice {
       name: String::from("admin-gate-device"),
@@ -619,27 +690,27 @@ pub(super) async fn admin_gate_suite() {
     }
   };
 
-  let (mut admin_gated, mut super_admin_gated) = (0, 0);
+  let (mut control_plane_gated, mut root_gated) = (0, 0);
   for method in WriteRequestMethod::iter() {
     match gate(method) {
-      Gate::Admin(request) => {
-        admin_gated += 1;
+      Gate::ControlPlane(request) => {
+        control_plane_gated += 1;
         refuse(&request, "user", &user).await;
         refuse(&request, "device", &device).await;
       }
-      Gate::SuperAdmin(request) => {
-        super_admin_gated += 1;
+      Gate::Admin(request) => {
+        root_gated += 1;
         refuse(&request, "user", &user).await;
         refuse(&request, "device", &device).await;
-        refuse(&request, "plain admin", &admin).await;
+        refuse(&request, "manager", &manager).await;
       }
       Gate::Other => {}
     }
   }
-  // The walk covered the whole admin surface (update the counts
+  // The walk covered the whole gated surface (update the counts
   // along with [gate]).
-  assert_eq!(admin_gated, 58);
-  assert_eq!(super_admin_gated, 1);
+  assert_eq!(control_plane_gated, 67);
+  assert_eq!(root_gated, 1);
 
   // Nothing any create body names came into being.
   let found = query::search::search(
@@ -663,16 +734,16 @@ pub(super) async fn admin_gate_suite() {
   query::policy::delete_policy(policy.id).await.unwrap();
 }
 
-/// The app key's conditional super admin gates: choosing it (create
+/// The app key's conditional root gates: choosing it (create
 /// or update with `app: true`, a re-run on the holder included),
 /// unsetting it on the holder, rotating off it or off a key holding
 /// a login provider's client secret, uninitializing it, and
-/// archiving it. A plain admin still sets the default, sends
+/// archiving it. A manager still sets the default, sends
 /// `app: false` to a non-holder (a no-op), and rotates and
 /// uninitializes unrelated keys.
 pub(super) async fn app_key_gate_suite() {
-  let admin = user_client("app-gate-admin", true, Vec::new()).await;
-  let super_admin = super_admin_client("app-gate-super").await;
+  let manager = manager_client("app-gate-manager").await;
+  let admin = admin_client("app-gate-admin").await;
   let previous_default =
     query::encryption_key::default_encryption_key()
       .await
@@ -682,7 +753,7 @@ pub(super) async fn app_key_gate_suite() {
   let k3 = seeded_memory_key("app-gate-k3", 103).await;
   fn forbidden<T>(result: mogh_error::Result<T>, what: &str) {
     match result {
-      Ok(_) => panic!("{what} must refuse a plain admin"),
+      Ok(_) => panic!("{what} must refuse a manager"),
       Err(e) => assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}"),
     }
   }
@@ -707,7 +778,7 @@ pub(super) async fn app_key_gate_suite() {
     cipher: None,
   };
   forbidden(
-    create.clone().resolve(&write_args(admin.clone())).await,
+    create.clone().resolve(&write_args(manager.clone())).await,
     "CreateEncryptionKey app",
   );
   let exists: bool = sqlx::query_scalar(
@@ -718,49 +789,47 @@ pub(super) async fn app_key_gate_suite() {
   .await
   .unwrap();
   assert!(!exists, "nothing created");
-  let created = create
-    .resolve(&write_args(super_admin.clone()))
-    .await
-    .unwrap();
+  let created =
+    create.resolve(&write_args(admin.clone())).await.unwrap();
   assert!(created.app);
 
   // Choosing it, also as a re-run on the holder, and unsetting it.
   forbidden(
     set_app_key(&k1.id, true)
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await,
     "UpdateEncryptionKey app: true",
   );
   assert!(!is_app(k1.id.clone()).await);
   let chosen = set_app_key(&k1.id, true)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(chosen.app);
   assert!(!is_app(created.id.clone()).await);
   forbidden(
     set_app_key(&k1.id, true)
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await,
     "UpdateEncryptionKey app: true on the holder",
   );
   forbidden(
     set_app_key(&k1.id, false)
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await,
     "UpdateEncryptionKey app: false on the holder",
   );
   assert!(is_app(k1.id.clone()).await);
-  // `false` on another key changes nothing: any admin.
+  // `false` on another key changes nothing: a manager's too.
   let untouched = set_app_key(&k2.id, false)
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await
     .unwrap();
   assert!(!untouched.app);
   assert!(is_app(k1.id.clone()).await);
-  // The default flag stays an admin's, on the app key too.
+  // The default flag stays a manager's, on the app key too.
   let default = set_default_key(&k1.id, true)
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await
     .unwrap();
   assert!(default.default && default.app);
@@ -771,7 +840,7 @@ pub(super) async fn app_key_gate_suite() {
       from: k1.id.clone(),
       to: k2.id.clone(),
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "RotateEncryptionKey from the app key",
   );
@@ -813,7 +882,7 @@ pub(super) async fn app_key_gate_suite() {
       from: k3.id.clone(),
       to: k2.id.clone(),
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "RotateEncryptionKey from a key holding a client secret",
   );
@@ -822,7 +891,7 @@ pub(super) async fn app_key_gate_suite() {
     from: k2.id.clone(),
     to: k3.id.clone(),
   }
-  .resolve(&write_args(admin.clone()))
+  .resolve(&write_args(manager.clone()))
   .await
   .unwrap();
   crate::auth::login_provider::delete_provider(String::from(
@@ -832,30 +901,30 @@ pub(super) async fn app_key_gate_suite() {
   .unwrap();
 
   // Uninitializing the app key (its app secrets go with it, for
-  // everyone): a super admin's; other keys stay any admin's, and
+  // everyone): an admin's; other keys stay a manager's, and
   // an unknown id still answers `removed: false`.
   use cicada_client::api::write::UninitializeEncryptionKey;
   forbidden(
     UninitializeEncryptionKey { id: k1.id.clone() }
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await,
     "UninitializeEncryptionKey of the app key",
   );
   assert!(crate::encryption::encryption_keys().contains(&k1.id.0));
   let other = UninitializeEncryptionKey { id: k2.id.clone() }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await
     .unwrap();
   assert!(other.removed);
   let unknown = UninitializeEncryptionKey {
     id: EncryptionKeyId(String::from("not-a-key")),
   }
-  .resolve(&write_args(admin.clone()))
+  .resolve(&write_args(manager.clone()))
   .await
   .unwrap();
   assert!(!unknown.removed);
   let app = UninitializeEncryptionKey { id: k1.id.clone() }
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(app.removed);
@@ -864,7 +933,7 @@ pub(super) async fn app_key_gate_suite() {
   // Archiving the app key; archiving clears the flag.
   forbidden(
     DeleteEncryptionKey { id: k1.id.clone() }
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await,
     "DeleteEncryptionKey of the app key",
   );
@@ -872,7 +941,7 @@ pub(super) async fn app_key_gate_suite() {
     BatchDeleteEncryptionKeys {
       ids: vec![k2.id.clone(), k1.id.clone()],
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "BatchDeleteEncryptionKeys with the app key",
   );
@@ -892,13 +961,13 @@ pub(super) async fn app_key_gate_suite() {
   .await
   .unwrap();
   let archived = DeleteEncryptionKey { id: k1.id.clone() }
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(archived.archived.is_some() && !archived.app);
   // Unrelated keys archive as before.
   DeleteEncryptionKey { id: k2.id.clone() }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await
     .unwrap();
 
@@ -921,19 +990,19 @@ pub(super) async fn app_key_gate_suite() {
   assert!(!held);
 }
 
-/// The kms flag (the WrapKey / UnwrapKey service) is a super
-/// admin's both ways, like the app key, and a plain admin's
+/// The kms flag (the WrapKey / UnwrapKey service) is an
+/// admin's both ways, like the app key, and a manager's
 /// `false` on an unflagged key is dropped, not refused. Unlike
 /// default / app it is not a single-holder flag, and it survives
 /// the archive.
 pub(super) async fn kms_flag_gate_suite() {
-  let admin = user_client("kms-gate-admin", true, Vec::new()).await;
-  let super_admin = super_admin_client("kms-gate-super").await;
+  let manager = manager_client("kms-gate-manager").await;
+  let admin = admin_client("kms-gate-admin").await;
   let k1 = seeded_memory_key("kms-gate-k1", 111).await;
   let k2 = seeded_memory_key("kms-gate-k2", 112).await;
   fn forbidden<T>(result: mogh_error::Result<T>, what: &str) {
     match result {
-      Ok(_) => panic!("{what} must refuse a plain admin"),
+      Ok(_) => panic!("{what} must refuse a manager"),
       Err(e) => assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}"),
     }
   }
@@ -958,25 +1027,23 @@ pub(super) async fn kms_flag_gate_suite() {
     cipher: None,
   };
   forbidden(
-    create.clone().resolve(&write_args(admin.clone())).await,
+    create.clone().resolve(&write_args(manager.clone())).await,
     "CreateEncryptionKey kms",
   );
-  let created = create
-    .resolve(&write_args(super_admin.clone()))
-    .await
-    .unwrap();
+  let created =
+    create.resolve(&write_args(admin.clone())).await.unwrap();
   assert!(created.kms);
 
   // Flagging and unflagging.
   forbidden(
     set_kms_key(&k1.id, true)
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await,
     "UpdateEncryptionKey kms: true",
   );
   assert!(!is_kms(k1.id.clone()).await);
   let flagged = set_kms_key(&k1.id, true)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(flagged.kms);
@@ -984,14 +1051,14 @@ pub(super) async fn kms_flag_gate_suite() {
   assert!(is_kms(created.id.clone()).await);
   forbidden(
     set_kms_key(&k1.id, false)
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await,
     "UpdateEncryptionKey kms: false on a flagged key",
   );
   assert!(is_kms(k1.id.clone()).await);
-  // `false` on an unflagged key changes nothing: any admin.
+  // `false` on an unflagged key changes nothing: a manager's too.
   let untouched = set_kms_key(&k2.id, false)
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await
     .unwrap();
   assert!(!untouched.kms);
@@ -999,18 +1066,18 @@ pub(super) async fn kms_flag_gate_suite() {
 
   // Unloading, archiving and purging a flagged key cut off the
   // Cores wrapped under it (for good, once purged), like unsetting
-  // the flag: a super admin's, as for the app key. A refused batch
+  // the flag: an admin's, as for the app key. A refused batch
   // leaves every key in it untouched.
   forbidden(
     UninitializeEncryptionKey { id: k1.id.clone() }
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await,
     "UninitializeEncryptionKey of a kms key",
   );
   assert!(crate::encryption::encryption_keys().contains(&k1.id.0));
   forbidden(
     DeleteEncryptionKey { id: k1.id.clone() }
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await,
     "DeleteEncryptionKey archiving a kms key",
   );
@@ -1018,7 +1085,7 @@ pub(super) async fn kms_flag_gate_suite() {
     BatchDeleteEncryptionKeys {
       ids: vec![k2.id.clone(), k1.id.clone()],
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "BatchDeleteEncryptionKeys with a kms key",
   );
@@ -1034,13 +1101,13 @@ pub(super) async fn kms_flag_gate_suite() {
   // The flag survives the archive (unlike default / app) and the
   // restore.
   let archived_key = DeleteEncryptionKey { id: k1.id.clone() }
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(archived_key.archived.is_some() && archived_key.kms);
   forbidden(
     DeleteEncryptionKey { id: k1.id.clone() }
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await,
     "DeleteEncryptionKey purging an archived kms key",
   );
@@ -1048,13 +1115,13 @@ pub(super) async fn kms_flag_gate_suite() {
     BatchDeleteEncryptionKeys {
       ids: vec![k1.id.clone()],
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "BatchDeleteEncryptionKeys purging an archived kms key",
   );
   assert!(archived(k1.id.clone()).await);
   let restored = RestoreEncryptionKey { id: k1.id.clone() }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await
     .unwrap();
   assert!(restored.archived.is_none() && restored.kms);
@@ -1064,20 +1131,20 @@ pub(super) async fn kms_flag_gate_suite() {
     Default::default(),
   );
   let unloaded = UninitializeEncryptionKey { id: k1.id.clone() }
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(unloaded.removed);
-  // A super admin takes the flag off; then any admin archives and
+  // An admin takes the flag off; then a manager archives and
   // purges the key again.
   let unset = set_kms_key(&k1.id, false)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(!unset.kms);
   for _ in 0..2 {
     DeleteEncryptionKey { id: k1.id.clone() }
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await
       .unwrap();
   }
@@ -1086,12 +1153,12 @@ pub(super) async fn kms_flag_gate_suite() {
       .await
       .is_err()
   );
-  // A super admin purges a flagged key.
+  // An admin purges a flagged key.
   for _ in 0..2 {
     DeleteEncryptionKey {
       id: created.id.clone(),
     }
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   }
@@ -1099,12 +1166,13 @@ pub(super) async fn kms_flag_gate_suite() {
   purge_key(&k2.id).await;
 }
 
-/// UpdateFilesystem's conditional admin gate: filesystem write
-/// permission covers the settings, but a source change
-/// (provider / repo / git_ref / subpath / clear_source) or a key
-/// change takes an admin — they control repository access and
-/// re-key every node. Combining clear_source with source fields is
-/// refused (400) before the gate.
+/// UpdateFilesystem's gates: the settings take `filesystem:update`,
+/// a source change (provider / repo / git_ref / subpath /
+/// clear_source) `filesystem:source` and a key change
+/// `encryption_key:attach`, which policies grant none of (the
+/// control plane), however many file capabilities they grant.
+/// Combining clear_source with source fields is refused (400)
+/// before the gate.
 pub(super) async fn filesystem_update_gate_suite() {
   use cicada_client::api::write::CreateNode;
   use cicada_client::entities::node::NodeKind;
@@ -1137,34 +1205,32 @@ pub(super) async fn filesystem_update_gate_suite() {
   .await
   .unwrap();
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("fs-gate-policy"),
     enabled: true,
     groups: Some(vec![String::from("fs-gate-group")]),
-    filesystems: Some(vec![fs.id.clone()]),
-    all_filesystems: false,
+    roles: None,
+    capabilities: Some(vec![Capability::FileRead]),
     environments: None,
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    filesystems: scope(Some(vec![fs.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
-  let set_write = |filesystem_write: bool| {
+  let grant_files = || {
     query::policy::update_policy(UpdatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled: None,
       groups: None,
-      filesystems: None,
-      all_filesystems: None,
+      roles: Some(vec![String::from("writer")]),
+      capabilities: Some(vec![Capability::FilePurge]),
       environments: None,
-      all_environments: None,
-      filesystem_write: Some(filesystem_write),
-      secret_write: None,
+      filesystems: None,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
   };
   let update_fs = || UpdateFilesystem {
@@ -1193,26 +1259,24 @@ pub(super) async fn filesystem_update_gate_suite() {
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
 
-  // With filesystem write, the settings go through, the current
-  // name re-sent along with them (no rename).
-  set_write(true).await.unwrap();
-  let updated = as_member(UpdateFilesystem {
-    checkpointing: Some(CheckpointingMode::Disabled),
-    name: Some(String::from("fs-gate")),
-    ..update_fs()
-  })
-  .await
-  .unwrap();
-  assert_eq!(updated.checkpointing, CheckpointingMode::Disabled);
-  // A rename moves the filesystem's mount on every device: it takes
-  // an admin.
-  let err = as_member(UpdateFilesystem {
-    name: Some(String::from("fs-gate-renamed")),
-    ..update_fs()
-  })
-  .await
-  .unwrap_err();
-  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // Every file capability: the filesystem's own settings stay
+  // refused, the current name re-sent along with them (no rename)
+  // included, and so does a rename.
+  grant_files().await.unwrap();
+  for request in [
+    UpdateFilesystem {
+      checkpointing: Some(CheckpointingMode::Disabled),
+      name: Some(String::from("fs-gate")),
+      ..update_fs()
+    },
+    UpdateFilesystem {
+      name: Some(String::from("fs-gate-renamed")),
+      ..update_fs()
+    },
+  ] {
+    let err = as_member(request).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+  }
   assert_eq!(
     query::filesystem::fetch_any(&fs.id).await.unwrap().name,
     "fs-gate"
@@ -1234,9 +1298,9 @@ pub(super) async fn filesystem_update_gate_suite() {
   .await
   .unwrap();
 
-  // But a key change, and every source field (each on its own),
-  // take an admin: FORBIDDEN, before any lookup (neither the
-  // provider nor the key needs to exist).
+  // A key change, and every source field (each on its own), are
+  // FORBIDDEN too, before any lookup (neither the provider nor the
+  // key needs to exist).
   let provider = || Some(ProviderId::from_u128(1));
   for (label, request) in [
     (
@@ -1310,14 +1374,17 @@ pub(super) async fn filesystem_update_gate_suite() {
     let err = as_member(request).await.unwrap_err();
     assert_eq!(err.status, StatusCode::FORBIDDEN, "{label}");
   }
-  // `clear_source: false` asks for nothing: settings only.
-  as_member(UpdateFilesystem {
+  // `clear_source: false` asks for nothing: settings only, which
+  // an admin changes.
+  let updated = UpdateFilesystem {
     clear_source: Some(false),
     checkpointing: Some(CheckpointingMode::Disabled),
     ..update_fs()
-  })
+  }
+  .resolve(&write_args(admin.clone()))
   .await
   .unwrap();
+  assert_eq!(updated.checkpointing, CheckpointingMode::Disabled);
 
   // clear_source with a source field is contradictory: 400, for
   // the member and the admin alike (checked before the gate).
@@ -1332,6 +1399,81 @@ pub(super) async fn filesystem_update_gate_suite() {
     .unwrap_err();
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
   }
+
+  // `filesystem:source` and `filesystem:rename` stand alone: a
+  // member holding them (and `file:read`, the naming rule's) clears
+  // a source (none here, so nothing changes) and renames, while
+  // the settings stay refused, sent alone or along.
+  let sourcer = user_client(
+    "fs-gate-sourcer",
+    false,
+    vec![String::from("fs-gate-sourcers")],
+  )
+  .await;
+  let sourcer_policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("fs-gate-sourcer-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("fs-gate-sourcers")]),
+    roles: None,
+    capabilities: Some(vec![
+      Capability::FileRead,
+      Capability::FilesystemSource,
+      Capability::FilesystemRename,
+    ]),
+    environments: None,
+    filesystems: scope(Some(vec![fs.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
+  })
+  .await
+  .unwrap();
+  let as_sourcer = async |request: UpdateFilesystem| {
+    request.resolve(&write_args(sourcer.clone())).await
+  };
+  as_sourcer(UpdateFilesystem {
+    clear_source: Some(true),
+    ..update_fs()
+  })
+  .await
+  .unwrap();
+  let renamed = as_sourcer(UpdateFilesystem {
+    name: Some(String::from("fs-gate-sourced")),
+    ..update_fs()
+  })
+  .await
+  .unwrap();
+  assert_eq!(renamed.name, "fs-gate-sourced");
+  as_sourcer(UpdateFilesystem {
+    name: Some(String::from("fs-gate")),
+    ..update_fs()
+  })
+  .await
+  .unwrap();
+  for request in [
+    UpdateFilesystem {
+      interpolation: Some(
+        cicada_client::entities::InterpolationMode::Disabled,
+      ),
+      ..update_fs()
+    },
+    UpdateFilesystem {
+      clear_source: Some(true),
+      checkpointing: Some(CheckpointingMode::Enabled),
+      ..update_fs()
+    },
+    UpdateFilesystem {
+      name: Some(String::from("fs-gate")),
+      checkpointing: Some(CheckpointingMode::Enabled),
+      ..update_fs()
+    },
+  ] {
+    let err = as_sourcer(request).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  }
+  query::policy::delete_policy(sourcer_policy.id)
+    .await
+    .unwrap();
 
   // The refusals changed nothing: no source, the key and the name
   // as they were, the file still under k1.
@@ -1386,7 +1528,7 @@ pub(super) async fn filesystem_update_gate_suite() {
 
 /// What guards the login providers' client secrets beyond the app
 /// flag itself: every change deciding whether they can be read, or
-/// where they rest, is a super admin's (403 for a plain admin),
+/// where they rest, is an admin's (403 for a manager),
 /// like managing the providers.
 ///
 /// - The keys: unloading, rotating off, or moving to another key
@@ -1394,17 +1536,17 @@ pub(super) async fn filesystem_update_gate_suite() {
 ///   and every key on either's load chain (a bootstrap key of a
 ///   provider they load through).
 /// - The key providers on those chains: connection / credential
-///   updates, credential moves and rewraps (a rename stays any
-///   admin's, and so does everything off the chains).
+///   updates, credential moves and rewraps (a rename stays a
+///   manager's, and so does everything off the chains).
 /// - Client secrets rest only under a chosen app key, never a
-///   fallback an admin's default flag picks (409).
-/// - The key-wide rotation checks again at the write: a plain
-///   admin's never moves a client secret, nor a TOTP secret off
+///   fallback a manager's default flag picks (409).
+/// - The key-wide rotation checks again at the write: a
+///   manager's never moves a client secret, nor a TOTP secret off
 ///   the app key, even when the key turned into one after the
 ///   resolver's check.
-/// - A super admin's api keys (the `/auth/manage` credential) are
-///   a super admin's to manage, like every other admin's: a plain
-///   admin may not even disable or delete one.
+/// - An admin's api keys (the `/auth/manage` credential) are
+///   an admin's to manage: a manager may not even disable or
+///   delete one.
 pub(super) async fn login_secret_gate_suite() {
   use cicada_client::{
     api::write::UninitializeEncryptionKey,
@@ -1423,11 +1565,11 @@ pub(super) async fn login_secret_gate_suite() {
     encryption::encryption_keys,
   };
 
-  let admin = user_client("lsg-admin", true, Vec::new()).await;
-  let super_admin = super_admin_client("lsg-super").await;
+  let manager = manager_client("lsg-manager").await;
+  let admin = admin_client("lsg-admin").await;
   fn forbidden<T>(result: mogh_error::Result<T>, what: &str) {
     match result {
-      Ok(_) => panic!("{what} must refuse a plain admin"),
+      Ok(_) => panic!("{what} must refuse a manager"),
       Err(e) => assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}"),
     }
   }
@@ -1547,11 +1689,11 @@ pub(super) async fn login_secret_gate_suite() {
 
   // ==== client secrets only under a chosen app key ====
 
-  // An admin's default flag picks the fallback for TOTP, never
+  // A manager's default flag picks the fallback for TOTP, never
   // for a client secret: 409, nothing stored.
   let previous_default = ek::default_encryption_key().await.unwrap();
   set_default_key(&other.id, true)
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await
     .unwrap();
   let err = lp::create_provider(github("lsgProvider00001", "s1"))
@@ -1572,7 +1714,7 @@ pub(super) async fn login_secret_gate_suite() {
     .is_none()
   );
   set_app_key(&app.id, true)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   lp::create_provider(github("lsgProvider00001", "s1"))
@@ -1591,7 +1733,7 @@ pub(super) async fn login_secret_gate_suite() {
   ] {
     forbidden(
       UninitializeEncryptionKey { id: id.clone() }
-        .resolve(&write_args(admin.clone()))
+        .resolve(&write_args(manager.clone()))
         .await,
       what,
     );
@@ -1602,7 +1744,7 @@ pub(super) async fn login_secret_gate_suite() {
       from: root.id.clone(),
       to: to.id.clone(),
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "RotateEncryptionKey off the app key's bootstrap key",
   );
@@ -1619,17 +1761,17 @@ pub(super) async fn login_secret_gate_suite() {
       provider: Some(spare.id.clone()),
       ..set_default_key(&app.id, false)
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "UpdateEncryptionKey provider of the app key",
   );
-  // Re-sending its current provider moves nothing: any admin.
+  // Re-sending its current provider moves nothing: a manager's too.
   UpdateEncryptionKey {
     provider: Some(chain.id.clone()),
     default: None,
     ..set_default_key(&app.id, false)
   }
-  .resolve(&write_args(admin.clone()))
+  .resolve(&write_args(manager.clone()))
   .await
   .unwrap();
   // The provider it loads through.
@@ -1640,7 +1782,7 @@ pub(super) async fn login_secret_gate_suite() {
       credential: Some(String::from("lsg-attacker-token")),
       ..update_provider(&chain.id)
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "UpdateProvider endpoint on the app key's chain",
   );
@@ -1653,7 +1795,7 @@ pub(super) async fn login_secret_gate_suite() {
       credential_id: Some(String::from("role")),
       ..update_provider(&chain.id)
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "UpdateProvider credential id on the app key's chain",
   );
@@ -1662,7 +1804,7 @@ pub(super) async fn login_secret_gate_suite() {
       id: chain.id.clone(),
       encryption_key: other.id.clone(),
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "UpdateProviderEncryptionKey on the app key's chain",
   );
@@ -1670,7 +1812,7 @@ pub(super) async fn login_secret_gate_suite() {
     RotateProviderEnvelopeKey {
       id: chain.id.clone(),
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "RotateProviderEnvelopeKey on the app key's chain",
   );
@@ -1681,13 +1823,13 @@ pub(super) async fn login_secret_gate_suite() {
       .map(|credential| credential.key),
     Some(String::from("lsg-chain-key"))
   );
-  // A rename stays any admin's, and so does a provider off the
-  // chains; a super admin passes.
+  // A rename stays a manager's, and so does a provider off the
+  // chains; an admin passes.
   let renamed = UpdateProvider {
     name: Some(String::from("lsg-chain-renamed")),
     ..update_provider(&chain.id)
   }
-  .resolve(&write_args(admin.clone()))
+  .resolve(&write_args(manager.clone()))
   .await
   .unwrap();
   assert_eq!(renamed.name, "lsg-chain-renamed");
@@ -1701,7 +1843,7 @@ pub(super) async fn login_secret_gate_suite() {
     token_path: Some(String::new()),
     ..update_provider(&chain.id)
   }
-  .resolve(&write_args(admin.clone()))
+  .resolve(&write_args(manager.clone()))
   .await
   .unwrap();
   assert_eq!(renamed.name, "lsg-chain-renamed-2");
@@ -1720,7 +1862,7 @@ pub(super) async fn login_secret_gate_suite() {
       .await
       .unwrap();
     let task = {
-      let args = write_args(admin.clone());
+      let args = write_args(manager.clone());
       let update = UpdateProvider {
         name: Some(String::from("lsg-chain-renamed-3")),
         endpoint: Some(String::from("http://127.0.0.1:8200")),
@@ -1748,7 +1890,7 @@ pub(super) async fn login_secret_gate_suite() {
     credential: Some(String::from("lsg-spare-token")),
     ..update_provider(&spare.id)
   }
-  .resolve(&write_args(admin.clone()))
+  .resolve(&write_args(manager.clone()))
   .await
   .unwrap();
   UpdateProvider {
@@ -1757,17 +1899,17 @@ pub(super) async fn login_secret_gate_suite() {
     credential: Some(String::from("lsg-chain-token")),
     ..update_provider(&chain.id)
   }
-  .resolve(&write_args(super_admin.clone()))
+  .resolve(&write_args(admin.clone()))
   .await
   .unwrap();
   assert_eq!(
     endpoint_of(chain.id.clone()).await,
     "http://127.0.0.3:8200"
   );
-  // Unrelated keys stay any admin's.
+  // Unrelated keys stay a manager's.
   assert!(
     UninitializeEncryptionKey { id: to.id.clone() }
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await
       .unwrap()
       .removed
@@ -1783,7 +1925,7 @@ pub(super) async fn login_secret_gate_suite() {
   // Unsetting the flag moves nothing: the secret stays on `app`,
   // which (and its chain) still guards it.
   set_app_key(&app.id, false)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert_eq!(
@@ -1797,7 +1939,7 @@ pub(super) async fn login_secret_gate_suite() {
   assert_eq!(ek::login_secret_guard(&to.id).await.unwrap(), None);
   forbidden(
     UninitializeEncryptionKey { id: app.id.clone() }
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(manager.clone()))
       .await,
     "UninitializeEncryptionKey of a key holding a client secret",
   );
@@ -1807,7 +1949,7 @@ pub(super) async fn login_secret_gate_suite() {
       from: app.id.clone(),
       to: to.id.clone(),
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "RotateEncryptionKey off a key holding a client secret",
   );
@@ -1818,7 +1960,7 @@ pub(super) async fn login_secret_gate_suite() {
       credential: Some(String::from("lsg-attacker-token")),
       ..update_provider(&chain.id)
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await,
     "UpdateProvider endpoint on a holder's chain",
   );
@@ -1840,7 +1982,7 @@ pub(super) async fn login_secret_gate_suite() {
 
   // ==== the key-wide rotation checks again at the write ====
 
-  // A plain admin's rotation that passed its check before the key
+  // A manager's rotation that passed its check before the key
   // took a client secret (here: the resolver's check skipped, as
   // if read before) leaves the secret in place: 403.
   let err = crate::encryption::rotate_key_contents(
@@ -1857,7 +1999,7 @@ pub(super) async fn login_secret_gate_suite() {
     Some(app.id.0.clone())
   );
   // A user's TOTP secret under what became the app key stays too;
-  // under a key that is not the app key, any admin's rotation
+  // under a key that is not the app key, a manager's rotation
   // moves it as before.
   let totp_user =
     user_client("lsg-totp-user", false, Vec::new()).await;
@@ -1874,7 +2016,7 @@ pub(super) async fn login_secret_gate_suite() {
     }
   };
   set_app_key(&other.id, true)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   // Choosing `other` moved the client secret onto it as well.
@@ -1911,7 +2053,7 @@ pub(super) async fn login_secret_gate_suite() {
     provider_key("lsgProvider00001").await,
     Some(other.id.0.clone())
   );
-  // A super admin's moves both.
+  // An admin's moves both.
   let moved = crate::encryption::rotate_key_contents(
     &other.id,
     &to.id,
@@ -1923,7 +2065,7 @@ pub(super) async fn login_secret_gate_suite() {
   assert_eq!((moved.login_providers, moved.users), (1, 1));
   assert_eq!(totp_key().await, Some(to.id.0.clone()));
   // `to` holds the client secret now; the TOTP leg alone (off a
-  // key that is not the app key) stays any admin's.
+  // key that is not the app key) stays a manager's.
   lp::delete_provider(String::from("lsgProvider00001"))
     .await
     .unwrap();
@@ -1942,14 +2084,14 @@ pub(super) async fn login_secret_gate_suite() {
     .await
     .unwrap();
 
-  // ==== a super admin's api keys ====
+  // ==== an admin's api keys ====
 
-  let super_id = super_admin.as_user().unwrap().id.clone();
+  let admin_id = admin.as_user().unwrap().id.clone();
   let key = query::api_key::create_api_key(
     query::api_key::CreateApiKeyQuery {
-      user: super_id,
-      name: String::from("lsg-super-key"),
-      key: String::from("K_lsg_super_K"),
+      user: admin_id,
+      name: String::from("lsg-admin-key"),
+      key: String::from("K_lsg_admin_K"),
       secret: bcrypt::hash("lsg-secret", 4).unwrap(),
       enabled: false,
       expires_at: None,
@@ -1977,50 +2119,48 @@ pub(super) async fn login_secret_gate_suite() {
     (update(None, Some("lsg-renamed"), None), "renaming"),
   ] {
     forbidden(
-      request.resolve(&write_args(admin.clone())).await,
-      &format!("UpdateApiKey {what} a super admin's key"),
+      request.resolve(&write_args(manager.clone())).await,
+      &format!("UpdateApiKey {what} an admin's key"),
     );
   }
   let err = update(Some(false), None, None)
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await
     .unwrap_err();
   assert!(
-    format!("{:#}", err.error).contains(
-      "Only a super admin can manage another admin's api key"
-    ),
+    format!("{:#}", err.error)
+      .contains("Only an admin can manage another admin's api key"),
     "{:#}",
     err.error
   );
-  // A plain admin's batch delete drops it (batch filter contract).
+  // A manager's batch delete drops it (batch filter contract).
   let deleted = BatchDeleteApiKeys {
     ids: vec![key.id.clone()],
   }
-  .resolve(&write_args(admin.clone()))
+  .resolve(&write_args(manager.clone()))
   .await
   .unwrap();
   assert!(deleted.is_empty());
   let stored =
     query::api_key::find_api_key(key.key.clone()).await.unwrap();
   assert!(!stored.enabled);
-  assert_eq!(stored.name, "lsg-super-key");
+  assert_eq!(stored.name, "lsg-admin-key");
   assert_eq!(stored.cidr_whitelist, ["10.0.0.0/8"]);
-  // The super admins (the owner included) manage it, revoking
-  // included.
+  // The admin (its owner) manages it, revoking included.
   let enabled = update(Some(true), None, None)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(enabled.enabled);
   let disabled = update(Some(false), None, None)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(!disabled.enabled);
   let deleted = BatchDeleteApiKeys {
     ids: vec![key.id.clone()],
   }
-  .resolve(&write_args(super_admin.clone()))
+  .resolve(&write_args(admin.clone()))
   .await
   .unwrap();
   assert_eq!(deleted.len(), 1);
@@ -2028,11 +2168,11 @@ pub(super) async fn login_secret_gate_suite() {
   // ==== cleanup ====
 
   set_app_key(&other.id, false)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   set_default_key(&previous_default.id, true)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   purge_key(&app.id).await;
@@ -2058,10 +2198,11 @@ pub(super) async fn login_secret_gate_suite() {
 /// Cicada provider: the wrapped key blob) on every load. So moving
 /// an External key onto another provider, and changing the
 /// connection or credential of a provider any encryption key lives
-/// on (archived ones included), take a super admin; a rename, and
+/// on (archived ones included), take `encryption_key:custody`
+/// (403 for a user holding every other capability); a rename, and
 /// moving the provider's stored credential to another bootstrap
-/// key, stay any admin's. Both are decided again on the locked row,
-/// shown with a deterministic interleaving.
+/// key, need none. Both are decided again on the locked row, shown
+/// with a deterministic interleaving.
 pub(super) async fn key_provider_gate_suite() {
   use cicada_client::entities::{
     encryption_key::EncryptionKeyRecord, provider::ProviderRecord,
@@ -2072,15 +2213,15 @@ pub(super) async fn key_provider_gate_suite() {
     sql::{id_uuid, new_id},
   };
 
-  let admin = user_client("kpg-admin", true, Vec::new()).await;
-  let super_admin = super_admin_client("kpg-super").await;
+  let no_custody = custody_free_client("kpg-no-custody").await;
+  let admin = admin_client("kpg-admin").await;
   fn forbidden<T>(result: mogh_error::Result<T>, what: &str) {
     match result {
-      Ok(_) => panic!("{what} must refuse a plain admin"),
+      Ok(_) => panic!("{what} must refuse a user without custody"),
       Err(e) => {
         assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}");
         assert!(
-          format!("{:#}", e.error).contains("Only a super admin"),
+          format!("{:#}", e.error).contains("encryption_key:custody"),
           "{what}: {:#}",
           e.error
         );
@@ -2205,28 +2346,40 @@ pub(super) async fn key_provider_gate_suite() {
 
   forbidden(
     move_key(&key.id, &spare.id)
-      .resolve(&write_args(admin.clone()))
+      .resolve(&write_args(no_custody.clone()))
       .await,
     "UpdateEncryptionKey moving a key to another provider",
   );
   assert_eq!(provider_of(key.id.clone()).await, used.id.0);
-  // Re-sending its current provider moves nothing: any admin.
-  move_key(&key.id, &used.id)
-    .resolve(&write_args(admin.clone()))
+  // Re-sending its current provider moves nothing: along with a
+  // setting it is open without custody. Sent alone, the request
+  // opens with custody, the one part it sets.
+  let resend = |provider: &ProviderId| UpdateEncryptionKey {
+    provider: Some(provider.clone()),
+    ..set_default_key(&key.id, false)
+  };
+  resend(&used.id)
+    .resolve(&write_args(no_custody.clone()))
     .await
     .unwrap();
-  // A super admin moves it (and back).
+  forbidden(
+    move_key(&key.id, &used.id)
+      .resolve(&write_args(no_custody.clone()))
+      .await,
+    "UpdateEncryptionKey re-sending its provider alone",
+  );
+  // An admin moves it (and back).
   move_key(&key.id, &spare.id)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert_eq!(provider_of(key.id.clone()).await, spare.id.0);
   move_key(&key.id, &used.id)
-    .resolve(&write_args(super_admin.clone()))
+    .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
-  // Decided on the locked row: a super admin's move committing
-  // while a plain admin re-sends the provider the early read
+  // Decided on the locked row: an admin's move committing while a
+  // user without custody re-sends the provider the early read
   // showed would otherwise be undone by it.
   {
     let mut holder = crate::db::pool().begin().await.unwrap();
@@ -2239,8 +2392,8 @@ pub(super) async fn key_provider_gate_suite() {
     .await
     .unwrap();
     let task = {
-      let args = write_args(admin.clone());
-      let update = move_key(&key.id, &used.id);
+      let args = write_args(no_custody.clone());
+      let update = resend(&used.id);
       tokio::spawn(async move { update.resolve(&args).await })
     };
     assert_blocked(&task, "the re-sent provider").await;
@@ -2251,10 +2404,94 @@ pub(super) async fn key_provider_gate_suite() {
     );
     assert_eq!(provider_of(key.id.clone()).await, spare.id.0);
     move_key(&key.id, &used.id)
-      .resolve(&write_args(super_admin.clone()))
+      .resolve(&write_args(admin.clone()))
       .await
       .unwrap();
   }
+
+  // ==== custody and connect stand alone ====
+
+  // `encryption_key:custody` with `provider:attach` on the new
+  // provider moves the key without `encryption_key:update`, which
+  // the key's settings still take. `provider:connect` changes the
+  // connection of a provider without `provider:update`, which a
+  // rename still takes.
+  let custodian = user_client(
+    "kpg-custodian",
+    false,
+    vec![String::from("kpg-custodians")],
+  )
+  .await;
+  let custody_policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("kpg-custody-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("kpg-custodians")]),
+    roles: None,
+    capabilities: Some(vec![
+      Capability::EncryptionKeyCustody,
+      Capability::ProviderAttach,
+      Capability::ProviderConnect,
+    ]),
+    environments: None,
+    filesystems: None,
+    encryption_keys: scope(Some(vec![key.id.clone()])),
+    providers: scope(Some(vec![
+      used.id.clone(),
+      spare.id.clone(),
+      unused.id.clone(),
+    ])),
+    managed_groups: None,
+  })
+  .await
+  .unwrap();
+  let as_custodian = || write_args(custodian.clone());
+  move_key(&key.id, &spare.id)
+    .resolve(&as_custodian())
+    .await
+    .unwrap();
+  assert_eq!(provider_of(key.id.clone()).await, spare.id.0);
+  move_key(&key.id, &used.id)
+    .resolve(&as_custodian())
+    .await
+    .unwrap();
+  let err = set_default_key(&key.id, true)
+    .resolve(&as_custodian())
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  let namespace_of = |id: ProviderId| async move {
+    kp::get_provider(&id.0).await.unwrap().namespace
+  };
+  UpdateProvider {
+    namespace: Some(String::from("kpg-ns")),
+    ..update_provider(&unused.id)
+  }
+  .resolve(&as_custodian())
+  .await
+  .unwrap();
+  assert_eq!(
+    namespace_of(unused.id.clone()).await.as_deref(),
+    Some("kpg-ns")
+  );
+  UpdateProvider {
+    namespace: Some(String::new()),
+    ..update_provider(&unused.id)
+  }
+  .resolve(&as_custodian())
+  .await
+  .unwrap();
+  assert_eq!(namespace_of(unused.id.clone()).await, None);
+  let err = UpdateProvider {
+    name: Some(String::from("kpg-unused-renamed")),
+    ..update_provider(&unused.id)
+  }
+  .resolve(&as_custodian())
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  query::policy::delete_policy(custody_policy.id)
+    .await
+    .unwrap();
 
   // ==== the connection of a provider keys live on ====
 
@@ -2303,7 +2540,7 @@ pub(super) async fn key_provider_gate_suite() {
       ),
     ] {
       forbidden(
-        update.resolve(&write_args(admin.clone())).await,
+        update.resolve(&write_args(no_custody.clone())).await,
         &format!(
           "UpdateProvider {field} of a provider holding {what}"
         ),
@@ -2318,7 +2555,7 @@ pub(super) async fn key_provider_gate_suite() {
       "{what}"
     );
   }
-  // A rename stays any admin's, re-sending the stored connection
+  // A rename needs no custody, re-sending the stored connection
   // (as Terraform sends `endpoint` on every update) included.
   let renamed = UpdateProvider {
     name: Some(String::from("kpg-used-renamed")),
@@ -2326,7 +2563,7 @@ pub(super) async fn key_provider_gate_suite() {
     credential_id: Some(String::new()),
     ..update_provider(&used.id)
   }
-  .resolve(&write_args(admin.clone()))
+  .resolve(&write_args(no_custody.clone()))
   .await
   .unwrap();
   assert_eq!(renamed.name, "kpg-used-renamed");
@@ -2336,33 +2573,33 @@ pub(super) async fn key_provider_gate_suite() {
     id: used.id.clone(),
     encryption_key: root_2.id.clone(),
   }
-  .resolve(&write_args(admin.clone()))
+  .resolve(&write_args(no_custody.clone()))
   .await
   .unwrap();
   assert_eq!(
     moved.encryption_key.map(|key| key.0),
     Some(root_2.id.0.clone())
   );
-  // A provider nothing lives on stays any admin's to repoint.
+  // A provider nothing lives on needs no custody to repoint.
   UpdateProvider {
     endpoint: Some(String::from("http://127.0.0.2:8200")),
     credential: Some(String::from("kpg-spare-token")),
     ..update_provider(&spare.id)
   }
-  .resolve(&write_args(admin.clone()))
+  .resolve(&write_args(no_custody.clone()))
   .await
   .unwrap();
   assert_eq!(
     endpoint_of(spare.id.clone()).await,
     "http://127.0.0.2:8200"
   );
-  // A super admin repoints a provider keys live on.
+  // An admin repoints a provider keys live on.
   UpdateProvider {
     endpoint: Some(String::from("http://127.0.0.3:8200")),
     credential: Some(String::from("kpg-used-token")),
     ..update_provider(&used.id)
   }
-  .resolve(&write_args(super_admin.clone()))
+  .resolve(&write_args(admin.clone()))
   .await
   .unwrap();
   assert_eq!(
@@ -2384,7 +2621,7 @@ pub(super) async fn key_provider_gate_suite() {
     .await
     .unwrap();
     let task = {
-      let args = write_args(admin.clone());
+      let args = write_args(no_custody.clone());
       let update = UpdateProvider {
         endpoint: Some(String::from("http://attacker.example.com")),
         credential: Some(String::from("kpg-attacker-token")),
@@ -2417,5 +2654,34 @@ pub(super) async fn key_provider_gate_suite() {
   }
   for key in [&root, &root_2] {
     purge_key(&key.id).await;
+  }
+}
+
+/// The declared [Requirement] of every write agrees with its gate:
+/// a control-plane write needs a control-plane capability, an
+/// admin-only one is an admin's, and no other write is.
+#[test]
+fn requirements_match_the_gates() {
+  use crate::permission::Requirement;
+  for method in WriteRequestMethod::iter() {
+    match gate(method) {
+      Gate::ControlPlane(request) => match request.requirement() {
+        Requirement::Capability(capability) => assert!(
+          capability.is_control_plane(),
+          "{method} needs {capability}"
+        ),
+        other => {
+          panic!("{method} is control-plane gated, requires {other}")
+        }
+      },
+      Gate::Admin(request) => {
+        assert_eq!(
+          request.requirement(),
+          Requirement::Admin,
+          "{method}"
+        )
+      }
+      Gate::Other => {}
+    }
   }
 }

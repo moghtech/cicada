@@ -11,15 +11,19 @@ use mogh_resolver::Resolve as _;
 use super::*;
 use crate::auth::middleware::Client;
 
-/// A workload user of an admin rule (its issuer stored nowhere: the
-/// caller deletes it, or a later suite's prune takes it).
-async fn workload_admin(issuer: &str, rule: &str) -> Client {
+/// A workload user of a rule granting `group` (its issuer stored
+/// nowhere: the caller deletes it, or a later suite's prune takes
+/// it).
+async fn workload_user(
+  issuer: &str,
+  rule: &str,
+  group: &str,
+) -> Client {
   let (workload, _) = crate::db::tests::orphan_workload_user(
     issuer,
     rule,
     &format!("{rule} rule"),
-    &[],
-    true,
+    &[group],
     "repo:org/app",
   )
   .await;
@@ -30,7 +34,7 @@ async fn workload_admin(issuer: &str, rule: &str) -> Client {
   )
 }
 
-/// Removes the workload users of `issuer`, see [workload_admin].
+/// Removes the workload users of `issuer`, see [workload_user].
 async fn delete_workload_users(issuer: &str) {
   sqlx::query("DELETE FROM users WHERE workload_issuer = $1")
     .bind(issuer)
@@ -40,13 +44,32 @@ async fn delete_workload_users(issuer: &str) {
 }
 
 /// C1-3: an onboarding key's public key is a credential like the
-/// key itself. A workload user (an admin rule's) is refused setting
-/// one on an existing key (403), so a leaked CI token can't make its
-/// holder the key's holder; everything else of the key stays the
-/// admin's.
+/// key itself. A workload user (one whose rule's group a policy lets
+/// manage onboarding keys) is refused setting one on an existing key
+/// (403), so a leaked CI token can't make its holder the key's
+/// holder; everything else of the key stays the workload user's.
 pub(super) async fn onboarding_key_minting_suite() {
+  let policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("obk-mint-workloads"),
+    enabled: true,
+    groups: Some(vec![String::from("obk-mint-workloads")]),
+    roles: Some(vec![String::from("device-manager")]),
+    capabilities: None,
+    environments: Default::default(),
+    filesystems: Default::default(),
+    encryption_keys: Default::default(),
+    providers: Default::default(),
+    managed_groups: scope_all(),
+  })
+  .await
+  .unwrap();
   let workload = write_args(
-    workload_admin("wlObkIssuer00001", "wlObkAdminRule01").await,
+    workload_user(
+      "wlObkIssuer00001",
+      "wlObkMintRule001",
+      "obk-mint-workloads",
+    )
+    .await,
   );
   let admin =
     write_args(user_client("obk-mint-admin", true, Vec::new()).await);
@@ -94,7 +117,7 @@ pub(super) async fn onboarding_key_minting_suite() {
     .unwrap();
   assert_eq!(stored.public_key, key.public_key);
   assert_eq!(stored.name, "obk-mint-key");
-  // A rename stays the workload admin's, and a new public key the
+  // A rename stays the workload user's, and a new public key the
   // admin's.
   let renamed = update(None).resolve(&workload).await.unwrap();
   assert_eq!(renamed.name, "obk-mint-renamed");
@@ -104,6 +127,7 @@ pub(super) async fn onboarding_key_minting_suite() {
     .unwrap();
   assert_ne!(rekeyed.public_key, key.public_key);
   delete_workload_users("wlObkIssuer00001").await;
+  query::policy::delete_policy(policy.id).await.unwrap();
 }
 
 /// C2-1: the write responses carrying an api key (UpdateApiKey,
@@ -201,7 +225,6 @@ pub(super) async fn canonical_id_guard_suite() {
     enabled: None,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   };
   // The own flags are dropped from a self update, not applied.
@@ -590,7 +613,6 @@ pub(super) async fn create_user_password_suite() {
     enabled: true,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   }
   .resolve(&admin)
@@ -611,7 +633,6 @@ pub(super) async fn create_user_password_suite() {
       enabled: true,
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     }
     .resolve(&admin)
@@ -624,7 +645,6 @@ pub(super) async fn create_user_password_suite() {
       enabled: None,
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     }
     .resolve(&admin)
@@ -994,17 +1014,28 @@ pub(super) async fn batch_gate_queries_suite() {
   let env_granted = keyed_environment("bgq-env-granted").await;
   let env_denied = keyed_environment("bgq-env-denied").await;
   query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("bgq-policy"),
     enabled: true,
     groups: Some(vec![String::from("bgq-group")]),
-    filesystems: Some(vec![granted.id.clone()]),
-    all_filesystems: false,
-    environments: Some(vec![env_granted.clone()]),
-    all_environments: false,
-    filesystem_write: true,
-    secret_write: true,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::SecretCreate,
+      Capability::SecretUpdate,
+      Capability::SecretDelete,
+      Capability::SecretRestore,
+      Capability::FileRead,
+      Capability::FileCreate,
+      Capability::FileUpdate,
+      Capability::FileMove,
+      Capability::FileDelete,
+      Capability::FileRestore,
+    ]),
+    environments: scope(Some(vec![env_granted.clone()])),
+    filesystems: scope(Some(vec![granted.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -1107,20 +1138,24 @@ pub(super) async fn batch_gate_queries_suite() {
     BatchRestoreFilesystems { ids: ids.clone() }.resolve(&user),
   )
   .await;
-  // Nothing archived to restore; the gate ran once all the same.
-  assert!(deleted.is_err() || deleted.unwrap().is_empty());
+  // A filesystem's archive is the control plane's
+  // (`filesystem:restore`, `filesystem:delete`), which no policy
+  // grants: 403 after the one grants lookup.
+  assert_eq!(
+    deleted.unwrap_err().status,
+    mogh_error::StatusCode::FORBIDDEN
+  );
   assert_eq!(counts, [1], "grants lookups");
   let (deleted, counts) = statements(
     &[GRANTS],
     BatchDeleteFilesystems { ids }.resolve(&user),
   )
   .await;
-  let deleted = deleted.unwrap();
-  assert_eq!(counts, [1], "grants lookups");
   assert_eq!(
-    deleted.iter().map(|fs| &fs.id.0).collect::<Vec<_>>(),
-    [&granted.id.0]
+    deleted.unwrap_err().status,
+    mogh_error::StatusCode::FORBIDDEN
   );
+  assert_eq!(counts, [1], "grants lookups");
 
   // ==== api keys ====
   let mut keys = Vec::new();
@@ -2093,17 +2128,16 @@ pub(super) async fn batch_answer_order_suite() {
   for name in ["bao-policy-a", "bao-policy-b", "bao-policy-c"] {
     policies.push(
       query::policy::create_policy(CreatePolicy {
-        encryption_keys: None,
-        all_encryption_keys: false,
         name: String::from(name),
         enabled: true,
         groups: None,
-        filesystems: None,
-        all_filesystems: false,
+        roles: None,
+        capabilities: None,
         environments: None,
-        all_environments: false,
-        filesystem_write: false,
-        secret_write: false,
+        filesystems: None,
+        encryption_keys: None,
+        providers: Default::default(),
+        managed_groups: Default::default(),
       })
       .await
       .unwrap()
@@ -2173,7 +2207,6 @@ pub(super) async fn batch_answer_order_suite() {
         enabled: true,
         groups: None,
         admin: None,
-        super_admin: None,
         cidr_whitelist: None,
       })
       .await

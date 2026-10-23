@@ -33,7 +33,7 @@ use super::{
 
 /// Whether (and with which secret environments) to interpolate
 /// secrets into decrypted file contents.
-/// Construct via [crate::permission::client_interpolation]
+/// Construct via [crate::permission::client_interpolation_with]
 /// so the requested environment names are permission checked and
 /// resolved to active environment ids.
 #[derive(Debug, Clone, Default)]

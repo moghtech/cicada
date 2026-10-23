@@ -10,6 +10,7 @@ use axum::response::Response;
 use cicada_client::{
   api::write::{CreateSecret, UpdateSecretData},
   entities::{
+    capability::Capability,
     environment::{EnvironmentId, EnvironmentRecord},
     log::{LogOperation, LogTargetKind},
   },
@@ -24,7 +25,7 @@ use crate::{
   auth::middleware::Client,
   clients::vault::DEFAULT_FIELD,
   db::query,
-  permission::SecretAccess,
+  permission::Access,
 };
 
 use super::{
@@ -109,7 +110,7 @@ struct WriteOptions {
 /// non-string values are stored as compact JSON.
 pub(super) async fn write_secret(
   client: Client,
-  access: &SecretAccess,
+  access: &Access,
   ip: IpAddr,
   environment: &EnvironmentRecord,
   name: String,
@@ -142,7 +143,15 @@ pub(super) async fn write_secret(
   // ancestor holding the name: writing an inherited or mapped name
   // creates the environment's own override, which outranks its
   // mappings.
-  permit(access, &environment.id, true).map_err(VaultError::from)?;
+  // The create or update the write turns into checks its own
+  // capability (`secret:create` / `secret:update`); either one
+  // lets the request this far.
+  permit(
+    access,
+    &environment.id,
+    &[Capability::SecretCreate, Capability::SecretUpdate],
+  )
+  .map_err(VaultError::from)?;
 
   // Every write holds the secret's lock from the lookup through
   // the write, so no other writer of the same secret can slip
@@ -166,12 +175,32 @@ pub(super) async fn write_secret(
     // path that reads as existing. Consulting the mappings may call
     // their stores (cached per mapping), under this name's lock:
     // only writers of the same name wait, and only a `cas` write of
-    // a name the environment holds no secret of gets there.
+    // a name the environment holds no secret of gets there. What the
+    // path reads beyond its own secret (an ancestor's, a mapping's)
+    // is the read's to tell: a writer without `secret:read` here
+    // checks against the environment's own versions alone.
+    let reads =
+      access.allows(Capability::SecretRead, &environment.id);
     let current_version = match &current {
       Some(secret) => {
         query::checkpoint::current_version(&target(&secret.id))
           .await?
           .0
+      }
+      None if !reads => {
+        match query::secret::find_secret_any_in_chain(
+          std::slice::from_ref(&environment.id),
+          &name,
+        )
+        .await?
+        {
+          Some(secret) => {
+            query::checkpoint::current_version(&target(&secret.id))
+              .await?
+              .0
+          }
+          None => 0,
+        }
       }
       None => match find_effective(environment, &name).await? {
         Some(Effective::Stored(secret)) => {

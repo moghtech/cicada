@@ -34,6 +34,13 @@ describe("targetLink", () => {
         target({ kind: Types.LogTargetKind.TrustedIssuer, name: "k8s" }),
       ),
     ).toBe("/logins");
+    // A role by id has its page, one by name the Roles page.
+    expect(
+      targetLink(target({ kind: Types.LogTargetKind.Role, id: "role_1" })),
+    ).toBe("/roles/role_1");
+    expect(
+      targetLink(target({ kind: Types.LogTargetKind.Role, name: "deployers" })),
+    ).toBe("/roles");
     expect(targetLink(target({ name: "TOKEN" }))).toBeUndefined();
   });
 

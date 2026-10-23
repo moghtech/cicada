@@ -59,7 +59,7 @@ pub async fn delete_node(
   filesystem: &FilesystemId,
   move_children: Option<u64>,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
-  delete_node_with(id, filesystem, move_children, Purge::Allowed)
+  delete_node_with(id, filesystem, move_children, Purge::ALLOWED)
     .await
 }
 
@@ -92,7 +92,7 @@ async fn remove_node(
   let node = match lock_nodes(&mut tx, vec![id]).await?.pop() {
     Some(node) => node,
     // Purged since: nothing left to archive.
-    None if purge == Purge::Skipped => return Ok(Vec::new()),
+    None if purge.skips() => return Ok(Vec::new()),
     None => {
       return Err(
         mogh_error::Error::from(anyhow!(
@@ -223,15 +223,14 @@ pub async fn archive_nodes(
 }
 
 /// See [delete_node_with]: already archived nodes are deleted for
-/// real as `purge` allows (a batch by a client that may not purge
-/// leaves them out), active nodes are archived, each with their
-/// whole subtree. Each node comes with the filesystem the caller
-/// authorized its delete on: the tree locks of all of them are
-/// taken first, and a node found on another one under its lock
+/// real as each one's `purge` allows (where the client may not
+/// purge, a batch leaves them out), active nodes are archived, each
+/// with their whole subtree. Each node comes with the filesystem the
+/// caller authorized its delete on: the tree locks of all of them
+/// are taken first, and a node found on another one under its lock
 /// fails the batch (409, retry).
 pub async fn batch_delete_nodes_with(
-  nodes: Vec<(NodeId, FilesystemId)>,
-  purge: Purge,
+  nodes: Vec<(NodeId, FilesystemId, Purge)>,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
   if nodes.is_empty() {
     return Ok(Vec::new());
@@ -239,7 +238,14 @@ pub async fn batch_delete_nodes_with(
 
   let authorized = nodes
     .iter()
-    .map(|(id, filesystem)| Ok((id_uuid(id)?, id_uuid(filesystem)?)))
+    .map(|(id, filesystem, _)| {
+      Ok((id_uuid(id)?, id_uuid(filesystem)?))
+    })
+    .collect::<mogh_error::Result<std::collections::HashMap<_, _>>>(
+    )?;
+  let purges = nodes
+    .iter()
+    .map(|(id, _, purge)| Ok((id_uuid(id)?, *purge)))
     .collect::<mogh_error::Result<std::collections::HashMap<_, _>>>(
     )?;
   let mut tx = pool()
@@ -260,6 +266,10 @@ pub async fn batch_delete_nodes_with(
 
   let mut kept = Vec::with_capacity(nodes.len());
   for node in nodes {
+    let purge = purges
+      .get(&id_uuid(&node.id)?)
+      .copied()
+      .unwrap_or(Purge::SKIPPED);
     if purge.acts_on(
       node.archived.is_some(),
       &format!("Node '{}'", node.name),
@@ -291,7 +301,13 @@ pub async fn batch_delete_nodes_with(
 pub async fn batch_delete_nodes(
   nodes: Vec<(NodeId, FilesystemId)>,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
-  batch_delete_nodes_with(nodes, Purge::Allowed).await
+  batch_delete_nodes_with(
+    nodes
+      .into_iter()
+      .map(|(id, filesystem)| (id, filesystem, Purge::ALLOWED))
+      .collect(),
+  )
+  .await
 }
 
 /// Deletes the given nodes and all their descendants.
@@ -378,16 +394,29 @@ async fn archive_subtrees(
 /// filesystem itself is in the filesystem archive.
 pub async fn list_archived_nodes(
   filesystems: Option<Vec<FilesystemId>>,
+  nodes: Vec<Uuid>,
   terms: &[String],
   page: Page,
 ) -> mogh_error::Result<Vec<ArchivedNodeListItem>> {
-  list_archived_nodes_query("", filesystems, terms, page)?
-    .fetch_all(pool())
-    .await
-    .context("Failed to query database for archived nodes")?
+  let mut items =
+    list_archived_nodes_query("", filesystems, nodes, terms, page)?
+      .fetch_all(pool())
+      .await
+      .context("Failed to query database for archived nodes")?
+      .iter()
+      .map(archived_node_list_item)
+      .collect::<mogh_error::Result<Vec<_>>>()?;
+  // The path each root had (and comes back to), for the page in one
+  // query: what a path entry's holder decides a restore on.
+  let ids = items
     .iter()
-    .map(archived_node_list_item)
-    .collect()
+    .map(|item| id_uuid(&item.node.id))
+    .collect::<mogh_error::Result<Vec<_>>>()?;
+  let paths = super::node_paths(&ids).await?;
+  for (item, id) in items.iter_mut().zip(ids) {
+    item.path = paths.get(&id).cloned().unwrap_or_default();
+  }
+  Ok(items)
 }
 
 /// The plan of [list_archived_nodes]'s statement, one line per
@@ -402,6 +431,7 @@ pub async fn explain_list_archived_nodes(
   list_archived_nodes_query(
     "EXPLAIN (COSTS OFF) ",
     filesystems,
+    Vec::new(),
     terms,
     page,
   )?
@@ -415,10 +445,13 @@ pub async fn explain_list_archived_nodes(
 }
 
 /// [list_archived_nodes]'s statement, after `prefix` (empty, or an
-/// `EXPLAIN`).
+/// `EXPLAIN`): the archived nodes of `filesystems` (None for every
+/// filesystem) and the archived `nodes` (those a path entry covers
+/// in a filesystem not held whole).
 fn list_archived_nodes_query(
   prefix: &str,
   filesystems: Option<Vec<FilesystemId>>,
+  nodes: Vec<Uuid>,
   terms: &[String],
   page: Page,
 ) -> mogh_error::Result<
@@ -427,7 +460,7 @@ fn list_archived_nodes_query(
   let filesystems =
     filesystems.as_deref().map(ids_uuid).transpose()?;
   let (limit, offset) = page.binds();
-  let terms_sql = terms_clause("n.name", 4, terms);
+  let terms_sql = terms_clause("n.name", 5, terms);
   let prefixed = |table: &str| {
     NODE_LIST_COLS
       .split(", ")
@@ -450,7 +483,8 @@ fn list_archived_nodes_query(
        JOIN filesystems f ON f.id = n.filesystem
        WHERE n.archived IS NOT NULL
          AND f.archived IS NULL
-         AND ($1::uuid[] IS NULL OR n.filesystem = ANY($1))
+         AND ($1::uuid[] IS NULL OR n.filesystem = ANY($1)
+           OR n.id = ANY($4))
          AND NOT EXISTS (
            SELECT 1 FROM nodes p
            WHERE p.filesystem = n.filesystem
@@ -492,7 +526,8 @@ fn list_archived_nodes_query(
     ))
     .bind(filesystems)
     .bind(limit)
-    .bind(offset),
+    .bind(offset)
+    .bind(nodes),
     terms,
   ))
 }

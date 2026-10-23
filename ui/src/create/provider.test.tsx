@@ -7,7 +7,9 @@ import CreateProvider from "./provider";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
-  superAdmin: { value: false },
+  /** The signed in user's admin flag: the paths on the Core host are
+   * an admin's alone. */
+  admin: { value: true },
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -25,11 +27,7 @@ vi.mock("cicada_client", async (importOriginal) => {
     CicadaClient: () => ({
       read: mocks.read,
       write: mocks.write,
-      getUser: async () => ({
-        id: "admin",
-        admin: true,
-        super_admin: mocks.superAdmin.value,
-      }),
+      getUser: async () => ({ id: "admin", admin: mocks.admin.value }),
     }),
   };
 });
@@ -72,7 +70,7 @@ const EMPTY = {
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
-  mocks.superAdmin.value = false;
+  mocks.admin.value = true;
   window.localStorage.clear();
 });
 
@@ -107,13 +105,13 @@ async function openForm(
   fireEvent.click(screen.getByRole("button", { name: "Create Provider" }));
   await screen.findByLabelText(/^Name/);
   // The credential source's description names the rule until the
-  // user is known to be a super admin.
-  if (mocks.superAdmin.value) {
+  // user is known to be an admin.
+  if (mocks.admin.value) {
     await waitFor(() =>
-      expect(screen.queryByText(/Only a super admin/)).not.toBeInTheDocument(),
+      expect(screen.queryByText(/Only an admin/)).not.toBeInTheDocument(),
     );
   } else {
-    await screen.findAllByText(/Only a super admin/);
+    await screen.findAllByText(/Only an admin/);
   }
 }
 
@@ -620,13 +618,14 @@ describe("CreateProvider kind switch", () => {
 });
 
 describe("CreateProvider endpoints", () => {
-  it("refuses a local git endpoint from a plain admin", async () => {
+  it("refuses a local git endpoint from anyone but an admin", async () => {
+    mocks.admin.value = false;
     await openForm({ kind: "Git", credential_source: "None" });
     const endpoint = screen.getByLabelText(/^Endpoint/);
     fireEvent.change(endpoint, { target: { value: "/srv/git" } });
     expect(
       await screen.findByText(
-        "Only a super admin can use a local path endpoint (anything but an https url).",
+        "Only an admin can use a local path endpoint (anything but an https url).",
       ),
     ).toBeVisible();
     expect(submit()).toBeDisabled();
@@ -653,8 +652,7 @@ describe("CreateProvider endpoints", () => {
     expect(window.localStorage.getItem(DRAFT_KEY)).not.toContain("glpat");
   });
 
-  it("lets a super admin use a local git endpoint", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin use a local git endpoint", async () => {
     await openForm({ kind: "Git", credential_source: "None" });
     fireEvent.change(screen.getByLabelText(/^Endpoint/), {
       target: { value: "file:///srv/git" },
@@ -662,8 +660,7 @@ describe("CreateProvider endpoints", () => {
     await waitFor(() => expect(submit()).toBeEnabled());
   });
 
-  it("refuses a local Cicada endpoint, even from a super admin", async () => {
-    mocks.superAdmin.value = true;
+  it("refuses a local Cicada endpoint, even from an admin", async () => {
     await openForm({
       kind: "Cicada",
       endpoint: "https://cicada.test",
@@ -744,7 +741,8 @@ describe("CreateProvider endpoints", () => {
 });
 
 describe("CreateProvider host paths", () => {
-  it("keeps a restored token file draft from a plain admin", async () => {
+  it("keeps a restored token file draft from anyone but an admin", async () => {
+    mocks.admin.value = false;
     await openForm({
       kind: "Git",
       endpoint: "https://github.com",
@@ -755,8 +753,7 @@ describe("CreateProvider host paths", () => {
     expect(submit()).toBeDisabled();
   });
 
-  it("lets a super admin read the token from a file", async () => {
-    mocks.superAdmin.value = true;
+  it("lets an admin read the token from a file", async () => {
     await openForm({
       kind: "Git",
       endpoint: "https://github.com",
@@ -781,16 +778,18 @@ describe("CreateProvider host paths", () => {
 });
 
 describe("CreateProvider workload identity", () => {
-  it("is a super admin's: a plain admin cannot pick it", async () => {
+  it("is an admin's: anyone else cannot pick it", async () => {
+    mocks.admin.value = false;
     await openForm({ kind: "Vault", endpoint: "https://vault.test" });
     fireEvent.click(select("Encrypted on Database"));
     const option = await screen.findByRole("option", {
-      name: "Workload Identity (super admin only)",
+      name: "Workload Identity (admin only)",
     });
     expect(option).toHaveAttribute("data-combobox-disabled", "true");
   });
 
-  it("keeps a restored identity draft from a plain admin unsubmittable", async () => {
+  it("keeps a restored identity draft from anyone but an admin unsubmittable", async () => {
+    mocks.admin.value = false;
     await openForm({
       kind: "Vault",
       endpoint: "https://vault.test",
@@ -805,8 +804,7 @@ describe("CreateProvider workload identity", () => {
     expect(submit()).toBeDisabled();
   });
 
-  it("sends a super admin's Vault identity: the token file path and role, no credential", async () => {
-    mocks.superAdmin.value = true;
+  it("sends an admin's Vault identity: the token file path and role, no credential", async () => {
     await openForm({
       kind: "Vault",
       endpoint: "https://vault.test",
@@ -866,8 +864,7 @@ describe("CreateProvider workload identity", () => {
     });
   });
 
-  it("sends a super admin's Barbican identity, with its companions and no credential", async () => {
-    mocks.superAdmin.value = true;
+  it("sends an admin's Barbican identity, with its companions and no credential", async () => {
     await openForm({
       kind: "Barbican",
       endpoint: "https://keymanager.test",
@@ -923,7 +920,6 @@ describe("CreateProvider workload identity", () => {
   });
 
   it("hides the Cicada auth and api key, warning of http with the identity token", async () => {
-    mocks.superAdmin.value = true;
     await openForm({
       kind: "Cicada",
       auth_mode: "ApiKey",
@@ -955,7 +951,6 @@ describe("CreateProvider workload identity", () => {
   });
 
   it("keeps the identity's path and companions in the draft", async () => {
-    mocks.superAdmin.value = true;
     await openForm({
       kind: "Barbican",
       endpoint: "https://keymanager.test",

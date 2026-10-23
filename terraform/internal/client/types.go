@@ -83,28 +83,66 @@ type Secret struct {
 }
 
 type Policy struct {
-	Id          string   `json:"id"`
-	Name        string   `json:"name"`
-	Enabled     bool     `json:"enabled"`
-	Groups      []string `json:"groups"`
-	Filesystems []string `json:"filesystems"`
-	// The current names of Filesystems / Environments, index aligned
-	// with them. Resolved when read (so they follow renames) and
-	// ignored on write; exposed on the data sources only.
-	FilesystemNames  []string `json:"filesystem_names"`
-	AllFilesystems   bool     `json:"all_filesystems"`
-	Environments     []string `json:"environments"`
-	EnvironmentNames []string `json:"environment_names"`
-	AllEnvironments  bool     `json:"all_environments"`
-	FilesystemWrite  bool     `json:"filesystem_write"`
-	SecretWrite      bool     `json:"secret_write"`
-	// Encryption keys the groups may use through the WrapKey /
-	// UnwrapKey api, while the key holds the kms flag.
+	Id      string   `json:"id"`
+	Name    string   `json:"name"`
+	Enabled bool     `json:"enabled"`
+	Groups  []string `json:"groups"`
+	// The roles granted, as written (a built-in role by its name, a
+	// custom role by its id), and their names, index aligned with
+	// them.
+	Roles     []string `json:"roles"`
+	RoleNames []string `json:"role_names"`
+	// The capabilities (`area:verb`) granted besides the roles', as
+	// written.
+	Capabilities []string `json:"capabilities"`
+	// The roles' capabilities and the explicit ones, deduped, minus
+	// those the policy has no scope for. Derived, ignored on write.
+	EffectiveCapabilities []string `json:"effective_capabilities"`
+	// The scopes: ids, or `["*"]` alone for everything of the kind.
+	// Each `*Names` holds the current names of its scope, index
+	// aligned with it (`["*"]` for everything). Resolved when read
+	// (so they follow renames) and ignored on write; exposed on the
+	// data sources only.
+	Environments       []string `json:"environments"`
+	EnvironmentNames   []string `json:"environment_names"`
+	Filesystems        []string `json:"filesystems"`
+	FilesystemNames    []string `json:"filesystem_names"`
 	EncryptionKeys     []string `json:"encryption_keys"`
 	EncryptionKeyNames []string `json:"encryption_key_names"`
-	AllEncryptionKeys  bool     `json:"all_encryption_keys"`
-	CreatedAt          string   `json:"created_at"`
-	UpdatedAt          string   `json:"updated_at"`
+	Providers          []string `json:"providers"`
+	ProviderNames      []string `json:"provider_names"`
+	// The groups the device, onboarding key and user capabilities
+	// apply within, or `["*"]` alone for every group.
+	ManagedGroups []string `json:"managed_groups"`
+	CreatedAt     string   `json:"created_at"`
+	UpdatedAt     string   `json:"updated_at"`
+}
+
+// Role is a named set of capabilities policies grant on their scopes
+// (`RoleEntity`): a built-in role by its name, a custom role by its
+// id. GetRole takes either, ListRoles lists them all.
+type Role struct {
+	Id string `json:"id"`
+	// Unique among roles. A built-in role's is reserved: no custom
+	// role takes it, and a built-in role keeps it.
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	// Whether the role is built into Cicada.
+	Builtin bool `json:"builtin"`
+	// For a built-in role: whether Core keeps it at its built-in
+	// definition, resetting it at startup. Any UpdateRole of it turns
+	// this off, ResetRole on again. Always false on a custom role.
+	AutoUpdate bool `json:"auto_update"`
+	// For a built-in role kept at its definition: the built-in roles
+	// whose capabilities it holds as well. Empty otherwise.
+	Includes []string `json:"includes"`
+	// Every capability the role holds (`area:verb`), its includes'
+	// included, in catalog order.
+	Capabilities []string `json:"capabilities"`
+	// The ids of the policies granting the role. Derived, read-only.
+	Policies  []string `json:"policies"`
+	CreatedAt string   `json:"created_at"`
+	UpdatedAt string   `json:"updated_at"`
 }
 
 // One of a device's public keys, any of which authenticates it.
@@ -327,9 +365,10 @@ type User struct {
 	// Whether the user's external logins skip 2FA.
 	ExternalSkip2fa bool     `json:"external_skip_2fa"`
 	Groups          []string `json:"groups"`
-	Admin           bool     `json:"admin"`
-	SuperAdmin      bool     `json:"super_admin"`
-	CidrWhitelist   []string `json:"cidr_whitelist"`
+	// The one user flag: an admin is root, holding every capability
+	// on everything and the powers no capability grants.
+	Admin         bool     `json:"admin"`
+	CidrWhitelist []string `json:"cidr_whitelist"`
 	// Set on the user of a workload identity rule, nil on every
 	// other user.
 	Workload  *UserWorkload `json:"workload"`
@@ -339,9 +378,10 @@ type User struct {
 
 // UserWorkload marks the user of a workload identity rule. Such a
 // user is created by the rule's first token exchange and deleted with
-// the rule; its groups, admin flag and enabled state are the rule's
-// (and its issuer's), synced whenever the issuer is saved, and Core
-// refuses edits of them on the user (400).
+// the rule; its groups and enabled state are the rule's (and its
+// issuer's), synced whenever the issuer is saved, and Core refuses
+// edits of them (and of its admin flag) on the user (400). It is
+// never an admin.
 type UserWorkload struct {
 	// The auth id of the trusted issuer the rule belongs to.
 	IssuerId string `json:"issuer_id"`
@@ -362,12 +402,9 @@ type ExternalLogin struct {
 	// The user's id at the provider.
 	ExternalId string `json:"external_id"`
 	// The groups the login mapped onto the user (OIDC group mapping).
-	Groups []string `json:"groups"`
-	// Whether the provider had the user in its admin groups on the
-	// latest login.
-	Admin     bool   `json:"admin"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
+	Groups    []string `json:"groups"`
+	CreatedAt string   `json:"created_at"`
+	UpdatedAt string   `json:"updated_at"`
 }
 
 type Environment struct {
@@ -410,8 +447,8 @@ type LoginProvider struct {
 	Enabled              bool                `json:"enabled"`
 	RegistrationDisabled bool                `json:"registration_disabled"`
 	TokenExchange        TokenExchangeConfig `json:"token_exchange"`
-	// The configuration is only handed to super admins (nil for an
-	// admin), which managing a provider needs anyway.
+	// The configuration is only handed to admins (nil otherwise),
+	// which managing a provider needs anyway.
 	Config *ProviderConfig `json:"config"`
 	// The client secret is write-only: the API only reports
 	// whether one is stored, and the key it is encrypted under.
@@ -439,7 +476,10 @@ type ProviderConfig struct {
 // ProviderParams holds the parameters of every kind, as decoded
 // from a record: `Github` and `Google` use enabled + client id +
 // client secret, `Oidc` all of them (the rest stay zero for the
-// OAuth kinds). Requests are built per kind by the resource.
+// OAuth kinds). Requests are built per kind by the resource. The auth
+// api's OIDC `admin_groups` is left out: Cicada assigns no admin
+// from a login and refuses a provider setting them (400), so the
+// requests send them empty.
 type ProviderParams struct {
 	Enabled             bool     `json:"enabled"`
 	ClientId            string   `json:"client_id"`
@@ -452,7 +492,6 @@ type ProviderParams struct {
 	AdditionalScopes    []string `json:"additional_scopes"`
 	GroupsClaim         string   `json:"groups_claim"`
 	AllowedGroups       []string `json:"allowed_groups"`
-	AdminGroups         []string `json:"admin_groups"`
 }
 
 // ExternalLoginProvider is a provider as the auth api holds it,
@@ -522,13 +561,15 @@ func (k TrustedIssuerKeys) Value() string {
 	return ""
 }
 
+// WorkloadRule is a rule as decoded from a record. The auth api's
+// rule `admin` is left out: workload users are never admins (Cicada
+// refuses a rule setting it, 400), so the requests send it false.
 type WorkloadRule struct {
 	Id           string          `json:"id"`
 	Name         string          `json:"name"`
 	Enabled      bool            `json:"enabled"`
 	Claims       []WorkloadClaim `json:"claims"`
 	Groups       []string        `json:"groups"`
-	Admin        bool            `json:"admin"`
 	TokenTtlSecs int64           `json:"token_ttl_secs"`
 }
 

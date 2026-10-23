@@ -539,17 +539,16 @@ pub(super) async fn devices_suite() {
   assert_eq!(
     WriteRequest::change_events(&WriteRequest::CreatePolicy(
       CreatePolicy {
-        encryption_keys: None,
-        all_encryption_keys: false,
-        all_filesystems: false,
-        all_environments: false,
         name: String::from("device-events-policy"),
         enabled: true,
         groups: None,
-        filesystems: None,
+        roles: None,
+        capabilities: None,
         environments: None,
-        filesystem_write: false,
-        secret_write: false,
+        filesystems: None,
+        encryption_keys: None,
+        providers: Default::default(),
+        managed_groups: Default::default(),
       }
     ))
     .await,
@@ -676,8 +675,10 @@ pub(super) async fn device_keys_suite() {
     query::device::list_all_devices(
       &[String::from("keys-invalid")],
       &[],
+      &[],
       crate::db::sql::Page::default(),
       crate::db::sql::Sort::default(),
+      None,
     )
     .await
     .unwrap()
@@ -1049,8 +1050,10 @@ pub(super) async fn device_keys_suite() {
   let listed = query::device::list_all_devices(
     &[String::from("keys-device")],
     &[],
+    &[],
     crate::db::sql::Page::default(),
     crate::db::sql::Sort::default(),
+    None,
   )
   .await
   .unwrap();
@@ -1074,10 +1077,10 @@ pub(super) async fn device_keys_suite() {
       .await
       .unwrap();
   assert_eq!(key_list(&reused), [key_c.as_str()]);
-  let deleted = query::device::batch_delete_devices(vec![
-    reused.id.clone(),
-    other.id.clone(),
-  ])
+  let deleted = query::device::batch_delete_devices(
+    vec![reused.id.clone(), other.id.clone()],
+    None,
+  )
   .await
   .unwrap();
   assert_eq!(deleted.len(), 2);

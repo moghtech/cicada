@@ -202,8 +202,8 @@ fn loads_and_follows_changes() {
   core
     .write_raw(
       "CreatePolicy",
-      json!({ "name": "loader", "enabled": true, "groups": ["loader"], "filesystems": [fs["id"]], "all_filesystems": false,
-              "environments": [prod["id"]], "all_environments": false, "filesystem_write": false, "secret_write": false }),
+      json!({ "name": "loader", "enabled": true, "groups": ["loader"], "filesystems": [fs["id"]], "roles": ["reader"],
+              "environments": [prod["id"]] }),
     )
     .unwrap();
   let onboarding_key = core

@@ -15,6 +15,7 @@ use crate::{
     query,
     sql::{Page, Sort},
   },
+  permission::Access,
   ws::registry,
 };
 
@@ -23,12 +24,17 @@ impl Resolve<ReadArgs> for ListDevices {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    // The devices within the groups any device capability of the
+    // caller's reaches.
+    let access = Access::of(client).await?;
+    access.require_area("device")?;
     let mut devices = query::device::list_all_devices(
       &self.terms,
+      &self.groups,
       &registry::connected_ids(),
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
+      access.area_groups("device"),
     )
     .await?;
     for device in &mut devices {
@@ -43,8 +49,10 @@ impl Resolve<ReadArgs> for GetDevice {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require_area("device")?;
     let mut device = query::device::get_device(&self.id.0).await?;
+    access.ensure_sees("device", &device.groups)?;
     registry::overlay_connection(&mut device);
     Ok(device)
   }

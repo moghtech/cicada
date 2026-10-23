@@ -52,7 +52,6 @@ type workloadRuleModel struct {
 	Enabled      types.Bool           `tfsdk:"enabled"`
 	Claims       []workloadClaimModel `tfsdk:"claims"`
 	Groups       types.Set            `tfsdk:"groups"`
-	Admin        types.Bool           `tfsdk:"admin"`
 	TokenTtlSecs types.Int64          `tfsdk:"token_ttl_secs"`
 }
 
@@ -101,7 +100,6 @@ func (m *trustedIssuerModel) fromApi(ctx context.Context, r *client.TrustedIssue
 			Enabled:      types.BoolValue(rule.Enabled),
 			Claims:       claims,
 			Groups:       stringSetValue(ctx, rule.Groups, diags),
-			Admin:        types.BoolValue(rule.Admin),
 			TokenTtlSecs: types.Int64Value(rule.TokenTtlSecs),
 		})
 	}
@@ -125,15 +123,16 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 			"accounts and the like exchange the token their platform issues them for a short lived " +
 			"Cicada token at `POST /auth/token` (RFC 8693), instead of holding an API key. The first " +
 			"enabled rule whose claims all match decides; every token matching a rule acts as the " +
-			"rule's own user, with the rule's groups and admin flag. Stored on the Cicada database " +
+			"rule's own user, with the rule's groups. A workload user is never an admin: a rule grants " +
+			"access through its groups and the policies naming them. Stored on the Cicada database " +
 			"next to the issuers from the Core config (read only, no resource).\n\n" +
 			"Managing, and since the listing carries the issuers' configuration also refreshing, trusted " +
-			"issuers needs a **super-admin** api key or signing key (403 otherwise; the auth api's own " +
+			"issuers needs an **admin** api key or signing key (403 otherwise; the auth api's own " +
 			"requests, which take a key for these alone). Saving the issuer syncs the users of " +
 			"its rules, so rule changes reach the tokens already issued: removing a rule deletes its " +
-			"user, a rule's `groups` and `admin` apply to its user at once, and disabling a rule or the " +
+			"user, a rule's `groups` apply to its user at once, and disabling a rule or the " +
 			"issuer disables its users (their tokens are refused; enabled again, the same users work " +
-			"again). A workload user's groups, admin flag and enabled state are its rule's, and cannot " +
+			"again). A workload user's groups and enabled state are its rule's, and cannot " +
 			"be edited on the user: disable the rule to switch its user off. Narrowing a rule's " +
 			"`claims` only stops new exchanges: tokens already issued to workloads it no longer " +
 			"matches keep acting as its user until they expire, so disable or remove the rule to cut " +
@@ -222,8 +221,8 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 						},
 						"enabled": schema.BoolAttribute{
 							MarkdownDescription: "Whether the rule matches. Disabled, its user is disabled " +
-								"(the tokens it holds are refused) and keeps no groups or admin flag; enabled " +
-								"again, the same user works again. Defaults to `true`.",
+								"(the tokens it holds are refused) and keeps no groups; enabled again, the " +
+								"same user works again. Defaults to `true`.",
 							Optional: true,
 							Computed: true,
 							Default:  booldefault.StaticBool(true),
@@ -263,12 +262,6 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 							Computed:    true,
 							Default:     setdefault.StaticValue(emptyStringSet()),
 							Validators:  []validator.Set{setvalidator.ValueStringsAre(noSurroundingSpace)},
-						},
-						"admin": schema.BoolAttribute{
-							MarkdownDescription: "Whether the rule's user is an admin. Defaults to `false`.",
-							Optional:            true,
-							Computed:            true,
-							Default:             booldefault.StaticBool(false),
 						},
 						"token_ttl_secs": schema.Int64Attribute{
 							MarkdownDescription: "The lifetime of the Cicada tokens issued to the rule's " +
@@ -416,7 +409,10 @@ func ruleIds(planned, prior []workloadRuleModel) []string {
 }
 
 // issuerBody is the auth api's `issuer` (create and update share
-// it), `prior` the state's rules for an update.
+// it), `prior` the state's rules for an update. Each rule's `admin`
+// goes out false: the request replaces the whole issuer, and a
+// workload user is never an admin (Cicada refuses a rule setting it,
+// 400).
 func issuerBody(ctx context.Context, m *trustedIssuerModel, id string, prior []workloadRuleModel, diags *diag.Diagnostics) map[string]any {
 	keys := ""
 	if !m.Keys.IsNull() {
@@ -438,7 +434,7 @@ func issuerBody(ctx context.Context, m *trustedIssuerModel, id string, prior []w
 			"enabled":        rule.Enabled.ValueBool(),
 			"claims":         claims,
 			"groups":         stringSetToSlice(ctx, rule.Groups, diags),
-			"admin":          rule.Admin.ValueBool(),
+			"admin":          false,
 			"token_ttl_secs": rule.TokenTtlSecs.ValueInt64(),
 		})
 	}

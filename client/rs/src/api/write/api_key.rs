@@ -24,10 +24,10 @@ pub fn update_api_key() {}
 
 /// Update an api key. Response: [UpdateApiKeyResponse].
 ///
-/// The api key is managed by its owner, by an admin when the owner
-/// is not an admin, and by a super admin. Anyone else is refused
-/// (403 Forbidden). That includes an admin on another admin's key,
-/// even to disable it.
+/// The api key is managed by its owner, by an admin, and by a
+/// client holding `user:credential` on the owner's groups when the
+/// owner is not an admin. Anyone else is refused (403 Forbidden):
+/// only admins manage an admin's key, even to disable it.
 ///
 /// Enabling the key again, or letting a network into its whitelist
 /// the stored one does not, needs, from a session, a login within
@@ -80,10 +80,11 @@ pub fn batch_delete_api_keys() {}
 
 /// Batch delete api keys. Response: [BatchDeleteApiKeysResponse].
 ///
-/// Api keys are deleted by their owner, by an admin when the owner
-/// is not an admin, and by a super admin. Ids the caller may not
-/// manage are dropped from the batch rather than failing it, so the
-/// response holds only the keys deleted.
+/// Api keys are deleted by their owner, by an admin, and by a
+/// client holding `user:credential` on the owner's groups when the
+/// owner is not an admin. Ids the caller may not manage are dropped
+/// from the batch rather than failing it, so the response holds
+/// only the keys deleted.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

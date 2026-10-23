@@ -13,6 +13,13 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import {
+  groupsRequired,
+  holds,
+  managedGroups,
+  manages,
+  useMyAccess,
+} from "@/lib/access";
 import { keyedByParam } from "@/lib/keyed-page";
 import { publicKeyError, publicKeyValue } from "@/lib/signing-key";
 import { ActionIcon, Group, Text, TextInput } from "@mantine/core";
@@ -41,6 +48,14 @@ function OnboardingKeyPage() {
 
   useSetTitle(onboardingKey ? onboardingKey.name + " | Onboarding" : undefined);
   const impliedGroupAccess = useImpliedGroupAccess();
+  // `onboarding_key:update` / `:delete` reach the key while its
+  // groups all fall within their managed groups (an admin's: every
+  // key): without the update the page is view only.
+  const access = useMyAccess();
+  const canUpdate =
+    !!onboardingKey && manages(access, "onboarding_key:update", onboardingKey);
+  const canDelete =
+    !!onboardingKey && manages(access, "onboarding_key:delete", onboardingKey);
 
   const { mutateAsync: updateOnboardingKey } = useWrite("UpdateOnboardingKey", {
     onSuccess: () => {
@@ -94,6 +109,11 @@ function OnboardingKeyPage() {
   const groupsChanged =
     groups.length !== savedGroups.length ||
     groups.some((entry, i) => entry !== savedGroups[i]);
+  // Without onboarding_key:update on every group, the key keeps a
+  // group: Core refuses one of no group (403).
+  const groupsError = groups.length
+    ? null
+    : groupsRequired(access, "onboarding_key:update", "an onboarding key");
   // And the key max age it hands its devices.
   const savedKeyMaxAge = onboardingKey?.device_key_max_age_secs ?? 0;
   const [keyMaxAge, setKeyMaxAge] = useState(savedKeyMaxAge);
@@ -128,20 +148,25 @@ function OnboardingKeyPage() {
             status={new Date(onboardingKey.created_at).toLocaleString()}
             icon={ICONS.OnboardingKey}
             intent={onboardingKey.enabled ? "Good" : "Critical"}
-            onRename={async (name) =>
-              await updateOnboardingKey({ id: onboardingKey.id, name })
+            onRename={
+              canUpdate
+                ? async (name) =>
+                    await updateOnboardingKey({ id: onboardingKey.id, name })
+                : undefined
             }
             action={
-              <ConfirmDelete
-                entityType="Onboarding Key"
-                name={onboardingKey?.name ?? "Unknown"}
-                onConfirm={async () =>
-                  deleteOnboardingKey({ id: onboardingKey.id })
-                }
-                loading={deleteOnboardingKeyPending}
-                disabled={false}
-                iconOnly
-              />
+              holds(access, "onboarding_key:delete") && (
+                <ConfirmDelete
+                  entityType="Onboarding Key"
+                  name={onboardingKey?.name ?? "Unknown"}
+                  onConfirm={async () =>
+                    deleteOnboardingKey({ id: onboardingKey.id })
+                  }
+                  loading={deleteOnboardingKeyPending}
+                  disabled={!canDelete}
+                  iconOnly
+                />
+              )
             }
           />
 
@@ -150,29 +175,39 @@ function OnboardingKeyPage() {
               <>
                 <Text ff="monospace">Trusted issuer rule:</Text>
 
-                <TrustedIssuerRuleSelector
-                  value={{ issuer_id: issuerId, rule_id: ruleId }}
-                  onChange={({ issuer_id, rule_id }) => {
-                    setIssuerId(issuer_id);
-                    setRuleId(rule_id);
-                  }}
-                  onboardingKeyId={onboardingKey.id}
-                  selectProps={{ w: 550, maw: "90vw" }}
-                />
+                {canUpdate ? (
+                  <>
+                    <TrustedIssuerRuleSelector
+                      value={{ issuer_id: issuerId, rule_id: ruleId }}
+                      onChange={({ issuer_id, rule_id }) => {
+                        setIssuerId(issuer_id);
+                        setRuleId(rule_id);
+                      }}
+                      onboardingKeyId={onboardingKey.id}
+                      selectProps={{ w: 550, maw: "90vw" }}
+                    />
 
-                <ActionIcon
-                  aria-label="Save trusted issuer rule"
-                  onClick={() =>
-                    updateOnboardingKey({
-                      id: onboardingKey.id,
-                      issuer_id: issuerId.trim(),
-                      rule_id: ruleId.trim(),
-                    })
-                  }
-                  disabled={!ruleChanged || !issuerId.trim() || !ruleId.trim()}
-                >
-                  <Save size="1rem" />
-                </ActionIcon>
+                    <ActionIcon
+                      aria-label="Save trusted issuer rule"
+                      onClick={() =>
+                        updateOnboardingKey({
+                          id: onboardingKey.id,
+                          issuer_id: issuerId.trim(),
+                          rule_id: ruleId.trim(),
+                        })
+                      }
+                      disabled={
+                        !ruleChanged || !issuerId.trim() || !ruleId.trim()
+                      }
+                    >
+                      <Save size="1rem" />
+                    </ActionIcon>
+                  </>
+                ) : (
+                  <Text>
+                    {savedIssuerId} / {savedRuleId}
+                  </Text>
+                )}
               </>
             ) : (
               <>
@@ -184,6 +219,7 @@ function OnboardingKeyPage() {
                   value={publicKey}
                   error={publicKeyError(publicKey ?? "", "onboarding key")}
                   onChange={(e) => setPublicKey(e.target.value)}
+                  readOnly={!canUpdate}
                 />
 
                 <ActionIcon
@@ -196,6 +232,7 @@ function OnboardingKeyPage() {
                     })
                   }
                   disabled={
+                    !canUpdate ||
                     !publicKey?.trim() ||
                     publicKey === onboardingKey.public_key ||
                     publicKeyError(publicKey, "onboarding key") !== null
@@ -214,6 +251,7 @@ function OnboardingKeyPage() {
               onCheckedChange={(enabled) =>
                 updateOnboardingKey({ id: onboardingKey.id, enabled })
               }
+              disabled={!canUpdate}
               redDisabled
             />
           </Group>
@@ -226,12 +264,17 @@ function OnboardingKeyPage() {
               maw="90vw"
               value={groups}
               onChange={setGroups}
+              disabled={!canUpdate}
+              // Only groups the client manages: Core refuses a key
+              // handing out others.
+              within={managedGroups(access, "onboarding_key:update")}
               description={
                 "Devices onboarded with this key join these groups, and through them the policies granting access." +
                 (impliedGroupAccess.devices
                   ? " A group also reads the environment and filesystem named like it."
                   : "")
               }
+              error={canUpdate && groupsChanged ? groupsError : undefined}
             />
 
             <ActionIcon
@@ -242,7 +285,7 @@ function OnboardingKeyPage() {
                   groups,
                 })
               }
-              disabled={!groupsChanged}
+              disabled={!canUpdate || !groupsChanged || !!groupsError}
             >
               <Save size="1rem" />
             </ActionIcon>
@@ -257,6 +300,7 @@ function OnboardingKeyPage() {
               value={keyMaxAge}
               saved={savedKeyMaxAge}
               onChange={setKeyMaxAge}
+              disabled={!canUpdate}
               description="Devices onboarded with this key get this key max age. Devices onboarded earlier keep theirs."
             />
 
@@ -268,7 +312,7 @@ function OnboardingKeyPage() {
                   device_key_max_age_secs: keyMaxAge,
                 })
               }
-              disabled={keyMaxAge === savedKeyMaxAge}
+              disabled={!canUpdate || keyMaxAge === savedKeyMaxAge}
             >
               <Save size="1rem" />
             </ActionIcon>
@@ -283,6 +327,7 @@ function OnboardingKeyPage() {
               value={deleteAfter}
               saved={savedDeleteAfter}
               onChange={setDeleteAfter}
+              disabled={!canUpdate}
               description="Ephemeral devices: Core deletes a device onboarded with this key once it has been gone this long (no websocket, no signed request). Devices onboarded earlier keep theirs."
             />
 
@@ -294,7 +339,7 @@ function OnboardingKeyPage() {
                   device_delete_after_disconnect_secs: deleteAfter,
                 })
               }
-              disabled={deleteAfter === savedDeleteAfter}
+              disabled={!canUpdate || deleteAfter === savedDeleteAfter}
             >
               <Save size="1rem" />
             </ActionIcon>
@@ -308,6 +353,7 @@ function OnboardingKeyPage() {
               maw="90vw"
               value={whitelist}
               onChange={setWhitelist}
+              disabled={!canUpdate}
               description="CIDR ranges or ips this key may onboard devices from; onboarded devices inherit it unless they declare their own. Empty allows all ips."
             />
 
@@ -319,7 +365,7 @@ function OnboardingKeyPage() {
                   cidr_whitelist: whitelist,
                 })
               }
-              disabled={!whitelistChanged}
+              disabled={!canUpdate || !whitelistChanged}
             >
               <Save size="1rem" />
             </ActionIcon>

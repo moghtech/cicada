@@ -17,6 +17,7 @@ import { fmtDate, fmtUpperCamelcase, hexColorByIntention } from "mogh_ui";
 import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import { useRead, useUser } from "@/lib/hooks";
+import { holds, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
 import {
   ACTOR_ICONS,
@@ -78,13 +79,14 @@ const OPERATION_ICONS: Record<Types.LogOperation, typeof ICONS.User> = {
  * archives and deletes of the environments, filesystems and
  * encryption keys, failed ones included; see `TARGET_KINDS`),
  * newest first, with a dot on the bell while someone else made
- * writes the user has not seen. The trail is admin only
- * (`ListLogs`), so the other users get no bell, like they get no
+ * writes the user has not seen. The trail takes `log:read`
+ * (`ListLogs`), so the other clients get no bell, like they get no
  * Logs page.
  */
 export default function TopbarNotifications() {
   const user = useUser().data;
-  if (!user?.admin) return null;
+  const access = useMyAccess();
+  if (!user || !holds(access, "log:read")) return null;
   return <Notifications key={user.id} userId={user.id} />;
 }
 

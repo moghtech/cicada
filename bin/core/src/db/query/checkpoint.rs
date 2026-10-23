@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use cicada_client::{
   api::write::UpdateCheckpoint,
   entities::{
@@ -7,6 +9,8 @@ use cicada_client::{
       CheckpointTarget,
     },
     encryption_key::EncryptionKeyId,
+    environment::EnvironmentId,
+    filesystem::FilesystemId,
     typeid::ResourceId as _,
   },
 };
@@ -15,6 +19,7 @@ use mogh_error::{
   anyhow::{Context as _, anyhow},
 };
 use sqlx::Row as _;
+use uuid::Uuid;
 
 use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 use crate::db::{
@@ -123,6 +128,54 @@ pub async fn list_checkpoint_records(
 }
 
 /// A checkpoint's list item (no data envelope) by id.
+/// The container of a checkpoint: its node's filesystem, or its
+/// secret's environment.
+#[derive(Debug, Clone)]
+pub enum CheckpointContainer {
+  Filesystem(FilesystemId),
+  Environment(EnvironmentId),
+}
+
+/// The containers of `ids`' checkpoints, in one statement: the
+/// filesystem of a node's, the environment of a secret's, by
+/// checkpoint id. Ids of no checkpoint (or of a destroyed version's
+/// tombstone) are left out.
+pub async fn checkpoint_containers(
+  ids: &[CheckpointId],
+) -> mogh_error::Result<HashMap<String, CheckpointContainer>> {
+  let rows = sqlx::query(
+    "SELECT c.id, n.filesystem, s.environment
+     FROM checkpoints c
+     LEFT JOIN nodes n ON n.id = c.node_id
+     LEFT JOIN secrets s ON s.id = c.secret_id
+     WHERE c.id = ANY($1) AND c.destroyed_at IS NULL",
+  )
+  .bind(ids_uuid(ids)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the containers of checkpoints")?;
+  let mut containers = HashMap::with_capacity(rows.len());
+  for row in rows {
+    let id = CheckpointId::from_u128(
+      row.try_get::<Uuid, _>("id")?.as_u128(),
+    );
+    let container = match (
+      row.try_get::<Option<Uuid>, _>("filesystem")?,
+      row.try_get::<Option<Uuid>, _>("environment")?,
+    ) {
+      (Some(filesystem), _) => CheckpointContainer::Filesystem(
+        FilesystemId::from_u128(filesystem.as_u128()),
+      ),
+      (None, Some(environment)) => CheckpointContainer::Environment(
+        EnvironmentId::from_u128(environment.as_u128()),
+      ),
+      (None, None) => continue,
+    };
+    containers.insert(id.0, container);
+  }
+  Ok(containers)
+}
+
 pub async fn get_checkpoint_list_item(
   checkpoint_id: &str,
 ) -> mogh_error::Result<CheckpointListItem> {

@@ -15,7 +15,7 @@ pub struct DeviceRecord {
   /// The device public keys. A request signed by any of them
   /// authenticates as this device. More than one exists while a
   /// key rotation is in flight (the periphery registers its new
-  /// key before retiring the old one), or when an admin staged a
+  /// key before retiring the old one), or when a user staged a
   /// replacement key.
   pub public_keys: Vec<DevicePublicKey>,
   /// How long each public key authenticates, in seconds (at least
@@ -33,7 +33,7 @@ pub struct DeviceRecord {
   /// longest reconnect gap), counted from its last sign of life
   /// (see `last_seen_at`, its creation before any) or Core's own
   /// start, whichever is later. A disabled device is kept whatever
-  /// its window: an admin's hold. For the pods of a cluster,
+  /// its window: disabling it holds it. For the pods of a cluster,
   /// onboarded with a new key each: nothing comes back for one. 0:
   /// kept however long it is gone. A device onboarding with an
   /// onboarding key gets the key's

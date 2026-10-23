@@ -9,11 +9,24 @@ import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
 import ExpiresIn from "@/components/expires-in";
+import {
+  groupsRequired,
+  holds,
+  managedGroups,
+  manages,
+  useMyAccess,
+} from "@/lib/access";
+import { notifications } from "@mantine/notifications";
 
 export default function OnboardingKeysPage() {
   useSetTitle("Onboarding Keys");
 
   const inv = useInvalidate();
+  // `onboarding_key:update` / `:delete` reach the keys whose groups
+  // all fall within their managed groups (an admin's: every key).
+  const access = useMyAccess();
+  const locked = (key: Types.OnboardingKeyRecord) =>
+    !manages(access, "onboarding_key:update", key);
   const list = useEntityList({
     list: "ListOnboardingKeys",
     tableKey: "onboarding-keys-table-v2",
@@ -29,9 +42,21 @@ export default function OnboardingKeysPage() {
   });
   return (
     <Page title="Onboarding Keys" icon={ICONS.OnboardingKey}>
-      <ListToolbar list={list} create={<CreateOnboardingKey />} />
+      <ListToolbar
+        list={list}
+        create={
+          holds(access, "onboarding_key:create") && <CreateOnboardingKey />
+        }
+        canDelete={holds(access, "onboarding_key:delete")}
+      />
       <DataTable
         {...list.table}
+        selectOptions={{
+          ...list.table.selectOptions,
+          // The selection serves the batch delete.
+          canSelectRow: (row) =>
+            manages(access, "onboarding_key:delete", row.original),
+        }}
         columns={[
           {
             header: ({ column }) => (
@@ -62,10 +87,27 @@ export default function OnboardingKeysPage() {
             cell: ({ row }) => (
               <GroupMultiSelector
                 value={row.original.groups}
-                onChange={(groups) =>
-                  updateOnboardingKey({ id: row.original.id, groups })
-                }
+                onChange={(groups) => {
+                  // Core refuses a key of no group without
+                  // onboarding_key:update on every group.
+                  const refused = groups.length
+                    ? null
+                    : groupsRequired(
+                        access,
+                        "onboarding_key:update",
+                        "an onboarding key",
+                      );
+                  if (refused) {
+                    notifications.show({ message: refused, color: "red" });
+                    return;
+                  }
+                  updateOnboardingKey({ id: row.original.id, groups });
+                }}
                 onClick={(e) => e.stopPropagation()}
+                disabled={locked(row.original)}
+                // Only groups the client manages: Core refuses a key
+                // handing out others.
+                within={managedGroups(access, "onboarding_key:update")}
               />
             ),
           },
@@ -81,6 +123,7 @@ export default function OnboardingKeysPage() {
                   updateOnboardingKey({ id: row.original.id, cidr_whitelist })
                 }
                 onClick={(e) => e.stopPropagation()}
+                disabled={locked(row.original)}
               />
             ),
           },

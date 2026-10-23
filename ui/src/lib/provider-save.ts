@@ -9,7 +9,7 @@ import {
   planCicadaAuth,
   type CicadaAuthPlan,
 } from "@/lib/cicada";
-import { HOST_PATH_SUPER_ADMIN } from "@/lib/host-paths";
+import { HOST_PATH_ADMIN } from "@/lib/host-paths";
 import {
   IDENTITY_COMPANIONS,
   identityCompanionsError,
@@ -36,7 +36,7 @@ export const IDENTITY_CREDENTIAL_CONFLICT =
  * is refused: the server's rule (400), the provider must hold one
  * or the other. */
 export const IDENTITY_CLEAR_NEEDS_CREDENTIAL =
-  "Clearing the workload identity needs a credential in the same request: set a new credential, or as a super admin a credential file path.";
+  "Clearing the workload identity needs a credential in the same request: set a new credential, or as an admin a credential file path.";
 
 /** Where a draft leaves a provider's workload identity. */
 export type IdentityPlan = {
@@ -61,21 +61,21 @@ export type IdentityPlan = {
  * it replaces the identity, which is cleared along), and whether
  * the stored host paths go again (`resend`). As on the server, a
  * new path next to a credential is refused, so is clearing the
- * identity without one, and setting or changing the path takes a
- * super admin (`superAdmin`; any admin may clear it).
+ * identity without one, and setting or changing the path takes an
+ * admin (`admin`; anyone changing the connection may clear it).
  */
 export function planIdentity({
   stored,
   draft,
   credentialSent,
   resend,
-  superAdmin,
+  admin,
 }: {
   stored: string | null | undefined;
   draft: string | null | undefined;
   credentialSent: boolean;
   resend: boolean;
-  superAdmin: boolean;
+  admin: boolean;
 }): IdentityPlan {
   const storedPath = stored?.trim() || undefined;
   const newPath = draft?.trim() ? draft : undefined;
@@ -83,8 +83,8 @@ export function planIdentity({
     if (credentialSent) {
       return { on: true, error: IDENTITY_CREDENTIAL_CONFLICT };
     }
-    if (!superAdmin && newPath.trim() !== storedPath) {
-      return { on: true, error: HOST_PATH_SUPER_ADMIN };
+    if (!admin && newPath.trim() !== storedPath) {
+      return { on: true, error: HOST_PATH_ADMIN };
     }
     return { on: true, jwt_path: newPath };
   }

@@ -34,7 +34,7 @@ func (d *loginProviderDataSource) Schema(_ context.Context, _ datasource.SchemaR
 		MarkdownDescription: "Look up a stored login provider by `id` (its auth id, or its `loginprov_...` " +
 			"record id), `slug` or `name`. Names are not unique (slugs are): a name several providers " +
 			"share is an error, look those up by `slug`. Providers from the Core config are not stored, " +
-			"and not found here. Super admin only (the listing carries the providers' configuration).",
+			"and not found here. Admin only (the listing carries the providers' configuration).",
 		Attributes: map[string]schema.Attribute{
 			"id":                                lookupString("The provider id on the auth api, or the Cicada record id (`loginprov_...`)."),
 			"record_id":                         computedString("The Cicada record id (`loginprov_...`)."),
@@ -53,7 +53,6 @@ func (d *loginProviderDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"additional_scopes":                 computedStringSet("`Oidc` kind: scopes requested on top of openid, profile and email."),
 			"groups_claim":                      computedString("`Oidc` kind: the claim holding the user's groups."),
 			"allowed_groups":                    computedStringSet("`Oidc` kind: the groups allowed to log in (empty: everyone)."),
-			"admin_groups":                      computedStringSet("`Oidc` kind: the groups whose members are admins."),
 			"token_exchange_enabled":            computedBool("Whether the provider's tokens can be exchanged for Cicada tokens."),
 			"token_exchange_audiences":          computedStringSet("The other client ids whose tokens are accepted for exchange."),
 			"token_exchange_max_token_age_secs": computedInt64("The maximum age of a token accepted for exchange (0: until it expires)."),
@@ -141,7 +140,6 @@ type trustedIssuerRuleDataModel struct {
 	Enabled      types.Bool               `tfsdk:"enabled"`
 	Claims       []workloadClaimDataModel `tfsdk:"claims"`
 	Groups       types.Set                `tfsdk:"groups"`
-	Admin        types.Bool               `tfsdk:"admin"`
 	TokenTtlSecs types.Int64              `tfsdk:"token_ttl_secs"`
 }
 
@@ -158,7 +156,7 @@ func (d *trustedIssuerDataSource) Schema(_ context.Context, _ datasource.SchemaR
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a stored trusted issuer by `id` (its auth id, or its `issuer_...` " +
 			"record id) or `name`. Names are not unique: a name several issuers share is an error, look " +
-			"those up by `id`. Issuers from the Core config are not stored, and not found here. Super admin only (the " +
+			"those up by `id`. Issuers from the Core config are not stored, and not found here. Admin only (the " +
 			"listing carries the issuers' configuration).",
 		Attributes: map[string]schema.Attribute{
 			"id":                 lookupString("The issuer id on the auth api, or the Cicada record id (`issuer_...`)."),
@@ -173,7 +171,7 @@ func (d *trustedIssuerDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"rule_names":         computedStringList("The names of the issuer's rules, in order."),
 			"rules": schema.ListNestedAttribute{
 				MarkdownDescription: "The issuer's rules, in order: `id`, `name`, `enabled`, `claims` (each a `claim` " +
-					"and the `pattern` its value must match), `groups`, `admin` and `token_ttl_secs`.",
+					"and the `pattern` its value must match), `groups` and `token_ttl_secs`.",
 				Computed: true,
 				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 					"id":      computedString("The rule id (its user follows it)."),
@@ -187,8 +185,7 @@ func (d *trustedIssuerDataSource) Schema(_ context.Context, _ datasource.SchemaR
 							"pattern": computedString("The value to match, `*` matching any run of characters."),
 						}},
 					},
-					"groups":         computedStringSet("The groups the rule's user has."),
-					"admin":          computedBool("Whether the rule's user is an admin."),
+					"groups":         computedStringSet("The groups the rule's user has, and with them its access (a workload user is never an admin)."),
 					"token_ttl_secs": computedInt64("The lifetime of the tokens the rule's workloads get, in seconds."),
 				}},
 			},
@@ -254,7 +251,6 @@ func (d *trustedIssuerDataSource) Read(ctx context.Context, req datasource.ReadR
 			Enabled:      types.BoolValue(rule.Enabled),
 			Claims:       claims,
 			Groups:       stringSetValue(ctx, rule.Groups, &res.Diagnostics),
-			Admin:        types.BoolValue(rule.Admin),
 			TokenTtlSecs: types.Int64Value(rule.TokenTtlSecs),
 		})
 	}

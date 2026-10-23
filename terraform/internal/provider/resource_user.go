@@ -45,7 +45,6 @@ type userModel struct {
 	Enabled           types.Bool   `tfsdk:"enabled"`
 	Groups            types.Set    `tfsdk:"groups"`
 	Admin             types.Bool   `tfsdk:"admin"`
-	SuperAdmin        types.Bool   `tfsdk:"super_admin"`
 	CidrWhitelist     types.Set    `tfsdk:"cidr_whitelist"`
 	CreatedAt         types.String `tfsdk:"created_at"`
 	UpdatedAt         types.String `tfsdk:"updated_at"`
@@ -106,7 +105,6 @@ func (m *userModel) fromApi(ctx context.Context, u *client.User, diags *diag.Dia
 	m.Enabled = types.BoolValue(u.Enabled)
 	m.Groups = stringSetValue(ctx, u.Groups, diags)
 	m.Admin = types.BoolValue(u.Admin)
-	m.SuperAdmin = types.BoolValue(u.SuperAdmin)
 	m.CidrWhitelist = stringSetValue(ctx, u.CidrWhitelist, diags)
 	m.CreatedAt = types.StringValue(u.CreatedAt)
 	m.UpdatedAt = types.StringValue(u.UpdatedAt)
@@ -120,14 +118,14 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A local Cicada user. Users get access to filesystems and secrets through " +
 			"their groups (the access of the groups' policies, and read access to the environment and the " +
-			"filesystem named like each group), or through `admin`.\n\n" +
+			"filesystem named like each group), or as an admin (`admin`: every capability, and the powers no capability grants).\n\n" +
 			"The password can only be set at creation: a configured different password replaces the " +
 			"user, while removing `password` from the configuration keeps the stored one. `password_wo` " +
 			"keeps the password out of the Terraform state, its version replacing the user when it moves " +
 			"from one version to another. Users change their own password from the profile page.\n\n" +
 			"The user of a workload identity rule (see `cicada_trusted_issuer`) cannot be imported: " +
-			"the rule's first token exchange creates it, removing the rule deletes it, and its groups, " +
-			"admin flag and enabled state follow the rule and its issuer.",
+			"the rule's first token exchange creates it, removing the rule deletes it, its groups and " +
+			"enabled state follow the rule and its issuer, and it is never an admin.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The user id (`user_...`).",
@@ -191,15 +189,13 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Validators:  groupsValidators(),
 			},
 			"admin": schema.BoolAttribute{
-				MarkdownDescription: "Full API access as an administrator. Defaults to `false`: removing it from " +
-					"the configuration demotes the user, an imported admin included.",
-				Optional: true,
-				Computed: true,
-				Default:  booldefault.StaticBool(false),
-			},
-			"super_admin": schema.BoolAttribute{
-				MarkdownDescription: "Can elevate or demote the `admin` / `super_admin` of other users. Defaults " +
-					"to `false`: removing it from the configuration demotes the user, an imported super admin included.",
+				MarkdownDescription: "Whether the user is an admin, holding every capability on everything " +
+					"and the powers no capability grants (acting on other admins and on this flag, the login " +
+					"providers and trusted issuers, paths on the Core host, the app key, the `kms` flag, the " +
+					"supporter key). Creating a user with it, changing it, and any update or delete of an admin " +
+					"need an **admin** key (403 otherwise); the provider sends it on an update only when it " +
+					"changes. Revoking it from the last enabled admin is refused (409). Defaults to `false`: " +
+					"removing it from the configuration demotes the user, an imported admin included.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
@@ -326,7 +322,6 @@ func (r *userResource) Create(ctx context.Context, req resource.CreateRequest, r
 		"enabled":        plan.Enabled.ValueBool(),
 		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
 		"admin":          optBool(plan.Admin),
-		"super_admin":    optBool(plan.SuperAdmin),
 		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
 	}
 	forgetWriteOnly(plan.writeOnly())
@@ -370,18 +365,15 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
 		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
 	}
-	// `admin` / `super_admin` are super-admin-only: Core 403s any
-	// caller that is not a super admin when either is present, even
-	// when the value does not change anything. Both default to
-	// false, so they are known on every update — send them only
-	// when the elevation actually changes, and an admin api key can
-	// keep managing the rest of a user without admin. Any update of
-	// an admin user takes a super admin key.
+	// `admin` is an admin's to change: Core 403s any caller who is
+	// not an admin when it is present, even when the value does not
+	// change anything. It defaults to false, so it is known on every
+	// update — send it only when it actually changes, and a key
+	// holding `user:update` alone can keep managing the rest of a
+	// user without admin. Any update of an admin user takes an admin
+	// key.
 	if sendElevation(plan.Admin, state.Admin) {
 		body["admin"] = plan.Admin.ValueBool()
-	}
-	if sendElevation(plan.SuperAdmin, state.SuperAdmin) {
-		body["super_admin"] = plan.SuperAdmin.ValueBool()
 	}
 	if res.Diagnostics.HasError() {
 		return
@@ -391,14 +383,14 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		res.Diagnostics.AddError("Failed to update user", err.Error())
 		return
 	}
-	// Core drops `enabled`, `admin` and `super_admin` from a user's
-	// update of itself, applying the rest: on the provider's own user
-	// such a change would otherwise fail as an inconsistent result.
-	// State records what Core stored, and the error says why.
+	// Core drops `enabled` and `admin` from a user's update of itself,
+	// applying the rest: on the provider's own user such a change
+	// would otherwise fail as an inconsistent result. State records
+	// what Core stored, and the error says why.
 	if dropped := droppedSelfFlags(body, &user); len(dropped) > 0 {
 		res.Diagnostics.AddAttributeError(path.Root(strings.Trim(dropped[0], "`")), "Cannot change the flags of the provider's own user",
 			fmt.Sprintf("Cicada does not let a user change its own %s: it drops them from the update and applies the "+
-				"rest, and %q is the user this provider authenticates as. Change them with another super admin's key, or "+
+				"rest, and %q is the user this provider authenticates as. Change them with another admin's key, or "+
 				"configure the stored value.", strings.Join(dropped, " / "), user.Username))
 	}
 	// An update never sends the password: the plan holds the configured
@@ -412,14 +404,14 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 }
 
 // droppedSelfFlags lists the flags an UpdateUser body sent which the
-// updated user does not hold: Core drops `enabled`, `admin` and
-// `super_admin` from a user's update of itself.
+// updated user does not hold: Core drops `enabled` and `admin` from a
+// user's update of itself.
 func droppedSelfFlags(body map[string]any, user *client.User) []string {
 	var dropped []string
 	for _, flag := range []struct {
 		name   string
 		stored bool
-	}{{"enabled", user.Enabled}, {"admin", user.Admin}, {"super_admin", user.SuperAdmin}} {
+	}{{"enabled", user.Enabled}, {"admin", user.Admin}} {
 		if sent, ok := body[flag.name].(bool); ok && sent != flag.stored {
 			dropped = append(dropped, "`"+flag.name+"`")
 		}
@@ -427,9 +419,9 @@ func droppedSelfFlags(body map[string]any, user *client.User) []string {
 	return dropped
 }
 
-// sendElevation reports whether an `admin` / `super_admin` value
-// belongs in an UpdateUser body: only a known plan value that differs
-// from state (an unknown / null one carries no intent).
+// sendElevation reports whether an `admin` value belongs in an
+// UpdateUser body: only a known plan value that differs from state
+// (an unknown / null one carries no intent).
 func sendElevation(planned, prior types.Bool) bool {
 	if planned.IsNull() || planned.IsUnknown() {
 		return false
@@ -439,20 +431,20 @@ func sendElevation(planned, prior types.Bool) bool {
 
 // ImportState refuses the user of a workload identity rule, which
 // isn't Terraform's to manage: the rule's first token exchange
-// creates it and removing the rule deletes it, and its groups, admin
-// flag and enabled state are the rule's (and its issuer's), synced
-// whenever the issuer is saved, which Core refuses to edit on the
-// user (400) — an update, which always sends `groups` and `enabled`,
-// could never apply. Whatever else the lookup finds (or fails with)
-// is left to the refresh following the import.
+// creates it and removing the rule deletes it, and its groups and
+// enabled state are the rule's (and its issuer's), synced whenever
+// the issuer is saved, which Core refuses to edit on the user (400)
+// — an update, which always sends `groups` and `enabled`, could never
+// apply. Whatever else the lookup finds (or fails with) is left to
+// the refresh following the import.
 func (r *userResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
 	var user client.User
 	if err := r.client.Read(ctx, "GetUser", map[string]any{"id": req.ID}, &user); err == nil && user.Workload != nil {
 		res.Diagnostics.AddError("Cannot import a workload user", fmt.Sprintf(
 			"User %q (%s) is the user of the workload identity rule %q of the trusted issuer %q. The rule's "+
-				"first token exchange creates it and removing the rule deletes it, and its groups, admin flag "+
-				"and enabled state follow the rule and its issuer, which Cicada refuses to edit on the user. "+
-				"Manage the rule instead (`cicada_trusted_issuer`): disable it to disable the user.",
+				"first token exchange creates it and removing the rule deletes it, and its groups and enabled "+
+				"state follow the rule and its issuer, which Cicada refuses to edit on the user. Manage the "+
+				"rule instead (`cicada_trusted_issuer`): disable it to disable the user.",
 			user.Username, user.Id, user.Workload.RuleId, user.Workload.IssuerId))
 		return
 	}

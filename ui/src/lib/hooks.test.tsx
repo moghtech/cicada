@@ -312,9 +312,9 @@ describe("forbiddenMessage", () => {
     expect(
       forbiddenMessage({
         status: 403,
-        result: { error: "Only a super admin can", trace: ["cause"] },
+        result: { error: "Only an admin can", trace: ["cause"] },
       }),
-    ).toBe("Only a super admin can | cause");
+    ).toBe("Only an admin can | cause");
   });
 
   it("ignores any other failure", () => {
@@ -549,9 +549,13 @@ describe("useSelectorSearch", () => {
 });
 
 describe("useNodeAncestors", () => {
-  it("walks up the parents, and again once a rename invalidates FindNode", async () => {
+  it("walks up the parents, and again once a rename invalidates FindNodeMetadata", async () => {
     let name = "apps";
-    mocks.read.mockImplementation(async (_type, params) => {
+    mocks.read.mockImplementation(async (type, params) => {
+      // The folders' metadata: nothing decrypted, file:list enough.
+      if (type !== "FindNodeMetadata") {
+        throw new Error(`unexpected read ${type}`);
+      }
       const { inode } = params as { inode: number };
       return inode === 3
         ? { inode: 3, name, parent: 2 }
@@ -569,7 +573,9 @@ describe("useNodeAncestors", () => {
 
     name = "services";
     // What the rename / move writes invalidate.
-    await act(() => client.invalidateQueries({ queryKey: ["FindNode"] }));
+    await act(() =>
+      client.invalidateQueries({ queryKey: ["FindNodeMetadata"] }),
+    );
     await waitFor(() =>
       expect(result.current.data?.[1]).toEqual({ inode: 3, name: "services" }),
     );
@@ -903,7 +909,7 @@ describe("write hooks on a refusal for an old login", () => {
   it("notifies any other 403 as the write's failure", async () => {
     const forbidden = {
       status: 403,
-      result: { error: "Only a super admin can do that", trace: [] },
+      result: { error: "Only an admin can do that", trace: [] },
     };
     mocks.write.mockRejectedValue(forbidden);
     const onError = vi.fn();

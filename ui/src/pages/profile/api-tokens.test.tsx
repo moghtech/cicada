@@ -25,7 +25,7 @@ vi.mock("cicada_client", async (importOriginal) => {
     CicadaClient: () => ({
       read: mocks.read,
       write: mocks.write,
-      getUser: async () => ({ id: "me", admin: false, super_admin: false }),
+      getUser: async () => ({ id: "me", admin: false }),
     }),
   };
 });

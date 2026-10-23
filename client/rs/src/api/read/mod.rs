@@ -5,6 +5,7 @@ use typeshare::typeshare;
 #[cfg(feature = "utoipa")]
 pub mod openapi;
 
+mod access;
 mod api_key;
 mod api_token;
 mod archive;
@@ -15,6 +16,7 @@ mod encryption_key;
 mod environment;
 mod filesystem;
 mod group;
+mod health;
 mod log;
 mod login_provider;
 mod node;
@@ -22,6 +24,7 @@ mod onboarding_key;
 mod policy;
 mod provider;
 mod recovery_key;
+mod role;
 mod search;
 mod secret;
 mod secret_mapping;
@@ -29,6 +32,7 @@ mod signing_key;
 mod trusted_issuer;
 mod user;
 
+pub use access::*;
 pub use api_key::*;
 pub use api_token::*;
 pub use archive::*;
@@ -39,6 +43,7 @@ pub use encryption_key::*;
 pub use environment::*;
 pub use filesystem::*;
 pub use group::*;
+pub use health::*;
 pub use log::*;
 pub use login_provider::*;
 pub use node::*;
@@ -46,6 +51,7 @@ pub use onboarding_key::*;
 pub use policy::*;
 pub use provider::*;
 pub use recovery_key::*;
+pub use role::*;
 pub use search::*;
 pub use secret::*;
 pub use secret_mapping::*;
@@ -153,16 +159,18 @@ pub struct GetCoreInfoResponse {
   responses(
     (status = 200, description = "The user's username and avatar", body = GetUsernameResponse),
     (status = 400, description = "Malformed user id", body = mogh_error::Serror),
-    (status = 403, description = "Users only", body = mogh_error::Serror),
+    (status = 403, description = "Users only, with user:list on another user's groups", body = mogh_error::Serror),
     (status = 404, description = "User not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_username() {}
 
-/// Gets the username and avatar of any user, for any user client
-/// (devices are refused, 403). A malformed id is a 400, an id
-/// matching no user a 404.
+/// Gets the username and avatar of a user, for user clients
+/// (devices are refused, 403). The caller's own needs nothing,
+/// another user's `user:list` on its groups (a new install's base
+/// policy grants it over every group). A malformed id is a 400, an
+/// id matching no user a 404.
 /// Response: [GetUsernameResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

@@ -139,12 +139,12 @@ func requestsOf(t *testing.T, name string, fake *fakeCore) []string {
 // stored inline credential onto a new `encryption_key` with
 // UpdateProviderEncryptionKey whenever the key is the only credential
 // change, on every kind: the credential is not sent (Core counts a
-// re-sent one as a credential change, a super admin's on a provider
-// encryption keys live on, verifies it against a `Cicada` remote again
-// and resyncs the sourced filesystems), the update follows only for the
-// other changes the plan makes, and a new credential, endpoint or
-// `credential_id` keeps the one update carrying the credential under
-// the new key.
+// re-sent one as a credential change, taking `encryption_key:custody`
+// on a provider encryption keys live on, verifies it against a
+// `Cicada` remote again and resyncs the sourced filesystems), the
+// update follows only for the other changes the plan makes, and a new
+// credential, endpoint or `credential_id` keeps the one update
+// carrying the credential under the new key.
 func TestProviderCredentialKeyMoves(t *testing.T) {
 	str := types.StringValue
 	const (

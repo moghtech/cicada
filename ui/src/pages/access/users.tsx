@@ -7,9 +7,17 @@ import {
   Page,
 } from "mogh_ui";
 import { useInvalidate, useSetTitle, useUser, useWrite } from "@/lib/hooks";
+import {
+  groupsRequired,
+  holds,
+  managedGroups,
+  manages,
+  useMyAccess,
+} from "@/lib/access";
 import { ICONS } from "@/lib/icons";
 import { timestampColumns } from "@/lib/list";
 import { Types } from "cicada_client";
+import { notifications } from "@mantine/notifications";
 import { useMemo } from "react";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
@@ -20,6 +28,7 @@ export default function UsersPage() {
   useSetTitle("Users");
 
   const client = useUser().data;
+  const access = useMyAccess();
   const loginOptions = useLoginOptions().data;
   const inv = useInvalidate();
   const list = useEntityList({
@@ -41,16 +50,25 @@ export default function UsersPage() {
   const Table = useMemo(() => {
     // The server side rules, mirrored so the switches read as they
     // behave (as on the user page): users cannot disable or demote
-    // themselves, only a super admin changes admin flags or edits
-    // another admin at all (admins manage the users without admin),
-    // and the groups, admin flag and enabled state of a workload
-    // user are its rule's.
+    // themselves, only an admin changes the admin flag or edits
+    // another admin at all, `user:update` reaches the users without
+    // admin whose groups all fall within its managed groups, and the
+    // groups and enabled state of a workload user are its rule's (it
+    // is never an admin).
     const isSelf = (user: Types.UserListItem) => user.id === client?.id;
     const locked = (user: Types.UserListItem) =>
-      (user.admin || user.super_admin) && !client?.super_admin && !isSelf(user);
+      !manages(access, "user:update", user);
     return (
       <DataTable
         {...table}
+        selectOptions={{
+          ...table.selectOptions,
+          // The selection serves the batch delete: the users the
+          // client may delete, never itself.
+          canSelectRow: (row) =>
+            !isSelf(row.original) &&
+            manages(access, "user:delete", row.original),
+        }}
         columns={[
           {
             header: ({ column }) => (
@@ -102,33 +120,7 @@ export default function UsersPage() {
                   updateUser({ id: row.original.id, admin })
                 }
                 disabled={
-                  !client?.super_admin ||
-                  isSelf(row.original) ||
-                  !!row.original.workload
-                }
-                redDisabled={false}
-              />
-            ),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Super Admin"
-                sortDescFirst
-              />
-            ),
-            id: Types.UserSortBy.SuperAdmin,
-            accessorKey: "super_admin",
-            sortDescFirst: true,
-            cell: ({ row }) => (
-              <EnableSwitch
-                checked={row.original.super_admin}
-                onCheckedChange={(super_admin) =>
-                  updateUser({ id: row.original.id, super_admin })
-                }
-                disabled={
-                  !client?.super_admin ||
+                  !access.admin ||
                   isSelf(row.original) ||
                   !!row.original.workload
                 }
@@ -142,11 +134,23 @@ export default function UsersPage() {
             cell: ({ row }) => (
               <GroupMultiSelector
                 value={row.original.groups}
-                onChange={(groups) =>
-                  updateUser({ id: row.original.id, groups })
-                }
+                onChange={(groups) => {
+                  // Core refuses a user of no group without
+                  // user:update on every group.
+                  const refused = groups.length
+                    ? null
+                    : groupsRequired(access, "user:update", "a user");
+                  if (refused) {
+                    notifications.show({ message: refused, color: "red" });
+                    return;
+                  }
+                  updateUser({ id: row.original.id, groups });
+                }}
                 onClick={(e) => e.stopPropagation()}
                 disabled={locked(row.original) || !!row.original.workload}
+                // Only into groups the client manages: Core refuses
+                // a user outside them.
+                within={managedGroups(access, "user:update")}
               />
             ),
           },
@@ -170,12 +174,15 @@ export default function UsersPage() {
         ]}
       />
     );
-  }, [table, client?.id, client?.super_admin]);
+  }, [table, client?.id, access]);
   return (
     <Page title="Users" icon={ICONS.User}>
       <ListToolbar
         list={list}
-        create={loginOptions?.local && <CreateUser />}
+        create={
+          loginOptions?.local && holds(access, "user:create") && <CreateUser />
+        }
+        canDelete={holds(access, "user:delete")}
         deleteLabel={(user) => user.username}
       />
       {Table}

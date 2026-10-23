@@ -228,7 +228,7 @@ func TestSupporterKeyWriteOnly(t *testing.T) {
 }
 
 // TestSupporterKeyRefused checks Core's refusals reach the user with
-// what to do: a 403 names the super-admin key the api takes, a 400 (a
+// what to do: a 403 names the admin key the api takes, a 400 (a
 // key which does not verify) passes Core's reason on. Nothing is
 // recorded either way: Core changed nothing.
 func TestSupporterKeyRefused(t *testing.T) {
@@ -237,7 +237,7 @@ func TestSupporterKeyRefused(t *testing.T) {
 		message string
 		hint    string
 	}{
-		{http.StatusForbidden, "Only admins can manage the supporter key", "super-admin api key or signing key"},
+		{http.StatusForbidden, "Only admins can manage the supporter key", "an admin's api key or signing key"},
 		{http.StatusBadRequest, "Invalid supporter key | The root signature does not verify", "The root signature does not verify"},
 	} {
 		_, cl := newFakeCore(t, map[string]fakeHandler{"/supporter/write/SetSupporterKey": apiError(c.status, c.message)})
@@ -389,7 +389,7 @@ func TestSupporterBrandingLifecycle(t *testing.T) {
 
 // TestSupporterBrandingRefused checks Core's 400 for a branding set
 // while no organization's or sponsor's key is in use tells the user to
-// set the key first, and the 403 names the super-admin key.
+// set the key first, and the 403 names the admin key.
 func TestSupporterBrandingRefused(t *testing.T) {
 	for _, c := range []struct {
 		status  int
@@ -397,7 +397,7 @@ func TestSupporterBrandingRefused(t *testing.T) {
 		hint    string
 	}{
 		{http.StatusBadRequest, "Branding is for the supporter keys of organizations and sponsors: no such key is in use and verifies", "depends_on"},
-		{http.StatusForbidden, "Only admins can manage the supporter key", "super-admin api key or signing key"},
+		{http.StatusForbidden, "Only admins can manage the supporter key", "an admin's api key or signing key"},
 	} {
 		_, cl := newFakeCore(t, map[string]fakeHandler{"/supporter/write/SetSupporterBranding": apiError(c.status, c.message)})
 		r := &supporterBrandingResource{baseResource{client: cl}}

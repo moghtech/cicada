@@ -8,8 +8,10 @@ use axum::{body::to_bytes, http::HeaderMap};
 use cicada_client::{
   api::write::{
     CreateEnvironment, CreatePolicy, CreateSecret, CreateUser,
+    UpdatePolicy,
   },
   entities::{
+    capability::Capability,
     log::{LogRecord, LogTargetKind},
     typeid::decode_any,
   },
@@ -31,7 +33,6 @@ async fn grouped_client(username: &str, group: &str) -> Client {
     enabled: true,
     groups: Some(vec![String::from(group)]),
     admin: Some(false),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -47,7 +48,6 @@ async fn client(username: &str, admin: bool) -> Client {
     enabled: true,
     groups: None,
     admin: Some(admin),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -724,17 +724,20 @@ pub(crate) async fn vault_kv_suite() {
                 environments: Vec<EnvironmentId>,
                 secret_write: bool| {
     query::policy::create_policy(CreatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: false,
       name: String::from(name),
       enabled: true,
       groups: Some(vec![String::from(name)]),
+      roles: Some(vec![String::from(if secret_write {
+        "writer"
+      } else {
+        "reader"
+      })]),
+      capabilities: None,
+      environments: crate::db::tests::scope(Some(environments)),
       filesystems: None,
-      all_filesystems: false,
-      environments: Some(environments),
-      all_environments: false,
-      filesystem_write: false,
-      secret_write,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
   };
   let nested = grouped_client("kv-nested", "kv-nested").await;
@@ -2316,4 +2319,129 @@ fn folders_lead_down_to_granted_environments() {
   assert!(folders("app/prod/x").is_empty());
   // Unscoped: nothing to lead to, every child is readable.
   assert!(folders_below(&None, "app").is_empty());
+}
+
+/// The Vault API on the secret capabilities, one at a time: LIST
+/// and the metadata reads need `secret:list`, the reads
+/// `secret:read`, a write of a new name `secret:create` and of an
+/// existing one `secret:update`, delete `secret:delete`, undelete
+/// `secret:restore`, destroy `secret:purge`.
+pub(crate) async fn vault_capability_suite() {
+  let admin = client("kv-cap-admin", true).await;
+  // A group named otherwise than the environment: implied access
+  // would read it.
+  let user = grouped_client("kv-cap-user", "kv-cap-group").await;
+  let key =
+    crate::db::tests::seeded_memory_key("kv-cap-key", 132).await;
+  let environment =
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: String::from("kv-cap"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap();
+  ok(put(&admin, "kv-cap/a", write_body("a1")).await);
+  let policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("kv-cap-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("kv-cap-group")]),
+    roles: None,
+    capabilities: Some(vec![Capability::SecretList]),
+    environments: Some(vec![environment.id.0.clone()]),
+    filesystems: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
+  })
+  .await
+  .unwrap();
+  let set = async |capabilities: &[Capability]| {
+    query::policy::update_policy(UpdatePolicy {
+      id: policy.id.clone(),
+      name: None,
+      enabled: None,
+      groups: None,
+      roles: None,
+      capabilities: Some(capabilities.to_vec()),
+      environments: None,
+      filesystems: None,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
+    })
+    .await
+    .unwrap();
+  };
+  let forbidden = StatusCode::FORBIDDEN;
+
+  // `secret:list`: the names and the metadata, never a value or a
+  // write.
+  let listed = body_json(list(&user, "kv-cap").await).await;
+  assert_eq!(listed["data"]["keys"], json!(["a"]));
+  ok(get_metadata(&user, "kv-cap/a").await);
+  assert_eq!(
+    err_status(get(&user, "kv-cap/a", None).await),
+    forbidden
+  );
+  assert_eq!(
+    err_status(put(&user, "kv-cap/b", write_body("b1")).await),
+    forbidden
+  );
+
+  // `secret:read`: the values, without the listing.
+  set(&[Capability::SecretRead]).await;
+  let read = body_json(get(&user, "kv-cap/a", None).await).await;
+  assert_eq!(read["data"]["data"]["value"], "a1");
+
+  // `secret:create`: a new name, never an existing one's update.
+  set(&[Capability::SecretCreate]).await;
+  ok(put(&user, "kv-cap/b", write_body("b1")).await);
+  assert_eq!(
+    err_status(put(&user, "kv-cap/a", write_body("a2")).await),
+    forbidden
+  );
+  // `secret:update`: the other way round.
+  set(&[Capability::SecretUpdate]).await;
+  ok(put(&user, "kv-cap/a", write_body("a2")).await);
+  assert_eq!(
+    err_status(put(&user, "kv-cap/c", write_body("c1")).await),
+    forbidden
+  );
+
+  // `secret:delete` archives; `secret:restore` brings it back.
+  set(&[Capability::SecretDelete]).await;
+  ok(delete(&user, "kv-cap/a").await);
+  assert_eq!(
+    err_status(undelete_path(&user, "kv-cap/a").await),
+    forbidden
+  );
+  set(&[Capability::SecretRestore]).await;
+  ok(undelete_path(&user, "kv-cap/a").await);
+
+  // Destroying versions removes their data for good:
+  // `secret:purge` alone does it.
+  let destroy_v1 = async || {
+    super::delete::destroy(
+      Method::POST,
+      Extension(user.clone()),
+      RequestIp(TEST_IP),
+      VaultPath(String::from("kv-cap/a")),
+      Bytes::from(json!({"versions": [1]}).to_string()),
+    )
+    .await
+  };
+  set(&[Capability::SecretDelete, Capability::SecretRestore]).await;
+  assert_eq!(err_status(destroy_v1().await), forbidden);
+  set(&[Capability::SecretPurge]).await;
+  ok(destroy_v1().await);
+
+  query::policy::delete_policy(policy.id).await.unwrap();
+  for _ in 0..2 {
+    query::environment::delete_environment(environment.id.clone())
+      .await
+      .unwrap();
+  }
+  crate::db::tests::purge_key(&key.id).await;
 }

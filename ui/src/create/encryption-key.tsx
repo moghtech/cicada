@@ -97,9 +97,9 @@ function CreateEncryptionKeyForm({
     ...lockedValues(lock),
   };
   const inv = useInvalidate();
-  // A Disk key's file lives in Core's key directory, unless a super
-  // admin names an absolute path on the Core host.
-  const superAdmin = useUser().data?.super_admin ?? false;
+  // A Disk key's file lives in Core's key directory, unless an admin
+  // names an absolute path on the Core host.
+  const admin = useUser().data?.admin ?? false;
   const [created, setCreated] = useState<Types.EncryptionKeyRecord | null>(
     null,
   );
@@ -141,7 +141,7 @@ function CreateEncryptionKeyForm({
       // combined by hand rather than through the spread.
       path: (path, values) =>
         values.kind === Types.EncryptionKeyKind.Disk
-          ? diskPathError(path, superAdmin)
+          ? diskPathError(path, admin)
           : (moduleValidators.path?.(path, values) ?? null),
       // Until the provider's kind is loaded the module fields are
       // unknown, so the key cannot be submitted yet either.

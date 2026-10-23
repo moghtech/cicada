@@ -49,9 +49,9 @@ pub const WS_CLOSE_PROTOCOL_MISMATCH: u16 = 4001;
 
 /// The [WsKick] reason when the public key the connection was
 /// admitted under is no longer one of the device's (a rotation
-/// retired it, or an admin replaced it). Core kicks with exactly
-/// this text, and the device runtime matches it to reconnect at
-/// once, signing with a current key.
+/// retired it, or an UpdateDevice replaced it). Core kicks with
+/// exactly this text, and the device runtime matches it to
+/// reconnect at once, signing with a current key.
 pub const KICK_KEY_REMOVED: &str = "device public key removed";
 
 /// The [WsKick] reason when a newer connection of the same device

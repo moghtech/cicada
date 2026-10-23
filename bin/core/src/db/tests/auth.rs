@@ -1,9 +1,9 @@
 use super::*;
 
 /// The first-user bootstrap: the first sign up of an instance
-/// becomes its (enabled) super admin, and two sign ups arriving
+/// becomes its (enabled) admin, and two sign ups arriving
 /// together both pass the auth server's "no users exist" check.
-/// The insert re-decides it under the SuperAdminGuard's advisory
+/// The insert re-decides it under the AdminGuard's advisory
 /// lock, so exactly one of them takes the flags and the loser is a
 /// plain user.
 ///
@@ -18,20 +18,19 @@ pub(super) async fn bootstrap_race_suite() {
 
   // A workload of a trusted issuer from the Core config can get
   // here before anybody signed up. Its user is not the first user:
-  // it never takes the super admin flag, and must not take it away
+  // it never takes the admin flag, and must not take it away
   // from whoever signs up first either.
   let (workload, created) = crate::db::tests::orphan_workload_user(
     "bootstrapCi00001",
     "deploy",
     "Bootstrap Deploy",
     &["deployers"],
-    true,
     "repo:org/repo:ref:refs/heads/main",
   )
   .await;
   assert!(created);
-  assert!(workload.enabled && workload.admin);
-  assert!(!workload.super_admin);
+  // A rule makes no admin.
+  assert!(workload.enabled && !workload.admin);
   assert!(query::user::no_users_exist().await.unwrap());
 
   // Both are told no users exist, exactly as the auth server
@@ -52,9 +51,9 @@ pub(super) async fn bootstrap_race_suite() {
   let mut supers = Vec::new();
   for id in &ids {
     let user = query::user::get_user(id).await.unwrap();
-    if user.super_admin {
-      assert!(user.admin, "the super admin is an admin");
-      assert!(user.enabled, "the super admin is enabled");
+    if user.admin {
+      assert!(user.admin, "the admin is an admin");
+      assert!(user.enabled, "the admin is enabled");
       supers.push(user.username.clone());
     } else {
       // The loser is a plain user, enabled only if the instance
@@ -68,10 +67,10 @@ pub(super) async fn bootstrap_race_suite() {
       );
     }
   }
-  assert_eq!(supers.len(), 1, "exactly one super admin: {supers:?}");
+  assert_eq!(supers.len(), 1, "exactly one admin: {supers:?}");
 
   // Leave the empty table the next race (and suite) expects. The
-  // guard refuses to delete the last super admin, so this goes
+  // guard refuses to delete the last admin, so this goes
   // around it (nothing else exists to protect yet).
   let empty_users = async || {
     sqlx::query("DELETE FROM users WHERE workload_issuer IS NULL")
@@ -94,7 +93,6 @@ pub(super) async fn bootstrap_race_suite() {
         avatar: None,
         enabled: first,
         admin: Some(first),
-        super_admin: Some(first),
         groups: None,
         cidr_whitelist: None,
       },
@@ -121,7 +119,7 @@ pub(super) async fn bootstrap_race_suite() {
       .contains("registration is disabled")
   );
   let first = created.into_iter().next().unwrap().unwrap();
-  assert!(query::user::get_user(&first).await.unwrap().super_admin);
+  assert!(query::user::get_user(&first).await.unwrap().admin);
 
   // Leave the empty table the next suite expects (the workload
   // user goes too).
@@ -330,17 +328,19 @@ pub(super) async fn auth_client_suite() {
     )
     .await;
     query::policy::create_policy(CreatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: false,
       name: String::from("auth-suite-all-policy"),
       enabled: true,
       groups: Some(vec![String::from("auth-suite-all")]),
-      filesystems: None,
-      all_filesystems: true,
-      environments: None,
-      all_environments: true,
-      filesystem_write: false,
-      secret_write: false,
+      roles: None,
+      capabilities: Some(vec![
+        Capability::SecretRead,
+        Capability::FileRead,
+      ]),
+      environments: scope_all(),
+      filesystems: scope_all(),
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
     .await
     .unwrap();
@@ -526,8 +526,7 @@ pub(super) async fn auth_client_suite() {
       user_client("auth-suite-key-owner", false, Vec::new()).await;
     let other =
       user_client("auth-suite-key-other", false, Vec::new()).await;
-    let key_admin =
-      user_client("auth-suite-key-admin", true, Vec::new()).await;
+    let key_manager = manager_client("auth-suite-key-manager").await;
     let device_client = Client::Device(device.clone());
     let mint = |client: &Client, name: &str| {
       let user = client.as_user().unwrap().id.clone();
@@ -582,32 +581,34 @@ pub(super) async fn auth_client_suite() {
         .unwrap()
         .enabled
     );
-    // Admins manage the keys of users without admin...
-    assert!(!update(&key_admin, &foreign.id).await.unwrap().enabled);
-    // ...and their own, but not another admin's, not even to
-    // disable it: that is a super admin's.
+    // Managers manage the keys of users without admin...
+    assert!(
+      !update(&key_manager, &foreign.id).await.unwrap().enabled
+    );
+    // ...and their own, but not an admin's, not even to disable
+    // it: that is an admin's.
     let peer_admin =
       user_client("auth-suite-key-peer", true, Vec::new()).await;
-    let key_root = super_admin_client("auth-suite-key-root").await;
-    let own = mint(&key_admin, "auth-suite-admin-own").await.unwrap();
+    let key_root = admin_client("auth-suite-key-root").await;
+    let own =
+      mint(&key_manager, "auth-suite-manager-own").await.unwrap();
     let peer = mint(&peer_admin, "auth-suite-peer").await.unwrap();
-    assert!(!update(&key_admin, &own.id).await.unwrap().enabled);
-    let err = update(&key_admin, &peer.id).await.unwrap_err();
-    assert_eq!(err.status, StatusCode::FORBIDDEN, "another admin's");
+    assert!(!update(&key_manager, &own.id).await.unwrap().enabled);
+    let err = update(&key_manager, &peer.id).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "an admin's");
     assert!(
-      format!("{:#}", err.error).contains(
-        "Only a super admin can manage another admin's api key"
-      ),
+      format!("{:#}", err.error)
+        .contains("Only an admin can manage another admin's api key"),
       "{:#}",
       err.error
     );
     let deleted = BatchDeleteApiKeys {
       ids: vec![peer.id.clone()],
     }
-    .resolve(&write_args(key_admin.clone()))
+    .resolve(&write_args(key_manager.clone()))
     .await
     .unwrap();
-    assert!(deleted.is_empty(), "another admin's key is dropped");
+    assert!(deleted.is_empty(), "an admin's key is dropped");
     assert!(
       query::api_key::find_api_key(peer.key.clone())
         .await
@@ -631,11 +632,11 @@ pub(super) async fn auth_client_suite() {
       deleted.iter().map(|k| k.id.0.as_str()).collect::<Vec<_>>(),
       [owned.id.0.as_str()]
     );
-    // ...and the admin's batch deletes whatever it names.
+    // ...and the manager's batch deletes whatever it names.
     let deleted = BatchDeleteApiKeys {
       ids: vec![foreign.id.clone()],
     }
-    .resolve(&write_args(key_admin.clone()))
+    .resolve(&write_args(key_manager.clone()))
     .await
     .unwrap();
     assert_eq!(
@@ -957,17 +958,19 @@ pub(super) async fn metadata_read_suite() {
   .await
   .unwrap();
   query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
-    all_filesystems: false,
-    all_environments: false,
     name: String::from("meta-policy"),
     enabled: true,
     groups: Some(vec![String::from("meta-readers")]),
-    filesystems: Some(vec![fs_granted.id.clone()]),
-    environments: Some(vec![env_granted.clone()]),
-    filesystem_write: false,
-    secret_write: false,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::FileRead,
+    ]),
+    environments: scope(Some(vec![env_granted.clone()])),
+    filesystems: scope(Some(vec![fs_granted.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -1342,7 +1345,8 @@ pub(super) async fn metadata_read_suite() {
     .iter()
     .find(|e| e.id == env_granted)
     .expect("granted environment must be listed");
-  assert!(granted.read && !granted.write);
+  assert!(granted.capabilities.contains(&Capability::SecretRead));
+  assert!(!granted.capabilities.contains(&Capability::SecretUpdate));
   assert!(
     !environments.iter().any(|e| e.id == env_other),
     "ungranted environment must not be listed"
@@ -1350,7 +1354,10 @@ pub(super) async fn metadata_read_suite() {
   let environments =
     list_environments().resolve(&args(&admin)).await.unwrap();
   assert!(environments.iter().any(|e| e.id == env_other));
-  assert!(environments.iter().all(|e| e.read && e.write));
+  assert!(environments.iter().all(|e| {
+    e.capabilities.contains(&Capability::SecretRead)
+      && e.capabilities.contains(&Capability::SecretUpdate)
+  }));
   GetEnvironment {
     environment: env_granted.0.clone(),
   }
@@ -1449,7 +1456,12 @@ pub(super) async fn metadata_read_suite() {
   .unwrap();
   assert!(results.environments.iter().any(|e| e.id == env_granted));
   assert!(!results.environments.iter().any(|e| e.id == env_other));
-  assert!(results.environments.iter().all(|e| e.read));
+  assert!(
+    results
+      .environments
+      .iter()
+      .all(|e| e.capabilities.contains(&Capability::SecretRead))
+  );
   assert!(
     results
       .secrets
@@ -1514,6 +1526,7 @@ pub(super) async fn metadata_read_suite() {
   }
   let list_groups = || ListGroups {
     terms: Vec::new(),
+    names: Vec::new(),
     limit: Some(0),
     page: None,
   };
@@ -1583,17 +1596,16 @@ pub(super) async fn metadata_read_suite() {
     )
     .await;
     query::policy::create_policy(CreatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: false,
       name: String::from("meta-files-policy"),
       enabled: true,
       groups: Some(vec![String::from("meta-files-readers")]),
-      filesystems: Some(vec![granted.id.clone()]),
-      all_filesystems: false,
+      roles: None,
+      capabilities: Some(vec![Capability::FileRead]),
       environments: None,
-      all_environments: false,
-      filesystem_write: false,
-      secret_write: false,
+      filesystems: scope(Some(vec![granted.id.clone()])),
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
     .await
     .unwrap();
@@ -1665,7 +1677,6 @@ pub(super) async fn api_key_auth_suite() {
     enabled: true,
     groups: None,
     admin: Some(false),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -1743,7 +1754,6 @@ pub(super) async fn api_key_auth_suite() {
     enabled: Some(false),
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -1798,7 +1808,6 @@ pub(super) async fn api_key_auth_suite() {
         enabled: Some(enabled),
         groups: None,
         admin: None,
-        super_admin: None,
         cidr_whitelist: None,
       })
     };
@@ -2088,7 +2097,6 @@ pub(super) async fn unreadable_passkey_suite() {
     enabled: true,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -2241,7 +2249,6 @@ pub(super) async fn expired_session_suite() {
     enabled: true,
     groups: None,
     admin: Some(false),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -2353,7 +2360,7 @@ pub(super) async fn expired_session_suite() {
       );
     }
     // ...so a valid session from the same ip still gets in (the
-    // supporter info is for super admins: 403).
+    // supporter info is for admins: 403).
     let (status, body) = send(ip(last), path, &valid).await;
     assert!(
       status != StatusCode::UNAUTHORIZED
@@ -2394,7 +2401,6 @@ pub(super) async fn expired_session_suite() {
     enabled: Some(false),
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -2423,7 +2429,7 @@ pub(super) async fn expired_session_suite() {
 /// both jwt entry points (the request apis, the auth management
 /// api), refused as a 401 the auth rate limiter doesn't count;
 /// EndUserSessions ends them all, the caller's own included, for
-/// the user or an admin (a super admin's for a super admin); the
+/// the user or a manager (an admin's for an admin); the
 /// passkey login's counter write never restores a passkey removed or
 /// replaced during the login.
 pub(super) async fn end_user_sessions_suite() {
@@ -2444,8 +2450,8 @@ pub(super) async fn end_user_sessions_suite() {
 
   let alice = user_client("sessions-alice", false, Vec::new()).await;
   let bob = user_client("sessions-bob", false, Vec::new()).await;
-  let admin = user_client("sessions-admin", true, Vec::new()).await;
-  let root = super_admin_client("sessions-root").await;
+  let manager = manager_client("sessions-manager").await;
+  let admin = admin_client("sessions-admin").await;
   let id = |client: &Client| client.as_user().unwrap().id.0.clone();
   let now = chrono::Utc::now().timestamp() as u64;
   // Two sessions of alice from before, distinct tokens.
@@ -2515,7 +2521,8 @@ pub(super) async fn end_user_sessions_suite() {
   let later = sign_session_jwt(&id(&alice), now + 3, now + 3_600);
   request_api(&later).await.unwrap();
 
-  // Another user's: admins only, a super admin's for a super admin.
+  // Another user's: `user:session` on its groups, an admin's for an
+  // admin.
   let end = async |caller: &Client, target: &Client| {
     EndUserSessions {
       id: Some(target.as_user().unwrap().id.clone()),
@@ -2528,17 +2535,17 @@ pub(super) async fn end_user_sessions_suite() {
     StatusCode::FORBIDDEN
   );
   assert_eq!(
-    end(&admin, &root).await.unwrap_err().status,
+    end(&manager, &admin).await.unwrap_err().status,
     StatusCode::FORBIDDEN
   );
-  end(&root, &admin).await.unwrap();
-  end(&admin, &alice).await.unwrap();
+  end(&admin, &manager).await.unwrap();
+  end(&manager, &alice).await.unwrap();
   // An unknown user: 404.
   assert_eq!(
     EndUserSessions {
       id: Some(cicada_client::entities::user::UserId::from_u128(7)),
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(manager.clone()))
     .await
     .unwrap_err()
     .status,
@@ -2652,7 +2659,6 @@ pub(super) async fn unlink_guard_suite() {
         enabled: true,
         groups: None,
         admin: None,
-        super_admin: None,
         cidr_whitelist: None,
       },
       Some(link(&external_id)),
@@ -2695,7 +2701,6 @@ pub(super) async fn unlink_guard_suite() {
     enabled: true,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await

@@ -14,8 +14,9 @@ provider "cicada" {}
 # Database keys are for development only. In production use a Disk key
 # (loaded from a file on the Core host, keeping the key off the database) or
 # a Memory key, held in Core's memory only and initialized with its material
-# after each Core start. Setting a Disk key's `path` needs a super-admin key,
-# like every attribute naming a file on the Core host (`token_path`, ...).
+# after each Core start. An absolute Disk key `path` needs an admin key,
+# like every attribute naming a file on the Core host (`token_path`, ...);
+# a relative one names a file in Core's key directory.
 # A Memory key is created with its material as `key` (the plan refuses one
 # without: Terraform does not keep a generated one), eg. from the random
 # provider, converted to base64url:
@@ -57,7 +58,7 @@ resource "cicada_encryption_key" "dev" {
   name = "tf-dev-key-v${terraform_data.dev_key_version.input}"
   kind = "Database"
   # The app key: users' TOTP secrets and login providers' client
-  # secrets rest under it. Changing it needs a super-admin key.
+  # secrets rest under it. Changing it needs an admin key.
   app = true
 
   # Required for key rotation: create the replacement key and re-point
@@ -216,7 +217,8 @@ resource "cicada_environment_env_file" "prod" {
 # resource "cicada_encryption_key" "bootstrap" {
 #   name = "tf-bootstrap-v${terraform_data.bootstrap_key_version.input}"
 #   kind = "Disk"
-#   # Needs a super-admin key. The version keeps each key's file its own.
+#   # An absolute path needs an admin key. The version keeps each key's
+#   # file its own.
 #   path = "/var/lib/cicada/bootstrap-v${terraform_data.bootstrap_key_version.input}.key"
 #   lifecycle {
 #     create_before_destroy = true
@@ -235,7 +237,7 @@ resource "cicada_environment_env_file" "prod" {
 #   credential     = var.vault_secret_id
 #   encryption_key = cicada_encryption_key.bootstrap.id
 #   # A token instead: omit credential_id, credential = var.vault_token.
-#   # As a file on the Core host (needs a super-admin key):
+#   # As a file on the Core host (needs an admin key):
 #   # token_path = "/var/lib/cicada/vault-secret-id"
 #   # Terraform 1.11+: keep the secret out of the state with the
 #   # write-only twin, sent when its version changes:
@@ -258,8 +260,8 @@ resource "cicada_environment_env_file" "prod" {
 # in with it through Vault's JWT / Kubernetes auth method as `role`
 # (`auth_mount` picks the method's mount, `auth/kubernetes` by default).
 # No credential, no bootstrap key, no `credential_id`; setting `jwt_path`
-# needs a super-admin key, like every attribute naming a file on the
-# Core host.
+# needs an admin key, like every attribute naming a file on the Core
+# host.
 # resource "cicada_provider" "vault_workload" {
 #   name       = "tf-vault-workload"
 #   kind       = "Vault"
@@ -309,7 +311,7 @@ resource "cicada_environment_env_file" "prod" {
 #   endpoint       = "https://keymanager.example.com:9311" # Key Manager
 #   auth_endpoint  = "https://keystone.example.com:5000"   # Keystone
 #   credential_id  = var.openstack_app_credential_id       # application credential id (UUID)
-#   credential     = var.openstack_app_credential_secret   # or token_path (super-admin key)
+#   credential     = var.openstack_app_credential_secret   # or token_path (admin key)
 #   encryption_key = cicada_encryption_key.bootstrap.id
 #   # Or Keystone's federated login with a workload identity, in place
 #   # of the application credential (no credential_id, no bootstrap key):
@@ -365,7 +367,7 @@ resource "cicada_environment_env_file" "prod" {
 #   # Or the access certificate and its private key (PEM):
 #   # certificate     = file("${path.module}/kms-access.crt")
 #   # certificate_key = file("${path.module}/kms-access.key")
-#   # As files on the Core host (super-admin key): token_path, or
+#   # As files on the Core host (admin key): token_path, or
 #   # certificate_path with certificate_key_path.
 # }
 #
@@ -409,18 +411,18 @@ resource "cicada_environment_env_file" "prod" {
 #   credential     = var.upstream_api_secret # S_..._S, or the signing key's private key
 #   encryption_key = cicada_encryption_key.bootstrap.id
 #   # A signing key generated on the Core host, so the private key never
-#   # leaves it (super-admin key; no credential_id, no bootstrap key):
+#   # leaves it (admin key; no credential_id, no bootstrap key):
 #   #   openssl genpkey -algorithm ed25519 -out /etc/cicada/upstream.key
 #   #   openssl pkey -in /etc/cicada/upstream.key -pubout
 #   # token_path = "/etc/cicada/upstream.key"
-#   # Or the workload identity (super-admin key):
+#   # Or the workload identity (admin key):
 #   # jwt_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 #   # cache_ttl_secs     = 60  # the mapped secret values
 #   # poll_interval_secs = 120 # the mirrored filesystems
 # }
 #
 # On the REMOTE Core, a key flagged for the WrapKey / UnwrapKey api
-# (super-admin key to change; any number of keys may hold it, and it
+# (admin key to change; any number of keys may hold it, and it
 # survives the archive; the users a policy grants it, or a group of its
 # name, may call the api naming it, so flag a dedicated key). Never
 # rotated by replacement: what is wrapped under it only unwraps with it.
@@ -479,7 +481,7 @@ resource "cicada_environment_env_file" "prod" {
 #   # The https token of a private repository, stored encrypted under
 #   # the default encryption key (name one with encryption_key, as the
 #   # providers above do); or token_path (a file on the Core host, needs
-#   # a super-admin key); omit both for public repositories:
+#   # an admin key); omit both for public repositories:
 #   credential = var.github_token
 #   # token_path = "/var/lib/cicada/github-token"
 #   # Seconds between automatic syncs (0 = manual Refresh only):
@@ -504,15 +506,74 @@ resource "cicada_environment_env_file" "prod" {
 #   depends_on = [cicada_provider.vault]
 # }
 
-# The environment grant lets app-servers read the secrets' values
-# (secret reads, env file exports, the Vault API), not only have them
-# interpolated; secret_write would add create / update / delete.
+# The reader role (secret:read + file:read) lets app-servers read the
+# secrets' values (secret reads, env file exports, the Vault API), not
+# only have them interpolated; writer would add create / update / move /
+# archive / restore.
 resource "cicada_policy" "app_readers" {
   name         = "tf-app-readers"
   groups       = ["app-servers"]
+  roles        = ["reader"]
   filesystems  = [cicada_filesystem.app.id]
   environments = [cicada_secret.db_password.environment]
-  # encryption_keys = [cicada_encryption_key.dev.id] # the WrapKey / UnwrapKey api, once the key holds `kms`
+  # With roles = ["reader", "kms-user"], the WrapKey / UnwrapKey api once the key holds `kms`:
+  # encryption_keys = [cicada_encryption_key.dev.id]
+}
+
+# A custom role: a named set of capabilities (`area:verb`, checked at plan
+# time), which policies grant by its id next to the built-in roles they
+# grant by name. Editing it reaches every policy granting it, and Cicada
+# refuses to delete it while one does (Terraform updates or destroys the
+# policies referencing it first).
+resource "cicada_role" "release_manager" {
+  name         = "tf-release-manager"
+  description  = "Manage checkpoints and purge archived files."
+  capabilities = ["checkpoint:update", "checkpoint:delete", "file:purge"]
+}
+
+# Roles and explicit capabilities over typed scopes: secret:* apply to the
+# environments, file:* to the filesystems, checkpoint:* to either, and a
+# role's capabilities alike. ["*"] alone is every one, current and future.
+resource "cicada_policy" "release" {
+  name         = "tf-release"
+  groups       = ["release-managers"]
+  roles        = ["writer", cicada_role.release_manager.id]
+  capabilities = ["secret:purge"]
+  environments = [cicada_environment.prod.id]
+  filesystems  = ["*"]
+}
+
+# Overrides a built-in role, which reaches every policy granting it by
+# name. While managed, Cicada no longer keeps the role at its definition
+# (auto_update is false), so upgrades leave it as configured; what is
+# left out keeps its current value. Destroying resets the role to
+# Cicada's definition.
+resource "cicada_builtin_role" "auditor" {
+  name        = "auditor"
+  description = "Read the audit log and the metadata of every entity, never secret values or file contents. Managed by Terraform."
+}
+
+# The device, onboarding key and user capabilities reach the principals
+# whose groups all fall within managed_groups (never an admin).
+resource "cicada_policy" "device_managers" {
+  name           = "tf-device-managers"
+  groups         = ["device-managers"]
+  roles          = ["device-manager"]
+  managed_groups = ["app-servers"]
+}
+
+# What this provider runs on: a user without admin in the "terraform"
+# group, holding every capability over every scope. Core refuses a policy
+# granting more than its writer holds, so an admin applies this one.
+resource "cicada_policy" "terraform" {
+  name            = "tf-terraform"
+  groups          = ["terraform"]
+  roles           = ["manager"]
+  environments    = ["*"]
+  filesystems     = ["*"]
+  encryption_keys = ["*"]
+  providers       = ["*"]
+  managed_groups  = ["*"]
 }
 
 resource "cicada_onboarding_key" "app" {
@@ -553,7 +614,10 @@ resource "cicada_user" "deployer" {
   groups   = ["deployers"]
 }
 
-# Login providers and trusted issuers need a super-admin key.
+# Login providers and trusted issuers need an admin key. Neither makes
+# anyone an admin: a login maps the groups of groups_claim onto the
+# user's groups, and a rule's user holds the rule's groups, which grant
+# access through the policies naming them.
 resource "cicada_login_provider" "sso" {
   name          = "tf-company-sso"
   kind          = "Oidc"
@@ -561,7 +625,6 @@ resource "cicada_login_provider" "sso" {
   client_id     = "cicada"
   client_secret = "sso-client-secret"
   groups_claim  = "groups"
-  admin_groups  = ["cicada-admins"]
   # A CLI holding a user's token from this provider swaps it for
   # a Cicada token at POST /auth/token.
   token_exchange_enabled   = true
@@ -586,8 +649,8 @@ resource "cicada_trusted_issuer" "github_actions" {
 }
 
 # The Mogh supporter key, which shows the supporter badge in the UI, and
-# how the badge of an organization's or sponsor's key looks. Both need a
-# super-admin key. Left out: setting the key takes one Mogh handed out.
+# how the badge of an organization's or sponsor's key looks. Both need an
+# admin key. Left out: setting the key takes one Mogh handed out.
 # resource "cicada_supporter_key" "mogh" {
 #   key_wo         = var.supporter_key
 #   key_wo_version = 1
@@ -638,6 +701,14 @@ data "cicada_policy" "by_name" {
   depends_on = [cicada_policy.app_readers]
 }
 
+# A built-in role by name, or a custom one by id or name. Policies grant
+# a built-in role by its name, a custom one by its id.
+data "cicada_role" "writer" { name = "writer" }
+data "cicada_role" "release_manager" {
+  id         = cicada_role.release_manager.id
+  depends_on = [cicada_policy.release] # read once the policy grants it
+}
+
 data "cicada_user" "by_name" {
   username   = cicada_user.deployer.username
   depends_on = [cicada_user.deployer]
@@ -654,7 +725,7 @@ data "cicada_trusted_issuer" "github_actions" {
   depends_on = [cicada_trusted_issuer.github_actions]
 }
 data "cicada_device" "manual" { id = cicada_device.manual.id }
-# One of each per Core: no arguments. The key's needs a super-admin key.
+# One of each per Core: no arguments. The key's needs an admin key.
 data "cicada_supporter_key" "current" {}
 data "cicada_supporter_branding" "current" {}
 data "cicada_onboarding_key" "app" { id = cicada_onboarding_key.app.id }
@@ -671,6 +742,10 @@ output "environment_parent" { value = data.cicada_environment.by_path.parent }
 output "environments" { value = data.cicada_environments.all.environments[*].path }
 output "policy_groups" { value = data.cicada_policy.by_name.groups }
 output "policy_filesystem_names" { value = data.cicada_policy.by_name.filesystem_names }
+output "policy_capabilities" { value = cicada_policy.release.effective_capabilities }
+output "writer_capabilities" { value = data.cicada_role.writer.capabilities }
+output "writer_includes" { value = data.cicada_role.writer.includes }
+output "release_manager_policies" { value = data.cicada_role.release_manager.policies }
 output "user_admin" { value = data.cicada_user.by_name.admin }
 output "enckey_init" { value = data.cicada_encryption_key.by_name.initialized }
 output "device_connected" { value = data.cicada_device.manual.connected }

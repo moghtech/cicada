@@ -36,11 +36,6 @@ pub struct ExternalLoginRecord {
   /// `groups` until the provider stops reporting them, the login
   /// is unlinked, or its provider is deleted.
   pub groups: Vec<String>,
-  /// Whether the provider had the user in its admin groups on the
-  /// latest login. The user's admin flag then rests on this login:
-  /// it is taken away with it (unlink, provider deletion), unless
-  /// another login says the same or the user is a super admin.
-  pub admin: bool,
   // ===============
   // = TIMESTAMPS =
   // ===============

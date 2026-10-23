@@ -1,5 +1,5 @@
-//! The writes that can stand a super admin down, inside the
-//! [SuperAdminGuard].
+//! The writes that can stand an admin down, inside the
+//! [AdminGuard].
 
 use cicada_client::{api::write::UpdateUser, entities::user::UserId};
 use mogh_error::{
@@ -16,46 +16,46 @@ use crate::db::{
   sql::{UpdateBuilder, id_uuid, ids_uuid, set_opt_fields},
 };
 
-/// The writes that can stand a super admin down —
+/// The writes that can stand an admin down —
 /// [update_user_checked] (demoting, disabling),
 /// [delete_user_checked] and [batch_delete_users]
 /// — run inside this guard, which refuses to commit a write that
-/// took the number of *acting* super admins (enabled, admin — the
-/// gate every write sits behind — and super admin) from some to
-/// none: with none left, nobody could grant the flags again. The
-/// resolvers already keep a caller from standing themselves
-/// down, so this catches the remaining way there: two super
-/// admins demoting or deleting each other at once. An advisory
-/// lock serializes the guarded writes, otherwise each would see
-/// the other still standing and both would commit.
+/// took the number of *acting* admins (enabled and admin) from
+/// some to none: with none left, nobody could grant the flag again,
+/// nor exercise the powers no capability grants. The resolvers
+/// already keep a caller from standing themselves down, so this
+/// catches the remaining way there: two admins demoting or
+/// deleting each other at once. An advisory lock serializes the
+/// guarded writes, otherwise each would see the other still
+/// standing and both would commit.
 ///
 /// [update_user_fields] (the auth surface's own-profile edits)
 /// never touches the flags or `enabled`, so it stays unguarded.
 ///
 /// [sign_up_user] takes the guard for its lock alone: the write
-/// that hands the first user the flags has to be serialized
+/// that hands the first user the flag has to be serialized
 /// against every other sign up, not just against the ones that
 /// could remove them.
 ///
 /// [update_user_fields]: super::crud::update_user_fields
 /// [sign_up_user]: super::crud::sign_up_user
-pub(super) struct SuperAdminGuard {
+pub(super) struct AdminGuard {
   pub(super) tx: Transaction<'static, Postgres>,
-  /// Acting super admins before the write.
+  /// Acting admins before the write.
   before: i64,
 }
 
 /// The guard's lock, for the tests holding it as a concurrent
 /// guarded write would.
 #[cfg(test)]
-pub(crate) const SUPER_ADMIN_LOCK: i64 = SuperAdminGuard::LOCK;
+pub(crate) const ADMIN_LOCK: i64 = AdminGuard::LOCK;
 
-impl SuperAdminGuard {
+impl AdminGuard {
   /// Any constant: the key only has to be the same for every
   /// guarded write.
   const LOCK: i64 = 0x5375_7065_7241_646d;
 
-  pub(super) async fn begin() -> mogh_error::Result<SuperAdminGuard> {
+  pub(super) async fn begin() -> mogh_error::Result<AdminGuard> {
     let mut tx = pool()
       .begin()
       .await
@@ -64,35 +64,33 @@ impl SuperAdminGuard {
       .bind(Self::LOCK)
       .execute(&mut *tx)
       .await
-      .context("Failed to lock super admin writes")?;
-    let before = Self::acting_super_admins(&mut tx).await?;
-    Ok(SuperAdminGuard { tx, before })
+      .context("Failed to lock admin writes")?;
+    let before = Self::acting_admins(&mut tx).await?;
+    Ok(AdminGuard { tx, before })
   }
 
-  async fn acting_super_admins(
+  async fn acting_admins(
     tx: &mut Transaction<'static, Postgres>,
   ) -> mogh_error::Result<i64> {
     let count = sqlx::query_scalar(
-      "SELECT COUNT(*) FROM users
-       WHERE enabled AND admin AND super_admin",
+      "SELECT COUNT(*) FROM users WHERE enabled AND admin",
     )
     .fetch_one(&mut **tx)
     .await
-    .context("Failed to count super admins")?;
+    .context("Failed to count admins")?;
     Ok(count)
   }
 
-  /// Commits, unless the write stood the last super admin down:
-  /// CONFLICT, and the write rolls back with the dropped
-  /// transaction.
+  /// Commits, unless the write stood the last admin down: CONFLICT,
+  /// and the write rolls back with the dropped transaction.
   pub(super) async fn commit(mut self) -> mogh_error::Result<()> {
     if self.before > 0
-      && Self::acting_super_admins(&mut self.tx).await? == 0
+      && Self::acting_admins(&mut self.tx).await? == 0
     {
       return Err(
         anyhow!(
-          "Refusing to remove the last super admin: at least one \
-          enabled admin with the super admin flag must remain"
+          "Refusing to remove the last admin: at least one enabled \
+          admin must remain"
         )
         .status_code(StatusCode::CONFLICT),
       );
@@ -109,7 +107,7 @@ impl SuperAdminGuard {
 /// The user's row, locked for the rest of the guarded write's
 /// transaction. 404 when the user is gone.
 async fn lock_user(
-  guard: &mut SuperAdminGuard,
+  guard: &mut AdminGuard,
   id: Uuid,
 ) -> mogh_error::Result<UserRecord> {
   sqlx::query("SELECT * FROM users WHERE id = $1 FOR UPDATE")
@@ -132,7 +130,7 @@ pub async fn update_user(
   update_user_checked(body, |_| Ok(())).await
 }
 
-/// Guarded: see [SuperAdminGuard]. Updates the user once `check`
+/// Guarded: see [AdminGuard]. Updates the user once `check`
 /// passed on its row as the write locked it, under the guard's
 /// lock: the rules about who may edit whom (UpdateUser's) hold
 /// against a concurrent promotion of the user, which a read
@@ -148,10 +146,9 @@ pub async fn update_user_checked(
     enabled,
     groups,
     admin,
-    super_admin,
     cidr_whitelist,
   });
-  let mut guard = SuperAdminGuard::begin().await?;
+  let mut guard = AdminGuard::begin().await?;
   check(&lock_user(&mut guard, id).await?)?;
   let user = update
     .fetch_updated(id, &mut *guard.tx)
@@ -173,7 +170,7 @@ pub async fn delete_user(
   delete_user_checked(id, |_| Ok(())).await
 }
 
-/// Guarded: see [SuperAdminGuard]. Deletes the user once `check`
+/// Guarded: see [AdminGuard]. Deletes the user once `check`
 /// passed on its row as the delete locked it, see
 /// [update_user_checked].
 pub async fn delete_user_checked(
@@ -181,7 +178,7 @@ pub async fn delete_user_checked(
   check: impl FnOnce(&UserRecord) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<UserRecord> {
   let id = id_uuid(&id)?;
-  let mut guard = SuperAdminGuard::begin().await?;
+  let mut guard = AdminGuard::begin().await?;
   check(&lock_user(&mut guard, id).await?)?;
   let user =
     sqlx::query("DELETE FROM users WHERE id = $1 RETURNING *")
@@ -197,25 +194,32 @@ pub async fn delete_user_checked(
   Ok(user)
 }
 
-/// Guarded: see [SuperAdminGuard]. A batch holding the last super
-/// admin is refused whole (nothing is deleted), like the other
+/// Guarded: see [AdminGuard]. A batch holding the last admin is
+/// refused whole (nothing is deleted), like the other
 /// all-or-nothing batch refusals. `spare_admins` leaves the admins
-/// among `ids` alone, super admins included (a plain admin's batch,
-/// see BatchDeleteUsers), as the delete finds the rows under the
-/// guard's lock.
+/// among `ids` alone (a batch of a caller without admin, see
+/// BatchDeleteUsers), and `managed_groups` (None: all) the users
+/// with a group outside them, as the delete finds the rows under
+/// the guard's lock.
 pub async fn batch_delete_users(
   ids: Vec<UserId>,
   spare_admins: bool,
+  managed_groups: Option<std::collections::HashSet<String>>,
 ) -> mogh_error::Result<Vec<UserRecord>> {
   let ids = ids_uuid(&ids)?;
-  let mut guard = SuperAdminGuard::begin().await?;
+  let managed_groups = managed_groups
+    .map(|groups| groups.into_iter().collect::<Vec<_>>());
+  let mut guard = AdminGuard::begin().await?;
   let users = sqlx::query(
     "DELETE FROM users
-     WHERE id = ANY($1) AND NOT ($2 AND (admin OR super_admin))
+     WHERE id = ANY($1) AND NOT ($2 AND admin)
+       AND ($3::text[] IS NULL
+         OR (groups <@ $3 AND cardinality(groups) > 0))
      RETURNING *",
   )
   .bind(ids)
   .bind(spare_admins)
+  .bind(managed_groups)
   .fetch_all(&mut *guard.tx)
   .await
   .context("Failed to delete users")?

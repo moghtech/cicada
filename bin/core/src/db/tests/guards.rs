@@ -70,7 +70,6 @@ pub(super) async fn resolver_guards_suite() {
     enabled: Some(false),
     groups: None,
     admin: Some(false),
-    super_admin: Some(false),
     cidr_whitelist: None,
   }
   .resolve(&wargs(&admin))
@@ -87,7 +86,6 @@ pub(super) async fn resolver_guards_suite() {
     enabled: Some(false),
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   }
   .resolve(&wargs(&admin))
@@ -100,7 +98,6 @@ pub(super) async fn resolver_guards_suite() {
     enabled: Some(true),
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   }
   .resolve(&wargs(&admin))
@@ -118,7 +115,6 @@ pub(super) async fn resolver_guards_suite() {
     enabled: None,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   };
   for username in [
@@ -150,51 +146,44 @@ pub(super) async fn resolver_guards_suite() {
     .await
     .unwrap();
 
-  // ==== users: the super admin's privileges ====
+  // ==== users: the admin's privileges ====
 
-  // Granting admin / super admin (on create or update), editing a
-  // super admin at all, and deleting one are super-admin-only:
-  // a plain admin gets FORBIDDEN on each, a super admin succeeds.
-  let super_record = query::user::create_user(CreateUser {
-    username: String::from("guard-super"),
+  // Granting admin (on create or update), editing an admin at all,
+  // and deleting one take an admin: a manager holding every
+  // capability gets FORBIDDEN on each, an admin succeeds.
+  let manager = manager_client("guard-manager").await;
+  let root_record = query::user::create_user(CreateUser {
+    username: String::from("guard-root"),
     password: None,
     avatar: None,
     enabled: true,
     groups: None,
     admin: Some(true),
-    super_admin: Some(true),
     cidr_whitelist: None,
   })
   .await
   .unwrap();
-  let super_admin = Client::User(
-    query::user::get_user_entity(super_record.id.0.clone())
+  let root = Client::User(
+    query::user::get_user_entity(root_record.id.0.clone())
       .await
       .unwrap(),
   );
-  let new_user = |admin: bool, super_admin: bool| CreateUser {
-    username: format!("guard-minted-{admin}-{super_admin}"),
+  let new_user = |admin: bool| CreateUser {
+    username: format!("guard-minted-{admin}"),
     password: Some(String::from("guard-password-1")),
     avatar: None,
     enabled: true,
     groups: None,
     admin: Some(admin),
-    super_admin: Some(super_admin),
     cidr_whitelist: None,
   };
-  for body in [new_user(true, false), new_user(false, true)] {
-    let err = body.resolve(&wargs(&admin)).await.unwrap_err();
-    assert_eq!(err.status, StatusCode::FORBIDDEN);
-  }
-  let plain = new_user(false, false)
-    .resolve(&wargs(&admin))
-    .await
-    .unwrap();
-  let minted = new_user(true, false)
-    .resolve(&wargs(&super_admin))
-    .await
-    .unwrap();
-  assert!(minted.admin && !minted.super_admin);
+  let err =
+    new_user(true).resolve(&wargs(&manager)).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let plain =
+    new_user(false).resolve(&wargs(&manager)).await.unwrap();
+  let minted = new_user(true).resolve(&wargs(&root)).await.unwrap();
+  assert!(minted.admin);
   // No password (absent or empty) is accepted, though the user
   // then has no way to log in (see CreateUser's `password`).
   for password in [None, Some(String::new())] {
@@ -205,10 +194,9 @@ pub(super) async fn resolver_guards_suite() {
       enabled: true,
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     }
-    .resolve(&wargs(&super_admin))
+    .resolve(&wargs(&root))
     .await
     .unwrap();
     assert!(!passwordless.password);
@@ -221,10 +209,9 @@ pub(super) async fn resolver_guards_suite() {
     enabled: true,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   }
-  .resolve(&wargs(&super_admin))
+  .resolve(&wargs(&root))
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
@@ -234,54 +221,52 @@ pub(super) async fn resolver_guards_suite() {
     enabled: None,
     groups: None,
     admin,
-    super_admin: None,
     cidr_whitelist: None,
   };
   let err = flag_update(&member_id, Some(true))
-    .resolve(&wargs(&admin))
+    .resolve(&wargs(&manager))
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  // Any edit of a super admin by a plain admin, even one that
-  // touches no flag, is refused (disabling would be a lockout).
+  // Any edit of an admin by a manager, even one that touches no
+  // flag, is refused (disabling would be a lockout).
   let err = UpdateUser {
-    id: super_record.id.clone(),
+    id: root_record.id.clone(),
     username: None,
     enabled: Some(false),
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   }
-  .resolve(&wargs(&admin))
+  .resolve(&wargs(&manager))
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   let err = DeleteUser {
-    id: super_record.id.clone(),
+    id: root_record.id.clone(),
   }
-  .resolve(&wargs(&admin))
+  .resolve(&wargs(&manager))
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  // The super admin grants and revokes freely.
+  // The admin grants and revokes freely.
   let promoted = flag_update(&member_id, Some(true))
-    .resolve(&wargs(&super_admin))
+    .resolve(&wargs(&root))
     .await
     .unwrap();
   assert!(promoted.admin);
   let demoted = flag_update(&member_id, Some(false))
-    .resolve(&wargs(&super_admin))
+    .resolve(&wargs(&root))
     .await
     .unwrap();
   assert!(!demoted.admin);
 
-  // ==== users: admins manage the users without admin ====
+  // ==== users: the identity capabilities never reach an admin ====
 
-  // Another admin is a super admin's to manage, like a super admin:
-  // a plain admin's edit of one (disabling, renaming, regrouping,
-  // whitelisting), delete, or end of its sessions is FORBIDDEN,
-  // and a batch delete drops it. The super admin does all of it.
+  // Another admin is an admin's to manage: a manager's edit of one
+  // (disabling, renaming, regrouping, whitelisting), delete, or end
+  // of its sessions is FORBIDDEN, and a batch delete drops it. An
+  // admin does all of it.
   let peer_record = query::user::create_user(CreateUser {
     username: String::from("guard-peer-admin"),
     password: None,
@@ -289,7 +274,6 @@ pub(super) async fn resolver_guards_suite() {
     enabled: true,
     groups: None,
     admin: Some(true),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -305,7 +289,6 @@ pub(super) async fn resolver_guards_suite() {
       enabled,
       groups,
       admin: None,
-      super_admin: None,
       cidr_whitelist,
     };
   for (body, what) in [
@@ -323,11 +306,11 @@ pub(super) async fn resolver_guards_suite() {
       "whitelisting",
     ),
   ] {
-    let err = body.resolve(&wargs(&admin)).await.unwrap_err();
+    let err = body.resolve(&wargs(&manager)).await.unwrap_err();
     assert_eq!(err.status, StatusCode::FORBIDDEN, "{what}");
     assert!(
       format!("{:#}", err.error)
-        .contains("Only a super admin can update another admin"),
+        .contains("Only an admin can update another admin"),
       "{what}: {:#}",
       err.error
     );
@@ -335,25 +318,25 @@ pub(super) async fn resolver_guards_suite() {
   let err = DeleteUser {
     id: peer_id.clone(),
   }
-  .resolve(&wargs(&admin))
+  .resolve(&wargs(&manager))
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   assert!(
     format!("{:#}", err.error)
-      .contains("Only a super admin can delete an admin"),
+      .contains("Only an admin can delete an admin"),
     "{:#}",
     err.error
   );
   let err = EndUserSessions {
     id: Some(peer_id.clone()),
   }
-  .resolve(&wargs(&admin))
+  .resolve(&wargs(&manager))
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  // A plain admin's batch drops the admin and deletes the user
-  // without admin.
+  // A manager's batch drops the admin and deletes the user without
+  // admin.
   let batch_plain = query::user::create_user(CreateUser {
     username: String::from("guard-batch-plain"),
     password: None,
@@ -361,7 +344,6 @@ pub(super) async fn resolver_guards_suite() {
     enabled: true,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -369,7 +351,7 @@ pub(super) async fn resolver_guards_suite() {
   let deleted = BatchDeleteUsers {
     ids: vec![peer_id.clone(), batch_plain.id.clone()],
   }
-  .resolve(&wargs(&admin))
+  .resolve(&wargs(&manager))
   .await
   .unwrap();
   assert_eq!(
@@ -384,22 +366,22 @@ pub(super) async fn resolver_guards_suite() {
   assert_eq!(stored.username, "guard-peer-admin");
   assert!(stored.groups.is_empty());
   assert!(stored.cidr_whitelist.is_empty());
-  // The super admin manages the admin.
+  // An admin manages the admin.
   let disabled = edit(Some(false), None, None, None)
-    .resolve(&wargs(&super_admin))
+    .resolve(&wargs(&root))
     .await
     .unwrap();
   assert!(!disabled.enabled);
   EndUserSessions {
     id: Some(peer_id.clone()),
   }
-  .resolve(&wargs(&super_admin))
+  .resolve(&wargs(&root))
   .await
   .unwrap();
   DeleteUser {
     id: peer_id.clone(),
   }
-  .resolve(&wargs(&super_admin))
+  .resolve(&wargs(&root))
   .await
   .unwrap();
 
@@ -407,24 +389,22 @@ pub(super) async fn resolver_guards_suite() {
 
   // Who may edit or delete whom is decided again on the target's
   // row as the write locks it, under the guard's lock: a target
-  // promoted to admin (or super admin) while a plain admin's write
-  // waits for the lock is refused (403), or spared by a batch,
-  // like one promoted before the write, rather than edited on the
-  // strength of the read before it.
+  // promoted to admin while a manager's write waits for the lock is
+  // refused (403), or spared by a batch, like one promoted before
+  // the write, rather than edited on the strength of the read
+  // before it.
 
   /// Holds the guard's lock (as a concurrent guarded write would),
   /// waits until `write` queues behind it, then promotes `target`
-  /// to admin (and to super admin with `super_admin`) and lets the
-  /// write go.
+  /// to admin and lets the write go.
   async fn promoted_meanwhile<T>(
     target: &UserId,
-    super_admin: bool,
     write: impl std::future::Future<Output = T>,
   ) -> T {
     let pool = crate::db::pool();
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
-      .bind(query::user::SUPER_ADMIN_LOCK)
+      .bind(query::user::ADMIN_LOCK)
       .execute(&mut *tx)
       .await
       .unwrap();
@@ -449,15 +429,11 @@ pub(super) async fn resolver_guards_suite() {
         tokio::time::sleep(std::time::Duration::from_millis(10))
           .await;
       }
-      sqlx::query(
-        "UPDATE users SET admin = TRUE, super_admin = $2
-         WHERE id = $1",
-      )
-      .bind(target)
-      .bind(super_admin)
-      .execute(&mut *tx)
-      .await
-      .unwrap();
+      sqlx::query("UPDATE users SET admin = TRUE WHERE id = $1")
+        .bind(target)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
       tx.commit().await.unwrap();
     };
     tokio::join!(write, promote).0
@@ -470,7 +446,6 @@ pub(super) async fn resolver_guards_suite() {
       enabled: true,
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     })
     .await
@@ -479,17 +454,15 @@ pub(super) async fn resolver_guards_suite() {
   let raced_update = raced("guard-raced-update").await;
   let err = promoted_meanwhile(
     &raced_update.id,
-    false,
     UpdateUser {
       id: raced_update.id.clone(),
       username: None,
       enabled: Some(false),
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     }
-    .resolve(&wargs(&admin)),
+    .resolve(&wargs(&manager)),
   )
   .await
   .unwrap_err();
@@ -503,11 +476,10 @@ pub(super) async fn resolver_guards_suite() {
   let raced_delete = raced("guard-raced-delete").await;
   let err = promoted_meanwhile(
     &raced_delete.id,
-    true,
     DeleteUser {
       id: raced_delete.id.clone(),
     }
-    .resolve(&wargs(&admin)),
+    .resolve(&wargs(&manager)),
   )
   .await
   .unwrap_err();
@@ -516,11 +488,10 @@ pub(super) async fn resolver_guards_suite() {
   let raced_batch = raced("guard-raced-batch").await;
   let deleted = promoted_meanwhile(
     &raced_batch.id,
-    false,
     BatchDeleteUsers {
       ids: vec![raced_batch.id.clone()],
     }
-    .resolve(&wargs(&admin)),
+    .resolve(&wargs(&manager)),
   )
   .await
   .unwrap();
@@ -530,18 +501,17 @@ pub(super) async fn resolver_guards_suite() {
     query::user::delete_user(user.id).await.unwrap();
   }
 
-  // ==== users: the last super admin stays ====
+  // ==== users: the last admin stays ====
 
-  // Demoting, disabling or deleting the last acting super admin
-  // (enabled, admin and super admin) is refused at the query
-  // layer with CONFLICT, whoever asks and however: with none left
-  // nobody could grant the flags again. Other suites' super
-  // admins are stood down for the check and restored after.
+  // Demoting, disabling or deleting the last acting admin (enabled
+  // and admin) is refused at the query layer with CONFLICT, whoever
+  // asks and however: with none left nobody could grant the flag
+  // again. The other admins are stood down for the check and
+  // restored after.
   let others = sqlx::query_scalar::<_, uuid::Uuid>(
-    "SELECT id FROM users
-     WHERE enabled AND admin AND super_admin AND id <> $1",
+    "SELECT id FROM users WHERE enabled AND admin AND id <> $1",
   )
-  .bind(crate::db::sql::id_uuid(&super_record.id).unwrap())
+  .bind(crate::db::sql::id_uuid(&root_record.id).unwrap())
   .fetch_all(crate::db::pool())
   .await
   .unwrap()
@@ -554,7 +524,6 @@ pub(super) async fn resolver_guards_suite() {
     enabled: Some(enabled),
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   };
   for id in &others {
@@ -563,67 +532,60 @@ pub(super) async fn resolver_guards_suite() {
       .unwrap();
   }
   let stand_down =
-    |enabled: Option<bool>,
-     admin: Option<bool>,
-     super_admin: Option<bool>| UpdateUser {
-      id: super_record.id.clone(),
+    |enabled: Option<bool>, admin: Option<bool>| UpdateUser {
+      id: root_record.id.clone(),
       username: None,
       enabled,
       groups: None,
       admin,
-      super_admin,
       cidr_whitelist: None,
     };
-  for body in [
-    stand_down(Some(false), None, None),
-    stand_down(None, Some(false), None),
-    stand_down(None, None, Some(false)),
-  ] {
+  for body in
+    [stand_down(Some(false), None), stand_down(None, Some(false))]
+  {
     let err = query::user::update_user(body).await.unwrap_err();
     assert_eq!(err.status, StatusCode::CONFLICT);
   }
-  let err = query::user::delete_user(super_record.id.clone())
+  let err = query::user::delete_user(root_record.id.clone())
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT);
   // A batch holding the last one is refused whole: the plain
   // user in it survives too.
   let err = query::user::batch_delete_users(
-    vec![plain.id.clone(), super_record.id.clone()],
+    vec![plain.id.clone(), root_record.id.clone()],
     false,
+    None,
   )
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT);
   query::user::get_user(&plain.id.0).await.unwrap();
   // The refused writes rolled back, and a harmless edit of the
-  // last super admin still goes through.
-  let still =
-    query::user::get_user(&super_record.id.0).await.unwrap();
-  assert!(still.enabled && still.admin && still.super_admin);
+  // last admin still goes through.
+  let still = query::user::get_user(&root_record.id.0).await.unwrap();
+  assert!(still.enabled && still.admin);
   let renamed = query::user::update_user(UpdateUser {
-    id: super_record.id.clone(),
-    username: Some(String::from("guard-super-renamed")),
+    id: root_record.id.clone(),
+    username: Some(String::from("guard-root-renamed")),
     enabled: None,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
   .unwrap();
-  assert_eq!(renamed.username, "guard-super-renamed");
-  // With a second super admin standing, the first may go (here
-  // through the api: a super admin deleting a super admin), and
-  // then the second is the last.
+  assert_eq!(renamed.username, "guard-root-renamed");
+  // With a second admin standing, the first may go (here through
+  // the api: an admin deleting an admin), and then the second is
+  // the last.
   let second = query::user::create_user(CreateUser {
-    username: String::from("guard-super-2"),
+    username: String::from("guard-root-2"),
     password: None,
     avatar: None,
     enabled: true,
     groups: None,
     admin: Some(true),
-    super_admin: Some(true),
     cidr_whitelist: None,
   })
   .await
@@ -634,7 +596,7 @@ pub(super) async fn resolver_guards_suite() {
       .unwrap(),
   );
   DeleteUser {
-    id: super_record.id.clone(),
+    id: root_record.id.clone(),
   }
   .resolve(&wargs(&second_client))
   .await
@@ -644,7 +606,7 @@ pub(super) async fn resolver_guards_suite() {
     .unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT);
 
-  // Contended: the guard is a lock, not a check. Two super admins
+  // Contended: the guard is a lock, not a check. Two admins
   // demoting each other at the same instant are serialized, so
   // one commits and the other is refused — without the lock both
   // would see the other still standing and the instance would end
@@ -658,7 +620,6 @@ pub(super) async fn resolver_guards_suite() {
     enabled: true,
     groups: None,
     admin: Some(true),
-    super_admin: Some(true),
     cidr_whitelist: None,
   };
   let first_contender =
@@ -669,27 +630,20 @@ pub(super) async fn resolver_guards_suite() {
     query::user::create_user(contender("guard-contended-b"))
       .await
       .unwrap();
-  let set_super_admin = |id: &UserId, super_admin: bool| UpdateUser {
+  let set_admin = |id: &UserId, admin: bool| UpdateUser {
     id: id.clone(),
     username: None,
     enabled: None,
     groups: None,
-    admin: None,
-    super_admin: Some(super_admin),
+    admin: Some(admin),
     cidr_whitelist: None,
   };
-  query::user::update_user(set_super_admin(&second.id, false))
+  query::user::update_user(set_admin(&second.id, false))
     .await
     .unwrap();
   let (a, b) = tokio::join!(
-    query::user::update_user(set_super_admin(
-      &first_contender.id,
-      false
-    )),
-    query::user::update_user(set_super_admin(
-      &second_contender.id,
-      false
-    ))
+    query::user::update_user(set_admin(&first_contender.id, false)),
+    query::user::update_user(set_admin(&second_contender.id, false))
   );
   assert!(
     a.is_ok() != b.is_ok(),
@@ -699,29 +653,28 @@ pub(super) async fn resolver_guards_suite() {
   assert_eq!(err.status, StatusCode::CONFLICT);
   // One of the pair is still standing.
   let still_standing = sqlx::query_scalar::<_, i64>(
-    "SELECT COUNT(*) FROM users
-     WHERE enabled AND admin AND super_admin",
+    "SELECT COUNT(*) FROM users WHERE enabled AND admin",
   )
   .fetch_one(crate::db::pool())
   .await
   .unwrap();
   assert_eq!(still_standing, 1);
-  query::user::update_user(set_super_admin(&second.id, true))
+  query::user::update_user(set_admin(&second.id, true))
     .await
     .unwrap();
   for id in [first_contender.id, second_contender.id] {
     query::user::delete_user(id).await.unwrap();
   }
 
-  // Restore the other suites' super admins; with none, the
-  // second is stood down behind the guard's back for cleanup.
+  // Restore the other admins; with none, the second is stood down
+  // behind the guard's back for cleanup.
   for id in &others {
     query::user::update_user(set_enabled(id, true))
       .await
       .unwrap();
   }
   if others.is_empty() {
-    sqlx::query("UPDATE users SET super_admin = FALSE WHERE id = $1")
+    sqlx::query("UPDATE users SET admin = FALSE WHERE id = $1")
       .bind(crate::db::sql::id_uuid(&second.id).unwrap())
       .execute(crate::db::pool())
       .await
@@ -844,34 +797,43 @@ pub(super) async fn resolver_guards_suite() {
     .id;
   // Read-only on the filesystem and the environment to start.
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("guard-policy"),
     enabled: true,
     groups: Some(vec![String::from("guard-group")]),
-    filesystems: Some(vec![fs.id.clone()]),
-    all_filesystems: false,
-    environments: Some(vec![env_granted.clone()]),
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::FileRead,
+    ]),
+    environments: scope(Some(vec![env_granted.clone()])),
+    filesystems: scope(Some(vec![fs.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
-  let set_policy = |filesystem_write: bool, secret_write: bool| {
+  let set_policy = |file_writes: bool, secret_writes: bool| {
+    let mut capabilities =
+      vec![Capability::SecretRead, Capability::FileRead];
+    if file_writes {
+      capabilities.extend(FILE_WRITES);
+    }
+    if secret_writes {
+      capabilities.extend(SECRET_WRITES);
+    }
     query::policy::update_policy(UpdatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: None,
       id: policy.id.clone(),
       name: None,
       enabled: None,
       groups: None,
-      filesystems: None,
-      all_filesystems: None,
+      roles: None,
+      capabilities: Some(capabilities),
       environments: None,
-      all_environments: None,
-      filesystem_write: Some(filesystem_write),
-      secret_write: Some(secret_write),
+      filesystems: None,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
   };
   let update_node = |id: &NodeId| UpdateNode {
@@ -1236,6 +1198,7 @@ pub(super) async fn resolver_guards_suite() {
   let list_keys = async |client: &Client| {
     ListOnboardingKeys {
       terms: vec![String::from("guard-onboarding")],
+      groups: Vec::new(),
       limit: Some(0),
       page: None,
       sort_by: Default::default(),
@@ -1353,17 +1316,16 @@ pub(super) async fn resolver_guards_suite() {
     StatusCode::CONFLICT
   );
   let err = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("guard-policy"),
     enabled: true,
     groups: None,
-    filesystems: None,
-    all_filesystems: false,
+    roles: None,
+    capabilities: None,
     environments: None,
-    all_environments: false,
-    filesystem_write: false,
-    secret_write: false,
+    filesystems: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap_err();
@@ -1378,7 +1340,6 @@ pub(super) async fn resolver_guards_suite() {
     enabled: true,
     groups: None,
     admin: Some(false),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -1402,19 +1363,18 @@ pub(super) async fn resolver_guards_suite() {
     };
 
     let err = query::policy::create_policy(CreatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: false,
       name: String::from("guard-policy-unknown-filesystem"),
       enabled: true,
       groups: None,
-      filesystems: Some(vec![FilesystemId::from_u128(
-        new_id().as_u128(),
-      )]),
-      all_filesystems: false,
+      roles: None,
+      capabilities: Some(vec![Capability::FileRead]),
       environments: None,
-      all_environments: false,
-      filesystem_write: false,
-      secret_write: false,
+      filesystems: scope(Some(vec![FilesystemId::from_u128(
+        new_id().as_u128(),
+      )])),
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
     .await
     .unwrap_err();

@@ -659,6 +659,7 @@ pub async fn initialize_encryption_keys() {
     Page::ALL,
     Default::default(),
     None,
+    None,
   )
   .await
   {
@@ -775,7 +776,7 @@ pub struct KeyFile {
 /// up with the one key: the create that finds the file published
 /// in between adopts it.
 ///
-/// Adopting takes `adopt`: the first key, and a super admin (the
+/// Adopting takes `adopt`: the first key, and an admin (the
 /// create answers with the adopted key's material, so an admin
 /// naming a key after a file in the key directory would be handed
 /// that file's key). Without it an existing file is a 409, found
@@ -790,7 +791,7 @@ pub async fn read_or_create_key_file(
     Err(
       anyhow!(
         "A key file already exists at {}: adopting an existing key \
-        file takes a super admin. Pick another name or 'path'",
+        file takes an admin. Pick another name or 'path'",
         path.display()
       )
       .status_code(StatusCode::CONFLICT),

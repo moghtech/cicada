@@ -1,6 +1,7 @@
 import BatchDelete from "@/components/batch-delete";
 import ConfirmDelete from "@/components/confirm-delete";
 import ExpiresIn from "@/components/expires-in";
+import { EffectiveAccessSection } from "@/components/effective-access";
 import { AccessBadge, GroupPoliciesSection } from "@/components/group-policies";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
@@ -17,6 +18,14 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import {
+  groupsRequired,
+  holds,
+  managedGroups,
+  manages,
+  type MyAccess,
+  useMyAccess,
+} from "@/lib/access";
 import { publicKeyError, publicKeyValue } from "@/lib/signing-key";
 import {
   ActionIcon,
@@ -55,6 +64,19 @@ export default function DevicePage() {
 
   const { data: device, isPending } = useRead("GetDevice", { id: _device });
   const impliedGroupAccess = useImpliedGroupAccess();
+  // Each capability reaches the device while its groups all fall
+  // within the capability's managed groups (an admin's: every
+  // device): `device:update` its settings, `device:credential` its
+  // public and recovery keys, `device:command` the commands.
+  const access = useMyAccess();
+  const canUpdate = !!device && manages(access, "device:update", device);
+  const canCredential =
+    !!device && manages(access, "device:credential", device);
+  const canCommand = !!device && manages(access, "device:command", device);
+  const canDelete = !!device && manages(access, "device:delete", device);
+  // Without device:update on every group, the device keeps a group:
+  // Core refuses one of no group (403).
+  const groupsRule = groupsRequired(access, "device:update", "a device");
 
   // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
   const [update, setUpdate] = useDraft(device && `device:${device.id}`, {});
@@ -63,7 +85,14 @@ export default function DevicePage() {
 
   const { mutateAsync: updateDevice } = useWrite("UpdateDevice", {
     onSuccess: () => {
-      inv(["ListDevices"], ["GetDevice"], ["ListGroups"]);
+      // Its groups and enabled state decide its effective access.
+      inv(
+        ["ListDevices"],
+        ["GetDevice"],
+        ["ListGroups"],
+        ["GetEffectiveAccess"],
+        ["ExplainAccess"],
+      );
       notifications.show({
         message: "Device updated.",
         color: "green",
@@ -127,16 +156,22 @@ export default function DevicePage() {
             status={new Date(device.created_at).toLocaleString()}
             icon={ICONS.Device}
             intent={device.enabled ? "Good" : "Critical"}
-            onRename={(name) => updateDevice({ id: device.id, name })}
+            onRename={
+              canUpdate
+                ? (name) => updateDevice({ id: device.id, name })
+                : undefined
+            }
             action={
-              <ConfirmDelete
-                entityType="Device"
-                name={device?.name ?? "Unknown"}
-                onConfirm={async () => deleteDevice({ id: device.id })}
-                loading={deleteDevicePending}
-                disabled={false}
-                iconOnly
-              />
+              holds(access, "device:delete") && (
+                <ConfirmDelete
+                  entityType="Device"
+                  name={device?.name ?? "Unknown"}
+                  onConfirm={async () => deleteDevice({ id: device.id })}
+                  loading={deleteDevicePending}
+                  disabled={!canDelete}
+                  iconOnly
+                />
+              )
             }
           />
 
@@ -169,7 +204,7 @@ export default function DevicePage() {
                 variant="default"
                 size="xs"
                 leftSection={<RefreshCw size="1rem" />}
-                disabled={!device.connected}
+                disabled={!device.connected || !canCommand}
                 loading={forceSyncPending}
                 onClick={() =>
                   sendCommand({
@@ -184,7 +219,7 @@ export default function DevicePage() {
                 variant="default"
                 size="xs"
                 leftSection={<KeyRound size="1rem" />}
-                disabled={!device.connected}
+                disabled={!device.connected || !canCommand}
                 loading={rotateKeyPending}
                 onClick={() =>
                   rotateKey({
@@ -275,6 +310,10 @@ export default function DevicePage() {
             entity="device"
           />
 
+          <EffectiveAccessSection
+            principal={{ type: "Device", id: device.id }}
+          />
+
           <Config
             title="Config"
             icon={<ICONS.Config size="1.2rem" />}
@@ -288,6 +327,12 @@ export default function DevicePage() {
             update={update}
             setUpdate={setUpdate}
             onSave={() => {
+              // Throwing keeps the draft (and the field's error).
+              const { groups } = update as { groups?: string[] };
+              if (groups?.length === 0 && groupsRule) {
+                notifications.show({ message: groupsRule, color: "red" });
+                throw new Error("No groups");
+              }
               // As Core stores them: a pasted PEM by its body.
               const { public_keys } = update as { public_keys?: string[] };
               return updateDevice({
@@ -298,7 +343,9 @@ export default function DevicePage() {
                 }),
               });
             }}
-            disabled={false}
+            // The public keys take `device:credential`, the rest
+            // `device:update`: each field is disabled without its own.
+            disabled={!canUpdate && !canCredential}
             groups={{
               "": [
                 {
@@ -307,6 +354,7 @@ export default function DevicePage() {
                   fields: {
                     enabled: {
                       description: "Disabled devices cannot access any files.",
+                      disabled: !canUpdate,
                     },
                   },
                 },
@@ -328,6 +376,13 @@ export default function DevicePage() {
                           value={groups}
                           onChange={(groups) => set({ groups })}
                           w={{ base: "100%", sm: "400" }}
+                          disabled={!canUpdate}
+                          // Only into groups the client manages: Core
+                          // refuses a device outside them.
+                          within={managedGroups(access, "device:update")}
+                          error={
+                            canUpdate && !groups.length ? groupsRule : undefined
+                          }
                         />
                       </ConfigItem>
                     ),
@@ -346,6 +401,7 @@ export default function DevicePage() {
                           value={public_keys}
                           added={device.public_keys}
                           onChange={(public_keys) => set({ public_keys })}
+                          disabled={!canCredential}
                         />
                       </ConfigItem>
                     ),
@@ -367,6 +423,7 @@ export default function DevicePage() {
                             set({ key_max_age_secs })
                           }
                           w={{ base: "100%", sm: "400" }}
+                          disabled={!canUpdate}
                         />
                       </ConfigItem>
                     ),
@@ -391,6 +448,7 @@ export default function DevicePage() {
                             set({ delete_after_disconnect_secs })
                           }
                           w={{ base: "100%", sm: "400" }}
+                          disabled={!canUpdate}
                         />
                       </ConfigItem>
                     ),
@@ -409,6 +467,7 @@ export default function DevicePage() {
                           value={cidr_whitelist}
                           onChange={(cidr_whitelist) => set({ cidr_whitelist })}
                           w={{ base: "100%", sm: "400" }}
+                          disabled={!canUpdate}
                         />
                       </ConfigItem>
                     ),
@@ -418,7 +477,7 @@ export default function DevicePage() {
             }}
           />
 
-          <RecoveryKeysSection device={device} />
+          <RecoveryKeysSection device={device} access={access} />
 
           <LogsSection lock={{ involving: device.id }} />
         </EntityPage>
@@ -436,10 +495,13 @@ function PublicKeysInput({
   value,
   added,
   onChange,
+  disabled,
 }: {
   value: string[];
   added: Types.DevicePublicKey[];
   onChange: (public_keys: string[]) => void;
+  /** View only (without `device:credential`). */
+  disabled?: boolean;
 }) {
   return (
     <Stack gap="md" w={{ base: "100%", md: 580 }}>
@@ -451,6 +513,7 @@ function PublicKeysInput({
             value={key}
             placeholder="Enter public key"
             ff="monospace"
+            readOnly={disabled}
             error={publicKeyError(key, "device")}
             description={saved && <PublicKeyDates publicKey={saved} />}
             inputWrapperOrder={["input", "description"]}
@@ -460,36 +523,40 @@ function PublicKeysInput({
               )
             }
             rightSection={
-              <Tooltip
-                label={
-                  value.length === 1
-                    ? "A device must have at least one key"
-                    : "Remove this key"
-                }
-              >
-                <ActionIcon
-                  variant="subtle"
-                  color="red"
-                  disabled={value.length === 1}
-                  onClick={() =>
-                    onChange(value.filter((_, index) => index !== i))
+              !disabled && (
+                <Tooltip
+                  label={
+                    value.length === 1
+                      ? "A device must have at least one key"
+                      : "Remove this key"
                   }
-                  aria-label="Remove this key"
                 >
-                  <Trash2 size="1rem" />
-                </ActionIcon>
-              </Tooltip>
+                  <ActionIcon
+                    variant="subtle"
+                    color="red"
+                    disabled={value.length === 1}
+                    onClick={() =>
+                      onChange(value.filter((_, index) => index !== i))
+                    }
+                    aria-label="Remove this key"
+                  >
+                    <Trash2 size="1rem" />
+                  </ActionIcon>
+                </Tooltip>
+              )
             }
           />
         );
       })}
-      <Button
-        variant="default"
-        leftSection={<Plus size="1rem" />}
-        onClick={() => onChange([...value, ""])}
-      >
-        Add key
-      </Button>
+      {!disabled && (
+        <Button
+          variant="default"
+          leftSection={<Plus size="1rem" />}
+          onClick={() => onChange([...value, ""])}
+        >
+          Add key
+        </Button>
+      )}
     </Stack>
   );
 }
@@ -533,8 +600,15 @@ const RECOVERY_KEY_INTENTS = {
 } as const;
 
 /** The device's recovery keys (consumed and expired ones included),
- * newest first, with create and batch delete. */
-function RecoveryKeysSection({ device }: { device: Types.DeviceRecord }) {
+ * newest first, with create and batch delete (`device:credential`). */
+function RecoveryKeysSection({
+  device,
+  access,
+}: {
+  device: Types.DeviceRecord;
+  access: MyAccess;
+}) {
+  const canCredential = manages(access, "device:credential", device);
   const inv = useInvalidate();
   const { data } = useRead("ListRecoveryKeys", { device: device.id });
   const [selected, setSelected] = useState<RowSelectionState>({});
@@ -563,29 +637,36 @@ function RecoveryKeysSection({ device }: { device: Types.DeviceRecord }) {
       icon={<ICONS.RecoveryKey size="1.3rem" />}
       description="Single-use keys to restore the device's access when its own key is refused (expired, lost or replaced): the Periphery started with one registers a new key pair in place of the device's keys."
       actions={
-        <Group>
-          <CreateRecoveryKey device={device} />
-          <BatchDelete
-            entity="Recovery Key"
-            items={data}
-            selectedIds={selectedIds}
-            label={(key) =>
-              `Created ${new Date(key.created_at).toLocaleString()} (${recoveryKeyStatus(key)})`
-            }
-            onDelete={(ids) => batchDelete({ ids })}
-            loading={batchDeletePending}
-          />
-        </Group>
+        canCredential && (
+          <Group>
+            <CreateRecoveryKey device={device} />
+            <BatchDelete
+              entity="Recovery Key"
+              items={data}
+              selectedIds={selectedIds}
+              label={(key) =>
+                `Created ${new Date(key.created_at).toLocaleString()} (${recoveryKeyStatus(key)})`
+              }
+              onDelete={(ids) => batchDelete({ ids })}
+              loading={batchDeletePending}
+            />
+          </Group>
+        )
       }
     >
       {!!data?.length && (
         <DataTable
           tableKey={`${device.id}-recovery-keys-table-v1`}
           data={data}
-          selectOptions={{
-            selectKey: (key) => key.id,
-            state: [selected, setSelected],
-          }}
+          // The selection serves the batch delete.
+          selectOptions={
+            canCredential
+              ? {
+                  selectKey: (key) => key.id,
+                  state: [selected, setSelected],
+                }
+              : undefined
+          }
           columns={[
             {
               header: "Status",

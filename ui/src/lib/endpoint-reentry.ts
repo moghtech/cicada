@@ -5,7 +5,7 @@
  * provider which holds a credential (inline, or credential files
  * on the Core host) must carry the credential again in the same
  * request, else the server refuses it (400). An inline credential
- * does. From a super admin the credential file paths (even
+ * does. From an admin the credential file paths (even
  * unchanged) do too, with every stored path set or cleared (none
  * left behind for the new endpoint). On a Git provider, clearing
  * the credential does as well. A provider holding none (a Git
@@ -20,7 +20,7 @@
 /** Why a save changing an endpoint was refused: the server's 400,
  * word for word. */
 export const ENDPOINT_REENTRY_ERROR =
-  "Changing the endpoint needs the credential again in the same request (the stored one is never sent to a new endpoint): send 'credential', or as a super admin the credential file path";
+  "Changing the endpoint needs the credential again in the same request (the stored one is never sent to a new endpoint): send 'credential', or as an admin the credential file path";
 
 /** An endpoint input as the server stores it: trimmed, and
  * (`trailingSlash`) without trailing slashes. `undefined` for an

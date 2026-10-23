@@ -1,7 +1,10 @@
 use cicada_client::api::read::{
   GetEnvironment, ListArchivedEnvironments, ListEnvironments,
 };
-use cicada_client::entities::environment::ArchivedEnvironmentListItem;
+use cicada_client::entities::{
+  capability::Capability,
+  environment::{ArchivedEnvironmentListItem, EnvironmentId},
+};
 use mogh_error::StatusCode;
 use mogh_resolver::Resolve;
 
@@ -11,9 +14,7 @@ use crate::{
     query,
     sql::{Page, Sort, id_uuid, ids_uuid},
   },
-  permission::{
-    SecretAccess, client_secret_access, readable_environment,
-  },
+  permission::{Access, permitted_environment},
 };
 
 impl Resolve<ReadArgs> for ListEnvironments {
@@ -21,10 +22,10 @@ impl Resolve<ReadArgs> for ListEnvironments {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    // Non admin clients only see the environments they are granted
-    // (all of them with `all_environments`): every listed
-    // environment is readable, write follows the access.
-    let access = client_secret_access(client).await?;
+    // Clients see the environments they list (`environment:list`,
+    // implied by any capability on one), each with what they may do
+    // there.
+    let access = Access::of(client).await?;
     let page = Page::api(self.limit, self.page);
     let sort = Sort::api(self.sort_by, self.sort_desc);
     // The children of one environment: the parent is resolved
@@ -39,7 +40,9 @@ impl Resolve<ReadArgs> for ListEnvironments {
           Ok(parent) => Some(id_uuid(&parent.id)?),
           Err(e)
             if e.status == StatusCode::NOT_FOUND
-              && access.read.is_some() =>
+              && access
+                .ids(Capability::EnvironmentList)
+                .is_some() =>
           {
             return Ok(Vec::new());
           }
@@ -48,7 +51,9 @@ impl Resolve<ReadArgs> for ListEnvironments {
       }
       None => None,
     };
-    let mut environments = match access.granted() {
+    let mut environments = match access
+      .granted::<EnvironmentId>(Capability::EnvironmentList)
+    {
       None => {
         query::environment::list_all_environments(
           parent,
@@ -69,10 +74,7 @@ impl Resolve<ReadArgs> for ListEnvironments {
         .await?
       }
     };
-    for environment in &mut environments {
-      environment.read = true;
-      environment.write = access.can_write(&environment.id);
-    }
+    access.mark_environments(&mut environments);
     Ok(environments)
   }
 }
@@ -82,16 +84,18 @@ impl Resolve<ReadArgs> for GetEnvironment {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let access = client_secret_access(client).await?;
-    // An environment the client is not granted is FORBIDDEN, like
-    // its secrets are: the record (name, description, key) is
-    // only served to clients that may read in it. To a scoped
-    // client, one that does not exist is the same FORBIDDEN (bar
-    // an id it is granted, see SecretAccess::hides_missing).
-    let mut environment =
-      readable_environment(&access, &self.environment).await?;
-    environment.read = true;
-    environment.write = access.can_write(&environment.id);
+    let access = Access::of(client).await?;
+    // An environment the client does not list is FORBIDDEN, like
+    // its secrets are. To a scoped client, one that does not exist
+    // is the same FORBIDDEN (bar an id it is granted, see
+    // Access::hides_missing).
+    let mut environment = permitted_environment(
+      &access,
+      Capability::EnvironmentList,
+      &self.environment,
+    )
+    .await?;
+    access.mark_environments([&mut environment]);
     Ok(environment)
   }
 }
@@ -101,11 +105,13 @@ impl Resolve<ReadArgs> for ListArchivedEnvironments {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    // Non admin clients only see archived environments they are
-    // granted.
-    let access = client_secret_access(client).await?;
-    let ids =
-      access.granted().as_deref().map(ids_uuid).transpose()?;
+    // Clients only see the archived environments they list.
+    let access = Access::of(client).await?;
+    let ids = access
+      .granted::<EnvironmentId>(Capability::EnvironmentList)
+      .as_deref()
+      .map(ids_uuid)
+      .transpose()?;
     let mut environments =
       query::environment::list_archived_environments(
         ids,
@@ -118,16 +124,13 @@ impl Resolve<ReadArgs> for ListArchivedEnvironments {
   }
 }
 
-/// Fills the per-client access flags on an archived listing scoped
-/// to the client's granted environments (see
-/// [ListArchivedEnvironments]): every listed environment passed the
-/// read narrowing, write follows the access.
+/// Fills the per-client capabilities on an archived listing (see
+/// [ListArchivedEnvironments]).
 pub(crate) fn mark_archived_access(
   environments: &mut [ArchivedEnvironmentListItem],
-  access: &SecretAccess,
+  access: &Access,
 ) {
-  for item in environments {
-    item.environment.read = true;
-    item.environment.write = access.can_write(&item.environment.id);
-  }
+  access.mark_environments(
+    environments.iter_mut().map(|item| &mut item.environment),
+  );
 }

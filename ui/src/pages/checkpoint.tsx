@@ -1,10 +1,6 @@
-import {
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useUser,
-  useWrite,
-} from "@/lib/hooks";
+import { type CapabilityName, has } from "@/lib/capabilities";
+import { fileAccess, useMyAccess, useNodePath } from "@/lib/access";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { Group, Text, Tooltip } from "@mantine/core";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
@@ -36,16 +32,16 @@ export default function CheckpointPage() {
   };
   const inv = useInvalidate();
   const nav = useNavigate();
-  // Renaming, describing, deleting and re-keying a checkpoint are
-  // admin only.
-  const isAdmin = useUser().data?.admin ?? false;
 
-  const { data: checkpoint, isPending } = useRead("GetCheckpoint", {
+  // The checkpoint's and its target's metadata (the target's
+  // `:list`): the contents are reads of their own, below.
+  const { data: checkpoint, isPending } = useRead("GetCheckpointInfo", {
     id: _checkpoint,
   });
+  const secret = checkpoint?.target.type === "Secret";
 
   const { data: target, isPending: targetPending } = useRead(
-    `Get${checkpoint?.target.type ?? "Node"}`,
+    `Get${checkpoint?.target.type ?? "Node"}Info`,
     {
       id: checkpoint?.target.id!,
     },
@@ -58,40 +54,79 @@ export default function CheckpointPage() {
       : undefined,
   );
 
-  // The containing filesystem, for the Node breadcrumb path and the
-  // client's write access to the file.
-  const targetFilesystem = (target as Types.NodeEntity | undefined)?.filesystem;
+  // The containing filesystem, for the Node breadcrumb path, or the
+  // secret's environment: the client's capabilities there decide
+  // what the page offers.
+  const targetFilesystem = !secret
+    ? (target as Types.NodeListItem | undefined)?.filesystem
+    : undefined;
   const filesystem = useRead(
     "GetFilesystem",
     { id: targetFilesystem! },
     { enabled: !!targetFilesystem },
   ).data;
-
-  // A restore writes the file or secret: it takes write access to its
-  // filesystem or environment, and a filesystem sourced from a
-  // provider takes no file writes.
-  const secretEnvironment =
-    checkpoint?.target.type === "Secret"
-      ? (target as Types.SecretEntity | undefined)?.environment
-      : undefined;
+  const secretEnvironment = secret
+    ? (target as Types.SecretListItem | undefined)?.environment
+    : undefined;
   const environment = useRead(
     "GetEnvironment",
     { environment: secretEnvironment! },
     { enabled: !!secretEnvironment },
   ).data;
-  // An archived target takes no writes (Core answers them 400)
-  // until it is restored, a rollback included.
+  // A file checkpoint's capabilities are the file's, by its path
+  // ([fileAccess]): the filesystem record marks the whole-filesystem
+  // grants, the client's path entries the rest.
+  const access = useMyAccess();
+  const files = fileAccess(access, filesystem);
+  const { path } = useNodePath(
+    secret ? undefined : (target as Types.NodeListItem | undefined),
+  );
+  // The capability on the target: a secret's on its environment, a
+  // file's by its path.
+  const onTarget = (
+    environmentCapability: CapabilityName,
+    fileCapability: CapabilityName,
+  ) =>
+    secret
+      ? has(environment, environmentCapability)
+      : files.on(fileCapability, path);
+  // The contents (the checkpoint's, the target's, another
+  // checkpoint's to compare with) take `secret:read` / `file:read`
+  // there.
+  const canRead = onTarget("secret:read", "file:read");
+  // A restore writes the checkpoint's contents back to the file or
+  // secret: it takes reading them, and `file:update` /
+  // `secret:update` there. A filesystem sourced from a provider
+  // takes no file writes. An archived target takes no writes (Core
+  // answers them 400) until it is restored, a rollback included.
   const targetArchived = !!target?.archived;
   const canRestore =
+    canRead &&
     !targetArchived &&
-    (checkpoint?.target.type === "Secret"
-      ? !!environment?.write
-      : !!filesystem?.write && !filesystem.provider);
+    onTarget("secret:update", "file:update") &&
+    (secret || !filesystem?.provider);
+  // Renaming, describing and re-keying a checkpoint take
+  // `checkpoint:update` on its container (the environment, or the
+  // filesystem by the file's path), deleting it `checkpoint:delete`.
+  const canUpdate = onTarget("checkpoint:update", "checkpoint:update");
+  const canDelete = onTarget("checkpoint:delete", "checkpoint:delete");
+
+  const { data: contents } = useRead(
+    "GetCheckpoint",
+    { id: _checkpoint },
+    { enabled: canRead },
+  );
+  // The target's current contents, the restore's diff.
+  const { data: targetContents } = useRead(
+    `Get${checkpoint?.target.type ?? "Node"}`,
+    { id: checkpoint?.target.id! },
+    { enabled: canRestore && !!checkpoint?.target.id },
+  );
 
   const { mutateAsync: updateCheckpoint, isPending: updateCheckpointPending } =
     useWrite("UpdateCheckpoint", {
       onSuccess: () => {
-        inv(["ListCheckpoints"], ["GetCheckpoint"]);
+        inv(["ListCheckpoints"], ["GetCheckpointInfo"], ["GetCheckpoint"]);
         notifications.show({
           message: "Saved changes to checkpoint.",
           color: "green",
@@ -102,13 +137,24 @@ export default function CheckpointPage() {
   // A restore writes the checkpoint contents back to its target.
   const { mutateAsync: updateNodeData } = useWrite("UpdateNodeData", {
     onSuccess: () => {
-      inv(["FindNode"], ["GetNode"], ["ListCheckpoints"]);
+      inv(
+        ["FindNode"],
+        ["GetNode"],
+        ["FindNodeMetadata"],
+        ["GetNodeInfo"],
+        ["ListCheckpoints"],
+      );
       notifications.show({ message: "Saved changes to file.", color: "green" });
     },
   });
   const { mutateAsync: updateSecretData } = useWrite("UpdateSecretData", {
     onSuccess: () => {
-      inv(["FindSecret"], ["GetSecret"], ["ListCheckpoints"]);
+      inv(
+        ["FindSecret"],
+        ["GetSecret"],
+        ["GetSecretInfo"],
+        ["ListCheckpoints"],
+      );
       notifications.show({
         message: "Saved changes to secret.",
         color: "green",
@@ -116,20 +162,32 @@ export default function CheckpointPage() {
     },
   });
 
+  // The keys, and whether they are loaded: a reader of the
+  // checkpoint learns it from its contents (no data while the key
+  // awaits initialization), anyone else from the key listing. The
+  // target's key counts where a restore reads the target.
   const encryptionKeys = useRead("ListEncryptionKeys", { limit: 0 }).data;
-  const missingKey = encryptionKeys?.find(
-    (key) => checkpoint?.data === null && key.id === checkpoint?.encryption_key,
+  const checkpointKey = encryptionKeys?.find(
+    (key) => key.id === checkpoint?.encryption_key,
   );
-  const missingTargetKey = encryptionKeys?.find(
-    (key) => target?.data === null && key.id === target?.encryption_key,
+  const keyMissing = canRead
+    ? !!contents && typeof contents.data !== "string"
+    : checkpointKey?.initialized === false;
+  const targetKey = encryptionKeys?.find(
+    (key) => !!target?.encryption_key && key.id === target.encryption_key,
   );
+  const targetKeyMissing = canRestore && targetKey?.initialized === false;
 
   const {
     mutate: updateCheckpointEncryptionKey,
     isPending: updateEncryptionKeyPending,
   } = useWrite("UpdateCheckpointEncryptionKey", {
     onSuccess: () => {
-      inv(["ListCheckpoints"], ["GetCheckpoint", { id: _checkpoint }]);
+      inv(
+        ["ListCheckpoints"],
+        ["GetCheckpointInfo", { id: _checkpoint }],
+        ["GetCheckpoint", { id: _checkpoint }],
+      );
       notifications.show({
         message: "Saved changes to checkpoint encryption key.",
         color: "green",
@@ -151,7 +209,7 @@ export default function CheckpointPage() {
   const targetPath =
     target &&
     (checkpoint?.target.type === "Node"
-      ? `/filesystems/${(target as Types.NodeEntity)?.filesystem}/${(target as Types.NodeEntity)?.inode}`
+      ? `/filesystems/${(target as Types.NodeListItem)?.filesystem}/${(target as Types.NodeListItem)?.inode}`
       : `/secrets/${target.id}`);
 
   const { mutateAsync: deleteCheckpoint, isPending: deleteCheckpointPending } =
@@ -173,14 +231,16 @@ export default function CheckpointPage() {
     {
       id: compare!,
     },
-    { enabled: !!compare },
+    { enabled: !!compare && canRead },
   );
 
   return (
     <PageGuard
       // The initial loads only: a background refetch (a refocus, an
       // invalidation) keeps the page, its editors and their scroll.
-      isPending={isPending || targetPending}
+      // The target's read waits for the checkpoint's: a missing
+      // checkpoint is the 404, not a load.
+      isPending={isPending || (!!checkpoint && targetPending)}
       error={
         !checkpoint
           ? "404: No checkpoint found"
@@ -198,7 +258,7 @@ export default function CheckpointPage() {
                 {checkpoint.target.type === "Node" ? (
                   <NodeBreadcrumbs
                     filesystem={filesystem}
-                    node={target as Types.NodeEntity}
+                    node={target as Types.NodeListItem}
                     includeFinalNodeTo
                   />
                 ) : (
@@ -207,9 +267,9 @@ export default function CheckpointPage() {
                       {
                         // The environment's path, falling back to its id.
                         label:
-                          (target as Types.SecretEntity).environment_name ||
-                          (target as Types.SecretEntity).environment,
-                        to: `/environments/${(target as Types.SecretEntity).environment}`,
+                          (target as Types.SecretListItem).environment_name ||
+                          (target as Types.SecretListItem).environment,
+                        to: `/environments/${(target as Types.SecretListItem).environment}`,
                       },
                       {
                         label: target.name,
@@ -232,15 +292,15 @@ export default function CheckpointPage() {
             state="Checkpoint"
             status={new Date(checkpoint.created_at).toLocaleString()}
             icon={ICONS.Checkpoint}
-            intent={missingKey ? "Critical" : "Good"}
+            intent={keyMissing ? "Critical" : "Good"}
             onRename={
-              isAdmin
+              canUpdate
                 ? async (name) =>
                     await updateCheckpoint({ id: checkpoint.id, name })
                 : undefined
             }
             action={
-              isAdmin && (
+              canDelete && (
                 <Tooltip
                   label={`The newest checkpoint records the ${checkpoint.target.type === "Node" ? "file's" : "secret's"} current value and cannot be deleted.`}
                   disabled={!isNewest}
@@ -272,7 +332,7 @@ export default function CheckpointPage() {
               // (the table below links them): each gets its own draft.
               key={checkpoint.id}
               description={checkpoint.description}
-              editable={isAdmin}
+              editable={canUpdate}
               onSave={(description) =>
                 updateCheckpoint({ id: checkpoint.id, description })
               }
@@ -287,32 +347,32 @@ export default function CheckpointPage() {
                 archived: restore it first to roll it back.
               </Text>
             )}
-            {checkpoint.data &&
+            {contents?.data &&
               canRestore &&
               (checkpoint.target.type === "Node" ? (
                 <ConfirmCheckpointSave
                   name={target?.name}
-                  original={target?.data}
-                  data={checkpoint.data}
+                  original={targetContents?.data}
+                  data={contents.data}
                   onSave={(save) =>
                     updateNodeData({ id: checkpoint.target.id, ...save })
                   }
                   initName="Restore checkpoint"
                   initDescription={`Restored contents at checkpoint "${checkpoint.name || checkpoint.id}"`}
-                  disabled={target?.data === checkpoint.data}
+                  disabled={targetContents?.data === contents.data}
                   restore
                 />
               ) : (
                 <ConfirmCheckpointSave
                   name={target?.name}
-                  original={target?.data}
-                  data={checkpoint.data}
+                  original={targetContents?.data}
+                  data={contents.data}
                   onSave={(save) =>
                     updateSecretData({ id: checkpoint.target.id, ...save })
                   }
                   initName="Restore checkpoint"
                   initDescription={`Restored contents at checkpoint "${checkpoint.name || checkpoint.id}"`}
-                  disabled={target?.data === checkpoint.data}
+                  disabled={targetContents?.data === contents.data}
                   restore
                 />
               ))}
@@ -325,42 +385,50 @@ export default function CheckpointPage() {
                   encryption_key,
                 })
               }
-              disabled={!isAdmin}
+              disabled={!canUpdate}
               targetProps={{
                 w: { base: "100%", xs: 260 },
                 loading: updateEncryptionKeyPending,
               }}
             />
-            <ResourceSelector
-              type="Checkpoint"
-              target={checkpoint.target}
-              selected={compare}
-              onSelect={setCompare}
-              placeholder="Compare"
-              targetProps={{
-                w: { base: "100%", xs: 260 },
-              }}
-              excludeId={checkpoint.id}
-              clearable
-            />
+            {/* Comparing reads the other checkpoint's contents. */}
+            {canRead && (
+              <ResourceSelector
+                type="Checkpoint"
+                target={checkpoint.target}
+                selected={compare}
+                onSelect={setCompare}
+                placeholder="Compare"
+                targetProps={{
+                  w: { base: "100%", xs: 260 },
+                }}
+                excludeId={checkpoint.id}
+                clearable
+              />
+            )}
           </Group>
 
-          {missingKey ? (
+          {keyMissing ? (
             <MissingKeyNotice
-              encryptionKey={missingKey}
+              encryptionKey={checkpointKey}
               onInit={() => inv(["GetCheckpoint", { id: _checkpoint }])}
             />
-          ) : missingTargetKey ? (
+          ) : targetKeyMissing ? (
             <MissingKeyNotice
-              encryptionKey={missingTargetKey}
+              encryptionKey={targetKey}
               onInit={() => inv([`Get${checkpoint.target.type}`])}
             />
+          ) : !canRead ? (
+            <Text c="dimmed">
+              The contents stay hidden: reading them takes{" "}
+              {secret ? "secret:read" : "file:read"}.
+            </Text>
           ) : compareCheckpoint ? (
             <MonacoDiffEditor
               language={
                 target?.name ? languageFromPath(target?.name) : undefined
               }
-              original={checkpoint.data ?? ""}
+              original={contents?.data ?? ""}
               modified={compareCheckpoint?.data ?? ""}
               readOnly
             />
@@ -369,7 +437,7 @@ export default function CheckpointPage() {
               language={
                 target?.name ? languageFromPath(target?.name) : undefined
               }
-              value={checkpoint.data ?? ""}
+              value={contents?.data ?? ""}
               readOnly
             />
           )}

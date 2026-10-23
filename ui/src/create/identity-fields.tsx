@@ -11,7 +11,7 @@ type IdentityValues = { jwt_path: string } & Record<string, unknown>;
 /**
  * The inputs of the Workload Identity credential source, below the
  * Credential Storage select: the token file path on the Core host
- * (a super admin's, like a credential file: the source is disabled
+ * (an admin's, like a credential file: the source is disabled
  * for anyone else, see [hostSourceOption]) and the kind's companion
  * inputs (`identity.fields`), described by what Core does with the
  * token on the kind.
@@ -19,11 +19,11 @@ type IdentityValues = { jwt_path: string } & Record<string, unknown>;
 export function IdentityFields<V extends IdentityValues>({
   form,
   identity,
-  superAdmin,
+  admin,
 }: {
   form: UseFormReturnType<V>;
   identity: KindIdentity;
-  superAdmin: boolean;
+  admin: boolean;
 }) {
   // The path and the companions, through the values every form
   // with an identity holds.
@@ -37,7 +37,7 @@ export function IdentityFields<V extends IdentityValues>({
         placeholder={IDENTITY_PATH_INPUT.placeholder}
         description={hostPathDescription(
           `${IDENTITY_PATH_INPUT.description} ${identity.description}`,
-          superAdmin,
+          admin,
         )}
         key={values.key("jwt_path")}
       />

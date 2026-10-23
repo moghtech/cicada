@@ -10,7 +10,6 @@ pub(super) async fn users_suite() {
     enabled: true,
     groups: Some(vec![String::from("admins")]),
     admin: Some(true),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -18,7 +17,6 @@ pub(super) async fn users_suite() {
   assert_eq!(user.username, "alice");
   assert_eq!(user.groups, vec![String::from("admins")]);
   assert!(user.admin);
-  assert!(!user.super_admin);
   assert!(!query::user::no_users_exist().await.unwrap());
 
   // Rename actually renames (regression: old code updated a
@@ -41,7 +39,6 @@ pub(super) async fn users_suite() {
     enabled: None,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -63,7 +60,6 @@ pub(super) async fn users_suite() {
         enabled: true,
         groups: None,
         admin: None,
-        super_admin: None,
         cidr_whitelist: None,
       }
     },
@@ -118,7 +114,6 @@ pub(super) async fn users_suite() {
       enabled: true,
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     },
     Some(query::user::ExternalLoginLink {
@@ -208,7 +203,7 @@ pub(super) async fn users_suite() {
         .map(|key| key.0)
     };
     // What the UpdateEncryptionKey resolver does with `app: true`
-    // (the super admin gate aside, covered by the gate suite):
+    // (the admin gate aside, covered by the gate suite):
     // commit the flag, then move every app secret onto the key.
     let choose_app_key =
       |key: cicada_client::entities::encryption_key::EncryptionKeyId| async move {
@@ -223,7 +218,7 @@ pub(super) async fn users_suite() {
     // No key may hold the secret: enrollment is refused (400), and
     // nothing is stored. So is a login provider's client secret,
     // the other app secret, which never takes a fallback key: 409
-    // until an app key is chosen (a super admin's choice).
+    // until an app key is chosen (an admin's choice).
     let refused = |err: mogh_error::Error| {
       assert_eq!(err.status, StatusCode::BAD_REQUEST);
       assert!(
@@ -800,17 +795,16 @@ pub(super) async fn groups_suite() {
   let key = seeded_memory_key("grp-implied", 124).await;
   let policy = query::policy::create_policy(
     cicada_client::api::write::CreatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: false,
       name: String::from("grp-implied"),
       enabled: true,
       groups: Some(vec![String::from("grp-implied")]),
-      filesystems: None,
-      all_filesystems: false,
+      roles: None,
+      capabilities: None,
       environments: None,
-      all_environments: false,
-      filesystem_write: false,
-      secret_write: false,
+      filesystems: None,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     },
   )
   .await
@@ -872,7 +866,6 @@ pub(super) async fn username_suite() {
       enabled: true,
       groups: None,
       admin: Some(false),
-      super_admin: None,
       cidr_whitelist: None,
     })
     .await

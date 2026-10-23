@@ -136,18 +136,19 @@ pub(super) async fn batch_restore_suite() {
     );
   }
 
-  // Filesystems: a non-admin's unauthorized ids are filtered out
-  // (no restore, no error); the admin restores.
+  // Filesystems: a client holding `filesystem:restore` nowhere is
+  // refused (403), like the environments below; the admin
+  // restores.
   query::filesystem::delete_filesystem(fs.id.clone())
     .await
     .unwrap();
-  let restored = BatchRestoreFilesystems {
+  let err = BatchRestoreFilesystems {
     ids: vec![fs.id.clone()],
   }
   .resolve(&user_args)
   .await
-  .unwrap();
-  assert!(restored.is_empty());
+  .unwrap_err();
+  assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
   let restored = BatchRestoreFilesystems {
     ids: vec![fs.id.clone()],
   }
@@ -309,6 +310,7 @@ pub(super) async fn archive_suite() {
   assert_eq!(err.status, StatusCode::NOT_FOUND);
   let roots = query::node::list_archived_nodes(
     Some(vec![fs.id.clone()]),
+    Vec::new(),
     &[],
     Page::ALL,
   )
@@ -439,6 +441,7 @@ pub(super) async fn archive_suite() {
   assert_eq!(archived.len(), 2, "re-stamps the archived file");
   let roots = query::node::list_archived_nodes(
     Some(vec![fs.id.clone()]),
+    Vec::new(),
     &[],
     Page::ALL,
   )
@@ -635,6 +638,7 @@ pub(super) async fn archive_suite() {
       &[],
       Page::ALL,
       Default::default(),
+      None,
       None
     )
     .await
@@ -645,7 +649,9 @@ pub(super) async fn archive_suite() {
   assert_eq!(
     query::encryption_key::list_archived_encryption_keys(
       &[],
-      Page::ALL
+      Page::ALL,
+      None,
+      None
     )
     .await
     .unwrap()
@@ -732,10 +738,15 @@ pub(super) async fn archive_suite() {
   // Nodes on an archived filesystem leave the node archive (the
   // filesystem itself is the archive entry)
   assert!(
-    query::node::list_archived_nodes(None, &[], Page::ALL)
-      .await
-      .unwrap()
-      .is_empty()
+    query::node::list_archived_nodes(
+      None,
+      Vec::new(),
+      &[],
+      Page::ALL
+    )
+    .await
+    .unwrap()
+    .is_empty()
   );
 
   // The name is free again, so restore renames
@@ -748,10 +759,15 @@ pub(super) async fn archive_suite() {
   assert!(restored_fs.archived.is_none());
   // Its archived nodes are back in the node archive
   assert_eq!(
-    query::node::list_archived_nodes(None, &[], Page::ALL)
-      .await
-      .unwrap()
-      .len(),
+    query::node::list_archived_nodes(
+      None,
+      Vec::new(),
+      &[],
+      Page::ALL
+    )
+    .await
+    .unwrap()
+    .len(),
     1,
   );
 
@@ -989,8 +1005,9 @@ pub(super) async fn environments_suite(
 }
 
 /// The batch restore resolvers of the remaining families. Secrets
-/// follow the environment write permission (whole request 403 when
-/// any listed secret's environment lacks write) and the all or
+/// follow the restore capability (403 when the client holds it
+/// nowhere, the ids it cannot restore left out otherwise) and the
+/// all or
 /// nothing contract of `restore_all_in_tx` (a failing id rolls
 /// back the earlier restores; siblings sharing a name restore
 /// under distinct names); secret / filesystem / key providers and
@@ -1082,17 +1099,20 @@ pub(super) async fn batch_restore_families_suite() {
     ("brf-readers", "brf-readers", false),
   ] {
     query::policy::create_policy(CreatePolicy {
-      encryption_keys: None,
-      all_encryption_keys: false,
-      all_filesystems: false,
-      all_environments: false,
       name: String::from(name),
       enabled: true,
       groups: Some(vec![String::from(group)]),
+      roles: Some(vec![String::from(if write {
+        "writer"
+      } else {
+        "reader"
+      })]),
+      capabilities: None,
+      environments: scope(Some(vec![env.id.clone()])),
       filesystems: None,
-      environments: Some(vec![env.id.clone()]),
-      filesystem_write: false,
-      secret_write: write,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
     })
     .await
     .unwrap();
@@ -1114,14 +1134,15 @@ pub(super) async fn batch_restore_families_suite() {
       .unwrap();
   }
 
-  // Read-only access: like the other batch writes, the ids the
-  // client cannot write are filtered out (see the permission gate)
-  // rather than refusing the request — nothing moves.
-  let restored = BatchRestoreSecrets { ids: ids() }
+  // Read-only access: like the other batch writes, a client
+  // holding `secret:restore` nowhere is refused (403), and nothing
+  // moves. One holding it somewhere has the ids it cannot restore
+  // filtered out instead (see the permission gate).
+  let err = BatchRestoreSecrets { ids: ids() }
     .resolve(&reader)
     .await
-    .unwrap();
-  assert!(restored.is_empty());
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
   assert!(archived(&secrets[0].id).await);
   assert!(archived(&secrets[1].id).await);
 
@@ -1521,17 +1542,24 @@ pub(super) async fn batch_permission_filter_suite() {
   let granted = filesystem("bpf-granted").await;
   let denied = filesystem("bpf-denied").await;
   query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
-    all_filesystems: false,
-    all_environments: false,
     name: String::from("bpf-policy"),
     enabled: true,
     groups: Some(vec![String::from("bpf-group")]),
-    filesystems: Some(vec![granted.id.clone()]),
+    roles: None,
+    capabilities: Some(vec![
+      Capability::FileRead,
+      Capability::FileCreate,
+      Capability::FileUpdate,
+      Capability::FileMove,
+      Capability::FileDelete,
+      Capability::FileRestore,
+      Capability::FilesystemRestore,
+    ]),
     environments: None,
-    filesystem_write: true,
-    secret_write: false,
+    filesystems: scope(Some(vec![granted.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -1687,33 +1715,54 @@ pub(super) async fn batch_permission_filter_suite() {
   .await
   .unwrap();
   let unknown_fs = FilesystemId::from_u128(new_id().as_u128());
-  let deleted = BatchDeleteFilesystems {
+  // A filesystem's own archive is the control plane's
+  // (`filesystem:delete`), which the member holds nowhere: 403,
+  // whatever its file capabilities.
+  let err = BatchDeleteFilesystems {
     ids: vec![denied.id.clone(), granted.id.clone()],
   }
   .resolve(&user)
   .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  for filesystem in [&denied, &granted] {
+    assert!(
+      query::filesystem::fetch_any(&filesystem.id)
+        .await
+        .unwrap()
+        .archived
+        .is_none()
+    );
+  }
+  // The admin's batch: the write responses report the unrotated
+  // node.
+  let deleted = BatchDeleteFilesystems {
+    ids: vec![granted.id.clone()],
+  }
+  .resolve(&admin)
+  .await
   .unwrap();
   assert_eq!(deleted.len(), 1);
-  assert_eq!(deleted[0].id.0, granted.id.0);
   assert!(deleted[0].archived.is_some());
   assert_eq!(deleted[0].unrotated_nodes, 1);
-  assert!(
-    query::filesystem::fetch_any(&denied.id)
-      .await
-      .unwrap()
-      .archived
-      .is_none()
-  );
-  // Non-admins hold no grant on an unknown filesystem id, so it
-  // filters out like any other ungranted id; for an admin the
-  // restore itself reports it missing.
+  // The member holds `filesystem:restore` on the granted filesystem
+  // alone: its batch skips the other ids, an unknown one included
+  // (no grant covers it), and restores the granted one. For an
+  // admin the restore itself reports the unknown one missing.
   let restored = BatchRestoreFilesystems {
-    ids: vec![unknown_fs.clone()],
+    ids: vec![
+      unknown_fs.clone(),
+      denied.id.clone(),
+      granted.id.clone(),
+    ],
   }
   .resolve(&user)
   .await
   .unwrap();
-  assert!(restored.is_empty());
+  assert_eq!(restored.len(), 1);
+  assert_eq!(restored[0].id, granted.id);
+  assert!(restored[0].archived.is_none());
+  assert_eq!(restored[0].unrotated_nodes, 1);
   let err = BatchRestoreFilesystems {
     ids: vec![unknown_fs],
   }
@@ -1721,16 +1770,6 @@ pub(super) async fn batch_permission_filter_suite() {
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::NOT_FOUND);
-  let restored = BatchRestoreFilesystems {
-    ids: vec![denied.id.clone(), granted.id.clone()],
-  }
-  .resolve(&user)
-  .await
-  .unwrap();
-  assert_eq!(restored.len(), 1);
-  assert_eq!(restored[0].id.0, granted.id.0);
-  assert!(restored[0].archived.is_none());
-  assert_eq!(restored[0].unrotated_nodes, 1);
 
   // Cleanup.
   purge_fs(&granted.id).await;
@@ -1789,7 +1828,6 @@ pub(super) async fn batch_delete_suite() {
         enabled: true,
         groups: None,
         admin: None,
-        super_admin: None,
         cidr_whitelist: None,
       })
       .await
@@ -1972,17 +2010,16 @@ pub(super) async fn batch_delete_suite() {
   for name in ["bd-p1", "bd-p2"] {
     policies.push(
       query::policy::create_policy(CreatePolicy {
-        encryption_keys: None,
-        all_encryption_keys: false,
-        all_filesystems: false,
-        all_environments: false,
         name: String::from(name),
         enabled: true,
         groups: None,
-        filesystems: None,
+        roles: None,
+        capabilities: None,
         environments: None,
-        filesystem_write: false,
-        secret_write: false,
+        filesystems: None,
+        encryption_keys: None,
+        providers: Default::default(),
+        managed_groups: Default::default(),
       })
       .await
       .unwrap()
@@ -2447,32 +2484,36 @@ pub(super) async fn archive_visibility_suite() {
     );
   }
   query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
-    all_filesystems: false,
-    all_environments: false,
     name: String::from("av-policy"),
     enabled: true,
     groups: Some(vec![String::from("av-group")]),
-    filesystems: Some(vec![fs_g.id.clone(), fs_xg.id.clone()]),
-    environments: Some(vec![env_g.clone(), env_x.clone()]),
-    filesystem_write: false,
-    secret_write: false,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::FileRead,
+    ]),
+    environments: scope(Some(vec![env_g.clone(), env_x.clone()])),
+    filesystems: scope(Some(vec![fs_g.id.clone(), fs_xg.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
   query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("av-all-policy"),
     enabled: true,
     groups: Some(vec![String::from("av-all-group")]),
-    filesystems: None,
-    all_filesystems: true,
-    environments: None,
-    all_environments: true,
-    filesystem_write: false,
-    secret_write: false,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::FileRead,
+    ]),
+    environments: scope_all(),
+    filesystems: scope_all(),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -2717,8 +2758,9 @@ pub(super) async fn archive_visibility_suite() {
   .unwrap();
   assert_eq!(listed.len(), 1);
   assert_eq!(listed[0].environment.id.0, env_x.0);
-  assert!(listed[0].environment.read);
-  assert!(!listed[0].environment.write);
+  let capabilities = &listed[0].environment.capabilities;
+  assert!(capabilities.contains(&Capability::SecretRead));
+  assert!(!capabilities.contains(&Capability::SecretUpdate));
   let listed = ListArchivedSecrets {
     terms: vec![String::from("av-s")],
     limit: Some(0),
@@ -3059,9 +3101,14 @@ pub(super) async fn archived_node_pages_suite() {
   };
   // Newest archive first.
   let all = summary(
-    query::node::list_archived_nodes(only_fs(), &[], Page::ALL)
-      .await
-      .unwrap(),
+    query::node::list_archived_nodes(
+      only_fs(),
+      Vec::new(),
+      &[],
+      Page::ALL,
+    )
+    .await
+    .unwrap(),
   );
   assert_eq!(
     all,
@@ -3075,6 +3122,7 @@ pub(super) async fn archived_node_pages_suite() {
     let listed = summary(
       query::node::list_archived_nodes(
         only_fs(),
+        Vec::new(),
         &[],
         Page {
           limit: 1,
@@ -3089,6 +3137,7 @@ pub(super) async fn archived_node_pages_suite() {
   assert!(
     query::node::list_archived_nodes(
       only_fs(),
+      Vec::new(),
       &[],
       Page { limit: 1, page: 3 }
     )
@@ -3101,6 +3150,7 @@ pub(super) async fn archived_node_pages_suite() {
     summary(
       query::node::list_archived_nodes(
         only_fs(),
+        Vec::new(),
         &[String::from("pages-a")],
         Page { limit: 1, page: 0 },
       )
@@ -3551,12 +3601,14 @@ pub(super) async fn archived_write_suite() {
   purge_key(&key.id).await;
 }
 
-/// Permanent deletes take an admin: a policy writer (user or
-/// device) archives and restores filesystems, files and secrets,
-/// but its second delete of an archived one is a 403 (nothing
-/// purged), and its batch deletes leave the archived ids out (the
-/// batch filter contract), archiving the active ones. An admin
-/// purges as before.
+/// Permanent deletes take the purge capability: a policy writer
+/// (user or device) archives and restores files and secrets, but
+/// its second delete of an archived one is a 403 (nothing purged),
+/// and its batch deletes leave the archived ids out (the batch
+/// filter contract), archiving the active ones. Granted
+/// `secret:purge` / `file:purge`, it purges. A filesystem's own
+/// archive and purge are the control plane's: refused to the
+/// writer. An admin purges as before.
 pub(super) async fn purge_gate_suite() {
   use axum::http::StatusCode;
   use cicada_client::{
@@ -3594,21 +3646,32 @@ pub(super) async fn purge_gate_suite() {
   let fs_b = filesystem("pgate-fs-b").await;
   let env = environment("pgate-env").await;
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: false,
     name: String::from("pgate-policy"),
     enabled: true,
     groups: Some(vec![String::from("pgate")]),
-    filesystems: Some(vec![
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::SecretCreate,
+      Capability::SecretUpdate,
+      Capability::SecretDelete,
+      Capability::SecretRestore,
+      Capability::FileRead,
+      Capability::FileCreate,
+      Capability::FileUpdate,
+      Capability::FileMove,
+      Capability::FileDelete,
+      Capability::FileRestore,
+    ]),
+    environments: scope(Some(vec![env.clone()])),
+    filesystems: scope(Some(vec![
       fs.id.clone(),
       fs_a.id.clone(),
       fs_b.id.clone(),
-    ]),
-    all_filesystems: false,
-    environments: Some(vec![env.clone()]),
-    all_environments: false,
-    filesystem_write: true,
-    secret_write: true,
+    ])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -3752,6 +3815,164 @@ pub(super) async fn purge_gate_suite() {
     .unwrap();
   assert_eq!(secret_state(&s2).await, None);
 
+  // ==== purge capabilities ====
+  // Granted the purges, the writer's second delete purges, and its
+  // batch takes the archived ids along.
+  query::policy::update_policy(UpdatePolicy {
+    id: policy.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    roles: Some(vec![String::from("writer")]),
+    capabilities: Some(vec![
+      Capability::SecretPurge,
+      Capability::FilePurge,
+    ]),
+    environments: None,
+    filesystems: None,
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
+  })
+  .await
+  .unwrap();
+  DeleteSecret { id: s1.clone() }
+    .resolve(&writer)
+    .await
+    .unwrap();
+  DeleteSecret { id: s1.clone() }
+    .resolve(&writer)
+    .await
+    .unwrap();
+  assert_eq!(secret_state(&s1).await, None);
+  let deleted = BatchDeleteSecrets {
+    ids: vec![s3.clone()],
+  }
+  .resolve(&writer)
+  .await
+  .unwrap();
+  assert_eq!(deleted.len(), 1);
+  assert_eq!(secret_state(&s3).await, None);
+
+  // ==== purge alone ====
+  // `:purge` alone purges what is archived and archives nothing: a
+  // single delete of an active row is refused, a batch leaves it
+  // out. Holding neither capability anywhere, a batch is a 403.
+  let purger = write_args(
+    user_client(
+      "pgate-purger",
+      false,
+      vec![String::from("pgate-purge")],
+    )
+    .await,
+  );
+  let purge_policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("pgate-purge-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("pgate-purge")]),
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretPurge,
+      Capability::FilePurge,
+    ]),
+    environments: scope(Some(vec![env.clone()])),
+    filesystems: scope(Some(vec![fs.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
+  })
+  .await
+  .unwrap();
+  let s4 = secret("pgate-4").await;
+  let s5 = secret("pgate-5").await;
+  let s6 = secret("pgate-6").await;
+  forbidden(
+    "an archive with secret:purge alone",
+    DeleteSecret { id: s4.clone() }
+      .resolve(&purger)
+      .await
+      .err()
+      .map(|e| e.status),
+  );
+  assert_eq!(secret_state(&s4).await, Some(false));
+  DeleteSecret { id: s4.clone() }
+    .resolve(&writer)
+    .await
+    .unwrap();
+  DeleteSecret { id: s4.clone() }
+    .resolve(&purger)
+    .await
+    .unwrap();
+  assert_eq!(secret_state(&s4).await, None);
+  DeleteSecret { id: s6.clone() }
+    .resolve(&writer)
+    .await
+    .unwrap();
+  let deleted = BatchDeleteSecrets {
+    ids: vec![s5.clone(), s6.clone()],
+  }
+  .resolve(&purger)
+  .await
+  .unwrap();
+  assert_eq!(
+    deleted.iter().map(|s| s.id.0.as_str()).collect::<Vec<_>>(),
+    [s6.0.as_str()]
+  );
+  assert_eq!(secret_state(&s5).await, Some(false));
+  assert_eq!(secret_state(&s6).await, None);
+  let n4 = node(&fs.id, 1, "pgate-4.txt", NodeKind::File).await;
+  let n5 = node(&fs.id, 1, "pgate-5.txt", NodeKind::File).await;
+  forbidden(
+    "an archive with file:purge alone",
+    delete_node(&n4.id)
+      .resolve(&purger)
+      .await
+      .err()
+      .map(|e| e.status),
+  );
+  assert_eq!(node_state(&n4.id).await, Some(false));
+  delete_node(&n4.id).resolve(&writer).await.unwrap();
+  let deleted = BatchDeleteNodes {
+    ids: vec![n4.id.clone(), n5.id.clone()],
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&purger)
+  .await
+  .unwrap();
+  assert_eq!(
+    deleted.iter().map(|n| n.id.0.as_str()).collect::<Vec<_>>(),
+    [n4.id.0.as_str()]
+  );
+  assert_eq!(node_state(&n4.id).await, None);
+  assert_eq!(node_state(&n5.id).await, Some(false));
+  let bystander = write_args(
+    user_client("pgate-bystander", false, Vec::new()).await,
+  );
+  forbidden(
+    "a secret batch delete holding neither capability",
+    BatchDeleteSecrets {
+      ids: vec![s5.clone()],
+    }
+    .resolve(&bystander)
+    .await
+    .err()
+    .map(|e| e.status),
+  );
+  forbidden(
+    "a node batch delete holding neither capability",
+    BatchDeleteNodes {
+      ids: vec![n5.id.clone()],
+      interpolated: false,
+      environments: Vec::new(),
+    }
+    .resolve(&bystander)
+    .await
+    .err()
+    .map(|e| e.status),
+  );
+  query::policy::delete_policy(purge_policy.id).await.unwrap();
+
   // ==== filesystems ====
 
   let fs_state =
@@ -3761,12 +3982,23 @@ pub(super) async fn purge_gate_suite() {
         .ok()
         .map(|filesystem| filesystem.archived.is_some())
     };
-  DeleteFilesystem {
-    id: fs_a.id.clone(),
+  forbidden(
+    "filesystem archive",
+    DeleteFilesystem {
+      id: fs_a.id.clone(),
+    }
+    .resolve(&writer)
+    .await
+    .err()
+    .map(|e| e.status),
+  );
+  assert_eq!(fs_state(&fs_a.id).await, Some(false));
+  for id in [&fs_a.id, &fs_b.id] {
+    DeleteFilesystem { id: id.clone() }
+      .resolve(&admin)
+      .await
+      .unwrap();
   }
-  .resolve(&writer)
-  .await
-  .unwrap();
   forbidden(
     "filesystem purge",
     DeleteFilesystem {
@@ -3777,29 +4009,25 @@ pub(super) async fn purge_gate_suite() {
     .err()
     .map(|e| e.status),
   );
-  assert_eq!(fs_state(&fs_a.id).await, Some(true));
-  RestoreFilesystem {
-    id: fs_a.id.clone(),
-  }
-  .resolve(&writer)
-  .await
-  .unwrap();
-  assert_eq!(fs_state(&fs_a.id).await, Some(false));
-  DeleteFilesystem {
-    id: fs_b.id.clone(),
-  }
-  .resolve(&writer)
-  .await
-  .unwrap();
-  let deleted = BatchDeleteFilesystems {
-    ids: vec![fs_a.id.clone(), fs_b.id.clone()],
-  }
-  .resolve(&writer)
-  .await
-  .unwrap();
-  assert_eq!(
-    deleted.iter().map(|f| f.id.0.as_str()).collect::<Vec<_>>(),
-    [fs_a.id.0.as_str()]
+  forbidden(
+    "filesystem restore",
+    RestoreFilesystem {
+      id: fs_a.id.clone(),
+    }
+    .resolve(&writer)
+    .await
+    .err()
+    .map(|e| e.status),
+  );
+  forbidden(
+    "filesystem batch purge",
+    BatchDeleteFilesystems {
+      ids: vec![fs_a.id.clone(), fs_b.id.clone()],
+    }
+    .resolve(&writer)
+    .await
+    .err()
+    .map(|e| e.status),
   );
   assert_eq!(fs_state(&fs_a.id).await, Some(true));
   assert_eq!(fs_state(&fs_b.id).await, Some(true));

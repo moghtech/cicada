@@ -235,6 +235,47 @@ impl AccessChange {
     AccessChange::nobody().publish_with(paths)
   }
 
+  /// After a write placing environments below others (a create, a
+  /// move, a restore): refreshes the devices of the policies holding
+  /// a subtree entry (`<id>/*`) at one of `environments` or above
+  /// it, whose access the write gave or took. Like
+  /// [implied_moved](AccessChange::implied_moved), each compares its
+  /// new interest with the one it stores. Spawned.
+  pub fn subtrees_moved(environments: Vec<EnvironmentId>) {
+    if environments.is_empty() || registry::is_empty() {
+      return;
+    }
+    PUBLISHING.spawn(async move {
+      // Undecodable ids failed the write itself.
+      let ids = environments
+        .iter()
+        .filter_map(|id| id.to_u128().ok())
+        .map(uuid::Uuid::from_u128)
+        .collect::<Vec<_>>();
+      let affected =
+        match query::policy::subtree_policy_groups(&ids).await {
+          Ok(groups) if groups.is_empty() => return,
+          Ok(groups) => Some(Affected {
+            groups,
+            paths: Vec::new(),
+          }),
+          Err(e) => {
+            warn!(
+              "Failed to look up the subtrees a write places environments in, resolving every connected device | {:#}",
+              e.error
+            );
+            None
+          }
+        };
+      AccessChange {
+        affected,
+        before: Vec::new(),
+      }
+      .refresh(Vec::new())
+      .await
+    });
+  }
+
   /// No device affected (yet): see
   /// [publish_with](AccessChange::publish_with).
   fn nobody() -> AccessChange {

@@ -453,19 +453,85 @@ pub(super) async fn onboarding_tokens_suite() {
       periphery.onboarding_key_name.as_deref(),
       Some("onbtok-pods")
     );
+    assert!(periphery.bound);
     assert!(
       ours
         .iter()
         .filter(|item| item.rule_id != "onbtok-periphery")
-        .all(|item| item.onboarding_key_id.is_none())
+        .all(|item| !item.bound && item.onboarding_key_id.is_none())
     );
-    // Not for everyone: an admin's listing.
+    // Not for everyone: a client without an onboarding key
+    // capability is refused.
     let user = user_client("onbtok-user", false, Vec::new()).await;
     let e = ListTrustedIssuerRules {}
       .resolve(&read_args(user))
       .await
       .unwrap_err();
     assert_eq!(e.status, StatusCode::FORBIDDEN, "{}", e.error);
+    // Any onboarding key capability lists them, the bound key named
+    // only where the client sees it: a creator managing `k8s` (the
+    // key's group) sees it, a reader managing another group sees the
+    // rule taken and nothing of the key.
+    let member = async |name: &str, capability, group: &str| {
+      let policy = query::policy::create_policy(CreatePolicy {
+        name: format!("{name}-policy"),
+        enabled: true,
+        groups: Some(vec![format!("{name}-group")]),
+        roles: None,
+        capabilities: Some(vec![capability]),
+        environments: None,
+        filesystems: None,
+        encryption_keys: None,
+        providers: Default::default(),
+        managed_groups: Some(vec![String::from(group)]),
+      })
+      .await
+      .unwrap();
+      let client =
+        user_client(name, false, vec![format!("{name}-group")]).await;
+      (policy, client)
+    };
+    let periphery_of = async |client: &Client| {
+      ListTrustedIssuerRules {}
+        .resolve(&read_args(client.clone()))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| {
+          item.issuer_id == "onbtok-cluster"
+            && item.rule_id == "onbtok-periphery"
+        })
+        .unwrap()
+    };
+    let (creator_policy, creator) = member(
+      "onbtok-creator",
+      Capability::OnboardingKeyCreate,
+      "k8s",
+    )
+    .await;
+    let seen = periphery_of(&creator).await;
+    assert!(seen.bound);
+    assert_eq!(
+      seen.onboarding_key_id.as_ref().map(|id| id.0.as_str()),
+      Some(bound.created.id.0.as_str())
+    );
+    assert_eq!(
+      seen.onboarding_key_name.as_deref(),
+      Some("onbtok-pods")
+    );
+    let (reader_policy, reader) = member(
+      "onbtok-reader",
+      Capability::OnboardingKeyRead,
+      "onbtok-elsewhere",
+    )
+    .await;
+    let unseen = periphery_of(&reader).await;
+    assert!(unseen.bound);
+    assert!(unseen.onboarding_key_id.is_none());
+    assert!(unseen.onboarding_key_name.is_none());
+    for policy in [creator_policy, reader_policy] {
+      query::policy::delete_policy(policy.id).await.unwrap();
+    }
   }
 
   // ==== the token is the key ====

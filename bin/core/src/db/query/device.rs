@@ -237,7 +237,9 @@ pub fn normalize_public_keys(
   Ok(keys)
 }
 
-/// `connected` is the live websocket registry's device id set
+/// The devices whose groups all fall within `managed_groups`
+/// (None: every device). `connected` is the live websocket
+/// registry's device id set
 /// (see `crate::ws::registry`), selected as a derived `connected`
 /// column so [DeviceSortBy::Connected] can order on it server
 /// side, across pages. Callers without live state (tests) pass an
@@ -245,25 +247,33 @@ pub fn normalize_public_keys(
 /// overlays the full live state itself.
 pub async fn list_all_devices(
   terms: &[String],
+  groups: &[String],
   connected: &[DeviceId],
   page: Page,
   sort: Sort<DeviceSortBy>,
+  managed_groups: Option<std::collections::HashSet<String>>,
 ) -> mogh_error::Result<Vec<DeviceRecord>> {
   let (limit, offset) = page.binds();
   let connected = ids_uuid(connected)?;
   let order = sort.order();
-  let terms_sql = terms_clause("name", 4, terms);
+  let terms_sql = terms_clause("name", 6, terms);
+  let managed_groups = managed_groups
+    .map(|groups| groups.into_iter().collect::<Vec<_>>());
   bind_terms(
     query_dyn(format!(
       "SELECT d.*, {PUBLIC_KEYS_COL}, (d.id = ANY($3)) AS connected
        FROM devices d
-       WHERE TRUE{terms_sql}
+       WHERE ($4::text[] IS NULL
+         OR (d.groups <@ $4 AND cardinality(d.groups) > 0))
+         AND (cardinality($5::text[]) = 0 OR d.groups && $5){terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)
     .bind(offset)
-    .bind(connected),
+    .bind(connected)
+    .bind(managed_groups)
+    .bind(groups),
     terms,
   )
   .fetch_all(pool())
@@ -505,11 +515,42 @@ pub async fn create_device(
   )
 }
 
+/// The device's groups, its row locked for the write in `tx`: what
+/// the identity scope of a write is checked on (see
+/// [update_device_checked]). 404 for an unknown device.
+async fn lock_device_groups(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  id: uuid::Uuid,
+) -> mogh_error::Result<Vec<String>> {
+  sqlx::query_scalar(
+    "SELECT groups FROM devices WHERE id = $1 FOR UPDATE",
+  )
+  .bind(id)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to lock device")?
+  .context("No device found with given ID")
+  .status_code(StatusCode::NOT_FOUND)
+}
+
+/// [update_device_checked] without a check: the tests' way to set
+/// up devices.
+#[cfg(test)]
+pub async fn update_device(
+  body: UpdateDevice,
+) -> mogh_error::Result<DeviceRecord> {
+  update_device_checked(body, |_| Ok(())).await
+}
+
 /// Updates the row fields, and when `public_keys` is given
 /// replaces the key list: keys kept keep their `created_at`,
-/// dropped ones are removed, new ones added.
-pub async fn update_device(
+/// dropped ones are removed, new ones added. `check` runs first on
+/// the device's groups as the write locked its row: who may edit
+/// it holds against a concurrent change of its groups, which a
+/// read before the write would miss.
+pub async fn update_device_checked(
   mut body: UpdateDevice,
+  check: impl FnOnce(&[String]) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<DeviceRecord> {
   let public_keys = body
     .public_keys
@@ -521,6 +562,7 @@ pub async fn update_device(
     .begin()
     .await
     .context("Failed to begin transaction")?;
+  check(&lock_device_groups(&mut tx, id).await?)?;
   let mut update = UpdateBuilder::new("devices");
   let key_max_age_secs = body
     .key_max_age_secs
@@ -817,32 +859,63 @@ pub async fn delete_device_if_due(
   .transpose()
 }
 
+/// [delete_device_checked] without a check.
+#[cfg(test)]
 pub async fn delete_device(
   id: String,
 ) -> mogh_error::Result<DeviceRecord> {
-  query_dyn(format!(
+  delete_device_checked(id, |_| Ok(())).await
+}
+
+/// Deletes the device once `check` passed on its groups as the
+/// delete locked its row, see [update_device_checked].
+pub async fn delete_device_checked(
+  id: String,
+  check: impl FnOnce(&[String]) -> mogh_error::Result<()>,
+) -> mogh_error::Result<DeviceRecord> {
+  let id = parse_id::<DeviceId>(&id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin transaction")?;
+  check(&lock_device_groups(&mut tx, id).await?)?;
+  let device = query_dyn(format!(
     "WITH d AS (DELETE FROM devices WHERE id = $1 RETURNING *)
      SELECT d.*, {PUBLIC_KEYS_COL} FROM d"
   ))
-  .bind(parse_id::<DeviceId>(&id)?)
-  .fetch_optional(pool())
+  .bind(id)
+  .fetch_optional(&mut *tx)
   .await
   .context("Failed to delete device")?
   .as_ref()
   .map(device_record)
   .context("No Device matching given ID")
-  .status_code(StatusCode::NOT_FOUND)?
+  .status_code(StatusCode::NOT_FOUND)??;
+  tx.commit().await.context("Failed to commit transaction")?;
+  Ok(device)
 }
 
+/// Deletes the devices of `ids` whose groups all fall within
+/// `managed_groups` (None: every device), as the delete finds them:
+/// the others are left out (the batch rule).
 pub async fn batch_delete_devices(
   ids: Vec<DeviceId>,
+  managed_groups: Option<std::collections::HashSet<String>>,
 ) -> mogh_error::Result<Vec<DeviceRecord>> {
   let ids = ids_uuid(&ids)?;
+  let managed_groups = managed_groups
+    .map(|groups| groups.into_iter().collect::<Vec<_>>());
   query_dyn(format!(
-    "WITH d AS (DELETE FROM devices WHERE id = ANY($1) RETURNING *)
+    "WITH d AS (
+       DELETE FROM devices
+       WHERE id = ANY($1) AND ($2::text[] IS NULL
+         OR (groups <@ $2 AND cardinality(groups) > 0))
+       RETURNING *
+     )
      SELECT d.*, {PUBLIC_KEYS_COL} FROM d"
   ))
   .bind(ids)
+  .bind(managed_groups)
   .fetch_all(pool())
   .await
   .context("Failed to delete devices")?

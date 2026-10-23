@@ -4,22 +4,34 @@ import { DataTable, SortableHeader, StatusBadge, Page } from "mogh_ui";
 import { useSetTitle } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { timestampColumns } from "@/lib/list";
-import { Group, Pill } from "@mantine/core";
+import { Badge, Group, Pill, Tooltip } from "@mantine/core";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
 import CreatePolicy from "@/create/policy";
+import {
+  isScopeAll,
+  type ScopeField,
+  scopeEntryHint,
+} from "@/lib/capabilities";
+import { holds, reachesPolicy, useMyAccess } from "@/lib/access";
 
 export default function PoliciesPage() {
   useSetTitle("Policies");
+  // `policy:delete` reaches the policies whose groups all fall
+  // within its managed groups (an admin's: every policy).
+  const access = useMyAccess();
+  const canCreate = holds(access, "policy:create");
+  const canDelete = holds(access, "policy:delete");
 
   const list = useEntityList({
     list: "ListPolicies",
-    tableKey: "policies-table-v2",
+    tableKey: "policies-table-v3",
     sortKeys: Object.values(Types.PolicySortBy),
     batchDelete: "BatchDeletePolicies",
     noun: { singular: "Policy", plural: "Policies" },
     archives: false,
-    invalidate: ["ListGroups"],
+    // The roles list the policies granting them.
+    invalidate: ["ListGroups", "ListRoles", "GetRole"],
   });
   const { table } = list;
   // Memoized on the (debounced) query result: search keystrokes
@@ -29,6 +41,13 @@ export default function PoliciesPage() {
     () => (
       <DataTable
         {...table}
+        selectOptions={{
+          ...table.selectOptions,
+          // The selection serves the batch delete: the policies the
+          // client may delete.
+          canSelectRow: (row) =>
+            reachesPolicy(access, "policy:delete", row.original),
+        }}
         columns={[
           {
             header: ({ column }) => (
@@ -56,7 +75,22 @@ export default function PoliciesPage() {
           {
             header: "Groups",
             accessorKey: "groups",
-            cell: ({ row }) => <NamePills names={row.original.groups} />,
+            cell: ({ row }) => (
+              <NamePills names={row.original.groups} all="All users" />
+            ),
+          },
+          {
+            header: "Roles",
+            accessorKey: "roles",
+            cell: ({ row }) => <NamePills names={row.original.role_names} />,
+          },
+          {
+            // No server sort key: a sortable header would show an
+            // order the listing doesn't have.
+            header: "Capabilities",
+            accessorKey: "effective_capabilities",
+            enableSorting: false,
+            cell: ({ row }) => <CapabilityCount policy={row.original} />,
           },
           {
             header: "Environments",
@@ -64,35 +98,12 @@ export default function PoliciesPage() {
             cell: ({ row }) => (
               <NamePills
                 names={row.original.environment_names}
-                all={
-                  row.original.all_environments ? "All environments" : undefined
-                }
+                entries={{
+                  field: "environments",
+                  entries: row.original.environments,
+                }}
+                all="All environments"
               />
-            ),
-          },
-          {
-            // No server sort key: a sortable header would show an
-            // order the listing doesn't have.
-            header: "All Environments",
-            accessorKey: "all_environments",
-            enableSorting: false,
-            cell: ({ row }) => (
-              <EnabledBadge enabled={row.original.all_environments} />
-            ),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Secret Write"
-                sortDescFirst
-              />
-            ),
-            id: Types.PolicySortBy.SecretWrite,
-            accessorKey: "secret_write",
-            sortDescFirst: true,
-            cell: ({ row }) => (
-              <EnabledBadge enabled={row.original.secret_write} />
             ),
           },
           {
@@ -101,35 +112,12 @@ export default function PoliciesPage() {
             cell: ({ row }) => (
               <NamePills
                 names={row.original.filesystem_names}
-                all={
-                  row.original.all_filesystems ? "All filesystems" : undefined
-                }
+                entries={{
+                  field: "filesystems",
+                  entries: row.original.filesystems,
+                }}
+                all="All filesystems"
               />
-            ),
-          },
-          {
-            // No server sort key: a sortable header would show an
-            // order the listing doesn't have.
-            header: "All Filesystems",
-            accessorKey: "all_filesystems",
-            enableSorting: false,
-            cell: ({ row }) => (
-              <EnabledBadge enabled={row.original.all_filesystems} />
-            ),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Filesystem Write"
-                sortDescFirst
-              />
-            ),
-            id: Types.PolicySortBy.FilesystemWrite,
-            accessorKey: "filesystem_write",
-            sortDescFirst: true,
-            cell: ({ row }) => (
-              <EnabledBadge enabled={row.original.filesystem_write} />
             ),
           },
           {
@@ -138,35 +126,39 @@ export default function PoliciesPage() {
             cell: ({ row }) => (
               <NamePills
                 names={row.original.encryption_key_names}
-                all={
-                  row.original.all_encryption_keys
-                    ? "All encryption keys"
-                    : undefined
-                }
+                all="All encryption keys"
               />
             ),
           },
           {
-            // No server sort key: a sortable header would show an
-            // order the listing doesn't have.
-            header: "All Encryption Keys",
-            accessorKey: "all_encryption_keys",
-            enableSorting: false,
+            header: "Providers",
+            accessorKey: "providers",
             cell: ({ row }) => (
-              <EnabledBadge enabled={row.original.all_encryption_keys} />
+              <NamePills
+                names={row.original.provider_names}
+                all="All providers"
+              />
+            ),
+          },
+          {
+            header: "Managed Groups",
+            accessorKey: "managed_groups",
+            cell: ({ row }) => (
+              <NamePills names={row.original.managed_groups} all="All groups" />
             ),
           },
           ...timestampColumns<Types.PolicyRecord>(Types.PolicySortBy),
         ]}
       />
     ),
-    [table],
+    [table, access],
   );
   return (
     <Page title="Policies" icon={ICONS.Policy}>
       <ListToolbar
         list={list}
-        create={<CreatePolicy />}
+        create={canCreate && <CreatePolicy />}
+        canDelete={canDelete}
         deleteNote="The groups lose the access the policies granted. This cannot be undone."
       />
       {Table}
@@ -175,25 +167,65 @@ export default function PoliciesPage() {
 }
 
 /**
- * The read only grant list of a policy row. Names come resolved
- * on the record, so no per-row lookup is needed. When the `all_*`
- * toggle is on the list is ignored by the server, so it is shown
- * struck through under the "All ..." pill.
+ * The read only list of a policy row: role names, its groups, or a
+ * scope's names. Names come resolved on the record, so no per-row lookup is
+ * needed. A scope holding `"*"` alone covers everything of its kind:
+ * it shows as the `all` pill. A subtree entry of the environments
+ * (named `<path>/*`) and a path entry of the filesystems (named
+ * `<filesystem>/<path>`, `<filesystem>/<path>/*`) tell what they
+ * cover on hover.
  */
-function NamePills({ names, all }: { names: string[]; all?: string }) {
+function NamePills({
+  names,
+  entries,
+  all,
+}: {
+  names: string[];
+  /** The scope list and the entries `names` name, index aligned:
+   * they tell the subtree and path entries apart from the ids (an
+   * environment may be named `*`). */
+  entries?: { field: ScopeField; entries: string[] };
+  all?: string;
+}) {
   return (
     <Group gap="xs" wrap="nowrap">
-      {all && <Pill>{all}</Pill>}
-      {names.map((name) => (
-        <Pill
-          key={name}
-          td={all ? "line-through" : undefined}
-          c={all ? "dimmed" : undefined}
-        >
-          {name}
-        </Pill>
-      ))}
+      {all && isScopeAll(names) ? (
+        <Pill>{all}</Pill>
+      ) : (
+        names.map((name, i) => {
+          const entry = entries?.entries[i];
+          const hint =
+            entries && entry !== undefined
+              ? scopeEntryHint(entries.field, entry, name)
+              : undefined;
+          return hint === undefined ? (
+            <Pill key={entry ?? name}>{name}</Pill>
+          ) : (
+            <Tooltip key={entry} label={hint} multiline maw={300}>
+              <Pill>{name}</Pill>
+            </Tooltip>
+          );
+        })
+      )}
     </Group>
+  );
+}
+
+/** How many capabilities a policy grants (its effective ones), the
+ * names on hover. */
+function CapabilityCount({ policy }: { policy: Types.PolicyRecord }) {
+  const count = policy.effective_capabilities.length;
+  return (
+    <Tooltip
+      label={policy.effective_capabilities.join(", ")}
+      disabled={!count}
+      multiline
+      maw={400}
+    >
+      <Badge variant="light" color={count ? "blue" : "gray"} tt="none">
+        {count} capabilit{count === 1 ? "y" : "ies"}
+      </Badge>
+    </Tooltip>
   );
 }
 

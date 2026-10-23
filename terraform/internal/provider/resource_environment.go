@@ -81,7 +81,9 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"`cicada_secret_mapping.environment`, `cicada_policy.environments`) take its `id`. Renaming " +
 			"or reparenting happens in place (no replacement) and changes the paths of the whole " +
 			"subtree. The group named like an environment's `path` reads it without a policy, so a rename " +
-			"or reparent also changes which groups read the subtree.\n\n" +
+			"or reparent also changes which groups read the subtree. A reparent also changes which " +
+			"policies reach the subtree through a subtree entry (`\"<id>/*\"` in " +
+			"`cicada_policy.environments`) above it.\n\n" +
 			"~> Renaming or reparenting an environment leaves its descendants' `path` stale in state " +
 			"until the next refresh: they are not part of the apply, so a reference to a child's `path` " +
 			"carries the old value in that apply and the next plan reports it changed outside Terraform. " +

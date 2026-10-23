@@ -20,14 +20,16 @@ use crate::{
   request_body(content = ListProviders),
   responses(
     (status = 200, description = "List of providers", body = [ProviderRecord]),
-    (status = 403, description = "Users only", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:list (users only)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_providers() {}
 
-/// List providers. Users only (devices are refused). Connection
-/// config is redacted for non-admin users.
+/// List the providers the client holds `provider:list` on (any
+/// provider capability implies it). Users only (devices are
+/// refused). Connection config is redacted without `provider:read`
+/// on the provider.
 /// Response: [ListProvidersResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -79,14 +81,15 @@ pub type ListProvidersResponse = Vec<ProviderRecord>;
   request_body(content = ListArchivedProviders),
   responses(
     (status = 200, description = "List of archived providers", body = [ProviderRecord]),
-    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:read", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_archived_providers() {}
 
 /// List providers in the archive (deleted once, not yet
-/// restored or fully deleted). Admin only.
+/// restored or fully deleted), those the client holds
+/// `provider:read` on.
 /// Response: [ListArchivedProvidersResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -122,17 +125,18 @@ pub type ListArchivedProvidersResponse = Vec<ProviderRecord>;
   request_body(content = GetProvider),
   responses(
     (status = 200, description = "The provider", body = GetProviderResponse),
-    (status = 403, description = "Users only", body = mogh_error::Serror),
-    (status = 404, description = "Failed to find provider with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs provider:list (users only)", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find provider with given id (or one the client does not list, or archived without provider:read)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_provider() {}
 
-/// Get a provider. Users only (devices are refused).
-/// An archived provider is served to admins only: to anyone else
-/// it is the 404 of a missing one. Connection config is redacted
-/// for non-admin users.
+/// Get a provider. Users only (devices are refused), with
+/// `provider:list` on it: one the client does not list is the 404
+/// of a missing one. An archived provider is served with
+/// `provider:read` on it alone, and connection config is redacted
+/// without it.
 /// Response: [GetProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

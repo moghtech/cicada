@@ -17,7 +17,7 @@ use crate::{
   request_body(content = RotateLoginProviderEnvelopeKey),
   responses(
     (status = 200, description = "The updated login provider", body = RotateLoginProviderEnvelopeKeyResponse),
-    (status = 403, description = "Super admin only", body = mogh_error::Serror),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -25,7 +25,7 @@ pub fn rotate_login_provider_envelope_key() {}
 
 /// Re-encrypt a login provider's stored client secret with a
 /// freshly generated envelope key, under the key it rests on. No-op
-/// for providers without a client secret. Super admin only. (Which
+/// for providers without a client secret. Admin only. (Which
 /// key a secret rests under is not a per-provider choice: every
 /// client secret follows the app key, see
 /// [UpdateEncryptionKey](crate::api::write::UpdateEncryptionKey).)

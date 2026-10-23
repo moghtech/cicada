@@ -130,8 +130,8 @@ pub fn core_unreachable(e: &anyhow::Error) -> bool {
 #[derive(Debug)]
 pub(crate) enum Denied {
   /// 401: Core does not know the key. Never onboarded, or the key
-  /// was replaced (a recovery, an admin). Onboarding (or a recovery
-  /// key) helps.
+  /// was replaced (a recovery, an UpdateDevice). Onboarding (or a
+  /// recovery key) helps.
   Unknown,
   /// 403 with [DEVICE_KEY_EXPIRED]: the key aged past the device's
   /// max age. Only a recovery key helps.
@@ -1132,7 +1132,7 @@ impl Device {
       return Err(match recovery {
         Some(e) => e.context("Device recovery failed"),
         None => anyhow!(
-          "The device key expired: an admin can create a recovery key on the device page, for this device's recovery_key (CICADA_RECOVERY_KEY)"
+          "The device key expired: create a recovery key on the device page, for this device's recovery_key (CICADA_RECOVERY_KEY)"
         ),
       });
     }
@@ -1177,7 +1177,7 @@ impl Device {
           .lock()
           .unwrap_or_else(|e| e.into_inner()) = Some(self.now());
         Ok(anyhow!(
-          "Core refused the recovery key (unknown, used or expired): recovery keys work once, an admin can create a new one on the device page"
+          "Core refused the recovery key (unknown, used or expired): recovery keys work once, create a new one on the device page"
         ))
       }
       Denied::Other(e) => Err(e.context("Device recovery failed")),
@@ -1599,7 +1599,7 @@ mod tests {
     assert!(key_expired(&refused(
       StatusCode::FORBIDDEN,
       &format!(
-        "{DEVICE_KEY_EXPIRED}: an admin can create a recovery key"
+        "{DEVICE_KEY_EXPIRED}: create a recovery key for the device"
       ),
     )));
     // Disabled, outside the whitelist: not recoverable this way.

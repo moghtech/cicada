@@ -794,16 +794,16 @@ pub async fn list_unrotated_secrets(
 }
 
 /// Archive-before-delete: an already archived secret is deleted
-/// for real as `purge` allows (see [Purge]: an admin's delete
-/// purges, anyone else's is refused), an active one is archived.
-/// `environment` is the one the caller authorized the delete on
-/// (see [lock_secrets_in]).
+/// for real as `purge` allows (see [Purge]: the delete of a client
+/// holding `secret:purge` there purges, anyone else's is refused),
+/// an active one is archived. `environment` is the one the caller
+/// authorized the delete on (see [lock_secrets_in]).
 pub async fn delete_secret_in_with(
   id: SecretId,
   environment: &EnvironmentId,
   purge: Purge,
 ) -> mogh_error::Result<SecretRecord> {
-  batch_delete_secrets_in_with(vec![(id, environment.clone())], purge)
+  batch_delete_secrets_in_with(vec![(id, environment.clone(), purge)])
     .await?
     .pop()
     .context("No Secret matching given ID")
@@ -817,7 +817,7 @@ pub async fn delete_secret_in(
   id: SecretId,
   environment: &EnvironmentId,
 ) -> mogh_error::Result<SecretRecord> {
-  delete_secret_in_with(id, environment, Purge::Allowed).await
+  delete_secret_in_with(id, environment, Purge::ALLOWED).await
 }
 
 /// Archives the secret, never purging it: the removal of an import
@@ -887,21 +887,30 @@ pub async fn list_secrets_by_ids(
 }
 
 /// See [delete_secret_in_with]: already archived secrets are
-/// deleted for real as `purge` allows (a batch by a client that may
-/// not purge leaves them out), active ones are archived, in one
-/// transaction. Each comes with the environment the caller
-/// authorized its delete on, re-checked under its lock: a secret
-/// moved off it fails the batch (409, retry).
+/// deleted for real as each one's `purge` allows (where the client
+/// may not purge, a batch leaves them out), active ones are
+/// archived, in one transaction. Each comes with the environment the
+/// caller authorized its delete on, re-checked under its lock: a
+/// secret moved off it fails the batch (409, retry).
 pub async fn batch_delete_secrets_in_with(
-  secrets: Vec<(SecretId, EnvironmentId)>,
-  purge: Purge,
+  secrets: Vec<(SecretId, EnvironmentId, Purge)>,
 ) -> mogh_error::Result<Vec<SecretRecord>> {
+  let purges = secrets
+    .iter()
+    .map(|(id, _, purge)| Ok((id_uuid(id)?, *purge)))
+    .collect::<mogh_error::Result<HashMap<Uuid, Purge>>>()?;
+  let secrets = secrets
+    .into_iter()
+    .map(|(id, environment, _)| (id, environment))
+    .collect::<Vec<_>>();
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin database transaction")?;
   let mut ids = Vec::with_capacity(secrets.len());
   for secret in lock_secrets_in(&mut tx, &secrets).await? {
+    let purge =
+      purges.get(&secret.id).copied().unwrap_or(Purge::SKIPPED);
     if purge.acts_on(
       secret.archived,
       &format!("Secret '{}'", secret.name),
@@ -930,7 +939,13 @@ pub async fn batch_delete_secrets_in_with(
 pub async fn batch_delete_secrets_in(
   secrets: Vec<(SecretId, EnvironmentId)>,
 ) -> mogh_error::Result<Vec<SecretRecord>> {
-  batch_delete_secrets_in_with(secrets, Purge::Allowed).await
+  batch_delete_secrets_in_with(
+    secrets
+      .into_iter()
+      .map(|(id, environment)| (id, environment, Purge::ALLOWED))
+      .collect(),
+  )
+  .await
 }
 
 /// [batch_delete_secrets_in] in the secrets' current environments:

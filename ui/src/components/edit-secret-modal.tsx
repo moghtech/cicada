@@ -23,24 +23,31 @@ export interface EditSecretModalProps {
   id: string;
   name: string;
   environment: string;
-  /// Without write access the modal only displays the data.
-  write: boolean;
+  /** `secret:read`: the value shows. */
+  read: boolean;
+  /** `secret:update`: the value can be changed. Without `read` too,
+   * the change is write-only: a new value replaces the hidden one. */
+  update: boolean;
 }
 
 export default function EditSecretModal({
   id,
   name,
   environment,
-  write,
+  read,
+  update: write,
 }: EditSecretModalProps) {
   const [opened, { open, close }] = useDisclosure(false);
   const inv = useInvalidate();
 
+  // The value is only read with `secret:read`: a write-only client
+  // replaces it unseen.
   const {
     data: secret,
-    isPending,
+    isPending: readPending,
     error,
-  } = useRead("GetSecret", { id }, { enabled: opened });
+  } = useRead("GetSecret", { id }, { enabled: opened && read });
+  const isPending = read && readPending;
   // A failed read (the environment's key not loaded after a restart,
   // a 403, a 502) is no empty secret: never an empty editor in its
   // place, which a writer could save over the real value. (A failed
@@ -94,7 +101,13 @@ export default function EditSecretModal({
               <Textarea
                 value={edited ?? secret?.data ?? ""}
                 onChange={(e) => setEdited(e.target.value)}
-                placeholder={write ? "Input data..." : "No data"}
+                placeholder={
+                  !read
+                    ? "Input a new value. The current one stays hidden."
+                    : write
+                      ? "Input data..."
+                      : "No data"
+                }
                 resize="vertical"
                 readOnly={!write}
                 aria-label={`${name} data`}
@@ -105,9 +118,10 @@ export default function EditSecretModal({
               <Button
                 leftSection={<ICONS.Save size="1rem" />}
                 onClick={() =>
+                  edited !== undefined &&
                   updateSecretData({
                     id,
-                    data: edited ?? secret?.data ?? "",
+                    data: edited,
                   })
                 }
                 loading={saving}
@@ -121,21 +135,27 @@ export default function EditSecretModal({
         )}
       </Modal>
 
-      <Button
-        leftSection={
-          write ? <ICONS.Edit size="1rem" /> : <ICONS.View size="1rem" />
-        }
-        variant={write ? "filled" : "light"}
-        onClick={(e) => {
-          e.stopPropagation();
-          setEdited(undefined);
-          open();
-        }}
-        w={{ base: 200, lg: 300 }}
-        justify="start"
-      >
-        {write ? "Edit" : "View"}
-      </Button>
+      {read || write ? (
+        <Button
+          leftSection={
+            write ? <ICONS.Edit size="1rem" /> : <ICONS.View size="1rem" />
+          }
+          variant={write ? "filled" : "light"}
+          onClick={(e) => {
+            e.stopPropagation();
+            setEdited(undefined);
+            open();
+          }}
+          w={{ base: 200, lg: 300 }}
+          justify="start"
+        >
+          {!read ? "Set value" : write ? "Edit" : "View"}
+        </Button>
+      ) : (
+        <Text c="dimmed" fz="sm">
+          Value hidden
+        </Text>
+      )}
     </>
   );
 }

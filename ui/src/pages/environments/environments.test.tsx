@@ -61,7 +61,7 @@ describe("EnvironmentsPage", () => {
               id: "env-1",
               name: "app",
               path: "app",
-              write: true,
+              capabilities: ["secret:read", "secret:update"],
               created_at: "2026-09-23T10:00:00Z",
               updated_at: "2026-09-23T10:00:00Z",
             },
@@ -82,6 +82,50 @@ describe("EnvironmentsPage", () => {
   });
 });
 
+describe("EnvironmentsPage access", () => {
+  /** The client's capabilities on each environment's secrets: write
+   * does not imply read. */
+  it("shows the access the capabilities give over the secrets", async () => {
+    const env = (id: string, capabilities: string[]) => ({
+      id,
+      name: id,
+      path: id,
+      capabilities,
+      created_at: "2026-09-23T10:00:00Z",
+      updated_at: "2026-09-23T10:00:00Z",
+    });
+    mocks.read.mockImplementation(async (type) => {
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "ListEnvironments":
+          return [
+            env("both", ["secret:list", "secret:read", "secret:create"]),
+            env("reads", ["secret:list", "secret:read"]),
+            env("drops", ["secret:list", "secret:create"]),
+            env("names", ["secret:list"]),
+            // An environment shows to any capability on it: this one
+            // holds no secret capability.
+            env("settings", ["environment:list", "environment:update"]),
+          ];
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+    renderApp(<EnvironmentsPage />);
+    const access = async (name: string) => {
+      const row = (await screen.findByText(name)).closest("tr")!;
+      return row.textContent;
+    };
+    expect(await access("both")).toContain("Read / Write");
+    expect(await access("reads")).toMatch(/Read(?! \/)/);
+    expect(await access("drops")).toContain("Write only");
+    expect(await access("names")).toContain("List");
+    expect(await access("settings")).toContain("None");
+    expect(await access("settings")).not.toContain("List");
+  });
+});
+
 describe("EnvironmentsPage archive", () => {
   it("says the selected environments moved to the Archive", async () => {
     mocks.admin = true;
@@ -89,7 +133,8 @@ describe("EnvironmentsPage archive", () => {
       id: "env-1",
       name: "app",
       path: "app",
-      write: true,
+      // An admin holds every capability.
+      capabilities: Object.values(Types.Capability),
       created_at: "2026-09-23T10:00:00Z",
       updated_at: "2026-09-23T10:00:00Z",
     };
@@ -121,5 +166,76 @@ describe("EnvironmentsPage archive", () => {
         }),
       ),
     );
+  });
+});
+
+describe("EnvironmentsPage capabilities", () => {
+  const env = (id: string, capabilities: string[]) => ({
+    id,
+    name: id,
+    path: id,
+    capabilities,
+    created_at: "2026-09-23T10:00:00Z",
+    updated_at: "2026-09-23T10:00:00Z",
+  });
+
+  /** A member holding the global `grants`, over two environments:
+   * archivable or not. */
+  function serve(grants: string[]) {
+    mocks.read.mockImplementation(async (type) => {
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "GetMyAccess":
+          return {
+            admin: false,
+            grants: grants.map((capability) => ({
+              capability,
+              all: true,
+              ids: [],
+            })),
+          };
+        case "ListEnvironments":
+          return [
+            env("dev", ["secret:read", "environment:delete"]),
+            env("prod", ["secret:read"]),
+          ];
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+  }
+
+  it("leaves the create to environment:create", async () => {
+    serve([]);
+    renderApp(<EnvironmentsPage />);
+    await screen.findByText("dev");
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Create Environment" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Delete Environment" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("offers the create with environment:create, the delete of the archivable rows with environment:delete", async () => {
+    serve(["environment:create", "environment:delete"]);
+    renderApp(<EnvironmentsPage />);
+    expect(
+      await screen.findByRole("button", { name: "Create Environment" }),
+    ).toBeInTheDocument();
+    const select = (name: string) =>
+      within(screen.getByText(name).closest("tr")!).getByRole("checkbox", {
+        name: "Select row",
+      });
+    expect(select("dev")).toBeEnabled();
+    expect(select("prod")).toBeDisabled();
+    fireEvent.click(select("dev"));
+    expect(
+      await screen.findByRole("button", { name: "Delete Environment" }),
+    ).toBeInTheDocument();
   });
 });

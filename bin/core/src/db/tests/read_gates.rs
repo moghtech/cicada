@@ -1,6 +1,7 @@
 use cicada_client::{
   api::{read::*, write::CreateDevice},
   entities::{
+    access::{AccessPrincipal, AccessTarget},
     checkpoint::{CheckpointId, CheckpointTarget},
     device::DeviceId,
     encryption_key::EncryptionKeyId,
@@ -23,12 +24,14 @@ use crate::{
 /// What a read request checks before it touches any row, like
 /// the write requests' [Gate](super::admin_gates).
 enum ReadGate {
-  /// `admin_only()` first thing: a user without admin and every
-  /// other client kind get 403 before any lookup. Carries a request
-  /// whose ids do not exist.
+  /// `client.require(capability)` first thing, for a control-plane
+  /// capability: a user whose policies grant data-plane capabilities
+  /// alone and every other client kind get 403 before any lookup,
+  /// a manager passes. Carries a request whose ids do not exist.
+  ControlPlane(ReadRequest),
+  /// `admin_only()` first thing: a manager (every capability, on
+  /// every scope) gets 403 too.
   Admin(ReadRequest),
-  /// `super_admin_only()` first thing: a plain admin gets 403 too.
-  SuperAdmin(ReadRequest),
   /// `users_only()` (or `as_user()`, for the caller's own keys and
   /// tokens) first thing: any user passes, devices, onboarding keys
   /// and recovery keys get 403. The instance metadata (providers,
@@ -38,7 +41,8 @@ enum ReadGate {
   /// Open to devices: scoped by the caller's filesystem / secret
   /// permission (covered by the permission, guard and archive
   /// suites), bound to the caller's own session (device public key
-  /// info, api token info), or public (version, core info).
+  /// info, api token info), or public (version, core info, the
+  /// capability catalog).
   Other,
 }
 
@@ -46,7 +50,7 @@ enum ReadGate {
 /// request fails to compile here until it is classified, and a
 /// gated one must bring a request for [read_gate_suite] to send.
 fn read_gate(method: ReadRequestMethod) -> ReadGate {
-  use ReadGate::{Admin, Other, SuperAdmin, Users};
+  use ReadGate::{Admin, ControlPlane, Other, Users};
   use ReadRequest as R;
   use ReadRequestMethod as M;
 
@@ -62,7 +66,8 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
   let user = || UserId::from_u128(1).0.to_string();
 
   match method {
-    M::GetVersion | M::GetCoreInfo => Other,
+    // The capability catalog is as public as the version.
+    M::GetVersion | M::GetCoreInfo | M::ListCapabilities => Other,
     M::GetUsername => {
       Users(R::GetUsername(GetUsername { user_id: user() }))
     }
@@ -70,37 +75,44 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
       keyword: String::from("read-gate"),
     })),
     M::GetCounts => Users(R::GetCounts(GetCounts {})),
+    M::GetHealth => Users(R::GetHealth(GetHealth {})),
     M::ListArchive => Users(R::ListArchive(ListArchive {})),
     // ==== GROUP ====
-    M::ListGroups => Admin(R::ListGroups(ListGroups {
+    M::ListGroups => ControlPlane(R::ListGroups(ListGroups {
       terms: Vec::new(),
+      names: Vec::new(),
       limit: None,
       page: None,
     })),
     // ==== USER ====
-    M::ListUsers => Admin(R::ListUsers(ListUsers {
+    M::ListUsers => ControlPlane(R::ListUsers(ListUsers {
       terms: Vec::new(),
+      groups: Vec::new(),
       limit: None,
       page: None,
       sort_by: Default::default(),
       sort_desc: None,
     })),
-    M::GetUser => Admin(R::GetUser(GetUser { id: user() })),
+    M::GetUser => ControlPlane(R::GetUser(GetUser { id: user() })),
     // ==== DEVICE ====
-    M::ListDevices => Admin(R::ListDevices(ListDevices {
+    M::ListDevices => ControlPlane(R::ListDevices(ListDevices {
       terms: Vec::new(),
+      groups: Vec::new(),
       limit: None,
       page: None,
       sort_by: Default::default(),
       sort_desc: None,
     })),
-    M::GetDevice => Admin(R::GetDevice(GetDevice { id: device() })),
+    M::GetDevice => {
+      ControlPlane(R::GetDevice(GetDevice { id: device() }))
+    }
     // Device clients only (a user gets 403): its own keys.
     M::GetDevicePublicKeyInfo => Other,
     // ==== ONBOARDING KEY ====
     M::ListOnboardingKeys => {
-      Admin(R::ListOnboardingKeys(ListOnboardingKeys {
+      ControlPlane(R::ListOnboardingKeys(ListOnboardingKeys {
         terms: Vec::new(),
+        groups: Vec::new(),
         limit: None,
         page: None,
         sort_by: Default::default(),
@@ -108,25 +120,46 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
       }))
     }
     M::GetOnboardingKey => {
-      Admin(R::GetOnboardingKey(GetOnboardingKey {
+      ControlPlane(R::GetOnboardingKey(GetOnboardingKey {
         id: onboarding_key(),
       }))
     }
     M::ListRecoveryKeys => {
-      Admin(R::ListRecoveryKeys(ListRecoveryKeys {
+      ControlPlane(R::ListRecoveryKeys(ListRecoveryKeys {
         device: device(),
       }))
     }
     // ==== POLICY ====
-    M::ListPolicies => Admin(R::ListPolicies(ListPolicies {
+    M::ListPolicies => ControlPlane(R::ListPolicies(ListPolicies {
       terms: Vec::new(),
+      groups: Vec::new(),
       limit: None,
       page: None,
       sort_by: Default::default(),
       sort_desc: None,
     })),
-    M::GetPolicy => Admin(R::GetPolicy(GetPolicy {
+    M::GetPolicy => ControlPlane(R::GetPolicy(GetPolicy {
       id: String::from("read-gate-policy"),
+    })),
+    // ==== ROLE ====
+    M::ListRoles => ControlPlane(R::ListRoles(ListRoles {})),
+    M::GetMyAccess => Other,
+    M::GetEffectiveAccess => {
+      ControlPlane(R::GetEffectiveAccess(GetEffectiveAccess {
+        principal: AccessPrincipal::User(user()),
+      }))
+    }
+    M::ExplainAccess => {
+      ControlPlane(R::ExplainAccess(ExplainAccess {
+        principal: AccessPrincipal::Device(device().0),
+        capability: Capability::SecretRead,
+        target: Some(AccessTarget::Environment(String::from(
+          "read-gate-environment",
+        ))),
+      }))
+    }
+    M::GetRole => ControlPlane(R::GetRole(GetRole {
+      id: cicada_client::entities::role::RoleId::from_u128(1),
     })),
     // ==== FILESYSTEM / NODE ====
     M::ListFilesystems
@@ -208,7 +241,7 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
       sort_desc: None,
     })),
     M::ListArchivedProviders => {
-      Admin(R::ListArchivedProviders(ListArchivedProviders {
+      ControlPlane(R::ListArchivedProviders(ListArchivedProviders {
         terms: Vec::new(),
         limit: None,
         page: None,
@@ -219,15 +252,15 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
     })),
     // ==== LOGIN PROVIDER / TRUSTED ISSUER ====
     M::ListLoginProviders => {
-      SuperAdmin(R::ListLoginProviders(ListLoginProviders {}))
+      Admin(R::ListLoginProviders(ListLoginProviders {}))
     }
     M::ListTrustedIssuers => {
-      SuperAdmin(R::ListTrustedIssuers(ListTrustedIssuers {}))
+      Admin(R::ListTrustedIssuers(ListTrustedIssuers {}))
     }
     // Ids and names only: an admin's.
-    M::ListTrustedIssuerRules => {
-      Admin(R::ListTrustedIssuerRules(ListTrustedIssuerRules {}))
-    }
+    M::ListTrustedIssuerRules => ControlPlane(
+      R::ListTrustedIssuerRules(ListTrustedIssuerRules {}),
+    ),
     // ==== ENCRYPTION KEY ====
     M::ListEncryptionKeys => {
       Users(R::ListEncryptionKeys(ListEncryptionKeys {
@@ -239,9 +272,10 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
         sort_desc: None,
       }))
     }
-    M::ListArchivedEncryptionKeys => Admin(
+    M::ListArchivedEncryptionKeys => ControlPlane(
       R::ListArchivedEncryptionKeys(ListArchivedEncryptionKeys {
         terms: Vec::new(),
+        provider: None,
         limit: None,
         page: None,
       }),
@@ -250,7 +284,7 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
       Users(R::GetEncryptionKey(GetEncryptionKey { id: key() }))
     }
     M::GetEncryptionKeyUsage => {
-      Admin(R::GetEncryptionKeyUsage(GetEncryptionKeyUsage {
+      ControlPlane(R::GetEncryptionKeyUsage(GetEncryptionKeyUsage {
         id: key(),
       }))
     }
@@ -287,7 +321,7 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
     // Acts on the presented token only (400 without one).
     M::GetApiTokenInfo => Other,
     // ==== LOG ====
-    M::ListLogs => Admin(R::ListLogs(ListLogs {
+    M::ListLogs => ControlPlane(R::ListLogs(ListLogs {
       operations: Vec::new(),
       actors: Vec::new(),
       targets: Vec::new(),
@@ -303,32 +337,46 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
       sort_by: Default::default(),
       sort_desc: None,
     })),
-    M::GetActivity => Admin(R::GetActivity(GetActivity::default())),
+    M::GetActivity => {
+      ControlPlane(R::GetActivity(GetActivity::default()))
+    }
   }
 }
 
 /// Every gated read, walked from [ReadRequestMethod] and classified
 /// by [read_gate]: refused (403) for a device, for a user without
-/// admin on the admin reads — even when a policy grants their group
-/// every filesystem and environment with write — and for a plain
-/// admin on the super admin reads. The refusal comes before any
+/// the capability on the control-plane reads — even when a policy
+/// grants their group every filesystem and environment with write —
+/// and for a manager on the root reads. The refusal comes before any
 /// lookup (none of the ids exist, a 404 would be an existence
 /// oracle). The lowest client each class lets through is not
 /// refused, so the classification is the resolvers' real gate in
 /// both directions.
 pub(super) async fn read_gate_suite() {
   let policy = query::policy::create_policy(CreatePolicy {
-    encryption_keys: None,
-    all_encryption_keys: true,
     name: String::from("read-gate-all-policy"),
     enabled: true,
     groups: Some(vec![String::from("read-gate-group")]),
-    filesystems: None,
-    all_filesystems: true,
-    environments: None,
-    all_environments: true,
-    filesystem_write: true,
-    secret_write: true,
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretRead,
+      Capability::SecretCreate,
+      Capability::SecretUpdate,
+      Capability::SecretDelete,
+      Capability::SecretRestore,
+      Capability::FileRead,
+      Capability::FileCreate,
+      Capability::FileUpdate,
+      Capability::FileMove,
+      Capability::FileDelete,
+      Capability::FileRestore,
+      Capability::EncryptionKeyWrap,
+    ]),
+    environments: scope_all(),
+    filesystems: scope_all(),
+    encryption_keys: scope_all(),
+    providers: Default::default(),
+    managed_groups: Default::default(),
   })
   .await
   .unwrap();
@@ -338,8 +386,8 @@ pub(super) async fn read_gate_suite() {
     vec![String::from("read-gate-group")],
   )
   .await;
-  let admin = user_client("read-gate-admin", true, Vec::new()).await;
-  let super_admin = super_admin_client("read-gate-super").await;
+  let manager = manager_client("read-gate-manager").await;
+  let admin = admin_client("read-gate-admin").await;
   let device = Client::Device(
     query::device::create_device(CreateDevice {
       name: String::from("read-gate-device"),
@@ -380,22 +428,22 @@ pub(super) async fn read_gate_suite() {
     );
   };
 
-  let (mut admin_gated, mut super_admin_gated, mut users_gated) =
+  let (mut control_plane_gated, mut root_gated, mut users_gated) =
     (0, 0, 0);
   for method in ReadRequestMethod::iter() {
     match read_gate(method) {
-      ReadGate::Admin(request) => {
-        admin_gated += 1;
+      ReadGate::ControlPlane(request) => {
+        control_plane_gated += 1;
         refuse(&request, "user", &user).await;
         refuse(&request, "device", &device).await;
-        pass(&request, "plain admin", &admin).await;
+        pass(&request, "manager", &manager).await;
       }
-      ReadGate::SuperAdmin(request) => {
-        super_admin_gated += 1;
+      ReadGate::Admin(request) => {
+        root_gated += 1;
         refuse(&request, "user", &user).await;
         refuse(&request, "device", &device).await;
-        refuse(&request, "plain admin", &admin).await;
-        pass(&request, "super admin", &super_admin).await;
+        refuse(&request, "manager", &manager).await;
+        pass(&request, "admin", &admin).await;
       }
       ReadGate::Users(request) => {
         users_gated += 1;
@@ -407,16 +455,17 @@ pub(super) async fn read_gate_suite() {
   }
   // The walk covered the whole gated surface (update the counts
   // along with [read_gate]).
-  assert_eq!(admin_gated, 16);
-  assert_eq!(super_admin_gated, 2);
-  assert_eq!(users_gated, 20);
+  assert_eq!(control_plane_gated, 20);
+  assert_eq!(root_gated, 2);
+  assert_eq!(users_gated, 21);
 
   query::policy::delete_policy(policy.id).await.unwrap();
 }
 
-/// The api docs' "who may call what" table names every admin-only
-/// read and every super-admin-only one in its row, and the admin
-/// reads row names no read the resolvers let others through.
+/// The api docs' "who may call what" table names every
+/// control-plane read and every admin-only one in its row, and the
+/// control-plane reads row names no read the resolvers let others
+/// through.
 #[test]
 fn api_docs_name_the_gated_reads() {
   let docs =
@@ -434,23 +483,83 @@ fn api_docs_name_the_gated_reads() {
       })
       .unwrap_or_else(|| panic!("api.md has no '{label}' row"))
   };
-  let admin = row("Admin only (reads)");
-  let super_admin = row("Super admin only");
+  let control_plane = row("Control plane (reads)");
+  let root = row("Admin only");
   let (mut missing, mut misplaced) = (Vec::new(), Vec::new());
   for method in ReadRequestMethod::iter() {
     let named = |row: &str| row.contains(&format!("`{method}`"));
     match read_gate(method) {
-      ReadGate::Admin(_) if !named(admin) => missing.push(method),
-      ReadGate::SuperAdmin(_) if !named(super_admin) => {
+      ReadGate::ControlPlane(_) if !named(control_plane) => {
         missing.push(method)
       }
-      ReadGate::Admin(_) | ReadGate::SuperAdmin(_) => {}
-      _ if named(admin) => misplaced.push(method),
+      ReadGate::Admin(_) if !named(root) => missing.push(method),
+      ReadGate::ControlPlane(_) | ReadGate::Admin(_) => {}
+      _ if named(control_plane) => misplaced.push(method),
       _ => {}
     }
   }
   assert!(
     missing.is_empty() && misplaced.is_empty(),
-    "api.md 'Who may call what': gated reads missing from their row: {missing:?}; in the admin reads row but not admin-only: {misplaced:?}"
+    "api.md 'Who may call what': gated reads missing from their row: {missing:?}; in the control-plane reads row but not gated there: {misplaced:?}"
+  );
+}
+
+/// The declared [Requirement] of every gated read agrees with its
+/// gate: a control-plane read needs a control-plane capability (or
+/// any capability of a control-plane area), a root one is root's,
+/// and a read open to every user needs a list, a read, or a
+/// data-plane capability. The public reads need nothing.
+#[test]
+fn requirements_match_the_gates() {
+  use crate::permission::Requirement;
+  for method in ReadRequestMethod::iter() {
+    match read_gate(method) {
+      ReadGate::ControlPlane(request) => {
+        match request.requirement() {
+          Requirement::Capability(capability) => assert!(
+            capability.is_control_plane(),
+            "{method} needs {capability}"
+          ),
+          Requirement::Area(area) => {
+            let capabilities = Capability::iter()
+              .filter(|capability| capability.area() == area)
+              .collect::<Vec<_>>();
+            assert!(!capabilities.is_empty(), "{method}: no {area}");
+            assert!(
+              capabilities
+                .iter()
+                .all(|capability| capability.is_control_plane()),
+              "{method} needs any {area} capability"
+            )
+          }
+          other => {
+            panic!(
+              "{method} is control-plane gated, requires {other}"
+            )
+          }
+        }
+      }
+      ReadGate::Admin(request) => {
+        assert_eq!(
+          request.requirement(),
+          Requirement::Admin,
+          "{method}"
+        )
+      }
+      ReadGate::Users(request) => match request.requirement() {
+        Requirement::Admin => panic!("{method} is open to users"),
+        Requirement::Capability(capability) => assert!(
+          ["list", "read"].contains(&capability.verb())
+            || !capability.is_control_plane(),
+          "{method} is open to users, needs {capability}"
+        ),
+        _ => {}
+      },
+      ReadGate::Other => {}
+    }
+  }
+  assert_eq!(
+    ReadRequest::ListCapabilities(ListCapabilities {}).requirement(),
+    Requirement::Open
   );
 }

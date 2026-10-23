@@ -4,7 +4,7 @@ import { useParams } from "react-router-dom";
 import LogsSection from "@/components/logs-table";
 import NotFound from "@/components/not-found";
 import { useRead, useSetTitle } from "@/lib/hooks";
-import SuperAdminOnly from "@/pages/access/super-admin-only";
+import AdminOnly from "@/pages/access/admin-only";
 
 /** One external login provider, managed over the auth api. The
  * page is mogh_ui's; cicada mounts it, gates it like the Login page
@@ -13,9 +13,9 @@ import SuperAdminOnly from "@/pages/access/super-admin-only";
 export default function LoginProvider() {
   const { loginProvider } = useParams() as { loginProvider: string };
   return (
-    <SuperAdminOnly what="login providers">
+    <AdminOnly what="login providers">
       <ProviderPage id={loginProvider} />
-    </SuperAdminOnly>
+    </AdminOnly>
   );
 }
 
@@ -39,8 +39,14 @@ function ProviderPage({ id }: { id: string }) {
   // from the config (and lock its logs by name).
   if (!records) return null;
   if (id.startsWith("loginprov_") && !record) return <NotFound />;
+  // A provider makes no admin: Core refuses admin groups (400), so
+  // the field is not offered.
   return (
-    <LoginProviderPage id={record?.provider_id ?? id} backTo="/logins">
+    <LoginProviderPage
+      id={record?.provider_id ?? id}
+      backTo="/logins"
+      adminGroups={false}
+    >
       <ProviderLogs recordId={record?.id} name={name} />
     </LoginProviderPage>
   );

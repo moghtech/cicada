@@ -23,8 +23,8 @@ use crate::db::{
 /// exchange defines it.
 pub struct WorkloadUser {
   /// The auth ids of the trusted issuer and its matched rule,
-  /// which identify the user. What the user can do (its groups and
-  /// admin flag) is the rule's as stored, read under the issuer's
+  /// which identify the user. What the user can do (its groups) is
+  /// the rule's as stored, read under the issuer's
   /// lock (see [get_or_create_workload_user]), not as the auth
   /// server matched it a moment ago.
   pub issuer_id: String,
@@ -71,22 +71,22 @@ where
 }
 
 /// The user of the rule, created on its first use, with the rule's
-/// groups and admin flag applied, on every exchange: they are the
-/// full definition of what the user can do, whatever the row said
-/// before. Unchanged rows are not written.
+/// groups applied, on every exchange: they are the full definition
+/// of what the user can do (through the policies naming them),
+/// whatever the row said before. Unchanged rows are not written.
 ///
 /// None of the sign up logic applies: the user is created enabled
-/// (the rule is the approval `enable_new_users` stands for) and
-/// never takes the first user's super admin flag. `enabled` is
+/// (the rule is the approval `enable_new_users` stands for) and is
+/// never an admin, not even as the first user. `enabled` is
 /// never written here: it follows the rule and its issuer, set
 /// whenever the rule is saved ([apply_workload_rules]), so a
 /// disabled user is refused here (403, untouched), rather than
 /// handed a token every request would then reject as bad
-/// credentials. The user never holds the super admin
-/// flag (by CHECK), so none of these writes can stand a super admin
-/// down and they need no [SuperAdminGuard].
+/// credentials. The user never holds the admin
+/// flag (by CHECK), so none of these writes can stand an admin
+/// down and they need no [AdminGuard].
 ///
-/// [SuperAdminGuard]: super::guarded::SuperAdminGuard
+/// [AdminGuard]: super::guarded::AdminGuard
 pub async fn get_or_create_workload_user(
   workload: WorkloadUser,
 ) -> mogh_error::Result<(UserRecord, bool)> {
@@ -107,8 +107,8 @@ pub async fn get_or_create_workload_user(
   // rule's users in the same transaction) either commits first, and
   // is seen here, or waits for this write and then applies to the
   // user it made. Without the lock an exchange in flight wrote the
-  // old rule's groups and admin flag back over the update, or
-  // re-created a deleted rule's user.
+  // old rule's groups back over the update, or re-created a deleted
+  // rule's user.
   let grant = crate::db::query::trusted_issuer::lock_rule_grant(
     &mut tx,
     &workload.issuer_id,
@@ -120,7 +120,7 @@ pub async fn get_or_create_workload_user(
     the token exchange",
   )
   .status_code(StatusCode::UNAUTHORIZED)?;
-  let (groups, admin) = (dedupe(grant.groups), grant.admin);
+  let groups = dedupe(grant.groups);
 
   if let Some(user) = fetch_workload_user(
     &mut *tx,
@@ -142,9 +142,7 @@ pub async fn get_or_create_workload_user(
       .workload
       .as_ref()
       .map(|workload| workload.last_subject.as_str());
-    if user.groups == groups
-      && user.admin == admin
-      && last_subject == Some(subject.as_str())
+    if user.groups == groups && last_subject == Some(subject.as_str())
     {
       return Ok((user, false));
     }
@@ -152,13 +150,12 @@ pub async fn get_or_create_workload_user(
     // wins (the refusal then comes with the next exchange).
     let user = sqlx::query(
       "UPDATE users
-       SET groups = $2, admin = $3, workload_subject = $4
+       SET groups = $2, workload_subject = $3
        WHERE id = $1 AND enabled
        RETURNING *",
     )
     .bind(id_uuid(&user.id)?)
     .bind(groups)
-    .bind(admin)
     .bind(subject)
     .fetch_optional(&mut *tx)
     .await
@@ -192,7 +189,6 @@ pub async fn get_or_create_workload_user(
       .set("username", username)
       .set("enabled", true)
       .set("groups", groups.clone())
-      .set("admin", admin)
       .set("workload_issuer", workload.issuer_id.clone())
       .set("workload_rule", workload.rule_id.clone())
       .set("workload_subject", subject.clone());
@@ -267,15 +263,15 @@ fn workload_username(rule_name: &str, suffix: &str) -> String {
   format!("{PREFIX}{}{suffix}", &name[..name.len().min(room)])
 }
 
-/// What a rule currently grants its user: its groups and admin
-/// flag while the rule and its issuer are enabled. Disabled, the
-/// user is disabled (its tokens are refused) and, belt and braces,
-/// granted nothing: re-enabling the rule gives both back.
+/// What a rule currently grants its user: its groups while the
+/// rule and its issuer are enabled. Disabled, the user is disabled
+/// (its tokens are refused) and, belt and braces, granted nothing:
+/// re-enabling the rule gives both back. A rule makes no admin
+/// (trusted issuers refuse one with `admin` set).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkloadRuleGrant {
   pub rule_id: String,
   pub groups: Vec<String>,
-  pub admin: bool,
   pub enabled: bool,
 }
 
@@ -288,7 +284,6 @@ impl From<&WorkloadAccess> for WorkloadRuleGrant {
       } else {
         Vec::new()
       },
-      admin: access.enabled && access.admin,
       enabled: access.enabled,
     }
   }
@@ -315,8 +310,8 @@ pub struct WorkloadSync {
   pub disabled: Vec<WorkloadUserChange>,
   /// Enabled again with their rule and issuer.
   pub enabled: Vec<WorkloadUserChange>,
-  /// Only their groups or admin flag changed: counted, not recorded
-  /// (exchanges apply those too, unrecorded).
+  /// Only their groups changed: counted, not recorded (exchanges
+  /// apply those too, unrecorded).
   pub regranted: u64,
 }
 
@@ -341,13 +336,13 @@ fn workload_user_change(
 /// Applies the issuer's rules to the users they already have, when
 /// the rules change (a stored issuer's update, the Core config at
 /// startup) rather than on the user's next exchange: a rule that
-/// lost its admin flag or a group, or was disabled, must take
-/// effect on the tokens its user already holds, and a disabled
+/// lost a group, or was disabled, must take effect on the tokens
+/// its user already holds, and a disabled
 /// rule's user never comes back for another exchange at all.
 /// `enabled` is the rule's too: a disabled rule's user is disabled
 /// (its tokens refused at once), and enabled again with the rule.
-/// No workload user is a super admin (by CHECK), so disabling one
-/// needs no [SuperAdminGuard]. Returns the users it disabled and
+/// No workload user is an admin (by CHECK), so disabling one
+/// needs no [AdminGuard]. Returns the users it disabled and
 /// enabled, and how many only had their grants changed
 /// ([WorkloadSync::deleted] stays empty).
 ///
@@ -360,7 +355,7 @@ fn workload_user_change(
 /// row already in line), so that is the state the change was made
 /// from.
 ///
-/// [SuperAdminGuard]: super::guarded::SuperAdminGuard
+/// [AdminGuard]: super::guarded::AdminGuard
 pub async fn apply_workload_rules<'e, E>(
   executor: E,
   issuer_id: &str,
@@ -382,32 +377,29 @@ where
     .iter()
     .map(|grant| serde_json::json!(dedupe(grant.groups.clone())))
     .collect::<Vec<_>>();
-  let admins =
-    grants.iter().map(|grant| grant.admin).collect::<Vec<_>>();
   let enabled =
     grants.iter().map(|grant| grant.enabled).collect::<Vec<_>>();
   let rows = sqlx::query(
     "UPDATE users u
-     SET groups = g.groups, admin = g.admin, enabled = g.enabled
+     SET groups = g.groups, enabled = g.enabled
      FROM (
-       SELECT rule, admin, enabled, ARRAY(
+       SELECT rule, enabled, ARRAY(
          SELECT jsonb_array_elements_text(groups)
        ) AS groups
-       FROM UNNEST($2::text[], $3::jsonb[], $4::bool[], $5::bool[])
-         AS t(rule, groups, admin, enabled)
+       FROM UNNEST($2::text[], $3::jsonb[], $4::bool[])
+         AS t(rule, groups, enabled)
      ) g, users was
      WHERE was.id = u.id
        AND u.workload_issuer = $1
        AND u.workload_rule = g.rule
-       AND (u.groups, u.admin, u.enabled)
-         IS DISTINCT FROM (g.groups, g.admin, g.enabled)
+       AND (u.groups, u.enabled)
+         IS DISTINCT FROM (g.groups, g.enabled)
      RETURNING u.id, u.username, was.enabled AS was_enabled,
        u.enabled",
   )
   .bind(issuer_id)
   .bind(rules)
   .bind(groups)
-  .bind(admins)
   .bind(enabled)
   .fetch_all(executor)
   .await

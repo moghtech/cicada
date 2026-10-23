@@ -2,9 +2,9 @@ use super::*;
 
 /// Workload identity: stored trusted issuers round trip as the auth
 /// server sent them, and each of their rules keeps one user, whom
-/// the rule alone defines — created enabled and never a super
-/// admin, groups / admin flag applied on every exchange, all three
-/// applied whenever the rule is saved (also through the auth
+/// the rule alone defines — created enabled and never an
+/// admin, its groups applied on every exchange, groups and enabled
+/// state applied whenever the rule is saved (also through the auth
 /// server's `sync_workload_users`) and not editable, without any
 /// credential of its own (by CHECK), and gone with the rule, the
 /// issuer, or (for the Core config's) the next start.
@@ -102,6 +102,49 @@ pub(super) async fn workload_identity_suite() {
     );
   }
 
+  // A rule makes no admin: `admin` on one is refused (400) on the
+  // create and the update, through the auth server's hooks as well.
+  // Nothing is stored (the listing below).
+  let admin_rule = || WorkloadRule {
+    admin: true,
+    ..rule("wlRuleAdmin00001", "Admin", &["ops"])
+  };
+  let makes_no_admin = |err: mogh_error::Error| {
+    assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
+    let message = format!("{:#}", err.error);
+    assert!(
+      message.contains("The rule 'Admin' sets 'admin'"),
+      "{message}"
+    );
+  };
+  let mut with_admin_rule = github.clone();
+  with_admin_rule.rules.push(admin_rule());
+  makes_no_admin(
+    ti::create_issuer(issuer("wlIssuerAdmin001", vec![admin_rule()]))
+      .await
+      .unwrap_err(),
+  );
+  makes_no_admin(
+    crate::auth::CicadaAuthImpl
+      .create_trusted_issuer(issuer(
+        "wlIssuerAdmin001",
+        vec![admin_rule()],
+      ))
+      .await
+      .unwrap_err(),
+  );
+  makes_no_admin(
+    ti::update_issuer(with_admin_rule.clone())
+      .await
+      .unwrap_err(),
+  );
+  makes_no_admin(
+    crate::auth::CicadaAuthImpl
+      .update_trusted_issuer(with_admin_rule)
+      .await
+      .unwrap_err(),
+  );
+
   // Urls carrying credentials (URL userinfo) are refused (400) by
   // the hooks too, whatever the auth server let through: the issuer
   // and a JWKS url, on create and update. Nothing is stored, and the
@@ -187,7 +230,7 @@ pub(super) async fn workload_identity_suite() {
   // ==== the user of a rule ====
 
   // Created on first use: enabled whatever `enable_new_users`
-  // says, with the rule's groups, and never a super admin.
+  // says, with the rule's groups, and never an admin.
   let user = get_or_create_workload_user(workload(
     &github.id,
     &deploy,
@@ -198,7 +241,7 @@ pub(super) async fn workload_identity_suite() {
   .unwrap();
   assert_eq!(user.username, "workload-deploy-prod");
   assert!(user.enabled);
-  assert!(!user.admin && !user.super_admin);
+  assert!(!user.admin);
   assert_eq!(user.groups, ["deployers"]);
   assert!(user.password.is_empty());
   let identity = user.workload.clone().unwrap();
@@ -249,13 +292,11 @@ pub(super) async fn workload_identity_suite() {
     enabled: Some(enabled),
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   };
   let disabled =
     query::user::update_user(disable(false)).await.unwrap();
   let mut promoted = deploy.clone();
-  promoted.admin = true;
   promoted.groups =
     vec![String::from("deployers"), String::from("deployers")];
   let err = get_or_create_workload_user(workload(
@@ -299,7 +340,7 @@ pub(super) async fn workload_identity_suite() {
   .unwrap();
   assert_eq!(synced.id.0, user.id.0);
   assert_eq!(synced.groups, ["deployers"]);
-  assert!(synced.admin && !synced.super_admin);
+  assert!(!synced.admin);
   assert!(synced.enabled);
   assert_eq!(
     synced.workload.unwrap().last_subject,
@@ -308,9 +349,8 @@ pub(super) async fn workload_identity_suite() {
 
   // A rule edited on its issuer reaches the user right away, not
   // on its next exchange: the tokens it already holds must not
-  // keep an admin flag or a group the rule lost...
+  // keep a group the rule lost...
   let mut edited = github.clone();
-  edited.rules[0].admin = false;
   edited.rules[0].groups = vec![String::from("readers")];
   ti::update_issuer(edited.clone()).await.unwrap();
   let reached = query::user::get_user(&user.id.0).await.unwrap();
@@ -320,7 +360,6 @@ pub(super) async fn workload_identity_suite() {
   // tokens are then refused, and grants nothing at all: the way to
   // stop a compromised workload, whose user would never come back
   // for another exchange to be stripped by.
-  edited.rules[0].admin = true;
   edited.rules[0].enabled = false;
   ti::update_issuer(edited.clone()).await.unwrap();
   let stripped = query::user::get_user(&user.id.0).await.unwrap();
@@ -382,7 +421,6 @@ pub(super) async fn workload_identity_suite() {
     &odd.id,
     &odd.name,
     &[],
-    false,
     "",
   )
   .await
@@ -398,15 +436,13 @@ pub(super) async fn workload_identity_suite() {
   // ==== guards ====
 
   // Its access is the rule's: not editable on the user...
-  let admin =
-    user_client("workload-suite-admin", true, Vec::new()).await;
+  let admin = manager_client("workload-suite-manager").await;
   let update = |groups, admin, enabled| UpdateUser {
     id: user.id.clone(),
     username: None,
     enabled,
     groups,
     admin,
-    super_admin: None,
     cidr_whitelist: None,
   };
   let err = update(Some(vec![String::from("more")]), None, None)
@@ -414,50 +450,41 @@ pub(super) async fn workload_identity_suite() {
     .await
     .unwrap_err();
   assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
-  // (The flags are not a plain admin's to change on anyone: the
+  // (The admin flag is not a manager's to change on anyone: the
   // privilege refusal comes first.)
   let err = update(None, Some(false), None)
     .resolve(&write_args(admin.clone()))
     .await
     .unwrap_err();
   assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
-  // Not even a super admin's: the rule would undo it.
-  let super_admin = query::user::create_user(CreateUser {
-    username: String::from("workload-suite-super"),
+  // Not even an admin's: the rule would undo it.
+  let root = query::user::create_user(CreateUser {
+    username: String::from("workload-suite-root"),
     password: None,
     avatar: None,
     enabled: true,
     groups: None,
     admin: Some(true),
-    super_admin: Some(true),
     cidr_whitelist: None,
   })
   .await
   .unwrap();
-  let super_admin_user = crate::auth::AuthUser::from(
-    query::user::get_user(&super_admin.id.0).await.unwrap(),
+  let root_user = crate::auth::AuthUser::from(
+    query::user::get_user(&root.id.0).await.unwrap(),
   );
-  let super_admin = crate::auth::middleware::Client::User(
-    query::user::get_user_entity(super_admin.id.0)
-      .await
-      .unwrap(),
+  let root = crate::auth::middleware::Client::User(
+    query::user::get_user_entity(root.id.0).await.unwrap(),
   );
-  for refused in [
-    update(None, Some(false), None),
-    UpdateUser {
-      super_admin: Some(true),
-      ..update(None, None, None)
-    },
-  ] {
-    let err = refused
-      .resolve(&write_args(super_admin.clone()))
+  for admin_flag in [false, true] {
+    let err = update(None, Some(admin_flag), None)
+      .resolve(&write_args(root.clone()))
       .await
       .unwrap_err();
     assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
   }
   // Nor is enabling / disabling it: that is the rule's (and its
   // issuer's) state, and the next save of the issuer would undo it.
-  for caller in [&admin, &super_admin] {
+  for caller in [&admin, &root] {
     for enabled in [false, true] {
       let err = update(None, None, Some(enabled))
         .resolve(&write_args(caller.clone()))
@@ -466,7 +493,7 @@ pub(super) async fn workload_identity_suite() {
       assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
     }
   }
-  // Its ip whitelist stays the admin's.
+  // Its ip whitelist stays editable.
   let whitelisted = UpdateUser {
     cidr_whitelist: Some(vec![String::from("10.0.0.0/8")]),
     ..update(None, None, None)
@@ -487,7 +514,7 @@ pub(super) async fn workload_identity_suite() {
   disabled.rules[0].enabled = false;
   manage(
     std::sync::Arc::new(crate::auth::CicadaAuthImpl),
-    &super_admin_user,
+    &root_user,
     disabled,
   )
   .await
@@ -507,7 +534,7 @@ pub(super) async fn workload_identity_suite() {
   // ...and enabled again with it.
   manage(
     std::sync::Arc::new(crate::auth::CicadaAuthImpl),
-    &super_admin_user,
+    &root_user,
     github.clone(),
   )
   .await
@@ -515,7 +542,7 @@ pub(super) async fn workload_identity_suite() {
   let on = query::user::get_user(&user.id.0).await.unwrap();
   assert!(on.enabled && !on.admin);
   assert_eq!(on.groups, ["deployers"]);
-  // It never holds a credential or the super admin flag, whoever
+  // It never holds a credential or the admin flag, whoever
   // writes the row.
   for forbidden in [
     "password = 'hash'",
@@ -526,7 +553,7 @@ pub(super) async fn workload_identity_suite() {
       totp_key = 'k', totp_key_nonce = 'n', \
       totp_data = 'd', totp_data_nonce = 'n'",
     "passkey = '{}'",
-    "super_admin = TRUE",
+    "admin = TRUE",
     "workload_rule = NULL",
   ] {
     let err = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -670,7 +697,6 @@ pub(super) async fn workload_sync_audit_suite() {
     enabled: true,
     groups: None,
     admin: Some(true),
-    super_admin: Some(true),
     cidr_whitelist: None,
   })
   .await
@@ -856,7 +882,6 @@ pub(super) async fn workload_sync_audit_suite() {
     "wlRuleSyncGone01",
     "Gone",
     &[],
-    false,
     "repo:gone",
   )
   .await;
@@ -873,10 +898,11 @@ pub(super) async fn workload_sync_audit_suite() {
   assert_eq!(rows[0].actor.kind, ClientType::System);
 }
 
-/// The user of an admin workload rule administers, but creates no
-/// credential (C1-3): onboarding and recovery keys, devices and new
-/// public keys of one, users with a password are refused (403),
-/// which would outlive the rule. Its other admin writes go through.
+/// The user of a workload rule whose group holds every capability
+/// (the `manager` role) manages, but creates no credential (C1-3):
+/// onboarding and recovery keys, devices and new public keys of
+/// one, users with a password are refused (403), which would
+/// outlive the rule. Its other writes go through.
 pub(super) async fn workload_credentials_suite() {
   use cicada_client::api::write::{
     CreateDevice, CreateOnboardingKey, CreateRecoveryKey,
@@ -885,12 +911,25 @@ pub(super) async fn workload_credentials_suite() {
   use mogh_error::StatusCode;
   use mogh_resolver::Resolve as _;
 
+  let policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("wl-cred-managers"),
+    enabled: true,
+    groups: Some(vec![String::from("wl-cred-managers")]),
+    roles: Some(vec![String::from("manager")]),
+    capabilities: None,
+    environments: scope_all(),
+    filesystems: scope_all(),
+    encryption_keys: scope_all(),
+    providers: scope_all(),
+    managed_groups: scope_all(),
+  })
+  .await
+  .unwrap();
   let (workload, _) = crate::db::tests::orphan_workload_user(
     "wlCredIssuer0001",
-    "wlCredAdminRule1",
-    "Credential Admin",
-    &[],
-    true,
+    "wlCredManagerRl1",
+    "Credential Manager",
+    &["wl-cred-managers"],
     "repo:org/app",
   )
   .await;
@@ -986,7 +1025,6 @@ pub(super) async fn workload_credentials_suite() {
       enabled: true,
       groups: None,
       admin: None,
-      super_admin: None,
       cidr_whitelist: None,
     }
     .resolve(&workload)
@@ -994,7 +1032,7 @@ pub(super) async fn workload_credentials_suite() {
     .map(|_| ()),
     "a user with a password",
   );
-  // What creates no credential stays the admin's.
+  // What creates no credential goes through.
   update(None).resolve(&workload).await.unwrap();
   CreateUser {
     username: String::from("wl-cred-passwordless"),
@@ -1003,7 +1041,6 @@ pub(super) async fn workload_credentials_suite() {
     enabled: true,
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   }
   .resolve(&workload)
@@ -1017,4 +1054,5 @@ pub(super) async fn workload_credentials_suite() {
   .execute(crate::db::pool())
   .await
   .unwrap();
+  query::policy::delete_policy(policy.id).await.unwrap();
 }

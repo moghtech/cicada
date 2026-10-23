@@ -7,9 +7,9 @@ use cicada_client::{
   },
   entities::{
     CheckpointingMode, InterpolationMode,
+    capability::Capability,
     filesystem::{FilesystemId, FilesystemRecord},
     provider::{ProviderId, ProviderKind, ProviderRecord},
-    typeid::ResourceId as _,
   },
 };
 use mogh_error::anyhow::anyhow;
@@ -17,25 +17,21 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{
-    WriteArgs, in_request_order, provider_rules, restore_all_in_tx,
-    trimmed,
-  },
-  auth::middleware::Client,
-  db::{
-    query::{
-      self, filesystem::SourceChange, filesystem_source::Source,
+  api::{
+    requirement::filesystem_update,
+    write::{
+      WriteArgs, ensure_may_attach_key, in_request_order,
+      provider_rules, restore_all_in_tx, trimmed,
     },
-    sql::id_uuid,
+  },
+  db::query::{
+    self, filesystem::SourceChange, filesystem_source::Source,
   },
   filesystem_providers::{
     cicada, git, sync_filesystem, sync_locks, validate_subpath,
   },
   names::validate_filesystem_name,
-  permission::{
-    client_filesystem_access, ensure_client_filesystem_permission,
-    purge_mode,
-  },
+  permission::{Access, delete_mode, ensure_naming, may_name},
   ws::events::AccessChange,
 };
 
@@ -231,8 +227,20 @@ impl Resolve<WriteArgs> for CreateFilesystem {
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.require(Capability::FilesystemCreate)?;
     self.name = validate_filesystem_name(&self.name)?;
+    // A group of its name reads it (implied access), its source's
+    // files included: the reach of `provider:attach`, which a
+    // source takes. A new filesystem holds nothing else a name
+    // could grant, so no naming rule. A chosen key needs attaching,
+    // the default key does not (see CreateEnvironment).
+    if let Some(key) = &self.encryption_key {
+      ensure_may_attach_key(&access, key, None)?;
+    }
+    if let Some(provider) = &self.provider {
+      access.ensure(Capability::ProviderAttach, provider)?;
+    }
     // An empty list is no source field (the raw default).
     if self
       .source_environments
@@ -321,7 +329,7 @@ impl Resolve<WriteArgs> for CreateFilesystem {
     // A group of its name reads it (implied access): after the first
     // sync, so its devices find the files in place.
     AccessChange::implied_moved(vec![created.name.clone()]);
-    Ok(written(created))
+    Ok(written(&access, created))
   }
 }
 
@@ -385,35 +393,44 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     // Source changes control repository access and lock / unlock
     // the node tree, and a key change rotates every node and
     // checkpoint onto the chosen key (like the environment-wide
-    // key): they take an admin, not just filesystem write
-    // permission.
-    if clear_source || source_fields || self.encryption_key.is_some()
+    // key): they take their own capabilities, not just filesystem
+    // write permission.
+    // A rename takes `filesystem:rename`, the source
+    // `filesystem:source`, the other settings `filesystem:update`:
+    // the request opens with one (see filesystem_update) and takes
+    // each part it sets.
+    let access = Access::of(client).await?;
+    access.ensure_any(&filesystem_update(&self), &self.id)?;
+    if self.checkpointing.is_some()
+      || self.interpolation.is_some()
+      || self.encryption_key.is_some()
     {
-      client.admin_only()?;
+      access.ensure(Capability::FilesystemUpdate, &self.id)?;
     }
-    ensure_client_filesystem_permission(
-      client,
-      self.id.clone(),
-      true,
-    )
-    .await?;
-    if let Some(name) = &self.name {
-      let name = validate_filesystem_name(name)?;
-      // Devices mount filesystems by name: a rename moves the mount
-      // on every device, which takes an admin (re-sending the
-      // current name is no rename).
-      if !client.is_admin_user()
-        && query::filesystem::fetch_any(&self.id).await?.name != name
-      {
-        return Err(
-          anyhow!(
-            "Renaming a filesystem takes an admin: devices mount it by \
-            name"
-          )
-          .status_code(StatusCode::FORBIDDEN),
-        );
+    if clear_source || source_fields {
+      access.ensure(Capability::FilesystemSource, &self.id)?;
+    }
+    if self.encryption_key.is_some() || self.name.is_some() {
+      let current = query::filesystem::fetch_any(&self.id).await?;
+      if let Some(key) = &self.encryption_key {
+        ensure_may_attach_key(
+          &access,
+          key,
+          current.encryption_key.as_ref(),
+        )?;
       }
-      self.name = Some(name);
+      if let Some(name) = &self.name {
+        let name = validate_filesystem_name(name)?;
+        // Devices mount it by name: a rename takes
+        // `filesystem:rename`. A group of its name reads it (implied
+        // access): a rename needs `file:read` on it, the naming rule
+        // (re-sending the current name is no rename).
+        if current.name != name {
+          access.ensure(Capability::FilesystemRename, &self.id)?;
+          ensure_naming(&access, Capability::FileRead, &self.id)?;
+        }
+        self.name = Some(name);
+      }
     }
     ensure_concrete_modes(self.checkpointing, self.interpolation)?;
 
@@ -486,6 +503,8 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
         },
         synced_commit: None,
       };
+      // Every source field reaches through the provider.
+      access.ensure(Capability::ProviderAttach, &merged.provider)?;
       let provider = active_provider(&merged.provider).await?;
       normalize_source(
         provider.kind,
@@ -524,7 +543,7 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     };
     // A rename moves which group reads the filesystem (implied
     // access, a group of its name).
-    let access = match &self.name {
+    let access_change = match &self.name {
       Some(_) => {
         Some(AccessChange::before_filesystem(&self.id).await)
       }
@@ -590,8 +609,8 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     // Committed (the update, a source change's resync): announced
     // even when the rotation below fails.
     super::committed();
-    if let Some(access) = access {
-      access.publish_with(vec![updated.name.clone()]);
+    if let Some(change) = access_change {
+      change.publish_with(vec![updated.name.clone()]);
     }
     // Setting the filesystem-wide encryption key — even to its
     // current value — rotates every node still on another key,
@@ -613,9 +632,9 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
       .await?;
       return query::filesystem::fetch_any(&self.id)
         .await
-        .map(written);
+        .map(|filesystem| written(&access, filesystem));
     }
-    Ok(written(updated))
+    Ok(written(&access, updated))
   }
 }
 
@@ -634,7 +653,8 @@ impl Resolve<WriteArgs> for RefreshFilesystem {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let access = Access::of(client).await?;
+    access.ensure(Capability::FilesystemSource, &self.id)?;
     let filesystem =
       query::filesystem::get_filesystem(self.id.0.clone()).await?;
     // The sync's status is kept: a filesystem without a source is
@@ -651,7 +671,7 @@ impl Resolve<WriteArgs> for RefreshFilesystem {
     })?;
     query::filesystem::get_filesystem(self.id.0)
       .await
-      .map(written)
+      .map(|filesystem| written(&access, filesystem))
   }
 }
 
@@ -670,21 +690,27 @@ impl Resolve<WriteArgs> for DeleteFilesystem {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    ensure_client_filesystem_permission(
-      client,
-      self.id.clone(),
-      true,
-    )
-    .await?;
-    // An archived filesystem is purged by an admin only (403
-    // otherwise, see purge_mode).
-    let deleted = query::filesystem::delete_filesystem_with(
-      self.id,
-      purge_mode(client, false),
-    )
-    .await?;
+    let access = Access::of(client).await?;
+    // `:delete` archives an active one, `:purge` deletes an archived
+    // one for good (see delete_mode).
+    access.ensure_any(
+      &[Capability::FilesystemDelete, Capability::FilesystemPurge],
+      &self.id,
+    )?;
+    // An archived filesystem is purged by a client holding
+    // `filesystem:purge` on it only (403 otherwise, see delete_mode).
+    let purge = delete_mode(
+      &access,
+      Capability::FilesystemDelete,
+      Capability::FilesystemPurge,
+      &self.id,
+      false,
+    );
+    let deleted =
+      query::filesystem::delete_filesystem_with(self.id, purge)
+        .await?;
     collect_source_caches(std::slice::from_ref(&deleted));
-    Ok(written(deleted))
+    Ok(written(&access, deleted))
   }
 }
 
@@ -721,17 +747,36 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystems {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let ids = permitted_filesystem_ids(client, self.ids).await?;
-    // Archived filesystems are purged by an admin only: for anyone
-    // else they are left out like the ids the client may not write
-    // (see purge_mode).
+    let access = Access::of(client).await?;
+    access.require_any(&[
+      Capability::FilesystemDelete,
+      Capability::FilesystemPurge,
+    ])?;
+    let ids = access.permitted_any(
+      &[Capability::FilesystemDelete, Capability::FilesystemPurge],
+      self.ids,
+    )?;
+    // Archived filesystems are purged where the client holds
+    // `filesystem:purge` only: elsewhere they are left out like the
+    // ids the client may not delete (see delete_mode).
     let deleted = query::filesystem::batch_delete_filesystems_with(
-      ids.clone(),
-      purge_mode(client, true),
+      ids
+        .iter()
+        .map(|id| {
+          let purge = delete_mode(
+            &access,
+            Capability::FilesystemDelete,
+            Capability::FilesystemPurge,
+            id,
+            true,
+          );
+          (id.clone(), purge)
+        })
+        .collect(),
     )
     .await?;
     collect_source_caches(&deleted);
-    let mut deleted = all_written(deleted);
+    let mut deleted = all_written(&access, deleted);
     in_request_order(&mut deleted, &ids, |filesystem| &filesystem.id);
     Ok(deleted)
   }
@@ -752,18 +797,16 @@ impl Resolve<WriteArgs> for RestoreFilesystem {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    ensure_client_filesystem_permission(
-      client,
-      self.id.clone(),
-      true,
-    )
-    .await?;
+    let access = Access::of(client).await?;
+    access.ensure(Capability::FilesystemRestore, &self.id)?;
+    // Its name comes back, and with it a group's implied access.
+    ensure_naming(&access, Capability::FileRead, &self.id)?;
     let restored =
       query::filesystem::restore_filesystem(self.id).await?;
     // A group of its name reads it again (implied access), under
     // its restored name.
     AccessChange::implied_moved(vec![restored.name.clone()]);
-    Ok(written(restored))
+    Ok(written(&access, restored))
   }
 }
 
@@ -782,7 +825,13 @@ impl Resolve<WriteArgs> for BatchRestoreFilesystems {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let ids = permitted_filesystem_ids(client, self.ids).await?;
+    let access = Access::of(client).await?;
+    access.require(Capability::FilesystemRestore)?;
+    let ids = access
+      .permitted(Capability::FilesystemRestore, self.ids)?
+      .into_iter()
+      .filter(|id| may_name(&access, Capability::FileRead, id))
+      .collect::<Vec<_>>();
     let restored = restore_all_in_tx(ids.clone(), |tx, id| {
       Box::pin(query::filesystem::restore_filesystem_on(tx, id))
     })
@@ -793,7 +842,7 @@ impl Resolve<WriteArgs> for BatchRestoreFilesystems {
         .map(|filesystem| filesystem.name.clone())
         .collect(),
     );
-    let mut restored = all_written(restored);
+    let mut restored = all_written(&access, restored);
     in_request_order(&mut restored, &ids, |filesystem| {
       &filesystem.id
     });
@@ -801,39 +850,22 @@ impl Resolve<WriteArgs> for BatchRestoreFilesystems {
   }
 }
 
-/// A filesystem record answered to the client that just wrote it:
-/// every filesystem write takes write access (or an admin), so the
-/// per-client flag is set (see [FilesystemRecord::write]).
-fn written(mut filesystem: FilesystemRecord) -> FilesystemRecord {
-  filesystem.write = true;
+/// A filesystem record answered to the client that just wrote it,
+/// with the client's capabilities on it (see
+/// [FilesystemRecord::capabilities]).
+fn written(
+  access: &Access,
+  mut filesystem: FilesystemRecord,
+) -> FilesystemRecord {
+  access.mark_filesystems([&mut filesystem]);
   filesystem
 }
 
 /// [written] for the batch writes.
 fn all_written(
-  filesystems: Vec<FilesystemRecord>,
+  access: &Access,
+  mut filesystems: Vec<FilesystemRecord>,
 ) -> Vec<FilesystemRecord> {
-  filesystems.into_iter().map(written).collect()
-}
-
-/// The filesystem ids (request order kept) the client can write,
-/// for the batch delete / restore: the client's access resolved
-/// once for the batch, the ids it may not write dropped (the batch
-/// rule: only permission failures are skipped), a malformed id
-/// refused (400) as the single request would.
-async fn permitted_filesystem_ids(
-  client: &Client,
-  ids: Vec<FilesystemId>,
-) -> mogh_error::Result<Vec<FilesystemId>> {
-  let access = client_filesystem_access(client).await?;
-  let mut permitted = Vec::with_capacity(ids.len());
-  for id in ids {
-    // The granted ids are canonical: an id is checked as it decodes
-    // (see same_id).
-    let canonical = FilesystemId::from_u128(id_uuid(&id)?.as_u128());
-    if access.can_write(&canonical) {
-      permitted.push(id);
-    }
-  }
-  Ok(permitted)
+  access.mark_filesystems(&mut filesystems);
+  filesystems
 }

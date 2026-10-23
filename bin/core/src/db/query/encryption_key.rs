@@ -22,7 +22,8 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::sql::{
-  archive_or_purge, free_restored_name, id_uuid, ids_uuid, parse_id,
+  Purge, archive_or_purge, free_restored_name, id_uuid, ids_uuid,
+  parse_id,
 };
 use crate::db::{
   pool,
@@ -66,27 +67,31 @@ impl SortWhitelist for EncryptionKeySortBy {
 }
 
 /// Active encryption keys, optionally only those on a key
-/// provider.
+/// provider, and only those of `ids` (None for every key: the
+/// listing of a client seeing them all).
 pub async fn list_all_encryption_keys(
   terms: &[String],
   page: Page,
   sort: Sort<EncryptionKeySortBy>,
   provider: Option<&ProviderId>,
+  ids: Option<&[EncryptionKeyId]>,
 ) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
   let (limit, offset) = page.binds();
   let order = sort.order();
-  let terms_sql = terms_clause("name", 4, terms);
+  let terms_sql = terms_clause("name", 5, terms);
   bind_terms(
     query_dyn(format!(
       "SELECT * FROM encryption_keys \
       WHERE archived IS NULL \
-        AND ($3::uuid IS NULL OR provider = $3){terms_sql} \
+        AND ($3::uuid IS NULL OR provider = $3) \
+        AND ($4::uuid[] IS NULL OR id = ANY($4)){terms_sql} \
       ORDER BY {order} \
       LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)
     .bind(offset)
-    .bind(provider.map(id_uuid).transpose()?),
+    .bind(provider.map(id_uuid).transpose()?)
+    .bind(ids.map(ids_uuid).transpose()?),
     terms,
   )
   .fetch_all(pool())
@@ -97,21 +102,29 @@ pub async fn list_all_encryption_keys(
   .collect()
 }
 
+/// Archived encryption keys, only those of `ids` (None for every
+/// key).
 pub async fn list_archived_encryption_keys(
   terms: &[String],
   page: Page,
+  provider: Option<&ProviderId>,
+  ids: Option<&[EncryptionKeyId]>,
 ) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
   let (limit, offset) = page.binds();
-  let terms_sql = terms_clause("name", 3, terms);
+  let terms_sql = terms_clause("name", 5, terms);
   bind_terms(
     query_dyn(format!(
       "SELECT * FROM encryption_keys \
-      WHERE archived IS NOT NULL{terms_sql} \
+      WHERE archived IS NOT NULL \
+        AND ($3::uuid IS NULL OR provider = $3) \
+        AND ($4::uuid[] IS NULL OR id = ANY($4)){terms_sql} \
       ORDER BY archived DESC, id \
       LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)
-    .bind(offset),
+    .bind(offset)
+    .bind(provider.map(id_uuid).transpose()?)
+    .bind(ids.map(ids_uuid).transpose()?),
     terms,
   )
   .fetch_all(pool())
@@ -122,12 +135,17 @@ pub async fn list_archived_encryption_keys(
   .collect()
 }
 
-/// Active encryption key count.
-pub async fn count_encryption_keys() -> mogh_error::Result<i64> {
+/// Active encryption key count, of `ids` only (None for every
+/// key): a client counts what its listing shows it.
+pub async fn count_encryption_keys(
+  ids: Option<&[EncryptionKeyId]>,
+) -> mogh_error::Result<i64> {
   Ok(
     sqlx::query_scalar::<_, i64>(
-      "SELECT COUNT(*) FROM encryption_keys WHERE archived IS NULL",
+      "SELECT COUNT(*) FROM encryption_keys WHERE archived IS NULL
+       AND ($1::uuid[] IS NULL OR id = ANY($1))",
     )
+    .bind(ids.map(ids_uuid).transpose()?)
     .fetch_one(pool())
     .await
     .context("Failed to count encryption keys")?,
@@ -441,7 +459,7 @@ pub async fn is_kms_encryption_key(
 
 /// Why a key guards the login providers' client secrets: changing
 /// how it loads, unloading it or moving what rests under it takes
-/// a super admin, like managing the providers does. See
+/// an admin, like managing the providers does. See
 /// [login_secret_guard].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginSecretGuard {
@@ -472,10 +490,10 @@ macro_rules! guarding_key {
 /// chain (`encryption_key_chain`) of either. None for any other,
 /// unknown or malformed key.
 ///
-/// A read outside any lock: the keys it names only change by a
-/// super admin's write (the app flag, a rotation off a guarding
-/// key), so a plain admin's write racing one is the residual
-/// window. The key-wide rotation re-checks per set at the write
+/// A read outside any lock: the keys it names only change by an
+/// admin's write (the app flag, a rotation off a guarding key), so
+/// anyone else's write racing one is the residual window. The
+/// key-wide rotation re-checks per set at the write
 /// ([rotate_key_contents](crate::encryption::rotate_key_contents)).
 pub async fn login_secret_guard(
   key: &EncryptionKeyId,
@@ -787,7 +805,7 @@ pub async fn update_encryption_key(
 
 /// Apply an update in one transaction. `may_move` decides a move
 /// onto another provider, on the key row locked (`FOR UPDATE`)
-/// for the update: the handler's super-admin gate, again on what
+/// for the update: the handler's admin gate, again on what
 /// the row holds now rather than on its earlier read. An error
 /// rolls the update back.
 pub async fn update_encryption_key_guarded(
@@ -1162,17 +1180,23 @@ pub async fn repoint_encryption_key(
 /// An active key that active items still reference is a 400, an
 /// unknown id is a 404. Archiving the active app key, and
 /// archiving or purging a key holding the kms flag (it survives
-/// the archive), take a super admin (`super_admin`, checked under
+/// the archive), take an admin (`admin`, checked under
 /// the lock): a 403 otherwise. Archived items do not hold the
 /// archive back, they keep referencing the archived key. Purging an
 /// archived key needs no check: the database restricts the delete
 /// while anything, archived items included, references it (a 400
 /// through the central constraint mapping) until they are purged.
 pub async fn batch_delete_encryption_keys_checked(
-  ids: Vec<EncryptionKeyId>,
-  super_admin: bool,
+  keys: Vec<(EncryptionKeyId, Purge)>,
+  admin: bool,
 ) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
-  let ids = ids_uuid(&ids)?;
+  let purges = keys
+    .iter()
+    .map(|(id, purge)| Ok((id_uuid(id)?, *purge)))
+    .collect::<mogh_error::Result<
+      std::collections::HashMap<Uuid, Purge>,
+    >>()?;
+  let ids = purges.keys().copied().collect::<Vec<_>>();
   let mut tx = pool()
     .begin()
     .await
@@ -1200,13 +1224,33 @@ pub async fn batch_delete_encryption_keys_checked(
         .status_code(StatusCode::NOT_FOUND),
     );
   }
-  if !super_admin
+  // What the delete acts on, decided under the lock: an archived
+  // key is purged, skipped or refused as its [Purge] says.
+  let mut acting = Vec::with_capacity(locked.len());
+  for key in locked {
+    let purge = purges
+      .get(&id_uuid(&key.id)?)
+      .copied()
+      .unwrap_or(Purge::SKIPPED);
+    if purge.acts_on(
+      key.archived.is_some(),
+      &format!("Encryption key '{}'", key.name),
+    )? {
+      acting.push(key);
+    }
+  }
+  let locked = acting;
+  let ids = locked
+    .iter()
+    .map(|key| id_uuid(&key.id))
+    .collect::<mogh_error::Result<Vec<_>>>()?;
+  if !admin
     && let Some(key) =
       locked.iter().find(|key| key.archived.is_none() && key.app)
   {
     return Err(
       anyhow!(
-        "Encryption key '{}' is the app key: only a super admin can archive it",
+        "Encryption key '{}' is the app key: only an admin can archive it",
         key.name
       )
       .status_code(StatusCode::FORBIDDEN),
@@ -1214,12 +1258,11 @@ pub async fn batch_delete_encryption_keys_checked(
   }
   // Archiving pauses every Core wrapped under a kms key, purging
   // cuts them off for good (what they wrapped never unwraps
-  // again): the super admin's, like unsetting the flag.
-  if !super_admin && let Some(key) = locked.iter().find(|key| key.kms)
-  {
+  // again): the admin's, like unsetting the flag.
+  if !admin && let Some(key) = locked.iter().find(|key| key.kms) {
     return Err(
       anyhow!(
-        "Encryption key '{}' holds the kms flag: only a super admin can {} it",
+        "Encryption key '{}' holds the kms flag: only an admin can {} it",
         key.name,
         if key.archived.is_some() {
           "permanently delete"

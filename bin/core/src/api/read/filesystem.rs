@@ -1,6 +1,7 @@
 use cicada_client::api::read::{
   GetFilesystem, ListArchivedFilesystems, ListFilesystems,
 };
+use cicada_client::entities::capability::Capability;
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -10,8 +11,7 @@ use crate::{
     sql::{Page, Sort},
   },
   permission::{
-    client_filesystem_access, list_filesystems_for_client,
-    readable_filesystem,
+    Access, list_filesystems_for_client, permitted_filesystem,
   },
 };
 
@@ -37,12 +37,16 @@ impl Resolve<ReadArgs> for GetFilesystem {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Resolved through the client's grants: to a scoped client, a
-    // name or id it is not granted is the same 403 whether or not
+    // name or id it does not list is the same 403 whether or not
     // the filesystem exists (no existence oracle).
-    let access = client_filesystem_access(client).await?;
-    let mut filesystem =
-      readable_filesystem(&access, &self.id).await?;
-    access.mark([&mut filesystem]);
+    let access = Access::of(client).await?;
+    let mut filesystem = permitted_filesystem(
+      &access,
+      Capability::FilesystemList,
+      &self.id,
+    )
+    .await?;
+    access.mark_filesystems([&mut filesystem]);
     Ok(filesystem)
   }
 }
@@ -53,18 +57,18 @@ impl Resolve<ReadArgs> for ListArchivedFilesystems {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let page = Page::api(self.limit, self.page);
-    // Non admin clients only see archived filesystems they are
-    // granted.
-    let access = client_filesystem_access(client).await?;
+    // Clients only see the archived filesystems they list.
+    let access = Access::of(client).await?;
     let mut filesystems =
       query::filesystem::list_archived_filesystems(
-        access.granted(),
+        access.granted(Capability::FilesystemList),
         &self.terms,
         page,
       )
       .await?;
-    access
-      .mark(filesystems.iter_mut().map(|item| &mut item.filesystem));
+    access.mark_filesystems(
+      filesystems.iter_mut().map(|item| &mut item.filesystem),
+    );
     Ok(filesystems)
   }
 }

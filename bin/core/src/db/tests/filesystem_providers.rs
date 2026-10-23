@@ -97,6 +97,7 @@ pub(super) async fn filesystem_providers_suite() {
         serves: Some(ProviderResource::Filesystems),
         ..Default::default()
       },
+      None,
     )
     .await
     .unwrap()
@@ -645,7 +646,7 @@ pub(super) async fn filesystem_providers_suite() {
     2
   );
   assert_eq!(
-    fp::list_archived_providers(&[], Page::ALL)
+    fp::list_archived_providers(&[], Page::ALL, None)
       .await
       .unwrap()
       .len(),
@@ -774,8 +775,7 @@ pub(super) async fn filesystem_providers_suite() {
   // create and at update, alongside the cleartext-http refusal.
   use cicada_client::api::write::{CreateProvider, UpdateProvider};
   use mogh_resolver::Resolve as _;
-  let args =
-    write_args(super_admin_client("fp-endpoint-admin").await);
+  let args = write_args(admin_client("fp-endpoint-admin").await);
   let refused = CreateProvider {
     kms_id: None,
     auth_endpoint: None,
@@ -883,7 +883,7 @@ pub(super) async fn filesystem_providers_suite() {
   }
 
   // Cicada providers (another Cicada Core) are reached over
-  // http(s) (never a local path or file://, not even from a super
+  // http(s) (never a local path or file://, not even from an
   // admin), always hold a credential, and take a
   // `credential_id` (the remote api key; git carries none). A
   // config that cannot work is refused before anything reaches the
@@ -916,7 +916,7 @@ pub(super) async fn filesystem_providers_suite() {
     token_path: None,
     jwt_path: None,
   };
-  let providers = fp::count_providers().await.unwrap();
+  let providers = fp::count_providers(None).await.unwrap();
   for (request, expected) in [
     // http passes the rules (like for Cicada secret providers):
     // the verification then fails at the connection.
@@ -990,7 +990,7 @@ pub(super) async fn filesystem_providers_suite() {
       );
     }
   }
-  assert_eq!(fp::count_providers().await.unwrap(), providers);
+  assert_eq!(fp::count_providers(None).await.unwrap(), providers);
 
   // An update syncs the sourced filesystems inline only when it
   // changes how the repositories are reached (compared against the
@@ -1577,6 +1577,7 @@ pub(super) async fn git_partial_sync_suite() {
   // empty node archive.
   for archived in query::node::list_archived_nodes(
     Some(vec![fs.id.clone()]),
+    Vec::new(),
     &[],
     Page::ALL,
   )
@@ -1949,8 +1950,7 @@ pub(super) async fn sync_key_rotation_suite() {
   let in_flight_guard = sync_lock(&provider.id.0).lock_owned().await;
   let in_flight = source().await;
   let prepared = prepare(&in_flight).await.unwrap();
-  let admin =
-    write_args(super_admin_client("sync-rotation-admin").await);
+  let admin = write_args(admin_client("sync-rotation-admin").await);
   let rotation = tokio::spawn({
     let request = update(Some(new_key.id.clone()));
     async move { request.resolve(&admin).await }
@@ -2050,8 +2050,8 @@ pub(super) async fn repo_cache_gc_suite() {
     assert!(run_git(&work, &["commit", "-m", repo]));
   }
 
-  // A super admin: the endpoint is a local path.
-  let args = write_args(super_admin_client("cache-gc-admin").await);
+  // An admin: the endpoint is a local path.
+  let args = write_args(admin_client("cache-gc-admin").await);
   let key = seeded_memory_key("cache-gc-key", 141).await;
   let provider = CreateProvider {
     kms_id: None,
@@ -2596,6 +2596,7 @@ pub(super) async fn batched_sync_writes_suite() {
     .inode;
   let archived_folder = query::node::list_archived_nodes(
     Some(vec![fs.id.clone()]),
+    Vec::new(),
     &[],
     Page::ALL,
   )

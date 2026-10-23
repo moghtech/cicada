@@ -3,7 +3,8 @@ import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
 import GroupMultiSelector from "@/components/group-multi-selector";
-import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
+import { groupsRequired, managedGroups, useMyAccess } from "@/lib/access";
+import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
   Button,
   Group,
@@ -26,7 +27,6 @@ const EMPTY_DRAFT = {
   groups: [] as string[],
   cidr_whitelist: [] as string[],
   admin: false,
-  super_admin: false,
   enabled: true,
 };
 
@@ -57,8 +57,11 @@ function CreateUserForm({
   setDraft: (draft: UserDraft) => void;
 }) {
   const inv = useInvalidate();
-  // Only a super admin grants the admin flags (403 for anyone else).
-  const superAdmin = useUser().data?.super_admin ?? false;
+  const access = useMyAccess();
+  // Only an admin grants the admin flag (403 for anyone else).
+  const callerAdmin = access.admin;
+  // Without user:create on every group, a new user takes a group.
+  const groupsRule = groupsRequired(access, "user:create", "a user");
   const { mutate, isPending } = useWrite("CreateUser", {
     onSuccess: () => {
       notifications.show({ message: "Created user.", color: "green" });
@@ -86,6 +89,7 @@ function CreateUserForm({
       // nobody can set it for them later).
       passwordConfirm: (passwordConfirm, form) =>
         passwordConfirm !== form.password ? "Passwords do not match" : null,
+      groups: (groups) => (groups.length ? null : groupsRule),
     },
     // The password is a credential: it never sits in localStorage, so
     // it is stripped from the draft (with its confirmation).
@@ -105,15 +109,19 @@ function CreateUserForm({
         <form
           {...props}
           onSubmit={form.onSubmit(
-            ({ password, passwordConfirm: _, admin, super_admin, ...user }) =>
+            // Field by field: the form also holds the password
+            // confirmation, which Core does not take.
+            ({ username, password, groups, cidr_whitelist, enabled, admin }) =>
               mutate({
-                ...user,
+                username,
                 password: password || undefined,
-                // A draft's flags are sent by a super admin only: for
-                // anyone else the switches are hidden, so a restored
-                // flag could neither be seen nor turned off.
-                admin: superAdmin && admin,
-                super_admin: superAdmin && super_admin,
+                groups,
+                cidr_whitelist,
+                enabled,
+                // A draft's flag is sent by an admin only: for anyone
+                // else the switch is hidden, so a restored flag could
+                // neither be seen nor turned off.
+                admin: callerAdmin && admin,
               }),
           )}
         />
@@ -145,8 +153,12 @@ function CreateUserForm({
       <GroupMultiSelector
         {...form.getInputProps("groups")}
         label="Groups"
+        description={groupsRule ?? undefined}
         comboboxProps={{ withinPortal: false }}
         key={form.key("groups")}
+        // Only groups the client manages: Core refuses a new
+        // user outside them.
+        within={managedGroups(access, "user:create")}
       />
       <CidrWhitelistInput
         {...form.getInputProps("cidr_whitelist")}
@@ -154,27 +166,16 @@ function CreateUserForm({
         description="CIDR ranges or ips the user may access Cicada from. Empty allows all ips."
         key={form.key("cidr_whitelist")}
       />
-      {superAdmin && (
-        <>
-          <Group justify="space-between">
-            <Text>Admin</Text>
-            <EnableSwitch
-              {...form.getInputProps("admin", { type: "checkbox" })}
-              key={form.key("admin")}
-              aria-label="Admin"
-              toggleOnEnter
-            />
-          </Group>
-          <Group justify="space-between">
-            <Text>Super Admin</Text>
-            <EnableSwitch
-              {...form.getInputProps("super_admin", { type: "checkbox" })}
-              key={form.key("super_admin")}
-              aria-label="Super Admin"
-              toggleOnEnter
-            />
-          </Group>
-        </>
+      {callerAdmin && (
+        <Group justify="space-between">
+          <Text>Admin</Text>
+          <EnableSwitch
+            {...form.getInputProps("admin", { type: "checkbox" })}
+            key={form.key("admin")}
+            aria-label="Admin"
+            toggleOnEnter
+          />
+        </Group>
       )}
       <Button
         leftSection={<Plus size="1rem" />}

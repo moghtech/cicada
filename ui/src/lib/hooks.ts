@@ -35,9 +35,9 @@ export function cicada_client(jwt = MoghAuth.LOGIN_TOKENS.jwt()) {
   });
   return {
     ...client,
-    // A 403 elsewhere refuses the request (a member's admin read),
-    // but `/user`'s refuses the session (eg. outside the user's
-    // ip whitelist).
+    // A 403 elsewhere refuses the request (a read the member
+    // lacks the capability for), but `/user`'s refuses the session
+    // (eg. outside the user's ip whitelist).
     getUser: () => sendWithJwt(jwt, client.getUser, [401, 403]),
     read: <
       T extends Types.ReadRequest["type"],
@@ -509,7 +509,9 @@ export function useKeyInitialized(id: string | undefined) {
 }
 
 /** The folders containing `node`, walked up its parent chain:
- * the root's child first, the root itself left out. */
+ * the root's child first, the root itself left out. Each folder's
+ * metadata is enough (FindNodeMetadata): it decrypts nothing, and a
+ * client listing the files (`file:list`) reads it. */
 export async function fetchNodeAncestors(node: {
   filesystem: string;
   parent: number;
@@ -517,10 +519,9 @@ export async function fetchNodeAncestors(node: {
   const chain: { inode: number; name: string }[] = [];
   let parent = node.parent;
   while (parent > 1) {
-    const n = await cicada_client().read("FindNode", {
+    const n = await cicada_client().read("FindNodeMetadata", {
       filesystem: node.filesystem,
       inode: parent,
-      interpolated: false,
     });
     chain.unshift({ inode: n.inode, name: n.name });
     parent = n.parent;
@@ -530,12 +531,15 @@ export async function fetchNodeAncestors(node: {
 
 /** The node's ancestor folders ([fetchNodeAncestors]). Shared by
  * the breadcrumbs and the repo deep links (same query key, so the
- * walk runs once per node). Keyed under `FindNode`, the reads it is
- * made of: a rename or move invalidating those refreshes it too. */
-export function useNodeAncestors(node: Types.NodeEntity | undefined) {
+ * walk runs once per node). Keyed under `FindNodeMetadata`, the
+ * reads it is made of: a rename or move invalidating those
+ * refreshes it too. */
+export function useNodeAncestors(
+  node: { filesystem: string; inode: number; parent: number } | undefined,
+) {
   const jwt = useSendableJwt();
   return useQuery({
-    queryKey: ["FindNode", "ancestors", node?.filesystem, node?.inode],
+    queryKey: ["FindNodeMetadata", "ancestors", node?.filesystem, node?.inode],
     enabled: !!jwt && !!node,
     queryFn: () => fetchNodeAncestors(node!),
   });

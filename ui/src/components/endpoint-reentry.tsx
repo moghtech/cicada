@@ -7,10 +7,10 @@ import { ConfigSwitch } from "mogh_ui";
  * Credential group (see [endpointReentry]): while the draft
  * changes an endpoint of a provider holding a credential (or a
  * Cicada provider's credential id), it says the credential is
- * needed again, and offers a super admin to send the stored
+ * needed again, and offers an admin to send the stored
  * credential file path again. A provider on a workload identity
  * (`identity`) holds no credential: its token file path is what
- * goes again (a super admin's), else a credential replaces the
+ * goes again (an admin's), else a credential replaces the
  * identity. Nothing otherwise.
  */
 export default function EndpointReentryNotice({
@@ -18,7 +18,7 @@ export default function EndpointReentryNotice({
   credential,
   storedFiles,
   identity = false,
-  superAdmin,
+  admin,
   resend,
   onResend,
   resendDisabled,
@@ -34,8 +34,8 @@ export default function EndpointReentryNotice({
   /** Whether the provider authenticates with a workload identity
    * (a token file on the Core host, no credential). */
   identity?: boolean;
-  /** Only a super admin sends a credential file path. */
-  superAdmin: boolean;
+  /** Only an admin sends a credential file path. */
+  admin: boolean;
   resend: boolean;
   onResend: (resend: boolean) => void;
   /** The switch is off limits: an inline credential is being
@@ -63,7 +63,7 @@ export default function EndpointReentryNotice({
     : `: enter the ${credential} again below`;
   const onHost = storedFiles || identity;
   const files =
-    onHost && superAdmin
+    onHost && admin
       ? identity
         ? reentry.credentialIdChanged
           ? ""
@@ -71,8 +71,8 @@ export default function EndpointReentryNotice({
         : ", or send the credential file path again"
       : onHost
         ? identity
-          ? ". A workload identity token file on the Core host is a super admin's to point the provider at"
-          : ". The stored one is read from a file on the Core host, which only a super admin can point the provider at: enter it inline instead (it replaces the file)"
+          ? ". A workload identity token file on the Core host is an admin's to point the provider at"
+          : ". The stored one is read from a file on the Core host, which only an admin can point the provider at: enter it inline instead (it replaces the file)"
         : "";
   return (
     <Stack gap="md">
@@ -90,7 +90,7 @@ export default function EndpointReentryNotice({
           {note}
         </Text>
       )}
-      {onHost && superAdmin && !(identity && reentry.credentialIdChanged) && (
+      {onHost && admin && !(identity && reentry.credentialIdChanged) && (
         <ConfigSwitch
           label={
             identity

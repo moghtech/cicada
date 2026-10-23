@@ -24,13 +24,14 @@ use crate::{
   request_body(content = Search),
   responses(
     (status = 200, description = "List of search results", body = SearchResponse),
-    (status = 403, description = "Users only", body = mogh_error::Serror),
+    (status = 403, description = "Needs search:read (users only)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn search() {}
 
-/// Search resources. Users only (devices are refused).
+/// Search resources. Needs `search:read`, users only (devices are
+/// refused). Each category holds what its listing shows the client.
 /// Response: [SearchResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -52,15 +53,17 @@ pub struct Search {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SearchResponse {
-  /// Encryption keys whose name matches. Connection config is
-  /// redacted for non-admin users.
+  /// Encryption keys whose name matches, narrowed to those the
+  /// client lists. Connection config is redacted without
+  /// `encryption_key:read` on the key.
   pub encryption_keys: Vec<EncryptionKeyEntity>,
-  /// Providers whose name matches. Connection config is redacted
-  /// for non-admin users.
+  /// Providers whose name matches, narrowed to those the client
+  /// lists. Connection config is redacted without `provider:read`
+  /// on the provider.
   pub providers: Vec<ProviderRecord>,
   /// Secret environments whose path matches, narrowed to granted
-  /// environments. The read / write access flags are stamped per
-  /// client, as in ListEnvironments.
+  /// environments. The client's capabilities on each are filled
+  /// in, as in ListEnvironments.
   pub environments: Vec<EnvironmentRecord>,
   /// Secrets whose name matches, narrowed to granted environments
   /// (secrets of archived environments excluded).
@@ -74,16 +77,18 @@ pub struct SearchResponse {
   /// Nodes whose name matches, narrowed to granted filesystems
   /// (nodes of archived filesystems excluded).
   pub nodes: Vec<NodeListItem>,
-  /// Policies whose name matches. Admin users only, empty for
-  /// everyone else.
+  /// Policies whose name matches. Needs `policy:read`, empty
+  /// without it.
   pub policies: Vec<PolicyRecord>,
-  /// Devices whose name matches. Admin users only, empty for
-  /// everyone else.
+  /// Devices whose name matches, within the groups the client's
+  /// `device` capabilities reach (empty without one).
   pub devices: Vec<DeviceRecord>,
-  /// Onboarding keys whose name matches. Admin users only, empty
-  /// for everyone else.
+  /// Onboarding keys whose name matches, within the groups the
+  /// client's `onboarding_key` capabilities reach (empty without
+  /// one).
   pub onboarding_keys: Vec<OnboardingKeyRecord>,
-  /// Users whose username matches. Admin users only, empty for
-  /// everyone else.
+  /// Users whose username matches, within the groups the client's
+  /// `user:read` reaches (empty without it). Admins show to admins
+  /// alone.
   pub users: Vec<UserListItem>,
 }

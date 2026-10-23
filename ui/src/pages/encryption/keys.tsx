@@ -2,7 +2,8 @@ import { ListToolbar, useEntityList } from "@/components/entity-list";
 import { DataTable, fmtUpperCamelcase, SortableHeader, Page } from "mogh_ui";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import CreateEncryptionKey from "@/create/encryption-key";
-import { useSetTitle, useUser } from "@/lib/hooks";
+import { useSetTitle } from "@/lib/hooks";
+import { allows, holds, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
 import { ListColumn, timestampColumns } from "@/lib/list";
 import { Types } from "cicada_client";
@@ -28,7 +29,16 @@ export function EncryptionKeysTable({
 }: {
   provider?: Types.ProviderRecord;
 }) {
-  const isAdmin = useUser().data?.admin ?? false;
+  // The client's capabilities decide the actions (admins hold them
+  // all).
+  const access = useMyAccess();
+  // A key on a provider references it: creating one there takes
+  // `provider:attach` on it too. An archived provider takes no new
+  // keys (restore it first).
+  const canCreate =
+    holds(access, "encryption_key:create") &&
+    (!provider ||
+      (!provider.archived && allows(access, "provider:attach", provider.id)));
 
   const list = useEntityList({
     list: "ListEncryptionKeys",
@@ -52,6 +62,16 @@ export function EncryptionKeysTable({
     () => (
       <DataTable
         {...table}
+        selectOptions={{
+          ...table.selectOptions,
+          // The selection serves the batch archive: the keys the
+          // client may archive. The app key and a key holding the kms
+          // flag are an admin's (Core refuses a batch holding one,
+          // 403).
+          canSelectRow: (row) =>
+            allows(access, "encryption_key:delete", row.original.id) &&
+            (access.admin || (!row.original.app && !row.original.kms)),
+        }}
         columns={[
           {
             header: ({ column }) => (
@@ -113,8 +133,12 @@ export function EncryptionKeysTable({
             cell: ({ row }) =>
               row.original.initialized ? (
                 <Badge color="green.8">Ready</Badge>
-              ) : !isAdmin ? (
-                // Initializing is admin only.
+              ) : !allows(
+                  access,
+                  "encryption_key:initialize",
+                  row.original.id,
+                ) ? (
+                // Initializing takes `encryption_key:initialize`.
                 <Badge color="red">Uninitialized</Badge>
               ) : (
                 <InitializeEncryptionKey
@@ -141,19 +165,15 @@ export function EncryptionKeysTable({
         ]}
       />
     ),
-    [table, isAdmin, provider],
+    [table, access, provider],
   );
 
   return (
     <>
       <ListToolbar
         list={list}
-        // An archived provider takes no new keys (restore it first).
-        create={
-          isAdmin &&
-          !provider?.archived && <CreateEncryptionKey provider={provider} />
-        }
-        canDelete={isAdmin}
+        create={canCreate && <CreateEncryptionKey provider={provider} />}
+        canDelete={holds(access, "encryption_key:delete")}
       />
       {Table}
     </>

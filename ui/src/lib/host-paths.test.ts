@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  DISK_PATH_SUPER_ADMIN,
-  HOST_PATH_SUPER_ADMIN,
+  DISK_PATH_ADMIN,
+  HOST_PATH_ADMIN,
   diskPathError,
   hostFileOption,
   hostPathDescription,
@@ -22,7 +22,7 @@ describe("isLocalEndpoint", () => {
   });
 
   // Cleartext http is refused by the server for everyone, so it is
-  // not a super admin question.
+  // not an admin question.
   it.each(["https://github.com", "HTTPS://github.com", "http://git.test", ""])(
     "does not count %j",
     (endpoint) => {
@@ -32,11 +32,11 @@ describe("isLocalEndpoint", () => {
 });
 
 describe("localEndpointError", () => {
-  it("refuses a local endpoint from a plain admin", () => {
-    expect(localEndpointError("/srv/git", false)).toMatch(/super admin/);
+  it("refuses a local endpoint from anyone but an admin", () => {
+    expect(localEndpointError("/srv/git", false)).toMatch(/^Only an admin can/);
   });
 
-  it("lets a super admin use one", () => {
+  it("lets an admin use one", () => {
     expect(localEndpointError("/srv/git", true)).toBeNull();
   });
 
@@ -46,51 +46,51 @@ describe("localEndpointError", () => {
 });
 
 describe("diskPathError", () => {
-  it("refuses an absolute path from a plain admin", () => {
-    expect(diskPathError("/var/lib/cicada/disk.key", false)).toMatch(
-      /super admin/,
+  it("refuses an absolute path from anyone but an admin", () => {
+    expect(diskPathError("/var/lib/cicada/disk.key", false)).toBe(
+      DISK_PATH_ADMIN,
     );
   });
 
-  it("lets a plain admin name a file in the key directory, or none", () => {
+  it("lets anyone else name a file in the key directory, or none", () => {
     expect(diskPathError("prod.ec", false)).toBeNull();
     expect(diskPathError("team/prod.ec", false)).toBeNull();
     expect(diskPathError("", false)).toBeNull();
   });
 
-  it("lets a super admin use an absolute path", () => {
+  it("lets an admin use an absolute path", () => {
     expect(diskPathError("/var/lib/cicada/disk.key", true)).toBeNull();
   });
 });
 
 describe("hostPathDescription", () => {
-  it("explains the disabled input to a plain admin", () => {
+  it("explains the disabled input to anyone but an admin", () => {
     expect(hostPathDescription("A file.", false)).toBe(
-      `A file. ${HOST_PATH_SUPER_ADMIN}`,
+      `A file. ${HOST_PATH_ADMIN}`,
     );
   });
 
-  it("leaves a super admin's description alone", () => {
+  it("leaves an admin's description alone", () => {
     expect(hostPathDescription("A file.", true)).toBe("A file.");
   });
 
   it("takes its own reason", () => {
-    expect(
-      hostPathDescription("A key file.", false, DISK_PATH_SUPER_ADMIN),
-    ).toBe(`A key file. ${DISK_PATH_SUPER_ADMIN}`);
+    expect(hostPathDescription("A key file.", false, DISK_PATH_ADMIN)).toBe(
+      `A key file. ${DISK_PATH_ADMIN}`,
+    );
   });
 });
 
 describe("hostFileOption", () => {
-  it("disables the file source for a plain admin", () => {
+  it("disables the file source for anyone but an admin", () => {
     expect(hostFileOption("File on Core Host", false)).toEqual({
       value: "File",
-      label: "File on Core Host (super admin only)",
+      label: "File on Core Host (admin only)",
       disabled: true,
     });
   });
 
-  it("offers it to a super admin", () => {
+  it("offers it to an admin", () => {
     expect(hostFileOption("File on Core Host", true)).toEqual({
       value: "File",
       label: "File on Core Host",
@@ -103,7 +103,7 @@ describe("hostSourceOption", () => {
   it("gates the workload identity like a credential file", () => {
     expect(hostSourceOption("Identity", "Workload Identity", false)).toEqual({
       value: "Identity",
-      label: "Workload Identity (super admin only)",
+      label: "Workload Identity (admin only)",
       disabled: true,
     });
     expect(hostSourceOption("Identity", "Workload Identity", true)).toEqual({

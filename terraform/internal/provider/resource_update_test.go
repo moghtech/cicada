@@ -236,9 +236,10 @@ func filesystemValue() filesystemModel {
 	}
 }
 
-// TestFilesystemUpdateBody checks the rotation-triggering
-// `encryption_key` and the verification-triggering source fields only
-// travel when they change, and a dropped source goes as clear_source.
+// TestFilesystemUpdateBody checks a field only travels when it changes
+// (a rename alone takes `filesystem:rename`, the rotation-triggering
+// `encryption_key` and the verification-triggering source fields
+// more), and a dropped source goes as clear_source.
 func TestFilesystemUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateFilesystem": respond(client.Filesystem{
@@ -249,6 +250,8 @@ func TestFilesystemUpdateBody(t *testing.T) {
 	r := &filesystemResource{baseResource{client: c}}
 	renamed := filesystemValue()
 	renamed.Name = types.StringValue("app2")
+	configured := filesystemValue()
+	configured.Checkpointing, configured.Interpolation = types.StringValue("Disabled"), types.StringValue("Disabled")
 	rotated := filesystemValue()
 	rotated.EncryptionKey = types.StringValue("enckey_2")
 	branch := filesystemValue()
@@ -267,22 +270,23 @@ func TestFilesystemUpdateBody(t *testing.T) {
 		return m
 	}
 	cases := []updateCase[filesystemModel]{
-		{"rename", filesystemValue(), renamed, "checkpointing,id,interpolation,name"},
-		{"rotation", filesystemValue(), rotated, "checkpointing,encryption_key,id,interpolation,name"},
-		{"git ref", filesystemValue(), branch, "checkpointing,git_ref,id,interpolation,name"},
-		{"source dropped", filesystemValue(), released, "checkpointing,clear_source,id,interpolation,name"},
-		{"raw", raw, raw, "checkpointing,id,interpolation,name"},
-		{"rendered", rendered, rendered, "checkpointing,id,interpolation,name"},
-		{"environments", raw, rendered, "checkpointing,id,interpolation,name,source_environments"},
-		{"environments reordered", rendered, reordered, "checkpointing,id,interpolation,name,source_environments"},
-		{"environments cleared", rendered, raw, "checkpointing,id,interpolation,name,source_environments"},
+		{"rename", filesystemValue(), renamed, "id,name"},
+		{"settings", filesystemValue(), configured, "checkpointing,id,interpolation"},
+		{"rotation", filesystemValue(), rotated, "encryption_key,id"},
+		{"git ref", filesystemValue(), branch, "git_ref,id"},
+		{"source dropped", filesystemValue(), released, "clear_source,id"},
+		{"raw", raw, raw, "id"},
+		{"rendered", rendered, rendered, "id"},
+		{"environments", raw, rendered, "id,source_environments"},
+		{"environments reordered", rendered, reordered, "id,source_environments"},
+		{"environments cleared", rendered, raw, "id,source_environments"},
 		// A new provider carries a kept git_ref / list along, so Core
 		// refuses one the new kind does not take instead of dropping
 		// it.
-		{"provider moved", filesystemValue(), moved(filesystemValue()), "checkpointing,id,interpolation,name,provider"},
-		{"provider moved, raw", raw, moved(raw), "checkpointing,id,interpolation,name,provider"},
-		{"provider moved, git ref kept", branch, moved(branch), "checkpointing,git_ref,id,interpolation,name,provider"},
-		{"provider moved, environments kept", rendered, moved(rendered), "checkpointing,id,interpolation,name,provider,source_environments"},
+		{"provider moved", filesystemValue(), moved(filesystemValue()), "id,provider"},
+		{"provider moved, raw", raw, moved(raw), "id,provider"},
+		{"provider moved, git ref kept", branch, moved(branch), "git_ref,id,provider"},
+		{"provider moved, environments kept", rendered, moved(rendered), "id,provider,source_environments"},
 	}
 	for _, uc := range cases {
 		fake.reset()
@@ -526,13 +530,13 @@ func encryptionKeyValue(kind string) encryptionKeyModel {
 	}
 }
 
-// TestEncryptionKeyUpdateBody checks `path` only goes out for Disk
-// keys and only when it changes (a Disk key's path dropped from the
-// plan is not sent: Core keeps the stored one, as the plan does),
-// `provider` only for External ones, `app` / `kms` only when they
-// change (changing any of them needs a super admin), and `cipher` with
-// every update (Cicada only re-encrypts when it changes the key's
-// cipher, or to finish an unfinished re-encryption).
+// TestEncryptionKeyUpdateBody checks a field only goes out when it
+// changes (a rename alone takes `encryption_key:rename`): `path` only
+// for Disk keys (a Disk key's path dropped from the plan is not sent:
+// Core keeps the stored one, as the plan does), `provider` only for
+// External ones (a move takes the key's custody), `app` / `kms`
+// (changing either needs an admin), and `cipher` (a change re-encrypts
+// everything under the key).
 func TestEncryptionKeyUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateEncryptionKey": respond(client.EncryptionKey{Id: "enckey_1", Name: "main", Kind: "Database", Cipher: "XChaCha20Poly1305", CreatedAt: testTime, UpdatedAt: testTime}),
@@ -548,6 +552,8 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 	external := encryptionKeyValue("External")
 	external.ProviderId = types.StringValue("prov_1")
 	external.Path = types.StringValue("secret/cicada/key")
+	externalMoved := external
+	externalMoved.ProviderId = types.StringValue("prov_2")
 	externalProviderDropped := external
 	externalProviderDropped.ProviderId = types.StringNull()
 	databaseOnProvider := encryptionKeyValue("Database")
@@ -562,21 +568,28 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 	renamedKmsKey.Name = types.StringValue("renamed")
 	aesKey := encryptionKeyValue("Database")
 	aesKey.Cipher = types.StringValue("Aes256Gcm")
+	defaultKey := encryptionKeyValue("Database")
+	defaultKey.Default = types.BoolValue(true)
+	unconverted := encryptionKeyValue("Database")
+	unconverted.UnconvertedItems = types.Int64Value(2)
 	cases := []updateCase[encryptionKeyModel]{
-		{"database", encryptionKeyValue("Database"), encryptionKeyValue("Database"), "cipher,default,id,name"},
-		{"disk", disk, disk, "cipher,default,id,name"},
-		{"disk file moved", disk, diskMoved, "cipher,default,id,name,path"},
-		{"disk path removed (kept)", disk, diskPathRemoved, "cipher,default,id,name"},
-		{"external", external, external, "cipher,default,id,name,provider"},
+		{"database", encryptionKeyValue("Database"), encryptionKeyValue("Database"), "id"},
+		{"default set", encryptionKeyValue("Database"), defaultKey, "default,id"},
+		{"disk", disk, disk, "id"},
+		{"disk file moved", disk, diskMoved, "id,path"},
+		{"disk path removed (kept)", disk, diskPathRemoved, "id"},
+		{"external", external, external, "id"},
+		{"external provider moved", external, externalMoved, "id,provider"},
 		{"external provider dropped (refused)", external, externalProviderDropped, ""},
 		{"provider on a database key (refused)", encryptionKeyValue("Database"), databaseOnProvider, ""},
-		{"app key renamed", appKey, renamedAppKey, "cipher,default,id,name"},
-		{"app set", encryptionKeyValue("Database"), appKey, "app,cipher,default,id,name"},
-		{"app unset", appKey, encryptionKeyValue("Database"), "app,cipher,default,id,name"},
-		{"kms key renamed", kmsKey, renamedKmsKey, "cipher,default,id,name"},
-		{"kms set", encryptionKeyValue("Database"), kmsKey, "cipher,default,id,kms,name"},
-		{"kms unset", kmsKey, encryptionKeyValue("Database"), "cipher,default,id,kms,name"},
-		{"cipher changed", encryptionKeyValue("Database"), aesKey, "cipher,default,id,name"},
+		{"app key renamed", appKey, renamedAppKey, "id,name"},
+		{"app set", encryptionKeyValue("Database"), appKey, "app,id"},
+		{"app unset", appKey, encryptionKeyValue("Database"), "app,id"},
+		{"kms key renamed", kmsKey, renamedKmsKey, "id,name"},
+		{"kms set", encryptionKeyValue("Database"), kmsKey, "id,kms"},
+		{"kms unset", kmsKey, encryptionKeyValue("Database"), "id,kms"},
+		{"cipher changed", encryptionKeyValue("Database"), aesKey, "cipher,id"},
+		{"re-encryption unfinished", unconverted, encryptionKeyValue("Database"), "cipher,id"},
 	}
 	for _, uc := range cases {
 		fake.reset()
@@ -799,8 +812,8 @@ func TestEncryptionKeyUpdateConvertsCipher(t *testing.T) {
 	if !errorsContain(diags, "Re-encrypted 3 of 4") || !errorsContain(diags, "the next apply sends the cipher again") {
 		t.Errorf("failed re-encryption: %v", diags)
 	}
-	// A rename sends the key's own cipher too (a no-op for Cicada),
-	// and its failure says nothing about a re-encryption.
+	// A rename leaves the cipher out, and its failure says nothing
+	// about a re-encryption.
 	updateError = "upstream unavailable"
 	renamed := prior
 	renamed.Name = types.StringValue("renamed")
@@ -809,16 +822,16 @@ func TestEncryptionKeyUpdateConvertsCipher(t *testing.T) {
 	if !diags.HasError() || errorsContain(diags, "the next apply sends the cipher again") {
 		t.Errorf("failed rename: %v", diags)
 	}
-	if sent := fake.sent("/write/UpdateEncryptionKey"); sent["cipher"] != "XChaCha20Poly1305" {
-		t.Errorf("a rename sent cipher %v", sent["cipher"])
+	if cipher, sent := fake.sent("/write/UpdateEncryptionKey")["cipher"]; sent {
+		t.Errorf("a rename sent cipher %v", cipher)
 	}
 }
 
 // TestUnfinishedConversionPlansAnUpdate checks a key whose state counts
 // items a re-encryption left on another cipher plans an update (which
-// sends the key's cipher, as every update does: Cicada then finishes
-// the re-encryption) with a warning, planning unknown what any update
-// of the key does, while a key with nothing left plans no change.
+// sends the key's cipher even unchanged: Cicada then finishes the
+// re-encryption) with a warning, planning unknown what any update of
+// the key does, while a key with nothing left plans no change.
 func TestUnfinishedConversionPlansAnUpdate(t *testing.T) {
 	config := map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Database")}
 	prior := func(unconverted int64) encryptionKeyModel {
@@ -1026,32 +1039,54 @@ func TestEncryptionKeyCreateKeepsStateOnFailedRead(t *testing.T) {
 // cicada_policy / cicada_device / cicada_onboarding_key
 
 // TestPolicyUpdateBody checks the policy body carries every grant (the
-// API replaces the lists).
+// API replaces the lists), a subtree entry of `environments` as
+// written, and the state takes the derived `role_names` /
+// `effective_capabilities` from the answer.
 func TestPolicyUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
-		"/write/UpdatePolicy": respond(client.Policy{Id: "policy_1", Name: "readers", Enabled: true, Environments: []string{"env_2"}, CreatedAt: testTime, UpdatedAt: testTime}),
+		"/write/UpdatePolicy": respond(client.Policy{
+			Id: "policy_1", Name: "readers", Enabled: true, Roles: []string{"reader"}, RoleNames: []string{"reader"},
+			Capabilities: []string{"secret:purge"}, EffectiveCapabilities: []string{"secret:read", "secret:purge"},
+			Environments: []string{"env_2", "env_2/*"}, Filesystems: []string{"*"}, Providers: []string{"prov_1"},
+			ManagedGroups: []string{"*"}, CreatedAt: testTime, UpdatedAt: testTime,
+		}),
 	})
 	prior := policyModel{
 		Id: types.StringValue("policy_1"), Name: types.StringValue("readers"), Enabled: types.BoolValue(true),
-		Groups: mustSet(t), Filesystems: mustSet(t), AllFilesystems: types.BoolValue(false),
-		Environments: mustSet(t, "env_1"), AllEnvironments: types.BoolValue(false),
-		FilesystemWrite: types.BoolValue(false), SecretWrite: types.BoolValue(false),
-		EncryptionKeys: mustSet(t), AllEncryptionKeys: types.BoolValue(false),
+		Groups: mustSet(t), Roles: mustSet(t, "reader"), RoleNames: mustSet(t, "reader"), Capabilities: mustSet(t),
+		EffectiveCapabilities: mustSet(t, "secret:read", "file:read"),
+		Environments:          mustSet(t, "env_1"), Filesystems: mustSet(t, "*"), EncryptionKeys: mustSet(t),
+		Providers: mustSet(t), ManagedGroups: mustSet(t, "*"),
 		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
 	}
 	planned := prior
-	planned.Environments = mustSet(t, "env_2")
-	_, diags := runUpdate(t, &policyResource{baseResource{client: c}}, prior, planned)
+	planned.Environments = mustSet(t, "env_2", "env_2/*")
+	planned.Providers = mustSet(t, "prov_1")
+	planned.Capabilities = mustSet(t, "secret:purge")
+	planned.RoleNames = types.SetUnknown(types.StringType)
+	planned.EffectiveCapabilities = types.SetUnknown(types.StringType)
+	out, diags := runUpdate(t, &policyResource{baseResource{client: c}}, prior, planned)
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
 	body := fake.sent("/write/UpdatePolicy")
-	want := "all_encryption_keys,all_environments,all_filesystems,enabled,encryption_keys,environments,filesystem_write,filesystems,groups,id,name,secret_write"
+	want := "capabilities,enabled,encryption_keys,environments,filesystems,groups,id,managed_groups,name,providers,roles"
 	if keys := keysOf(body); keys != want {
 		t.Errorf("body keys %s, want %s", keys, want)
 	}
-	if envs, _ := body["environments"].([]any); len(envs) != 1 || envs[0] != "env_2" {
-		t.Errorf("environments: %v", body["environments"])
+	for name, want := range map[string][]any{
+		"environments": {"env_2", "env_2/*"}, "filesystems": {"*"}, "roles": {"reader"}, "capabilities": {"secret:purge"},
+		"encryption_keys": {}, "providers": {"prov_1"}, "managed_groups": {"*"}, "groups": {},
+	} {
+		if got, _ := body[name].([]any); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %v, want %v", name, body[name], want)
+		}
+	}
+	if !out.EffectiveCapabilities.Equal(mustSet(t, "secret:read", "secret:purge")) || !out.RoleNames.Equal(mustSet(t, "reader")) {
+		t.Errorf("derived state: effective_capabilities %v, role_names %v", out.EffectiveCapabilities, out.RoleNames)
+	}
+	if !out.Environments.Equal(mustSet(t, "env_2", "env_2/*")) {
+		t.Errorf("environments in state: %v", out.Environments)
 	}
 }
 

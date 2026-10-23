@@ -616,44 +616,78 @@ impl InsertBuilder {
   }
 }
 
-/// Whether a delete may purge (delete for real) what is already
-/// archived: permanent deletes take an admin, while the other
-/// clients a policy lets write (filesystems, files, secrets) archive
-/// and restore only. Decided on the rows the delete holds locked,
-/// so a row archived by another request in between is never purged
-/// by a client that may not purge.
+/// What a delete may do to a row it locks: archive an active one
+/// (the request's `:delete` capability) and purge, delete for real,
+/// an archived one (its `:purge`). Decided on the rows the delete
+/// holds locked, so a row archived by another request in between is
+/// never purged by a client that may not purge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Purge {
-  /// Archived rows are purged.
+pub struct Purge {
+  /// What the delete does to an active row.
+  pub archive: Allowance,
+  /// What the delete does to an archived row.
+  pub purge: Allowance,
+}
+
+/// Whether a delete acts on a row (see [Purge]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Allowance {
+  /// It does.
   Allowed,
-  /// An archived row refuses the delete (403): a single delete by
-  /// a client that may not purge.
+  /// The row refuses the delete (403): a single delete by a client
+  /// lacking the capability.
   Refused,
-  /// Archived rows are left as they are: a batch delete by a
-  /// client that may not purge, which drops them like the ids it
-  /// lacks permission for (the batch rule: only permission failures
-  /// are skipped).
+  /// The row is left as it is: a batch delete by a client lacking
+  /// the capability, which drops it like the ids it lacks permission
+  /// for (the batch rule: only permission failures are skipped).
   Skipped,
 }
 
 impl Purge {
+  /// Every row acted on: an admin's delete, and the fixtures'.
+  pub const ALLOWED: Purge = Purge {
+    archive: Allowance::Allowed,
+    purge: Allowance::Allowed,
+  };
+
+  /// Every row left: the mode of an id a batch has none for.
+  pub const SKIPPED: Purge = Purge {
+    archive: Allowance::Skipped,
+    purge: Allowance::Skipped,
+  };
+
+  /// Whether the delete leaves the rows it may not act on rather
+  /// than refusing them: a batch's.
+  pub fn skips(self) -> bool {
+    self.archive == Allowance::Skipped
+      || self.purge == Allowance::Skipped
+  }
+
   /// Whether the delete acts on a locked row (`archived` is its
-  /// state under the lock): an active row is always archived, an
-  /// archived one purged, skipped or refused (403, naming `what`)
-  /// as the mode says.
+  /// state under the lock): an active row is archived, an archived
+  /// one purged, each as its allowance says (refused naming `what`).
   pub fn acts_on(
     self,
     archived: bool,
     what: &str,
   ) -> mogh_error::Result<bool> {
-    match (archived, self) {
-      (false, _) | (true, Purge::Allowed) => Ok(true),
-      (true, Purge::Skipped) => Ok(false),
-      (true, Purge::Refused) => Err(
-        anyhow!(
-          "{what} is archived: permanently deleting it takes an admin"
-        )
-        .status_code(StatusCode::FORBIDDEN),
+    let (allowance, refusal) = if archived {
+      (
+        self.purge,
+        "is archived: permanently deleting it takes its purge capability",
+      )
+    } else {
+      (
+        self.archive,
+        "is active: archiving it takes its delete capability",
+      )
+    };
+    match allowance {
+      Allowance::Allowed => Ok(true),
+      Allowance::Skipped => Ok(false),
+      Allowance::Refused => Err(
+        anyhow!("{what} {refusal}")
+          .status_code(StatusCode::FORBIDDEN),
       ),
     }
   }
@@ -937,6 +971,32 @@ pub const MAX_SEARCH_TERMS: usize = 10;
 /// compared row costs: a 2 MB keyword cost ~140 ms of CPU per row.
 /// A name search never needs more than this.
 pub const MAX_SEARCH_TERM_CHARS: usize = 256;
+
+/// The most groups a listing's group filter takes (the `groups` of
+/// the principal and policy listings, the `names` of ListGroups):
+/// each is one array element compared per row.
+pub const MAX_FILTER_GROUPS: usize = 100;
+
+/// Refuses (400) a group filter past [MAX_FILTER_GROUPS] groups, or
+/// with one longer than [MAX_SEARCH_TERM_CHARS] characters, like
+/// [check_search_terms]. The error never repeats a group.
+pub fn check_group_filter(
+  groups: &[String],
+) -> mogh_error::Result<()> {
+  if groups.len() > MAX_FILTER_GROUPS {
+    return Err(
+      anyhow!(
+        "Too many groups to filter by: {}, at most {MAX_FILTER_GROUPS}",
+        groups.len()
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  for group in groups {
+    check_search_term("A group to filter by", group)?;
+  }
+  Ok(())
+}
 
 /// Refuses (400) search terms past the caps every query taking
 /// them relies on: more than [MAX_SEARCH_TERMS] terms, or one

@@ -124,8 +124,8 @@ function CreateProviderForm({
 }) {
   const inv = useInvalidate();
   // Credential files, a workload identity token file and a local
-  // path endpoint (all on the Core host) take a super admin.
-  const superAdmin = useUser().data?.super_admin ?? false;
+  // path endpoint (all on the Core host) take an admin.
+  const admin = useUser().data?.admin ?? false;
   const { mutate: createProvider, isPending } = useWrite("CreateProvider", {
     onSuccess: () => {
       notifications.show({ message: "Created provider.", color: "green" });
@@ -152,10 +152,10 @@ function CreateProviderForm({
         Object.values(Types.ProviderKind).includes(kind as Types.ProviderKind)
           ? null
           : "Invalid provider kind",
-      // Dispatched by kind: Git takes a super admin's local path,
+      // Dispatched by kind: Git takes an admin's local path,
       // Cicada an http(s) url only, the KMS kinds any url.
       endpoint: (endpoint, values) =>
-        endpointError(values.kind, endpoint, superAdmin),
+        endpointError(values.kind, endpoint, admin),
       // A restored draft may name a source the kind doesn't offer (a
       // public repository's None, a workload identity).
       credential_source: (credential_source, values) =>
@@ -173,7 +173,7 @@ function CreateProviderForm({
       ...kindValidators(),
     },
     // Shown as typed: the Cicada endpoint / key / credential checks,
-    // a local path endpoint (super admin only), the OVH KMS token
+    // a local path endpoint (admin only), the OVH KMS token
     // endpoint, the Vault settings and an out of range interval
     // otherwise only grey out the submit.
     validateInputOnChange: [
@@ -214,7 +214,7 @@ function CreateProviderForm({
   // A restored draft may still pick a host source (files, a workload
   // identity token file): its inputs stay hidden, and the form cannot
   // be submitted.
-  const fileBlocked = blockedHostSource(credentialSource, superAdmin);
+  const fileBlocked = blockedHostSource(credentialSource, admin);
   const servesSecrets = kindServes(kind, Secrets);
   const servesFilesystems = kindServes(kind, Filesystems);
 
@@ -343,7 +343,7 @@ function CreateProviderForm({
         fileOptionLabel={
           kind === OvhKms ? "Files on Core Host" : "File on Core Host"
         }
-        superAdmin={superAdmin}
+        admin={admin}
       />
       {credentialSource === "Database" && (
         <ResourceSelector
@@ -363,7 +363,7 @@ function CreateProviderForm({
             <IdentityFields
               form={form}
               identity={KindModule.identity}
-              superAdmin={superAdmin}
+              admin={admin}
             />
           )
         ) : credentialSource === "None" ? null : (

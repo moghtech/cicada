@@ -25,8 +25,9 @@ import { type ReactNode } from "react";
  * of a kind authenticating at a separate one (`authEndpoint`: the
  * input, `false` for a hidden one on a page whose kinds may take
  * one, left out when undefined), the auth mode of a kind with auth
- * modes and the credential id, both for admins only where the kind
- * has auth modes (the record is redacted for anyone else) and
+ * modes and the credential id, both with the full record only where
+ * the kind has auth modes (`provider:read`: the record is redacted
+ * for anyone else) and
  * neither while the draft leaves the provider on a workload
  * identity (`identity`: the token is exchanged at the remote, no
  * credential id goes with it), and a Vault provider's settings
@@ -41,7 +42,7 @@ export function providerConnectionFields<T>({
   auth,
   mode,
   identity = false,
-  isAdmin,
+  fullRecord,
   vault,
   locked,
 }: {
@@ -54,7 +55,8 @@ export function providerConnectionFields<T>({
   mode: AuthMode;
   /** The draft leaves the provider on a workload identity. */
   identity?: boolean;
-  isAdmin: boolean;
+  /** The viewer reads the unredacted record (`provider:read`). */
+  fullRecord: boolean;
   /** A Vault provider's settings: the draft's errors (see
    * [vaultSettingErrors]), and what a new namespace or KV mount moves
    * (the provider's mappings, or its keys). */
@@ -102,8 +104,8 @@ export function providerConnectionFields<T>({
             disabled,
           },
         }),
-    // Admins only: the record is redacted for anyone else. Neither
-    // applies on a workload identity.
+    // With the full record only: it is redacted for anyone else.
+    // Neither applies on a workload identity.
     auth_mode: {
       label: "Auth",
       description: describe(auth?.descriptions[mode]),
@@ -111,7 +113,7 @@ export function providerConnectionFields<T>({
         value,
         label: AUTH_MODE_LABELS[value],
       })),
-      hidden: !auth || !isAdmin || identity,
+      hidden: !auth || !fullRecord || identity,
       disabled,
     },
     credential_id: {
@@ -119,7 +121,7 @@ export function providerConnectionFields<T>({
       placeholder: credentialId?.placeholder,
       description: describe(credentialId?.description),
       type: "string",
-      hidden: !credentialId || (!!auth && !isAdmin) || identity,
+      hidden: !credentialId || (!!auth && !fullRecord) || identity,
       disabled,
     },
     ...(vault &&
@@ -150,9 +152,9 @@ export function providerConnectionFields<T>({
 
 /** The details row naming how a provider of a kind with auth modes
  * (Cicada) authenticates: with its workload identity, with an api
- * key (named), or with a signing key. For admins: the record is
- * redacted for anyone else, where every provider would read as
- * signing key. */
+ * key (named), or with a signing key. With the full record
+ * (`provider:read`): it is redacted for anyone else, where every
+ * provider would read as signing key. */
 export function ProviderAuthRow({
   credentialId,
   jwtPath,

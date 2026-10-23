@@ -144,7 +144,7 @@ pub struct ProviderRecord {
   /// Null when an inline credential is stored instead, or the
   /// provider authenticates with its workload identity.
   /// The credential file paths (this, `certificate_path`,
-  /// `certificate_key_path`) are set only by a super admin.
+  /// `certificate_key_path`) are set only by an admin.
   pub token_path: Option<String>,
   /// For OvhKms providers:
   /// Path to a PEM file on the Core host containing the mTLS
@@ -173,7 +173,7 @@ pub struct ProviderRecord {
   /// there names the workload user), Barbican providers present it
   /// to Keystone's federated login. The provider then holds no
   /// credential: null when one is stored or read from files. Only
-  /// a super admin sets it, like the credential file paths. Never
+  /// an admin sets it, like the credential file paths. Never
   /// set on OvhKms and Git providers.
   pub jwt_path: Option<String>,
   /// Secrets served through the provider: how long fetched values
@@ -211,14 +211,15 @@ pub struct ProviderRecord {
 }
 
 impl ProviderRecord {
-  /// Strip the connection config for non-admin readers, keeping
-  /// identity and status (id, name, kind, what it serves,
-  /// credential_set, bootstrap encryption key linkage, last_sync,
-  /// the cache and poll intervals): everything the UI needs to
-  /// resolve references and render selectors. `endpoint`
-  /// becomes an empty string (kept a plain String for a stable
-  /// wire shape). Full records are admin-only. New fields must be
-  /// classified here deliberately.
+  /// Strip the connection config for readers without
+  /// `provider:read` on the provider, keeping identity and status
+  /// (id, name, kind, what it serves, credential_set, bootstrap
+  /// encryption key linkage, last_sync, the cache and poll
+  /// intervals): everything the UI needs to resolve references and
+  /// render selectors. `endpoint` becomes an empty string (kept a
+  /// plain String for a stable wire shape). Full records need
+  /// `provider:read`. New fields must be classified here
+  /// deliberately.
   pub fn redact_config(&mut self) {
     self.endpoint = String::new();
     self.auth_endpoint = None;

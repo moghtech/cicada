@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -37,7 +38,6 @@ func loginProviderValue(ctx context.Context, t *testing.T, kind string) loginPro
 		AdditionalScopes:             stringSetValue(ctx, nil, &diags),
 		GroupsClaim:                  types.StringValue("groups"),
 		AllowedGroups:                stringSetValue(ctx, []string{"cicada"}, &diags),
-		AdminGroups:                  stringSetValue(ctx, nil, &diags),
 		TokenExchangeEnabled:         types.BoolValue(true),
 		TokenExchangeAudiences:       stringSetValue(ctx, []string{"cli"}, &diags),
 		TokenExchangeMaxTokenAgeSecs: types.Int64Value(300),
@@ -51,6 +51,9 @@ func loginProviderValue(ctx context.Context, t *testing.T, kind string) loginPro
 // TestLoginProviderBody checks the kind tagged request: OIDC carries
 // its parameters, the OAuth kinds only the shared ones (the API
 // would ignore the rest, and the plan-time validation refuses them).
+// The OIDC `admin_groups` always goes out empty (`[]`, never null,
+// which the auth api would refuse): Cicada assigns no admin from a
+// login.
 func TestLoginProviderBody(t *testing.T) {
 	ctx := context.Background()
 	var diags diag.Diagnostics
@@ -72,6 +75,9 @@ func TestLoginProviderBody(t *testing.T) {
 	if exchange["enabled"] != true || exchange["max_token_age_secs"] != int64(300) {
 		t.Fatalf("token exchange: %v", exchange)
 	}
+	if groups, ok := params["admin_groups"].([]string); !ok || groups == nil || len(groups) != 0 {
+		t.Fatalf("oidc admin_groups must be sent empty: %#v", params["admin_groups"])
+	}
 
 	github := loginProviderValue(ctx, t, "Github")
 	github.ProviderUrl = types.StringValue("")
@@ -80,7 +86,7 @@ func TestLoginProviderBody(t *testing.T) {
 	github.TokenExchangeEnabled = types.BoolValue(false)
 	body = providerBody(ctx, &github, "", &diags)
 	params = body["config"].(map[string]any)["params"].(map[string]any)
-	if _, has := params["provider"]; has {
+	if keys := keysOf(params); keys != "client_id,client_secret,enabled" {
 		t.Fatalf("github params must not carry OIDC fields: %v", params)
 	}
 	if params["client_secret"] != "" {
@@ -609,7 +615,7 @@ func TestLoginProviderSecretSentOnlyWhenChanged(t *testing.T) {
 		clear          bool
 	}{
 		{"rename", prior, with(prior, func(m *loginProviderModel) { m.Name = types.StringValue("Company SSO") }), "", false},
-		{"admin groups", prior, with(prior, func(m *loginProviderModel) { m.AdminGroups = mustSet(t, "admins") }), "", false},
+		{"allowed groups", prior, with(prior, func(m *loginProviderModel) { m.AllowedGroups = mustSet(t, "ops") }), "", false},
 		{"new secret", prior, with(prior, func(m *loginProviderModel) { m.ClientSecret = types.StringValue("rotated") }), "rotated", false},
 		{"new provider url", prior, with(prior, func(m *loginProviderModel) {
 			m.ProviderUrl = types.StringValue("https://login.example.com")
@@ -640,5 +646,140 @@ func TestLoginProviderSecretSentOnlyWhenChanged(t *testing.T) {
 	_, diags := runUpdate(t, r, prior, with(prior, func(m *loginProviderModel) { m.Name = types.StringValue("Company SSO") }))
 	if !errorsContain(diags, "cannot be decrypted right now") || !errorsContain(diags, "only sends `client_secret` when it changes") {
 		t.Errorf("undecryptable secret: %v", diags)
+	}
+}
+
+// sentAdminGroups is the `admin_groups` of the provider config the
+// last request to path sent, failing the test unless it is a list
+// (`[]`, not null).
+func sentAdminGroups(t *testing.T, fake *fakeCore, path string) []any {
+	t.Helper()
+	params := fake.sent(path)["config"].(map[string]any)["params"].(map[string]any)
+	groups, ok := params["admin_groups"].([]any)
+	if !ok {
+		t.Fatalf("%s: admin_groups %#v, want a list", path, params["admin_groups"])
+	}
+	return groups
+}
+
+// TestLoginProviderSendsNoAdminGroups checks a login provider never
+// goes out with admin groups: Cicada assigns no admin from a login and
+// refuses a provider setting them (400), so the resource has no
+// `admin_groups` and every `Oidc` create and update sends them empty.
+func TestLoginProviderSendsNoAdminGroups(t *testing.T) {
+	ctx := context.Background()
+	item := client.ExternalLoginProviderListItem{Provider: client.ExternalLoginProvider{Id: "aaaa", Slug: "sso"}}
+	// As Core lists the provider.
+	stored := []map[string]any{{
+		"id": "loginprov_1", "provider_id": "aaaa", "name": "SSO", "slug": "sso", "kind": "Oidc", "enabled": true,
+		"registration_disabled": false, "secret_set": false, "encryption_key": nil,
+		"redirect_uri":   "https://cicada/auth/external/sso/callback",
+		"token_exchange": map[string]any{"enabled": false, "audiences": []string{}, "max_token_age_secs": 0},
+		"config": map[string]any{"kind": "Oidc", "params": map[string]any{
+			"enabled": true, "client_id": "client", "client_secret": "", "provider": "https://sso.example.com",
+			"groups_claim": "groups", "allowed_groups": []string{"cicada"}, "admin_groups": []string{},
+		}},
+		"created_at": testTime, "updated_at": testTime,
+	}}
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/auth/manage/CreateExternalLoginProvider": respond(item),
+		"/auth/manage/UpdateExternalLoginProvider": respond(item),
+		"/read/ListLoginProviders":                 respond(stored),
+	})
+	r := &loginProviderResource{baseResource{client: c}}
+
+	planned := loginProviderValue(ctx, t, "Oidc")
+	planned.Id, planned.RecordId, planned.Slug = types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
+	planned.EncryptionKey, planned.RedirectUri = types.StringUnknown(), types.StringUnknown()
+	planned.CreatedAt, planned.UpdatedAt = types.StringUnknown(), types.StringUnknown()
+	created, ok, diags := runCreate(t, r, planned)
+	if diags.HasError() || !ok {
+		t.Fatalf("create: %v", diags)
+	}
+	if groups := sentAdminGroups(t, fake, "/auth/manage/CreateExternalLoginProvider"); len(groups) != 0 {
+		t.Errorf("create sent admin_groups %v", groups)
+	}
+
+	renamed := created
+	renamed.Name, renamed.UpdatedAt = types.StringValue("Company SSO"), types.StringUnknown()
+	fake.reset()
+	if _, diags := runUpdate(t, r, created, renamed); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if groups := sentAdminGroups(t, fake, "/auth/manage/UpdateExternalLoginProvider"); len(groups) != 0 {
+		t.Errorf("update sent admin_groups %v", groups)
+	}
+}
+
+// TestTrustedIssuerRulesAreNeverAdmin checks no rule goes out as an
+// admin: a workload user is never one (Cicada refuses a rule setting
+// it, 400), so the rules have no `admin` and every create and update
+// sends each rule's `admin` false, the update keeping the rule's id.
+func TestTrustedIssuerRulesAreNeverAdmin(t *testing.T) {
+	ctx := context.Background()
+	item := client.TrustedIssuerListItem{Issuer: client.TrustedIssuer{Id: "abc"}}
+	// As Core lists the issuer.
+	stored := []map[string]any{{
+		"id": "issuer_1", "issuer_id": "abc", "created_at": testTime, "updated_at": testTime,
+		"issuer": map[string]any{
+			"id": "abc", "name": "CI", "enabled": true, "issuer": "https://token.actions.githubusercontent.com",
+			"keys": map[string]any{"source": "Discovery", "params": map[string]any{}}, "audiences": []string{"cicada"},
+			"max_token_age_secs": 0,
+			"rules": []map[string]any{{
+				"id": "rule_deploy", "name": "deploy", "enabled": true, "groups": []string{"deployers"}, "admin": false,
+				"token_ttl_secs": 0, "claims": []map[string]any{{"claim": "repository", "pattern": "org/deploy"}},
+			}},
+		},
+	}}
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/auth/manage/CreateTrustedIssuer": respond(item),
+		"/auth/manage/UpdateTrustedIssuer": respond(item),
+		"/read/ListTrustedIssuers":         respond(stored),
+	})
+	r := &trustedIssuerResource{baseResource{client: c}}
+	sentRules := func(path string) []any {
+		t.Helper()
+		return fake.sent(path)["issuer"].(map[string]any)["rules"].([]any)
+	}
+
+	var diags diag.Diagnostics
+	var model trustedIssuerModel
+	record := issuerRecord(issuerRule("rule_review", "review"), issuerRule("rule_deploy", "deploy"))
+	model.fromApi(ctx, &record, &diags)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	planned := model
+	planned.Id, planned.RecordId = types.StringUnknown(), types.StringUnknown()
+	planned.CreatedAt, planned.UpdatedAt = types.StringUnknown(), types.StringUnknown()
+	planned.Rules = slices.Clone(model.Rules)
+	for i := range planned.Rules {
+		planned.Rules[i].Id = types.StringUnknown()
+	}
+	out, created, diags := runCreate(t, r, planned)
+	if diags.HasError() || !created {
+		t.Fatalf("create: %v", diags)
+	}
+	for _, rule := range sentRules("/auth/manage/CreateTrustedIssuer") {
+		if admin, ok := rule.(map[string]any)["admin"]; !ok || admin != false {
+			t.Errorf("create sent rule %v", rule)
+		}
+	}
+	// The stored rule reads back.
+	if len(out.Rules) != 1 || out.Rules[0].Id.ValueString() != "rule_deploy" || len(out.Rules[0].Groups.Elements()) != 1 {
+		t.Fatalf("state after the create: %+v", out.Rules)
+	}
+
+	renamed := out
+	renamed.Name, renamed.UpdatedAt = types.StringValue("CI 2"), types.StringUnknown()
+	renamed.Rules = slices.Clone(out.Rules)
+	renamed.Rules[0].Id = types.StringUnknown()
+	fake.reset()
+	if _, diags := runUpdate(t, r, out, renamed); diags.HasError() {
+		t.Fatal(diags)
+	}
+	rules := sentRules("/auth/manage/UpdateTrustedIssuer")
+	if len(rules) != 1 || rules[0].(map[string]any)["id"] != "rule_deploy" || rules[0].(map[string]any)["admin"] != false {
+		t.Errorf("update sent rules %v", rules)
 	}
 }

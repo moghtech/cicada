@@ -181,8 +181,7 @@ pub async fn git_token(
 /// through the API, fail the node insert, or be held under another
 /// name, so the source walks skip it.
 pub(crate) fn valid_node_name(name: &str) -> bool {
-  crate::names::validate_name("node", name).ok().as_deref()
-    == Some(name)
+  crate::names::validate_node_name(name).ok().as_deref() == Some(name)
 }
 
 /// Path-component rule shared by git repos and every kind's

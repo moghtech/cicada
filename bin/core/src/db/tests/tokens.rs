@@ -12,7 +12,6 @@ pub(super) async fn api_tokens_suite() {
     enabled: true,
     groups: None,
     admin: Some(false),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -174,7 +173,6 @@ pub(super) async fn token_auth_suite() {
     enabled: true,
     groups: None,
     admin: Some(false),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -317,7 +315,6 @@ pub(super) async fn token_auth_suite() {
     enabled: Some(false),
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -334,7 +331,6 @@ pub(super) async fn token_auth_suite() {
     enabled: Some(true),
     groups: None,
     admin: None,
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await
@@ -495,7 +491,6 @@ pub(super) async fn list_api_tokens_suite() {
     enabled: true,
     groups: None,
     admin: Some(false),
-    super_admin: None,
     cidr_whitelist: None,
   };
   let user = query::user::create_user(create_user("token-list-user"))
@@ -710,7 +705,6 @@ pub(super) async fn token_rate_limit_suite() {
     enabled: true,
     groups: None,
     admin: Some(false),
-    super_admin: None,
     cidr_whitelist: None,
   })
   .await

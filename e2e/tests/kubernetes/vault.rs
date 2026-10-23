@@ -71,8 +71,8 @@ fn fixtures(core: &Core) -> String {
   core
     .write_raw(
       "CreatePolicy",
-      json!({ "name": "vault", "enabled": true, "groups": ["vault"], "filesystems": [], "all_filesystems": false,
-              "environments": [prod["id"]], "all_environments": false, "filesystem_write": false, "secret_write": false }),
+      json!({ "name": "vault", "enabled": true, "groups": ["vault"], "filesystems": [], "roles": ["reader"],
+              "environments": [prod["id"]] }),
     )
     .unwrap();
   db_password

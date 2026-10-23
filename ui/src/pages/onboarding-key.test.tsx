@@ -7,6 +7,9 @@ import OnboardingKeyPage from "./onboarding-key";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  admin: true,
+  /** The client's grants (GetMyAccess), for a member. */
+  grants: [] as { capability: string; all: boolean; ids: string[] }[],
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -24,7 +27,7 @@ vi.mock("cicada_client", async (importOriginal) => {
     CicadaClient: () => ({
       read: mocks.read,
       write: mocks.write,
-      getUser: async () => ({ id: "admin", admin: true }),
+      getUser: async () => ({ id: "admin", admin: mocks.admin }),
     }),
   };
 });
@@ -54,6 +57,8 @@ function serve(keys: Types.OnboardingKeyRecord[]) {
         return { title: "Cicada" };
       case "GetOnboardingKey":
         return keys.find((key) => key.id === (params as { id: string }).id);
+      case "GetMyAccess":
+        return { admin: false, grants: mocks.grants };
       case "ListGroups":
         return [];
       case "ListTrustedIssuerRules":
@@ -65,6 +70,7 @@ function serve(keys: Types.OnboardingKeyRecord[]) {
             rule_id: "periphery",
             rule_name: "Periphery pods",
             rule_enabled: true,
+            bound: true,
             onboarding_key_id: "ok3",
             onboarding_key_name: "pods",
           },
@@ -75,6 +81,16 @@ function serve(keys: Types.OnboardingKeyRecord[]) {
             rule_id: "workers",
             rule_name: "Workers",
             rule_enabled: false,
+          },
+          {
+            issuer_id: "k8s",
+            issuer_name: "Kubernetes",
+            issuer_enabled: true,
+            rule_id: "builders",
+            rule_name: "Builders",
+            rule_enabled: true,
+            // Bound to a key out of the client's sight: no id, no name.
+            bound: true,
           },
           {
             issuer_id: "gh",
@@ -108,7 +124,11 @@ function addGroup(group: string) {
 }
 
 beforeAll(installDomShims);
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  mocks.admin = true;
+  mocks.grants = [];
+});
 
 describe("OnboardingKeyPage switching keys", () => {
   it("starts the next key from its own record", async () => {
@@ -230,5 +250,106 @@ describe("OnboardingKeyPage bound to a trusted issuer rule", () => {
     expect(
       screen.getByRole("option", { name: "Periphery pods (periphery)" }),
     ).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("marks a rule bound to a key out of sight as taken", async () => {
+    serve([bound]);
+    renderApp(<OnboardingKeyPage />, {
+      path: "/onboarding-keys/:onboardingKey",
+      at: "/onboarding-keys/ok3",
+    });
+    await screen.findAllByLabelText("Rule");
+    fireEvent.click(selectInput("Rule"));
+    expect(
+      await screen.findByRole("option", {
+        name: "Builders (builders) · bound",
+      }),
+    ).toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+describe("OnboardingKeyPage capabilities", () => {
+  /** A member managing the onboarding keys of `ops`. */
+  function asOpsManager() {
+    mocks.admin = false;
+    mocks.grants = ["onboarding_key:read", "onboarding_key:update"].map(
+      (capability) => ({
+        capability,
+        all: false,
+        ids: ["ops", "dev"],
+        all_kinds: [],
+      }),
+    );
+  }
+  const renderPage = () =>
+    renderApp(<OnboardingKeyPage />, {
+      path: "/onboarding-keys/:onboardingKey",
+      at: "/onboarding-keys/ok1",
+    });
+
+  it("edits a key within the managed groups, picking among them", async () => {
+    asOpsManager();
+    serve([onboardingKey({ groups: ["ops"] })]);
+    renderPage();
+    const groups = await screen.findByPlaceholderText("Select groups");
+    expect(await screen.findByTitle("Rename")).toBeInTheDocument();
+    fireEvent.click(groups);
+    expect(
+      (await screen.findAllByRole("option")).map((o) => o.textContent),
+    ).toEqual(["dev", "ops"]);
+    fireEvent.click(screen.getByRole("option", { name: "dev" }));
+    const save = screen.getByRole("button", { name: "Save groups" });
+    await waitFor(() => expect(save).toBeEnabled());
+    // Deleting takes onboarding_key:delete.
+    expect(document.querySelector("[class*='lucide-trash']")).toBeNull();
+  });
+
+  /** Core reaches a key of no group with onboarding_key:update on
+   * every group alone: the save keeps a group. */
+  it("keeps a group on a key it saves", async () => {
+    asOpsManager();
+    serve([onboardingKey({ groups: ["ops"] })]);
+    renderPage();
+    const groups = await screen.findByPlaceholderText("Select groups");
+    await screen.findByTitle("Rename");
+    fireEvent.click(groups);
+    // Picked again, it goes.
+    fireEvent.click(await screen.findByRole("option", { name: "ops" }));
+    expect(
+      await screen.findByText(
+        "Pick at least one group. Only onboarding_key:update on every group reaches an onboarding key of no group.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
+  });
+
+  /** A key of no group takes the capability on every group: managing
+   * some groups does not reach it. */
+  it("is view only on a key of no group", async () => {
+    asOpsManager();
+    serve([onboardingKey({ groups: [] })]);
+    renderPage();
+    await screen.findByPlaceholderText("Select groups");
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
+  });
+
+  it("is view only on a key with a group outside them", async () => {
+    asOpsManager();
+    serve([onboardingKey({ groups: ["ops", "prod"] })]);
+    renderPage();
+    await screen.findAllByText("prod");
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
+    expect(screen.getByRole("switch")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Save public key" }),
+    ).toBeDisabled();
   });
 });

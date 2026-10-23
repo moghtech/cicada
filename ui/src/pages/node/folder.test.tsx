@@ -28,6 +28,10 @@ const mocks = vi.hoisted(() => ({
   filesystem: undefined as unknown,
   /** What ListNodes answers. */
   children: [] as unknown[],
+  /** What GetCoreInfo answers. */
+  coreInfo: { title: "Cicada" } as object,
+  /** The grants GetMyAccess answers a member with. */
+  grants: [] as unknown[],
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -61,12 +65,12 @@ vi.mock("@/create/node", () => ({
   default: ({ kind }: { kind: string }) => <button>Create {kind}</button>,
 }));
 
-/** A filesystem sourced from a provider, without a key yet, which
- * the client may write. */
+/** A filesystem sourced from a provider, without a key yet, on
+ * which the client holds every capability (as an admin does). */
 const FILESYSTEM = {
   id: "fs1",
   name: "configs",
-  write: true,
+  capabilities: Object.values(Types.Capability),
   provider: "fp1",
   repo: "acme/configs",
   checkpointing: Types.CheckpointingMode.Inherit,
@@ -84,13 +88,18 @@ beforeEach(() => {
   mocks.read.mockImplementation(async (type) => {
     switch (type) {
       case "GetCoreInfo":
-        return { title: "Cicada" };
+        return mocks.coreInfo;
+      case "GetMyAccess":
+        return { admin: mocks.admin, grants: mocks.grants };
       case "GetProvider":
         return { id: "fp1", name: "github", kind: "Git" };
       case "GetFilesystem":
         return mocks.filesystem;
       case "ListNodes":
         return mocks.children;
+      // The move menu's locations: the children's folder.
+      case "FindNodeMetadata":
+        return FOLDER;
       default:
         if (type.startsWith("List")) return [];
         throw new Error(`unexpected read ${type}`);
@@ -102,19 +111,30 @@ afterEach(() => {
   mocks.admin = false;
   mocks.filesystem = undefined;
   mocks.children = [];
+  mocks.coreInfo = { title: "Cicada" };
+  mocks.grants = [];
   localStorage.clear();
 });
 
-/** Waits for the signed in user to be in. */
-async function userLoaded() {
-  await waitFor(() => expect(mocks.getUser).toHaveBeenCalled());
+/** Lets the page's reads answer. */
+async function settled() {
   await act(async () => {});
 }
 
+/** The file capabilities alone: a writer's that purges. */
+const FILE_CAPABILITIES = Object.values(Types.Capability).filter((capability) =>
+  capability.startsWith("file:"),
+);
+
 describe("FolderPage filesystem config", () => {
-  it("leaves the source, the key, a sync and a rename to admins", async () => {
-    renderApp(<FolderPage filesystem={FILESYSTEM} node={undefined} />);
-    await userLoaded();
+  it("leaves the source, the key, a sync and a rename to the filesystem capabilities", async () => {
+    renderApp(
+      <FolderPage
+        filesystem={{ ...FILESYSTEM, capabilities: FILE_CAPABILITIES }}
+        node={undefined}
+      />,
+    );
+    await settled();
     expect(
       await screen.findByRole("button", { name: "EncryptionKey" }),
     ).toBeDisabled();
@@ -125,10 +145,93 @@ describe("FolderPage filesystem config", () => {
     expect(screen.queryByTitle("Rename")).toBeNull();
   });
 
-  it("offers them to an admin", async () => {
-    mocks.admin = true;
+  it("offers the key with filesystem:update, not the rename", async () => {
+    renderApp(
+      <FolderPage
+        filesystem={{
+          ...FILESYSTEM,
+          capabilities: [
+            ...FILE_CAPABILITIES,
+            Types.Capability.FilesystemUpdate,
+          ],
+        }}
+        node={undefined}
+      />,
+    );
+    await settled();
+    expect(
+      await screen.findByRole("button", { name: "EncryptionKey" }),
+    ).toBeEnabled();
+    // The name is filesystem:rename's.
+    expect(screen.queryByTitle("Rename")).toBeNull();
+    // The source is filesystem:source's.
+    expect(screen.getByRole("button", { name: "Provider" })).toBeDisabled();
+    expect(screen.getByDisplayValue("acme/configs")).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Sync" })).toBeNull();
+  });
+
+  it("renames with filesystem:rename alone, sending the name alone", async () => {
+    mocks.write.mockImplementation(async (_type, params) => ({
+      ...FILESYSTEM,
+      ...(params as object),
+    }));
+    renderApp(
+      <FolderPage
+        filesystem={{
+          ...FILESYSTEM,
+          capabilities: [
+            ...FILE_CAPABILITIES,
+            Types.Capability.FilesystemRename,
+          ],
+        }}
+        node={undefined}
+      />,
+    );
+    await settled();
+    // The key and the defaults are filesystem:update's.
+    expect(
+      await screen.findByRole("button", { name: "EncryptionKey" }),
+    ).toBeDisabled();
+    fireEvent.click(screen.getByTitle("Rename"));
+    const input = screen.getByPlaceholderText("Enter name");
+    fireEvent.change(input, { target: { value: "settings" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateFilesystem", {
+        id: "fs1",
+        name: "settings",
+      }),
+    );
+  });
+
+  it("offers the source and the sync with filesystem:source", async () => {
+    renderApp(
+      <FolderPage
+        filesystem={{
+          ...FILESYSTEM,
+          capabilities: [
+            ...FILE_CAPABILITIES,
+            Types.Capability.FilesystemSource,
+          ],
+        }}
+        node={undefined}
+      />,
+    );
+    await settled();
+    expect(
+      await screen.findByRole("button", { name: "Provider" }),
+    ).toBeEnabled();
+    expect(screen.getByDisplayValue("acme/configs")).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Sync" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "EncryptionKey" }),
+    ).toBeDisabled();
+    expect(screen.queryByTitle("Rename")).toBeNull();
+  });
+
+  it("offers them all to an admin (every capability)", async () => {
     renderApp(<FolderPage filesystem={FILESYSTEM} node={undefined} />);
-    await userLoaded();
+    await settled();
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "EncryptionKey" }),
@@ -147,6 +250,7 @@ const LOCAL = {
   repo: undefined,
 } as unknown as Types.FilesystemRecord;
 
+/** The folder's metadata (FindNodeMetadata), as the page gets it. */
 const FOLDER = {
   id: "node-conf",
   filesystem: "fs1",
@@ -157,9 +261,10 @@ const FOLDER = {
   perm: 0o755,
   checkpointing: Types.CheckpointingMode.Inherit,
   interpolation: Types.InterpolationMode.Inherit,
+  size: 0,
   created_at: "2026-09-23T10:00:00Z",
   updated_at: "2026-09-23T10:00:00Z",
-} as unknown as Types.NodeEntity;
+} as Types.NodeListItem;
 
 describe("FolderPage folder config", () => {
   it("saves the folder permission as an octal number", async () => {
@@ -212,7 +317,7 @@ describe("FolderPage folder config", () => {
 
   it("shows the permission read only on a sourced filesystem", async () => {
     renderApp(<FolderPage filesystem={FILESYSTEM} node={FOLDER} />);
-    await userLoaded();
+    await settled();
     expect(
       await screen.findByText(
         "The folder permission, set by the filesystem's source.",
@@ -251,13 +356,13 @@ const CHILDREN = [
   },
 ];
 
-describe("FolderPage write access", () => {
+describe("FolderPage capabilities", () => {
   /** Renders the folder on `filesystem`, once its children list. */
   async function renderFolder(filesystem: Types.FilesystemRecord) {
     mocks.filesystem = filesystem;
     mocks.children = CHILDREN;
     renderApp(<FolderPage filesystem={filesystem} node={FOLDER} />);
-    await userLoaded();
+    await settled();
     return (await screen.findByText("sub")).closest("tr")!;
   }
 
@@ -265,8 +370,8 @@ describe("FolderPage write access", () => {
   const linkDraggable = (row: HTMLElement) =>
     !!within(row).getByText("sub").closest("[draggable='true']");
 
-  it("offers the node tree writes on a writable filesystem", async () => {
-    const row = await renderFolder({ ...LOCAL, write: true });
+  it("offers the node tree writes with every file capability", async () => {
+    const row = await renderFolder(LOCAL);
     expect(screen.getByRole("button", { name: "Create File" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Create Folder" })).toBeVisible();
     expect(screen.getByTitle("Rename")).toBeInTheDocument();
@@ -279,8 +384,11 @@ describe("FolderPage write access", () => {
     expect(await screen.findByText("Move")).toBeInTheDocument();
   });
 
-  it("is view only without write access", async () => {
-    const row = await renderFolder({ ...LOCAL, write: false });
+  it("is view only to a reader", async () => {
+    const row = await renderFolder({
+      ...LOCAL,
+      capabilities: [Types.Capability.FileList, Types.Capability.FileRead],
+    });
     expect(screen.queryByRole("button", { name: "Create File" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Create Folder" })).toBeNull();
     expect(screen.queryByTitle("Rename")).toBeNull();
@@ -298,6 +406,215 @@ describe("FolderPage write access", () => {
     expect(screen.queryByText("Move")).toBeNull();
   });
 
+  /** Each node tree write takes its own capability: `file:create`
+   * creates and copies, nothing else. */
+  it("offers each node tree write its capability allows", async () => {
+    const row = await renderFolder({
+      ...LOCAL,
+      capabilities: [
+        Types.Capability.FileList,
+        Types.Capability.FileRead,
+        Types.Capability.FileCreate,
+      ],
+    });
+    expect(screen.getByRole("button", { name: "Create File" })).toBeVisible();
+    // No rename, move or delete, nor the permission (`file:update`).
+    expect(screen.queryByTitle("Rename")).toBeNull();
+    expect(document.querySelector("[class*='lucide-trash']")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Permission" })).toBeNull();
+    expect(row).not.toHaveAttribute("draggable");
+    // The menu offers the copy alone.
+    fireEvent.contextMenu(row);
+    expect(await screen.findByRole("menuitem", { name: "Copy" })).toBeEnabled();
+    await waitFor(() =>
+      expect(screen.getByRole("menuitem", { name: "Move" })).toBeDisabled(),
+    );
+    expect(screen.getByRole("menuitem", { name: "Rename" })).toBeDisabled();
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeDisabled();
+  });
+
+  it("offers neither the renames nor the moves with file:update", async () => {
+    const row = await renderFolder({
+      ...LOCAL,
+      capabilities: [
+        Types.Capability.FileList,
+        Types.Capability.FileRead,
+        Types.Capability.FileUpdate,
+      ],
+    });
+    expect(screen.getByRole("textbox", { name: "Permission" })).toBeEnabled();
+    expect(screen.queryByTitle("Rename")).toBeNull();
+    expect(row).not.toHaveAttribute("draggable");
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetFilesystem", { id: "fs1" }),
+    );
+    expect(linkDraggable(row)).toBe(false);
+    // No node tree write: no menu.
+    fireEvent.contextMenu(row);
+    expect(screen.queryByText("Move")).toBeNull();
+    expect(screen.queryByText("Rename")).toBeNull();
+  });
+
+  /** A move lands the node at a new path: it takes `file:read` on it
+   * and `file:create` where it lands, besides `file:move`. */
+  it("offers moves by drag and drop with file:move, file:read and file:create, not the renames", async () => {
+    mocks.write.mockResolvedValue({});
+    const row = await renderFolder({
+      ...LOCAL,
+      capabilities: [
+        Types.Capability.FileList,
+        Types.Capability.FileRead,
+        Types.Capability.FileMove,
+        Types.Capability.FileCreate,
+      ],
+    });
+    expect(row).toHaveAttribute("draggable", "true");
+    await waitFor(() => expect(linkDraggable(row)).toBe(true));
+    // A name is file:rename's.
+    expect(screen.queryByTitle("Rename")).toBeNull();
+
+    // app.env dropped onto sub moves within the filesystem: no
+    // destination filesystem.
+    fireEvent.drop(row, { dataTransfer: { getData: () => "node-app" } });
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("MoveNode", {
+        id: "node-app",
+        parent: 7,
+      }),
+    );
+  });
+
+  it("offers no move with file:move alone, saying what a move takes", async () => {
+    const row = await renderFolder({
+      ...LOCAL,
+      capabilities: [Types.Capability.FileList, Types.Capability.FileMove],
+    });
+    expect(row).not.toHaveAttribute("draggable");
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetFilesystem", { id: "fs1" }),
+    );
+    expect(linkDraggable(row)).toBe(false);
+    // The menu opens (a node tree write is held), its move disabled.
+    fireEvent.contextMenu(row);
+    await waitFor(() =>
+      expect(screen.getByRole("menuitem", { name: "Move" })).toBeDisabled(),
+    );
+    expect(
+      screen.getByText(/^A rename or a move takes file:read on the node/),
+    ).toBeInTheDocument();
+  });
+
+  it("offers the move menu with file:move, file:read and file:create, not its rename", async () => {
+    mocks.write.mockResolvedValue({});
+    await renderFolder({
+      ...LOCAL,
+      capabilities: [
+        Types.Capability.FileList,
+        Types.Capability.FileRead,
+        Types.Capability.FileMove,
+        Types.Capability.FileCreate,
+      ],
+    });
+    fireEvent.contextMenu(screen.getByText("app.env").closest("tr")!);
+    await waitFor(() =>
+      expect(screen.getByRole("menuitem", { name: "Move" })).toBeEnabled(),
+    );
+    expect(screen.getByRole("menuitem", { name: "Rename" })).toBeDisabled();
+
+    // Up from conf to the filesystem's root, within the filesystem.
+    fireEvent.click(screen.getByRole("menuitem", { name: "Move" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "configs" }));
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("MoveNode", {
+        id: "node-app",
+        parent: 1,
+      }),
+    );
+  });
+
+  /** A rename lands the node at a new path too: `file:read` on it
+   * and `file:create` covering the new path, besides `file:rename`. */
+  it("offers the renames with file:rename, file:read and file:create, not the moves", async () => {
+    mocks.write.mockResolvedValue({});
+    const row = await renderFolder({
+      ...LOCAL,
+      capabilities: [
+        Types.Capability.FileList,
+        Types.Capability.FileRead,
+        Types.Capability.FileRename,
+        Types.Capability.FileCreate,
+      ],
+    });
+    expect(screen.getByTitle("Rename")).toBeInTheDocument();
+    expect(row).not.toHaveAttribute("draggable");
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetFilesystem", { id: "fs1" }),
+    );
+    expect(linkDraggable(row)).toBe(false);
+
+    fireEvent.contextMenu(row);
+    await waitFor(() =>
+      expect(screen.getByRole("menuitem", { name: "Rename" })).toBeEnabled(),
+    );
+    expect(screen.getByRole("menuitem", { name: "Move" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    const input = await screen.findByPlaceholderText("Enter name");
+    fireEvent.change(input, { target: { value: "nested" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateNode", {
+        id: "node-sub",
+        name: "nested",
+      }),
+    );
+  });
+
+  it("offers no rename with file:rename alone, saying what a rename takes", async () => {
+    const row = await renderFolder({
+      ...LOCAL,
+      capabilities: [Types.Capability.FileList, Types.Capability.FileRename],
+    });
+    // The folder's own rename, held by file:rename alone.
+    expect(screen.queryByTitle("Rename")).toBeNull();
+    expect(
+      screen.getByText(/^A rename or a move takes file:read on the node/),
+    ).toBeInTheDocument();
+    fireEvent.contextMenu(row);
+    await waitFor(() =>
+      expect(screen.getByRole("menuitem", { name: "Rename" })).toBeDisabled(),
+    );
+  });
+
+  /** The root page deletes the filesystem itself: that takes
+   * `filesystem:delete`, not a file capability. */
+  it.each([
+    ["file capabilities alone", false],
+    ["filesystem:delete", true],
+  ])("offers the filesystem's delete with %s", async (_, offered) => {
+    const files = Object.values(Types.Capability).filter((capability) =>
+      capability.startsWith("file:"),
+    );
+    mocks.filesystem = {
+      ...LOCAL,
+      capabilities: offered
+        ? [...files, Types.Capability.FilesystemDelete]
+        : files,
+    };
+    renderApp(
+      <FolderPage
+        filesystem={mocks.filesystem as Types.FilesystemRecord}
+        node={undefined}
+      />,
+    );
+    await settled();
+    expect(
+      await screen.findByRole("button", { name: "Create File" }),
+    ).toBeVisible();
+    expect(!!screen.queryByRole("button", { name: "Delete Filesystem" })).toBe(
+      offered,
+    );
+  });
+
   it("keeps drag and drop off on a sourced filesystem", async () => {
     const row = await renderFolder(FILESYSTEM);
     expect(row).not.toHaveAttribute("draggable");
@@ -307,5 +624,171 @@ describe("FolderPage write access", () => {
     expect(linkDraggable(row)).toBe(false);
     fireEvent.contextMenu(row);
     expect(screen.queryByText("Move")).toBeNull();
+  });
+});
+
+/**
+ * A path entry's holder: the filesystem record marks nothing (its
+ * whole-filesystem grants), the client's grants hold the file
+ * capabilities on a path inside it, and the page decides each node by
+ * its path.
+ */
+describe("FolderPage path entries", () => {
+  const FILE_WRITES = [
+    "file:read",
+    "file:create",
+    "file:rename",
+    "file:move",
+    "file:delete",
+  ];
+  /** The file capabilities held on `paths` alone. */
+  const onPaths = (...paths: string[]) =>
+    FILE_WRITES.map((capability) => ({
+      capability,
+      all: false,
+      ids: [],
+      subtrees: [],
+      paths,
+      all_kinds: [],
+    }));
+  /** The filesystem as Core marks it for a path entry's holder. */
+  const UNMARKED = {
+    ...LOCAL,
+    capabilities: ["filesystem:list"],
+  } as unknown as Types.FilesystemRecord;
+
+  /** Renders the folder conf, its children listed, the client
+   * holding `grants`. */
+  async function renderConf(grants: unknown[]) {
+    mocks.grants = grants;
+    mocks.write.mockResolvedValue({});
+    mocks.filesystem = UNMARKED;
+    mocks.children = CHILDREN;
+    renderApp(<FolderPage filesystem={UNMARKED} node={FOLDER} />);
+    await settled();
+    return (await screen.findByText("sub")).closest("tr")!;
+  }
+
+  const menuitem = (name: string) => screen.getByRole("menuitem", { name });
+
+  it("offers the writes below a folder entry, not on the folder itself", async () => {
+    const row = await renderConf(onPaths("fs1/conf/*"));
+    // Creates in conf: everything below it is covered.
+    expect(
+      await screen.findByRole("button", { name: "Create File" }),
+    ).toBeVisible();
+    // Not conf itself: no rename or delete of the folder.
+    expect(screen.queryByTitle("Rename")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete Folder" })).toBeNull();
+    // Its children take every write, moves by drag and drop included.
+    await waitFor(() => expect(row).toHaveAttribute("draggable", "true"));
+    fireEvent.contextMenu(row);
+    await waitFor(() => expect(menuitem("Copy")).toBeEnabled());
+    expect(menuitem("Rename")).toBeEnabled();
+    expect(menuitem("Move")).toBeEnabled();
+    expect(menuitem("Delete")).toBeEnabled();
+    // A move's destination takes file:create covering it: the root
+    // is outside the entry.
+    fireEvent.click(menuitem("Move"));
+    const root = await screen.findByRole("menuitem", { name: /^configs/ });
+    expect(root).toBeDisabled();
+    expect(root).toHaveTextContent("no file:create");
+  });
+
+  it("lists the way down to an entry without offering writes above it", async () => {
+    const row = await renderConf(onPaths("fs1/conf/sub/*"));
+    expect(screen.queryByRole("button", { name: "Create File" })).toBeNull();
+    expect(screen.queryByTitle("Rename")).toBeNull();
+    // sub itself is not covered: it cannot be dragged, copied or
+    // renamed, while a drop into it (file:create below it) is taken.
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetFilesystem", { id: "fs1" }),
+    );
+    expect(row).not.toHaveAttribute("draggable");
+    fireEvent.contextMenu(row);
+    await waitFor(() => expect(menuitem("Copy")).toBeDisabled());
+    expect(menuitem("Rename")).toBeDisabled();
+    expect(menuitem("Delete")).toBeDisabled();
+    fireEvent.drop(row, { dataTransfer: { getData: () => "node-app" } });
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("MoveNode", {
+        id: "node-app",
+        parent: 7,
+      }),
+    );
+  });
+
+  it("offers a file its own entry covers, not its siblings", async () => {
+    await renderConf([
+      ...onPaths("fs1/conf/app.env"),
+      // The create covering where a copy or a rename lands.
+      {
+        capability: "file:create",
+        all: false,
+        ids: [],
+        subtrees: [],
+        paths: ["fs1/conf/*"],
+        all_kinds: [],
+      },
+    ]);
+    fireEvent.contextMenu(screen.getByText("app.env").closest("tr")!);
+    await waitFor(() => expect(menuitem("Rename")).toBeEnabled());
+    expect(menuitem("Copy")).toBeEnabled();
+    expect(menuitem("Delete")).toBeEnabled();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    fireEvent.contextMenu(screen.getByText("sub").closest("tr")!);
+    await waitFor(() => expect(menuitem("Rename")).toBeDisabled());
+    expect(menuitem("Delete")).toBeDisabled();
+  });
+});
+
+describe("FolderPage filesystem rename naming rule", () => {
+  const { FilesystemRename, FileRead } = Types.Capability;
+  /** A member renaming the filesystem, holding `more` on it too. */
+  function renderRenamer(more: Types.Capability[]) {
+    const capabilities = [FilesystemRename, ...more];
+    mocks.grants = capabilities.map((capability) => ({
+      capability,
+      all: false,
+      ids: ["fs1"],
+      all_kinds: [],
+    }));
+    renderApp(
+      <FolderPage filesystem={{ ...LOCAL, capabilities }} node={undefined} />,
+    );
+  }
+  const IMPLIED = {
+    title: "Cicada",
+    user_implied_group_access: true,
+    device_implied_group_access: true,
+  };
+
+  /** The group named like the filesystem reads it: a new name takes
+   * the read the name gives. */
+  it("takes file:read on the filesystem while implied access is on", async () => {
+    mocks.coreInfo = IMPLIED;
+    renderRenamer([]);
+    expect(
+      await screen.findByText(
+        "A group named like the filesystem reads it without a policy: renaming it takes file:read on it.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByTitle("Rename")).toBeNull();
+  });
+
+  it("renames with file:read on it", async () => {
+    mocks.coreInfo = IMPLIED;
+    renderRenamer([FileRead]);
+    expect(await screen.findByTitle("Rename")).toBeInTheDocument();
+    expect(screen.queryByText(/renaming it takes file:read/)).toBeNull();
+  });
+
+  it("renames without it while implied access is off", async () => {
+    renderRenamer([]);
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(await screen.findByTitle("Rename")).toBeInTheDocument();
+    expect(screen.queryByText(/renaming it takes file:read/)).toBeNull();
   });
 });

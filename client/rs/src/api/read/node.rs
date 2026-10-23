@@ -34,6 +34,11 @@ pub fn list_nodes() {}
 
 /// List filesystem nodes. Response: [ListNodesResponse].
 ///
+/// Needs `file:list` somewhere in the filesystem (403). Through a
+/// path entry of the filesystem scope, the children it covers and
+/// the folders on the way down to a covered path are listed, nothing
+/// else; a folder nothing is held at or below is a 403.
+///
 /// The filesystem must be active: an archived filesystem's nodes
 /// are served by none of the node reads (404) until it is restored.
 #[typeshare]
@@ -124,6 +129,9 @@ pub fn get_node() {}
 /// could be taken for an empty one (so are [FindNode] and
 /// [FindNodeWithPath]); [FindNodeMetadata] and [GetNodeInfo] serve
 /// it as usual.
+/// Needs `file:read` on the node (403): on a filesystem the client
+/// reads somewhere, a folder on the way down to a path entry it
+/// holds is served too, as a mount resolves its folders by path.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -221,6 +229,9 @@ pub fn find_node() {}
 /// neither an inode nor a name is a 400. Only active nodes of an
 /// active filesystem are found (404 otherwise). A file whose
 /// encryption key awaits initialization is a 409, as on [GetNode].
+/// Needs `file:read` on the node (403): on a filesystem the client
+/// reads somewhere, a folder on the way down to a path entry it
+/// holds is served too, as a mount resolves its folders by path.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -444,6 +455,9 @@ pub fn find_node_with_path() {}
 /// Only active nodes of an active filesystem are found (404
 /// otherwise). A file whose encryption key awaits initialization
 /// is a 409, as on [GetNode].
+/// Needs `file:read` on the node (403): on a filesystem the client
+/// reads somewhere, a folder on the way down to a path entry it
+/// holds is served too, as a mount resolves its folders by path.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -542,8 +556,10 @@ pub fn get_filesystem_files() {}
 /// [SyncFilesystemFiles](crate::api::write::SyncFilesystemFiles).
 /// Response: [GetFilesystemFilesResponse].
 ///
-/// The whole subtree is walked, entries sorted by path. Contents
-/// decrypt strictly: any file whose encryption key is not
+/// The whole subtree is walked, entries sorted by path. Needs
+/// `file:read` somewhere in the filesystem (403); through a path
+/// entry, the files it covers under the folder alone are returned.
+/// Contents decrypt strictly: any file whose encryption key is not
 /// initialized fails the request rather than silently dropping
 /// out. The response carries every file's contents, so the read is
 /// audited like the other content reads (one record, targeting the

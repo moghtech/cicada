@@ -85,12 +85,19 @@ pub type CreateSecretResponse = SecretEntity;
   responses(
     (status = 200, description = "The updated secret", body = UpdateSecretResponse),
     (status = 400, description = "The secret is archived, or in an archived environment: restore it first", body = mogh_error::Serror),
+    (status = 403, description = "Needs secret:update on the environment (a new name: secret:rename; a move: secret:move and secret:read there, secret:create in the new one)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_secret() {}
 
 /// Update a secret. Response: [UpdateSecretResponse].
+///
+/// Each part needs its capability on the secret's environment: the
+/// description `secret:update`, a new name `secret:rename`, a move
+/// `secret:move` (see `environment`). The request needs one of its
+/// parts' capabilities (403 otherwise); a name or environment sent
+/// unchanged needs nothing more.
 ///
 /// A secret moved to another environment while the update runs
 /// makes it fail with 409; retry. An archived secret, or a secret
@@ -113,7 +120,10 @@ pub struct UpdateSecret {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Move the secret into this environment, by id (the
-  /// environment name is not accepted here).
+  /// environment name is not accepted here). Needs `secret:move`
+  /// and `secret:read` on the current environment and
+  /// `secret:create` on the new one: the move hands the value to the
+  /// new environment's readers.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub environment: Option<EnvironmentId>,
   /// A description for the secret
@@ -295,21 +305,22 @@ pub type RotateSecretEnvelopeKeyResponse = SecretEntity;
   request_body(content = DeleteSecret),
   responses(
     (status = 200, description = "The deleted secret", body = SecretEntity),
-    (status = 403, description = "No secret write in the environment, or the secret is archived and the client is not an admin", body = mogh_error::Serror),
+    (status = 403, description = "Needs secret:delete on the environment (an archived secret: secret:purge)", body = mogh_error::Serror),
     (status = 404, description = "Secret not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_secret() {}
 
-/// Delete a secret. Response: [DeleteSecretResponse].
+/// Delete a secret. Needs `secret:delete` on the environment of an
+/// active one. Response: [DeleteSecretResponse].
 ///
 /// An active secret is moved to the archive, from which it can be
 /// restored ([RestoreSecret]) or deleted again. Deleting an already
-/// archived secret removes it permanently, which takes an admin:
-/// anyone else's is refused (403). A secret moved to
-/// another environment while the delete runs makes it fail with
-/// 409; retry.
+/// archived secret removes it permanently, which needs
+/// `secret:purge` on its environment (403 otherwise). A secret
+/// moved to another environment while the delete runs makes it
+/// fail with 409; retry.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -335,6 +346,7 @@ pub type DeleteSecretResponse = SecretEntity;
   request_body(content = BatchDeleteSecrets),
   responses(
     (status = 200, description = "The deleted secrets", body = [SecretEntity]),
+    (status = 403, description = "Needs secret:delete or secret:purge", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -344,11 +356,13 @@ pub fn batch_delete_secrets() {}
 /// semantics as [DeleteSecret] applied to each secret.
 /// Response: [BatchDeleteSecretsResponse].
 ///
-/// Secrets in environments the client cannot write are filtered
-/// out of the batch rather than refusing it (the response only
-/// holds what was deleted), and for non-admin clients so are
-/// archived secrets: only an admin purges. An id matching no secret
-/// fails the whole request (404), like [DeleteSecret] would.
+/// Needs `secret:delete` or `secret:purge` (403 when neither is
+/// held anywhere). Active secrets in environments the client holds
+/// no `secret:delete` on are left out of the batch rather than
+/// refusing it (the response only holds what was deleted), and so
+/// are archived secrets in environments it holds no `secret:purge`
+/// on. An id matching no
+/// secret fails the whole request (404), like [DeleteSecret] would.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -411,6 +425,7 @@ pub type RestoreSecretResponse = SecretEntity;
   request_body(content = BatchRestoreSecrets),
   responses(
     (status = 200, description = "The restored secrets", body = [SecretEntity]),
+    (status = 403, description = "Needs secret:restore", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -419,9 +434,10 @@ pub fn batch_restore_secrets() {}
 /// Batch restore archived secrets.
 /// Response: [BatchRestoreSecretsResponse].
 ///
-/// Secrets in environments the client cannot write are filtered
-/// out of the batch rather than refusing it; an unknown id fails
-/// the whole request (404) before anything is restored. Restores
+/// Needs `secret:restore` (403 when it is held nowhere). Secrets in
+/// environments the client holds no `secret:restore` on are left
+/// out of the batch rather than refusing it; an unknown id
+/// fails the whole request (404) before anything is restored. Restores
 /// then apply per id in order (see [RestoreSecret]), all or
 /// nothing: any failure — eg. an id that is not archived — rolls
 /// back the whole batch.

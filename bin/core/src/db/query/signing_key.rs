@@ -164,9 +164,12 @@ pub struct CreateSigningKeyQuery {
   pub cidr_whitelist: Vec<String>,
 }
 
-pub async fn create_signing_key(
+/// The insert of [create_signing_key], for a caller running it in
+/// a transaction of its own (the init admin's key, created with the
+/// user: [super::user::create_first_user]).
+pub fn signing_key_insert(
   query: CreateSigningKeyQuery,
-) -> mogh_error::Result<SigningKeyRecord> {
+) -> mogh_error::Result<InsertBuilder> {
   let mut insert = InsertBuilder::new("signing_keys");
   set_fields!(insert, query: {
     user_id => id_uuid(&query.user)?,
@@ -176,15 +179,28 @@ pub async fn create_signing_key(
     expires_at => query.expires_at,
     cidr_whitelist,
   });
-  // Reached from the /auth surface, outside the write dispatcher's
-  // central mapping: a taken name (per user) or public key (of any
-  // credential, the registry) is a conflict.
-  insert
-    .fetch_created(pool())
-    .await
+  Ok(insert)
+}
+
+/// The created row of a [signing_key_insert]. Reached from the
+/// /auth surface, outside the write dispatcher's central mapping: a
+/// taken name (per user) or public key (of any credential, the
+/// registry) is a conflict.
+pub fn created_signing_key(
+  row: sqlx::Result<sqlx::postgres::PgRow>,
+) -> mogh_error::Result<SigningKeyRecord> {
+  row
     .context("Failed to create SigningKey on database")
     .map_err(|e| conflict_on_unique_violation(e.into()))
     .map(|row| signing_key_record(&row))?
+}
+
+pub async fn create_signing_key(
+  query: CreateSigningKeyQuery,
+) -> mogh_error::Result<SigningKeyRecord> {
+  created_signing_key(
+    signing_key_insert(query)?.fetch_created(pool()).await,
+  )
 }
 
 /// [update_signing_key_checked] without a check: the fixtures', which
