@@ -39,7 +39,7 @@ The reference syntax is set per filesystem and overridden per file. Pick differe
 filesystems = ["app|env=app/prod"]
 ```
 
-- The device must also have read grants for the listed environments. This can be through groups exactly matching the environment paths ([implied access](./access-control.md#implied-access)), or in more complex cases through a [policy](./access-control.md#policies).
+- The device must also hold [`secret:read`](./access-control/roles-and-capabilities.md#secrets) on the listed environments. This can be through groups exactly matching the environment paths ([implied access](./access-control/index.md#implied-access)), or in more complex cases through a [policy](./access-control/index.md#policies).
 
 ## Missing secrets
 
