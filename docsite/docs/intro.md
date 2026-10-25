@@ -6,12 +6,13 @@ slug: /intro
 
 Cicada is an application for managing encrypted secrets and configuration files, and delivering them to your servers, services, and containers.
 
-- [**Secret store and connector**](./environments.md): Store secrets seperated by environment like `app1/dev` and `app1/prod`. Connect environments with [external stores](./environments.md#external-secret-providers) (like Vault / OpenBao) to inherit their secrets.
+- [**Secret store and connector**](./environments.md): Store secrets in different environments like `app1/dev` and `app1/prod`. Connect environments with [external stores](./environments.md#external-secret-providers) (like Vault / OpenBao) to inherit their secrets.
 - [**Files and Templates**](./filesystems.md): Manage virtual folders and files locally, or [sync](./filesystems.md#external-filesystem-providers) them from git. Reference secrets inline (`[[SECRET_NAME]]`) and Cicada interpolates them into the delivered files.
-- [**Checkpoint and roll back**](./checkpoints.md): Version history for files and secrets via checkpoints. Deletes archive rather than destroy.
-- [**Encrypt everything at rest**](./encryption.md): Manage encryption keys held in memory, on disk, or anchored to an [external KMS](./encryption.md#external-keys) (OVHcloud KMS, OpenStack Barbican, Vault / OpenBao, or another Cicada Core).
+- [**Checkpoint and roll back**](./checkpoints.md): Version history for secrets and files via checkpoints. Data is always archived before destroyed.
+- [**Encrypted at rest**](./encryption.md): Control how data is encrypted with named encryption keys. Manage encryption keys held in memory, on disk, or anchored to an [external KMS](./encryption.md#external-keys).
 - [**Deliver in memory**](./mounts.md): Files are delivered to applications through RAM-backed tmpfs (or live over FUSE), so raw secrets are never written to any disk.
-- [**Manage access centrally**](./access-control.md): Users and devices are assigned groups. Group members implicitly can read the environment and filesystem with exactly the same name, and policies can grant groups more complex rules. All sensitive reads and writes are [recorded for auditing](./audit-logs.md).
+- [**Manage access centrally**](./access-control/index.md): Granular control for client access and capabilities. All sensitive reads and writes are [recorded for auditing](./audit-logs.md).
+- [**SSO and workload authentication**](./setup/authentication.mdx): User sign-on supports **username/password**, **2FA**, **OIDC w/ group mapping**, and **platform login**.
 
 It works well alongside [Komodo](https://komo.do) for container management, but can be used with a wide range of tooling, including first-class support for [systemd services](./systemd.md) and [Kubernetes](./kubernetes.md).
 
@@ -29,15 +30,15 @@ flowchart LR
   PG[("Postgres")] -->|Encrypted at rest| Core
   Ext["Vault, OpenBao, Barbican, git"] -->|Providers| Core
   Core <-->|HTTPS| Clients["Browser / API clients / Terraform"]
-  Core <-->|Files and Secrets| P1["Periphery (1)"]
+  Core <-->|Secrets and Files| P1["Periphery (1)"]
   P1 --> M1["tmpfs (/run/cicada/app1)"]
   M1 --> A1["App 1"]
-  Core <-->|Files and Secrets| P2["Periphery (2)"]
+  Core <-->|Secrets and Files| P2["Periphery (2)"]
   P2 --> M2["tmpfs (/run/cicada/app2)"]
   M2 --> A2["App 2"]
 ```
 
-Periphery authenticates to Core by signing each request with its own Ed25519 key pair. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#onboard-with-an-onboarding-key).
+Periphery and other devices authenticate to Core by signing each request with its own Ed25519 key pair. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#onboard-with-an-onboarding-key).
 
 ## Example 1: Deliver secrets
 
@@ -267,7 +268,7 @@ Komodo Core fetches the file at startup and Cicada resolves the placeholders fro
 Komodo (or whatever application) connects to Cicada as a **device**, just like Periphery.
 
 - Authenticates with an Ed25519 key pair generated on first use, and supports the onboarding key flow.
-- Granted access through its groups: in the group `komodo` (from its onboarding key, say) it reads the `komodo` filesystem and environment with no policy ([implied access](./access-control.md#implied-access)).
+- Granted access with the `komodo` group. Devices in this group can read the `komodo` filesystem and environment with no policy ([implied access](./access-control/index.md#implied-access)).
 - Listed in the UI with its mounts, can be cut off by disabling it, and all activity is recorded in the [audit log](./audit-logs.md) next to other devices.
 - Rotates its key on the interval or from the device page, and recovers with a [recovery key](./setup/connect-devices.mdx#recovery-keys).
 - With the background thread enabled (by using `CICADA_EXIT_ON_CHANGE`), Komodo gets notified when the configuration changes.
@@ -275,26 +276,6 @@ Komodo (or whatever application) connects to Cicada as a **device**, just like P
 Anything built on the same `mogh_config` library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./application-loader.md) directly.
 
 See [Application Loader](./application-loader.md) for the full reference.
-
-## Centralized access control
-
-Access is granted through **policies**, which give groups access to environments and filesystems, and through the groups' own names: a group reads the environment and the filesystem named like it without a policy ([implied access](./access-control.md#implied-access)).
-
-- **Groups** are what users and devices both belong to.
-- **Environments** let the groups read the secrets in those environments, values included, and optionally manage them.
-- **Filesystems** decide which file trees the groups can access, read-only or read-write.
-
-This keeps duties separated: a production device resolves `prod` secrets without being able to modify them or see any other environment, and a developer manages `dev` secrets with no access to `prod`. Disabling a device cuts off all of its file access. See [Access Control](./access-control.md).
-
-User sign-on supports **username/password** and **OAuth (GitHub, Google, and OIDC w/ group mapping)**, with optional passkey and TOTP two-factor. See [Core Setup](./setup/index.mdx).
-
-## Encryption and history
-
-| Mechanism                               | Description                                                                                                                                          |
-| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [**Encryption keys**](./encryption.md)  | Each data key is wrapped by a master key and assigned per environment and filesystem. These can be rotated to another key to re-encrypt at any time. |
-| [**Checkpoints**](./checkpoints.md)     | Records all changes to files and secrets, so they can be reviewed and rolled back.                                                                   |
-| [**Archive**](./checkpoints.md#archive) | Deleting a resource moves it to the archive rather than destroying it.                                                                               |
 
 ## API
 

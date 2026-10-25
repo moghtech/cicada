@@ -8,9 +8,9 @@ Devices are registered with Cicada through the onboarding flow.
 
 ## Onboard with an onboarding key
 
-1. Create an **onboarding key** on the UI's Onboarding Keys page (admin only). Keep the default `Key pair` credential.
-2. Add [**groups**](../access-control.md#groups) to the key. Onboarded devices will inherit these groups to gain access to filesysystems and environments.
-3. Add it to the application or cperiphery environment. Unregistered devices which include it in their configuration will use it to register themselves on first start.
+1. Create an **onboarding key** on the UI's Onboarding Keys page (requires [`onboarding_key:create`](../access-control/roles-and-capabilities.md#onboarding-keys)). Keep the default `Key pair` option as the credential. Save the `O_..._O` key.
+2. Add [**groups**](../access-control/index.md#groups) to the key. Onboarded devices will inherit these groups to gain access to filesysystems and environments.
+3. Add the saved `O_..._O` key to the application or cperiphery environment. Unregistered devices which include it in their configuration will use it to register themselves on first start.
 
 ```sh
 # These variables are only needed once to onboard.
@@ -22,10 +22,10 @@ CICADA_DEVICE_NAME="my-device"
 ### Additional notes
 
 - The key is only shown **once** at creation. Make sure to save it.
-- Devices onboarded with the key inherit the key's **groups**, granting them immediate access through [policies](../access-control.md#policies) and [implied access](../access-control.md#implied-access).
-- Keys take an expiry (1 day, 7 days, 30 days, or never), can be restricted to [source IPs](../access-control.md#source-ip-whitelists), and can be disabled or deleted at any time. They are reusable until then, and can only ever register devices.
+- Devices onboarded with the key inherit the key's **groups**, granting them immediate access through [policies](../access-control/index.md#policies) and [implied access](../access-control/index.md#implied-access).
+- Keys accept an expiry (1 day, 7 days, 30 days, or never), can be restricted to [source IPs](../access-control/index.md#source-ip-whitelists), and can be disabled or deleted at any time. They are reusable until then, and can only ever register devices.
 - Keys can set **device key max age**. This will cause the onboarded device keys to subsequently [expire](#key-expiry) unless rotated.
-- Keys can set **delete devices after disconnect**. If this is set, Core will delete the device after a configurable period of inactivity. See [Ephemeral devices](#ephemeral-devices).
+- Keys can set **delete devices after disconnect**. If this is set, Cicada will delete the device after a configurable period of inactivity. See [Ephemeral devices](#ephemeral-devices).
 - A key can be bound to a **trusted issuer rule** instead of a key pair. Devices then onboard with a platform token, for example one issued by a Kubernetes cluster. See [Onboard with a platform token](#onboard-with-a-platform-token).
 - Onboarding can only create a _new_ device. If an existing device's key expires, use a [recovery key](#recovery-keys) to re-authenticate or delete the device to re-onboard.
 
@@ -73,20 +73,20 @@ If Cicada Core is behind a certificate from your own CA, mount the root certific
 
 Set the environment in the compose file. Every variable here is also a field of the [config file](#run-the-binary-directly).
 
-| Variable                                               | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CICADA_CORE_ADDRESS`, `CICADA_ADDRESS`                | The address of Cicada Core. Must be reachable from the device. `CICADA_ADDRESS` is an accepted alias, matching the [Terraform provider](../ecosystem/terraform.md). When both are set, the long form wins.                                                                                                                                                                                                                 |
-| `CICADA_ENVIRONMENTS`                                  | Optional. [Environment mounts](../mounts.md#environment-mounts), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                             |
-| `CICADA_FILESYSTEMS`                                   | Optional. [Filesystem mounts](../mounts.md), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                                                 |
-| `CICADA_HOOKS`, `CICADA_DOCKER_HOST`                   | Optional. Set [change hooks](../mounts.md#change-hooks) for the containers reading the above mounts. `container=` actions need the Docker socket bound into the container, or `CICADA_DOCKER_HOST` pointing at a socket proxy.                                                                                                                                                                                             |
-| `CICADA_KUBERNETES_API`, `CICADA_KUBERNETES_NAMESPACE` | Optional. The cluster API that [Kubernetes mounts](../kubernetes.md#3-create-the-periphery-deployment) and `rollout=` hooks connect to, and the default namespace of the Secrets, ConfigMaps and workloads they name without a `namespace=` of their own. Inside a pod, both default to the pod's own cluster and namespace, with the token and CA mounted into it (`CICADA_KUBERNETES_TOKEN_PATH`, `CICADA_KUBERNETES_CA_PATH`). |
-| `CICADA_AUTO_SHUTDOWN`                                 | Optional. Take Periphery down after a fixed period of time, starting when every mount reports ready, see [Auto Shutdown](#auto-shutdown).                                                                                                                                                                                                                                                                                  |
-| `CICADA_ONBOARDING_KEY`                                | Optional. The [onboarding key](#onboard-with-an-onboarding-key). Accepts `CICADA_ONBOARDING_KEY_FILE` using a path instead. Used only when onboarding                                                                                                                                                                                                                                                                      |
-| `CICADA_ONBOARDING_TOKEN`                              | Optional. A platform token to onboard with instead of an onboarding key, see [Onboard with a platform token](#onboard-with-a-platform-token). Can be the token itself, or read from a file using `file:<path>` (eg. a projected token the kubelet rotates). Also accepts `CICADA_ONBOARDING_KEY_FILE` (just the path _without_ the `file:` prefix). Used only when onboarding                                              |
-| `CICADA_DEVICE_NAME`                                   | The device's name. Must be unique. Used only when onboarding                                                                                                                                                                                                                                                                                                                                                               |
-| `CICADA_DEVICE_CIDR_WHITELIST`                         | Optional. Comma separated CIDR ranges / IPs. Registers the device with its own [source IP whitelist](../access-control.md#source-ip-whitelists), inheriting the onboarding key's when empty.                                                                                                                                                                                                                               |
-| `CICADA_RECOVERY_KEY`                                  | Optional. Recover a device with expired or lost keys using a [recovery key](#recovery-keys). Also accepts `CICADA_RECOVERY_KEY_FILE`. Used only during the recovery flow                                                                                                                                                                                                                                                   |
-| `CICADA_PRIVATE_KEY`                                   | Optional. Can be the key itself, or read from a file using `file:<path>`. The default for images is `file:/config/keys/cperiphery.key` and shouldn't need to be changed. The key is generated there on first start and rewritten there by [key rotation](#key-rotation). Also accepts `CICADA_ONBOARDING_KEY_FILE` (just the path _without_ the `file:` prefix).                                                           |
+| Variable                                               | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CICADA_CORE_ADDRESS`, `CICADA_ADDRESS`                | The address of Cicada Core. Must be reachable from the device. `CICADA_ADDRESS` is an accepted alias, matching the [Terraform provider](../ecosystem/terraform.md). When both are set, the long form wins.                                                                                                                                                                                                                         |
+| `CICADA_ENVIRONMENTS`                                  | Optional. [Environment mounts](../mounts.md#environment-mounts), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                                     |
+| `CICADA_FILESYSTEMS`                                   | Optional. [Filesystem mounts](../mounts.md), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                                                         |
+| `CICADA_HOOKS`, `CICADA_DOCKER_HOST`                   | Optional. Set [change hooks](../mounts.md#change-hooks) for the containers reading the above mounts. `container=` actions need the Docker socket bound into the container, or `CICADA_DOCKER_HOST` pointing at a socket proxy.                                                                                                                                                                                                     |
+| `CICADA_KUBERNETES_API`, `CICADA_KUBERNETES_NAMESPACE` | Optional. The cluster API that [Kubernetes mounts](../kubernetes.md#3-create-the-periphery-deployment) and `rollout=` hooks connect to, and the default namespace of the Secrets, ConfigMaps, and workloads they name without a `namespace=` of their own. Inside a pod, both default to the pod's own cluster and namespace, with the token and CA mounted into it (`CICADA_KUBERNETES_TOKEN_PATH`, `CICADA_KUBERNETES_CA_PATH`). |
+| `CICADA_AUTO_SHUTDOWN`                                 | Optional. Take Periphery down after a fixed period of time, starting when every mount reports ready, see [Auto Shutdown](#auto-shutdown).                                                                                                                                                                                                                                                                                          |
+| `CICADA_ONBOARDING_KEY`                                | Optional. The [onboarding key](#onboard-with-an-onboarding-key). Accepts `CICADA_ONBOARDING_KEY_FILE` using a path instead. Used only when onboarding                                                                                                                                                                                                                                                                              |
+| `CICADA_ONBOARDING_TOKEN`                              | Optional. A platform token to onboard with instead of an onboarding key, see [Onboard with a platform token](#onboard-with-a-platform-token). Can be the token itself, or read from a file using `file:<path>` (eg. a projected token the kubelet rotates). Also accepts `CICADA_ONBOARDING_KEY_FILE` (just the path _without_ the `file:` prefix). Used only when onboarding                                                      |
+| `CICADA_DEVICE_NAME`                                   | The device's name. Must be unique. Used only when onboarding                                                                                                                                                                                                                                                                                                                                                                       |
+| `CICADA_DEVICE_CIDR_WHITELIST`                         | Optional. Comma separated CIDR ranges / IPs. Registers the device with its own [source IP whitelist](../access-control/index.md#source-ip-whitelists), inheriting the onboarding key's when empty.                                                                                                                                                                                                                                 |
+| `CICADA_RECOVERY_KEY`                                  | Optional. Recover a device with expired or lost keys using a [recovery key](#recovery-keys). Also accepts `CICADA_RECOVERY_KEY_FILE`. Used only during the recovery flow                                                                                                                                                                                                                                                           |
+| `CICADA_PRIVATE_KEY`                                   | Optional. Can be the key itself, or read from a file using `file:<path>`. The default for images is `file:/config/keys/cperiphery.key` and shouldn't need to be changed. The key is generated there on first start and rewritten there by [key rotation](#key-rotation). Also accepts `CICADA_ONBOARDING_KEY_FILE` (just the path _without_ the `file:` prefix).                                                                   |
 
 Every variable also has a `_FILE` form, the path of a file holding its value (a docker secret, a mounted Kubernetes secret). When both a variable and its `_FILE` form are set, the `_FILE` form wins: Periphery reads the file, or for the private key uses it as the key file. A variable set blank counts as unset, and the other rules of [configuration sources](./index.mdx#configuration) apply.
 
@@ -165,7 +165,7 @@ sequenceDiagram
 1. Trust the cluster as an issuer, with a rule matching the service account. Most clusters' keys are not reachable from outside, so give them as a static key set. This can be retrieved using `kubectl get --raw /openid/v1/jwks`. The issuer is the `issuer` of `kubectl get --raw /.well-known/openid-configuration`.
 
 ```hcl title="main.tf"
-# Super admins can also manage on the Login page.
+# Admins can also manage on the Login page.
 resource "cicada_trusted_issuer" "cluster" {
   name        = "Kubernetes"
   issuer_url  = "https://kubernetes.default.svc.cluster.local"
@@ -290,7 +290,7 @@ Apart from running outside of a container, Periphery in systemd behaves the same
 
 - Enable it with `systemctl enable --now cperiphery`, and follow the logs with `journalctl -u cperiphery -f`.
 - Services reading the mounted files add `Wants=cperiphery.service` and `After=cperiphery.service` to their `[Unit]` section, so they start once their files are in place, like the [healthcheck](#healthcheck) with `depends_on`. A mount that never gets ready fails the start after `TimeoutStartSec`, and the unit restarts.
-- Periphery runs as root, since mounting a tmpfs and handing files to another `uid=` both need it. Leave out systemd's filesystem sandboxing (`ProtectSystem=`, `PrivateTmp=`, `ReadWritePaths=` and the like): it gives the service its own mount namespace, and tmpfs or FUSE mounts made inside it never reach the applications.
+- Periphery runs as root, since mounting a tmpfs and handing files to another `uid=` both need it. Leave out systemd's filesystem sandboxing (`ProtectSystem=`, `PrivateTmp=`, `ReadWritePaths=`, and the like). These give the service its own mount namespace, and tmpfs or FUSE mounts made inside it never reach the applications.
 - The private key file is generated on first run if missing. `private_key` defaults to `file:/etc/cicada/keys/cperiphery.key`. The Docker images use `file:/config/keys/cperiphery.key`.
 - `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`.
 - On SIGTERM, Periphery pushes pending `rw` changes, clears tmpfs contents unless `clear=false`, and leaves the mounts in place.
@@ -315,23 +315,27 @@ Bind mounting a FUSE mount into a container is fragile: a Periphery restart recr
 
 ## Managing devices
 
-Devices are managed on the UI's Devices page. Disabling one instantly cuts off all file access and closes its live connection, and its groups can be edited to change its [access grants](../access-control.md#groups). A deleted device must re-onboard before connecting again. Keep the device's clock synchronized (NTP), since every signed request carries a timestamp.
+Devices are managed on the UI's Devices page by clients holding the `device:` [capabilities](../access-control/roles-and-capabilities.md#devices). Disabling one instantly cuts off all file access and closes its live connection. Its groups can be edited to change its [access grants](../access-control/index.md#groups). A deleted device must re-onboard before connecting again.
 
 | Core status code         | Meaning                                                                                                                                                                | Periphery behavior                                                                    |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `401`, unknown device    | Deleted, or never registered                                                                                                                                           | Onboards with its onboarding key or platform token                                    |
-| `403`, device disabled   | An admin disabled it                                                                                                                                                   | Logs the reason and retries with backoff, re-enabling it in the UI brings it back     |
+| `403`, device disabled   | A device manager disabled it (`device:update`)                                                                                                                         | Logs the reason and retries with backoff, re-enabling it in the UI brings it back     |
 | `403`, key expired       | The key passed its [max age](#key-expiry)                                                                                                                              | Needs a [recovery key](#recovery-keys), or the key max age changed on the device page |
 | `401`, timestamp refused | The device's clock sync is outside of [the request tolerance](./advanced.mdx#signed-request-timestamps) (a second by default) and needs to be synced with Core's clock | Logs that the clocks differ, retries with backoff                                     |
 | `401`, host refused      | Core is not configured with the [address](#core-address) the device uses                                                                                               | Logs it, retries with backoff, never onboards                                         |
 
 Core refuses a timestamp or host before it looks at the key, so nothing is registered and no recovery key is used up.
 
+:::warning
+Keep the device's clock synchronized (NTP), since every signed request carries a timestamp. Device clocks too far out of sync will fail to authenticate.
+:::
+
 ### Ephemeral devices
 
-Pods come and go, and each onboards as a new device, so nothing ever comes back for the device of a pod that is gone. A **delete after disconnect** window, set on the onboarding key or on the device itself, has Core delete the device once it has been inactive for that long. The window is ten minutes at least, longer than a healthy device's longest reconnect gap (`ws_reconnect_max_backoff_secs`).
+[Kubernetes Pods](../kubernetes.md) come and go, and each onboards as a new device. Once a pod is gone, that device will never connect again. In this case, set a **delete after disconnect** window to delete the device once it has been inactive for the specified window. The window must be at least ten minutes, which is longer than a healthy device's longest reconnect gap (`ws_reconnect_max_backoff_secs`).
 
-- Core checks every minute to prune devices. Each deletion is a `Delete` record by the actor `Core` in the [audit log](../audit-logs.md) (`DeleteEphemeralDevice`).
+- Cicada checks every minute to prune disconnected devices. Each deletion is a `Delete` record by the actor `Core` in the [audit log](../audit-logs.md) (`DeleteEphemeralDevice`).
 - A **disabled** device is never deleted, no matter the window, since the deletion would let its pod onboard again as a fresh, enabled device. If this situation arises, disable (or delete) the associated onboarding key, or narrow the trusted issuer rule. Afterwards the device can be safely deleted without allowing reconnection.
 
 In [Terraform](../ecosystem/terraform.md), the window is set on the onboarding key for the devices it onboards, or on a device directly:
@@ -358,8 +362,8 @@ resource "cicada_device" "batch_runner" {
 A device is authenticated by its public key, which is transmitted to Core in the request signature. A key belongs to exactly one device.
 
 - Formatted as PEM or base64 SPKI, and listed in its base64 SPKI form.
-- The list normally holds one key. It holds two only while the device [rotates](#key-rotation) its key pair, or when an admin stages a replacement on the device page before switching the Periphery's key file.
-- A device always keeps at least one key. If an admin removes an extra key which a live connection was signed with, that connection is closed.
+- The list normally holds one key. It may hold two only while the device [rotates](#key-rotation) its key pair, or when a device manager stages a replacement on the device page (requires [`device:credential`](../access-control/roles-and-capabilities.md#devices)) before switching the Periphery's key file.
+- A device always keeps at least one key. If a device manager removes an extra key which a live connection was signed with, that connection is closed.
 
 Devices can be registered outside of the onboarding flow as well. This example creates the device in [Terraform](../ecosystem/terraform.md), with a key pair generated on the device itself:
 
@@ -407,26 +411,6 @@ sequenceDiagram
     P->>C: reconnects under the new key, deletes .old
 ```
 
-<details>
-<summary>Files, interrupted rotations, and single-file mounts</summary>
-
-| File         | Meaning                                                 | What the next start does with it                                                                            |
-| ------------ | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `<key>`      | The live key, which signs every request                 | Loads it, and rotates before connecting when the key is already due                                         |
-| `<key>.next` | A candidate not yet live (steps 1 to 3)                 | Resumes from step 2: registers and verifies it, or drops a candidate Core refuses and keeps the current key |
-| `<key>.old`  | A previous key not yet retired (step 4 done, 5 pending) | Resumes from step 5: retires it on Core, then deletes the file                                              |
-
-Shutting down stops rotation at its current step for the next start to finish. That way it never closes the connection during shutdown, allowing for the final push which writable mounts need.
-
-- The new key is written over the key file itself, which keeps its owner, group and mode, and on Linux its access ACL and SELinux or Smack label.
-- A key file that cannot be replaced, such as a Docker or Kubernetes single-file bind mount, or not without losing those (an owner or label Periphery may not give a new file), is written in place instead, which is not atomic.
-- Should that write fail midway, Periphery keeps signing with the previous key, keeps that key at `<key>.old`, and retries the rotation at its next check.
-- If it stops before a retry succeeds, the next start can fail to load the partially written key file: copy `<key>.old` over the key file, and the next start resumes the rotation.
-- Beside a single-file mount, `<key>.next` and `<key>.old` land in the container's own filesystem rather than the mount, so they are lost with the container. Mount the key's directory instead where you can.
-- A read-only key directory (eg. a mounted Kubernetes secret) fails the rotation with an error in the log at each check.
-
-</details>
-
 ### Key expiry
 
 Device keys can be configured to automatically expire if not rotated by setting **Key max age** on the device page. It can also be set on an onboarding key to automatically apply it to the devices it registers. The period starts either from when Core added the key, or from when the key max age was last changed, whichever is more recent. A Periphery that can [rotate](#key-rotation) its device keys will automatically do so once a third of the current key's lifetime is left.
@@ -448,16 +432,17 @@ Device keys can be configured to automatically expire if not rotated by setting 
 
 A **recovery key** restores a device whose own key no longer works because it expired, was lost with its volume, or was replaced. They are created for a specific device only, only work once (single-use), and can be set to expire. The device keeps its name, groups, whitelist, and audit history.
 
-1. Navigate to the device's page in the UI, and create a key in the **Recovery keys** section (admin only, `CreateRecoveryKey`).
+1. Navigate to the device's page in the UI, and create a key in the **Recovery keys** section (requires [`device:credential`](../access-control/roles-and-capabilities.md#devices)).
 2. Set it as `CICADA_RECOVERY_KEY` in the device environment and redeploy.
 3. On first startup, Periphery generates a new key pair, and sends `RecoverDevice` containing the new public key. This request is signed with the recovery key to authenticate. In one transaction, Core makes the new public key the device's only key, marks the recovery key consumed, and closes any connection still using the old keys.
 
 #### Additional notes
 
 - The recovery flow needs a `file:` type private key, as rotation does.
+- A recovery key takes over everything the device's groups grant. Creating one therefore needs every one of those groups to grant nothing the creator lacks, see [Subset](../access-control/index.md#subset).
 - While the device's existing keys authenticate successfuly, Periphery ignores the recovery key and warns that it can be removed. A used one left in the environment does nothing.
 - Without a recovery key, a Periphery whose key file was lost cannot onboard again under the same name, since Core reports the name taken. Trying to onboard again will log this failure, then retry with backoff until the device is deleted.
-- The device page lists its recovery keys as active, expired or consumed, and they are deleted with the device.
+- The device page lists its recovery keys as active, expired, or consumed, and they are deleted with the device.
 - Devices that are standalone applications (embedding the [loader](../application-loader.md)) can recover the same way.
 
 ## Device connection

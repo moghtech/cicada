@@ -1,6 +1,6 @@
 # Authentication
 
-Users can log in with a username and password (Local) or with an external login provider (OIDC, GitHub or Google). An optional second factor (TOTP, Passkey) can also be configured. Machines can also log in with [trusted issuer tokens](#trusted-issuers).
+Users can log in with a username and password (Local) or with an external login provider (OIDC, GitHub, or Google), plus an optional second factor (TOTP, Passkey). Machines can also log in with [trusted issuer tokens](#trusted-issuers).
 
 :::tip
 Every configuration option on this page has a `CICADA_*` environment variable form. See [Configuration](./index.mdx#configuration).
@@ -8,33 +8,36 @@ Every configuration option on this page has a `CICADA_*` environment variable fo
 
 ## Registration
 
-New user registrations are controlled by these options. The first user created on a Cicada instance always becomes an enabled super admin.
+New user registrations are controlled by these options.
 
-| Option                             | Effect                                                                                                                                                            |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enable_new_users = true`          | New sign-ups are enabled immediately. By default they are registered but disabled until an admin enables them.                                                    |
-| `disable_user_registration = true` | No sign-ups at all after the first user, with a password or through any provider. Stored providers can refuse sign-ups individually with `registration_disabled`. |
+| Option                             | Effect                                                                                                                                                                                    |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enable_new_users = true`          | New sign-ups are enabled immediately. By default they are registered but disabled until a client holding [`user:update`](../access-control/roles-and-capabilities.md#users) enables them. |
+| `disable_user_registration = true` | No sign-ups at all after the first user, with a password or through any provider. Stored providers can refuse sign-ups individually with `registration_disabled`.                         |
+
+:::info
+The first user created on a Cicada instance always becomes an enabled [admin](../access-control/index.md#admins). Core can also create this user from the config, along with a signing key for use with hands-free bootstrapping automations. See [First login](./index.mdx#first-login).
+:::
 
 ## Local login
 
-Local login is disabled by default and turned on with `local_auth = true`. The example compose enables this, and the [init admin](#registration) needs it to log in.
+Local login is disabled by default and turned on with `local_auth = true`. The example compose enables this option, as the [init admin](./index.mdx#first-login) needs it to log in.
 
 ```toml title="core.config.toml"
 local_auth = true
 ```
 
-- Passwords are 8 characters up to 72 bytes. A longer one is refused with `400` on sign-up, `CreateUser` and password changes (why below).
-- A valid username is ASCII letters and digits, `.`, `_`, `@` and `-`, at most 100 characters.
-- `lock_login_credentials_for = ["username", ...]` keeps the listed users (or `["__ALL__"]`) from changing their username and password. |
+- Passwords must be between 8 and 100 characters, with a max of 72 bytes.
+- Usernames must be ASCII letters and digits, so `.`, `_`, `@`, and `-` are valid.
 
 ## External login
 
-External login providers can be configured in the config file / environment, or setup with the UI or Terraform and stored on the database.
+External login providers can be configured in the config file / environment, or setup in the UI / Terraform and stored on the database.
 
-| Source                    | Providers                                                | Managed                                                                                               |
-| ------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| Config file / environment | One of each kind: `oidc`, `github_oauth`, `google_oauth` | In the config. Listed read-only everywhere else                                                       |
-| Database                  | Any number of each kind                                  | Super admins manage on the **Login** page or with the [Terraform provider](../ecosystem/terraform.md) |
+| Source                    | Providers                                                | Managed                                                                                         |
+| ------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Config file / environment | One of each kind: `oidc`, `github_oauth`, `google_oauth` | In the config. Listed as read-only everywhere else                                              |
+| Database                  | Any number of each kind                                  | Admins manage on the **Login** page or with the [Terraform provider](../ecosystem/terraform.md) |
 
 ### From the config file
 
@@ -58,7 +61,7 @@ google_oauth_client_secret = "..."
 
 ### Stored on the database
 
-Any number of OIDC / GitHub / Google providers can be stored on the database. **Super admins** can manage them on the **Login** page or with the [Terraform provider](../ecosystem/terraform.md)'s `cicada_login_provider`.
+Any number of OIDC / GitHub / Google providers can be stored on the database. [**Only admins**](../access-control/index.md#admins) can manage them on the **Login** page or with the [Terraform provider](../ecosystem/terraform.md).
 
 ```hcl title="main.tf"
 resource "cicada_login_provider" "sso" {
@@ -68,7 +71,6 @@ resource "cicada_login_provider" "sso" {
   client_id     = "cicada"
   client_secret = var.sso_client_secret   # write-only, sealed under the app key
   groups_claim  = "groups"
-  admin_groups  = ["cicada-admins"]
   # Enables A CLI holding a user's token from this provider to swap it
   # directly for a Cicada token at POST /auth/token.
   token_exchange_enabled   = true
@@ -95,7 +97,7 @@ output "sso_redirect_uri" {
 
 - The client secret is stored [envelope encrypted](../encryption.md) and never returned by the API. It is an [app secret](../encryption.md#app-secrets), so it is always sealed under the configured app key.
 - If the app key is unavailable, the provider shows as disabled and drops off the login page.
-- While no app key is set, storing any client secret is refused with `409`. A super admin must set the app key first.
+- While no app key is set, storing any client secret is refused with `409`. An admin must set the app key first.
 
 ### Redirect URI
 
@@ -134,36 +136,30 @@ An OIDC provider's `provider` and `redirect_host` may not carry credentials. A U
 
 ### OIDC group mapping
 
-A user's [groups](../access-control.md) and admin flag in Cicada can follow the groups the OIDC provider reports. The groups coming from the provider can additionally restrict who may log into Cicada.
+A user's [groups](../access-control/index.md#groups) in Cicada can follow the groups the OIDC provider reports. The [policies](../access-control/index.md#policies) in Cicada naming those groups then grant access. The groups coming from the provider can additionally restrict who may log into Cicada.
 
-| Setting                  | Effect                                                                                                                                                                                                                                         |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `oidc_groups_claim`      | The groups the provider reports are added to the user. Groups an earlier login added which the provider no longer reports are removed.                                                                                                         |
-| `oidc_allowed_groups`    | Restricts who can log in. Only users in one of these groups, or in `admin_groups`, may log in, sign up or link the provider. Everyone else is refused, including users the provider reports no groups for.                                     |
-| `oidc_admin_groups`      | Users with one of these groups become Cicada admins. The flag is granted on login and taken away once the provider stops reporting the group. The super admin flag is only managed inside Cicada, and can never be demoted by provider groups. |
-| `oidc_additional_scopes` | Scopes the claim needs beyond `openid`, `profile` and `email`, such as `roles`. The `groups` scope is requested by itself when the claim is `groups` and the provider advertises the scope.                                                    |
+| Setting                  | Effect                                                                                                                                                                                       |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `oidc_groups_claim`      | The groups the provider reports are added to the user. Groups an earlier login added which the provider no longer reports are removed.                                                       |
+| `oidc_allowed_groups`    | Restricts who can log in. Only users in one of these groups may log in, sign up, or link the provider. Everyone else is refused, including users the provider reports no groups for.         |
+| `oidc_additional_scopes` | Scopes the claim needs beyond `openid`, `profile`, and `email`, such as `roles`. The `groups` scope is requested by itself when the claim is `groups` and the provider advertises the scope. |
 
 ```toml title="core.config.toml"
 oidc_groups_claim = "groups"
 oidc_allowed_groups = ["cicada"]
-oidc_admin_groups = ["cicada-admins"]
 oidc_additional_scopes = []
 ```
 
+- A provider never makes a user an admin. To let a group manage Cicada, grant the group the [`manager` role](../access-control/roles-and-capabilities.md#roles) through a policy. See [Admins](../access-control/index.md#admins).
+- A group that was granted to a user manually (inside Cicada) is never removed even when an OIDC provider later drops it, and neither is a group which a different login provider granted to the user. Similarly, unlinking a login or deleting a stored provider takes away all groups that provider had previously applied.
+
 :::warning
-The mapping happens at login time, so a change at the provider reaches Cicada on the user's next OIDC login. A user who also has a password keeps what the last OIDC login gave them until then.
+The mapping happens at login time, so a change at the provider reaches Cicada on the user's next OIDC login.
 :::
 
 :::warning
-The group mapping copies every group the provider reports exactly as it comes in, and a group matching an environment or filesystem name may read it with no additional policy ([implied access](../access-control.md#implied-access)). If the provider's group names are not fully under your control, set [`disable_user_implied_group_access`](./advanced.mdx#implied-group-access) to limit every user grant strictly to policies.
+The group mapping copies every group the provider reports exactly as it comes in, and a group matching an environment or filesystem name may read it with no additional policy with [implied access enabled](../access-control/index.md#implied-access). If the provider's group names are not fully under your control, consider [`disable_user_implied_group_access`](./advanced.mdx#implied-group-access).
 :::
-
-<details>
-<summary>Groups granted locally, unlinking and deleting providers</summary>
-
-A group that was granted to a user manually (inside Cicada) is never removed even when an OIDC provider later drops it, and neither is a group which a different login provider granted to the user. Similarly, unlinking a login or deleting a stored provider takes away all groups and admin privileges that provider had previously applied.
-
-</details>
 
 ### OIDC token exchange
 
@@ -206,7 +202,7 @@ Whoever holds a valid token of a user can log in as them. Only enable token exch
 
 ## Trusted issuers
 
-A **trusted issuer** is a platform whose signed tokens Cicada trusts for authentication. CI jobs or Kubernetes service accounts are issued short-lived tokens through their respective platforms, which are then exchanged using the `POST /auth/token` endpoint to get a short-lived Cicada token back. The trusted issuer **rules** decide which of the platform's tokens are accepted and what capabilities are granted. Trusted issuer tokens can also be used to [onboard devices](./connect-devices.mdx#onboard-with-a-platform-token). Super admins manage trusted issuers and their rules on the **Login** page or with the [Terraform provider](../ecosystem/terraform.md).
+A **trusted issuer** is a platform whose signed tokens Cicada trusts for authentication. CI jobs or Kubernetes service accounts are issued short-lived tokens through their respective platforms, which are then exchanged using the `POST /auth/token` endpoint to get a short-lived Cicada token back. The trusted issuer **rules** decide which of the platform's tokens are accepted and what groups those tokens grant. Trusted issuer tokens can also be used to [onboard devices](./connect-devices.mdx#onboard-with-a-platform-token). Admins manage trusted issuers and their rules on the **Login** page or with the [Terraform provider](../ecosystem/terraform.md).
 
 ```mermaid
 sequenceDiagram
@@ -383,15 +379,15 @@ resource "cicada_trusted_issuer" "github_actions" {
       groups = ["app1/dev"]
     },
     # The third rule for the above issuer.
-    # The infrastructure repository applies Terraform, which
-    # needs the admin API.
+    # The infrastructure repository applies Terraform. Its group
+    # holds the manager role (see the Terraform page).
     {
       name = "Infrastructure"
       claims = [
         { claim = "repository_id", pattern = "987654321" },
         { claim = "ref", pattern = "refs/heads/main" },
       ]
-      admin          = true
+      groups         = ["terraform"]
       token_ttl_secs = 1800
     },
   ]
@@ -441,12 +437,13 @@ Cicada refuses a rule without claims, with a pattern of only `*`, or otherwise m
 
 ### Workload users
 
-Each rule acts as **its own user**, `workload-<rule name>`, created on the rule's first use. Its groups grant a workload access like anyone else's, through [policies](../access-control.md#policies) and [implied access](../access-control.md#implied-access), and the audit log names it.
+Each rule acts as **its own user**, `workload-<rule name>`, created on the rule's first use. The rule's groups grant a workload access just like other clients, through [policies](../access-control/index.md#policies) and [implied access](../access-control/index.md#implied-access). [Audit logs](../audit-logs.md) name the rule's associated user.
 
-- **Groups, admin flag and enabled state** are managed strictly on the rule and are re-applied on every token exchange. None of them can be edited on the user: `UpdateUser` refuses them with `400`, and the UI shows them read-only.
-- **The username and the source IP whitelist** are editable by an admin.
-- **Cannot have credentials of their own**: no password, 2FA, API keys, signing keys, or linked logins. They can never be given super admin, and do not count as the first user of a fresh instance.
-- **`admin = true`** gives the rule's user the admin API, which is required to run the [Terraform provider](../ecosystem/terraform.md) from CI. It cannot grant admin flags or manage login providers and trusted issuers, which take a super admin. An admin can create users with passwords, so an admin rule can mint credentials that outlive the issued tokens themselves. Grant it only where the workload needs the admin API anyway.
+- **Groups and enabled state** are managed strictly on the rule and are re-applied on every token exchange. Neither can be edited on the user: `UpdateUser` refuses them with `400`, and the UI shows them read-only.
+- **The username and the source IP whitelist** are editable by a client holding `user:update` over the rule's groups.
+- **Cannot have credentials of their own**: no password, 2FA, API keys, signing keys, or linked logins are allowed. They do not count as the first user of a fresh instance.
+- **Running the [Terraform provider](../ecosystem/terraform.md#authentication) from CI** requires a group whose policy holds the `manager` role over `["*"]` scopes. It then manages everything but the [admin-only powers](../access-control/index.md#admins), such as managing login providers and trusted issuers themselves.
+- **User management capabilities can still mint credentials.** An issuer rule holding `user:create` can create users with passwords. Those credentials can then outlive the issued tokens themselves. Grant the capability only where to workloads that really need it.
 - **A rule's `id`**, generated when the issuer is saved, identifies the associated user. Terraform keeps a rule's identity by `name` across updates, so renaming a rule there replaces its user.
 - **The [Vault API](../ecosystem/vault-api.md#authentication)** can log in workload users through a similar exchange: `POST /vault/v1/auth/jwt/login` to retrieve a short-lived Cicada token, and `POST /vault/v1/auth/kubernetes/login` for Vault's Kubernetes auth method (using a pod's service account token). The exchanged token is accepted as `X-Vault-Token`.
 
@@ -454,7 +451,7 @@ Each rule acts as **its own user**, `workload-<rule name>`, created on the rule'
 
 Changes to an issuer rule apply immediately to already issued workload tokens.
 
-- **Editing groups or the admin flag** will apply to the rule's user, immediately affecting any associated workload's access grants.
+- **Editing groups** will apply to the rule's user, immediately affecting any associated workload's access grants.
 - **Disabling a rule or its issuer** will disable the rule's user, cutting off workload access. The rule no longer matches for new exchanges and tokens it already issued will be refused. Enabling the rule (and issuer) again gives the same user its access back. This is one way to stop a compromised workload.
 - **Removing a rule or an issuer** deletes any users associated with the rules. Immediately cuts off access, as above.
 - **Narrowing a rule's `claims`** only narrows the token exchanges going forward. A workload which was already issued a token but no longer matches the rule may still keep acting as its user until the token expires. Disable or remove the rule to cut them off immediately.
@@ -474,7 +471,7 @@ The `jwt_secret` signs every session token, and whoever knows it can issue a tok
 
 ### Recent login
 
-Changes to login credentials (such updating password or adding a signing key) require a **recent login**. A session older than `reauthentication_window_seconds` (default `900`, `0` disables the check) gets `403` _Reauthentication required_ and has to log in again, second factor included. A leaked session token is then not enough to take an account over for good, nor to mint an admin, an onboarding key, or a device key.
+Changes to login credentials (such updating password or adding a signing key) require a **recent login**. A session older than `reauthentication_window_seconds` gets `403` _Reauthentication required_ and has to log in again, including their second factor. A leaked session token outside of this small window is then not enough to take over an account permanently, nor to mint an admin, an onboarding key, or a device key.
 
 ### Login errors
 
@@ -488,7 +485,7 @@ Login attempts are rate limited per client (`5` failed attempts per `15` seconds
 
 ### Cross-site UI
 
-When the UI is hosted on a different URL than Core, set all three: `session_allow_cross_site` switches the cookie to `SameSite=None` so the login flows work cross-site. Browsers take a `SameSite=None` cookie only when it is `Secure`, so this needs an `https` `host` (or `localhost`), and Core warns at startup otherwise. Another origin of the same site (`ui.example.com` next to `cicada.example.com`, or another port of `localhost`) needs only the CORS options, since the default `SameSite=Lax` cookie goes along with its requests already.
+When the UI is hosted on a different URL than Core, set all three: `session_allow_cross_site` switches the cookie to `SameSite=None` so the login flows work cross-site. Browsers accept a `SameSite=None` cookie only when it is `Secure`, so this needs an `https` `host` (or `localhost`), and Core warns at startup otherwise. Another origin of the same site (`ui.example.com` next to `cicada.example.com`, or another port of `localhost`) needs only the CORS options, since the default `SameSite=Lax` cookie goes along with its requests already.
 
 ```toml title="core.config.toml"
 cors_allowed_origins = ["https://ui.example.org"]   # the UI's origin

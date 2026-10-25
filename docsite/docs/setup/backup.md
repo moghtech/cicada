@@ -4,13 +4,13 @@ A complete Cicada backup has three parts:
 
 | Part                                                     | What it holds                                                                                                                            | How to back it up                                                        |
 | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| [The database](#the-database)                            | All state: filesystems, files, secrets, users, policies, checkpoints. Sensitive data is encrypted at rest.                               | `pg_dump`                                                                |
+| [The database](#the-database)                            | All state: secrets, filesystems, files, users, policies, checkpoints. Sensitive data is encrypted at rest.                               | `pg_dump`                                                                |
 | [Config and key files](#cores-config-and-key-files)      | Core's config file, the `keys` volume with the **Local** key file and any other Disk key file, and each device's Periphery `keys` volume | Copy the files and volumes alongside the dump                            |
 | [Memory encryption key](#memory-encryption-key-material) | Nothing on disk: a backup holds only ciphertext                                                                                          | Save the material in a password manager or external KMS at creation time |
 
 ## The database
 
-All state lives in Postgres (filesystems, files, secrets, users, policies, checkpoints), with sensitive data encrypted at rest. Back it up with standard tooling.
+All state lives in Postgres (secrets, filesystems, files, users, policies, checkpoints), with sensitive data encrypted at rest. Back it up with standard tooling.
 
 ```bash
 set -o pipefail
