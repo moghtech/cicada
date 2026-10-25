@@ -434,6 +434,6 @@ nomad node status       # the clients, ready
 - The two gossip keys are read on an agent's first start only. From then on they live in the keyring under `data_dir`, and a rotation goes through `consul keyring` and `nomad operator gossip keyring` on the running cluster. **Update the corresponding secret in Cicada afterwards**, so nodes added later on join with the current key.
 - Consul's ACL tokens exist only once `consul acl bootstrap` has run against a started Consul server, so the first start uses placeholder values. Create the tokens, set the three secrets, and from then on the hooks restart every agent on token rotations.
 - A rotated `NOMAD_CONSUL_TOKEN` changes `/etc/nomad.d/nomad.hcl` alone, so only Nomad restarts.
-- Nomad can run without Consul. Drop its folders, mounts and hook and the `consul` block, and give the Nomad agents a `server_join` block to find the servers.
+- Nomad can run without Consul. Drop its folders, mounts, hook, and the `consul` block, and give the Nomad agents a `server_join` block to find the servers.
 
 See [Environments](./environments.md), [Filesystem mounts](./mounts.md#filesystem-mounts), [Templates](./templates.md), and [Change hooks](./mounts.md#change-hooks) for more information.
