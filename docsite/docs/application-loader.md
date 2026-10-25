@@ -1,6 +1,6 @@
 # Application Loader
 
-Applications using the [`mogh_config`](https://crates.io/crates/mogh_config) library (such as [Komodo](https://komo.do/)) can read their configuration out of Cicada **directly**, acting as [Cicada Devices](./setup/connect-devices.mdx#managing-devices). They onboard with an [onboarding key or token](./setup/connect-devices.mdx#onboard-with-an-onboarding-key) and authenticate afterwards using their locally generated Ed25519 key pair. They support [key rotations](./setup/connect-devices.mdx#key-rotation), [device recovery](./setup/connect-devices.mdx#recovery-keys), and [change notifications](#change-notifications). Like all devices, they are given a name during onboarding, listed with status on the device page, and granted access via [groups](./access-control.md#groups). All of their reads are available in the [audit log](./audit-logs.md). See the [Komodo example](./intro.md#loading-komodo-configuration-from-cicada).
+Applications using the [`mogh_config`](https://crates.io/crates/mogh_config) library (such as [Komodo](https://komo.do/)) can read their configuration out of Cicada **directly**, acting as [Cicada Devices](./setup/connect-devices.mdx#managing-devices). They onboard with an [onboarding key or token](./setup/connect-devices.mdx#onboard-with-an-onboarding-key) and authenticate afterwards using their locally generated Ed25519 key pair. They support [key rotations](./setup/connect-devices.mdx#key-rotation), [device recovery](./setup/connect-devices.mdx#recovery-keys), and [change notifications](#change-notifications). Like all devices, they are given a name during onboarding, listed with status on the device page, and granted access via [groups](./access-control/index.md#groups). All of their reads are available in the [audit log](./audit-logs.md). See the [Komodo example](./intro.md#loading-komodo-configuration-from-cicada).
 
 ## Paths
 
@@ -17,13 +17,13 @@ A `cicada://` path can specify either a [combination of environments](./environm
 
 `cicada://.env?env=app/prod` in a path list loads the environment from Cicada in env file syntax. `mogh_config` then parses the env file into a typed structure representing the app configuration. Beyond support for parsing basic types, it also supports parsing lists and nested structures from the environment variables.
 
-| Env parsing rule                                                     | Example                                                                                  |
-| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| Variable names are lowercased to fill struct fields                  | `DB_PASSWORD` fills `db_password`                                                        |
-| Values coerce into the field's type, ignoring surrounding whitespace | `PORT=" 8080 "` parses into the number `8080`                                            |
-| Booleans match no matter the capitalization                          | `TRUE`, `False`                                                                          |
-| Comma separated values can parse as lists / vectors                  | `HOSTS="a, b,"` gives `["a", "b"]`                                                       |
-| Dots in secret names represent nested structures                     | `DATABASE.ADDRESS`, `DATABASE.USERNAME` and `DATABASE.PASSWORD` fill a `database` struct |
+| Env parsing rule                                                     | Example                                                                                   |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Variable names are lowercased to fill struct fields                  | `DB_PASSWORD` fills `db_password`                                                         |
+| Values coerce into the field's type, ignoring surrounding whitespace | `PORT=" 8080 "` parses into the number `8080`                                             |
+| Booleans match no matter the capitalization                          | `TRUE`, `False`                                                                           |
+| Comma separated values can parse as lists / vectors                  | `HOSTS="a, b,"` gives `["a", "b"]`                                                        |
+| Dots in secret names represent nested structures                     | `DATABASE.ADDRESS`, `DATABASE.USERNAME`, and `DATABASE.PASSWORD` fill a `database` struct |
 
 ## Rust example
 
@@ -124,8 +124,8 @@ The simplest way to handle changes is for the application to shut down gracefull
 | `CICADA_EXIT_ON_CHANGE` | Behavior                                                                                                                                                                                                                                                                                            |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `true`                  | Changes trigger a graceful shutdown. The loader sends the process `SIGTERM` or `SIGINT`, so its regular shutdown process runs. An application that handles neither signal will exit immediately with code `75`. A process still running after `CICADA_EXIT_GRACE_SECS` is exited with `75` as well. |
-| A signal name           | The loader sends the process this signal on changes. `SIGHUP`, `SIGUSR1` or `SIGUSR2` suit an application that reloads on a signal. `SIGTERM`, `SIGINT` or `SIGQUIT` trigger a shutdown as above.                                                                                                                |
-| `false` (default)       | Changes do not trigger any signals or process exits. The application can still [handle changes without restarting](#custom-change-handlers), or be restarted manually.                                                                                                                   |
+| A signal name           | The loader sends the process this signal on changes. `SIGHUP`, `SIGUSR1`, or `SIGUSR2` suit an application that reloads on a signal. `SIGTERM`, `SIGINT`, or `SIGQUIT` trigger a shutdown as above.                                                                                                 |
+| `false` (default)       | Changes do not trigger any signals or process exits. The application can still [handle changes without restarting](#custom-change-handlers), or be restarted manually.                                                                                                                              |
 
 - The exit code decides whether the restart policy brings the application back. After a graceful shutdown, the code comes from the application and is often `0`. Docker's `restart: on-failure` does not restart on `0`, so use `unless-stopped` or `always`. Kubernetes restarts a Deployment's container whatever the code. systemd needs `Restart=always`.
 - An application that reloads on a signal will call `ConfigLoader::load` again from its handler. With the background task running the loader already holds the new contents in its cache, so the reload costs no round trips.
@@ -177,10 +177,10 @@ tokio::spawn(async move {
   }
 });
 
-/// Loads and applies the new configuration 
+/// Loads and applies the new configuration
 fn reload() -> Result<(), mogh_config::Error> {
   // The loader keeps every loaded entry current in its cache,
-  // so calling the loader again after a change doesn't 
+  // so calling the loader again after a change doesn't
   // make any additional reads to Cicada.
   let config: AppConfig = mogh_config::ConfigLoader::from_env()?.load()?;
 
