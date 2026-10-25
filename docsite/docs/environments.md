@@ -64,11 +64,11 @@ Environments can be combined at read time, even across environment stacks (`env=
 
 An environment's `name` is one path segment, and its **path** is the ancestor names joined by `/`.
 
-| Rule                                                                   | Why                                                                                         |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| One path component: not `.` or `..`, no `/`, unique among its siblings | The name is one segment of the environment's path, which becomes a directory in mount specs |
-| At most 255 bytes                                                      | A file name's limit on most filesystems                                                     |
-| None of `+`, `,`, `&`, `\|`, `;`, `?`, `=` or a line break             | They separate the environment lists of mount specs (`env=app/prod+shared`)                  |
+| Rule                                                                          | Why                                                                                         |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| One path component. No `.` or `..`, no `/`, must be unique among its siblings | The name is one segment of the environment's path, which becomes a directory in mount specs |
+| At most 255 bytes                                                             | A file name's limit on most filesystems                                                     |
+| None of `+`, `,`, `&`, `\|`, `;`, `?`, `=`, or a line break                   | These characters may be used in mount specs (`env=app/prod+shared`)                         |
 
 **Secret names** are unique _within_ an environment, so the same name can exist in different environments. A secret name can be up to 1024 bytes long, and may use `/` for Vault style paths. See [name rules](./ecosystem/api.md#name-rules) for more details.
 
@@ -135,15 +135,19 @@ Some external mappings cannot provide a fingerprint, so those secrets only updat
 
 Secrets support [checkpoints](./checkpoints.md) for version history, and deleting one archives it rather than destroying it.
 
-| Function         | Mechanism                                                                             |
-| ---------------- | ------------------------------------------------------------------------------------- |
-| Version history  | Every change creates a [checkpoint](./checkpoints.md)                                 |
-| Undo a delete    | Deleting archives the secret, restore it from the [archive](./checkpoints.md#archive) |
-| Destroy for good | Purge the archive entry                                                               |
+| Function            | Mechanism                                                                             |
+| ------------------- | ------------------------------------------------------------------------------------- |
+| Version history     | Every change creates a [checkpoint](./checkpoints.md)                                 |
+| Undo a delete       | Deleting archives the secret, restore it from the [archive](./checkpoints.md#archive) |
+| Destroy permanently | Purge the archive entry                                                               |
 
 ## Access control
 
-[Policies](./access-control.md#policies) grant groups the right to read an environment's secrets, **values included**, and optionally includes the write grant (`secret_write`). Additionally, a group with a name exactly matching an environment's path can read the environment with no policy ([implied access](./access-control.md#implied-access)). Grants flow _up_ the environment stack, from child to parent, but never down. This means an `app/prod` grant also includes an `app` environment grant, but not the other way around. Creating and configuring environments is admin-only.
+[Policies](./access-control/index.md#policies) grant groups [capabilities](./access-control/index.md#capabilities) on environments. [`secret:read`](./access-control/roles-and-capabilities.md#secrets) reveals the secrets' **values**. `secret:create`, `secret:update`, `secret:rename`, `secret:move`, and `secret:delete` manage them. The `reader`, `editor`, and `writer` [roles](./access-control/roles-and-capabilities.md#roles) bundle these capabalities as required. Additionally, members of a group with a name exactly matching an environment's path may read that environment with no policy ([implied access](./access-control/index.md#implied-access)).
+
+Creating and configuring environments requires the [`environment:` capabilities](./access-control/roles-and-capabilities.md#environments), and their secret mappings the `mapping:` ones. Nesting an environment under another requires `environment:attach` on the parent, see [Attach](./access-control/index.md#attach). Renaming or moving an environment changes its path and the paths below it, so also requires `environment:rename` or `environment:move` on each environment whose path changes, see [Renames and moves](./access-control/index.md#renames-and-moves). A move also requires `secret:read` on each side of the move.
+
+A grant on an environment covers that environment alone. Its merged reads return the values it inherits from its parents, but the parent environments themselves stay out of reach. A direct read of a parent's secret is refused. Policies can use [subtree entries](./access-control/index.md#subtree-entries) to apply all grants, writes included, to child of the named environment. See [Grants and the environment tree](./access-control/index.md#grants-and-the-environment-tree).
 
 ## External Secret Providers
 
@@ -202,7 +206,7 @@ Only **Map** mode applies to Cicada secret mappings:
 | ------------------------------- | ------------------------------------------------------------------------- |
 | **Remote Environment** (`path`) | Select one environment on the remote by path (`app/prod`) or id (`env_…`) |
 
-The remote user needs read access on each mapped environment, see [Remote Cicada identities](./access-control.md#remote-cicada-identities).
+The remote user needs `secret:read` on each mapped environment, see [Remote Cicada identities](./access-control/index.md#remote-cicada-identities).
 
 #### Terraform example
 
@@ -232,7 +236,9 @@ Reads a **KV version 2** secrets engine through a [Vault / OpenBao provider](./p
 | **KV Path** (`path`) | `Path` | The KV v2 location each name is read under, at `path/{name}`. It is written `sub/path` under the provider's **KV Mount**. `sub/path` may be omitted to read names directly under the **KV Mount**. |
 | **Field** (`field`)  | `Path` | The key within each fetched KV secret holding the value. Default `value`.                                                                                                                          |
 
-In both modes the `path` must stay under its mount. Empty, `.` or `..` components are refused with `400`. So are `%`, `?`, `#`, `\` and control characters.
+:::info
+In both modes the `path` must stay under its mount. Empty, `.`, or `..` components are refused with `400`. So are `%`, `?`, `#`, `\`, and control characters.
+:::
 
 #### Terraform example
 
