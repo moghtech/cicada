@@ -66,7 +66,7 @@ environments = [
 
 ### Environment spec parameters
 
-On top of the [common parameters](#common-spec-parameters), environment mounts take:
+On top of the [common parameters](#common-spec-parameters), environment mounts accept:
 
 | Parameter | Aliases   | Default  | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | --------- | --------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -77,7 +77,7 @@ On top of the [common parameters](#common-spec-parameters), environment mounts t
 #### Additional notes
 
 - Entries resolved through [secret mappings](./environments.md#external-secret-providers) are included.
-- The device must have [read access](./access-control.md) to every listed environment.
+- The device must have [read access](./access-control/index.md) to every listed environment.
 - An integrated application can load typesafe environments directly through the [loader](./application-loader.md).
 - Changes are pushed over the websocket and new values generally land within a second, triggering any configured [change hooks](#change-hooks).
 - Make sure to keep the mount under a tmpfs. Periphery warns when it isn't, since the secrets would land on persistent storage.
@@ -151,7 +151,7 @@ hooks = [
 ]
 ```
 
-On top of the [environment spec parameters](#environment-spec-parameters), environment kubernetes mounts take:
+On top of the [environment spec parameters](#environment-spec-parameters), environment kubernetes mounts accept:
 
 | Parameter      | Aliases | Default                                                                                         | Meaning                                                                                                                                                                                                                                                                                                                                                                       |
 | -------------- | ------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -161,7 +161,7 @@ On top of the [environment spec parameters](#environment-spec-parameters), envir
 
 #### Additional notes
 
-- `local=` is refused, and `uid=`, `gid=`, `mode=` and `clear=` are ignored
+- `local=` is refused, and `uid=`, `gid=`, `mode=`, and `clear=` are ignored
 - The Kubernetes Secret is labeled `app.kubernetes.io/managed-by=cicada-periphery` and annotated with its environments. A Secret that exists without the label belongs to something else and is never rewritten.
 - Key names are taken from the environment secret names with any invalid characters (`/`, `.`, `..`) replaced by `_`, so a Vault-style name `app/db` lands at `app_db`. If this new name collides with another key, it is skipped with a warning.
 - On Periphery shutdown, the Secret is left in place in the cluster secret store. This is unlike the `tmpfs` options, which clear the files on shutdown. If the Secret _was_ cleared on every restart, it would turn routine operations that happen to restart Periphery (like moving it to another node) into a potential outage for applications reading the Secret.
@@ -190,13 +190,13 @@ filesystems = [
 
 ### Filesystem spec parameters
 
-On top of the [common parameters](#common-spec-parameters), filesystem mounts take:
+On top of the [common parameters](#common-spec-parameters), filesystem mounts accept:
 
 | Parameter       | Aliases                     | Default                     | Meaning                                                                                                                                                                                                                                                                                      |
 | --------------- | --------------------------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `kind=`         | `type=`                     | `tmpfs`                     | How the files are delivered. `tmpfs`, `fuse`, or `kubernetes` for a [Kubernetes Secret or ConfigMap](#kubernetes-mounts).                                                                                                                                                                    |
 | `local=`        | `mount=`                    | `$default_mount_root/$name` | The local mountpoint. Given as absolute path, or relative to `$default_mount_root/$name`. When a `remote=` is given, its last component is appended by default, so `netbird\|remote=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`. Refused with `kind=kubernetes`. |
-| `remote=`       | `path=`, `folder=`, `file=` | the filesystem root folder  | Deliver only this path inside the Cicada filesystem. Can specify a folder or a single file.                                                                                                                                                                                                  |
+| `remote=`       | `path=`, `folder=`, `file=` | the filesystem root folder  | Deliver only this path inside the Cicada filesystem. Can specify a folder or a single file. See [Single writer, many readers](./access-control/index.md#single-writer-many-readers).                                                                                                         |
 | `env=`          | `envs=`, `environments=`    | none                        | Environments to interpolate in order, with later ones winning. Separate multiple with `,` or `+`. See [Combining environments](./environments.md#combining-environments)                                                                                                                     |
 | `rw=`           |                             | `false`                     | Make the mount writable. With `kind=tmpfs`, Periphery watches for local changes and syncs them back to Cicada in realtime. With `kind=fuse`, the kernel mount is read-write and writes go straight to the Core API. Only accepts UTF-8 text                                                  |
 | `interpolated=` |                             | `!rw`                       | Deliver interpolated contents or raw templates                                                                                                                                                                                                                                               |
@@ -247,7 +247,7 @@ filesystems = [
 hooks = ["app-config|rollout=deployment/app"]
 ```
 
-On top of the [filesystem spec parameters](#filesystem-spec-parameters), filesystem kubernetes mounts take:
+On top of the [filesystem spec parameters](#filesystem-spec-parameters), filesystem kubernetes mounts accept:
 
 | Parameter                | Aliases                     | Default                                                                            | Meaning                                                                                                                                                                                                                                                                |
 | ------------------------ | --------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -256,8 +256,8 @@ On top of the [filesystem spec parameters](#filesystem-spec-parameters), filesys
 | `remote=`                | `path=`, `folder=`, `file=` | the filesystem root                                                                | A path to a specific folder or file inside the Cicada filesystem. A path that does not exist fails the sync. The object keeps what it holds from its last sync until the path is back or the spec changes.                                                             |
 | `secret_type=`           |                             | `Opaque`                                                                           | A Secret's `type`, with the [required keys](#kubernetes-secret-mounts) a typed Secret has.                                                                                                                                                                             |
 
-- `local=` and `rw=` are refused, and `uid=`, `gid=`, `allow=` and `clear=` are ignored.
-- A key is a file name made of alphanumerics, `-`, `_` and `.`. A file with an incompatible name is skipped with a warning.
+- `local=` and `rw=` are refused, and `uid=`, `gid=`, `allow=`, and `clear=` are ignored.
+- A key is a file name made of alphanumerics, `-`, `_`, and `.`. A file with an incompatible name is skipped with a warning.
 - A folder below the path cannot be carried by a flat object and is skipped with a warning. Mount it as an object of its own with `remote=`.
 - An object holds 1 MiB at most. A sync which would fail by exceeding this limit is cancelled.
 
@@ -370,8 +370,8 @@ The mounts are then followed by `|`-separated `key=value` parameters in any orde
 | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`http=`](#http-send-an-http-request)                             | Send a request to a url, such as a reload endpoint or webhook.                                                                                                |
 | [`container=`](#container-restart-or-signal-containers)           | Restart container(s) named or matched by label through the Docker API, or signal them with `signal=`.                                                         |
-| [`rollout=`](#rollout-restart-a-kubernetes-workload)              | Roll a Kubernetes Deployment, StatefulSet or DaemonSet, akin to `kubectl rollout restart`.                                                                    |
-| [`process=`](#process-signal-a-process-in-a-shared-pid-namespace) | Signal a process in a PID namespace Periphery shares, by command name, pid or pidfile.                                                                        |
+| [`rollout=`](#rollout-restart-a-kubernetes-workload)              | Roll a Kubernetes Deployment, StatefulSet, or DaemonSet, akin to `kubectl rollout restart`.                                                                   |
+| [`process=`](#process-signal-a-process-in-a-shared-pid-namespace) | Signal a process in a PID namespace Periphery shares, by command name, pid, or pidfile.                                                                       |
 | [`exec=`](#exec-run-a-command)                                    | Execute a shell command. Only for Periphery installs that [run on the directly host](./setup/connect-devices.mdx#run-the-binary-directly), with no container. |
 
 #### Common parameters
@@ -482,12 +482,12 @@ hooks = [
 
 #### Additional parameters
 
-| Parameter         | Default                                                                          | Meaning                                                                                                                                                                                                                                                    |
-| ----------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `signal=`         | none (restart)                                                                   | Send this signal instead of restarting (`docker kill -s`), for applications that can reload through signals: `signal=HUP`.                                                                                                                                 |
-| `timeout=` / `t=` | the container's own stop timeout (compose's `stop_grace_period`, 10s when unset) | How long a restart waits for the container to stop before killing it. Whole seconds: `45`, `45s`, `2m`.                                                                                                                                                    |
-| `all=`            | `false`                                                                          | Let a label match stopped containers too, which a restart starts.                                                                                                                                                                                          |
-| `host=`           | `docker_host` (`unix:///var/run/docker.sock`)                                    | Where the Docker API is, in `DOCKER_HOST` syntax. The daemon takes no credentials, so any in a `tcp://` or `http(s)://` host are dropped with a warning (a proxy asking for Basic authentication is not supported), and the startup config log hides them. |
+| Parameter         | Default                                                                          | Meaning                                                                                                                                                                                                                                                      |
+| ----------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `signal=`         | none (restart)                                                                   | Send this signal instead of restarting (`docker kill -s`), for applications that can reload through signals: `signal=HUP`.                                                                                                                                   |
+| `timeout=` / `t=` | the container's own stop timeout (compose's `stop_grace_period`, 10s when unset) | How long a restart waits for the container to stop before killing it. Whole seconds: `45`, `45s`, `2m`.                                                                                                                                                      |
+| `all=`            | `false`                                                                          | Let a label match stopped containers too, which a restart starts.                                                                                                                                                                                            |
+| `host=`           | `docker_host` (`unix:///var/run/docker.sock`)                                    | Where the Docker API is, in `DOCKER_HOST` syntax. The daemon accepts no credentials, so any in a `tcp://` or `http(s)://` host are dropped with a warning (a proxy asking for Basic authentication is not supported), and the startup config log hides them. |
 
 #### Reach the Docker API
 
@@ -529,7 +529,7 @@ services:
 
 ### `rollout=`: Restart a Kubernetes workload
 
-`rollout=<kind>/<name>` restarts a kubernetes workload (Deployment, StatefulSet or DaemonSet) the same way `kubectl rollout restart` does, directly through the cluster's API. The API is reached with the Periphery pod's own token, CA, and namespace unless the `kubernetes_*` config fields say otherwise. The associated periphery service account needs `patch` on the workload. See [Kubernetes](./kubernetes.md) for a complete example.
+`rollout=<kind>/<name>` restarts a kubernetes workload (Deployment, StatefulSet, or DaemonSet) the same way `kubectl rollout restart` does, directly through the cluster's API. The API is reached with the Periphery pod's own token, CA, and namespace unless the `kubernetes_*` config fields say otherwise. The associated periphery service account needs `patch` on the workload. See [Kubernetes](./kubernetes.md) for a complete example.
 
 ```toml title="periphery.config.toml"
 hooks = [
