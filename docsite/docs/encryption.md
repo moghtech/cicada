@@ -1,6 +1,6 @@
 # Encryption Keys
 
-All secret values and file contents are stored in the database **encrypted at rest**, using envelope encryption with **XChaCha20-Poly1305** or **AES-256-GCM**. Every secret, file and checkpoint gets its own data key, wrapped by a named **encryption key**. Admins manage keys in the UI, over the API, or with Terraform. You can encrypt everything under one key, or point different filesystems and environments at different keys. For example, a separate key for `prod` that only production operators initialize.
+All secret values and file contents are stored in the database **encrypted at rest**, using envelope encryption with **XChaCha20-Poly1305** or **AES-256-GCM**. Every secret, file, and checkpoint gets its own data key wrapped by a named **encryption key**. Clients holding the `encryption_key:` [capabilities](./access-control/roles-and-capabilities.md#encryption-keys) may manage keys in the UI, over the API, or with Terraform. You can encrypt everything under one key, or point different filesystems and environments at different keys. For example, operators can configure a separate key for `prod` data that only select clients may manage.
 
 ```mermaid
 flowchart LR
@@ -28,7 +28,7 @@ The kind determines the source of the encryption key.
 
 | Kind                                                | Stored                                                                                              | On Cicada Core restart                                                                                                                                                      |
 | --------------------------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`Memory`](#memory-keys)                            | Core's process memory only. The key material is returned once at creation.                          | Data is not readable until an admin initializes the key (`InitializeEncryptionKey`).                                                                                        |
+| [`Memory`](#memory-keys)                            | Core's process memory only. The key material is returned once at creation.                          | Data is not readable until the key is initialized by a client holding `encryption_key:initialize` on the keys scope.                                                        |
 | [`Disk`](#disk-keys)                                | A file in Core's key directory, `/config/keys` by default, or at an absolute path on the Core host. | The key loads from the local disk and data is readable immediately.                                                                                                         |
 | [`Database`](#database-keys) (**development only**) | The key's own database row                                                                          | The key loads from the database and data is readable immediately                                                                                                            |
 | [`External`](#external-keys)                        | An external KMS or secret store                                                                     | Depends on the [provider](./providers.md) configuration. Most setups initialize automatically. The exception is a provider whose credential is encrypted with a memory key. |
@@ -43,13 +43,14 @@ By default, Core creates a [disk key](#disk-keys) named **Local** on its first s
 key_directory = "/config/keys" # CICADA_KEY_DIRECTORY
 
 ## Start without a first key. The install then has no encryption
-## key until an admin creates one. For use with Terraform.
+## key until a client holding 'encryption_key:create' creates one.
+## For use with Terraform.
 skip_first_key_creation = false # CICADA_SKIP_FIRST_KEY_CREATION
 ```
 
 ## Memory keys
 
-Cicada either generates the 32-byte key material or accepts existing material you supply. Core returns the material **once** in the creation response and stores it in its process memory only. Make sure to store it yourself in a password manager, KMS, or hardware token, since **it cannot be retrieved again**. After every Cicada restart, an admin has to **initialize the key** by providing the key material through the UI or an API call.
+Cicada either generates the 32-byte key material or accepts existing material you supply. Core returns the material **once** in the creation response and stores it in its process memory only. Make sure to store it yourself in a password manager, KMS, or hardware token, since **it cannot be retrieved again**. After every Cicada restart, a client holding `encryption_key:initialize` on the key's scope has to **initialize the key** by providing the key material through the UI or an API call.
 
 ```hcl
 resource "terraform_data" "prod_key_version" {
@@ -86,11 +87,11 @@ Terraform keeps the key material in its state, so [protect the state accordingly
 
 - **Before it is initialized**, data bound to it cannot be read or written. Devices reading affected environments or filesystems fail to receive contents.
 - The key material submitted during initialization is verified against an encrypted blob stored during key creation. Invalid key material will fail to initialize.
-- An admin can also **uninitialize** a key (`UninitializeEncryptionKey`), which drops it from Core's memory without a restart. Data encrypted with the key is no longer readable, just as after a restart.
+- A client holding `encryption_key:uninitialize` can also **uninitialize** a key, which drops it from Core's memory without a restart. Data encrypted with the key is no longer readable after the key is uninitialized.
 
 ## Disk keys
 
-Disk keys load from a base64url-encoded key file. The file lives in Core's **key directory** unless a super admin names an absolute path on the Core host. An existing file is used as is. Otherwise Cicada generates a key (or takes one you supply) and writes it there, readable only by the Core process user.
+Disk keys load from a base64url-encoded key file. The file lives in Core's **key directory** unless an admin names an absolute path on the Core host. An existing file is used as is. Otherwise Cicada generates a key (or accepts one you supply) and writes it there, readable only by the Core process user.
 
 ```toml title="core.config.toml"
 ## The directory holding Disk key files.
@@ -146,12 +147,14 @@ The provider's credential is stored encrypted under a **bootstrap key**, read fr
 
 - **Save the key creation response as a backup.** The response of `CreateEncryptionKey` carries the raw 32-byte master key, base64url encoded, in its `key` field. This is the only time Cicada hands it out. It is your disaster-recovery backup for the day the provider, or your access to it, goes away. Terraform keeps it in the state as the sensitive `generated_key` when the `cicada_encryption_key` sets `keep_generated_key = true`.
 - **One provider round trip per key**. Keys are loaded into memory at startup. A key that fails to load shows _Uninitialized_ and retries on first use.
-- **Initialize** takes the backed up key when the provider is unreachable or gone. Core verifies it against the verification blob first.
+- **Initialize** accepts the backed up key when the provider is unreachable or gone. Core verifies it against the verification blob first.
 - **Uninitialize** drops the cached key, forcing a fresh load and permission check through the provider on the next use. Revoking the credential's access prevents loading after the next restart or uninitialize. A running Core keeps its cached copy until then.
+- **Moving a key to another provider** of the same kind requires `encryption_key:custody` on the key, and `provider:attach` on the new provider.
+- **Changing the connection settings** of an external provider which keys are already attached to also requires `encryption_key:custody` on every one of the attached keys. See [Providers with keys on them](./access-control/index.md#providers-with-keys-on-them).
 
 ### Cicada keys
 
-Anchor to an encryption key on **another Cicada Core** through a [Cicada provider](./providers.md#cicada). The remote then acts [as a KMS](#cicada-as-a-kms) for the local through its `WrapKey` / `UnwrapKey` API. At creation, the local Cicada generates the master key (or takes the one you supply) and has the remote key wrap it. The local Cicada stores only the wrapped blob. On first use after each restart, the blob is unwrapped by the remote Cicada, checked against the verification blob, and cached in memory. There is no initialization step, and a stolen database is useless without access to the remote Cicada.
+Anchor to an encryption key on **another Cicada Core** through a [Cicada provider](./providers.md#cicada). The remote then acts [as a KMS](#cicada-as-a-kms) for the local through its `WrapKey` / `UnwrapKey` API. At creation, the local Cicada generates the master key (or accepts the one you supply) and has the remote key wrap it. The local Cicada stores only the wrapped blob. On first use after each restart, the blob is unwrapped by the remote Cicada, checked against the verification blob, and cached in memory. There is no manual initialization step, and a stolen database is useless without access to the remote Cicada.
 
 ```mermaid
 sequenceDiagram
@@ -206,7 +209,7 @@ resource "cicada_encryption_key" "wrapped" {
 
 #### Additional notes
 
-- The provider acts on the remote as one of that Core's users, see [Remote Cicada identities](./access-control.md#remote-cicada-identities). That user needs a grant to use the remote key with the KMS API through [implied access](./access-control.md#implied-access) or a [policy](./access-control.md#policies).
+- The provider acts on the remote as one of that Core's users, see [Remote Cicada identities](./access-control/index.md#remote-cicada-identities). That user needs to hold `encryption_key:wrap` on the remote key to use it with the KMS API. The user can attain this grant through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) with the `kms-user` role.
 - The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [For all keys](#for-all-keys), in case the remote Cicada is not accessible.
 - Every wrap and unwrap lands in the remote's [audit trail](./audit-logs.md) and names the key.
 
@@ -220,7 +223,7 @@ External keys on a Vault provider store the key material in the `key` field of a
 
 #### Settings
 
-The provider's address, namespace, KV mount and credential are set up once as a [Vault / OpenBao provider](./providers.md#vault--openbao). The key just adds the specific KV path.
+The provider's address, namespace, KV mount, and credential are set up once as a [Vault / OpenBao provider](./providers.md#vault--openbao). The key just adds the specific KV path.
 
 | Setting                          | Meaning                                                                                  |
 | -------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -262,7 +265,7 @@ The provider's identity needs `read` and `create` on the key's KV path. See [Vau
 
 ### OpenStack Key Manager (Barbican) keys
 
-External keys on a Barbican provider store the master key as a secret in an [OpenStack Key Manager](https://docs.openstack.org/barbican/latest/). On first use after each restart, the key is fetched through the Key Manager REST API, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to your OpenStack project.
+External keys on a Barbican provider store the master key as a secret in an [OpenStack Key Manager](https://docs.openstack.org/barbican/latest/). On first use after each restart, the key is fetched through the Key Manager REST API, checked against the verification blob, and cached in memory. There is no initialization step, and a stolen database is useless without access to your OpenStack project.
 
 #### Terraform example
 
@@ -298,7 +301,7 @@ External keys on an OvhKms provider combine the automatic loading of Disk keys w
 
 #### Settings
 
-The provider's endpoint, KMS domain and credential are set up once under [OVH KMS](./providers.md#ovh-kms). The key adds the service key.
+The provider's endpoint, KMS domain, and credential are set up once under [OVH KMS](./providers.md#ovh-kms). The key adds the service key.
 
 | Setting                                | Meaning                                                                                                                                     |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -371,7 +374,9 @@ The `plaintext` is never stored by Cicada, nor revealed in any logs.
 
 ### Access control
 
-In addition to being limited to keys with `kms = true`, KMS API access is additionally restricted to users in [groups](./access-control.md) with access to the key, either through a [policy](./access-control.md#policies) or [implied access](./access-control.md#implied-access). Everyone else gets a `403`, the same answer as for a key that does not exist. Every KMS API request (including refusals) is recorded in the [audit trail](./audit-logs.md), naming the user and key. The plaintext is never stored in the database, logs, or otherwise.
+In addition to being limited to keys with `kms = true`, KMS API access is also restricted to users holding `encryption_key:wrap` on the key's scope. The remote user must be granted access through through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) with the `kms-user` role. Every KMS API request (including refusals) is recorded in the [audit trail](./audit-logs.md), naming the user and key. The plaintext is never stored in the database or exposed through any logs.
+
+Renaming a key always requires `encryption_key:rename`. While implied access is on for users, renaming or restoring a key holding the `kms` flag also requires `encryption_key:wrap` on the key's scope. See [Naming](./access-control/index.md#naming) and [Renames and moves](./access-control/index.md#renames-and-moves).
 
 ```hcl
 # The remote user of a consuming Core uses the key through its group ...
@@ -384,6 +389,7 @@ resource "cicada_user" "core_b" {
 resource "cicada_policy" "core_b_kms" {
   name            = "core-b-kms"
   groups          = ["core-b"]
+  roles           = ["kms-user"]
   encryption_keys = [cicada_encryption_key.kek.id]
 }
 ```
@@ -394,7 +400,7 @@ Dedicate specific keys to use with the KMS API. Serving other Cicadas from a key
 
 ## App secrets
 
-**App secrets** are the client secrets of [stored login providers](./setup/authentication.mdx#stored-on-the-database), users' TOTP two-factor secrets, and the Mogh supporter key. They are stored on the database with envelope encryption, just like files and secrets. Rather than manage each of these resources encryption key individually, they all use the encryption key with the [_App Key_ flag](#key-flags).
+**App secrets** include the client secrets of [stored login providers](./setup/authentication.mdx#stored-on-the-database), users' TOTP two-factor secrets, and the Mogh supporter key. They are stored on the database with envelope encryption, just like secrets and files. Rather than manage each of these resources encryption key individually, they all use the encryption key with the [_App Key_ flag](#key-flags).
 
 ```hcl
 resource "terraform_data" "app_key_version" {
@@ -419,7 +425,7 @@ A new install's [first key](#the-first-key) holds the _App Key_ flag.
 :::warning
 When using a **Memory** app key, or an External key whose provider chain ends at a Memory key:
 
-If the key is not initialized (such as after a restart), TOTP codes cannot be checked and stored login providers show as disabled. Make sure there is a way for an admin user to initialize the key, such as a password login with a passkey, an API or signing key, or a login provider in the Core config file instead of the database.
+If the key is not initialized (such as after a restart), TOTP codes cannot be checked and stored login providers show as disabled. Make sure there is a way for a user holding `encryption_key:initialize` to initialize the key, such as a password login with a passkey, an API or signing key, or a login provider in the Core config file instead of the database.
 :::
 
 ## Rotation
@@ -437,11 +443,11 @@ curl -X POST https://cicada.example.com/write/RotateEncryptionKey \
 ```
 
 - **Rotate per filesystem.** Changing a filesystem's key rotates every file on it, archived files and checkpoints included. A rotation that fails part way leaves the rest on their previous keys, and flags the filesystem unhealthy with the unrotated count. Saving the key again rotates the remainder. Terraform does so on the next apply, see [Filesystems](./filesystems.md#encryption-key).
-- **Bulk move.** Admins can move everything at once between keys via `RotateEncryptionKey`.
+- **Bulk move.** `RotateEncryptionKey` moves everything at once between encryption keys, effectively "rotating" the encryption layer. It requires `encryption_key:rotate` on the current key and `encryption_key:attach` on the new one.
 
 ### Terraform example
 
-In [Terraform](./ecosystem/terraform.md), `lifecycle { create_before_destroy = true }` on every `cicada_encryption_key` makes a replacement create the new key, re-point every `encryption_key` reference and delete the old key last.
+In [Terraform](./ecosystem/terraform.md), `lifecycle { create_before_destroy = true }` on every `cicada_encryption_key` makes a replacement create the new key, re-point every `encryption_key` reference, and delete the old key last.
 
 A version number in the configuration can trigger that replacement. The built-in `terraform_data` resource holds the version, and the key's `replace_triggered_by` replaces the key when it changes. The key's `name` (and in some cases `path`) must carry the version too, since both keys exist while the rotation is happening, and key names have to be unique.
 
@@ -484,7 +490,7 @@ resource "terraform_data" "main_key_version" {
 The next `tofu apply` runs in three steps.
 
 1. Terraform creates the key `main-v2`, with a new key file.
-2. It updates `prod` and `app` to the new key. Cicada rotates their secrets, files and checkpoints onto `main-v2`.
+2. It updates `prod` and `app` to the new key. Cicada rotates their secrets, files, and checkpoints onto `main-v2`.
 3. It deletes `main-v1` last, which moves it to the Archive.
 
 The delete of `main-v1` is refused while anything else still uses it, such as resources outside the configuration. Move those with a [bulk move](#rotation), then apply again.
@@ -542,12 +548,12 @@ From then on, bumping the version rotates the key as above. The first rotation c
 
 Keys can be configured to encrypt with one of two AEAD ciphers. The cipher can be changed at any time with `UpdateEncryptionKey`, on the key page, or with [Terraform](./ecosystem/terraform.md#encryption-keys-and-rotation). A change re-encrypts everything under the key with the new cipher. Both ciphers use the same 32-byte master key, so the key material (ie. used for initialization) stays the same.
 
-| `cipher`                      | Notes                                                                                                                                                                                                                                                                                                                  |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `XChaCha20Poly1305` (default) | 192-bit random nonces, fast in software on every CPU.                                                                                                                                                                                                                                                                  |
-| `Aes256Gcm`                   | AES-256-GCM, hardware accelerated where AES-NI is available. Its 96-bit random nonces bound one key to roughly 2^32 encryptions. Every file, secret and checkpoint is one wrap of the master key, so rotate the master key (`RotateEncryptionKey` onto a fresh key) before a single key approaches billions of writes. |
+| `cipher`                      | Notes                                                                                                                                                                                                                                                                                                                   |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `XChaCha20Poly1305` (default) | 192-bit random nonces, fast in software on every CPU.                                                                                                                                                                                                                                                                   |
+| `Aes256Gcm`                   | AES-256-GCM, hardware accelerated where AES-NI is available. Its 96-bit random nonces bound one key to roughly 2^32 encryptions. Every secret, file, and checkpoint is one wrap of the master key, so rotate the master key (`RotateEncryptionKey` onto a fresh key) before a single key approaches billions of writes. |
 
-Every ciphertext (encryption file, secret, or credential) carries a **format marker** naming the cipher it was produced with. Decryption follows the marker, not the key's current setting. A key's data can mix both ciphers while a change is underway, and all of it stays readable.
+Every ciphertext (secret, file, or credential) carries a **format marker** naming the cipher it was produced with. Decryption follows the marker, not the key's current setting. A key's data can mix both ciphers while a change is underway, and all of it stays readable.
 
 ## Bound ciphertexts
 
@@ -557,10 +563,10 @@ Every ciphertext is encrypted with the `id` of the row holding it as its `associ
 | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | A file's contents                                                             | The file's id                                                                                                                                  |
 | A secret's value                                                              | The secret's id                                                                                                                                |
-| A checkpoint's data                                                           | The checkpoint's own id, not its file's or secret's. Each checkpoint is encrypted on its own and is not just a copy of the current ciphertext. |
+| A checkpoint's data                                                           | The checkpoint's own id, not its secret's or file's. Each checkpoint is encrypted on its own and is not just a copy of the current ciphertext. |
 | A provider credential, a login provider's client secret, a user's TOTP secret | The provider's or user's id                                                                                                                    |
 
-A rollback stays a decrypt and a write. [Restoring a checkpoint](./checkpoints.md) reads it back under its own id and writes the value to the file or secret, encrypted again for that row. Rotations rewrap a data key under the associated data it was wrapped with, so moving keys never changes what a ciphertext is bound to.
+[Restoring a checkpoint](./checkpoints.md) decrypts the data back under its own id, and writes the re-encrypted value to the secret or file, so ciphertext always stays bound to its row id. Similarly, key rotations will rewrap a data key with the same associated data it was wrapped with, so whatever bindings the data had before rotation are preserved.
 
 ## Archiving keys
 
