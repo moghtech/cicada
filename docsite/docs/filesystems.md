@@ -21,7 +21,7 @@ A filesystem's name is its mount directory on devices, so it is a single path co
 :::
 
 :::warning
-Renaming a filesystem changes its mount on every device, as well as the group which can read it through [implied access](./access-control.md#implied-access). Doing so requires an admin, while a policy's `filesystem_write` still covers the other settings besides the name.
+Renaming a filesystem changes its mount on every device, as well as the group which can read it through [implied access](./access-control/index.md#implied-access). Doing so requires [`filesystem:rename`](./access-control/roles-and-capabilities.md#filesystems).
 :::
 
 ## Interpolation and Environment Layering
@@ -46,17 +46,18 @@ CICADA_ADDRESS="https://cicada.example.com"
 ```
 
 - Several environments can be listed, `+`- or `,`-separated, for values that do not share a parent (`env=app/prod+shared/prod`). They apply in order: when the same name exists in several environments, **the one later in the list wins**.
-- A mount with no `env=` has no secrets available at all: templates only resolve with environments you select explicitly, and that the device is [granted](./access-control.md). The exception is a filesystem [rendered by another Cicada Core](#raw-or-rendered-contents), whose files arrive with the secrets already in them.
+- The device must hold [`secret:read`](./access-control/roles-and-capabilities.md#secrets) on any named environments.
+- A mount with no `env=` has no secrets available for interpolation. Delivery will fail if the file includes any [template placeholders without defaults](./templates.md#missing-secrets). Interpolation only ever includes the explicitly selected environments.
 
 ## History and deletion
 
-Filesystems support [checkpoints](./checkpoints.md) for version history, and deleting one archives it rather than destroying it.
+Filesystems support [checkpoints](./checkpoints.md) for version history, and deleting one archives it first rather than destroying it.
 
-| Function         | Mechanism                                                                                                  |
-| ---------------- | ---------------------------------------------------------------------------------------------------------- |
-| Version history  | Every change creates a [checkpoint](./checkpoints.md)                                                      |
-| Undo a delete    | Deleting archives the filesystem, folder, or file. Restore it from the [archive](./checkpoints.md#archive) |
-| Destroy for good | Purge the archive entry                                                                                    |
+| Function            | Mechanism                                               |
+| ------------------- | ------------------------------------------------------- |
+| Version history     | Every change creates a [checkpoint](./checkpoints.md)   |
+| Undo a delete       | Restore it from the [archive](./checkpoints.md#archive) |
+| Destroy permanently | Purge the archived entry                                |
 
 ## Encryption key
 
@@ -107,7 +108,7 @@ resource "cicada_node" "app_conf" {
 
 ### Mirror local folder
 
-To mirror a whole local folder, use the `cicada_filesystem_folder` resource. `fileset()` lists every file in the given folder, and `file()` reads each one. With this in place, adding, editing or deleting local files shows up in the next plan. Per-path permissions and interpolation modes must come from inline maps, since Terraform cannot read file modes from disk.
+To mirror a whole local folder, use the `cicada_filesystem_folder` resource. `fileset()` lists every file in the given folder, and `file()` reads each one. With this in place, adding, editing, or deleting local files shows up in the next plan. Per-path permissions and interpolation modes must come from inline maps, since Terraform cannot read file modes from disk.
 
 ```hcl
 resource "cicada_filesystem_folder" "site" {
@@ -142,11 +143,12 @@ flowchart LR
 - The provider polls every filesystem sourced from it every `poll_interval_secs` and syncs them all on **Refresh** (`RefreshProvider`), while `RefreshFilesystem` syncs just the specific single filesystem.
 - The file tree is read-only on the Cicada side while an external source is set. All edits happen at the source (eg. through commits). Other filesystem settings stay editable.
 - Clearing the source releases the filesystem back to being locally-managed, leaving the synced files in place and editable.
+- Creating a sourced filesystem requires `filesystem:create`, and `provider:attach` on the provider. Changing the source of an existing filesystem requires `filesystem:source` on it, and `provider:attach` on the provider. Clearing or refreshing the source requires `filesystem:source` alone. See all [filesystem capabilities here](./access-control/roles-and-capabilities.md#filesystems).
 - Deleting a provider archives it. Syncing stops, but the sources keep their filesystems locked so half-stale trees are not edited by accident. Restoring the provider will resume syncing.
 - Permanently deleting a provider releases all attached filesystems, leaving the synced files in place and editable.
 
 :::info
-Changing the endpoint of a provider holding a credential needs the credential again in the same update. See [Changing a provider's endpoint](./access-control.md#changing-a-providers-endpoint).
+Changing the endpoint of a provider with a stored credential also requires passing the credential again in the same update to prevent exfiltration of the previously stored credential. See [Changing a provider's endpoint](./access-control/index.md#changing-a-providers-endpoint).
 :::
 
 ### Git filesystems
@@ -173,7 +175,7 @@ resource "cicada_filesystem" "web" {
 }
 ```
 
-- **Test Repository** on the provider lists the remote's refs for a repository, verifying the endpoint, credential and repository before a filesystem names it.
+- **Test Repository** on the provider lists the remote's refs for a repository, verifying the endpoint, credential, and repository before a filesystem names it.
 - A fetch receives the ref's whole tree, whatever the subpath. There is a 2 GiB fetch limit.
 
 ### Cicada filesystems
@@ -189,7 +191,7 @@ A filesystem sourced from a [Cicada provider](./providers.md#cicada) mirrors a f
 | **Remote Environments** (`source_environments`) | Empty by default (raw contents). Listing remote environments makes the remote render the files, see [Raw or rendered contents](#raw-or-rendered-contents). |
 | `git_ref`                                       | Does not apply, a Cicada source has no ref: setting it is refused with `400`.                                                                              |
 
-The remote user needs read on the remote filesystem, and on each listed environment, see [Remote Cicada identities](./access-control.md#remote-cicada-identities).
+The remote user needs read on the remote filesystem and on each listed environment, see [Remote Cicada identities](./access-control/index.md#remote-cicada-identities).
 
 #### Terraform example
 
@@ -207,7 +209,7 @@ resource "cicada_filesystem" "app" {
 
 #### What is synced
 
-- **Files**, with their contents and permissions, masked to `0777` so setuid, setgid and sticky bits never reach devices.
+- **Files**, with their contents and permissions, masked to `0777` so setuid, setgid, and sticky bits never reach devices.
 - **Folders**, derived from the files as with git, so an empty remote folder is not mirrored.
 - **Interpolation modes** of the files. See [Raw or rendered contents](#raw-or-rendered-contents). Changing a file's interpolation mode on an external Cicada sourced filesystem is refused with `400`.
 
@@ -219,7 +221,3 @@ A Cicada source syncs its files in one of two ways, chosen per filesystem with `
 | --------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Raw** (the default) | empty                                                                         | The files pre-interpolation as stored on the remote. They interpolate with the environments from the local Cicada.                                                       |
 | **Rendered**          | remote environments, by id or path, applied in order with later ones winning. | The remote Core interpolates the files with those environments before delivery. They arrive with the secrets inline. Every file is stored with interpolation `Disabled`. |
-
-:::note
-Interpolation requires the remote user to be granted read on every listed environment as well as the remote filesystem.
-:::
