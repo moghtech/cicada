@@ -1,6 +1,6 @@
 # Providers
 
-A **provider** is a connection to an external service. It holds the service's endpoint and authentication method, and "provides" them for any number of other resources to use the service. Admins manage providers in the UI, over the [API](./ecosystem/api.md), or with [Terraform](./ecosystem/terraform.md).
+A **provider** is a connection to an external service. It holds the service's endpoint and authentication method, and "provides" them for any number of other resources to use the service. Clients holding the `provider:` [capabilities](./access-control/roles-and-capabilities.md#providers) may manage providers in the UI, over the [API](./ecosystem/api.md), or with [Terraform](./ecosystem/terraform.md).
 
 ```mermaid
 flowchart LR
@@ -19,11 +19,11 @@ flowchart LR
 
 ## Settings
 
-Every provider kind takes these settings. Each provider may take additional settings, listed below.
+Every provider kind accepts these settings. Each provider may accept additional settings, listed below.
 
 | Setting                                  | Meaning                                                                                                                                                                                    |
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Name** (`name`)                        | Unique among active providers. Names label the provider in lists, errors and log lines.                                                                                                    |
+| **Name** (`name`)                        | Unique among active providers. Names label the provider in lists, errors, and log lines.                                                                                                   |
 | **Kind** (`kind`)                        | One of the kinds above. Fixed at creation.                                                                                                                                                 |
 | **Endpoint** (`endpoint`)                | The service's base URL. The rules per kind are under [Endpoints](#endpoints).                                                                                                              |
 | **Cache TTL** (`cache_ttl_secs`)         | Kinds serving secrets. Fetched values are served from Core's memory cache for this many seconds before they are fetched again, per mapping. Default `120`.                                 |
@@ -40,17 +40,17 @@ Endpoints are plain base URLs without a trailing slash.
 | `/srv/repos`, `file:///srv/repos`         | Only `Git`. The repository is then sourced from the host filesystem.                            |
 | `https://user:password@vault.example.com` | No. The credential belongs in the credential field, where it is encrypted and kept out of logs. |
 
-Changing a provider's `endpoint` needs its credential again in the same update. Cicada will never send a stored credential to a new endpoint. The same goes for a Barbican or OVH KMS provider's `auth_endpoint` and a Cicada provider's `credential_id`. See [Changing a provider's endpoint](./access-control.md#changing-a-providers-endpoint).
+Changing a provider's `endpoint` needs its credential again in the same update. Cicada will never send a stored credential to a new endpoint to prevent exfiltration. The same goes for a Barbican or OVH KMS provider's `auth_endpoint` and a Cicada provider's `credential_id`. See [Changing a provider's endpoint](./access-control/index.md#changing-a-providers-endpoint).
 
 ## Credentials
 
 A provider authenticates with the endpoint using its credential, stored encrypted on the database or read from a file on the Core host. A Vault, Barbican, or Cicada provider can also log in with a workload identity, and then holds no credential. Only use the file option with an agent that delivers short lived credentials to Core, otherwise it is the weakest option.
 
-| Storage                                      | Who delivers and rotates it                                                                                                                                                                     | What guards it                                                                                                                                                                                           |
-| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Encrypted on the database** (`credential`) | An admin, through the API, the UI or Terraform. Rotating it is an API call.                                                                                                                     | The `encryption_key`. The host's key file and the database are useless alone, and the credential stays revocable while an attacker works to decrypt it. Use this when services issue static credentials. |
-| **Workload identity** (`jwt_path`)           | The issuing platform, through a token file such as a projected Kubernetes service account token. Used with Vault's JWT login, Keystone's federated login or the remote Cicada's token exchange. | The token lives an hour and names only this Core.                                                                                                                                                        |
-| **Files on the Core host** (`token_path`)    | An agent outside Cicada, such as Vault Agent or a mounted Kubernetes Secret. Read on every use. The agent rotates it without touching the API.                                                  | Nothing in Cicada. Whoever reads the host disk holds a live credential. Pick it when the agent keeps the file short lived. A static token in a file is the weakest option.                               |
+| Storage                                      | Who delivers and rotates it                                                                                                                                                                      | What guards it                                                                                                                                                                                           |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Encrypted on the database** (`credential`) | A client holding `provider:connect`, through the API, the UI, or Terraform. Rotating it is an API call.                                                                                          | The `encryption_key`. The host's key file and the database are useless alone, and the credential stays revocable while an attacker works to decrypt it. Use this when services issue static credentials. |
+| **Workload identity** (`jwt_path`)           | The issuing platform, through a token file such as a projected Kubernetes service account token. Used with Vault's JWT login, Keystone's federated login, or the remote Cicada's token exchange. | The token lives an hour and names only this Core.                                                                                                                                                        |
+| **Files on the Core host** (`token_path`)    | An agent outside Cicada, such as Vault Agent or a mounted Kubernetes Secret. Read on every use. The agent rotates it without touching the API.                                                   | Nothing in Cicada. Whoever reads the host disk holds a live credential. Pick it when the agent keeps the file short lived. A static token in a file is the weakest option.                               |
 
 - Stored credentials are write-only. Reads report only that a credential exists and which encryption key wraps it.
 - Move the stored credential to another encryption key on the provider page in the UI or with Terraform.
@@ -91,7 +91,7 @@ The provider authenticates as a dedicated non-admin user of the remote, granted 
 | **Signing key**       | `credential` / `token_path`                  | The private key of one of the remote user's [signing keys](./ecosystem/api.md#signing-keys), with `credential_id` empty. Each request is signed for the host of the remote Cicada's address, and the private key never leaves this Cicada.                                                       |
 | **API key**           | `credential_id`, `credential` / `token_path` | The API key (`K_…_K`) of the remote user, with its secret (`S_…_S`) as the credential. The secret is sent only to the remote's `CreateApiToken` endpoint, which returns a one hour [API token](./ecosystem/api.md#short-lived-api-tokens) used for subsequent requests.                          |
 
-`auth_endpoint` does not apply. See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user and its keys.
+`auth_endpoint` does not apply. See [Remote Cicada identities](./access-control/index.md#remote-cicada-identities) for setting up the remote user and its keys.
 
 ### Terraform example
 
@@ -102,7 +102,7 @@ resource "cicada_provider" "upstream" {
   name     = "upstream"
   kind     = "Cicada"
   endpoint = "https://cicada.upstream.example.com"
-  jwt_path = "/var/run/secrets/tokens/cicada" # super admin
+  jwt_path = "/var/run/secrets/tokens/cicada" # admin only
 }
 
 # Signing key of the remote user.
@@ -131,12 +131,12 @@ Over plain `http://`, secret values and file contents cross the network unencryp
 
 ### Additional notes
 
-- Use a dedicated remote user and give the credential a [source IP whitelist](./access-control.md#source-ip-whitelists). A remote user with admin rights is logged as a warning, since the provider only needs read grants. See [Remote Cicada identities](./access-control.md#remote-cicada-identities).
-- Cicadas can chain, with the remote sourcing its own secrets, filesystems or keys from a third Cicada.
+- Use a dedicated remote user and give the credential a [source IP whitelist](./access-control/index.md#source-ip-whitelists). A remote user with admin rights is logged as a warning, since the provider only needs the `reader` role. See [Remote Cicada identities](./access-control/index.md#remote-cicada-identities).
+- Cicadas can chain, with the remote sourcing its own secrets, filesystems, or keys from a third Cicada.
 
 ## Git
 
-A `Git` provider hosts repositories which can in turn source [filesystems](./filesystems.md#git-filesystems). The provider stores the endpoint and access token, while each sourced filesystem names the repository path (`org/configs`). The two are appended to form the clone URL.
+A `Git` provider hosts repositories which can in turn source [filesystems](./filesystems.md#git-filesystems). The provider stores the endpoint and access token, while each sourced filesystem names the repository path (`<namespace>/<repository>`). The two are appended to form the clone URL.
 
 ### Settings
 
@@ -146,7 +146,7 @@ A `Git` provider hosts repositories which can in turn source [filesystems](./fil
 
 ### Authentication methods
 
-A git host takes an https token, or none for public repositories. Store the token in Cicada, or point at a file an agent renews on the Core host, such as a GitHub App installation token a sidecar mints.
+A git host accepts an https token, or none for public repositories. Store the token in Cicada, or point at a file an agent renews on the Core host, such as a GitHub App installation token mounted by a sidecar.
 
 | Method          | Attributes                  | Meaning                                                                                                                |
 | --------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -175,7 +175,7 @@ resource "cicada_provider" "github_public" {
 
 ### Additional notes
 
-- **Test Repository** (`TestRepository`) lists the remote's refs for a repository on the provider, verifying the endpoint, credential and repository. Creating a git provider verifies nothing, since the host names no repository to reach.
+- **Test Repository** (`TestRepository`) lists the remote's refs for a repository on the provider, verifying the endpoint, credential, and repository. Creating a git provider verifies nothing, since the host names no repository to reach.
 - Cicada keeps a bare clone of each synced repository under `repo_cache_directory`. It is purely a cache, safe to clear at any time and fine on tmpfs, and anything missing is refetched on the next sync.
 
 ## Vault / OpenBao
@@ -211,9 +211,9 @@ resource "cicada_provider" "vault" {
   name     = "vault"
   kind     = "Vault" # or OpenBao, identical API
   endpoint = "https://vault.example.com:8200"
-  jwt_path = "/var/run/secrets/tokens/vault" # super admin
+  jwt_path = "/var/run/secrets/tokens/vault" # admin only
   role     = "cicada"                        # the Vault role
-  # auth_mount = "auth/kubernetes"           # the default; auth/jwt takes the same login
+  # auth_mount = "auth/kubernetes"           # the default; auth/jwt accepts the same token
 }
 
 # AppRole login on a namespaced Vault, its KV v2 engine mounted at a nested path.
@@ -224,7 +224,7 @@ resource "cicada_provider" "vault_approle" {
   namespace      = "admin"                            # optional: HCP Vault Dedicated, or a Vault Enterprise namespace
   kv_mount       = "teams/a"                          # optional: key and mapping paths are then locations under this mount
   credential_id  = var.vault_role_id                  # the AppRole role id, the credential is then its secret id
-  credential     = var.vault_secret_id                # or token_path = "/var/lib/cicada/vault-secret-id" (super admin)
+  credential     = var.vault_secret_id                # or token_path = "/var/lib/cicada/vault-secret-id" (admin only)
   encryption_key = cicada_encryption_key.bootstrap.id # optional: the bootstrap key, else the default key
   # auth_mount = "auth/team-approle"                  # optional: where AppRole is mounted, default auth/approle
 }
@@ -234,7 +234,7 @@ resource "cicada_provider" "vault_token" {
   name       = "vault-token"
   kind       = "Vault"
   endpoint   = "https://vault.example.com:8200"
-  token_path = "/run/secrets/vault-token" # super admin; or credential = var.vault_token with encryption_key
+  token_path = "/run/secrets/vault-token" # admin only; or credential = var.vault_token with encryption_key
 }
 ```
 
@@ -290,7 +290,7 @@ A `Barbican` provider connects to [OpenStack Key Manager](https://docs.openstack
 
 ### Authentication methods
 
-Two authentication methods fit Barbican. An application credential is most common, which is just a static id / secret stored in Cicada. Keystone's federated login can also take a pod's projected service account token instead, on a cloud whose Keystone trusts the cluster as an identity provider.
+Two authentication methods fit Barbican. An application credential is most common, which is just a static id / secret stored in Cicada. Keystone's federated login can also accept a pod's projected service account token instead, on a cloud whose Keystone trusts the cluster as an identity provider.
 
 | Method                     | Attributes                                                        | Meaning                                                                                                                                                                                                                                                                                                                                     |
 | -------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -375,7 +375,7 @@ resource "cicada_provider" "ovh_mtls" {
   certificate     = file("kms-access.crt")
   certificate_key = file("kms-access.key")
   encryption_key  = cicada_encryption_key.bootstrap.id
-  # Or files on the Core host, a super admin's to set:
+  # Or files on the Core host, which only admins can set:
   # certificate_path     = "/run/secrets/kms-access.crt"
   # certificate_key_path = "/run/secrets/kms-access.key"
 }
