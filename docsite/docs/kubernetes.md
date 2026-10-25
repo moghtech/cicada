@@ -197,7 +197,7 @@ roleRef:
 
 ### 2. Create the onboarding key and grants
 
-The onboarding key binds to the Periphery [trusted issuer rule](#trust-the-cluster), so a pod onboards with its service account token. The onboarding key's [groups](./access-control.md) must give access to the required environments and filesystem. The **delete after disconnect** window automatically deletes the device of a pod that is replaced, since every pod onboards as a new device.
+The onboarding key binds to the Periphery [trusted issuer rule](#trust-the-cluster), so a pod onboards with its service account token. The onboarding key's [groups](./access-control/index.md) must give access to the required environments and filesystem. The **delete after disconnect** window automatically deletes the device of a pod that is replaced, since every pod onboards as a new device.
 
 ```hcl title="main.tf"
 resource "cicada_onboarding_key" "periphery" {
@@ -236,6 +236,7 @@ resource "cicada_filesystem_folder" "app_config" {
 resource "cicada_policy" "apps" {
   name         = "apps"
   groups       = ["apps"]
+  roles        = ["reader"]
   environments = [cicada_environment.prod.id]
   filesystems  = [cicada_filesystem.app_config.id]
 }
@@ -457,12 +458,12 @@ spec:
 #### Additional notes
 
 - The loader onboards with the same flow and environment variables as a Periphery pod, and its device shows the loaded file and environments as mounts on the device page.
-- Applications can also take `cicada://.env?env=app/prod` in the `CONFIG_PATHS` list to load environments directly as [env file sources](./application-loader.md#environments-as-a-configuration-source).
+- Applications can also accept `cicada://.env?env=app/prod` in the `CONFIG_PATHS` list to load environments directly as [env file sources](./application-loader.md#environments-as-a-configuration-source).
 - With the device key stored in the `keys` volume, the exit-and-restarts keep the same key and the app runs as the same device. If the pod is replaced, it still onboards again as a new device, so keep a **delete after disconnect** window on the onboarding key.
 
 ## Secrets Store CSI driver
 
-The [Secrets Store CSI driver](https://secrets-store-csi-driver.sigs.k8s.io/) with HashiCorp's Vault provider mounts secrets as files into a pod. The contents are fetched when the pod starts and refreshed by the driver's rotation poll. The provider logs in with the **pod's own** service account token, so each service account still gets a trusted issuer rule of its own (or a single rule matching the namespace), with each given [groups](./access-control.md) to read the required environments.
+The [Secrets Store CSI driver](https://secrets-store-csi-driver.sigs.k8s.io/) with HashiCorp's Vault provider mounts secrets as files into a pod. The contents are fetched when the pod starts and refreshed by the driver's rotation poll. The provider logs in with the **pod's own** service account token, so each service account still gets a trusted issuer rule of its own (or a single rule matching the namespace), with each given [groups](./access-control/index.md) to read the required environments.
 
 ```bash
 helm upgrade --install csi-secrets-store secrets-store-csi-driver \
@@ -520,12 +521,13 @@ spec:
 
 ## External Secrets Operator
 
-An [External Secrets Operator](https://external-secrets.io/) `SecretStore` logs in with the operator's service account token through the Cicada vault apis's Kubernetes auth path, naming the [trusted issuer rule](#trust-the-cluster) as its role. Each `ExternalSecret` reads secrets by their environment path into a Kubernetes Secret that the operator refreshes every `refreshInterval`. The trusted issuer rule must be given [groups](./access-control.md) to read the required environments.
+An [External Secrets Operator](https://external-secrets.io/) `SecretStore` logs in with the operator's service account token through the Cicada vault apis's Kubernetes auth path, naming the [trusted issuer rule](#trust-the-cluster) as its role. Each `ExternalSecret` reads secrets by their environment path into a Kubernetes Secret that the operator refreshes every `refreshInterval`. The trusted issuer rule must be given [groups](./access-control/index.md) to read the required environments.
 
 ```hcl title="main.tf"
 resource "cicada_policy" "external_secrets" {
   name         = "external-secrets"
   groups       = ["external-secrets"]
+  roles        = ["reader"]
   environments = [cicada_environment.prod.id]
 }
 ```
