@@ -133,6 +133,7 @@ Over plain `http://`, secret values and file contents cross the network unencryp
 
 - Use a dedicated remote user and give the credential a [source IP whitelist](./access-control/index.md#source-ip-whitelists). A remote user with admin rights is logged as a warning, since the provider only needs the `reader` role. See [Remote Cicada identities](./access-control/index.md#remote-cicada-identities).
 - Cicadas can chain, with the remote sourcing its own secrets, filesystems, or keys from a third Cicada.
+- A `token_path` file has to match the method. Core refuses a file holding a private key in API key mode, so a signing key is never sent as a secret.
 
 ## Git
 

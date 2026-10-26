@@ -16,7 +16,7 @@ New user registrations are controlled by these options.
 | `disable_user_registration = true` | No sign-ups at all after the first user, with a password or through any provider. Stored providers can refuse sign-ups individually with `registration_disabled`.                         |
 
 :::info
-The first user created on a Cicada instance always becomes an enabled [admin](../access-control/index.md#admins). Core can also create this user from the config, along with a signing key for use with hands-free bootstrapping automations. See [First login](./index.mdx#first-login).
+The first user created on a Cicada instance always becomes an enabled [admin](../access-control/index.md#user-flags). Core can also create this user from the config, along with a signing key for use with hands-free bootstrapping automations. See [First login](./index.mdx#first-login).
 :::
 
 ## Local login
@@ -61,7 +61,7 @@ google_oauth_client_secret = "..."
 
 ### Stored on the database
 
-Any number of OIDC / GitHub / Google providers can be stored on the database. [**Only admins**](../access-control/index.md#admins) can manage them on the **Login** page or with the [Terraform provider](../ecosystem/terraform.md).
+Any number of OIDC / GitHub / Google providers can be stored on the database. [**Only admins**](../access-control/index.md#admin-only-capabilities) can manage them on the **Login** page or with the [Terraform provider](../ecosystem/terraform.md).
 
 ```hcl title="main.tf"
 resource "cicada_login_provider" "sso" {
@@ -150,7 +150,7 @@ oidc_allowed_groups = ["cicada"]
 oidc_additional_scopes = []
 ```
 
-- A provider never makes a user an admin. To let a group manage Cicada, grant the group the [`manager` role](../access-control/roles-and-capabilities.md#roles) through a policy. See [Admins](../access-control/index.md#admins).
+- A provider never makes a user an admin. To let a group manage Cicada, grant the group the [`manager` role](../access-control/roles-and-capabilities.md#roles) through a policy. See [The `manager` role](../access-control/index.md#the-manager-role).
 - A group that was granted to a user manually (inside Cicada) is never removed even when an OIDC provider later drops it, and neither is a group which a different login provider granted to the user. Similarly, unlinking a login or deleting a stored provider takes away all groups that provider had previously applied.
 
 :::warning
@@ -442,7 +442,7 @@ Each rule acts as **its own user**, `workload-<rule name>`, created on the rule'
 - **Groups and enabled state** are managed strictly on the rule and are re-applied on every token exchange. Neither can be edited on the user: `UpdateUser` refuses them with `400`, and the UI shows them read-only.
 - **The username and the source IP whitelist** are editable by a client holding `user:update` over the rule's groups.
 - **Cannot have credentials of their own**: no password, 2FA, API keys, signing keys, or linked logins are allowed. They do not count as the first user of a fresh instance.
-- **Running the [Terraform provider](../ecosystem/terraform.md#authentication) from CI** requires a group whose policy holds the `manager` role over `["*"]` scopes. It then manages everything but the [admin-only powers](../access-control/index.md#admins), such as managing login providers and trusted issuers themselves.
+- **Running the [Terraform provider](../ecosystem/terraform.md#authentication) from CI** requires a group whose policy holds the `manager` role over `["*"]` scopes. It then manages everything but the [admin-only powers](../access-control/index.md#admin-only-capabilities), such as managing login providers and trusted issuers themselves.
 - **User management capabilities can still mint credentials.** An issuer rule holding `user:create` can create users with passwords. Those credentials can then outlive the issued tokens themselves. Grant the capability only where to workloads that really need it.
 - **A rule's `id`**, generated when the issuer is saved, identifies the associated user. Terraform keeps a rule's identity by `name` across updates, so renaming a rule there replaces its user.
 - **The [Vault API](../ecosystem/vault-api.md#authentication)** can log in workload users through a similar exchange: `POST /vault/v1/auth/jwt/login` to retrieve a short-lived Cicada token, and `POST /vault/v1/auth/kubernetes/login` for Vault's Kubernetes auth method (using a pod's service account token). The exchanged token is accepted as `X-Vault-Token`.

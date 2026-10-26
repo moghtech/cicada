@@ -87,7 +87,7 @@ With that applied, any machine started with the onboarding key comes up in the `
 
 The provider authenticates with one credential: an API key pair, a [signing key](./api.md#signing-keys) (both created on your profile page) or a JWT. The credentials are verified when the provider is configured.
 
-The user behind the credential needs the capabilities of the resources it manages. A user in a group whose policy holds the `manager` role over `["*"]` scopes manages everything but the admin-only resources. It does not need the admin flag. The admin-only resources need an admin's key. These are login providers, trusted issuers, the supporter key, paths on the Core host, the `app` and `kms` key flags, and admin users. See [Admins](../access-control/index.md#admins).
+The user behind the credential needs the capabilities of the resources it manages. A user in a group whose policy holds the `manager` role over `["*"]` scopes manages everything but the admin-only resources. It does not need the admin flag. The admin-only resources need an admin's key. These are login providers, trusted issuers, the supporter key, paths on the Core host, the `app` and `kms` key flags, and admin users. See [Admin-only capabilities](../access-control/index.md#admin-only-capabilities).
 
 ```hcl
 resource "cicada_policy" "terraform" {

@@ -1,6 +1,6 @@
 # Access Control
 
-Cicada has a granular access control model, enabling admins to scope client access only to intended data and capabilities. The core premise is that **groups** grant access when given to **users** and **devices**. For basic permissioning, group members implicitly can read the environment and filesystem with exactly the same name ([implied access](#implied-access)). [**Policies**](#policies) cover more complex rules. A policy grants its groups [capabilities](#capabilities), such as `secret:read` or `device:update`, over [scopes](#scopes). Scopes name [environments](../environments.md), [filesystems](../filesystems.md), encryption keys, providers, and the groups a policy manages. [Roles](#roles) bundle common sets of capabilities.
+Cicada has a granular access control model, enabling admins to scope client access only to intended data and capabilities. The core premise is that **groups** grant access when given to **users** and **devices**. For basic permissioning, group members implicitly can read the environment and filesystem with exactly the same name ([implied access](#implied-access)). [**Policies**](#policies) cover more complex rules. A policy grants its groups [capabilities](#capabilities), such as `secret:read` or `device:update`, over [scopes](#scopes). Scopes name [environments](../environments.md), [filesystems](../filesystems.md), [encryption keys](../encryption.md), [providers](../providers.md), and the other groups a policy manages (`managed_groups`). [Roles](#roles) bundle common sets of capabilities, making policies less repetitive and easier to write.
 
 ```mermaid
 flowchart LR
@@ -60,16 +60,16 @@ resource "cicada_user" "alice" {
 
 User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor. All of this is covered in [Authentication](../setup/authentication.mdx).
 
-### Admins
+### User flags
 
-Two flags control user access, `enabled` and `admin`. Users can never change them on themselves.
+Two flags control user access, `enabled` and `admin`. Users are not allowed to change these flags on themselves.
 
 | Flag      | Grants                                                                                                                                     | Who sets it                                                                                                                                          |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `enabled` | Log in and API access. When a user is disabled, any open sessions stop working. Every API key is refused with `403` _User is not enabled_. | A client holding `user:update` over the user's groups, or an admin. New users start disabled until enabled, unless `enable_new_users = true` is set. |
-| `admin`   | Every [capability](#capabilities) on all [scopes](#scopes), plus the admin-only capabilities below.                                        | Another admin. The [first user](#the-first-user) starts as one.                                                                                      |
+| `admin`   | Every [capability](#capabilities) on all [scopes](#scopes), plus the admin-only capabilities below.                                        | Only another `admin`. The [first user](#the-first-user) is given admin when created.                                                                 |
 
-#### Admin-only capabilities
+### Admin-only capabilities
 
 - **Setting or clearing the `admin` flag** on another user.
 - **Acting on another admin.** That covers any edit or delete, `enabled` included, plus ending the admin's sessions.
@@ -84,9 +84,15 @@ Two flags control user access, `enabled` and `admin`. Users can never change the
 These rules protect admin capabilities:
 
 - **Login providers and trusted issuers cannot create admins.** The groups they assign grant access like any other group. See [OIDC group mapping](../setup/authentication.mdx#oidc-group-mapping) and [Workload users](#workload-users).
-- **Non-admins with identity capabilities cannot manage admins.** See [Identity scope](#identity-scope).
+- **Non-admins with identity capabilities still cannot manage admins.** See [Identity scope](#identity-scope).
 
-To delegate without the admin flag, grant the `manager` role through a policy. It holds every capability and no admin-only power. The policy's users manage all of Cicada but the admins and the admin-only powers.
+### The first user
+
+The first user to sign up becomes an enabled admin. Cicada can also [create that user from the config](../setup/index.mdx#first-login).
+
+### The `manager` role
+
+To delegate admin-level access and capabilities on Cicada resources without the admin flag, grant the `manager` role through a policy. Users granted this example `managers` policy (shown below) manage everything in Cicada, including non-admin users and their policies, besides the [admin-only capabilities](#admin-only-capabilities). Note that the policy still needs to name scopes, in this case using `*` to cover everything.
 
 ```hcl
 resource "cicada_policy" "managers" {
@@ -101,11 +107,9 @@ resource "cicada_policy" "managers" {
 }
 ```
 
-The role's identity capabilities and policy writes reach as far as `managed_groups`. With `["*"]` they reach every user without admin, every device and onboarding key, and every policy. See [Policy scope](#policy-scope).
-
-### The first user
-
-The first user to sign up becomes an enabled admin. Cicada can also [create that user from the config](../setup/index.mdx#first-login).
+:::info
+The [identity capabilities](./roles-and-capabilities.md#users) on the `manager` role are scoped by `managed_groups`. With `["*"]` they reach every user without admin, every device and onboarding key, and every policy. See [Policy scope](#policy-scope).
+:::
 
 ### Workload users
 
@@ -148,96 +152,67 @@ Keys are self-service. A user manages **their own** from the profile page. A cli
 
 ### Paths on the Core host
 
-Some fields point Core at its own disk. Setting or changing one requires an **admin**, on create and update alike. Anyone else gets `403`.
+Some fields point Cicada Core to absolute paths on its own disk. Setting or changing one requires an **admin** for both create and update alike. The reason is that whoever sets both the path and the endpoint can make Cicada read any file and send it to a server of their choice. That may include the JWT secret, which is enough to forge an admin's session and break out of the access control system. The rule keeps that power only with admins, who hold every privilege anyway. A [Terraform workspace](../ecosystem/terraform.md) managing these sensitive fields requires an admin credential and should be highly protected.
 
-| Field                                                                    | On which resource                                                    | What Core does with the file                                                                                                                                                                                                                                         |
-| ------------------------------------------------------------------------ | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `path`, when absolute                                                    | A Disk [encryption key](../encryption.md#disk-keys)                  | Reads the key file, and writes it when creating the key finds none there. A relative path, or none, names a file inside Core's key directory, which `encryption_key:create` / `encryption_key:update` may set                                                        |
-| `token_path`                                                             | A [provider](../providers.md#credentials)                            | Sends its contents to the provider's endpoint, as the Vault token header, in the Barbican authentication request, as the git password, or as the API secret to the remote Core's `CreateApiToken` for a [Cicada provider](#remote-cicada-identities) with an API key |
-| `token_path`                                                             | A Cicada provider with a signing key                                 | Signs with the file's key and never sends it. Core checks the file against the provider's auth mode first (an API secret has to look like `S_…_S`), so it never sends a private key as a secret                                                                      |
-| `certificate_path` / `certificate_key_path`                              | An [OVH KMS provider](../providers.md#ovh-kms)                       | Presents them as the mTLS client certificate and key to the KMS                                                                                                                                                                                                      |
-| `jwt_path`                                                               | A Vault, Barbican, or Cicada [provider](../providers.md#credentials) | Reads the workload identity token and presents it to the endpoint's login: a Vault JWT login, Keystone's federated login, or the remote Core's token exchange. The token lives an hour, but it is a live identity for that hour                                      |
-| `endpoint` that is not an `https://` URL (a local path, a `file://` URL) | A [git provider](../providers.md#git)                                | Git clones straight off the Core host                                                                                                                                                                                                                                |
+| Field                                                                    | Resource                                                             |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| `path`, when absolute                                                    | A Disk [encryption key](../encryption.md#disk-keys)                  |
+| `token_path`                                                             | A [provider](../providers.md#credentials)                            |
+| `certificate_path` / `certificate_key_path`                              | An [OVH KMS provider](../providers.md#ovh-kms)                       |
+| `jwt_path`                                                               | A Vault, Barbican, or Cicada [provider](../providers.md#credentials) |
+| `endpoint` that is not an `https://` URL (a local path, a `file://` URL) | A [git provider](../providers.md#git)                                |
 
 ```hcl
 resource "cicada_provider" "vault" {
   name       = "vault"
   kind       = "Vault"
   endpoint   = "https://vault.example.com"
-  token_path = "/var/lib/cicada/vault-token" # a file on the Core host: admin only
+  token_path = "/var/lib/cicada/vault-token" # Sets absolute path on the Core host. Admin only.
 }
 ```
 
-The reason is what Core does with the file. Whoever sets both the path and the endpoint can make Core read any file its process can read and send it to a server of their choice. That includes the JWT secret, which is enough to forge an admin's session, as well as the database password and Disk key files. The rule keeps that power with admins, who hold every privilege anyway. The [Terraform provider](../ecosystem/terraform.md) therefore needs an admin's API key for these fields.
-
-<details>
-<summary>Clearing or re-sending a path, and providers with keys on them</summary>
-
-Clearing a path needs no admin, since Core then reads nothing. Neither does sending the stored value back unchanged, which is no change. Every other field of these resources follows its capability. A provider an encryption key lives on is the exception. Changing its connection or credential, a cleared path included, requires `encryption_key:custody`, see [Providers with keys on them](#providers-with-keys-on-them).
-
-</details>
+:::note
+Non-admins holding `encryption_key:create` and `encryption_key:update` may set a relative path for `Disk` type encryption keys, which names a file strictly inside Core's key directory.
+:::
 
 ### Changing a provider's endpoint
 
-A provider sends its stored credential to its endpoint. A client allowed to edit a provider could otherwise point it at a server of their own and collect a credential they were never given. Core therefore never sends a stored credential to a new endpoint. An update changing the `endpoint` of a [provider](../providers.md) is refused with `400` unless the same request supplies the credential again, or drops it. The same goes for a Barbican or OVH KMS provider's `auth_endpoint`, since the credential is sent there to log in.
+Cicada will never send a stored credential to a new endpoint. Otherwise, a client could change the endpoint to a server of their own to exfiltrate the credential. Therefore, any update changing the `endpoint` of a [provider](../providers.md) must also supply the credential in the same update, or the update is refused. The same goes for a Barbican or OVH KMS provider's `auth_endpoint`.
 
-| Way                                    | Who may use it                                                         | What the request carries                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| -------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Inline**                             | `provider:connect`                                                     | A non-empty `credential`. For an OVH KMS provider a complete credential on its own, the token (`credential`) or a certificate with its private key                                                                                                                                                                                                                                                                                                                                    |
-| **The credential file paths, re-sent** | Admins only, like any [path on the Core host](#paths-on-the-core-host) | Every path the provider stores, each sent again (even unchanged) or cleared with an empty string: `token_path`, and on an OVH KMS provider `certificate_path` and `certificate_key_path`. A stored path left out would still be read and sent to the new endpoint, so that update is refused too, and the `400` does not name the missing path. Anyone else may send a stored path back unchanged, but it does not count. A workload identity counts the same: send `jwt_path` again. |
-| **`clear_credential: true`**           | `provider:connect`, on a git provider only                             | Nothing. The provider moves without a token, as for public repositories, since nothing stored can reach the new endpoint                                                                                                                                                                                                                                                                                                                                                              |
-
-- Anyone but an admin changing the endpoint of a provider that reads its credential from a file enters the credential inline. This moves the provider to database storage.
 - A provider holding no credential, inline or on files, changes its endpoint freely. One example is a git provider for public repositories. Creating a provider is unaffected.
-- The provider pages in the UI ask for the credential when the endpoint changes. The [Terraform provider](../ecosystem/terraform.md) sends the configured one along, or drops the stored one from a git provider configured without a credential.
-
-<details>
-<summary>Normalized endpoints, OVH KMS parts, and Cicada credential_id</summary>
-
-- An endpoint equal to the stored one once normalized (surrounding whitespace, a trailing `/`) is no change. An update may send the stored endpoint back along with other fields and needs nothing more.
-- On an OVH KMS provider the parts sent replace the stored credential when the endpoint moves. A token sent alone drops a stored certificate, and the other way round. Without an endpoint change, a partial update keeps the stored part instead.
-- A [Cicada](../providers.md#cicada) provider always holds a credential or a workload identity. Its endpoint never moves without the credential sent again, and dropping the credential is refused.
-- Its `credential_id` is the remote API key, which also chooses the auth mode. It follows the endpoint's rule. Changing it to another key or to the other mode (setting it on a provider in signing key mode, clearing it with `""` on one in API key mode) is refused with `400` unless the same request supplies the credential again, inline or as an admin's `token_path`. The stored credential belongs to the old key or mode. Sending the stored value back is no change.
-- A Cicada provider whose endpoint, credential, or `credential_id` changes is verified against the remote before the update is stored.
-- An update storing a new credential is refused with `409` when another update changed the `credential_id` meanwhile, since the credential was checked against the previous one.
-
-</details>
+- The provider pages in the UI ask for the credential again when the endpoint changes. The [Terraform provider](../ecosystem/terraform.md) will send the configured one along in the update request.
 
 ### Providers with keys on them
 
-Every load of an External key goes through its provider. The provider's endpoint is handed the key's location on the KMS, or its wrapped material, so a provider pointed elsewhere could capture the key. Taking that risk is **key custody**, the `encryption_key:custody` capability on the key.
+Every load of an External key goes through its provider, and the answer from the provider contains the key itself. A user could update a provider to point at a compromised endpoint, which could relay the load and read the key off the response. Because of this, access is restricted only to the purpose-made [`encryption_key:custody` capability](./roles-and-capabilities.md#encryption-keys).
 
 - **Changing the connection or credential** of a provider keys live on, archived keys included, requires `encryption_key:custody` on every key on it. `provider:connect` alone gets `403`.
-- **The connection and credential** are the `endpoint`, the `auth_endpoint`, the `credential_id`, the inline credential and its certificate parts, the credential file paths, the workload identity (`jwt_path` and its companions), and a Vault provider's `namespace`, `kv_mount`, and `auth_mount`.
-- **The rest follows `provider:update`.** That covers renaming the provider, its cache and poll settings, and moving its stored credential to another bootstrap key.
 - **Moving a key to another provider** (`provider` on `UpdateEncryptionKey`) requires `encryption_key:custody` on the key for the same reason. It also requires `provider:attach` on the new provider. Sending the current provider is no move.
-- **Custody stands alone.** A key move needs no `encryption_key:update`. The key's settings still require `encryption_key:update`.
-- **Admins hold custody**, like every capability. A policy grants it to anyone else.
-- **No built-in role but `manager` holds custody.** Grant it to few, since it decides who can capture a key.
-- **A provider the app key loads through** requires an admin for every change but a rename or its cache and poll settings. So does a provider that another key [guarding login provider client secrets](../encryption.md#app-secrets) loads through.
+- **No built-in role but `manager` holds custody.** Grant it only when required, since it decides who may put a server of their own in a key's loading path.
+- **A provider the [app key](../encryption.md#app-secrets) loads through** requires an [admin](#admin-only-capabilities) for every sensitive change.
 
 ### Remote Cicada identities
 
-A [Cicada provider](../providers.md#cicada) acts on the remote Core as one of that Core's users, with exactly that user's grants there. Give it a user of its own, able to read what this Core sources and nothing else.
+A [Cicada provider](../providers.md#cicada) acts on the remote Cicada as one of that it's own users, and is granted access like any other. Give it a user of its own, able to read what this Cicada requires it to, and nothing else.
 
 1. **On the remote, create a dedicated user without admin**, in a group of its own. Give it a policy with the `reader` role and nothing more. Scope it to the environments mapped from here, the filesystems sourced from here, and for a [rendered](../filesystems.md#raw-or-rendered-contents) source the environments it lists. For a [wrapped key](../encryption.md#cicada-keys), grant `encryption_key:wrap` on the remote encryption key it wraps under (`encryption_keys`, or a group named like the key). A grant covers what the environments inherit, so their ancestors' values come along. A user needing only one environment, say `app/prod`, can be in the group `app/prod` instead, which reads it with no policy ([implied access](#implied-access)). Admins bypass policies, so a provider acting as one could read everything on the remote. Core logs a warning when it finds one.
 2. **Pin both to this Core's egress IPs.** Set the user's [source IP whitelist](#source-ip-whitelists), and give the key below the same list.
 3. **Sign in to the remote as that user** (it needs a password, or a login provider, for this), open **Profile**, and create one key per provider, so each can be rotated or revoked on its own. An **API key**'s `K_…_K` is the provider's `credential_id` and its `S_…_S` the provider's credential. For a **signing key**, leave `credential_id` empty. Either paste the private key the remote shows once into the provider's credential, or, better, generate the pair on this Core's host and register only its public key on the remote. The private key then never crosses the network.
 
 ```hcl title="On the remote Core"
-resource "cicada_user" "downstream" {
-  username       = "downstream-core"
-  password       = var.downstream_password # for the profile-page sign-in in step 3
-  groups         = ["downstream-core"]     # a group of its own; admin stays false
-  cidr_whitelist = ["203.0.113.10/32"]     # this Core's egress IPs
-}
-
 resource "cicada_policy" "downstream" {
   name         = "downstream-core"
   groups       = ["downstream-core"]
   roles        = ["reader"]                   # values and contents, no writes
   environments = [cicada_environment.prod.id] # exactly the environments mapped from here
   filesystems  = [cicada_filesystem.app.id]   # exactly the filesystems sourced from here
+}
+
+resource "cicada_user" "downstream" {
+  username       = "downstream-core"
+  password       = var.downstream_password # for the profile-page sign-in in step 3
+  groups         = ["downstream-core"]     # a group of its own; admin stays false
+  cidr_whitelist = ["203.0.113.10/32"]     # this Core's egress IPs
 }
 ```
 
@@ -401,7 +376,7 @@ disable_user_implied_group_access = true    # users: policies only. Devices keep
 
 ## Policies
 
-A **policy** grants its groups capabilities over scopes. Policies are additive. [Effective access](#inspecting-access) is the union of a client's [implied access](#implied-access) and all enabled policies covering its groups. There are no deny rules, and disabling a policy instantly revokes what it granted. [Admins](#admins) bypass policies, since they hold every capability.
+A **policy** grants its groups capabilities over scopes. Policies are additive. [Effective access](#inspecting-access) is the union of a client's [implied access](#implied-access) and all enabled policies covering its groups. There are no deny rules, and disabling a policy instantly revokes what it granted. [Admins](#user-flags) bypass policies, since they hold every capability.
 
 | Field             | Holds                                                                                                                                      |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -453,14 +428,14 @@ resource "cicada_policy" "platform" {
 
 Each capability applies to the scope of its kind. A policy holds one scope of each kind.
 
-| Scope             | Applies to                                                                                                                                                                                                                                                                                |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `environments`    | The [`secret:`](./roles-and-capabilities.md#secrets), [`environment:`](./roles-and-capabilities.md#environments), and [`mapping:`](./roles-and-capabilities.md#secret-mappings) capabilities                                                                                              |
-| `filesystems`     | The [`file:`](./roles-and-capabilities.md#files) and [`filesystem:`](./roles-and-capabilities.md#filesystems) capabilities                                                                                                                                                                |
-| `encryption_keys` | The [`encryption_key:`](./roles-and-capabilities.md#encryption-keys) capabilities                                                                                                                                                                                                         |
-| `providers`       | The [`provider:`](./roles-and-capabilities.md#providers) capabilities                                                                                                                                                                                                                     |
+| Scope             | Applies to                                                                                                                                                                                                                                                                               |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `environments`    | The [`secret:`](./roles-and-capabilities.md#secrets), [`environment:`](./roles-and-capabilities.md#environments), and [`mapping:`](./roles-and-capabilities.md#secret-mappings) capabilities                                                                                             |
+| `filesystems`     | The [`file:`](./roles-and-capabilities.md#files) and [`filesystem:`](./roles-and-capabilities.md#filesystems) capabilities                                                                                                                                                               |
+| `encryption_keys` | The [`encryption_key:`](./roles-and-capabilities.md#encryption-keys) capabilities                                                                                                                                                                                                        |
+| `providers`       | The [`provider:`](./roles-and-capabilities.md#providers) capabilities                                                                                                                                                                                                                    |
 | `managed_groups`  | The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), and [`user:`](./roles-and-capabilities.md#users) capabilities, and [`policy:create`, `policy:update`, and `policy:delete`](./roles-and-capabilities.md#policies) |
-| None              | The global capabilities                                                                                                                                                                                                                                                                   |
+| None              | The global capabilities                                                                                                                                                                                                                                                                  |
 
 - The global capabilities are [`policy:read`](./roles-and-capabilities.md#policies), those of [`role:`](./roles-and-capabilities.md#role-capabilities), and [`log:read`](./roles-and-capabilities.md#audit-log), [`search:read`, `count:read`, `health:read`, and `archive:list`](./roles-and-capabilities.md#search-dashboard-and-archive). They need no scope.
 - The creates are global too. These are `environment:create`, `filesystem:create`, `encryption_key:create`, and `provider:create`. A new resource is in no scope, and its creator gets no grant on it.
@@ -819,7 +794,7 @@ The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./role
 
 - A principal is inside when all of its groups fall within the managed groups. This must hold before and after the change.
 - A principal without groups is inside only `managed_groups = ["*"]`. Managing some groups never reaches the principals outside every group.
-- Admin users are never reached. Acting on an admin is an [admin-only power](#admins).
+- Admin users are never reached. Acting on an admin is an [admin-only power](#admin-only-capabilities).
 - Creating a user, device, or onboarding key needs its groups within the managed groups. Creating one without groups needs `["*"]`.
 - `user:list` only shows names and avatars. Reading a user's record requires `user:read` on it.
 - No user, device, or onboarding key is given the group `*`, which gets `400`. On a policy, `*` stands for every user.
@@ -950,7 +925,7 @@ Policies grant every capability, the control plane included. A few tiers sit out
 
 | Tier                                                        | Who                                                                                                | Sees                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Admin-only powers](#admins)                                | Admins                                                                                             | Acting on other admins and the admin flag, login providers and trusted issuers, paths on the Core host, the app key and its load chain, the `kms` flag, and the supporter key. No capability grants them                                                                                                                                                                                                                                                                        |
+| [Admin-only powers](#admin-only-capabilities)               | Admins                                                                                             | Acting on other admins and the admin flag, login providers and trusted issuers, paths on the Core host, the app key and its load chain, the `kms` flag, and the supporter key. No capability grants them                                                                                                                                                                                                                                                                        |
 | [Archived resources](../checkpoints.md#archive) by id       | Admins                                                                                             | Archived secrets, files, providers, and encryption keys, the secrets and secret mappings of an archived environment, the files of an archived filesystem, and their checkpoints. Also a soft-deleted secret's versions and metadata over the [Vault API](../ecosystem/vault-api.md#versions-delete-undelete-destroy). Everyone else gets the `404` of a missing resource, granted or not, while the [Archive page](../checkpoints.md#archive) still lists what they are granted |
 | [Checkpoint history](../checkpoints.md#reading-checkpoints) | **Users** holding `secret:list` on the secret's environment / `file:list` on the file's filesystem | `ListCheckpoints` and `GetCheckpointInfo` on that secret or file. `GetCheckpoint` returns the contents and requires `secret:read` / `file:read` there. Devices get a `403`, even on a grant                                                                                                                                                                                                                                                                                     |
 | Rendered content                                            | Devices (Periphery)                                                                                | Interpolated files, environment files, change fingerprints. Never provider topology, secret inventories, checkpoint history, usernames, or groups, which are user-only. Devices and onboarding keys read no instance metadata at all                                                                                                                                                                                                                                            |

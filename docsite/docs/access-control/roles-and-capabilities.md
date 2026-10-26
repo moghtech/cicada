@@ -28,7 +28,6 @@ A role is a named set of capabilities. Cicada ships the built-in roles below. A 
 - The table shows each role as Cicada defines it. Core keeps a built-in role at its definition until someone edits the role, see [Built-in roles](./index.md#built-in-roles).
 - `base` is what the [base policy](./index.md#the-base-policy) grants every user.
 - `manager` holds every capability. No other built-in role purges or takes [key custody](./index.md#providers-with-keys-on-them).
-- No role holds an admin-only power, since no capability grants one. See [Admins](./index.md#admins).
 
 ## Capabilities
 
