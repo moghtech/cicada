@@ -115,11 +115,10 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     ],
   },
   BuiltinRole {
-    name: "maintainer",
-    description: "Everything a writer does, plus managing \
-      environments, filesystems, secret mappings, and checkpoints. \
-      Does not include purging.",
-    includes: &["writer"],
+    name: "environment-manager",
+    description: "Manage environments and secret mappings. Does not \
+      include purging.",
+    includes: &[],
     capabilities: &[
       EnvironmentCreate,
       EnvironmentUpdate,
@@ -128,38 +127,64 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
       EnvironmentAttach,
       EnvironmentDelete,
       EnvironmentRestore,
+      MappingCreate,
+      MappingUpdate,
+      MappingMove,
+      MappingDelete,
+      EncryptionKeyAttach,
+      ProviderAttach,
+    ],
+  },
+  BuiltinRole {
+    name: "filesystem-manager",
+    description: "Manage filesystems. Does not include purging.",
+    includes: &[],
+    capabilities: &[
       FilesystemCreate,
       FilesystemUpdate,
       FilesystemRename,
       FilesystemSource,
       FilesystemDelete,
       FilesystemRestore,
-      MappingCreate,
-      MappingUpdate,
-      MappingMove,
-      MappingDelete,
-      CheckpointUpdate,
-      CheckpointDelete,
       EncryptionKeyAttach,
       ProviderAttach,
     ],
   },
   BuiltinRole {
-    name: "key-operator",
-    description: "Load encryption keys.",
+    name: "checkpoint-manager",
+    description: "Manage the checkpoints of secrets and files. Does \
+      not include access to secret values or file contents.",
     includes: &[],
-    capabilities: &[EncryptionKeyInitialize],
+    capabilities: &[
+      SecretList,
+      FileList,
+      CheckpointUpdate,
+      CheckpointDelete,
+    ],
+  },
+  BuiltinRole {
+    name: "data-manager",
+    description: "Manage secrets, files, environments, filesystems, \
+      secret mappings, and checkpoints. Does not include purging.",
+    includes: &[
+      "writer",
+      "environment-manager",
+      "filesystem-manager",
+      "checkpoint-manager",
+    ],
+    capabilities: &[],
   },
   BuiltinRole {
     name: "key-manager",
     description: "Manage encryption keys. Does not include purging, \
       key custody, or use through WrapKey / UnwrapKey.",
-    includes: &["key-operator"],
+    includes: &[],
     capabilities: &[
       EncryptionKeyRead,
       EncryptionKeyCreate,
       EncryptionKeyUpdate,
       EncryptionKeyRename,
+      EncryptionKeyInitialize,
       EncryptionKeyUninitialize,
       EncryptionKeyRotate,
       EncryptionKeyAttach,
@@ -182,12 +207,6 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     ],
   },
   BuiltinRole {
-    name: "kms-client",
-    description: "Use encryption keys through WrapKey / UnwrapKey.",
-    includes: &[],
-    capabilities: &[EncryptionKeyWrap],
-  },
-  BuiltinRole {
     name: "device-manager",
     description: "Manage devices and onboarding keys.",
     includes: &[],
@@ -206,7 +225,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   },
   BuiltinRole {
     name: "user-manager",
-    description: "Manage the users without admin.",
+    description: "Manage users. Does not include admins.",
     includes: &[],
     capabilities: &[
       UserRead,
@@ -222,13 +241,9 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     description: "Read the audit log and the metadata of every \
       entity. Does not include access to secret values or file \
       contents.",
-    includes: &[],
+    includes: &["base"],
     capabilities: &[
       LogRead,
-      SearchRead,
-      CountRead,
-      HealthRead,
-      ArchiveList,
       SecretList,
       FileList,
       MappingList,
@@ -245,19 +260,19 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   },
   BuiltinRole {
     name: "manager",
-    description: "Every capability, purging and key custody \
-      included.",
+    description: "Every capability, including purging and key \
+      custody.",
     includes: &[
-      "maintainer",
+      "data-manager",
       "key-manager",
       "provider-manager",
-      "kms-client",
       "device-manager",
       "user-manager",
       "auditor",
     ],
     capabilities: &[
       EncryptionKeyCustody,
+      EncryptionKeyWrap,
       SecretPurge,
       FilePurge,
       EnvironmentPurge,
@@ -429,21 +444,60 @@ mod tests {
     }
     assert!(writer.contains(&Capability::SecretRead));
     assert!(writer.contains(&Capability::FileMove));
-    let maintainer = role("maintainer").flattened();
-    assert!(maintainer.contains(&Capability::SecretRead));
-    assert!(maintainer.contains(&Capability::FilesystemSource));
-    // A maintainer references providers and keys, the policy's
-    // scopes deciding which.
-    assert!(maintainer.contains(&Capability::ProviderAttach));
-    assert!(maintainer.contains(&Capability::EncryptionKeyAttach));
-    // A maintainer references providers and keys, the policy's
-    // scopes deciding which.
-    assert!(maintainer.contains(&Capability::ProviderAttach));
-    assert!(maintainer.contains(&Capability::EncryptionKeyAttach));
-    // A maintainer references providers and keys, the policy's
-    // scopes deciding which.
-    assert!(maintainer.contains(&Capability::ProviderAttach));
-    assert!(maintainer.contains(&Capability::EncryptionKeyAttach));
+    let data_manager = role("data-manager").flattened();
+    assert!(data_manager.contains(&Capability::SecretRead));
+    assert!(data_manager.contains(&Capability::FilesystemSource));
+    assert!(data_manager.contains(&Capability::CheckpointDelete));
+    // The container managers reference providers and keys, the
+    // policy's scopes deciding which, without reading the data.
+    for name in ["environment-manager", "filesystem-manager"] {
+      let manager = role(name).flattened();
+      assert!(
+        manager.contains(&Capability::ProviderAttach),
+        "{name}"
+      );
+      assert!(
+        manager.contains(&Capability::EncryptionKeyAttach),
+        "{name}"
+      );
+      assert!(!manager.contains(&Capability::SecretRead), "{name}");
+      assert!(!manager.contains(&Capability::FileRead), "{name}");
+    }
+  }
+
+  /// Each `<area>-manager` role holds every capability of its
+  /// areas, apart from the purges, key custody, WrapKey use, and
+  /// the lists its other capabilities imply.
+  #[test]
+  fn area_managers_cover_their_areas() {
+    for (name, areas) in [
+      ("environment-manager", &["environment", "mapping"][..]),
+      ("filesystem-manager", &["filesystem"]),
+      ("checkpoint-manager", &["checkpoint"]),
+      ("key-manager", &["encryption_key"]),
+      ("provider-manager", &["provider"]),
+      ("device-manager", &["device", "onboarding_key"]),
+      ("user-manager", &["user"]),
+    ] {
+      let held = role(name).flattened();
+      let implied = held
+        .iter()
+        .flat_map(|capability| capability.implied_lists())
+        .collect::<HashSet<_>>();
+      for capability in
+        Capability::iter().filter(|c| areas.contains(&c.area()))
+      {
+        if ["purge", "custody", "wrap"].contains(&capability.verb())
+          || implied.contains(&capability)
+        {
+          continue;
+        }
+        assert!(
+          held.contains(&capability),
+          "{name} lacks {capability}"
+        );
+      }
+    }
   }
 
   /// `manager` holds every capability, purge included, counting

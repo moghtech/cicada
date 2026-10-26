@@ -130,18 +130,18 @@ pub(super) async fn access_inspection_suite() {
     policy
   };
   // The developers read the environment and the filesystem (the
-  // `reader` role), and create secrets there (the policy's own
-  // capability). `kms-client` on the key gives a user WrapKey, never a
+  // `reader` role), and create secrets there and wrap under the key
+  // (the policy's own capabilities). WrapKey reaches a user, never a
   // device.
   create(CreatePolicy {
     name: String::from("ai-readers"),
     enabled: true,
     groups: Some(vec![String::from("ai-devs")]),
-    roles: Some(vec![
-      String::from("reader"),
-      String::from("kms-client"),
+    roles: Some(vec![String::from("reader")]),
+    capabilities: Some(vec![
+      Capability::SecretCreate,
+      Capability::EncryptionKeyWrap,
     ]),
-    capabilities: Some(vec![Capability::SecretCreate]),
     environments: Some(vec![env.0.clone()]),
     filesystems: Some(vec![fs.id.0.clone()]),
     encryption_keys: Some(vec![key.id.0.clone()]),
@@ -335,7 +335,7 @@ pub(super) async fn access_inspection_suite() {
   );
   assert_eq!(
     shown(&sources_of(&access, Capability::EncryptionKeyWrap)),
-    [role("ai-readers", "kms-client", None, &["ai-key"])]
+    [own("ai-readers", None, &["ai-key"])]
   );
   // Every user's policy (the base policy) gives its role
   // everywhere.

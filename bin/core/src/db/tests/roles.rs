@@ -109,12 +109,13 @@ pub(super) async fn roles_suite() {
 
   // An edited built-in role stays as edited across the startup
   // write, until it is reset. It keeps its name.
-  let kms_client = builtin_role("kms-client").unwrap();
+  let checkpoint_manager =
+    builtin_role("checkpoint-manager").unwrap();
   let edited = UpdateRole {
     id: cicada_client::entities::role::RoleId(String::from(
-      "kms-client",
+      "checkpoint-manager",
     )),
-    name: Some(String::from("kms-client")),
+    name: Some(String::from("checkpoint-manager")),
     description: Some(String::from("Edited.")),
     capabilities: Some(vec![
       Capability::EncryptionKeyWrap,
@@ -127,7 +128,7 @@ pub(super) async fn roles_suite() {
   assert!(edited.builtin && !edited.auto_update);
   assert!(edited.includes.is_empty());
   roles::sync_builtin_roles().await.unwrap();
-  let kept = roles::get_role("kms-client").await.unwrap();
+  let kept = roles::get_role("checkpoint-manager").await.unwrap();
   assert_eq!(kept.description, "Edited.");
   assert_eq!(
     kept.capabilities,
@@ -137,7 +138,7 @@ pub(super) async fn roles_suite() {
     status(
       UpdateRole {
         id: kept.id.clone(),
-        name: Some(String::from("kms-renamed")),
+        name: Some(String::from("checkpoint-renamed")),
         description: None,
         capabilities: None,
       }
@@ -163,7 +164,7 @@ pub(super) async fn roles_suite() {
   crate::api::write::dispatch(
     crate::api::write::WriteRequest::UpdateRole(UpdateRole {
       id: cicada_client::entities::role::RoleId(String::from(
-        "kms-client",
+        "checkpoint-manager",
       )),
       name: None,
       description: Some(String::from("Edited again.")),
@@ -204,7 +205,7 @@ pub(super) async fn roles_suite() {
   assert_eq!(recorded.len(), 1, "{recorded:?}");
   let target = recorded[0].target.as_ref().expect("targets the role");
   assert_eq!(target.id.as_deref(), Some(kept.id.0.as_str()));
-  assert_eq!(target.name.as_deref(), Some("kms-client"));
+  assert_eq!(target.name.as_deref(), Some("checkpoint-manager"));
   // Dropped for the log suites, which count every row.
   sqlx::query("DELETE FROM logs WHERE method = 'UpdateRole'")
     .execute(crate::db::pool())
@@ -217,8 +218,8 @@ pub(super) async fn roles_suite() {
   .await
   .unwrap();
   assert!(reset.auto_update);
-  assert_eq!(reset.description, kms_client.description);
-  assert_eq!(reset.capabilities, kms_client.flattened());
+  assert_eq!(reset.description, checkpoint_manager.description);
+  assert_eq!(reset.capabilities, checkpoint_manager.flattened());
 
   // ==== custom roles ====
 

@@ -35,8 +35,7 @@ const builtin = (
 export const ROLES: Types.RoleEntity[] = [
   builtin({
     name: "base",
-    description:
-      "Use search, the dashboard, and the archive overview.",
+    description: "Use search, the dashboard, and the archive overview.",
     includes: [],
     capabilities: [
       "search:read",
@@ -85,11 +84,65 @@ export const ROLES: Types.RoleEntity[] = [
     ] as Types.Capability[],
   }),
   builtin({
-    name: "maintainer",
+    name: "environment-manager",
     description:
-      "Everything a writer does, plus managing environments, filesystems, secret mappings, and checkpoints. Does not include purging.",
-    includes: ["writer"],
+      "Manage environments and secret mappings. Does not include purging.",
+    includes: [],
     capabilities: [
+      "environment:create",
+      "environment:update",
+      "environment:rename",
+      "environment:move",
+      "environment:attach",
+      "environment:delete",
+      "environment:restore",
+      "mapping:create",
+      "mapping:update",
+      "mapping:move",
+      "mapping:delete",
+      "encryption_key:attach",
+      "provider:attach",
+    ] as Types.Capability[],
+  }),
+  builtin({
+    name: "filesystem-manager",
+    description: "Manage filesystems. Does not include purging.",
+    includes: [],
+    capabilities: [
+      "filesystem:create",
+      "filesystem:update",
+      "filesystem:rename",
+      "filesystem:source",
+      "filesystem:delete",
+      "filesystem:restore",
+      "encryption_key:attach",
+      "provider:attach",
+    ] as Types.Capability[],
+  }),
+  builtin({
+    name: "checkpoint-manager",
+    description:
+      "Manage the checkpoints of secrets and files. Does not include access to secret values or file contents.",
+    includes: [],
+    capabilities: [
+      "secret:list",
+      "file:list",
+      "checkpoint:update",
+      "checkpoint:delete",
+    ] as Types.Capability[],
+  }),
+  builtin({
+    name: "data-manager",
+    description:
+      "Manage secrets, files, environments, filesystems, secret mappings, and checkpoints. Does not include purging.",
+    includes: [
+      "writer",
+      "environment-manager",
+      "filesystem-manager",
+      "checkpoint-manager",
+    ],
+    capabilities: [
+      "secret:list",
       "secret:read",
       "secret:create",
       "secret:update",
@@ -97,6 +150,7 @@ export const ROLES: Types.RoleEntity[] = [
       "secret:move",
       "secret:delete",
       "secret:restore",
+      "file:list",
       "file:read",
       "file:create",
       "file:update",
@@ -128,14 +182,26 @@ export const ROLES: Types.RoleEntity[] = [
     ] as Types.Capability[],
   }),
   builtin({
-    name: "kms-client",
-    description: "Use encryption keys through WrapKey / UnwrapKey.",
+    name: "key-manager",
+    description:
+      "Manage encryption keys. Does not include purging, key custody, or use through WrapKey / UnwrapKey.",
     includes: [],
-    capabilities: ["encryption_key:wrap"] as Types.Capability[],
+    capabilities: [
+      "encryption_key:read",
+      "encryption_key:create",
+      "encryption_key:update",
+      "encryption_key:rename",
+      "encryption_key:initialize",
+      "encryption_key:uninitialize",
+      "encryption_key:rotate",
+      "encryption_key:attach",
+      "encryption_key:delete",
+      "encryption_key:restore",
+    ] as Types.Capability[],
   }),
   builtin({
     name: "user-manager",
-    description: "Manage the users without admin.",
+    description: "Manage users. Does not include admins.",
     includes: [],
     capabilities: [
       "user:read",
@@ -150,7 +216,7 @@ export const ROLES: Types.RoleEntity[] = [
     name: "auditor",
     description:
       "Read the audit log and the metadata of every entity. Does not include access to secret values or file contents.",
-    includes: [],
+    includes: ["base"],
     capabilities: [
       "secret:list",
       "file:list",

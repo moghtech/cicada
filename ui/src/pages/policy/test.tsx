@@ -242,20 +242,20 @@ describe("PolicyPage grants", () => {
   it("previews the draft, and saves what changed", async () => {
     serve();
     await renderPage();
-    fireEvent.click(checkbox("kms-client"));
+    fireEvent.click(checkbox("key-manager"));
     // The key picker follows the draft role.
     expect(allSwitch("All encryption keys")).not.toBeChecked();
     expect(await screen.findByText("After saving")).toBeInTheDocument();
-    // Without a key scope, the role's capability reaches nothing.
-    expect(effective().queryByText("encryption_key:wrap")).toBeNull();
+    // Without a key scope, the role's capabilities reach nothing.
+    expect(effective().queryByText("encryption_key:rotate")).toBeNull();
     fireEvent.click(allSwitch("All encryption keys")!);
-    expect(effective().getByText("encryption_key:wrap")).toBeInTheDocument();
+    expect(effective().getByText("encryption_key:rotate")).toBeInTheDocument();
 
     await save();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
         id: "pol-1",
-        roles: ["reader", "kms-client"],
+        roles: ["reader", "key-manager"],
         encryption_keys: ["*"],
       }),
     );
@@ -1256,8 +1256,8 @@ describe("PolicyPage draft scopes", () => {
     expect(allSwitch("All filesystems")).toBeNull();
     expect(allSwitch("All encryption keys")).toBeNull();
 
-    // kms-client's encryption_key:wrap applies to encryption keys.
-    fireEvent.click(checkbox("kms-client"));
+    // key-manager's capabilities apply to encryption keys.
+    fireEvent.click(checkbox("key-manager"));
     expect(allSwitch("All encryption keys")).toBeInTheDocument();
     expect(allSwitch("All filesystems")).toBeNull();
 
@@ -1266,7 +1266,7 @@ describe("PolicyPage draft scopes", () => {
     expect(allSwitch("All filesystems")).toBeInTheDocument();
 
     fireEvent.click(checkbox("reader"));
-    fireEvent.click(checkbox("kms-client"));
+    fireEvent.click(checkbox("key-manager"));
     expect(allSwitch("All filesystems")).toBeNull();
     expect(allSwitch("All encryption keys")).toBeNull();
     expect(allSwitch("All environments")).toBeInTheDocument();

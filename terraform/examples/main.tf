@@ -516,7 +516,7 @@ resource "cicada_policy" "app_readers" {
   roles        = ["reader"]
   filesystems  = [cicada_filesystem.app.id]
   environments = [cicada_secret.db_password.environment]
-  # With roles = ["reader", "kms-client"], the WrapKey / UnwrapKey api once the key holds `kms`:
+  # With capabilities = ["encryption_key:wrap"], the WrapKey / UnwrapKey api once the key holds `kms`:
   # encryption_keys = [cicada_encryption_key.dev.id]
 }
 

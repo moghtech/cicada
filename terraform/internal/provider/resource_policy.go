@@ -131,12 +131,12 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"roles": schema.SetAttribute{
 				MarkdownDescription: "The roles to grant: a built-in role by its name, a custom role " +
 					"(`cicada_role`) by its id (`roles = [\"writer\", cicada_role.release_manager.id]`). The " +
-					"built-in roles are `base` (the names of providers, keys and users, search, the dashboard " +
-					"counts and health, and the archive overview), `reader` (`secret:read`, `file:read`), " +
-					"`editor` (adds the updates), `writer` (adds create, rename, move, archive and restore), " +
-					"`maintainer`, `key-operator`, " +
-					"`key-manager`, `provider-manager`, `kms-client` (`encryption_key:wrap`), `device-manager`, " +
-					"`user-manager`, `auditor` and `manager` (every capability), as Cicada defines them unless " +
+					"built-in roles are `base` (search, the dashboard, and the archive overview), `reader` " +
+					"(`secret:read`, `file:read`), `editor` (adds the updates), `writer` (adds create, rename, " +
+					"move, archive and restore), `environment-manager`, `filesystem-manager`, `checkpoint-manager`, " +
+					"`data-manager` (`writer` and the three managers), `key-manager`, `provider-manager`, " +
+					"`device-manager`, `user-manager`, `auditor` and `manager` (every capability), as Cicada " +
+					"defines them unless " +
 					"overridden (`cicada_builtin_role`). A role's capabilities apply to the scopes of the policy, " +
 					"and an edit of the role reaches it. Not checked at plan time: Core refuses an unknown role, " +
 					"and a built-in role by its id (400).",

@@ -2605,7 +2605,13 @@ mod tests {
     let access = user_access(vec![
       policy(&["reader"], &[], &["e1"], &["f1"], &[]),
       policy(&[], &[Capability::SecretCreate], &["e2"], &[], &[]),
-      policy(&["kms-client"], &[], &[], &[], &["k1"]),
+      policy(
+        &[],
+        &[Capability::EncryptionKeyWrap],
+        &[],
+        &[],
+        &["k1"],
+      ),
     ]);
     assert_eq!(access.ids(Capability::SecretRead), ids(&["e1"]));
     assert_eq!(access.ids(Capability::FileRead), ids(&["f1"]));
@@ -2996,7 +3002,13 @@ mod tests {
         &[],
         &[],
       ),
-      policy(&["kms-client"], &[], &[], &[], &["k1"]),
+      policy(
+        &[],
+        &[Capability::EncryptionKeyWrap],
+        &[],
+        &[],
+        &["k1"],
+      ),
     ];
     let roles = policies
       .iter()
@@ -3085,7 +3097,7 @@ mod tests {
       [grant(
         Capability::EncryptionKeyList,
         on(&["k1"]),
-        GrantSource::Role { policy: 1, role: 0 },
+        GrantSource::Policy(1),
         Some(Capability::EncryptionKeyWrap)
       )]
     );

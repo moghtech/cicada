@@ -220,7 +220,7 @@ Every load of an External key goes through its provider. The provider's endpoint
 
 A [Cicada provider](../providers.md#cicada) acts on the remote Core as one of that Core's users, with exactly that user's grants there. Give it a user of its own, able to read what this Core sources and nothing else.
 
-1. **On the remote, create a dedicated user without admin**, in a group of its own. Give it a policy with the `reader` role and nothing more. Scope it to the environments mapped from here, the filesystems sourced from here, and for a [rendered](../filesystems.md#raw-or-rendered-contents) source the environments it lists. For a [wrapped key](../encryption.md#cicada-keys), add the `kms-client` role on the remote encryption key it wraps under (`encryption_keys`, or a group named like the key). A grant covers what the environments inherit, so their ancestors' values come along. A user needing only one environment, say `app/prod`, can be in the group `app/prod` instead, which reads it with no policy ([implied access](#implied-access)). Admins bypass policies, so a provider acting as one could read everything on the remote. Core logs a warning when it finds one.
+1. **On the remote, create a dedicated user without admin**, in a group of its own. Give it a policy with the `reader` role and nothing more. Scope it to the environments mapped from here, the filesystems sourced from here, and for a [rendered](../filesystems.md#raw-or-rendered-contents) source the environments it lists. For a [wrapped key](../encryption.md#cicada-keys), grant `encryption_key:wrap` on the remote encryption key it wraps under (`encryption_keys`, or a group named like the key). A grant covers what the environments inherit, so their ancestors' values come along. A user needing only one environment, say `app/prod`, can be in the group `app/prod` instead, which reads it with no policy ([implied access](#implied-access)). Admins bypass policies, so a provider acting as one could read everything on the remote. Core logs a warning when it finds one.
 2. **Pin both to this Core's egress IPs.** Set the user's [source IP whitelist](#source-ip-whitelists), and give the key below the same list.
 3. **Sign in to the remote as that user** (it needs a password, or a login provider, for this), open **Profile**, and create one key per provider, so each can be rotated or revoked on its own. An **API key**'s `K_…_K` is the provider's `credential_id` and its `S_…_S` the provider's credential. For a **signing key**, leave `credential_id` empty. Either paste the private key the remote shows once into the provider's credential, or, better, generate the pair on this Core's host and register only its public key on the remote. The private key then never crosses the network.
 
@@ -436,7 +436,7 @@ resource "cicada_policy" "release_ci" {
 resource "cicada_policy" "platform" {
   name           = "platform"
   groups         = ["platform"]
-  roles          = ["maintainer", "device-manager"]
+  roles          = ["data-manager", "device-manager"]
   environments   = ["*"]
   filesystems    = ["*"]
   managed_groups = ["app-servers"] # the devices and onboarding keys it manages
@@ -662,7 +662,7 @@ Every batch request follows the single requests. It is refused with `403` when t
 
 #### The KMS use of keys
 
-An encryption key an admin flags [`kms`](../encryption.md#cicada-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to the **users holding [`encryption_key:wrap`](./roles-and-capabilities.md#encryption-keys) on it**. These are admins, the users in the groups of a policy granting it on the key, and the users in the group named like the key. A policy grants it through the `kms-client` role and its `encryption_keys` scope.
+An encryption key an admin flags [`kms`](../encryption.md#cicada-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to the **users holding [`encryption_key:wrap`](./roles-and-capabilities.md#encryption-keys) on it**. These are admins, the users in the groups of a policy granting it on the key, and the users in the group named like the key. A policy grants it in its `capabilities`, scoped by its `encryption_keys`.
 
 - Anyone else gets a `403`, the same as for a key that does not exist.
 - These reads serve another Cicada Core. That Core connects as one of this Core's users, with an API key, a signing key, or a workload identity. See [Remote Cicada identities](#remote-cicada-identities).
@@ -871,7 +871,7 @@ A child serves its parent's secrets to the child's readers. That is why nesting 
 - A move always requires it. The moved environments' readers start reading the parent's secrets.
 - A move also requires `secret:read` on the environments it moves, see [Naming](#naming).
 - A create requires it while implied access is on. A group named like the new path reads the child.
-- `environment:attach` does not imply `secret:read`. The built-in `maintainer` role holds both.
+- `environment:attach` does not imply `secret:read`. The built-in `environment-manager` role holds the first alone. `data-manager` holds both.
 
 A provider serves its content to whoever reads what it is attached to. A secret mapping serves the provider's secrets to the environment's readers. A source serves the provider's files to the filesystem's readers.
 

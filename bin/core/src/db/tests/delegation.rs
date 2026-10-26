@@ -1843,7 +1843,7 @@ pub(super) async fn delegation_suite() {
     "a policy granting on an environment the writer lacks",
   );
   forbidden(
-    policy_body("dlg-grant-more", &["maintainer"], &ops_env)
+    policy_body("dlg-grant-more", &["data-manager"], &ops_env)
       .resolve(&write_args(writer.clone()))
       .await,
     "a policy granting a role beyond the writer's",
@@ -1860,7 +1860,7 @@ pub(super) async fn delegation_suite() {
       name: None,
       enabled: None,
       groups: None,
-      roles: Some(vec![String::from("maintainer")]),
+      roles: Some(vec![String::from("data-manager")]),
       capabilities: None,
       environments: None,
       filesystems: None,

@@ -120,7 +120,7 @@ func TestPolicyPlanTimeChecks(t *testing.T) {
 		want string
 	}{
 		{"nothing granted", base, ""},
-		{"roles alone", with(map[string]tftypes.Value{"roles": tfStringSet("writer", "kms-client")}), ""},
+		{"roles alone", with(map[string]tftypes.Value{"roles": tfStringSet("writer", "key-manager")}), ""},
 		{"unknown role (Core checks)", with(map[string]tftypes.Value{"roles": tfStringSet("no-such-role")}), ""},
 		{"custom role by id", with(map[string]tftypes.Value{"roles": tfStringSet("writer", "role_01j9zq3v6sk2m8f4d0c7b5a3e1")}), ""},
 		{"custom role not known yet", with(map[string]tftypes.Value{"roles": tfSetOf(tfString("writer"), tfUnknownString())}), ""},

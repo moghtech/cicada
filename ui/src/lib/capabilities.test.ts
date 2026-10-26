@@ -100,8 +100,8 @@ describe("policy grants", () => {
     expect(roleRef(CUSTOM_ROLE)).toBe("role_01jdeployers");
     expect(
       grantedCapabilities(
-        ["role_01jdeployers", "kms-client"],
-        [],
+        ["role_01jdeployers"],
+        [EncryptionKeyWrap],
         roles,
         CAPABILITIES,
       ),
@@ -197,7 +197,7 @@ describe("policy grants", () => {
   it("shows a scope in use, or holding something", () => {
     const state = policyGrantsState(
       {
-        roles: ["kms-client"],
+        roles: ["key-manager"],
         capabilities: [],
         ...NO_SCOPES,
         filesystems: ["fs-1"],
@@ -211,7 +211,8 @@ describe("policy grants", () => {
       encryption_keys: true,
     });
     expect(state.inUse.filesystems).toBe(false);
-    expect(state.effective).toEqual([]);
+    // The global create needs no scope. The rest reach no key.
+    expect(state.effective).toEqual(["encryption_key:create"]);
     // A role's capability without a scope is inert, not refused.
     expect(state.unscoped).toEqual([]);
   });

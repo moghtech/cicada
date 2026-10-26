@@ -144,7 +144,7 @@ pub(super) async fn policies_suite(
   assert_eq!(current.capabilities, [Capability::SecretPurge]);
   // A role's capability without a scope is inert, not refused.
   let keyless = query::policy::update_policy(UpdatePolicy {
-    roles: Some(vec![String::from("kms-client")]),
+    roles: Some(vec![String::from("key-manager")]),
     ..update(&policy.id)
   })
   .await
@@ -152,7 +152,7 @@ pub(super) async fn policies_suite(
   assert!(
     !keyless
       .effective_capabilities
-      .contains(&Capability::EncryptionKeyWrap)
+      .contains(&Capability::EncryptionKeyRotate)
   );
 
   // The policy writes' own checks: an unknown role, and an
@@ -186,7 +186,7 @@ pub(super) async fn policies_suite(
     assert_eq!(err.status, StatusCode::BAD_REQUEST, "{roles:?}");
   }
   for (roles, capabilities) in [
-    (&["maintainer"][..], &[][..]),
+    (&["data-manager"][..], &[][..]),
     (&[][..], &[Capability::EnvironmentCreate][..]),
   ] {
     let accepted = create(roles, capabilities)
@@ -1994,8 +1994,8 @@ pub(super) async fn kms_grant_suite() {
     name: String::from("kms-grant-policy"),
     enabled: true,
     groups: Some(vec![String::from("kms-grant-readers")]),
-    roles: Some(vec![String::from("kms-client")]),
-    capabilities: None,
+    roles: None,
+    capabilities: Some(vec![Capability::EncryptionKeyWrap]),
     environments: None,
     filesystems: None,
     // A repeated id is stored once.

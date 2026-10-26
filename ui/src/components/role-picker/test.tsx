@@ -50,15 +50,15 @@ describe("matchingRoles", () => {
 
   it("finds by name, description, capability and kind, case aside", () => {
     expect(found("user-man")).toEqual(["user-manager"]);
-    expect(found("WrapKey")).toEqual(["kms-client"]);
-    expect(found("encryption_key:wrap")).toEqual(["kms-client"]);
+    expect(found("WrapKey")).toEqual(["key-manager"]);
+    expect(found("encryption_key:rotate")).toEqual(["key-manager"]);
     expect(found("CUSTOM")).toEqual(["deployers"]);
     expect(found("nothing like it")).toEqual([]);
   });
 
   it("takes every term, in any order", () => {
-    expect(found("built-in secret:create")).toEqual(["writer", "maintainer"]);
-    expect(found("secret:create built-in")).toEqual(["writer", "maintainer"]);
+    expect(found("built-in secret:create")).toEqual(["writer", "data-manager"]);
+    expect(found("secret:create built-in")).toEqual(["writer", "data-manager"]);
   });
 });
 
@@ -91,14 +91,14 @@ describe("RoleEditor", () => {
     renderApp(
       <RoleEditor value={[]} onChange={() => {}} catalog={catalog()} />,
     );
-    const maintainer = row("maintainer");
-    const { capabilities } = role("maintainer");
+    const dataManager = row("data-manager");
+    const { capabilities } = role("data-manager");
     for (const capability of capabilities.slice(0, 3)) {
-      expect(maintainer.getByText(capability)).toBeInTheDocument();
+      expect(dataManager.getByText(capability)).toBeInTheDocument();
     }
     const rest = capabilities.slice(3);
-    expect(maintainer.queryByText(rest[0])).not.toBeInTheDocument();
-    const more = maintainer.getByRole("button", {
+    expect(dataManager.queryByText(rest[0])).not.toBeInTheDocument();
+    const more = dataManager.getByRole("button", {
       name: `${rest.length} more: ${rest.join(", ")}`,
     });
     expect(more).toHaveTextContent(`+${rest.length}`);
@@ -126,7 +126,7 @@ describe("RoleEditor", () => {
       <RoleEditor value={["reader"]} onChange={onChange} catalog={catalog()} />,
     );
     search("secret:create");
-    expect(listed()).toEqual(["writer", "maintainer", "deployers"]);
+    expect(listed()).toEqual(["writer", "data-manager", "deployers"]);
     expect(screen.getByText(`3 of ${ALL_ROLES.length}`)).toBeInTheDocument();
     // The checkbox adds it (a custom role by its id), after what is
     // picked.
@@ -232,7 +232,7 @@ describe("RoleEditor", () => {
     expect(
       screen.getByText("Read secret values and file contents. Not on these."),
     ).toBeInTheDocument();
-    expect(checkbox("kms-client")).toBeEnabled();
+    expect(checkbox("key-manager")).toBeEnabled();
   });
 
   it("changes nothing disabled", () => {

@@ -392,7 +392,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				MarkdownDescription: "Make this key serve the WrapKey / UnwrapKey api: other Cicada Cores " +
 					"(their `Cicada` kind `cicada_provider`s) wrap their `External` keys under it, this " +
 					"Core acting as their KMS. The users a `cicada_policy` grants `encryption_key:wrap` on " +
-					"the key (eg. the `kms-client` role over `encryption_keys`), or a group of the key's name, " +
+					"the key (in `capabilities`, scoped by `encryption_keys`), or a group of the key's name, " +
 					"may call the api naming it (admins always; each call is audited), so flag dedicated " +
 					"keys, not the ones this Core's own data rests under. Any number of keys may hold the " +
 					"flag, and it survives the archive (wrap / unwrap refuse an archived key, and resume on " +

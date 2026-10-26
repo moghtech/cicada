@@ -298,8 +298,9 @@ func (r *builtinRoleResource) Metadata(_ context.Context, req resource.MetadataR
 func (r *builtinRoleResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Overrides one of Cicada's built-in roles (`base`, `reader`, `editor`, `writer`, " +
-			"`maintainer`, `key-operator`, `key-manager`, `provider-manager`, `kms-client`, `device-manager`, " +
-			"`user-manager`, `auditor`, `manager`): its `description` and `capabilities`, which reach every policy " +
+			"`environment-manager`, `filesystem-manager`, `checkpoint-manager`, `data-manager`, `key-manager`, " +
+			"`provider-manager`, `device-manager`, `user-manager`, `auditor`, `manager`): its `description` " +
+			"and `capabilities`, which reach every policy " +
 			"granting the role by name. Every built-in role exists already, so creating the resource adopts the role " +
 			"and applies the configured attributes, and an attribute left out keeps the role's current value.\n\n" +
 			"While the resource manages the role, Core no longer keeps it at its built-in definition (`auto_update` " +
