@@ -150,7 +150,16 @@ The provider's credential is stored encrypted under a **bootstrap key**, read fr
 - **Initialize** accepts the backed up key when the provider is unreachable or gone. Core verifies it against the verification blob first.
 - **Uninitialize** drops the cached key, forcing a fresh load and permission check through the provider on the next use. Revoking the credential's access prevents loading after the next restart or uninitialize. A running Core keeps its cached copy until then.
 - **Moving a key to another provider** of the same kind requires `encryption_key:custody` on the key, and `provider:attach` on the new provider.
-- **Changing the connection settings** of an external provider which keys are already attached to also requires `encryption_key:custody` on every one of the attached keys. See [Providers with keys on them](./access-control/index.md#providers-with-keys-on-them).
+- **Changing the connection settings** of an external provider which keys are already attached to also requires `encryption_key:custody` on every one of the attached keys. See [Providers with keys on them](#providers-with-keys-on-them).
+
+### Providers with keys on them
+
+An external key is loaded through a request to the provider endpoint, and the response contains the key itself. The provider could be updated to point at a compromised endpoint, which could relay the load and read the key off the response. Because of this, when providers are used to load keys, provider endpoint update access is additionally restricted only to the purpose-made [`encryption_key:custody` capability](./access-control/roles-and-capabilities.md#encryption-keys). Any client trying to update a provider's endpoint must also hold this capability on all the attached encryption keys in order for the update to be accepted.
+
+- **Changing the connection or credential** of a provider keys live on, archived keys included, requires `encryption_key:custody` on every key on it. `provider:connect` alone gets `403`.
+- **Moving a key to another provider** (`provider` on `UpdateEncryptionKey`) requires `encryption_key:custody` on the key for the same reason. It also requires `provider:attach` on the new provider. Sending the current provider is no move.
+- **No built-in role besides `manager` holds custody.** Grant it only when required, since it decides who may put a server of their own in a key's loading path.
+- **A provider the [app key](#app-secrets) loads through** requires an [admin](./access-control/index.md#admin-only-capabilities) for every sensitive change.
 
 ### Cicada keys
 
@@ -374,7 +383,7 @@ The `plaintext` is never stored by Cicada, nor revealed in any logs.
 
 ### Access control
 
-In addition to being limited to keys with `kms = true`, KMS API access is also restricted to users holding `encryption_key:wrap` on the key's scope. The remote user must be granted access through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) granting  the [`encryption_key:wrap` capability](./access-control/roles-and-capabilities.md#encryption-keys). Every KMS API request (including refusals) is recorded in the [audit trail](./audit-logs.md), naming the user and key. The plaintext is never stored in the database or exposed through any logs.
+In addition to being limited to keys with `kms = true`, KMS API access is also restricted to users holding `encryption_key:wrap` on the key's scope. The remote user must be granted access through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) granting the [`encryption_key:wrap` capability](./access-control/roles-and-capabilities.md#encryption-keys). Every KMS API request (including refusals) is recorded in the [audit trail](./audit-logs.md), naming the user and key. The plaintext is never stored in the database or exposed through any logs.
 
 Renaming a key always requires `encryption_key:rename`. While implied access is on for users, renaming or restoring a key holding the `kms` flag also requires `encryption_key:wrap` on the key's scope. See [Naming](./access-control/index.md#naming) and [Renames and moves](./access-control/index.md#renames-and-moves).
 

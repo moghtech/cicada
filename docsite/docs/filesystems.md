@@ -148,7 +148,7 @@ flowchart LR
 - Permanently deleting a provider releases all attached filesystems, leaving the synced files in place and editable.
 
 :::info
-Changing the endpoint of a provider with a stored credential also requires passing the credential again in the same update to prevent exfiltration of the previously stored credential. See [Changing a provider's endpoint](./access-control/index.md#changing-a-providers-endpoint).
+Changing the endpoint of a provider with a stored credential also requires passing the credential again in the same update to prevent exfiltration of the previously stored credential. See [Changing a provider's endpoint](./providers.md#changing-a-providers-endpoint).
 :::
 
 ### Git filesystems

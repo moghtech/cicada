@@ -27,7 +27,7 @@ A role is a named set of capabilities. Cicada ships the built-in roles below. A 
 - A role named after an area, such as `key-manager`, manages that one kind of entity. `data-manager` groups `writer` with the managers of environments, filesystems, and checkpoints. `manager` groups every role.
 - The table shows each role as Cicada defines it. Core keeps a built-in role at its definition until someone edits the role, see [Built-in roles](./index.md#built-in-roles).
 - `base` is what the [base policy](./index.md#the-base-policy) grants every user.
-- `manager` holds every capability. No other built-in role purges or takes [key custody](./index.md#providers-with-keys-on-them).
+- `manager` holds every capability. No other built-in role purges or takes [key custody](../encryption.md#providers-with-keys-on-them).
 
 ## Capabilities
 
@@ -137,7 +137,7 @@ A policy grants the [encryption key](../encryption.md) capabilities over its `en
 | `encryption_key:uninitialize` | `encryption_keys` | Unload the key material.                                                                                                                                                                                |
 | `encryption_key:rotate`       | `encryption_keys` | Rotate everything under the key onto another key. The client must also hold `encryption_key:attach` on the target key.                                                                                  |
 | `encryption_key:attach`       | `encryption_keys` | Reference the key from an environment, a filesystem, a checkpoint, a provider credential, or a rotation.                                                                                                |
-| `encryption_key:custody`      | `encryption_keys` | Take custody of the key, which covers moving it to another provider and changing the connection of the provider it lives on. See [Providers with keys on them](./index.md#providers-with-keys-on-them). |
+| `encryption_key:custody`      | `encryption_keys` | Take custody of the key, which covers moving it to another provider and changing the connection of the provider it lives on. See [Providers with keys on them](../encryption.md#providers-with-keys-on-them). |
 | `encryption_key:delete`       | `encryption_keys` | Archive encryption keys.                                                                                                                                                                                |
 | `encryption_key:restore`      | `encryption_keys` | Restore archived encryption keys.                                                                                                                                                                       |
 | `encryption_key:purge`        | `encryption_keys` | Permanently delete archived encryption keys.                                                                                                                                                            |

@@ -40,7 +40,12 @@ Endpoints are plain base URLs without a trailing slash.
 | `/srv/repos`, `file:///srv/repos`         | Only `Git`. The repository is then sourced from the host filesystem.                            |
 | `https://user:password@vault.example.com` | No. The credential belongs in the credential field, where it is encrypted and kept out of logs. |
 
-Changing a provider's `endpoint` needs its credential again in the same update. Cicada will never send a stored credential to a new endpoint to prevent exfiltration. The same goes for a Barbican or OVH KMS provider's `auth_endpoint` and a Cicada provider's `credential_id`. See [Changing a provider's endpoint](./access-control/index.md#changing-a-providers-endpoint).
+#### Changing a provider's endpoint
+
+Cicada will never send a stored credential to a new endpoint. Otherwise, a client could change the endpoint to a server of their own to exfiltrate the credential. Therefore, any update changing the `endpoint` of a provider must also supply the credential in the same update, or the update is refused. The same goes for a Barbican or OVH KMS provider's `auth_endpoint`, and for a Cicada provider's `credential_id`.
+
+- A provider holding no credential, inline or on files, changes its endpoint freely. One example is a git provider for public repositories. Creating a provider is unaffected.
+- The provider pages in the UI ask for the credential again when the endpoint changes. The [Terraform provider](./ecosystem/terraform.md) will send the configured one along in the update request.
 
 ## Credentials
 

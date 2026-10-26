@@ -979,7 +979,7 @@ The status codes follow one convention across the whole API.
 
 - An `expires` value outside the range Core can represent, never silently treated as "never expires".
 - Another number outside its range: a provider's `poll_interval_secs` over 100 years, a secret mapping's `position`, or a provider's `cache_ttl_secs` over 2^63 - 1.
-- A provider endpoint change (or a Cicada provider's `credential_id` change) that does not [re-enter the credential](../access-control/index.md#changing-a-providers-endpoint).
+- A provider endpoint change (or a Cicada provider's `credential_id` change) that does not [re-enter the credential](../providers.md#changing-a-providers-endpoint).
 - Any reference naming a resource that does not exist.
 - A stored OIDC login provider with `admin_groups`, or a trusted issuer rule with `admin: true`. Neither makes admins, see [Login providers and trusted issuers](#login-providers-and-trusted-issuers).
 - Breaking a [role](../access-control/index.md#roles) rule. That covers a custom role named like a built-in role, renaming or deleting a built-in role, resetting a custom role, and a policy granting a built-in role by its id.

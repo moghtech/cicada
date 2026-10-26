@@ -1,6 +1,6 @@
 # Access Control
 
-Cicada has a granular access control model, enabling admins to scope client access only to intended data and capabilities. The core premise is that **groups** grant access when given to **users** and **devices**. For basic permissioning, group members implicitly can read the environment and filesystem with exactly the same name ([implied access](#implied-access)). [**Policies**](#policies) cover more complex rules. A policy grants its groups [capabilities](#capabilities), such as `secret:read` or `device:update`, over [scopes](#scopes). Scopes name [environments](../environments.md), [filesystems](../filesystems.md), [encryption keys](../encryption.md), [providers](../providers.md), and the other groups a policy manages (`managed_groups`). [Roles](#roles) bundle common sets of capabilities, making policies less repetitive and easier to write.
+Cicada has a granular access control model, enabling admins to scope client access only to intended data and capabilities. The core premise is that **groups** grant access when given to **users** and **devices**. For basic permissioning, a environment or filesystem name can be used directly as a group for read access. This is called [implied access](#implied-access). More complex cases are covered with [**Policies**](#policies), which grant groups [capabilities](#capabilities), such as `secret:read` or `device:update`, over [scopes](#scopes). Scopes name [environments](../environments.md), [filesystems](../filesystems.md), [encryption keys](../encryption.md), [providers](../providers.md), and the other groups a policy manages (`managed_groups`). [Roles](#roles) bundle common sets of capabilities, making policies less repetitive and easier to write.
 
 ```mermaid
 flowchart LR
@@ -56,216 +56,9 @@ resource "cicada_user" "alice" {
 }
 ```
 
-## Users
+## Implied access
 
-User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor. All of this is covered in [Authentication](../setup/authentication.mdx).
-
-### User flags
-
-Two flags control user access, `enabled` and `admin`. Users are not allowed to change these flags on themselves.
-
-| Flag      | Grants                                                                                                                                     | Who sets it                                                                                                                                          |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled` | Log in and API access. When a user is disabled, any open sessions stop working. Every API key is refused with `403` _User is not enabled_. | A client holding `user:update` over the user's groups, or an admin. New users start disabled until enabled, unless `enable_new_users = true` is set. |
-| `admin`   | Every [capability](#capabilities) on all [scopes](#scopes), plus the admin-only capabilities below.                                        | Only another `admin`. The [first user](#the-first-user) is given admin when created.                                                                 |
-
-### Admin-only capabilities
-
-- **Setting or clearing the `admin` flag** on another user.
-- **Acting on another admin.** That covers any edit or delete, `enabled` included, plus ending the admin's sessions.
-- **Managing [login providers and trusted issuers](../setup/authentication.mdx#external-login)**. That includes the `ListLoginProviders` and `ListTrustedIssuers` reads and `RotateLoginProviderEnvelopeKey`.
-- **Managing the signing keys and API keys** of other admins. See [Managing keys](#managing-keys).
-- **Choosing, unsetting, or archiving the [app key](../encryption.md#app-secrets)**.
-- **Managing any part of the [app key](../encryption.md#app-secrets) loading chain**, if the app key is using an [external provider](../encryption.md#external-keys).
-- **Setting and unsetting the [`kms` flag](../encryption.md#cicada-as-a-kms)** of an encryption key. Archiving or purging a key holding the flag is admin-only too.
-- Any configuration naming [custom paths on the Core host](#paths-on-the-core-host).
-- Managing the [supporter key](../ecosystem/api.md#supporter).
-
-These rules protect admin capabilities:
-
-- **Login providers and trusted issuers cannot create admins.** The groups they assign grant access like any other group. See [OIDC group mapping](../setup/authentication.mdx#oidc-group-mapping) and [Workload users](#workload-users).
-- **Non-admins with identity capabilities still cannot manage admins.** See [Identity scope](#identity-scope).
-
-### The first user
-
-The first user to sign up becomes an enabled admin. Cicada can also [create that user from the config](../setup/index.mdx#first-login).
-
-### The `manager` role
-
-To delegate admin-level access and capabilities on Cicada resources without the admin flag, grant the `manager` role through a policy. Users granted this example `managers` policy (shown below) manage everything in Cicada, including non-admin users and their policies, besides the [admin-only capabilities](#admin-only-capabilities). Note that the policy still needs to name scopes, in this case using `*` to cover everything.
-
-```hcl
-resource "cicada_policy" "managers" {
-  name            = "managers"
-  groups          = ["managers"]
-  roles           = ["manager"] # every capability, no admin-only power
-  environments    = ["*"]
-  filesystems     = ["*"]
-  encryption_keys = ["*"]
-  providers       = ["*"]
-  managed_groups  = ["*"] # every user without admin, device, onboarding key and policy
-}
-```
-
-:::info
-The [identity capabilities](./roles-and-capabilities.md#users) on the `manager` role are scoped by `managed_groups`. With `["*"]` they reach every user without admin, every device and onboarding key, and every policy. See [Policy scope](#policy-scope).
-:::
-
-### Workload users
-
-Machines can act as users too, without a stored credential. With [workload identity](../setup/authentication.mdx#trusted-issuers), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token. It then acts as the user of the rule it matched. A workload user is never an admin. Its rule's groups grant its access. See [Trusted issuers](../setup/authentication.mdx#trusted-issuers).
-
-### Signing keys and API keys
-
-Signing keys and API keys let tools and scripts act as a user. Both carry the full permissions of their user.
-
-- A user creates their own keys from the profile page. Creating one requires a recent login. A key cannot create another key.
-- A key can be given an expiry and [source IP whitelist](#source-ip-whitelists). The UI sets an expiry of 90 days by default, and also offers 180 days, 1 year, or never.
-- A disabled user's keys are refused.
-- A workload user is not allowed to hold any keys.
-
-#### Signing keys
-
-A [signing key](../ecosystem/api.md#signing-keys) is an Ed25519 key pair. The Terraform provider and the Rust client use the private key to sign their requests.
-
-- Each request carries only a signature made with the private key. The private key itself is never sent.
-- Core keeps only the public key. The public key verifies the signature without direct knowledge of the private key.
-- A captured request cannot be altered or used with another Core. Core refuses it when it is sent again.
-- A public key may belong to one credential only. Registering one that a signing key, device, onboarding key, or recovery key already holds is refused with `409`.
-- A signing key cannot mint short-lived API tokens.
-
-#### API keys
-
-An API key is a `key` / `secret` pair. Scripts and integrations send the secret with every request.
-
-- A captured secret works until the key is disabled or deleted.
-- An API key can mint [short-lived API tokens](../ecosystem/api.md#short-lived-api-tokens). A token lasts 1 hour by default and 24 hours at most, and can be revoked. The durable credential then never travels beyond the exchange.
-
-#### Managing keys
-
-Keys are self-service. A user manages **their own** from the profile page. A client holding `user:credential` also manages the keys of users without admin in its [managed groups](#identity-scope). Admins manage every key. Disabling a compromised key does not need its owner.
-
-- Whoever manages a key can disable, re-enable, delete, rename, or restrict it.
-- Only an admin manages another admin's keys. Anyone else is refused with `403`, even to disable one.
-- Anyone else acting on someone else's key without `user:credential` over its owner is refused with `403`.
-- A multi-select delete skips the keys the caller may not manage.
-
-### Paths on the Core host
-
-Some fields point Cicada Core to absolute paths on its own disk. Setting or changing one requires an **admin** for both create and update alike. The reason is that whoever sets both the path and the endpoint can make Cicada read any file and send it to a server of their choice. That may include the JWT secret, which is enough to forge an admin's session and break out of the access control system. The rule keeps that power only with admins, who hold every privilege anyway. A [Terraform workspace](../ecosystem/terraform.md) managing these sensitive fields requires an admin credential and should be highly protected.
-
-| Field                                                                    | Resource                                                             |
-| ------------------------------------------------------------------------ | -------------------------------------------------------------------- |
-| `path`, when absolute                                                    | A Disk [encryption key](../encryption.md#disk-keys)                  |
-| `token_path`                                                             | A [provider](../providers.md#credentials)                            |
-| `certificate_path` / `certificate_key_path`                              | An [OVH KMS provider](../providers.md#ovh-kms)                       |
-| `jwt_path`                                                               | A Vault, Barbican, or Cicada [provider](../providers.md#credentials) |
-| `endpoint` that is not an `https://` URL (a local path, a `file://` URL) | A [git provider](../providers.md#git)                                |
-
-```hcl
-resource "cicada_provider" "vault" {
-  name       = "vault"
-  kind       = "Vault"
-  endpoint   = "https://vault.example.com"
-  token_path = "/var/lib/cicada/vault-token" # Sets absolute path on the Core host. Admin only.
-}
-```
-
-:::note
-Non-admins holding `encryption_key:create` and `encryption_key:update` may set a relative path for `Disk` type encryption keys, which names a file strictly inside Core's key directory.
-:::
-
-### Changing a provider's endpoint
-
-Cicada will never send a stored credential to a new endpoint. Otherwise, a client could change the endpoint to a server of their own to exfiltrate the credential. Therefore, any update changing the `endpoint` of a [provider](../providers.md) must also supply the credential in the same update, or the update is refused. The same goes for a Barbican or OVH KMS provider's `auth_endpoint`.
-
-- A provider holding no credential, inline or on files, changes its endpoint freely. One example is a git provider for public repositories. Creating a provider is unaffected.
-- The provider pages in the UI ask for the credential again when the endpoint changes. The [Terraform provider](../ecosystem/terraform.md) will send the configured one along in the update request.
-
-### Providers with keys on them
-
-Every load of an External key goes through its provider, and the answer from the provider contains the key itself. A user could update a provider to point at a compromised endpoint, which could relay the load and read the key off the response. Because of this, access is restricted only to the purpose-made [`encryption_key:custody` capability](./roles-and-capabilities.md#encryption-keys).
-
-- **Changing the connection or credential** of a provider keys live on, archived keys included, requires `encryption_key:custody` on every key on it. `provider:connect` alone gets `403`.
-- **Moving a key to another provider** (`provider` on `UpdateEncryptionKey`) requires `encryption_key:custody` on the key for the same reason. It also requires `provider:attach` on the new provider. Sending the current provider is no move.
-- **No built-in role besides `manager` holds custody.** Grant it only when required, since it decides who may put a server of their own in a key's loading path.
-- **A provider the [app key](../encryption.md#app-secrets) loads through** requires an [admin](#admin-only-capabilities) for every sensitive change.
-
-## Devices
-
-A device is a machine running the Periphery agent, authenticated by its public keys. A request signed with any of them is that device. A key belongs to one device, and to no other credential such as a user's signing key.
-
-- The list normally holds one key. It holds two while the Periphery [rotates its key pair](../setup/connect-devices.mdx#key-rotation) or a manager stages a replacement (`device:credential`). A rotation ends with only the new key.
-- A client holding `device:update` can give a device's keys a max age, after which each [expires](../setup/connect-devices.mdx#key-expiry). The Periphery rotates before then. A client holding `device:credential` can also issue a single-use [recovery key](../setup/connect-devices.mdx#recovery-keys) for a device whose own key no longer works.
-- New keys and a recovery key take over everything the device's groups grant. Every one of those groups must grant nothing the caller lacks, see [Subset](#subset).
-- Disabled devices cannot access any files. Devices get their groups and [source IP whitelist](#source-ip-whitelists) from a client holding `device:update`, or from the [onboarding key](../setup/connect-devices.mdx) that registered them.
-- These device capabilities reach a device only within the caller's [managed groups](#identity-scope).
-- A device holds the [`secret:`](./roles-and-capabilities.md#secrets) and [`file:`](./roles-and-capabilities.md#files) capabilities alone, whatever its groups grant. See [Devices and workload users](#devices-and-workload-users).
-
-```hcl
-resource "cicada_device" "manual" {
-  name             = "manual-device"
-  public_keys      = [var.device_public_key] # base64 SPKI, the device's own key pair
-  groups           = ["app-servers"]
-  key_max_age_secs = 30 * 24 * 60 * 60
-  # A Periphery rotating its key changes the list on the server.
-  lifecycle { ignore_changes = [public_keys] }
-}
-```
-
-## Source IP whitelists
-
-Users, devices, API keys, signing keys, and onboarding keys each carry a `cidr_whitelist`. It lists the CIDR ranges (`10.0.0.0/8`, `fd00::/8`) or bare IPs the credential is accepted from. An empty list (the default) allows every IP. The checks stack. A request with an API key or signing key must satisfy both the key's list and the owning user's. They apply everywhere the credential is presented.
-
-| Credential                                                      | The list applies to                                                                                                                                                                                                                                                                                                                                  |
-| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| User                                                            | Every login flow (password, 2FA completion, OIDC / GitHub / Google callbacks) and every API call made as the user, by session, API key, signing key, or token, the [Vault API](../ecosystem/vault-api.md) included                                                                                                                                   |
-| Device                                                          | The device websocket and its signed HTTP requests                                                                                                                                                                                                                                                                                                    |
-| API key                                                         | Every call with the key, on top of its user's list                                                                                                                                                                                                                                                                                                   |
-| Signing key                                                     | Every request signed with it, on top of its user's list                                                                                                                                                                                                                                                                                              |
-| Onboarding key                                                  | Device onboarding, meaning where the key may be presented from. A device registered through it inherits the list, like the key's groups. The Periphery can declare its own with `device_cidr_whitelist` / `CICADA_DEVICE_CIDR_WHITELIST`, which must include the address it onboards from. A client holding `device:update` can change it afterwards |
-| [Short-lived token](../ecosystem/api.md#short-lived-api-tokens) | Every request with the token, against the minting key's and user's lists. A whitelist change cuts existing tokens off on their next request, and minting is refused from outside                                                                                                                                                                     |
-
-```hcl
-resource "cicada_user" "deployer" {
-  username       = "deployer"
-  password       = var.deployer_password
-  groups         = ["deployers"]
-  cidr_whitelist = ["10.0.0.0/8", "fd00::/8"]
-}
-
-resource "cicada_onboarding_key" "app" {
-  name           = "app-servers"
-  groups         = ["app-servers"]
-  cidr_whitelist = ["192.0.2.0/24"] # where a Periphery may onboard from; onboarded devices inherit it
-}
-```
-
-<details>
-<summary>Refusal codes and the password exception</summary>
-
-- A request from outside the list is refused with `403 Forbidden`, distinct from the `401` of bad credentials.
-- Invalid entries are refused with `400` on write. Entries are trimmed and blanks dropped rather than rejected, so a trailing comma or an empty line is not an error.
-- The password step of a login is the exception. A correct password from outside the user's list is answered like a wrong one (`401 Invalid login credentials`, with the reason in Core's log). The answer never confirms the password to whoever tries it from elsewhere.
-
-</details>
-
-:::info
-The whitelist is only as trustworthy as the client IP Core sees. Behind a reverse proxy, configure [`trusted_proxies`](../setup/advanced.mdx#client-ip-and-trusted-proxies).
-:::
-
-## Groups
-
-A group is just a name, with nothing to create. Assign the same name to users, devices, onboarding keys, and policies, and it connects them. A group also reads the environment and the filesystem named like it, with no policy ([implied access](#implied-access)). Its users also use the encryption key named like it through the [KMS API](../encryption.md#cicada-as-a-kms).
-
-- Names match exactly. Each group is stored trimmed, and empty or repeated groups are dropped.
-- The **Access** section of a user's or device's page lists the policies reaching it through its groups, and the environment and filesystem each group reads by name. A user's page also lists the encryption key each group uses by name. Disabled policies are flagged, since only enabled policies grant anything.
-- [Inspecting access](#inspecting-access) shows everything a user or device holds, and the grant behind each capability.
-- `ListGroups` returns every group in use with its users, devices, policies, and onboarding keys, and the `environment` / `filesystem` it reads by name and the `encryption_key` its users use by name. It lists every group to a client holding `policy:read`. A client holding only identity capabilities or policy writes sees its [managed groups](#identity-scope) alone. `user:list` does not count for this.
-
-### Implied access
-
-A group reads the environment whose path is the group's name, and the filesystem of the group's name, without any policy. Users and devices in the group `app1` read the environment `app1` and the filesystem `app1`. Its users also use the encryption key named `app1` through the [KMS API](../encryption.md#cicada-as-a-kms), once an admin flags it. An application whose group, environment, and filesystem share one name therefore needs no policy to read them. The match is exact and case sensitive, and covers active environments, filesystems, and encryption keys only.
+With impled access enabled, group members may read the environment whose path is the group's name, and the filesystem of the group's name, without any policy. For example, devices in the group `app1` may read the environment `app1` and the filesystem `app1`. This also works to the encryption key named `app1` through the [KMS API](../encryption.md#cicada-as-a-kms), once an admin flags it. An application whose group, environment, and filesystem share one name therefore needs no policy to read them. The match is exact and case sensitive, and covers active environments, filesystems, and encryption keys only.
 
 ```hcl
 resource "cicada_environment" "app1" {
@@ -328,7 +121,7 @@ disable_user_implied_group_access = true    # users: policies only. Devices keep
 
 ## Policies
 
-A **policy** grants its groups capabilities over scopes. Policies are additive. [Effective access](#inspecting-access) is the union of a client's [implied access](#implied-access) and all enabled policies covering its groups. There are no deny rules, and disabling a policy instantly revokes what it granted. [Admins](#user-flags) bypass policies, since they hold every capability.
+A **policy** grants its groups capabilities over scopes. Policies are additive. [Effective access](#inspecting-access) is the union of a client's [implied access](#implied-access) and all enabled policies covering its groups. There are no deny rules, and disabling a policy instantly revokes what it granted. [Admins](#admins) bypass policies, since they hold every capability.
 
 | Field             | Holds                                                                                                                                      |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -882,6 +675,175 @@ Policies grant every capability, the control plane included. A few tiers sit out
 | [Checkpoint history](../checkpoints.md#reading-checkpoints) | **Users** holding `secret:list` on the secret's environment / `file:list` on the file's filesystem | `ListCheckpoints` and `GetCheckpointInfo` on that secret or file. `GetCheckpoint` returns the contents and requires `secret:read` / `file:read` there. Devices get a `403`, even on a grant                                                                                                                                                                                                                                                                                     |
 | Rendered content                                            | Devices (Periphery)                                                                                | Interpolated files, environment files, change fingerprints. Never provider topology, secret inventories, checkpoint history, usernames, or groups, which are user-only. Devices and onboarding keys read no instance metadata at all                                                                                                                                                                                                                                            |
 | A _granted_ sourced filesystem's record                     | Anyone holding a capability on that filesystem                                                     | Its repo link (provider endpoint + repo path, or the remote Cicada filesystem's page). This is metadata of an entity the client was explicitly granted, never a credential                                                                                                                                                                                                                                                                                                      |
+
+## Users
+
+User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor. All of this is covered in [Authentication](../setup/authentication.mdx).
+
+### User flags
+
+Two flags control user access, `enabled` and `admin`. Users are not allowed to change these flags on themselves.
+
+| Flag      | Grants                                                                                                                                     | Who sets it                                                                                                                                          |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled` | Log in and API access. When a user is disabled, any open sessions stop working. Every API key is refused with `403` _User is not enabled_. | A client holding `user:update` over the user's groups, or an admin. New users start disabled until enabled, unless `enable_new_users = true` is set. |
+| `admin`   | Every [capability](#capabilities) on all [scopes](#scopes), plus the [admin-only capabilities](#admin-only-capabilities).                  | Only another `admin`. The [first user](#the-first-user) is given admin when created.                                                                 |
+
+### The first user
+
+The first user to sign up becomes an enabled admin. Cicada can also [create that user from the config](../setup/index.mdx#first-login).
+
+### Workload users
+
+Machines can act as users too, without a stored credential. With [workload identity](../setup/authentication.mdx#trusted-issuers), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token. It then acts as the user of the rule it matched. A workload user is never an admin. Its rule's groups grant its access. See [Trusted issuers](../setup/authentication.mdx#trusted-issuers).
+
+### Signing keys and API keys
+
+Signing keys and API keys let tools and scripts act as a user. Both carry the full permissions of their user. A [signing key](../ecosystem/api.md#signing-keys) signs each request with a private key Core never sees. An [API key](../ecosystem/api.md#authentication) sends its secret with every request, or mints [short-lived API tokens](../ecosystem/api.md#short-lived-api-tokens) that travel instead. The [API docs](../ecosystem/api.md#signing-keys) compare the two.
+
+- A user creates their own keys from the profile page. Creating one requires a recent login. A key cannot create another key.
+- A key can be given an expiry and [source IP whitelist](#source-ip-whitelists). The UI sets an expiry of 90 days by default, and also offers 180 days, 1 year, or never.
+- A disabled user's keys are refused.
+- A workload user is not allowed to hold any keys.
+
+#### Managing keys
+
+Keys are self-service. A user manages **their own** from the profile page. A client holding `user:credential` also manages the keys of users without admin in its [managed groups](#identity-scope). Admins manage every key. Disabling a compromised key does not need its owner.
+
+- Whoever manages a key can disable, re-enable, delete, rename, or restrict it.
+- Only an admin manages another admin's keys. Anyone else is refused with `403`, even to disable one.
+- Anyone else acting on someone else's key without `user:credential` over its owner is refused with `403`.
+- A multi-select delete skips the keys the caller may not manage.
+
+## Devices
+
+A device is a machine running the Periphery agent, authenticated by its public keys. A request signed with any of them is that device. A key belongs to one device, and to no other credential such as a user's signing key.
+
+- The list normally holds one key. It holds two while the Periphery [rotates its key pair](../setup/connect-devices.mdx#key-rotation) or a manager stages a replacement (`device:credential`). A rotation ends with only the new key.
+- A client holding `device:update` can give a device's keys a max age, after which each [expires](../setup/connect-devices.mdx#key-expiry). The Periphery rotates before then. A client holding `device:credential` can also issue a single-use [recovery key](../setup/connect-devices.mdx#recovery-keys) for a device whose own key no longer works.
+- New keys and a recovery key take over everything the device's groups grant. Every one of those groups must grant nothing the caller lacks, see [Subset](#subset).
+- Disabled devices cannot access any files. Devices get their groups and [source IP whitelist](#source-ip-whitelists) from a client holding `device:update`, or from the [onboarding key](../setup/connect-devices.mdx) that registered them.
+- These device capabilities reach a device only within the caller's [managed groups](#identity-scope).
+- A device holds the [`secret:`](./roles-and-capabilities.md#secrets) and [`file:`](./roles-and-capabilities.md#files) capabilities alone, whatever its groups grant. See [Devices and workload users](#devices-and-workload-users).
+
+```hcl
+resource "cicada_device" "manual" {
+  name             = "manual-device"
+  public_keys      = [var.device_public_key] # base64 SPKI, the device's own key pair
+  groups           = ["app-servers"]
+  key_max_age_secs = 30 * 24 * 60 * 60
+  # A Periphery rotating its key changes the list on the server.
+  lifecycle { ignore_changes = [public_keys] }
+}
+```
+
+## Source IP whitelists
+
+Users, devices, API keys, signing keys, and onboarding keys each carry a `cidr_whitelist`. It lists the CIDR ranges (`10.0.0.0/8`, `fd00::/8`) or bare IPs the credential is accepted from. An empty list (the default) allows every IP. The checks stack. A request with an API key or signing key must satisfy both the key's list and the owning user's. They apply everywhere the credential is presented.
+
+| Credential                                                      | The list applies to                                                                                                                                                                                                                                                                                                                                  |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| User                                                            | Every login flow (password, 2FA completion, OIDC / GitHub / Google callbacks) and every API call made as the user, by session, API key, signing key, or token, the [Vault API](../ecosystem/vault-api.md) included                                                                                                                                   |
+| Device                                                          | The device websocket and its signed HTTP requests                                                                                                                                                                                                                                                                                                    |
+| API key                                                         | Every call with the key, on top of its user's list                                                                                                                                                                                                                                                                                                   |
+| Signing key                                                     | Every request signed with it, on top of its user's list                                                                                                                                                                                                                                                                                              |
+| Onboarding key                                                  | Device onboarding, meaning where the key may be presented from. A device registered through it inherits the list, like the key's groups. The Periphery can declare its own with `device_cidr_whitelist` / `CICADA_DEVICE_CIDR_WHITELIST`, which must include the address it onboards from. A client holding `device:update` can change it afterwards |
+| [Short-lived token](../ecosystem/api.md#short-lived-api-tokens) | Every request with the token, against the minting key's and user's lists. A whitelist change cuts existing tokens off on their next request, and minting is refused from outside                                                                                                                                                                     |
+
+```hcl
+resource "cicada_user" "deployer" {
+  username       = "deployer"
+  password       = var.deployer_password
+  groups         = ["deployers"]
+  cidr_whitelist = ["10.0.0.0/8", "fd00::/8"]
+}
+
+resource "cicada_onboarding_key" "app" {
+  name           = "app-servers"
+  groups         = ["app-servers"]
+  cidr_whitelist = ["192.0.2.0/24"] # where a Periphery may onboard from; onboarded devices inherit it
+}
+```
+
+<details>
+<summary>Refusal codes and the password exception</summary>
+
+- A request from outside the list is refused with `403 Forbidden`, distinct from the `401` of bad credentials.
+- Invalid entries are refused with `400` on write. Entries are trimmed and blanks dropped rather than rejected, so a trailing comma or an empty line is not an error.
+- The password step of a login is the exception. A correct password from outside the user's list is answered like a wrong one (`401 Invalid login credentials`, with the reason in Core's log). The answer never confirms the password to whoever tries it from elsewhere.
+
+</details>
+
+:::info
+The whitelist is only as trustworthy as the client IP Core sees. Behind a reverse proxy, configure [`trusted_proxies`](../setup/advanced.mdx#client-ip-and-trusted-proxies).
+:::
+
+## Admins
+
+An admin holds every capability on all scopes, and the powers below that no capability grants. Only another admin sets the [`admin` flag](#user-flags), and the [first user](#the-first-user) gets it.
+
+### Admin-only capabilities
+
+- **Setting or clearing the `admin` flag** on another user.
+- **Acting on another admin.** That covers any edit or delete, `enabled` included, plus ending the admin's sessions.
+- **Managing [login providers and trusted issuers](../setup/authentication.mdx#external-login)**. That includes the `ListLoginProviders` and `ListTrustedIssuers` reads and `RotateLoginProviderEnvelopeKey`.
+- **Managing the signing keys and API keys** of other admins. See [Managing keys](#managing-keys).
+- **Choosing, unsetting, or archiving the [app key](../encryption.md#app-secrets)**.
+- **Managing any part of the [app key](../encryption.md#app-secrets) loading chain**, if the app key is using an [external provider](../encryption.md#external-keys).
+- **Setting and unsetting the [`kms` flag](../encryption.md#cicada-as-a-kms)** of an encryption key. Archiving or purging a key holding the flag is admin-only too.
+- Any configuration naming [custom paths on the Core host](#paths-on-the-core-host).
+- Managing the [supporter key](../ecosystem/api.md#supporter).
+
+These rules protect admin capabilities:
+
+- **Login providers and trusted issuers cannot create admins.** The groups they assign grant access like any other group. See [OIDC group mapping](../setup/authentication.mdx#oidc-group-mapping) and [Workload users](#workload-users).
+- **Non-admins with identity capabilities still cannot manage admins.** See [Identity scope](#identity-scope).
+
+### The `manager` role
+
+To delegate admin-level access and capabilities on Cicada resources without the admin flag, grant the `manager` role through a policy. Users granted this example `managers` policy (shown below) manage everything in Cicada, including non-admin users and their policies, besides the [admin-only capabilities](#admin-only-capabilities). Note that the policy still needs to name scopes, in this case using `*` to cover everything.
+
+```hcl
+resource "cicada_policy" "managers" {
+  name            = "managers"
+  groups          = ["managers"]
+  roles           = ["manager"] # every capability, no admin-only power
+  environments    = ["*"]
+  filesystems     = ["*"]
+  encryption_keys = ["*"]
+  providers       = ["*"]
+  managed_groups  = ["*"] # every user without admin, device, onboarding key and policy
+}
+```
+
+:::info
+The [identity capabilities](./roles-and-capabilities.md#users) on the `manager` role are scoped by `managed_groups`. With `["*"]` they reach every user without admin, every device and onboarding key, and every policy. See [Policy scope](#policy-scope).
+:::
+
+### Paths on the Core host
+
+Some fields point Cicada Core to absolute paths on its own disk. Setting or changing one requires an **admin** for both create and update alike. The reason is that whoever sets both the path and the endpoint can make Cicada read any file and send it to a server of their choice. That may include the JWT secret, which is enough to forge an admin's session and break out of the access control system. The rule keeps that power only with admins, who hold every privilege anyway. A [Terraform workspace](../ecosystem/terraform.md) managing these sensitive fields requires an admin credential and should be highly protected.
+
+| Field                                                                    | Resource                                                             |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| `path`, when absolute                                                    | A Disk [encryption key](../encryption.md#disk-keys)                  |
+| `token_path`                                                             | A [provider](../providers.md#credentials)                            |
+| `certificate_path` / `certificate_key_path`                              | An [OVH KMS provider](../providers.md#ovh-kms)                       |
+| `jwt_path`                                                               | A Vault, Barbican, or Cicada [provider](../providers.md#credentials) |
+| `endpoint` that is not an `https://` URL (a local path, a `file://` URL) | A [git provider](../providers.md#git)                                |
+
+```hcl
+resource "cicada_provider" "vault" {
+  name       = "vault"
+  kind       = "Vault"
+  endpoint   = "https://vault.example.com"
+  token_path = "/var/lib/cicada/vault-token" # Sets absolute path on the Core host. Admin only.
+}
+```
+
+:::note
+Non-admins holding `encryption_key:create` and `encryption_key:update` may set a relative path for `Disk` type encryption keys, which names a file strictly inside Core's key directory.
+:::
 
 ## Separating duties
 
