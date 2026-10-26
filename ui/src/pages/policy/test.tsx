@@ -242,7 +242,7 @@ describe("PolicyPage grants", () => {
   it("previews the draft, and saves what changed", async () => {
     serve();
     await renderPage();
-    fireEvent.click(checkbox("kms-user"));
+    fireEvent.click(checkbox("kms-client"));
     // The key picker follows the draft role.
     expect(allSwitch("All encryption keys")).not.toBeChecked();
     expect(await screen.findByText("After saving")).toBeInTheDocument();
@@ -255,7 +255,7 @@ describe("PolicyPage grants", () => {
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdatePolicy", {
         id: "pol-1",
-        roles: ["reader", "kms-user"],
+        roles: ["reader", "kms-client"],
         encryption_keys: ["*"],
       }),
     );
@@ -1256,8 +1256,8 @@ describe("PolicyPage draft scopes", () => {
     expect(allSwitch("All filesystems")).toBeNull();
     expect(allSwitch("All encryption keys")).toBeNull();
 
-    // kms-user's encryption_key:wrap applies to encryption keys.
-    fireEvent.click(checkbox("kms-user"));
+    // kms-client's encryption_key:wrap applies to encryption keys.
+    fireEvent.click(checkbox("kms-client"));
     expect(allSwitch("All encryption keys")).toBeInTheDocument();
     expect(allSwitch("All filesystems")).toBeNull();
 
@@ -1266,7 +1266,7 @@ describe("PolicyPage draft scopes", () => {
     expect(allSwitch("All filesystems")).toBeInTheDocument();
 
     fireEvent.click(checkbox("reader"));
-    fireEvent.click(checkbox("kms-user"));
+    fireEvent.click(checkbox("kms-client"));
     expect(allSwitch("All filesystems")).toBeNull();
     expect(allSwitch("All encryption keys")).toBeNull();
     expect(allSwitch("All environments")).toBeInTheDocument();

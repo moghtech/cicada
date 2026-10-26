@@ -36,12 +36,11 @@ export const ROLES: Types.RoleEntity[] = [
   builtin({
     name: "base",
     description:
-      "What every user needs to find their way: the names of providers, encryption keys, and users, search, the dashboard counts and health, and the archive overview, each within what the other capabilities show.",
+      "List providers and encryption keys by name, search, and read the dashboard counts, health, and archive overview.",
     includes: [],
     capabilities: [
       "encryption_key:list",
       "provider:list",
-      "user:list",
       "search:read",
       "count:read",
       "health:read",
@@ -90,7 +89,7 @@ export const ROLES: Types.RoleEntity[] = [
   builtin({
     name: "maintainer",
     description:
-      "Everything a writer does, plus managing the environments, filesystems, secret mappings, and checkpoints. Nothing is purged.",
+      "Everything a writer does, plus managing environments, filesystems, secret mappings, and checkpoints. Does not include purging.",
     includes: ["writer"],
     capabilities: [
       "secret:read",
@@ -126,10 +125,12 @@ export const ROLES: Types.RoleEntity[] = [
       "filesystem:restore",
       "checkpoint:update",
       "checkpoint:delete",
+      "encryption_key:attach",
+      "provider:attach",
     ] as Types.Capability[],
   }),
   builtin({
-    name: "kms-user",
+    name: "kms-client",
     description: "Use encryption keys through WrapKey / UnwrapKey.",
     includes: [],
     capabilities: ["encryption_key:wrap"] as Types.Capability[],
@@ -150,7 +151,7 @@ export const ROLES: Types.RoleEntity[] = [
   builtin({
     name: "auditor",
     description:
-      "Read the audit log and the metadata of every entity, never secret values or file contents.",
+      "Read the audit log and the metadata of every entity. Does not include access to secret values or file contents.",
     includes: [],
     capabilities: [
       "secret:list",

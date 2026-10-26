@@ -220,7 +220,7 @@ Every load of an External key goes through its provider. The provider's endpoint
 
 A [Cicada provider](../providers.md#cicada) acts on the remote Core as one of that Core's users, with exactly that user's grants there. Give it a user of its own, able to read what this Core sources and nothing else.
 
-1. **On the remote, create a dedicated user without admin**, in a group of its own. Give it a policy with the `reader` role and nothing more. Scope it to the environments mapped from here, the filesystems sourced from here, and for a [rendered](../filesystems.md#raw-or-rendered-contents) source the environments it lists. For a [wrapped key](../encryption.md#cicada-keys), add the `kms-user` role on the remote encryption key it wraps under (`encryption_keys`, or a group named like the key). A grant covers what the environments inherit, so their ancestors' values come along. A user needing only one environment, say `app/prod`, can be in the group `app/prod` instead, which reads it with no policy ([implied access](#implied-access)). Admins bypass policies, so a provider acting as one could read everything on the remote. Core logs a warning when it finds one.
+1. **On the remote, create a dedicated user without admin**, in a group of its own. Give it a policy with the `reader` role and nothing more. Scope it to the environments mapped from here, the filesystems sourced from here, and for a [rendered](../filesystems.md#raw-or-rendered-contents) source the environments it lists. For a [wrapped key](../encryption.md#cicada-keys), add the `kms-client` role on the remote encryption key it wraps under (`encryption_keys`, or a group named like the key). A grant covers what the environments inherit, so their ancestors' values come along. A user needing only one environment, say `app/prod`, can be in the group `app/prod` instead, which reads it with no policy ([implied access](#implied-access)). Admins bypass policies, so a provider acting as one could read everything on the remote. Core logs a warning when it finds one.
 2. **Pin both to this Core's egress IPs.** Set the user's [source IP whitelist](#source-ip-whitelists), and give the key below the same list.
 3. **Sign in to the remote as that user** (it needs a password, or a login provider, for this), open **Profile**, and create one key per provider, so each can be rotated or revoked on its own. An **API key**'s `K_…_K` is the provider's `credential_id` and its `S_…_S` the provider's credential. For a **signing key**, leave `credential_id` empty. Either paste the private key the remote shows once into the provider's credential, or, better, generate the pair on this Core's host and register only its public key on the remote. The private key then never crosses the network.
 
@@ -661,7 +661,7 @@ Every batch request follows the single requests. It is refused with `403` when t
 
 #### The KMS use of keys
 
-An encryption key an admin flags [`kms`](../encryption.md#cicada-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to the **users holding [`encryption_key:wrap`](./roles-and-capabilities.md#encryption-keys) on it**. These are admins, the users in the groups of a policy granting it on the key, and the users in the group named like the key. A policy grants it through the `kms-user` role and its `encryption_keys` scope.
+An encryption key an admin flags [`kms`](../encryption.md#cicada-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to the **users holding [`encryption_key:wrap`](./roles-and-capabilities.md#encryption-keys) on it**. These are admins, the users in the groups of a policy granting it on the key, and the users in the group named like the key. A policy grants it through the `kms-client` role and its `encryption_keys` scope.
 
 - Anyone else gets a `403`, the same as for a key that does not exist.
 - These reads serve another Cicada Core. That Core connects as one of this Core's users, with an API key, a signing key, or a workload identity. See [Remote Cicada identities](#remote-cicada-identities).
@@ -928,7 +928,7 @@ A restore gives a name back. A group could have taken that name while the resour
 
 ### The base policy
 
-A new install gets a policy named `base` when Core first starts, with no policy and no user yet. It gives every user what they need to find their way.
+A new install gets a policy named `base` when Core first starts, with no policy and no user yet. It grants every user the `base` role.
 
 | Field             | Value      |
 | ----------------- | ---------- |
@@ -936,16 +936,15 @@ A new install gets a policy named `base` when Core first starts, with no policy 
 | `roles`           | `["base"]` |
 | `providers`       | `["*"]`    |
 | `encryption_keys` | `["*"]`    |
-| `managed_groups`  | `["*"]`    |
 
-- Every user lists the names and status of providers and encryption keys, and other users' names.
-- `GetUsername` answers the caller's own username without any capability. Another user's requires `user:list` on its groups, which the base policy grants over every group.
-- Every user searches. Every user sees the dashboard's counts and health, and the archive overview. These show only what the user's other capabilities reach.
+- Every user lists the names and status of providers and encryption keys.
+- `GetUsername` answers the caller's own username without any capability. Another user's requires `user:list` reaching it.
+- Every user searches, and reads the dashboard and the archive overview. Both show only the entities the user's other capabilities list.
 - It is a regular policy afterwards. Edit it to narrow what users see, or delete it.
 - The `base` role is a [built-in role](#built-in-roles), listed in [Roles and Capabilities](./roles-and-capabilities.md#roles). Editing the role changes what the policy grants as well.
 - Once deleted, it stays deleted. Core creates it on a new install alone.
 - `skip_base_policy_creation = true` skips it, see [Advanced Setup](../setup/advanced.mdx#base-policy).
-- Without a base policy, a user without other grants cannot search, and cannot list providers, keys, or usernames.
+- Without a base policy, a user without other grants cannot search, and cannot list providers or keys.
 
 ### What policies do not cover
 

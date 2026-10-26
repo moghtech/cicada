@@ -50,8 +50,8 @@ describe("matchingRoles", () => {
 
   it("finds by name, description, capability and kind, case aside", () => {
     expect(found("user-man")).toEqual(["user-manager"]);
-    expect(found("WrapKey")).toEqual(["kms-user"]);
-    expect(found("encryption_key:wrap")).toEqual(["kms-user"]);
+    expect(found("WrapKey")).toEqual(["kms-client"]);
+    expect(found("encryption_key:wrap")).toEqual(["kms-client"]);
     expect(found("CUSTOM")).toEqual(["deployers"]);
     expect(found("nothing like it")).toEqual([]);
   });
@@ -232,7 +232,7 @@ describe("RoleEditor", () => {
     expect(
       screen.getByText("Read secret values and file contents. Not on these."),
     ).toBeInTheDocument();
-    expect(checkbox("kms-user")).toBeEnabled();
+    expect(checkbox("kms-client")).toBeEnabled();
   });
 
   it("changes nothing disabled", () => {

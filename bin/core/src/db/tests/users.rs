@@ -851,11 +851,17 @@ pub(super) async fn groups_suite() {
   purge_env(&env).await;
 }
 
-/// GetUsername names any user for any user client, with the user's
-/// avatar (null when the user has none): the UI's account switcher
-/// shows both for each signed in account.
+/// GetUsername names the caller's own user without any capability,
+/// with the user's avatar (null when the user has none): the UI's
+/// account menu shows both for each signed in account, read with
+/// that account's own token. Another user's name requires
+/// `user:list` reaching it.
 pub(super) async fn username_suite() {
-  use cicada_client::api::read::GetUsername;
+  use cicada_client::{
+    api::{read::GetUsername, write::CreatePolicy},
+    entities::{capability::Capability, policy::SCOPE_ALL},
+  };
+  use mogh_error::StatusCode;
   use mogh_resolver::Resolve as _;
 
   let create = async |username: &str, avatar: Option<&str>| {
@@ -875,13 +881,55 @@ pub(super) async fn username_suite() {
     create("uname-pictured", Some("https://example.com/me.png"))
       .await;
   let plain = create("uname-plain", None).await;
-  let reader =
-    read_args(user_client("uname-reader", false, Vec::new()).await);
+  let reader_client =
+    user_client("uname-reader", false, Vec::new()).await;
+  let reader_id = reader_client.as_user().unwrap().id.0.clone();
+  let reader = read_args(reader_client);
 
-  let read = GetUsername {
+  // The caller's own name needs no capability.
+  let own = GetUsername {
+    user_id: reader_id.clone(),
+  }
+  .resolve(&reader)
+  .await
+  .unwrap();
+  assert_eq!(own.username, "uname-reader");
+  // Another user's is refused without `user:list` reaching it.
+  let err = GetUsername {
     user_id: pictured.id.0.clone(),
   }
   .resolve(&reader)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+  // `user:list` over every group names anyone, groupless users too.
+  let policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("uname-listers"),
+    enabled: true,
+    groups: Some(vec![String::from("uname-listers")]),
+    roles: None,
+    capabilities: Some(vec![Capability::UserList]),
+    environments: None,
+    filesystems: None,
+    encryption_keys: None,
+    providers: None,
+    managed_groups: Some(vec![String::from(SCOPE_ALL)]),
+  })
+  .await
+  .unwrap();
+  let lister = read_args(
+    user_client(
+      "uname-lister",
+      false,
+      vec![String::from("uname-listers")],
+    )
+    .await,
+  );
+  let read = GetUsername {
+    user_id: pictured.id.0.clone(),
+  }
+  .resolve(&lister)
   .await
   .unwrap();
   assert_eq!(read.username, "uname-pictured");
@@ -892,9 +940,12 @@ pub(super) async fn username_suite() {
   let read = GetUsername {
     user_id: plain.id.0.clone(),
   }
-  .resolve(&reader)
+  .resolve(&lister)
   .await
   .unwrap();
   assert_eq!(read.username, "uname-plain");
   assert_eq!(read.avatar, None);
+  query::policy::delete_policy(policy.id.clone())
+    .await
+    .unwrap();
 }

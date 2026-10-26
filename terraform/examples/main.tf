@@ -516,7 +516,7 @@ resource "cicada_policy" "app_readers" {
   roles        = ["reader"]
   filesystems  = [cicada_filesystem.app.id]
   environments = [cicada_secret.db_password.environment]
-  # With roles = ["reader", "kms-user"], the WrapKey / UnwrapKey api once the key holds `kms`:
+  # With roles = ["reader", "kms-client"], the WrapKey / UnwrapKey api once the key holds `kms`:
   # encryption_keys = [cicada_encryption_key.dev.id]
 }
 
@@ -550,7 +550,7 @@ resource "cicada_policy" "release" {
 # Cicada's definition.
 resource "cicada_builtin_role" "auditor" {
   name        = "auditor"
-  description = "Read the audit log and the metadata of every entity, never secret values or file contents. Managed by Terraform."
+  description = "Read the audit log and the metadata of every entity. Does not include access to secret values or file contents. Managed by Terraform."
 }
 
 # The device, onboarding key and user capabilities reach the principals

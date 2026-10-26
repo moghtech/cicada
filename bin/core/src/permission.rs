@@ -2605,7 +2605,7 @@ mod tests {
     let access = user_access(vec![
       policy(&["reader"], &[], &["e1"], &["f1"], &[]),
       policy(&[], &[Capability::SecretCreate], &["e2"], &[], &[]),
-      policy(&["kms-user"], &[], &[], &[], &["k1"]),
+      policy(&["kms-client"], &[], &[], &[], &["k1"]),
     ]);
     assert_eq!(access.ids(Capability::SecretRead), ids(&["e1"]));
     assert_eq!(access.ids(Capability::FileRead), ids(&["f1"]));
@@ -2896,11 +2896,12 @@ mod tests {
     for capability in [
       Capability::ProviderList,
       Capability::EncryptionKeyList,
-      Capability::UserList,
       Capability::SearchRead,
     ] {
       assert_eq!(user.ids(capability), None, "{capability}");
     }
+    // `base` names no users: that takes `user:list` of its own.
+    assert!(!user.holds(Capability::UserList));
     let device = Grants {
       policies,
       implied,
@@ -2994,7 +2995,7 @@ mod tests {
         &[],
         &[],
       ),
-      policy(&["kms-user"], &[], &[], &[], &["k1"]),
+      policy(&["kms-client"], &[], &[], &[], &["k1"]),
     ];
     let roles = policies
       .iter()
@@ -3185,6 +3186,16 @@ mod tests {
     let access = user_access(vec![
       scoped(&["device-manager"], &[], &[], &[], &[], &[], &["ops"]),
       scoped(&["base"], &[], &[], &[], &["*"], &["*"], &["*"]),
+      // Names alone, over every group.
+      scoped(
+        &[],
+        &[Capability::UserList],
+        &[],
+        &[],
+        &[],
+        &[],
+        &["*"],
+      ),
     ]);
     let groups = |names: &[&str]| {
       names
@@ -3215,7 +3226,7 @@ mod tests {
         .ensure_reaches(Capability::DeviceUpdate, &groups(&["dev"]))
         .is_err()
     );
-    // `user:list` (names alone, from the base policy) reaches every
+    // `user:list` (names alone) reaches every
     // user, but manages none.
     assert!(access.reaches(Capability::UserList, &groups(&["dev"])));
     assert!(!access.holds(Capability::UserRead));

@@ -560,7 +560,7 @@ func validateDataSourceConfig(t *testing.T, typeName string, d datasource.DataSo
 // role id alone (a built-in role is looked up by name).
 func TestRoleDataSourceLookup(t *testing.T) {
 	writer := client.Role{
-		Id: "role_writer", Name: "writer", Description: "Read, create, update, move, archive and restore secrets and files.",
+		Id: "role_writer", Name: "writer", Description: "Read, create, update, rename, move, archive, and restore secrets and files.",
 		Builtin: true, AutoUpdate: true, Includes: []string{"editor"}, Capabilities: []string{"secret:read", "secret:create"},
 		Policies: []string{"policy_1", "policy_2"}, CreatedAt: testTime, UpdatedAt: testTime,
 	}

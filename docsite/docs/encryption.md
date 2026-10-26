@@ -209,7 +209,7 @@ resource "cicada_encryption_key" "wrapped" {
 
 #### Additional notes
 
-- The provider acts on the remote as one of that Core's users, see [Remote Cicada identities](./access-control/index.md#remote-cicada-identities). That user needs to hold `encryption_key:wrap` on the remote key to use it with the KMS API. The user can attain this grant through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) with the `kms-user` role.
+- The provider acts on the remote as one of that Core's users, see [Remote Cicada identities](./access-control/index.md#remote-cicada-identities). That user needs to hold `encryption_key:wrap` on the remote key to use it with the KMS API. The user can attain this grant through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) with the `kms-client` role.
 - The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [For all keys](#for-all-keys), in case the remote Cicada is not accessible.
 - Every wrap and unwrap lands in the remote's [audit trail](./audit-logs.md) and names the key.
 
@@ -374,7 +374,7 @@ The `plaintext` is never stored by Cicada, nor revealed in any logs.
 
 ### Access control
 
-In addition to being limited to keys with `kms = true`, KMS API access is also restricted to users holding `encryption_key:wrap` on the key's scope. The remote user must be granted access through through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) with the `kms-user` role. Every KMS API request (including refusals) is recorded in the [audit trail](./audit-logs.md), naming the user and key. The plaintext is never stored in the database or exposed through any logs.
+In addition to being limited to keys with `kms = true`, KMS API access is also restricted to users holding `encryption_key:wrap` on the key's scope. The remote user must be granted access through through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) with the `kms-client` role. Every KMS API request (including refusals) is recorded in the [audit trail](./audit-logs.md), naming the user and key. The plaintext is never stored in the database or exposed through any logs.
 
 Renaming a key always requires `encryption_key:rename`. While implied access is on for users, renaming or restoring a key holding the `kms` flag also requires `encryption_key:wrap` on the key's scope. See [Naming](./access-control/index.md#naming) and [Renames and moves](./access-control/index.md#renames-and-moves).
 
@@ -389,7 +389,7 @@ resource "cicada_user" "core_b" {
 resource "cicada_policy" "core_b_kms" {
   name            = "core-b-kms"
   groups          = ["core-b"]
-  roles           = ["kms-user"]
+  roles           = ["kms-client"]
   encryption_keys = [cicada_encryption_key.kek.id]
 }
 ```

@@ -641,27 +641,27 @@
     "area": "search",
     "scope_kind": "global",
     "control_plane": true,
-    "description": "Search, within what the other capabilities show."
+    "description": "Search names across every kind of entity."
   },
   {
     "capability": "count:read",
     "area": "count",
     "scope_kind": "global",
     "control_plane": true,
-    "description": "Count entities for the dashboard, within what the other capabilities show."
+    "description": "Count entities for the dashboard."
   },
   {
     "capability": "health:read",
     "area": "health",
     "scope_kind": "global",
     "control_plane": true,
-    "description": "Read what needs attention on the dashboard, within what the other capabilities show."
+    "description": "Read what needs attention on the dashboard."
   },
   {
     "capability": "archive:list",
     "area": "archive",
     "scope_kind": "global",
     "control_plane": true,
-    "description": "List archived resources in the archive overview, within what the other capabilities show."
+    "description": "List archived resources in the archive overview."
   }
 ]

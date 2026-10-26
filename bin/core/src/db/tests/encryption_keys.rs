@@ -872,7 +872,7 @@ pub(super) async fn filesystem_key_rotation_suite(
     use query::provider as kp;
 
     let admin = write_args(
-      user_client("fs-create-key-admin", true, Vec::new()).await,
+      user_client("fs-create-key-manager", true, Vec::new()).await,
     );
     let archived = seeded_memory_key("fs-create-archived", 72).await;
     ek::delete_encryption_key(archived.id.0.clone())
@@ -1497,7 +1497,7 @@ pub(super) async fn encryption_key_delete_suite() {
   // A Disk key's path is a file on the Core host, which the create
   // reads (adopting and returning the key it holds) or creates: an
   // admin's (403 for a manager, before the file is touched).
-  let admin = write_args(admin_client("delete-key-admin").await);
+  let admin = write_args(admin_client("delete-key-manager").await);
   let disk_create = |name: &str, path: &str| CreateEncryptionKey {
     kms: false,
     cipher: None,

@@ -144,7 +144,7 @@ pub(super) async fn policies_suite(
   assert_eq!(current.capabilities, [Capability::SecretPurge]);
   // A role's capability without a scope is inert, not refused.
   let keyless = query::policy::update_policy(UpdatePolicy {
-    roles: Some(vec![String::from("kms-user")]),
+    roles: Some(vec![String::from("kms-client")]),
     ..update(&policy.id)
   })
   .await
@@ -1994,7 +1994,7 @@ pub(super) async fn kms_grant_suite() {
     name: String::from("kms-grant-policy"),
     enabled: true,
     groups: Some(vec![String::from("kms-grant-readers")]),
-    roles: Some(vec![String::from("kms-user")]),
+    roles: Some(vec![String::from("kms-client")]),
     capabilities: None,
     environments: None,
     filesystems: None,

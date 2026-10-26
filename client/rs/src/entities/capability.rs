@@ -461,22 +461,19 @@ pub enum Capability {
   LogRead,
 
   // ==== OVERVIEW ====
-  /// Search, within what the other capabilities show.
+  /// Search names across every kind of entity.
   #[serde(rename = "search:read")]
   #[strum(serialize = "search:read")]
   SearchRead,
-  /// Count entities for the dashboard, within what the other
-  /// capabilities show.
+  /// Count entities for the dashboard.
   #[serde(rename = "count:read")]
   #[strum(serialize = "count:read")]
   CountRead,
-  /// Read what needs attention on the dashboard, within what the
-  /// other capabilities show.
+  /// Read what needs attention on the dashboard.
   #[serde(rename = "health:read")]
   #[strum(serialize = "health:read")]
   HealthRead,
-  /// List archived resources in the archive overview, within what the
-  /// other capabilities show.
+  /// List archived resources in the archive overview.
   #[serde(rename = "archive:list")]
   #[strum(serialize = "archive:list")]
   ArchiveList,

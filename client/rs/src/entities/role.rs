@@ -79,15 +79,13 @@ pub struct BuiltinRole {
 pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   BuiltinRole {
     name: "base",
-    description: "What every user needs to find their way: the \
-      names of providers, encryption keys, and users, search, the \
-      dashboard counts and health, and the archive overview, each \
-      within what the other capabilities show.",
+    description: "List providers and encryption keys by name, \
+      search, and read the dashboard counts, health, and archive \
+      overview.",
     includes: &[],
     capabilities: &[
       ProviderList,
       EncryptionKeyList,
-      UserList,
       SearchRead,
       CountRead,
       HealthRead,
@@ -126,9 +124,9 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   },
   BuiltinRole {
     name: "maintainer",
-    description: "Everything a writer does, plus managing the \
+    description: "Everything a writer does, plus managing \
       environments, filesystems, secret mappings, and checkpoints. \
-      Nothing is purged.",
+      Does not include purging.",
     includes: &["writer"],
     capabilities: &[
       EnvironmentCreate,
@@ -150,6 +148,8 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
       MappingDelete,
       CheckpointUpdate,
       CheckpointDelete,
+      EncryptionKeyAttach,
+      ProviderAttach,
     ],
   },
   BuiltinRole {
@@ -159,10 +159,9 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     capabilities: &[EncryptionKeyInitialize],
   },
   BuiltinRole {
-    name: "key-admin",
-    description: "Manage encryption keys, except purging them, \
-      taking custody of them, and using them through WrapKey / \
-      UnwrapKey.",
+    name: "key-manager",
+    description: "Manage encryption keys. Does not include purging, \
+      key custody, or use through WrapKey / UnwrapKey.",
     includes: &["key-operator"],
     capabilities: &[
       EncryptionKeyRead,
@@ -177,8 +176,8 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     ],
   },
   BuiltinRole {
-    name: "provider-admin",
-    description: "Manage providers, except purging them.",
+    name: "provider-manager",
+    description: "Manage providers. Does not include purging.",
     includes: &[],
     capabilities: &[
       ProviderRead,
@@ -191,7 +190,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     ],
   },
   BuiltinRole {
-    name: "kms-user",
+    name: "kms-client",
     description: "Use encryption keys through WrapKey / UnwrapKey.",
     includes: &[],
     capabilities: &[EncryptionKeyWrap],
@@ -229,7 +228,8 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   BuiltinRole {
     name: "auditor",
     description: "Read the audit log and the metadata of every \
-      entity, never secret values or file contents.",
+      entity. Does not include access to secret values or file \
+      contents.",
     includes: &[],
     capabilities: &[
       LogRead,
@@ -257,9 +257,9 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
       included.",
     includes: &[
       "maintainer",
-      "key-admin",
-      "provider-admin",
-      "kms-user",
+      "key-manager",
+      "provider-manager",
+      "kms-client",
       "device-manager",
       "user-manager",
       "auditor",
@@ -440,6 +440,18 @@ mod tests {
     let maintainer = role("maintainer").flattened();
     assert!(maintainer.contains(&Capability::SecretRead));
     assert!(maintainer.contains(&Capability::FilesystemSource));
+    // A maintainer references providers and keys, the policy's
+    // scopes deciding which.
+    assert!(maintainer.contains(&Capability::ProviderAttach));
+    assert!(maintainer.contains(&Capability::EncryptionKeyAttach));
+    // A maintainer references providers and keys, the policy's
+    // scopes deciding which.
+    assert!(maintainer.contains(&Capability::ProviderAttach));
+    assert!(maintainer.contains(&Capability::EncryptionKeyAttach));
+    // A maintainer references providers and keys, the policy's
+    // scopes deciding which.
+    assert!(maintainer.contains(&Capability::ProviderAttach));
+    assert!(maintainer.contains(&Capability::EncryptionKeyAttach));
   }
 
   /// `manager` holds every capability, purge included, counting

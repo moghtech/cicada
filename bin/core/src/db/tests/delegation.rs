@@ -24,7 +24,7 @@ pub(super) async fn base_policy_suite() {
   assert_eq!(policy.roles, [BASE_POLICY_NAME]);
   assert_eq!(policy.encryption_keys, all);
   assert_eq!(policy.providers, all);
-  assert_eq!(policy.managed_groups, all);
+  assert!(policy.managed_groups.is_empty());
   // Once: a policy exists now.
   assert!(create_base_policy().await.unwrap().is_none());
   // Deleted once a user exists, it stays deleted: only a new install
@@ -66,7 +66,6 @@ pub(super) async fn base_policy_suite() {
   for capability in [
     Capability::ProviderList,
     Capability::EncryptionKeyList,
-    Capability::UserList,
     Capability::SearchRead,
     Capability::CountRead,
     Capability::HealthRead,
@@ -75,6 +74,7 @@ pub(super) async fn base_policy_suite() {
     assert!(access.everywhere(capability), "{capability}");
   }
   for capability in [
+    Capability::UserList,
     Capability::UserRead,
     Capability::ProviderRead,
     Capability::EncryptionKeyRead,

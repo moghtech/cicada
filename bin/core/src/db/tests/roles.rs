@@ -109,12 +109,12 @@ pub(super) async fn roles_suite() {
 
   // An edited built-in role stays as edited across the startup
   // write, until it is reset. It keeps its name.
-  let kms_user = builtin_role("kms-user").unwrap();
+  let kms_client = builtin_role("kms-client").unwrap();
   let edited = UpdateRole {
     id: cicada_client::entities::role::RoleId(String::from(
-      "kms-user",
+      "kms-client",
     )),
-    name: Some(String::from("kms-user")),
+    name: Some(String::from("kms-client")),
     description: Some(String::from("Edited.")),
     capabilities: Some(vec![
       Capability::EncryptionKeyWrap,
@@ -127,7 +127,7 @@ pub(super) async fn roles_suite() {
   assert!(edited.builtin && !edited.auto_update);
   assert!(edited.includes.is_empty());
   roles::sync_builtin_roles().await.unwrap();
-  let kept = roles::get_role("kms-user").await.unwrap();
+  let kept = roles::get_role("kms-client").await.unwrap();
   assert_eq!(kept.description, "Edited.");
   assert_eq!(
     kept.capabilities,
@@ -163,7 +163,7 @@ pub(super) async fn roles_suite() {
   crate::api::write::dispatch(
     crate::api::write::WriteRequest::UpdateRole(UpdateRole {
       id: cicada_client::entities::role::RoleId(String::from(
-        "kms-user",
+        "kms-client",
       )),
       name: None,
       description: Some(String::from("Edited again.")),
@@ -204,7 +204,7 @@ pub(super) async fn roles_suite() {
   assert_eq!(recorded.len(), 1, "{recorded:?}");
   let target = recorded[0].target.as_ref().expect("targets the role");
   assert_eq!(target.id.as_deref(), Some(kept.id.0.as_str()));
-  assert_eq!(target.name.as_deref(), Some("kms-user"));
+  assert_eq!(target.name.as_deref(), Some("kms-client"));
   // Dropped for the log suites, which count every row.
   sqlx::query("DELETE FROM logs WHERE method = 'UpdateRole'")
     .execute(crate::db::pool())
@@ -217,8 +217,8 @@ pub(super) async fn roles_suite() {
   .await
   .unwrap();
   assert!(reset.auto_update);
-  assert_eq!(reset.description, kms_user.description);
-  assert_eq!(reset.capabilities, kms_user.flattened());
+  assert_eq!(reset.description, kms_client.description);
+  assert_eq!(reset.capabilities, kms_client.flattened());
 
   // ==== custom roles ====
 

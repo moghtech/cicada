@@ -100,7 +100,7 @@ describe("policy grants", () => {
     expect(roleRef(CUSTOM_ROLE)).toBe("role_01jdeployers");
     expect(
       grantedCapabilities(
-        ["role_01jdeployers", "kms-user"],
+        ["role_01jdeployers", "kms-client"],
         [],
         roles,
         CAPABILITIES,
@@ -197,7 +197,7 @@ describe("policy grants", () => {
   it("shows a scope in use, or holding something", () => {
     const state = policyGrantsState(
       {
-        roles: ["kms-user"],
+        roles: ["kms-client"],
         capabilities: [],
         ...NO_SCOPES,
         filesystems: ["fs-1"],

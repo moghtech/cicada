@@ -1,10 +1,10 @@
-//! The base policy. Users find their way through what every user
-//! may list: the providers and encryption keys a filesystem or a
-//! mapping names, other users' names, search, the dashboard counts
-//! and the archive overview. Those come from the built-in `base`
-//! role, which a new install grants to every user through a policy
-//! named `base` (`groups = ["*"]`, every provider, key and group in
-//! scope). Core creates it at startup on a new install: no policy and
+//! The base policy. Every user may list the providers and
+//! encryption keys a filesystem or a mapping names, search, and
+//! read the dashboard counts and the archive overview. Those come
+//! from the built-in `base` role, which a new install grants to
+//! every user through a policy named `base` (`groups = ["*"]`, every
+//! provider and key in scope). Core creates it at startup on a new
+//! install: no policy and
 //! no user yet. It is a regular policy afterwards: narrow it, disable
 //! it, delete it. Deleted, it stays deleted, as users exist then.
 //! `skip_base_policy_creation` opts out.
@@ -43,14 +43,14 @@ pub async fn create_base_policy_on_startup() {
   }
   match create_base_policy().await {
     Ok(Some(policy)) => info!(
-      "Created the base policy '{}': every user lists the providers, \
-      encryption keys and users, and searches",
+      "Created the base policy '{}': every user lists the providers \
+      and encryption keys, and searches",
       policy.name
     ),
     Ok(None) => {}
     Err(e) => warn!(
       "Failed to create the base policy: users without other grants \
-      cannot search or list providers, keys or users until an admin \
+      cannot search or list providers or keys until an admin \
       grants them. Set 'skip_base_policy_creation' \
       (CICADA_SKIP_BASE_POLICY_CREATION) to turn this off | {:#}",
       e.error
@@ -81,7 +81,7 @@ pub async fn create_base_policy()
       filesystems: None,
       encryption_keys: all(),
       providers: all(),
-      managed_groups: all(),
+      managed_groups: None,
     })
     .await
     .map_err(conflict_on_unique_violation);

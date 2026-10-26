@@ -1,6 +1,8 @@
 import { AccountsMenu } from "mogh_ui";
+import { useQuery } from "@tanstack/react-query";
+import { MoghAuth } from "cicada_client";
 import { purgeDrafts } from "@/lib/drafts";
-import { useRead, useUser } from "@/lib/hooks";
+import { cicada_client, useUser } from "@/lib/hooks";
 
 /**
  * The topbar's account menu (mogh_ui's `AccountsMenu`): this tab's
@@ -26,8 +28,20 @@ export default function UserDropdown() {
   );
 }
 
-/** How the menu shows another signed in account: its name and
- * avatar, as Core gives them to any user (`GetUsername`). */
+/**
+ * How the menu shows another signed in account: its name and
+ * avatar, read with that account's own token (`GetUsername` answers
+ * the caller's own without any capability). An account whose token
+ * Core refused stays unnamed, and unlisted, until it signs in again.
+ */
 function useAccountInfo(userId: string) {
-  return useRead("GetUsername", { user_id: userId }).data;
+  const jwt = MoghAuth.LOGIN_TOKENS.accounts().find(
+    (account) => account.user_id === userId,
+  )?.jwt;
+  return useQuery({
+    queryKey: ["GetUsername", "account", userId],
+    queryFn: () =>
+      cicada_client(jwt).read("GetUsername", { user_id: userId }),
+    enabled: !!jwt,
+  }).data;
 }

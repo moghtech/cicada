@@ -135,7 +135,7 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"counts and health, and the archive overview), `reader` (`secret:read`, `file:read`), " +
 					"`editor` (adds the updates), `writer` (adds create, rename, move, archive and restore), " +
 					"`maintainer`, `key-operator`, " +
-					"`key-admin`, `provider-admin`, `kms-user` (`encryption_key:wrap`), `device-manager`, " +
+					"`key-manager`, `provider-manager`, `kms-client` (`encryption_key:wrap`), `device-manager`, " +
 					"`user-manager`, `auditor` and `manager` (every capability), as Cicada defines them unless " +
 					"overridden (`cicada_builtin_role`). A role's capabilities apply to the scopes of the policy, " +
 					"and an edit of the role reaches it. Not checked at plan time: Core refuses an unknown role, " +
