@@ -114,7 +114,7 @@ describe("RolesPage", () => {
     const base = await row("base");
     expect(base.getByText("Built-in")).toBeInTheDocument();
     expect(base.queryByText("Modified")).not.toBeInTheDocument();
-    expect(base.getByText("6 capabilities")).toBeInTheDocument();
+    expect(base.getByText("4 capabilities")).toBeInTheDocument();
     expect(base.getByText("0 policies")).toBeInTheDocument();
 
     const reader = await row("reader");

@@ -948,4 +948,10 @@ pub(super) async fn username_suite() {
   query::policy::delete_policy(policy.id.clone())
     .await
     .unwrap();
+  // The refused read above is audited: the logs suites count the
+  // table from empty.
+  sqlx::query("DELETE FROM logs WHERE method = 'GetUsername'")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
 }

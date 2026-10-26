@@ -47,6 +47,10 @@ pub struct NodeListItem {
   /// filesystem's marks the filesystem unhealthy (see
   /// [crate::entities::filesystem::FilesystemRecord::unrotated_nodes]).
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The name of `encryption_key`, null without one. Derived,
+  /// read-only, following renames.
+  #[serde(default)]
+  pub encryption_key_name: Option<String>,
   /// The source version marker of this node's data, when the
   /// filesystem is populated by a provider (the git blob
   /// id, or a remote Cicada node version). Equal markers mean
@@ -109,6 +113,10 @@ pub struct NodeEntity {
   /// filesystem), kept per node only to track — and finish —
   /// partial filesystem key rotations.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The name of `encryption_key`, null without one. Derived,
+  /// read-only, following renames.
+  #[serde(default)]
+  pub encryption_key_name: Option<String>,
   /// The source version marker of this node's data, when the
   /// filesystem is populated by a provider (the git blob
   /// id, or a remote Cicada node version). Equal markers mean
@@ -146,6 +154,7 @@ crate::redact::debug_redacting!(NodeEntity {
   checkpointing,
   interpolation,
   encryption_key,
+  encryption_key_name,
   synced_oid,
   data: secret,
   archived,

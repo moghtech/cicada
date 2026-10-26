@@ -457,6 +457,7 @@ mod tests {
       checkpointing: Default::default(),
       interpolation: Default::default(),
       encryption_key: None,
+      encryption_key_name: None,
       synced_oid: None,
       size: 0,
       archived: None,

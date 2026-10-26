@@ -8,7 +8,7 @@ import {
 } from "@/kinds/provider";
 import ResourceSelector from "@/components/resource-selector";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
-import { allows, useMyAccess } from "@/lib/access";
+import { allows, holds, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
 import {
   Button,
@@ -229,7 +229,13 @@ function Config({
   // The provider record's kind drives the path / field labels and
   // the modes on offer (Cicada: Map only; a mapping moving onto one
   // must switch).
-  const providerRecord = useRead("GetProvider", { id: provider }).data;
+  // A client holding nothing on providers reads none (the mapping
+  // names its provider): the labels fall back to the generic ones.
+  const providerRecord = useRead(
+    "GetProvider",
+    { id: provider },
+    { enabled: holds(access, "provider:list") },
+  ).data;
   const kind = providerRecord?.kind;
   // A Vault provider's KV mount: the path is the location under it.
   const kvMount = providerRecord?.kv_mount;
@@ -393,7 +399,11 @@ function Config({
             </InfoRow>
             <InfoRow label="Position">{String(mapping.position)}</InfoRow>
             <InfoRow label="Provider">
-              <ResourceLink type="Provider" id={mapping.provider} />
+              <ResourceLink
+                type="Provider"
+                id={mapping.provider}
+                name={mapping.provider_name}
+              />
             </InfoRow>
             <InfoRow label="Mode">
               <Group gap="md" wrap="nowrap" align="baseline">
@@ -413,7 +423,11 @@ function Config({
         <Stack gap="xs">
           {(editable || movable) && (
             <InfoRow label="Provider Page">
-              <ResourceLink type="Provider" id={mapping.provider} />
+              <ResourceLink
+                type="Provider"
+                id={mapping.provider}
+                name={mapping.provider_name}
+              />
             </InfoRow>
           )}
           <TimestampRows record={mapping} />

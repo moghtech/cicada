@@ -582,6 +582,7 @@ export default function FilePage({
                           <ResourceLink
                             type="EncryptionKey"
                             id={node.encryption_key}
+                            name={node.encryption_key_name}
                           />
                         ) : (
                           <Text c="dimmed">None</Text>

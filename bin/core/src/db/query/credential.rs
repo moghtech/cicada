@@ -43,6 +43,16 @@ impl ProviderTable {
     }
   }
 
+  /// The columns of a row of the table mapped to its record: `*`,
+  /// plus the provider's `encryption_key_name` (see
+  /// [crate::db::row::PROVIDER_RECORD_COLS]).
+  fn record_cols(self) -> &'static str {
+    match self {
+      ProviderTable::Provider => crate::db::row::PROVIDER_RECORD_COLS,
+      ProviderTable::Login => "*",
+    }
+  }
+
   /// The row, as messages name it ("provider").
   fn noun(self) -> &'static str {
     match self {
@@ -77,11 +87,12 @@ impl ProviderTable {
     let terms_sql = terms_clause("name", 4, terms);
     bind_terms(
       query_dyn(format!(
-        "SELECT * FROM {} \
+        "SELECT {} FROM {} \
         WHERE archived IS NOT NULL \
           AND ($3::uuid[] IS NULL OR id = ANY($3)){terms_sql} \
         ORDER BY archived DESC, id \
         LIMIT NULLIF($1, 0) OFFSET $2",
+        self.record_cols(),
         self.table()
       ))
       .bind(limit)
@@ -106,17 +117,19 @@ impl ProviderTable {
     map: ProviderMapper<T>,
   ) -> mogh_error::Result<T> {
     let noun = self.noun();
-    query_dyn(format!("SELECT * FROM {} WHERE id = $1", self.table()))
-      .bind(id)
-      .fetch_optional(pool())
-      .await
-      .with_context(|| {
-        format!("Failed to query database for {noun}")
-      })?
-      .as_ref()
-      .map(map)
-      .with_context(|| format!("No {noun} found with given ID"))
-      .status_code(StatusCode::NOT_FOUND)?
+    query_dyn(format!(
+      "SELECT {} FROM {} WHERE id = $1",
+      self.record_cols(),
+      self.table()
+    ))
+    .bind(id)
+    .fetch_optional(pool())
+    .await
+    .with_context(|| format!("Failed to query database for {noun}"))?
+    .as_ref()
+    .map(map)
+    .with_context(|| format!("No {noun} found with given ID"))
+    .status_code(StatusCode::NOT_FOUND)?
   }
 
   /// Stores the (encrypted) inline credential under the key, with
@@ -144,8 +157,9 @@ impl ProviderTable {
       credential_key = $3, credential_key_nonce = $4, \
       credential_data = $5, credential_data_nonce = $6{also} \
       WHERE id = $1 AND ($7::TEXT IS NULL OR credential_key = $7) \
-      RETURNING *",
-      self.table()
+      RETURNING {}",
+      self.table(),
+      self.record_cols()
     ))
     .bind(id)
     .bind(id_uuid(encryption_key)?)
@@ -287,7 +301,8 @@ pub async fn restore_provider_on(
   .await?;
   query_dyn(format!(
     "UPDATE {name} SET archived = NULL, name = $2 \
-    WHERE id = $1 RETURNING *"
+    WHERE id = $1 RETURNING {}",
+    table.record_cols()
   ))
   .bind(id)
   .bind(&restored)

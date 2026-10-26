@@ -2893,15 +2893,16 @@ mod tests {
     }
     .access();
     assert_eq!(user.ids(Capability::MappingList), ids(&["e1", "e2"]));
+    assert_eq!(user.ids(Capability::SearchRead), None);
+    // `base` lists nothing by itself: the records name the keys and
+    // providers they point at.
     for capability in [
       Capability::ProviderList,
       Capability::EncryptionKeyList,
-      Capability::SearchRead,
+      Capability::UserList,
     ] {
-      assert_eq!(user.ids(capability), None, "{capability}");
+      assert!(!user.holds(capability), "{capability}");
     }
-    // `base` names no users: that takes `user:list` of its own.
-    assert!(!user.holds(Capability::UserList));
     let device = Grants {
       policies,
       implied,

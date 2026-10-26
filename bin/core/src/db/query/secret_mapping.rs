@@ -42,6 +42,18 @@ pub(crate) fn environment_name_col(table: &str) -> String {
   )
 }
 
+/// The derived columns of a secret mapping row, next to `*`:
+/// [environment_name_col] and the provider's name (see
+/// [crate::db::row::provider_name_col]). Every select and
+/// `RETURNING` mapped by row::secret_mapping_record carries them.
+pub(crate) fn derived_cols(table: &str) -> String {
+  format!(
+    "{}, {}",
+    environment_name_col(table),
+    crate::db::row::provider_name_col(table, "provider_id"),
+  )
+}
+
 impl SortWhitelist for SecretMappingSortBy {
   fn sort_keys(self) -> SortKeys {
     match self {
@@ -100,7 +112,7 @@ pub async fn list_all_secret_mappings(
   let (limit, offset) = page.binds();
   let order = sort.order();
   let terms_sql = terms_clause("name", 7, terms);
-  let environment_name = environment_name_col("secret_mappings");
+  let environment_name = derived_cols("secret_mappings");
   bind_terms(
     query_dyn(format!(
       "SELECT *, {environment_name} FROM secret_mappings \
@@ -159,7 +171,7 @@ pub async fn get_secret_mapping(
 ) -> mogh_error::Result<SecretMappingRecord> {
   query_dyn(format!(
     "SELECT *, {} FROM secret_mappings WHERE id = $1",
-    environment_name_col("secret_mappings"),
+    derived_cols("secret_mappings"),
   ))
   .bind(parse_id::<SecretMappingId>(secret_mapping_id)?)
   .fetch_optional(pool())
@@ -189,7 +201,7 @@ pub async fn mappings_for_environments(
      JOIN providers p ON p.id = m.provider_id \
      WHERE m.environment_id = ANY($1) AND p.archived IS NULL \
      ORDER BY m.environment_id, m.position ASC, m.created_at ASC",
-    environment_name_col("m"),
+    derived_cols("m"),
   ))
   .bind(ids_uuid(environments)?)
   .fetch_all(pool())
@@ -205,17 +217,20 @@ pub async fn mappings_for_environments(
     .map(|mapping| id_uuid(&mapping.provider))
     .collect::<mogh_error::Result<Vec<_>>>()?;
   let providers: HashMap<String, ProviderRecord> =
-    sqlx::query("SELECT * FROM providers WHERE id = ANY($1)")
-      .bind(&provider_ids)
-      .fetch_all(pool())
-      .await
-      .context("Failed to query secret mapping providers")?
-      .iter()
-      .map(|row| {
-        let provider = provider_record(row)?;
-        Ok((provider.id.0.clone(), provider))
-      })
-      .collect::<mogh_error::Result<_>>()?;
+    query_dyn(format!(
+      "SELECT {} FROM providers WHERE id = ANY($1)",
+      crate::db::row::PROVIDER_RECORD_COLS
+    ))
+    .bind(&provider_ids)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query secret mapping providers")?
+    .iter()
+    .map(|row| {
+      let provider = provider_record(row)?;
+      Ok((provider.id.0.clone(), provider))
+    })
+    .collect::<mogh_error::Result<_>>()?;
   let mut chains: HashMap<
     String,
     Vec<(SecretMappingRecord, ProviderRecord)>,
@@ -359,7 +374,7 @@ pub async fn batch_delete_secret_mappings_in(
     "DELETE FROM secret_mappings WHERE id = ANY($1)
      AND ($2::uuid[] IS NULL OR environment_id = ANY($2))
      RETURNING *, {}",
-    environment_name_col("secret_mappings"),
+    derived_cols("secret_mappings"),
   ))
   .bind(ids_uuid(&ids)?)
   .bind(environments.map(ids_uuid).transpose()?)

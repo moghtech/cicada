@@ -38,6 +38,10 @@ pub struct FilesystemRecord {
   /// UpdateFilesystem) rotates every node on the filesystem onto
   /// the new key; `unrotated_nodes` tracks stragglers.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The name of `encryption_key`, null without one. Derived,
+  /// read-only, following renames.
+  #[serde(default)]
+  pub encryption_key_name: Option<String>,
   /// The number of nodes (archived included) whose data is still
   /// encrypted under a key other than `encryption_key`. Nonzero
   /// marks an unhealthy filesystem: an unfinished / failed key
@@ -59,6 +63,10 @@ pub struct FilesystemRecord {
   /// Null = a hand-managed (local) filesystem; set together with
   /// `repo`.
   pub provider: Option<ProviderId>,
+  /// The name of `provider`, null without one. Derived, read-only,
+  /// following renames.
+  #[serde(default)]
+  pub provider_name: Option<String>,
   /// The source on the provider. Git: the repository path,
   /// appended to the provider's endpoint to form the clone URL,
   /// eg. `org/configs` on `https://github.com`. Cicada: the remote

@@ -79,18 +79,10 @@ pub struct BuiltinRole {
 pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   BuiltinRole {
     name: "base",
-    description: "List providers and encryption keys by name, \
-      search, and read the dashboard counts, health, and archive \
+    description: "Use search, the dashboard, and the archive \
       overview.",
     includes: &[],
-    capabilities: &[
-      ProviderList,
-      EncryptionKeyList,
-      SearchRead,
-      CountRead,
-      HealthRead,
-      ArchiveList,
-    ],
+    capabilities: &[SearchRead, CountRead, HealthRead, ArchiveList],
   },
   BuiltinRole {
     name: "reader",

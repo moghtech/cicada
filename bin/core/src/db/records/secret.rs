@@ -29,6 +29,8 @@ pub struct SecretRecord {
   /// The key the secret's data is currently wrapped under — the
   /// environment's key, except mid key-rotation.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The name of `encryption_key`, null without one.
+  pub encryption_key_name: Option<String>,
   /// Data associated with the secret.
   pub data: Option<EncryptedData>,
   /// When the secret was archived (moved to the archive by a
@@ -49,6 +51,7 @@ impl SecretRecord {
       environment_name: self.environment_name,
       description: self.description,
       encryption_key: self.encryption_key,
+      encryption_key_name: self.encryption_key_name,
       archived: self.archived,
       created_at: self.created_at,
       updated_at: self.updated_at,

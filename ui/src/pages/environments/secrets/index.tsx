@@ -120,6 +120,7 @@ export default function SecretsTable({
                 <ResourceLink
                   type="EncryptionKey"
                   id={row.original.encryption_key}
+                  name={row.original.encryption_key_name}
                 />
               ) : (
                 ""

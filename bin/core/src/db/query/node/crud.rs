@@ -31,7 +31,9 @@ use crate::db::query::container::Container;
 use crate::db::{
   pool,
   records::NodeRecord,
-  row::{NODE_LIST_COLS, node_list_item, node_record},
+  row::{
+    NODE_LIST_COLS, NODE_RECORD_COLS, node_list_item, node_record,
+  },
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
     UpdateBuilder, bind_terms, id_uuid, parse_id, query_dyn,
@@ -140,15 +142,17 @@ pub async fn list_child_nodes_named(
 pub async fn get_node(
   node_id: &str,
 ) -> mogh_error::Result<NodeRecord> {
-  sqlx::query("SELECT * FROM nodes WHERE id = $1")
-    .bind(parse_id::<NodeId>(node_id)?)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to query database for node")?
-    .as_ref()
-    .map(node_record)
-    .context("No node found with given ID")
-    .status_code(StatusCode::NOT_FOUND)?
+  query_dyn(format!(
+    "SELECT {NODE_RECORD_COLS} FROM nodes WHERE id = $1"
+  ))
+  .bind(parse_id::<NodeId>(node_id)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for node")?
+  .as_ref()
+  .map(node_record)
+  .context("No node found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 /// [get_node] for the read path (GetNode): the node of an
@@ -159,7 +163,8 @@ pub async fn get_served_node(
   node_id: &str,
 ) -> mogh_error::Result<NodeRecord> {
   query_dyn(format!(
-    "SELECT * FROM nodes WHERE id = $1 AND {ON_ACTIVE_FILESYSTEM}"
+    "SELECT {NODE_RECORD_COLS} FROM nodes \
+    WHERE id = $1 AND {ON_ACTIVE_FILESYSTEM}"
   ))
   .bind(parse_id::<NodeId>(node_id)?)
   .fetch_optional(pool())
@@ -280,7 +285,7 @@ fn find_node_statement(
 pub async fn find_node(
   body: FindNode,
 ) -> mogh_error::Result<NodeRecord> {
-  find_node_statement("*", body)?
+  find_node_statement(NODE_RECORD_COLS, body)?
     .fetch_optional(pool())
     .await
     .context("Failed to query database")?
@@ -312,7 +317,7 @@ pub async fn find_node_list_item(
 pub async fn find_node_with_path(
   body: FindNodeWithPath,
 ) -> mogh_error::Result<NodeRecord> {
-  node_record(&find_node_row_with_path(body, "*").await?)
+  node_record(&find_node_row_with_path(body, NODE_RECORD_COLS).await?)
 }
 
 /// The node at the path without its contents (see
@@ -537,6 +542,7 @@ async fn insert_node(
     Some(data) => InsertBuilder::with_id("nodes", id_uuid(&data.id)?),
     None => InsertBuilder::new("nodes"),
   };
+  insert.returning(String::from(NODE_RECORD_COLS));
   set_fields!(insert, body: {
     filesystem => filesystem,
     inode => inode,
@@ -703,6 +709,7 @@ pub async fn update_node(
     }
   }
   let mut update = UpdateBuilder::new("nodes");
+  update.returning(String::from(NODE_RECORD_COLS));
   set_opt_fields!(update, body: {
     parent => body.parent.map(|p| p as i64),
     name,
@@ -837,11 +844,11 @@ pub async fn list_file_records(
     .iter()
     .map(id_uuid)
     .collect::<mogh_error::Result<Vec<_>>>()?;
-  sqlx::query(
-    "SELECT * FROM nodes \
+  query_dyn(format!(
+    "SELECT {NODE_RECORD_COLS} FROM nodes \
     WHERE filesystem = $1 AND archived IS NULL AND kind = 'File' \
-      AND id = ANY($2)",
-  )
+      AND id = ANY($2)"
+  ))
   .bind(id_uuid(filesystem)?)
   .bind(&ids)
   .fetch_all(pool())
@@ -866,11 +873,11 @@ pub async fn list_unrotated_nodes(
   filesystem: &FilesystemId,
   key: &EncryptionKeyId,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
-  sqlx::query(
-    "SELECT * FROM nodes
+  query_dyn(format!(
+    "SELECT {NODE_RECORD_COLS} FROM nodes
      WHERE filesystem = $1 AND encryption_key IS NOT NULL
-       AND encryption_key IS DISTINCT FROM $2",
-  )
+       AND encryption_key IS DISTINCT FROM $2"
+  ))
   .bind(id_uuid(filesystem)?)
   .bind(id_uuid(key)?)
   .fetch_all(pool())

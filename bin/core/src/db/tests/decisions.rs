@@ -488,7 +488,7 @@ pub(super) async fn vault_settings_suite() {
     write_args(custody_free_client("vs-no-custody").await);
   let admin = write_args(admin_client("vs-admin").await);
   let reader =
-    read_args(user_client("vs-reader", false, Vec::new()).await);
+    read_args(listing_user_client("vs-reader", Vec::new()).await);
 
   let secret_provider =
     |name: &str, kind, settings: [Option<&str>; 3]| {

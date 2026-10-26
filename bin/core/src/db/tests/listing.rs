@@ -1414,7 +1414,7 @@ pub(super) async fn sorting_suite() {
   let admin =
     read_args(user_client("sort-admin", true, Vec::new()).await);
   let member =
-    read_args(user_client("sort-member", false, Vec::new()).await);
+    read_args(listing_user_client("sort-member", Vec::new()).await);
   let by_endpoint_admin = ["sort-sp-c", "sort-sp-b", "sort-sp-a"];
   let by_name = ["sort-sp-a", "sort-sp-b", "sort-sp-c"];
   let listed = |client: crate::auth::middleware::Client| async move {

@@ -15,13 +15,13 @@ Set `skip_first_key_creation = true` to skip this step and create all keys yours
 
 ## Base policy
 
-A new install also gets the [base policy](../access-control/index.md#the-base-policy) when Cicada first starts, with no policy and no user yet. It grants every user the [`base` role](../access-control/roles-and-capabilities.md#roles). Users can then search, list providers, list encryption keys, and read the dashboard and the archive overview. It is a regular policy afterwards. Once deleted, it stays deleted.
+A new install also gets the [base policy](../access-control/index.md#the-base-policy) when Cicada first starts, with no policy and no user yet. It grants every user the [`base` role](../access-control/roles-and-capabilities.md#roles). Users can then search, and read the dashboard and the archive overview. It is a regular policy afterwards. Once deleted, it stays deleted.
 
 ```toml title="core.config.toml"
 skip_base_policy_creation = false # CICADA_SKIP_BASE_POLICY_CREATION
 ```
 
-Set `skip_base_policy_creation = true` to skip it, and write every policy yourself. Without a base policy, a user without other grants cannot search, and cannot list providers or keys.
+Set `skip_base_policy_creation = true` to skip it, and write every policy yourself. Without a base policy, a user without other grants cannot search or read the dashboard.
 
 | Variable                           | Default | Skips                                                    |
 | ---------------------------------- | ------- | -------------------------------------------------------- |

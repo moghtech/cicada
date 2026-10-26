@@ -132,6 +132,10 @@ pub struct ProviderRecord {
   /// The bootstrap key the inline credential is encrypted under.
   /// Null when the provider holds no inline credential.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The name of `encryption_key`, null without one. Derived,
+  /// read-only, following renames.
+  #[serde(default)]
+  pub encryption_key_name: Option<String>,
   /// Path to a file on the Core host containing the credential,
   /// read on use so it can be rotated externally: for OvhKms a
   /// bearer token (Personal Access Token or service account access

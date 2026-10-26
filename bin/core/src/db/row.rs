@@ -454,6 +454,7 @@ pub fn encryption_key_record(
     key: r.try_get("key")?,
     path: r.try_get("path")?,
     provider: get_opt_id::<ProviderId>(r, "provider")?,
+    provider_name: r.try_get("provider_name")?,
     key_id: r.try_get("key_id")?,
     verification: r.try_get("verification")?,
     verification_encrypted: r.try_get("verification_encrypted")?,
@@ -505,10 +506,12 @@ pub fn filesystem_record(
       r,
       "encryption_key",
     )?,
+    encryption_key_name: r.try_get("encryption_key_name")?,
     unrotated_nodes,
     // Per client: the api layer fills it (FilesystemAccess::mark).
     capabilities: Vec::new(),
     provider: get_opt_id::<ProviderId>(r, "provider")?,
+    provider_name: r.try_get("provider_name")?,
     repo,
     link,
     git_ref: r.try_get("git_ref")?,
@@ -538,9 +541,66 @@ pub fn archived_filesystem_list_item(
 /// Columns for [node_list_item] selects. Excludes the data envelope,
 /// which can hold large file contents: list queries must not ship
 /// it over the wire just to discard it (the old `OMIT data`).
-pub const NODE_LIST_COLS: &str = "id, filesystem, inode, parent, \
+pub const NODE_BASE_COLS: &str = "id, filesystem, inode, parent, \
   name, perm, kind, checkpointing, interpolation, encryption_key, \
   synced_oid, size, archived, created_at, updated_at";
+
+/// The derived `encryption_key_name` column: the name of the key
+/// `{table}.encryption_key` points at, null without one. Every
+/// record of something encrypted under a key carries it, so a client
+/// reading the record names the key without listing keys.
+pub fn key_name_col(table: &str) -> String {
+  format!(
+    "(SELECT k.name FROM encryption_keys k \
+    WHERE k.id = {table}.encryption_key) AS encryption_key_name"
+  )
+}
+
+/// The derived `provider_name` column: the name of the provider
+/// `{table}.{column}` points at, null without one, carried like
+/// [key_name_col].
+pub fn provider_name_col(table: &str, column: &str) -> String {
+  format!(
+    "(SELECT p.name FROM providers p \
+    WHERE p.id = {table}.{column}) AS provider_name"
+  )
+}
+
+/// [NODE_BASE_COLS] plus the node's `encryption_key_name` (see
+/// [key_name_col]), for an unaliased `FROM nodes`.
+pub const NODE_LIST_COLS: &str = "id, filesystem, inode, parent, \
+  name, perm, kind, checkpointing, interpolation, encryption_key, \
+  synced_oid, size, archived, created_at, updated_at, \
+  (SELECT k.name FROM encryption_keys k \
+  WHERE k.id = nodes.encryption_key) AS encryption_key_name";
+
+/// `*` plus the node's `encryption_key_name`: the columns of an
+/// unaliased `FROM nodes` select or `RETURNING` mapped by
+/// [node_record].
+pub const NODE_RECORD_COLS: &str = "*, (SELECT k.name \
+  FROM encryption_keys k \
+  WHERE k.id = nodes.encryption_key) AS encryption_key_name";
+
+/// `*` plus the provider's `encryption_key_name`: the columns of an
+/// unaliased `FROM providers` select or `RETURNING` mapped by
+/// [provider_record].
+pub const PROVIDER_RECORD_COLS: &str = "*, (SELECT k.name \
+  FROM encryption_keys k \
+  WHERE k.id = providers.encryption_key) AS encryption_key_name";
+
+/// `*` plus the key's `provider_name`: the columns of an unaliased
+/// `FROM encryption_keys` select or `RETURNING` mapped by
+/// [encryption_key_record].
+pub const ENCRYPTION_KEY_RECORD_COLS: &str = "*, (SELECT p.name \
+  FROM providers p \
+  WHERE p.id = encryption_keys.provider) AS provider_name";
+
+/// `*` plus the checkpoint's `encryption_key_name`: the columns of
+/// an unaliased `FROM checkpoints` select or `RETURNING` mapped by
+/// [checkpoint_record].
+pub const CHECKPOINT_RECORD_COLS: &str = "*, (SELECT k.name \
+  FROM encryption_keys k \
+  WHERE k.id = checkpoints.encryption_key) AS encryption_key_name";
 
 pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
   Ok(NodeListItem {
@@ -564,6 +624,7 @@ pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
       r,
       "encryption_key",
     )?,
+    encryption_key_name: r.try_get("encryption_key_name")?,
     synced_oid: r.try_get("synced_oid")?,
     size: r.try_get::<i64, _>("size")? as u64,
     archived: get_opt_ts(r, "archived")?,
@@ -602,6 +663,7 @@ pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
     checkpointing: item.checkpointing,
     interpolation: item.interpolation,
     encryption_key: item.encryption_key,
+    encryption_key_name: item.encryption_key_name,
     synced_oid: item.synced_oid,
     size: item.size,
     data: opt_encrypted_data(r)?,
@@ -628,6 +690,7 @@ pub fn environment_record(
       r,
       "encryption_key",
     )?,
+    encryption_key_name: r.try_get("encryption_key_name")?,
     unrotated_secrets: unrotated_secrets as u64,
     // Filled in per client by the api layer.
     capabilities: Vec::new(),
@@ -659,7 +722,9 @@ pub fn archived_environment_list_item(
 /// `e.name AS environment_name`), which the mapper requires.
 pub const SECRET_LIST_COLS: &str = "secrets.id, secrets.name, \
   secrets.environment, secrets.description, secrets.encryption_key, \
-  secrets.archived, secrets.created_at, secrets.updated_at";
+  secrets.archived, secrets.created_at, secrets.updated_at, \
+  (SELECT k.name FROM encryption_keys k \
+  WHERE k.id = secrets.encryption_key) AS encryption_key_name";
 
 pub fn secret_list_item(
   r: &PgRow,
@@ -674,6 +739,7 @@ pub fn secret_list_item(
       r,
       "encryption_key",
     )?,
+    encryption_key_name: r.try_get("encryption_key_name")?,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
@@ -689,6 +755,7 @@ pub fn secret_record(r: &PgRow) -> mogh_error::Result<SecretRecord> {
     environment_name: item.environment_name,
     description: item.description,
     encryption_key: item.encryption_key,
+    encryption_key_name: item.encryption_key_name,
     data: opt_encrypted_data(r)?,
     archived: item.archived,
     created_at: item.created_at,
@@ -724,6 +791,7 @@ pub fn provider_record(
       r,
       "encryption_key",
     )?,
+    encryption_key_name: r.try_get("encryption_key_name")?,
     token_path: r.try_get("token_path")?,
     certificate_path: r.try_get("certificate_path")?,
     certificate_key_path: r.try_get("certificate_key_path")?,
@@ -751,6 +819,8 @@ pub fn secret_mapping_record(
     // Required, see query::secret_mapping::environment_name_col.
     environment_name: r.try_get("environment_name")?,
     provider: get_id::<ProviderId>(r, "provider_id")?,
+    // Required, see query::secret_mapping::derived_cols.
+    provider_name: r.try_get("provider_name")?,
     position: r.try_get::<i64, _>("position")? as u64,
     mode: get_enum(r, "mode")?,
     path: r.try_get("path")?,
@@ -775,7 +845,9 @@ fn checkpoint_target(
 /// Columns for [checkpoint_list_item] selects, excluding the
 /// data envelope (the old `OMIT data`).
 pub const CHECKPOINT_LIST_COLS: &str = "id, node_id, secret_id, \
-  name, description, encryption_key, created_at, updated_at";
+  name, description, encryption_key, created_at, updated_at, \
+  (SELECT k.name FROM encryption_keys k \
+  WHERE k.id = checkpoints.encryption_key) AS encryption_key_name";
 
 pub fn checkpoint_list_item(
   r: &PgRow,
@@ -786,6 +858,7 @@ pub fn checkpoint_list_item(
     name: r.try_get("name")?,
     description: r.try_get("description")?,
     encryption_key: get_id::<EncryptionKeyId>(r, "encryption_key")?,
+    encryption_key_name: r.try_get("encryption_key_name")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -801,6 +874,7 @@ pub fn checkpoint_record(
     name: item.name,
     description: item.description,
     encryption_key: item.encryption_key,
+    encryption_key_name: item.encryption_key_name,
     data: opt_encrypted_data(r)?
       .context("Checkpoint row missing encrypted data")?,
     created_at: item.created_at,

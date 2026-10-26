@@ -16,7 +16,7 @@ use super::crud::ensure_active_on;
 use crate::db::{
   pool,
   records::NodeRecord,
-  row::node_record,
+  row::{NODE_RECORD_COLS, node_record},
   sql::{UpdateBuilder, encrypted_data_update, id_uuid},
 };
 
@@ -33,6 +33,7 @@ fn node_data_update(
 ) -> mogh_error::Result<UpdateBuilder> {
   let mut update =
     encrypted_data_update("nodes", id_uuid(encryption_key)?, data);
+  update.returning(String::from(NODE_RECORD_COLS));
   update.set("size", size as i64);
   // A data write replaces the contents the marker describes: a
   // provider sync stamps its source marker, every other write
@@ -80,16 +81,18 @@ pub async fn update_node_envelope(
     .context("No node found with given ID")
     .status_code(StatusCode::NOT_FOUND)?;
   ensure_active_on(&mut tx, &name, archived, filesystem).await?;
-  let row =
-    encrypted_data_update("nodes", id_uuid(&encryption_key)?, data)
-      .fetch_updated_if(
-        id,
-        "data_key",
-        expected_data_key.to_string(),
-        &mut *tx,
-      )
-      .await
-      .context("Failed to update Node on database")?;
+  let mut update =
+    encrypted_data_update("nodes", id_uuid(&encryption_key)?, data);
+  update.returning(String::from(NODE_RECORD_COLS));
+  let row = update
+    .fetch_updated_if(
+      id,
+      "data_key",
+      expected_data_key.to_string(),
+      &mut *tx,
+    )
+    .await
+    .context("Failed to update Node on database")?;
   let node = match row {
     Some(row) => node_record(&row)?,
     None => {

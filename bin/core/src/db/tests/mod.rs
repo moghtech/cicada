@@ -871,6 +871,59 @@ async fn full_db_suite(pool: PgPool) {
   suites.finish();
 }
 
+/// The group holding `provider:list` and `encryption_key:list` over
+/// everything, through the policy of the same name
+/// ([ensure_listers]): what every user listed by name before the
+/// `base` role stopped listing keys and providers. The suites reading
+/// providers and keys as a plain user put it in this group
+/// ([listing_user_client]).
+const LISTERS: &str = "listers";
+
+/// Creates the [LISTERS] policy, once (a later call finds the name
+/// taken).
+async fn ensure_listers() {
+  use cicada_client::{
+    api::write::CreatePolicy,
+    entities::{capability::Capability, policy::SCOPE_ALL},
+  };
+  let all = || Some(vec![String::from(SCOPE_ALL)]);
+  match query::policy::create_policy(CreatePolicy {
+    name: String::from(LISTERS),
+    enabled: true,
+    groups: Some(vec![String::from(LISTERS)]),
+    roles: None,
+    capabilities: Some(vec![
+      Capability::ProviderList,
+      Capability::EncryptionKeyList,
+    ]),
+    environments: None,
+    filesystems: None,
+    encryption_keys: all(),
+    providers: all(),
+    managed_groups: None,
+  })
+  .await
+  {
+    Ok(_) => {}
+    // The query layer leaves the unique violation as it is (the api
+    // maps it to 409).
+    Err(e)
+      if format!("{:#}", e.error).contains("policies_name_key") => {}
+    Err(e) => panic!("listers policy: {:#}", e.error),
+  }
+}
+
+/// A [user_client] without admin, in `groups` and the [LISTERS]
+/// group.
+async fn listing_user_client(
+  username: &str,
+  mut groups: Vec<String>,
+) -> crate::auth::middleware::Client {
+  ensure_listers().await;
+  groups.push(String::from(LISTERS));
+  user_client(username, false, groups).await
+}
+
 /// A user client for the permission / resolver suites: a freshly
 /// created user (usernames must be unique across suites), wrapped
 /// as the request [Client](crate::auth::middleware::Client).

@@ -1,5 +1,6 @@
 import { ENTITY_PATHS } from "@/lib/entity-paths";
 import { syncFailing } from "@/lib/filesystem";
+import { holds, useMyAccess } from "@/lib/access";
 import { useKeyInitialized, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Group, Tooltip } from "@mantine/core";
@@ -60,6 +61,14 @@ export interface ResourceLinkProps {
    * color an encryption key as uninitialized.
    */
   intention?: ColorIntention;
+  /**
+   * The resource's name as the record pointing at it carries it (an
+   * environment's `encryption_key_name`, a mapping's
+   * `provider_name`). A client holding nothing on keys or providers
+   * reads neither (a refused read is audited): the link shows this
+   * name instead.
+   */
+  name?: string;
 }
 
 /**
@@ -215,11 +224,26 @@ export default function ResourceLink({
   type,
   id,
   resource: provided,
+  name,
   intention: override,
 }: ResourceLinkProps) {
-  const fetched = useRead(GET[type], { id }, { enabled: !provided }).data;
+  // The access matters only for a key or provider to be read.
+  const access = useMyAccess({
+    enabled: !provided && (type === "EncryptionKey" || type === "Provider"),
+  });
+  const mayRead =
+    type === "EncryptionKey"
+      ? holds(access, "encryption_key:list")
+      : type === "Provider"
+        ? holds(access, "provider:list")
+        : true;
+  const fetched = useRead(
+    GET[type],
+    { id },
+    { enabled: !provided && (mayRead || !name) },
+  ).data;
   const resource = provided ?? (fetched as Resource | undefined);
-  const text = label(resource);
+  const text = label(resource) ?? name;
   const secretKey =
     type === "Secret"
       ? (resource as Types.SecretListItem | undefined)?.encryption_key
@@ -229,9 +253,12 @@ export default function ResourceLink({
   const intention: ColorIntention =
     override ??
     (type === "EncryptionKey"
-      ? (resource as Types.EncryptionKeyEntity)?.initialized
-        ? "Good"
-        : "Critical"
+      ? // Named alone: nothing known of its state.
+        !resource
+        ? "None"
+        : (resource as Types.EncryptionKeyEntity).initialized
+          ? "Good"
+          : "Critical"
       : type === "Secret"
         ? secretKey && !secretKeyInitialized
           ? "Critical"

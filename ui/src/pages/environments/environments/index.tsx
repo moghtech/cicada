@@ -171,6 +171,7 @@ export function environmentColumns(
             <ResourceLink
               type="EncryptionKey"
               id={row.original.encryption_key}
+              name={row.original.encryption_key_name}
             />
           )}
           {Number(row.original.unrotated_secrets ?? 0) > 0 && (

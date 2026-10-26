@@ -779,9 +779,8 @@ pub(super) async fn metadata_read_suite() {
   use crate::auth::middleware::Client;
 
   let admin = user_client("meta-admin", true, Vec::new()).await;
-  let user = user_client(
+  let user = listing_user_client(
     "meta-user",
-    false,
     vec![String::from("meta-readers")],
   )
   .await;

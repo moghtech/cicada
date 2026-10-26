@@ -1269,6 +1269,8 @@ mod tests {
 
   fn filesystems_named(name: &str) -> [FilesystemRecord; 1] {
     [FilesystemRecord {
+      encryption_key_name: None,
+      provider_name: None,
       id: FilesystemId("id-1".into()),
       name: name.into(),
       checkpointing: Default::default(),

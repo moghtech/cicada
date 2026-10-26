@@ -63,10 +63,12 @@ fn provider_kind_col(table: &str) -> String {
 /// the filesystems table in the query.
 pub(crate) fn record_cols(table: &str) -> String {
   format!(
-    "{table}.*, {}, {}, {}",
+    "{table}.*, {}, {}, {}, {}, {}",
     provider_endpoint_col(table),
     provider_kind_col(table),
     Container::Filesystem.unrotated_col(table),
+    crate::db::row::key_name_col(table),
+    crate::db::row::provider_name_col(table, "provider"),
   )
 }
 

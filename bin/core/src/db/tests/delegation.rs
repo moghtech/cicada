@@ -22,8 +22,8 @@ pub(super) async fn base_policy_suite() {
   assert_eq!(policy.name, BASE_POLICY_NAME);
   assert_eq!(policy.groups, all);
   assert_eq!(policy.roles, [BASE_POLICY_NAME]);
-  assert_eq!(policy.encryption_keys, all);
-  assert_eq!(policy.providers, all);
+  assert!(policy.encryption_keys.is_empty());
+  assert!(policy.providers.is_empty());
   assert!(policy.managed_groups.is_empty());
   // Once: a policy exists now.
   assert!(create_base_policy().await.unwrap().is_none());
@@ -64,8 +64,6 @@ pub(super) async fn base_policy_suite() {
     .unwrap()
     .access();
   for capability in [
-    Capability::ProviderList,
-    Capability::EncryptionKeyList,
     Capability::SearchRead,
     Capability::CountRead,
     Capability::HealthRead,
@@ -74,6 +72,8 @@ pub(super) async fn base_policy_suite() {
     assert!(access.everywhere(capability), "{capability}");
   }
   for capability in [
+    Capability::ProviderList,
+    Capability::EncryptionKeyList,
     Capability::UserList,
     Capability::UserRead,
     Capability::ProviderRead,

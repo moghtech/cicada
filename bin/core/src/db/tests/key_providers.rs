@@ -1514,8 +1514,34 @@ pub(super) async fn self_loading_suite() {
   let admin_client =
     user_client("selfload-admin", true, Vec::new()).await;
   let admin = read_args(admin_client.clone());
-  let user =
-    read_args(user_client("selfload-user", false, Vec::new()).await);
+  // A plain user lists keys through a policy (the base role lists
+  // none): the listing is redacted for it all the same.
+  query::policy::create_policy(cicada_client::api::write::CreatePolicy {
+    name: String::from("selfload-readers"),
+    enabled: true,
+    groups: Some(vec![String::from("selfload-readers")]),
+    roles: None,
+    capabilities: Some(vec![
+      cicada_client::entities::capability::Capability::EncryptionKeyList,
+    ]),
+    environments: None,
+    filesystems: None,
+    encryption_keys: Some(vec![String::from(
+      cicada_client::entities::policy::SCOPE_ALL,
+    )]),
+    providers: None,
+    managed_groups: None,
+  })
+  .await
+  .unwrap();
+  let user = read_args(
+    user_client(
+      "selfload-user",
+      false,
+      vec![String::from("selfload-readers")],
+    )
+    .await,
+  );
   for (args, reader) in [(&admin, "admin"), (&user, "user")] {
     let listed = ListEncryptionKeys {
       terms: vec![String::from("selfload-")],

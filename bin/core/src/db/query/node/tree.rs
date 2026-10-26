@@ -20,7 +20,9 @@ use super::crud::allocate_inodes;
 use crate::db::{
   pool,
   records::NodeRecord,
-  row::{NODE_LIST_COLS, node_list_item, node_record},
+  row::{
+    NODE_LIST_COLS, NODE_RECORD_COLS, node_list_item, node_record,
+  },
   sql::{id_uuid, query_dyn},
 };
 
@@ -471,9 +473,10 @@ pub async fn move_node(
       )
       .await?;
     }
-    let moved = sqlx::query(
-      "UPDATE nodes SET parent = $1 WHERE id = $2 RETURNING *",
-    )
+    let moved = query_dyn(format!(
+      "UPDATE nodes SET parent = $1 WHERE id = $2 \
+      RETURNING {NODE_RECORD_COLS}"
+    ))
     .bind(new_parent)
     .bind(id)
     .fetch_one(&mut *tx)
@@ -529,7 +532,8 @@ pub async fn move_node(
        FROM unnest($2::uuid[], $3::bigint[], $4::bigint[])
          AS t(id, parent, inode)
        WHERE n.id = t.id
-       RETURNING n.*",
+       RETURNING n.*, (SELECT k.name FROM encryption_keys k
+         WHERE k.id = n.encryption_key) AS encryption_key_name",
     )
     .bind(filesystem)
     .bind(ids)

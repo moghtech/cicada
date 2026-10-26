@@ -12,10 +12,11 @@ use crate::db::{
   pool,
   query::device::PUBLIC_KEYS_COL,
   row::{
-    NODE_LIST_COLS, SECRET_LIST_COLS, device_record,
-    encryption_key_record, environment_record, filesystem_record,
-    node_list_item, onboarding_key_record, provider_record,
-    secret_list_item, user_list_item,
+    ENCRYPTION_KEY_RECORD_COLS, NODE_LIST_COLS, PROVIDER_RECORD_COLS,
+    SECRET_LIST_COLS, device_record, encryption_key_record,
+    environment_record, filesystem_record, node_list_item,
+    onboarding_key_record, provider_record, secret_list_item,
+    user_list_item,
   },
   sql::{ids_uuid, like_pattern, query_dyn},
 };
@@ -133,7 +134,7 @@ pub async fn search_in(
   // it queue for one.
   let (encryption_keys, providers, environments) = tokio::try_join!(
     query_dyn(format!(
-      "SELECT * FROM encryption_keys
+      "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys
          WHERE archived IS NULL
            AND ($3::uuid[] IS NULL OR id = ANY($3))
            AND (name ILIKE $1 OR name % $2)
@@ -144,7 +145,7 @@ pub async fn search_in(
     .bind(encryption_key_ids)
     .fetch_all(pool()),
     query_dyn(format!(
-      "SELECT * FROM providers
+      "SELECT {PROVIDER_RECORD_COLS} FROM providers
          WHERE archived IS NULL
            AND ($3::uuid[] IS NULL OR id = ANY($3))
            AND (name ILIKE $1 OR name % $2)
@@ -180,7 +181,7 @@ pub async fn search_in(
            AND ($3::uuid[] IS NULL OR environment_id = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}",
-        crate::db::query::secret_mapping::environment_name_col(
+        crate::db::query::secret_mapping::derived_cols(
           "secret_mappings",
         )
       ))

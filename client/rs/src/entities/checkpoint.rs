@@ -21,6 +21,10 @@ pub struct CheckpointListItem {
   pub description: String,
   /// The encryption key used with data
   pub encryption_key: EncryptionKeyId,
+  /// The name of `encryption_key`. Derived, read-only, following
+  /// renames; queries that skip the lookup yield an empty string.
+  #[serde(default)]
+  pub encryption_key_name: String,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
@@ -46,6 +50,10 @@ pub struct CheckpointEntity {
   /// If data is null, it means
   /// the encryption key is not initialized.
   pub encryption_key: EncryptionKeyId,
+  /// The name of `encryption_key`. Derived, read-only, following
+  /// renames; queries that skip the lookup yield an empty string.
+  #[serde(default)]
+  pub encryption_key_name: String,
   /// Data associated with the checkpoint. A write answers without
   /// it (null) to a client lacking `file:read` / `secret:read` on
   /// the target's filesystem / environment.
@@ -64,6 +72,7 @@ crate::redact::debug_redacting!(CheckpointEntity {
   name,
   description,
   encryption_key,
+  encryption_key_name,
   data: secret,
   created_at,
   updated_at,

@@ -29,6 +29,10 @@ pub struct SecretListItem {
   /// environment's key, except mid key-rotation. Not directly
   /// settable; set the environment's key instead.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The name of `encryption_key`, null without one. Derived,
+  /// read-only, following renames.
+  #[serde(default)]
+  pub encryption_key_name: Option<String>,
   /// When the secret was archived (moved to the archive by a
   /// delete), as ISO8601 timestamp. Null for active secrets.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
@@ -64,6 +68,10 @@ pub struct SecretEntity {
   /// The key the secret's data is currently wrapped under — the
   /// environment's key, except mid key-rotation.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The name of `encryption_key`, null without one. Derived,
+  /// read-only, following renames.
+  #[serde(default)]
+  pub encryption_key_name: Option<String>,
   /// Data associated with the secret. Null when the encryption key
   /// is not initialized, and in a write's answer to a client that
   /// does not hold `secret:read` in the environment (writing does
@@ -88,6 +96,7 @@ crate::redact::debug_redacting!(SecretEntity {
   environment_name,
   description,
   encryption_key,
+  encryption_key_name,
   data: secret,
   archived,
   created_at,

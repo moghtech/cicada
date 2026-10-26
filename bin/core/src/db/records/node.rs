@@ -43,6 +43,8 @@ pub struct NodeRecord {
   pub interpolation: InterpolationMode,
   /// The encryption key used with data
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The name of `encryption_key`, null without one.
+  pub encryption_key_name: Option<String>,
   /// The source version marker of this node's data, when the
   /// filesystem is populated by a filesystem provider (the git blob
   /// id, or a remote Cicada node version). Equal markers mean
@@ -77,6 +79,7 @@ impl NodeRecord {
       checkpointing: self.checkpointing,
       interpolation: self.interpolation,
       encryption_key: self.encryption_key.clone(),
+      encryption_key_name: self.encryption_key_name.clone(),
       synced_oid: self.synced_oid.clone(),
       size: self.size,
       archived: self.archived,
@@ -100,6 +103,7 @@ impl NodeRecord {
       created_at: self.created_at,
       updated_at: self.updated_at,
       encryption_key: self.encryption_key,
+      encryption_key_name: self.encryption_key_name,
       synced_oid: self.synced_oid,
       data,
     }

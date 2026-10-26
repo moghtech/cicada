@@ -51,6 +51,7 @@ import {
   RENAME_NAMING_RULE,
   RESTORE_NAMING_RULE,
   useMyAccess,
+  holds,
 } from "@/lib/access";
 import type { CapabilityName } from "@/lib/capabilities";
 
@@ -117,7 +118,9 @@ function EncryptionKeyPage() {
   const { data: provider } = useRead(
     "GetProvider",
     { id: encryptionKey?.provider ?? "" },
-    { enabled: !!encryptionKey?.provider },
+    // A client holding nothing on providers reads none: the key
+    // names its provider, and the kind specific details stay hidden.
+    { enabled: !!encryptionKey?.provider && holds(access, "provider:list") },
   );
   const providerKind = provider?.kind;
   const external = encryptionKey?.kind === Types.EncryptionKeyKind.External;
@@ -388,7 +391,11 @@ function EncryptionKeyPage() {
               )}
               {encryptionKey.provider && (
                 <InfoRow label="Provider">
-                  <ResourceLink type="Provider" id={encryptionKey.provider} />
+                  <ResourceLink
+                    type="Provider"
+                    id={encryptionKey.provider}
+                    name={encryptionKey.provider_name}
+                  />
                 </InfoRow>
               )}
               {canRead &&

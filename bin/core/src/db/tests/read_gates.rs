@@ -380,9 +380,8 @@ pub(super) async fn read_gate_suite() {
   })
   .await
   .unwrap();
-  let user = user_client(
+  let user = listing_user_client(
     "read-gate-user",
-    false,
     vec![String::from("read-gate-group")],
   )
   .await;

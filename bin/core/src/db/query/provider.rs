@@ -24,7 +24,7 @@ use crate::db::sql::{
 };
 use crate::db::{
   pool,
-  row::provider_record,
+  row::{PROVIDER_RECORD_COLS, provider_record},
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
     UpdateBuilder, set_credential_envelope, set_fields,
@@ -125,7 +125,7 @@ pub async fn list_all_providers(
   let terms_sql = terms_clause("name", 5, terms);
   bind_terms(
     query_dyn(format!(
-      "SELECT * FROM providers \
+      "SELECT {PROVIDER_RECORD_COLS} FROM providers \
       WHERE archived IS NULL \
         AND ($3::text[] IS NULL OR kind = ANY($3)) \
         AND ($4::uuid[] IS NULL OR id = ANY($4)){terms_sql} \
@@ -298,10 +298,10 @@ pub async fn lock_active_provider(
 pub async fn list_providers_by_encryption_key(
   id: &EncryptionKeyId,
 ) -> mogh_error::Result<Vec<ProviderRecord>> {
-  sqlx::query(
-    "SELECT * FROM providers \
-    WHERE encryption_key = $1 ORDER BY name ASC",
-  )
+  query_dyn(format!(
+    "SELECT {PROVIDER_RECORD_COLS} FROM providers \
+    WHERE encryption_key = $1 ORDER BY name ASC"
+  ))
   .bind(id_uuid(id)?)
   .fetch_all(pool())
   .await
@@ -350,13 +350,13 @@ pub async fn list_providers_to_sync()
     .into_iter()
     .map(|kind| kind.as_ref().to_string())
     .collect::<Vec<_>>();
-  sqlx::query(
-    "SELECT * FROM providers \
+  query_dyn(format!(
+    "SELECT {PROVIDER_RECORD_COLS} FROM providers \
     WHERE archived IS NULL AND kind = ANY($1) \
       AND poll_interval_secs > 0 \
       AND (last_sync IS NULL \
-        OR last_sync < now() - poll_interval_secs * interval '1 second')",
-  )
+        OR last_sync < now() - poll_interval_secs * interval '1 second')"
+  ))
   .bind(kinds)
   .fetch_all(pool())
   .await
@@ -414,6 +414,7 @@ pub async fn create_provider(
   body: CreateProviderQuery,
 ) -> mogh_error::Result<ProviderRecord> {
   let mut insert = InsertBuilder::with_id("providers", body.id);
+  insert.returning(String::from(PROVIDER_RECORD_COLS));
   set_fields!(insert, body: {
     name,
     kind => body.kind.as_ref().to_string(),
@@ -515,7 +516,9 @@ pub async fn update_provider(
     .await
     .context("Failed to start transaction")?;
   let locked =
-    sqlx::query("SELECT * FROM providers WHERE id = $1 FOR UPDATE")
+    query_dyn(format!(
+      "SELECT {PROVIDER_RECORD_COLS} FROM providers WHERE id = $1 FOR UPDATE"
+    ))
       .bind(id)
       .fetch_optional(&mut *tx)
       .await
@@ -527,6 +530,7 @@ pub async fn update_provider(
   let keys = provider_key_ids(&mut *tx, id).await?;
   guard(&locked, &keys)?;
   let mut update = UpdateBuilder::new("providers");
+  update.returning(String::from(PROVIDER_RECORD_COLS));
   // The path columns the body or the clears set: a source switch
   // below nulls the rest of the other sources' columns in this
   // same statement, so the exclusivity CHECKs never see a row
@@ -837,7 +841,7 @@ pub async fn batch_delete_providers_with(
     "providers",
     &uuids,
     "",
-    "*",
+    PROVIDER_RECORD_COLS,
     provider_record,
   )
   .await?;

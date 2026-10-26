@@ -1651,7 +1651,7 @@ async fn remote_filesystems(
   .await;
   // The remote api key is provider config: redacted for non-admins,
   // like the endpoint.
-  let member = user_client("crs-member", false, Vec::new()).await;
+  let member = listing_user_client("crs-member", Vec::new()).await;
   let redacted = GetProvider { id: api.id.clone() }
     .resolve(&read_args(member))
     .await

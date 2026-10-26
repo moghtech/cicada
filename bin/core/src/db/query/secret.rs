@@ -51,7 +51,11 @@ pub(crate) fn environment_name_col(table: &str) -> String {
 /// every unaliased `FROM secrets` select and `RETURNING` mapped by
 /// row::secret_record.
 pub(crate) fn record_cols() -> String {
-  format!("*, {}", environment_name_col("secrets"))
+  format!(
+    "*, {}, {}",
+    environment_name_col("secrets"),
+    crate::db::row::key_name_col("secrets"),
+  )
 }
 
 impl SortWhitelist for SecretSortBy {
@@ -223,7 +227,10 @@ pub async fn find_secret(
   environment: &EnvironmentId,
 ) -> mogh_error::Result<SecretRecord> {
   sqlx::query(
-    "SELECT s.*, e.path AS environment_name FROM secrets s
+    "SELECT s.*, e.path AS environment_name,
+       (SELECT k.name FROM encryption_keys k
+        WHERE k.id = s.encryption_key) AS encryption_key_name
+     FROM secrets s
      JOIN environments e ON e.id = s.environment
      WHERE s.name = $1 AND s.environment = $2
        AND s.archived IS NULL AND e.archived IS NULL",

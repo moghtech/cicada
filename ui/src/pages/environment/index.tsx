@@ -503,6 +503,7 @@ function Config({
                 <ResourceLink
                   type="EncryptionKey"
                   id={environment.encryption_key}
+                  name={environment.encryption_key_name}
                 />
               )
             )}

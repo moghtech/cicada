@@ -314,6 +314,7 @@ pub async fn decrypt_checkpoint(
     created_at: checkpoint.created_at,
     updated_at: checkpoint.updated_at,
     encryption_key: checkpoint.encryption_key,
+    encryption_key_name: checkpoint.encryption_key_name,
     data,
   })
 }

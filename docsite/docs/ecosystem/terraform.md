@@ -281,14 +281,16 @@ resource "cicada_policy" "release" {
   managed_groups = ["prod-servers"] # the devices device:command reaches
 }
 
-# Users search and list providers and keys, without the dashboard
-# counts, health, and the archive overview.
+# Users also list providers and encryption keys by name.
 resource "cicada_builtin_role" "base" {
   name = "base"
   capabilities = [
+    "search:read",
+    "count:read",
+    "health:read",
+    "archive:list",
     "provider:list",
     "encryption_key:list",
-    "search:read",
   ]
 }
 ```

@@ -1119,15 +1119,13 @@ pub(super) async fn archived_read_suite() {
     admin: admin.clone(),
     key: key.id.clone(),
   };
-  let member = user_client(
+  let member = listing_user_client(
     "aread-member",
-    false,
     vec![String::from("aread-group")],
   )
   .await;
-  let unscoped = user_client(
+  let unscoped = listing_user_client(
     "aread-unscoped",
-    false,
     vec![String::from("aread-all-group")],
   )
   .await;

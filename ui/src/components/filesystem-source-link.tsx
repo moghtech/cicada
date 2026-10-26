@@ -1,4 +1,5 @@
 import ResourceLink from "@/components/resource-link";
+import { holds, useMyAccess } from "@/lib/access";
 import { useRead } from "@/lib/hooks";
 import { Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
@@ -16,10 +17,13 @@ export default function FilesystemSourceLink({
 }) {
   // The provider's kind (the provider link reads the same record):
   // a remote Cicada filesystem's page keeps a name ending in ".git".
+  // A client holding nothing on providers reads none: the record
+  // names the provider, and the link is shown as it is.
+  const access = useMyAccess();
   const kind = useRead(
     "GetProvider",
     { id: filesystem?.provider ?? "" },
-    { enabled: !!filesystem?.provider },
+    { enabled: !!filesystem?.provider && holds(access, "provider:list") },
   ).data?.kind;
   if (!filesystem) return null;
   if (!filesystem.provider)
@@ -37,7 +41,11 @@ export default function FilesystemSourceLink({
       : filesystem.link!.replace(/\.git$/, "");
   return (
     <Group gap="sm" wrap="nowrap">
-      <ResourceLink type="Provider" id={filesystem.provider} />
+      <ResourceLink
+        type="Provider"
+        id={filesystem.provider}
+        name={filesystem.provider_name}
+      />
       {link ? (
         <Text
           component={Link}

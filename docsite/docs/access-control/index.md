@@ -565,6 +565,7 @@ A capability names one action on one kind of entity, as `area:verb`. The **data 
 - Any capability on an entity implies its `:list`, and its container's `:list`. `secret:update` on an environment implies `secret:list` and `environment:list` there.
 - `secret:read` also implies `mapping:list` for a user, since an environment's values resolve through its mappings. A device never holds `mapping:list`.
 - An entity is listed when any capability covers it. Full encryption key and provider records require `encryption_key:read` / `provider:read`. Everyone else gets their names and status.
+- A record names the encryption key and provider it points at, in `encryption_key_name` and `provider_name`. Reading an environment, filesystem, secret mapping, secret, file, checkpoint, key, or provider therefore needs nothing on what it references.
 - Devices and onboarding keys have no `:list`. Any capability of the area shows their full records, within the [identity scope](#identity-scope). A device's recovery keys come along. These records hold nothing secret, and acting on one requires seeing it.
 - Otherwise capabilities are independent. A write does not imply a read.
 
@@ -930,21 +931,18 @@ A restore gives a name back. A group could have taken that name while the resour
 
 A new install gets a policy named `base` when Core first starts, with no policy and no user yet. It grants every user the `base` role.
 
-| Field             | Value      |
-| ----------------- | ---------- |
-| `groups`          | `["*"]`    |
-| `roles`           | `["base"]` |
-| `providers`       | `["*"]`    |
-| `encryption_keys` | `["*"]`    |
+| Field    | Value      |
+| -------- | ---------- |
+| `groups` | `["*"]`    |
+| `roles`  | `["base"]` |
 
-- Every user lists the names and status of providers and encryption keys.
 - `GetUsername` answers the caller's own username without any capability. Another user's requires `user:list` reaching it.
 - Every user searches, and reads the dashboard and the archive overview. Both show only the entities the user's other capabilities list.
 - It is a regular policy afterwards. Edit it to narrow what users see, or delete it.
 - The `base` role is a [built-in role](#built-in-roles), listed in [Roles and Capabilities](./roles-and-capabilities.md#roles). Editing the role changes what the policy grants as well.
 - Once deleted, it stays deleted. Core creates it on a new install alone.
 - `skip_base_policy_creation = true` skips it, see [Advanced Setup](../setup/advanced.mdx#base-policy).
-- Without a base policy, a user without other grants cannot search, and cannot list providers or keys.
+- Without a base policy, a user without other grants cannot search or read the dashboard.
 
 ### What policies do not cover
 

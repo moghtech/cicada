@@ -114,6 +114,7 @@ export function EncryptionKeysTable({
                       <ResourceLink
                         type="Provider"
                         id={row.original.provider}
+                        name={row.original.provider_name}
                       />
                     ) : (
                       <Text size="sm" c="dimmed">

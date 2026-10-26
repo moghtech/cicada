@@ -98,6 +98,7 @@ export function FilesystemsTable({ provider }: { provider?: string }) {
                   <ResourceLink
                     type="EncryptionKey"
                     id={row.original.encryption_key}
+                    name={row.original.encryption_key_name}
                   />
                 )}
                 {Number(row.original.unrotated_nodes ?? 0) > 0 && (

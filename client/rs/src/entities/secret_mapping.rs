@@ -41,6 +41,10 @@ pub struct SecretMappingRecord {
   /// The provider the mapping resolves through — it
   /// carries the store endpoint and credential.
   pub provider: ProviderId,
+  /// The name of `provider`. Derived, read-only, following renames;
+  /// queries that skip the lookup yield an empty string.
+  #[serde(default)]
+  pub provider_name: String,
   /// The mapping's place in the environment's fallback chain:
   /// local secrets first, then mappings by ascending position
   /// (creation order breaks ties), first match wins. At most

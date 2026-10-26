@@ -50,6 +50,7 @@ pub fn convert_encryption_key(
     cipher: key.cipher,
     path: key.path,
     provider: key.provider,
+    provider_name: key.provider_name,
     key_id: key.key_id,
     default: key.default,
     app: key.app,

@@ -37,6 +37,10 @@ pub struct EncryptionKeyEntity {
   /// key is reached through. The provider's kind decides which
   /// KMS the key lives in.
   pub provider: Option<ProviderId>,
+  /// The name of `provider`, null without one. Derived, read-only,
+  /// following renames.
+  #[serde(default)]
+  pub provider_name: Option<String>,
   /// For External keys on an OvhKms provider:
   /// The remote service key id (UUID) used to wrap the master key.
   /// For External keys on a Cicada provider:
@@ -167,6 +171,10 @@ pub struct EncryptionKeyRecord {
   /// key is reached through. The provider's kind decides which
   /// KMS the key lives in.
   pub provider: Option<ProviderId>,
+  /// The name of `provider`, null without one. Derived, read-only,
+  /// following renames.
+  #[serde(default)]
+  pub provider_name: Option<String>,
   /// For External keys on an OvhKms provider:
   /// The remote service key id (UUID) used to wrap the master key.
   /// For External keys on a Cicada provider:
@@ -224,6 +232,7 @@ crate::redact::debug_redacting!(EncryptionKeyRecord {
   path,
   key: secret,
   provider,
+  provider_name,
   key_id,
   verification,
   verification_encrypted,

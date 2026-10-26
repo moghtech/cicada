@@ -28,9 +28,9 @@ use crate::db::sql::{
 use crate::db::{
   pool,
   row::{
-    CHECKPOINT_LIST_COLS, NODE_LIST_COLS, SECRET_LIST_COLS,
-    checkpoint_list_item, encryption_key_record, filesystem_record,
-    node_list_item, secret_list_item,
+    CHECKPOINT_LIST_COLS, ENCRYPTION_KEY_RECORD_COLS, NODE_LIST_COLS,
+    SECRET_LIST_COLS, checkpoint_list_item, encryption_key_record,
+    filesystem_record, node_list_item, secret_list_item,
   },
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
@@ -81,7 +81,7 @@ pub async fn list_all_encryption_keys(
   let terms_sql = terms_clause("name", 5, terms);
   bind_terms(
     query_dyn(format!(
-      "SELECT * FROM encryption_keys \
+      "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
       WHERE archived IS NULL \
         AND ($3::uuid IS NULL OR provider = $3) \
         AND ($4::uuid[] IS NULL OR id = ANY($4)){terms_sql} \
@@ -114,7 +114,7 @@ pub async fn list_archived_encryption_keys(
   let terms_sql = terms_clause("name", 5, terms);
   bind_terms(
     query_dyn(format!(
-      "SELECT * FROM encryption_keys \
+      "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
       WHERE archived IS NOT NULL \
         AND ($3::uuid IS NULL OR provider = $3) \
         AND ($4::uuid[] IS NULL OR id = ANY($4)){terms_sql} \
@@ -327,10 +327,11 @@ pub async fn default_encryption_key()
 /// active keys exist at all.
 pub async fn maybe_default_encryption_key()
 -> mogh_error::Result<Option<EncryptionKeyRecord>> {
-  sqlx::query(
-    "SELECT * FROM encryption_keys WHERE archived IS NULL \
-    ORDER BY is_default DESC, created_at DESC LIMIT 1",
-  )
+  query_dyn(format!(
+    "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
+    WHERE archived IS NULL \
+    ORDER BY is_default DESC, created_at DESC LIMIT 1"
+  ))
   .fetch_optional(pool())
   .await
   .context("Failed to query default encryption key")?
@@ -354,12 +355,12 @@ pub async fn maybe_default_encryption_key()
 /// chosen key from a fallback.
 pub async fn app_encryption_key()
 -> mogh_error::Result<Option<EncryptionKeyRecord>> {
-  sqlx::query(
-    "SELECT * FROM encryption_keys \
+  query_dyn(format!(
+    "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
     WHERE archived IS NULL \
       AND (is_app OR encryption_key_self_loading(id)) \
-    ORDER BY is_app DESC, is_default DESC, created_at DESC LIMIT 1",
-  )
+    ORDER BY is_app DESC, is_default DESC, created_at DESC LIMIT 1"
+  ))
   .fetch_optional(pool())
   .await
   .context("Failed to query the app encryption key")?
@@ -396,13 +397,16 @@ pub async fn self_loading_encryption_keys(
 /// paths: no two keys share a key file.
 pub async fn list_disk_encryption_keys()
 -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
-  sqlx::query("SELECT * FROM encryption_keys WHERE kind = 'Disk'")
-    .fetch_all(pool())
-    .await
-    .context("Failed to query for Disk EncryptionKeys")?
-    .iter()
-    .map(encryption_key_record)
-    .collect()
+  query_dyn(format!(
+    "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
+    WHERE kind = 'Disk'"
+  ))
+  .fetch_all(pool())
+  .await
+  .context("Failed to query for Disk EncryptionKeys")?
+  .iter()
+  .map(encryption_key_record)
+  .collect()
 }
 
 /// Whether any encryption key exists at all, archived ones
@@ -623,12 +627,12 @@ pub async fn move_app_flag(
 pub async fn find_encryption_key(
   id_or_name: &str,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
-  sqlx::query(
-    "SELECT * FROM encryption_keys
+  query_dyn(format!(
+    "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys
      WHERE (id = $1 OR (name = $2 AND archived IS NULL))
      ORDER BY (id = $1) IS TRUE DESC
-     LIMIT 1",
-  )
+     LIMIT 1"
+  ))
   .bind(crate::db::sql::maybe_id::<EncryptionKeyId>(id_or_name))
   .bind(id_or_name)
   .fetch_optional(pool())
@@ -643,7 +647,9 @@ pub async fn find_encryption_key(
 pub async fn get_encryption_key(
   encryption_key_id: &str,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
-  sqlx::query("SELECT * FROM encryption_keys WHERE id = $1")
+  query_dyn(format!(
+    "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys WHERE id = $1"
+  ))
     .bind(parse_id::<EncryptionKeyId>(encryption_key_id)?)
     .fetch_optional(pool())
     .await
@@ -682,6 +688,7 @@ fn encryption_key_insert(
   body: CreateEncryptionKeyQuery,
 ) -> InsertBuilder {
   let mut insert = InsertBuilder::new("encryption_keys");
+  insert.returning(String::from(ENCRYPTION_KEY_RECORD_COLS));
   set_fields!(insert, body: {
     name,
     kind => body.kind.as_ref().to_string(),
@@ -856,6 +863,7 @@ pub async fn update_encryption_key_guarded(
     clear_key_flag(&mut tx, KeyFlag::App, Some(id)).await?;
   }
   let mut update = UpdateBuilder::new("encryption_keys");
+  update.returning(String::from(ENCRYPTION_KEY_RECORD_COLS));
   update.set_opt("is_default", body.default);
   update.set_opt("is_app", body.app);
   // Not a single-holder flag, and it survives the archive (wrap /
@@ -974,9 +982,10 @@ pub async fn restore_encryption_key_on(
   id: EncryptionKeyId,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
   let id = id_uuid(&id)?;
-  let encryption_key = sqlx::query(
-    "SELECT * FROM encryption_keys WHERE id = $1 FOR UPDATE",
-  )
+  let encryption_key = query_dyn(format!(
+    "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
+    WHERE id = $1 FOR UPDATE"
+  ))
   .bind(id)
   .fetch_optional(&mut **tx)
   .await
@@ -1014,10 +1023,10 @@ pub async fn restore_encryption_key_on(
   )
   .await?;
 
-  let restored = sqlx::query(
+  let restored = query_dyn(format!(
     "UPDATE encryption_keys SET archived = NULL, name = $2 \
-    WHERE id = $1 RETURNING *",
-  )
+    WHERE id = $1 RETURNING {ENCRYPTION_KEY_RECORD_COLS}"
+  ))
   .bind(id)
   .bind(&name)
   .fetch_one(&mut **tx)
@@ -1203,10 +1212,10 @@ pub async fn batch_delete_encryption_keys_checked(
     .context("Failed to start transaction")?;
   // Ordered, so two batches over the same keys queue up instead
   // of deadlocking.
-  let locked = sqlx::query(
-    "SELECT * FROM encryption_keys WHERE id = ANY($1) \
-    ORDER BY id FOR UPDATE",
-  )
+  let locked = query_dyn(format!(
+    "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
+    WHERE id = ANY($1) ORDER BY id FOR UPDATE"
+  ))
   .bind(&ids)
   .fetch_all(&mut *tx)
   .await
@@ -1305,7 +1314,7 @@ async fn archive_or_purge_keys(
     "encryption_keys",
     ids,
     ", is_default = FALSE, is_app = FALSE",
-    "*",
+    ENCRYPTION_KEY_RECORD_COLS,
     encryption_key_record,
   )
   .await

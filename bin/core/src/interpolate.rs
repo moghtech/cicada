@@ -556,6 +556,7 @@ mod tests {
         environment: EnvironmentId(environment.into()),
         environment_name: environment.into(),
         provider: ProviderId(format!("{id}-provider")),
+        provider_name: format!("{id}-provider"),
         position,
         mode: SecretMappingMode::Map,
         path: String::new(),
@@ -565,6 +566,7 @@ mod tests {
       },
       ProviderRecord {
         serves: ProviderKind::Vault.serves().to_vec(),
+        encryption_key_name: None,
         kms_id: None,
         certificate_path: None,
         certificate_key_path: None,

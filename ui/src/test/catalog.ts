@@ -36,11 +36,9 @@ export const ROLES: Types.RoleEntity[] = [
   builtin({
     name: "base",
     description:
-      "List providers and encryption keys by name, search, and read the dashboard counts, health, and archive overview.",
+      "Use search, the dashboard, and the archive overview.",
     includes: [],
     capabilities: [
-      "encryption_key:list",
-      "provider:list",
       "search:read",
       "count:read",
       "health:read",

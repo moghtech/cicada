@@ -39,8 +39,9 @@ use crate::db::{
 /// the environments table in the query.
 pub(crate) fn record_cols(table: &str) -> String {
   format!(
-    "{table}.*, {}",
-    Container::Environment.unrotated_col(table)
+    "{table}.*, {}, {}",
+    Container::Environment.unrotated_col(table),
+    crate::db::row::key_name_col(table),
   )
 }
 

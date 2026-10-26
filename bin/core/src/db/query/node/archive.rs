@@ -21,8 +21,8 @@ use crate::db::{
   pool,
   records::NodeRecord,
   row::{
-    NODE_LIST_COLS, archived_node_list_item, node_list_item,
-    node_record,
+    NODE_BASE_COLS, NODE_LIST_COLS, NODE_RECORD_COLS,
+    archived_node_list_item, node_list_item, node_record,
   },
   sql::{
     Page, Purge, bind_terms, free_restored_name, id_uuid, ids_uuid,
@@ -158,9 +158,10 @@ async fn remove_node(
 
   // Node is either file, or move_children is passed.
   // In either case, only one archived node.
-  let archived = sqlx::query(
-    "UPDATE nodes SET archived = now() WHERE id = $1 RETURNING *",
-  )
+  let archived = query_dyn(format!(
+    "UPDATE nodes SET archived = now() WHERE id = $1 \
+    RETURNING {NODE_RECORD_COLS}"
+  ))
   .bind(id_uuid(&node.id)?)
   .fetch_optional(&mut *tx)
   .await
@@ -334,7 +335,9 @@ async fn delete_subtrees(
       .map(|node| id_uuid(&node.id))
       .collect::<mogh_error::Result<Vec<_>>>()?;
     let more =
-      sqlx::query("DELETE FROM nodes WHERE id = ANY($1) RETURNING *")
+      query_dyn(format!(
+        "DELETE FROM nodes WHERE id = ANY($1) RETURNING {NODE_RECORD_COLS}"
+      ))
         .bind(ids)
         .fetch_all(&mut **tx)
         .await
@@ -369,10 +372,10 @@ async fn archive_subtrees(
       .iter()
       .map(|node| id_uuid(&node.id))
       .collect::<mogh_error::Result<Vec<_>>>()?;
-    let more = sqlx::query(
+    let more = query_dyn(format!(
       "UPDATE nodes SET archived = $2
-       WHERE id = ANY($1) RETURNING *",
-    )
+       WHERE id = ANY($1) RETURNING {NODE_RECORD_COLS}"
+    ))
     .bind(ids)
     .bind(now)
     .fetch_all(&mut **tx)
@@ -462,7 +465,7 @@ fn list_archived_nodes_query(
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("n.name", 5, terms);
   let prefixed = |table: &str| {
-    NODE_LIST_COLS
+    NODE_BASE_COLS
       .split(", ")
       .map(|col| format!("{table}.{}", col.trim()))
       .collect::<Vec<_>>()
@@ -479,7 +482,10 @@ fn list_archived_nodes_query(
   Ok(bind_terms(
     query_dyn(format!(
       "{prefix}WITH RECURSIVE roots AS (
-       SELECT {node_cols}, f.name AS filesystem_name FROM nodes n
+       SELECT {node_cols},
+         (SELECT k.name FROM encryption_keys k
+          WHERE k.id = n.encryption_key) AS encryption_key_name,
+         f.name AS filesystem_name FROM nodes n
        JOIN filesystems f ON f.id = n.filesystem
        WHERE n.archived IS NOT NULL
          AND f.archived IS NULL
@@ -514,6 +520,7 @@ fn list_archived_nodes_query(
        GROUP BY root_id
      )
      SELECT {root_cols},
+       r.encryption_key_name,
        r.filesystem_name,
        p.name AS parent_name,
        COALESCE(c.folders, 0) AS folders,
@@ -571,16 +578,17 @@ pub async fn restore_node_on(
   id: NodeId,
   filesystem: &FilesystemId,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
-  let node =
-    sqlx::query("SELECT * FROM nodes WHERE id = $1 FOR UPDATE")
-      .bind(id_uuid(&id)?)
-      .fetch_optional(&mut **tx)
-      .await
-      .context("Failed to query database for node")?
-      .as_ref()
-      .map(node_record)
-      .context("No node found with given ID")
-      .status_code(StatusCode::NOT_FOUND)??;
+  let node = query_dyn(format!(
+    "SELECT {NODE_RECORD_COLS} FROM nodes WHERE id = $1 FOR UPDATE"
+  ))
+  .bind(id_uuid(&id)?)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to query database for node")?
+  .as_ref()
+  .map(node_record)
+  .context("No node found with given ID")
+  .status_code(StatusCode::NOT_FOUND)??;
   let filesystem = id_uuid(filesystem)?;
   ensure_still_on(&node.name, &node.filesystem, filesystem)?;
   if node.archived.is_none() {
@@ -697,10 +705,10 @@ async fn restore_one(
   )
   .await?;
 
-  sqlx::query(
+  query_dyn(format!(
     "UPDATE nodes SET archived = NULL, parent = $2, name = $3
-     WHERE id = $1 RETURNING *",
-  )
+     WHERE id = $1 RETURNING {NODE_RECORD_COLS}"
+  ))
   .bind(id_uuid(id)?)
   .bind(parent)
   .bind(&free_name)

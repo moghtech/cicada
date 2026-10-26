@@ -40,8 +40,7 @@ function useAccountInfo(userId: string) {
   )?.jwt;
   return useQuery({
     queryKey: ["GetUsername", "account", userId],
-    queryFn: () =>
-      cicada_client(jwt).read("GetUsername", { user_id: userId }),
+    queryFn: () => cicada_client(jwt).read("GetUsername", { user_id: userId }),
     enabled: !!jwt,
   }).data;
 }

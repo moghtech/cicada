@@ -38,10 +38,16 @@ export interface MyAccess {
   loaded: boolean;
 }
 
-/** The client's access, cached like the other reads. */
-export function useMyAccess(): MyAccess {
+/** The client's access, cached like the other reads. With `enabled`
+ * false the read is not made (nothing held, not loaded): for a
+ * component consulting the access only on some of its uses. */
+export function useMyAccess(options?: { enabled?: boolean }): MyAccess {
   const user = useUser().data;
-  const { data, isPending } = useRead("GetMyAccess", {});
+  const { data, isPending } = useRead(
+    "GetMyAccess",
+    {},
+    { enabled: options?.enabled ?? true },
+  );
   return useMemo(
     () => ({
       admin: !!user?.admin || !!data?.admin,

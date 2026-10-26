@@ -722,6 +722,7 @@ mod tests {
       role: None,
       credential_set: true,
       encryption_key: None,
+      encryption_key_name: None,
       token_path: None,
       certificate_path: None,
       certificate_key_path: None,

@@ -251,6 +251,11 @@ export interface CheckpointEntity {
 	 */
 	encryption_key: EncryptionKeyId;
 	/**
+	 * The name of `encryption_key`. Derived, read-only, following
+	 * renames; queries that skip the lookup yield an empty string.
+	 */
+	encryption_key_name?: string;
+	/**
 	 * Data associated with the checkpoint. A write answers without
 	 * it (null) to a client lacking `file:read` / `secret:read` on
 	 * the target's filesystem / environment.
@@ -367,6 +372,11 @@ export interface EncryptionKeyEntity {
 	 */
 	provider?: ProviderId;
 	/**
+	 * The name of `provider`, null without one. Derived, read-only,
+	 * following renames.
+	 */
+	provider_name?: string;
+	/**
 	 * For External keys on an OvhKms provider:
 	 * The remote service key id (UUID) used to wrap the master key.
 	 * For External keys on a Cicada provider:
@@ -464,7 +474,7 @@ export type EnvironmentId = string;
  * from their contents (`secret`, `file`). The standard verbs are
  * `read`, `create`, `update` and `delete`. The entities archived
  * on delete also have `restore` and `purge`: `delete` archives,
- * `purge` removes for good.
+ * `purge` removes permanently.
  * 
  * Each capability applies to the policy scope of its
  * [Capability::scope_kind]. `list` shows an entity's name and
@@ -480,192 +490,145 @@ export type EnvironmentId = string;
  */
 export enum Capability {
 	/**
-	 * See secrets and their checkpoints: names and metadata,
-	 * without values.
+	 * List the names and metadata of secrets and their checkpoints.
+	 * Does not include access to values.
 	 */
 	SecretList = "secret:list",
-	/**
-	 * Read secret values, env files, fingerprints and secret
-	 * checkpoints, and interpolate the secrets into responses.
-	 */
+	/** Read secret values. */
 	SecretRead = "secret:read",
 	/** Create secrets. */
 	SecretCreate = "secret:create",
 	/**
-	 * Update secret values and descriptions, re-apply a secret
-	 * checkpoint, and rotate a secret's envelope key.
+	 * Change a secret's value and description, re-apply a checkpoint,
+	 * and rotate its envelope key.
 	 */
 	SecretUpdate = "secret:update",
-	/**
-	 * Rename secrets. A secret's name is how env files,
-	 * interpolation and the Vault API find it.
-	 */
+	/** Rename secrets. */
 	SecretRename = "secret:rename",
-	/**
-	 * Move secrets out to another environment. The new environment
-	 * takes `secret:create`, and the old one `secret:read` as well.
-	 */
+	/** Move secrets out to another environment. */
 	SecretMove = "secret:move",
-	/** Archive secrets. The Vault API's delete. */
+	/** Archive secrets. */
 	SecretDelete = "secret:delete",
-	/** Restore archived secrets. The Vault API's undelete. */
+	/** Restore archived secrets. */
 	SecretRestore = "secret:restore",
-	/** Delete archived secrets for good. The Vault API's destroy. */
+	/** Permanently delete archived secrets. */
 	SecretPurge = "secret:purge",
 	/**
-	 * See files, folders and their checkpoints: names and
-	 * metadata, without contents.
+	 * List the names and metadata of files, folders, and their
+	 * checkpoints. Does not include access to contents.
 	 */
 	FileList = "file:list",
-	/** Read file contents, file checkpoints and GetFilesystemFiles. */
+	/** Read file contents. */
 	FileRead = "file:read",
-	/**
-	 * Create files and folders, and copy nodes (a copy also takes
-	 * `file:read` on its source). A move or a rename takes it on
-	 * the path the node lands at.
-	 */
+	/** Create files and folders, and copy nodes. */
 	FileCreate = "file:create",
 	/**
-	 * Update file contents, modes and checkpointing and
-	 * interpolation settings, re-apply a file checkpoint, and rotate
-	 * a file's envelope key.
+	 * Change a file's contents, mode, checkpointing and interpolation
+	 * settings, re-apply a checkpoint, and rotate its envelope key.
 	 */
 	FileUpdate = "file:update",
-	/**
-	 * Rename files and folders. A path is how mounts, interpolation
-	 * and policies find a file: a rename lands the node, and
-	 * everything below it, at a new path, so it also takes
-	 * `file:read` on all of them and `file:create` covering that
-	 * path.
-	 */
+	/** Rename files and folders. */
 	FileRename = "file:rename",
-	/**
-	 * Move files and folders to another folder or filesystem. A
-	 * move hands the node, and everything below it, to the
-	 * destination's readers: it also takes `file:read` on all of
-	 * them and `file:create` covering the destination.
-	 */
+	/** Move files and folders to another folder or filesystem. */
 	FileMove = "file:move",
-	/**
-	 * Archive files and folders (a folder with everything below it).
-	 * Moving a folder's children elsewhere first is a move of each.
-	 */
+	/** Archive files and folders, a folder with everything below it. */
 	FileDelete = "file:delete",
 	/** Restore archived files and folders. */
 	FileRestore = "file:restore",
-	/** Delete archived files and folders for good. */
+	/** Permanently delete archived files and folders. */
 	FilePurge = "file:purge",
-	/** See environments: their paths, parents, descriptions and keys. */
+	/**
+	 * List environments with their paths, parents, descriptions, and
+	 * keys.
+	 */
 	EnvironmentList = "environment:list",
 	/** Create environments. */
 	EnvironmentCreate = "environment:create",
-	/** Update an environment's description and key. */
+	/** Change an environment's description and key. */
 	EnvironmentUpdate = "environment:update",
-	/**
-	 * Rename environments. A path is how mounts, the loader,
-	 * interpolation and the Vault API find an environment, so a
-	 * rename needs it on every environment whose path changes,
-	 * descendants included.
-	 */
+	/** Rename environments. */
 	EnvironmentRename = "environment:rename",
-	/**
-	 * Move environments under another parent, or to the root. A move
-	 * takes it and `secret:read` on every environment whose path
-	 * changes, descendants included. The new parent takes
-	 * `environment:attach` and `secret:read`.
-	 */
+	/** Move environments under another parent or to the root. */
 	EnvironmentMove = "environment:move",
 	/**
-	 * Nest environments under this one: create a child under it, or
-	 * move one under it. A child serves its parent's secrets, so a
-	 * move also needs `secret:read` on it, and a create does while
-	 * implied access is on.
+	 * Nest environments under this one, by creating a child under it
+	 * or moving one under it.
 	 */
 	EnvironmentAttach = "environment:attach",
 	/** Archive environments. */
 	EnvironmentDelete = "environment:delete",
 	/** Restore archived environments. */
 	EnvironmentRestore = "environment:restore",
-	/** Delete archived environments for good. */
+	/** Permanently delete archived environments. */
 	EnvironmentPurge = "environment:purge",
-	/** See secret mappings. */
+	/** List secret mappings. */
 	MappingList = "mapping:list",
 	/** Create secret mappings. */
 	MappingCreate = "mapping:create",
-	/** Update and test secret mappings. */
+	/** Update, rename, and test secret mappings. */
 	MappingUpdate = "mapping:update",
-	/**
-	 * Move secret mappings out to another environment. The new one
-	 * takes `mapping:create`, and the provider `provider:attach`.
-	 */
+	/** Move secret mappings out to another environment. */
 	MappingMove = "mapping:move",
 	/** Delete secret mappings. */
 	MappingDelete = "mapping:delete",
-	/** See filesystems: their names, sources, settings and keys. */
+	/** List filesystems with their names, sources, settings, and keys. */
 	FilesystemList = "filesystem:list",
 	/** Create filesystems. */
 	FilesystemCreate = "filesystem:create",
 	/**
-	 * Update a filesystem's default checkpointing and
-	 * interpolation, and its key.
+	 * Change a filesystem's default checkpointing and interpolation,
+	 * and its key.
 	 */
 	FilesystemUpdate = "filesystem:update",
-	/** Rename filesystems. A name is how devices mount a filesystem. */
+	/** Rename filesystems. */
 	FilesystemRename = "filesystem:rename",
 	/**
-	 * Set, change or clear an existing filesystem's Git or Cicada
-	 * source, and refresh it. A new filesystem takes its first
-	 * source with `filesystem:create` and `provider:attach`.
+	 * Set, change, or clear an existing filesystem's Git or Cicada
+	 * source, and refresh it.
 	 */
 	FilesystemSource = "filesystem:source",
 	/** Archive filesystems. */
 	FilesystemDelete = "filesystem:delete",
 	/** Restore archived filesystems. */
 	FilesystemRestore = "filesystem:restore",
-	/** Delete archived filesystems for good. */
+	/** Permanently delete archived filesystems. */
 	FilesystemPurge = "filesystem:purge",
 	/**
 	 * Rename checkpoints, change their descriptions, move them to
-	 * another key and rotate their envelope keys. Seeing and reading
-	 * checkpoints follows their file or secret.
+	 * another key, and rotate their envelope keys.
 	 */
 	CheckpointUpdate = "checkpoint:update",
-	/** Delete checkpoints for good. */
+	/** Permanently delete checkpoints. */
 	CheckpointDelete = "checkpoint:delete",
-	/** See encryption keys: names and status. */
+	/** List encryption keys with their names and status. */
 	EncryptionKeyList = "encryption_key:list",
 	/** Read full encryption key records and their usage. */
 	EncryptionKeyRead = "encryption_key:read",
 	/** Create encryption keys. */
 	EncryptionKeyCreate = "encryption_key:create",
-	/** Update a key's default flag, cipher and relative Disk path. */
+	/** Change a key's default flag, cipher, and relative Disk path. */
 	EncryptionKeyUpdate = "encryption_key:update",
-	/**
-	 * Rename encryption keys. Another Cicada may address a key by
-	 * its name through WrapKey / UnwrapKey.
-	 */
+	/** Rename encryption keys. */
 	EncryptionKeyRename = "encryption_key:rename",
 	/** Load the key material. */
 	EncryptionKeyInitialize = "encryption_key:initialize",
 	/** Unload the key material. */
 	EncryptionKeyUninitialize = "encryption_key:uninitialize",
-	/**
-	 * Rotate everything under the key onto another key, which needs
-	 * `encryption_key:attach` as well.
-	 */
+	/** Rotate everything under the key onto another key. */
 	EncryptionKeyRotate = "encryption_key:rotate",
 	/**
-	 * Reference the key from anything else: an environment, a
-	 * filesystem, a checkpoint, a provider credential or a rotation.
+	 * Reference the key from an environment, a filesystem, a
+	 * checkpoint, a provider credential, or a rotation.
 	 */
 	EncryptionKeyAttach = "encryption_key:attach",
 	/**
-	 * Take custody of the key: move it to another provider, and
-	 * change the connection of the provider it lives on.
+	 * Take custody of the key, which covers moving it to another
+	 * provider and changing the connection of the provider it lives
+	 * on.
 	 */
 	EncryptionKeyCustody = "encryption_key:custody",
 	/**
-	 * Use the key through WrapKey / UnwrapKey, while it holds the
+	 * Use the key through `WrapKey` / `UnwrapKey`, while it holds the
 	 * `kms` flag.
 	 */
 	EncryptionKeyWrap = "encryption_key:wrap",
@@ -673,46 +636,43 @@ export enum Capability {
 	EncryptionKeyDelete = "encryption_key:delete",
 	/** Restore archived encryption keys. */
 	EncryptionKeyRestore = "encryption_key:restore",
-	/** Delete archived encryption keys for good. */
+	/** Permanently delete archived encryption keys. */
 	EncryptionKeyPurge = "encryption_key:purge",
-	/** See providers: names and kinds, the connection redacted. */
+	/** List providers by name and kind, with the connection redacted. */
 	ProviderList = "provider:list",
 	/** Read full provider records, connection config included. */
 	ProviderRead = "provider:read",
 	/** Create providers. */
 	ProviderCreate = "provider:create",
 	/**
-	 * Update a provider's name, cache and poll interval, test and
+	 * Change a provider's name, cache and poll interval, test and
 	 * refresh it, and move or rotate its credential's key.
 	 */
 	ProviderUpdate = "provider:update",
 	/**
-	 * Change a provider's connection: its endpoints, credential,
-	 * certificate, Vault namespace and mounts, role, federation and
-	 * project. On a provider keys live on, this also needs
-	 * `encryption_key:custody` on each of them.
+	 * Change a provider's connection, which covers its endpoints,
+	 * credential, certificate, Vault namespace and mounts, role,
+	 * federation, and project.
 	 */
 	ProviderConnect = "provider:connect",
 	/**
 	 * Reference the provider from a secret mapping, a filesystem
-	 * source or an External encryption key living on it. Changing
-	 * what a mapping fetches or where it serves it takes it again,
-	 * and so does testing a mapping.
+	 * source, or an External encryption key living on it.
 	 */
 	ProviderAttach = "provider:attach",
 	/** Archive providers. */
 	ProviderDelete = "provider:delete",
 	/** Restore archived providers. */
 	ProviderRestore = "provider:restore",
-	/** Delete archived providers for good. */
+	/** Permanently delete archived providers. */
 	ProviderPurge = "provider:purge",
-	/** See devices and their recovery keys. */
+	/** List and read devices and their recovery keys. */
 	DeviceRead = "device:read",
 	/** Create devices. */
 	DeviceCreate = "device:create",
 	/**
-	 * Update a device's name, enabled state, groups, whitelist, key
-	 * max age and delete after disconnect.
+	 * Change a device's name, enabled state, groups, whitelist, key
+	 * max age, and delete after disconnect.
 	 */
 	DeviceUpdate = "device:update",
 	/**
@@ -720,11 +680,14 @@ export enum Capability {
 	 * keys.
 	 */
 	DeviceCredential = "device:credential",
-	/** Send devices commands (ForceSync, RotateKey). */
+	/** Send devices the `ForceSync` and `RotateKey` commands. */
 	DeviceCommand = "device:command",
 	/** Delete devices. */
 	DeviceDelete = "device:delete",
-	/** See onboarding keys and the trusted issuer rules they bind to. */
+	/**
+	 * List and read onboarding keys and the trusted issuer rules they
+	 * bind to.
+	 */
 	OnboardingKeyRead = "onboarding_key:read",
 	/** Create onboarding keys. */
 	OnboardingKeyCreate = "onboarding_key:create",
@@ -732,13 +695,13 @@ export enum Capability {
 	OnboardingKeyUpdate = "onboarding_key:update",
 	/** Delete onboarding keys. */
 	OnboardingKeyDelete = "onboarding_key:delete",
-	/** See other users' names and avatars. */
+	/** List other users' names and avatars. */
 	UserList = "user:list",
-	/** Read the full records of the users without admin. */
+	/** Read the full records of users without admin. */
 	UserRead = "user:read",
 	/** Create users without admin, their password included. */
 	UserCreate = "user:create",
-	/** Update a user's username, enabled state, groups and whitelist. */
+	/** Change a user's username, enabled state, groups, and whitelist. */
 	UserUpdate = "user:update",
 	/** End another user's sessions. */
 	UserSession = "user:session",
@@ -746,7 +709,10 @@ export enum Capability {
 	UserCredential = "user:credential",
 	/** Delete users. */
 	UserDelete = "user:delete",
-	/** See policies and the groups they name. */
+	/**
+	 * List and read policies and the groups they name, and inspect the
+	 * access of the users and devices the caller reads.
+	 */
 	PolicyRead = "policy:read",
 	/**
 	 * Create policies for the managed groups, granting no more than
@@ -754,43 +720,29 @@ export enum Capability {
 	 */
 	PolicyCreate = "policy:create",
 	/**
-	 * Update the policies of the managed groups, granting no more
-	 * than the caller holds.
+	 * Update the policies of the managed groups, granting no more than
+	 * the caller holds.
 	 */
 	PolicyUpdate = "policy:update",
 	/** Delete the policies of the managed groups. */
 	PolicyDelete = "policy:delete",
-	/** See roles and the capabilities they hold. */
+	/** List and read roles and the capabilities they hold. */
 	RoleRead = "role:read",
 	/** Create custom roles. */
 	RoleCreate = "role:create",
-	/**
-	 * Update roles, built-in ones included, and reset a built-in
-	 * role to its definition. The change needs `policy:update`
-	 * reaching every policy granting the role, and must add nothing
-	 * the caller lacks to them.
-	 */
+	/** Edit roles and reset built-in roles. */
 	RoleUpdate = "role:update",
 	/** Delete custom roles. */
 	RoleDelete = "role:delete",
 	/** Read the audit log and the activity it charts. */
 	LogRead = "log:read",
-	/** Search, within what the other capabilities show. */
+	/** Search names across every kind of entity. */
 	SearchRead = "search:read",
-	/**
-	 * Count entities for the dashboard, within what the other
-	 * capabilities show.
-	 */
+	/** Count entities for the dashboard. */
 	CountRead = "count:read",
-	/**
-	 * See what needs attention on the dashboard, within what the
-	 * other capabilities show.
-	 */
+	/** Read what needs attention on the dashboard. */
 	HealthRead = "health:read",
-	/**
-	 * See the archive overview, within what the other
-	 * capabilities show.
-	 */
+	/** List archived resources in the archive overview. */
 	ArchiveList = "archive:list",
 }
 
@@ -848,6 +800,11 @@ export interface EnvironmentRecord {
 	 * onto the new key; `unrotated_secrets` tracks stragglers.
 	 */
 	encryption_key?: EncryptionKeyId;
+	/**
+	 * The name of `encryption_key`, null without one. Derived,
+	 * read-only, following renames.
+	 */
+	encryption_key_name?: string;
 	/**
 	 * The number of secrets (archived included) whose data is still
 	 * encrypted under a key other than `encryption_key`. Nonzero
@@ -956,6 +913,11 @@ export interface FilesystemRecord {
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
+	 * The name of `encryption_key`, null without one. Derived,
+	 * read-only, following renames.
+	 */
+	encryption_key_name?: string;
+	/**
 	 * The number of nodes (archived included) whose data is still
 	 * encrypted under a key other than `encryption_key`. Nonzero
 	 * marks an unhealthy filesystem: an unfinished / failed key
@@ -980,6 +942,11 @@ export interface FilesystemRecord {
 	 * `repo`.
 	 */
 	provider?: ProviderId;
+	/**
+	 * The name of `provider`, null without one. Derived, read-only,
+	 * following renames.
+	 */
+	provider_name?: string;
 	/**
 	 * The source on the provider. Git: the repository path,
 	 * appended to the provider's endpoint to form the clone URL,
@@ -1105,6 +1072,11 @@ export interface NodeEntity {
 	 * partial filesystem key rotations.
 	 */
 	encryption_key?: EncryptionKeyId;
+	/**
+	 * The name of `encryption_key`, null without one. Derived,
+	 * read-only, following renames.
+	 */
+	encryption_key_name?: string;
 	/**
 	 * The source version marker of this node's data, when the
 	 * filesystem is populated by a provider (the git blob
@@ -1531,6 +1503,11 @@ export interface ProviderRecord {
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
+	 * The name of `encryption_key`, null without one. Derived,
+	 * read-only, following renames.
+	 */
+	encryption_key_name?: string;
+	/**
 	 * Path to a file on the Core host containing the credential,
 	 * read on use so it can be rotated externally: for OvhKms a
 	 * bearer token (Personal Access Token or service account access
@@ -1777,6 +1754,11 @@ export interface SecretMappingRecord {
 	 */
 	provider: ProviderId;
 	/**
+	 * The name of `provider`. Derived, read-only, following renames;
+	 * queries that skip the lookup yield an empty string.
+	 */
+	provider_name?: string;
+	/**
 	 * The mapping's place in the environment's fallback chain:
 	 * local secrets first, then mappings by ascending position
 	 * (creation order breaks ties), first match wins. At most
@@ -1854,6 +1836,11 @@ export interface SecretEntity {
 	 * environment's key, except mid key-rotation.
 	 */
 	encryption_key?: EncryptionKeyId;
+	/**
+	 * The name of `encryption_key`, null without one. Derived,
+	 * read-only, following renames.
+	 */
+	encryption_key_name?: string;
 	/**
 	 * Data associated with the secret. Null when the encryption key
 	 * is not initialized, and in a write's answer to a client that
@@ -2143,6 +2130,11 @@ export interface EncryptionKeyRecord {
 	 */
 	provider?: ProviderId;
 	/**
+	 * The name of `provider`, null without one. Derived, read-only,
+	 * following renames.
+	 */
+	provider_name?: string;
+	/**
 	 * For External keys on an OvhKms provider:
 	 * The remote service key id (UUID) used to wrap the master key.
 	 * For External keys on a Cicada provider:
@@ -2324,6 +2316,11 @@ export interface NodeListItem {
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
+	 * The name of `encryption_key`, null without one. Derived,
+	 * read-only, following renames.
+	 */
+	encryption_key_name?: string;
+	/**
 	 * The source version marker of this node's data, when the
 	 * filesystem is populated by a provider (the git blob
 	 * id, or a remote Cicada node version). Equal markers mean
@@ -2371,6 +2368,11 @@ export interface CheckpointListItem {
 	description: string;
 	/** The encryption key used with data */
 	encryption_key: EncryptionKeyId;
+	/**
+	 * The name of `encryption_key`. Derived, read-only, following
+	 * renames; queries that skip the lookup yield an empty string.
+	 */
+	encryption_key_name?: string;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -2562,6 +2564,11 @@ export interface SecretListItem {
 	 * settable; set the environment's key instead.
 	 */
 	encryption_key?: EncryptionKeyId;
+	/**
+	 * The name of `encryption_key`, null without one. Derived,
+	 * read-only, following renames.
+	 */
+	encryption_key_name?: string;
 	/**
 	 * When the secret was archived (moved to the archive by a
 	 * delete), as ISO8601 timestamp. Null for active secrets.

@@ -26,7 +26,8 @@ use crate::db::{
   pool,
   records::CheckpointRecord,
   row::{
-    CHECKPOINT_LIST_COLS, checkpoint_list_item, checkpoint_record,
+    CHECKPOINT_LIST_COLS, CHECKPOINT_RECORD_COLS,
+    checkpoint_list_item, checkpoint_record,
   },
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
@@ -114,7 +115,7 @@ pub async fn list_checkpoint_records(
     CheckpointTarget::Secret(id) => ("secret_id", id_uuid(id)?),
   };
   query_dyn(format!(
-    "SELECT * FROM checkpoints
+    "SELECT {CHECKPOINT_RECORD_COLS} FROM checkpoints
      WHERE {target_column} = $1 AND destroyed_at IS NULL
      ORDER BY created_at DESC"
   ))
@@ -196,17 +197,18 @@ pub async fn get_checkpoint_list_item(
 pub async fn get_checkpoint(
   checkpoint_id: &str,
 ) -> mogh_error::Result<CheckpointRecord> {
-  sqlx::query(
-    "SELECT * FROM checkpoints WHERE id = $1 AND destroyed_at IS NULL",
-  )
-    .bind(parse_id::<CheckpointId>(checkpoint_id)?)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to query database for checkpoint")?
-    .as_ref()
-    .map(checkpoint_record)
-    .context("No checkpoint found with given ID")
-    .status_code(StatusCode::NOT_FOUND)?
+  query_dyn(format!(
+    "SELECT {CHECKPOINT_RECORD_COLS} FROM checkpoints \
+    WHERE id = $1 AND destroyed_at IS NULL"
+  ))
+  .bind(parse_id::<CheckpointId>(checkpoint_id)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for checkpoint")?
+  .as_ref()
+  .map(checkpoint_record)
+  .context("No checkpoint found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 /// A new checkpoint, built by
@@ -234,6 +236,7 @@ pub async fn create_checkpoint_on<'e>(
   };
   let mut insert =
     InsertBuilder::with_id("checkpoints", id_uuid(&body.id)?);
+  insert.returning(String::from(CHECKPOINT_RECORD_COLS));
   set_fields!(insert, body: {
     node_id => node_id,
     secret_id => secret_id,
@@ -322,6 +325,7 @@ pub async fn update_checkpoint(
   body: UpdateCheckpoint,
 ) -> mogh_error::Result<CheckpointRecord> {
   let mut update = UpdateBuilder::new("checkpoints");
+  update.returning(String::from(CHECKPOINT_RECORD_COLS));
   set_opt_fields!(update, body: { name, description });
   update.condition("destroyed_at IS NULL");
   update
@@ -351,19 +355,21 @@ pub async fn update_checkpoint_data(
   data: EncryptedData,
   expected_data_key: &str,
 ) -> mogh_error::Result<CheckpointRecord> {
-  let row = encrypted_data_update(
+  let mut update = encrypted_data_update(
     "checkpoints",
     id_uuid(&encryption_key)?,
     data,
-  )
-  .fetch_updated_if(
-    id_uuid(&id)?,
-    "data_key",
-    expected_data_key.to_string(),
-    pool(),
-  )
-  .await
-  .context("Failed to update Checkpoint on database")?;
+  );
+  update.returning(String::from(CHECKPOINT_RECORD_COLS));
+  let row = update
+    .fetch_updated_if(
+      id_uuid(&id)?,
+      "data_key",
+      expected_data_key.to_string(),
+      pool(),
+    )
+    .await
+    .context("Failed to update Checkpoint on database")?;
   match row {
     Some(row) => checkpoint_record(&row),
     None => Err(
@@ -440,7 +446,8 @@ const DELETE_NOT_NEWEST: &str = "DELETE FROM checkpoints c
       WHERE (n.secret_id = c.secret_id OR n.node_id = c.node_id)
         AND n.version > c.version
     )
-  RETURNING *";
+  RETURNING c.*, (SELECT k.name FROM encryption_keys k
+    WHERE k.id = c.encryption_key) AS encryption_key_name";
 
 /// Deletes a checkpoint for good (checkpoints are not archived).
 /// A target's newest checkpoint is refused (400, see
@@ -560,7 +567,7 @@ pub async fn checkpoint_at_version(
 ) -> mogh_error::Result<Option<CheckpointVersion>> {
   let (target_column, id) = target_bind(target)?;
   let sql = format!(
-    "SELECT * FROM checkpoints
+    "SELECT {CHECKPOINT_RECORD_COLS} FROM checkpoints
      WHERE {target_column} = $1 AND version = $2"
   );
   let Some(row) = query_dyn(sql)

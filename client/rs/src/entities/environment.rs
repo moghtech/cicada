@@ -54,6 +54,10 @@ pub struct EnvironmentRecord {
   /// UpdateEnvironment) rotates every secret in the environment
   /// onto the new key; `unrotated_secrets` tracks stragglers.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The name of `encryption_key`, null without one. Derived,
+  /// read-only, following renames.
+  #[serde(default)]
+  pub encryption_key_name: Option<String>,
   /// The number of secrets (archived included) whose data is still
   /// encrypted under a key other than `encryption_key`. Nonzero
   /// marks an unhealthy environment: an unfinished / failed key

@@ -23,6 +23,8 @@ pub struct CheckpointRecord {
   /// If this is not null while data is, it means
   /// the encryption key is not initialized.
   pub encryption_key: EncryptionKeyId,
+  /// The name of `encryption_key`.
+  pub encryption_key_name: String,
   /// Data associated with the checkpoint, encrypted on its own
   /// with the checkpoint's id (not its target's) as associated
   /// data.

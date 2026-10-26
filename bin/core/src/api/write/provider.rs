@@ -1122,6 +1122,7 @@ impl Resolve<WriteArgs> for CreateProvider {
       role: role.clone(),
       credential_set: false,
       encryption_key: None,
+      encryption_key_name: None,
       token_path: token_path.clone(),
       certificate_path: certificate_path.clone(),
       certificate_key_path: certificate_key_path.clone(),

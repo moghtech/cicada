@@ -399,6 +399,7 @@ mod tests {
     let item =
       |inode: u64, parent: u64, name: &str, kind| NodeListItem {
         id: NodeId(format!("node_{inode}")),
+        encryption_key_name: None,
         filesystem: cicada_client::entities::filesystem::FilesystemId(
           String::new(),
         ),
