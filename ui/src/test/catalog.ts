@@ -36,7 +36,7 @@ export const ROLES: Types.RoleEntity[] = [
   builtin({
     name: "base",
     description:
-      "What every user needs to find their way: the names of providers, encryption keys and users, search, the dashboard counts and health, and the archive overview, each within what the other capabilities show.",
+      "What every user needs to find their way: the names of providers, encryption keys, and users, search, the dashboard counts and health, and the archive overview, each within what the other capabilities show.",
     includes: [],
     capabilities: [
       "encryption_key:list",
@@ -68,7 +68,7 @@ export const ROLES: Types.RoleEntity[] = [
   builtin({
     name: "writer",
     description:
-      "Read, create, update, rename, move, archive and restore secrets and files.",
+      "Read, create, update, rename, move, archive, and restore secrets and files.",
     includes: ["editor"],
     capabilities: [
       "secret:read",
@@ -90,7 +90,7 @@ export const ROLES: Types.RoleEntity[] = [
   builtin({
     name: "maintainer",
     description:
-      "Everything a writer does, plus managing the environments, filesystems, secret mappings and checkpoints. Nothing is purged.",
+      "Everything a writer does, plus managing the environments, filesystems, secret mappings, and checkpoints. Nothing is purged.",
     includes: ["writer"],
     capabilities: [
       "secret:read",

@@ -25,7 +25,7 @@ fn catalog_json_is_current() {
     .collect::<Vec<_>>();
   let json = serde_json::to_string_pretty(&catalog).unwrap() + "\n";
   if std::env::var_os("CICADA_WRITE_CATALOG").is_some() {
-    std::fs::write(PATH, &json).unwrap();
+    write_catalog();
   }
   let stored = std::fs::read_to_string(PATH).unwrap_or_default();
   assert!(
@@ -112,4 +112,249 @@ fn docs_roles_table_matches_the_code() {
     .filter(|name| !documented.contains(name))
     .collect::<Vec<_>>();
   assert!(undocumented.is_empty(), "undocumented: {undocumented:?}");
+}
+
+/// A docs cell as the catalog spells it: links as their text, no
+/// backticks.
+fn plain(cell: &str) -> String {
+  let mut out = String::new();
+  let mut rest = cell;
+  while let Some(start) = rest.find('[') {
+    out.push_str(&rest[..start]);
+    rest = &rest[start + 1..];
+    let (Some(close), Some(end)) = (rest.find("]("), rest.find(')'))
+    else {
+      out.push('[');
+      continue;
+    };
+    out.push_str(&rest[..close]);
+    rest = &rest[end + 1..];
+  }
+  out.push_str(rest);
+  out.replace('`', "")
+}
+
+/// Where a cell's first `count` sentences end, the dot included,
+/// outside code spans, links and parentheses.
+fn sentences_end(cell: &str, count: usize) -> usize {
+  let bytes = cell.as_bytes();
+  let (mut code, mut depth, mut seen) = (false, 0i32, 0);
+  for (i, &b) in bytes.iter().enumerate() {
+    match b {
+      b'`' => code = !code,
+      b'[' | b'(' if !code => depth += 1,
+      b']' | b')' if !code => depth -= 1,
+      b'.'
+        if !code && depth <= 0 && bytes.get(i + 1) == Some(&b' ') =>
+      {
+        seen += 1;
+        if seen == count {
+          return i + 1;
+        }
+      }
+      _ => {}
+    }
+  }
+  cell.len()
+}
+
+/// A table line's cells, trimmed, `\|` kept inside a cell.
+fn cells(line: &str) -> Vec<String> {
+  let mut cells = vec![String::new()];
+  let mut prev = '\0';
+  for c in line.chars() {
+    if c == '|' && prev != '\\' {
+      cells.push(String::new());
+    } else {
+      cells.last_mut().unwrap().push(c);
+    }
+    prev = c;
+  }
+  cells[1..cells.len() - 1]
+    .iter()
+    .map(|c| c.trim().to_string())
+    .collect()
+}
+
+/// Pads a table's cells to its widest, as the docs tables are kept.
+fn realign(block: &mut [String]) {
+  let rows: Vec<Vec<String>> =
+    block.iter().map(|l| cells(l)).collect();
+  let columns = rows[0].len();
+  if rows.iter().any(|r| r.len() != columns) {
+    return;
+  }
+  let widths: Vec<usize> = (0..columns)
+    .map(|c| {
+      rows
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| *k != 1)
+        .map(|(_, r)| r[c].chars().count())
+        .max()
+        .unwrap_or(3)
+        .max(3)
+    })
+    .collect();
+  for (k, line) in block.iter_mut().enumerate() {
+    let parts: Vec<String> = (0..columns)
+      .map(|c| {
+        if k == 1 {
+          "-".repeat(widths[c])
+        } else {
+          let cell = &rows[k][c];
+          let pad = widths[c] - cell.chars().count();
+          format!("{cell}{}", " ".repeat(pad))
+        }
+      })
+      .collect();
+    *line = format!("| {} |", parts.join(" | "));
+  }
+}
+
+/// The sentences of a description.
+fn sentence_count(text: &str) -> usize {
+  text[..sentences_end(text, usize::MAX)]
+    .matches(". ")
+    .count()
+    + 1
+}
+
+/// The docs rows whose cell does not open with the catalog
+/// description: each as its line index, capability, scope, cell and
+/// the description it should open with.
+fn drifted_rows(
+  lines: &[String],
+) -> Vec<(usize, Capability, String, String, String)> {
+  let mut drifted = Vec::new();
+  for capability in Capability::iter() {
+    let token = format!("| `{capability}` ");
+    let Some(n) = lines.iter().position(|l| l.starts_with(&token))
+    else {
+      panic!("roles-and-capabilities.md has no row for {capability}");
+    };
+    let row = cells(&lines[n]);
+    let [_, scope, description] = &row[..] else {
+      panic!("malformed capability row: {}", lines[n]);
+    };
+    let expected = capability.description();
+    let (have, want) = (plain(description), plain(&expected));
+    if have == want || have.starts_with(&format!("{want} ")) {
+      continue;
+    }
+    drifted.push((
+      n,
+      capability,
+      scope.clone(),
+      description.clone(),
+      expected,
+    ));
+  }
+  drifted
+}
+
+/// `CICADA_WRITE_CATALOG=1`: rewrites the drifted docs rows, then
+/// the catalog JSON. A drifted cell that still opens with the
+/// description the JSON held loses exactly that and gets the new
+/// one, so a description growing or shrinking keeps the docs-only
+/// sentences after it. A cell opening with something else loses its
+/// first sentence. Once per test run, whichever test asks first.
+fn write_catalog() {
+  static ONCE: std::sync::Once = std::sync::Once::new();
+  ONCE.call_once(|| {
+    let previous: std::collections::HashMap<String, String> =
+      std::fs::read_to_string(PATH)
+        .ok()
+        .and_then(|json| {
+          serde_json::from_str::<Vec<serde_json::Value>>(&json).ok()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| {
+          Some((
+            entry.get("capability")?.as_str()?.to_string(),
+            entry.get("description")?.as_str()?.to_string(),
+          ))
+        })
+        .collect();
+    let docs =
+      std::fs::read_to_string(ROLES_AND_CAPABILITIES).unwrap();
+    let mut lines: Vec<String> =
+      docs.lines().map(String::from).collect();
+    let drifted = drifted_rows(&lines);
+    for (n, capability, scope, description, expected) in &drifted {
+      let old = previous.get(&capability.to_string());
+      let count = match old {
+        Some(old)
+          if plain(description)
+            .starts_with(&format!("{} ", plain(old)))
+            || plain(description) == plain(old) =>
+        {
+          sentence_count(old)
+        }
+        _ => 1,
+      };
+      let rest = &description[sentences_end(description, count)..];
+      lines[*n] =
+        format!("| `{capability}` | {scope} | {expected}{rest} |");
+    }
+    if !drifted.is_empty() {
+      // Re-pad every table a rewritten row sits in, then save.
+      let mut i = 0;
+      while i < lines.len() {
+        if !lines[i].starts_with('|') {
+          i += 1;
+          continue;
+        }
+        let start = i;
+        while i < lines.len() && lines[i].starts_with('|') {
+          i += 1;
+        }
+        let block = &mut lines[start..i];
+        if block.iter().any(|l| {
+          Capability::iter()
+            .any(|c| l.starts_with(&format!("| `{c}` ")))
+        }) {
+          realign(block);
+        }
+      }
+      let mut text = lines.join("\n");
+      if docs.ends_with('\n') {
+        text.push('\n');
+      }
+      std::fs::write(ROLES_AND_CAPABILITIES, text).unwrap();
+    }
+    let catalog = Capability::iter()
+      .map(CapabilityEntity::from)
+      .collect::<Vec<_>>();
+    let json = serde_json::to_string_pretty(&catalog).unwrap() + "\n";
+    std::fs::write(PATH, json).unwrap();
+  });
+}
+
+/// Every capability row of the docs opens with the catalog
+/// description, the sentence or two `ListCapabilities` serves and
+/// the UI shows, and may say more after it. `CICADA_WRITE_CATALOG=1`
+/// rewrites the rows that drifted, see [write_catalog].
+#[test]
+fn docs_capability_rows_open_with_the_catalog_description() {
+  if std::env::var_os("CICADA_WRITE_CATALOG").is_some() {
+    write_catalog();
+  }
+  let docs = std::fs::read_to_string(ROLES_AND_CAPABILITIES).unwrap();
+  let lines: Vec<String> = docs.lines().map(String::from).collect();
+  let drifted = drifted_rows(&lines)
+    .into_iter()
+    .map(|(_, capability, _, description, expected)| {
+      format!(
+        "{capability}: {description:?} should open with {expected:?}"
+      )
+    })
+    .collect::<Vec<_>>();
+  assert!(
+    drifted.is_empty(),
+    "roles-and-capabilities.md drifted from the catalog, rerun with \
+     CICADA_WRITE_CATALOG=1:\n{}",
+    drifted.join("\n")
+  );
 }

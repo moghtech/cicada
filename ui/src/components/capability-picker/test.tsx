@@ -65,8 +65,8 @@ describe("matchingCapabilities", () => {
       names(CAPABILITIES.filter((entry) => entry.area === "mapping")),
     );
     // The description.
-    expect(found("env files")).toContain("secret:read");
-    expect(found("env files")).not.toContain("file:read");
+    expect(found("secret values")).toContain("secret:read");
+    expect(found("secret values")).not.toContain("file:read");
   });
 
   it("takes every term, in any order", () => {

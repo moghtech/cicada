@@ -27,7 +27,15 @@ const sidebars: SidebarsConfig = {
     "kubernetes",
     "application-loader",
     "checkpoints",
-    "access-control",
+    {
+      type: "category",
+      label: "Access Control",
+      link: {
+        type: "doc",
+        id: "access-control/index",
+      },
+      items: ["access-control/roles-and-capabilities"],
+    },
     "audit-logs",
     {
       type: "category",

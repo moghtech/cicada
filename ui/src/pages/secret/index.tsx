@@ -229,7 +229,7 @@ function SecretPage() {
                   action={archived ? "Permanently Delete" : undefined}
                   note={
                     archived
-                      ? "The secret and its checkpoints are deleted for good."
+                      ? "The secret and its checkpoints are permanently deleted."
                       : "The secret moves to the Archive, where it can be restored or permanently deleted."
                   }
                   onConfirm={async () => deleteSecret({ id: secret.id })}

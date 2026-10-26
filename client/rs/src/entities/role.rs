@@ -80,7 +80,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   BuiltinRole {
     name: "base",
     description: "What every user needs to find their way: the \
-      names of providers, encryption keys and users, search, the \
+      names of providers, encryption keys, and users, search, the \
       dashboard counts and health, and the archive overview, each \
       within what the other capabilities show.",
     includes: &[],
@@ -108,7 +108,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   },
   BuiltinRole {
     name: "writer",
-    description: "Read, create, update, rename, move, archive and \
+    description: "Read, create, update, rename, move, archive, and \
       restore secrets and files.",
     includes: &["editor"],
     capabilities: &[
@@ -127,7 +127,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   BuiltinRole {
     name: "maintainer",
     description: "Everything a writer does, plus managing the \
-      environments, filesystems, secret mappings and checkpoints. \
+      environments, filesystems, secret mappings, and checkpoints. \
       Nothing is purged.",
     includes: &["writer"],
     capabilities: &[
@@ -161,7 +161,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   BuiltinRole {
     name: "key-admin",
     description: "Manage encryption keys, except purging them, \
-      taking custody of them and using them through WrapKey / \
+      taking custody of them, and using them through WrapKey / \
       UnwrapKey.",
     includes: &["key-operator"],
     capabilities: &[

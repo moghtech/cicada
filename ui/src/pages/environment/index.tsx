@@ -225,7 +225,7 @@ export default function EnvironmentPage() {
                   }
                   note={
                     environment.archived
-                      ? "The environment, its secrets and its mappings are deleted for good."
+                      ? "The environment, its secrets, and its mappings are permanently deleted."
                       : "The environment moves to the Archive, where it can be restored or permanently deleted. While archived it stops resolving; its secrets stay put. Deleting is refused while the environment has active child environments: archive or move them first."
                   }
                   onConfirm={async () =>

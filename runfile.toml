@@ -37,6 +37,11 @@ cmd = """
 node ./client/ts/generate_types.mjs && \
 cd ./client/ts && npm run build"""
 
+[write-capability-catalogue]
+alias = "wcc"
+description = "Align docsite capability catalogue with struct docs"
+cmd = "CICADA_WRITE_CATALOG=1 cargo test -p cicada_client --test catalog"
+
 [build-cicada]
 alias = "bc"
 cmd = "deno run --allow-all action/build.ts"

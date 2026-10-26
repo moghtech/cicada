@@ -12,7 +12,7 @@ use typeshare::typeshare;
 /// from their contents (`secret`, `file`). The standard verbs are
 /// `read`, `create`, `update` and `delete`. The entities archived
 /// on delete also have `restore` and `purge`: `delete` archives,
-/// `purge` removes for good.
+/// `purge` removes permanently.
 ///
 /// Each capability applies to the policy scope of its
 /// [Capability::scope_kind]. `list` shows an entity's name and
@@ -46,13 +46,12 @@ use typeshare::typeshare;
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum Capability {
   // ==== SECRET ====
-  /// See secrets and their checkpoints: names and metadata,
-  /// without values.
+  /// List the names and metadata of secrets and their checkpoints.
+  /// Does not include access to values.
   #[serde(rename = "secret:list")]
   #[strum(serialize = "secret:list")]
   SecretList,
-  /// Read secret values, env files, fingerprints and secret
-  /// checkpoints, and interpolate the secrets into responses.
+  /// Read secret values.
   #[serde(rename = "secret:read")]
   #[strum(serialize = "secret:read")]
   SecretRead,
@@ -60,73 +59,60 @@ pub enum Capability {
   #[serde(rename = "secret:create")]
   #[strum(serialize = "secret:create")]
   SecretCreate,
-  /// Update secret values and descriptions, re-apply a secret
-  /// checkpoint, and rotate a secret's envelope key.
+  /// Change a secret's value and description, re-apply a checkpoint,
+  /// and rotate its envelope key.
   #[serde(rename = "secret:update")]
   #[strum(serialize = "secret:update")]
   SecretUpdate,
-  /// Rename secrets. A secret's name is how env files,
-  /// interpolation and the Vault API find it.
+  /// Rename secrets.
   #[serde(rename = "secret:rename")]
   #[strum(serialize = "secret:rename")]
   SecretRename,
-  /// Move secrets out to another environment. The new environment
-  /// takes `secret:create`, and the old one `secret:read` as well.
+  /// Move secrets out to another environment.
   #[serde(rename = "secret:move")]
   #[strum(serialize = "secret:move")]
   SecretMove,
-  /// Archive secrets. The Vault API's delete.
+  /// Archive secrets.
   #[serde(rename = "secret:delete")]
   #[strum(serialize = "secret:delete")]
   SecretDelete,
-  /// Restore archived secrets. The Vault API's undelete.
+  /// Restore archived secrets.
   #[serde(rename = "secret:restore")]
   #[strum(serialize = "secret:restore")]
   SecretRestore,
-  /// Delete archived secrets for good. The Vault API's destroy.
+  /// Permanently delete archived secrets.
   #[serde(rename = "secret:purge")]
   #[strum(serialize = "secret:purge")]
   SecretPurge,
 
   // ==== FILE ====
-  /// See files, folders and their checkpoints: names and
-  /// metadata, without contents.
+  /// List the names and metadata of files, folders, and their
+  /// checkpoints. Does not include access to contents.
   #[serde(rename = "file:list")]
   #[strum(serialize = "file:list")]
   FileList,
-  /// Read file contents, file checkpoints and GetFilesystemFiles.
+  /// Read file contents.
   #[serde(rename = "file:read")]
   #[strum(serialize = "file:read")]
   FileRead,
-  /// Create files and folders, and copy nodes (a copy also takes
-  /// `file:read` on its source). A move or a rename takes it on
-  /// the path the node lands at.
+  /// Create files and folders, and copy nodes.
   #[serde(rename = "file:create")]
   #[strum(serialize = "file:create")]
   FileCreate,
-  /// Update file contents, modes and checkpointing and
-  /// interpolation settings, re-apply a file checkpoint, and rotate
-  /// a file's envelope key.
+  /// Change a file's contents, mode, checkpointing and interpolation
+  /// settings, re-apply a checkpoint, and rotate its envelope key.
   #[serde(rename = "file:update")]
   #[strum(serialize = "file:update")]
   FileUpdate,
-  /// Rename files and folders. A path is how mounts, interpolation
-  /// and policies find a file: a rename lands the node, and
-  /// everything below it, at a new path, so it also takes
-  /// `file:read` on all of them and `file:create` covering that
-  /// path.
+  /// Rename files and folders.
   #[serde(rename = "file:rename")]
   #[strum(serialize = "file:rename")]
   FileRename,
-  /// Move files and folders to another folder or filesystem. A
-  /// move hands the node, and everything below it, to the
-  /// destination's readers: it also takes `file:read` on all of
-  /// them and `file:create` covering the destination.
+  /// Move files and folders to another folder or filesystem.
   #[serde(rename = "file:move")]
   #[strum(serialize = "file:move")]
   FileMove,
-  /// Archive files and folders (a folder with everything below it).
-  /// Moving a folder's children elsewhere first is a move of each.
+  /// Archive files and folders, a folder with everything below it.
   #[serde(rename = "file:delete")]
   #[strum(serialize = "file:delete")]
   FileDelete,
@@ -134,13 +120,14 @@ pub enum Capability {
   #[serde(rename = "file:restore")]
   #[strum(serialize = "file:restore")]
   FileRestore,
-  /// Delete archived files and folders for good.
+  /// Permanently delete archived files and folders.
   #[serde(rename = "file:purge")]
   #[strum(serialize = "file:purge")]
   FilePurge,
 
   // ==== ENVIRONMENT ====
-  /// See environments: their paths, parents, descriptions and keys.
+  /// List environments with their paths, parents, descriptions, and
+  /// keys.
   #[serde(rename = "environment:list")]
   #[strum(serialize = "environment:list")]
   EnvironmentList,
@@ -148,28 +135,20 @@ pub enum Capability {
   #[serde(rename = "environment:create")]
   #[strum(serialize = "environment:create")]
   EnvironmentCreate,
-  /// Update an environment's description and key.
+  /// Change an environment's description and key.
   #[serde(rename = "environment:update")]
   #[strum(serialize = "environment:update")]
   EnvironmentUpdate,
-  /// Rename environments. A path is how mounts, the loader,
-  /// interpolation and the Vault API find an environment, so a
-  /// rename needs it on every environment whose path changes,
-  /// descendants included.
+  /// Rename environments.
   #[serde(rename = "environment:rename")]
   #[strum(serialize = "environment:rename")]
   EnvironmentRename,
-  /// Move environments under another parent, or to the root. A move
-  /// takes it and `secret:read` on every environment whose path
-  /// changes, descendants included. The new parent takes
-  /// `environment:attach` and `secret:read`.
+  /// Move environments under another parent or to the root.
   #[serde(rename = "environment:move")]
   #[strum(serialize = "environment:move")]
   EnvironmentMove,
-  /// Nest environments under this one: create a child under it, or
-  /// move one under it. A child serves its parent's secrets, so a
-  /// move also needs `secret:read` on it, and a create does while
-  /// implied access is on.
+  /// Nest environments under this one, by creating a child under it
+  /// or moving one under it.
   #[serde(rename = "environment:attach")]
   #[strum(serialize = "environment:attach")]
   EnvironmentAttach,
@@ -181,13 +160,13 @@ pub enum Capability {
   #[serde(rename = "environment:restore")]
   #[strum(serialize = "environment:restore")]
   EnvironmentRestore,
-  /// Delete archived environments for good.
+  /// Permanently delete archived environments.
   #[serde(rename = "environment:purge")]
   #[strum(serialize = "environment:purge")]
   EnvironmentPurge,
 
   // ==== SECRET MAPPING ====
-  /// See secret mappings.
+  /// List secret mappings.
   #[serde(rename = "mapping:list")]
   #[strum(serialize = "mapping:list")]
   MappingList,
@@ -195,12 +174,11 @@ pub enum Capability {
   #[serde(rename = "mapping:create")]
   #[strum(serialize = "mapping:create")]
   MappingCreate,
-  /// Update and test secret mappings.
+  /// Update, rename, and test secret mappings.
   #[serde(rename = "mapping:update")]
   #[strum(serialize = "mapping:update")]
   MappingUpdate,
-  /// Move secret mappings out to another environment. The new one
-  /// takes `mapping:create`, and the provider `provider:attach`.
+  /// Move secret mappings out to another environment.
   #[serde(rename = "mapping:move")]
   #[strum(serialize = "mapping:move")]
   MappingMove,
@@ -210,7 +188,7 @@ pub enum Capability {
   MappingDelete,
 
   // ==== FILESYSTEM ====
-  /// See filesystems: their names, sources, settings and keys.
+  /// List filesystems with their names, sources, settings, and keys.
   #[serde(rename = "filesystem:list")]
   #[strum(serialize = "filesystem:list")]
   FilesystemList,
@@ -218,18 +196,17 @@ pub enum Capability {
   #[serde(rename = "filesystem:create")]
   #[strum(serialize = "filesystem:create")]
   FilesystemCreate,
-  /// Update a filesystem's default checkpointing and
-  /// interpolation, and its key.
+  /// Change a filesystem's default checkpointing and interpolation,
+  /// and its key.
   #[serde(rename = "filesystem:update")]
   #[strum(serialize = "filesystem:update")]
   FilesystemUpdate,
-  /// Rename filesystems. A name is how devices mount a filesystem.
+  /// Rename filesystems.
   #[serde(rename = "filesystem:rename")]
   #[strum(serialize = "filesystem:rename")]
   FilesystemRename,
-  /// Set, change or clear an existing filesystem's Git or Cicada
-  /// source, and refresh it. A new filesystem takes its first
-  /// source with `filesystem:create` and `provider:attach`.
+  /// Set, change, or clear an existing filesystem's Git or Cicada
+  /// source, and refresh it.
   #[serde(rename = "filesystem:source")]
   #[strum(serialize = "filesystem:source")]
   FilesystemSource,
@@ -241,25 +218,24 @@ pub enum Capability {
   #[serde(rename = "filesystem:restore")]
   #[strum(serialize = "filesystem:restore")]
   FilesystemRestore,
-  /// Delete archived filesystems for good.
+  /// Permanently delete archived filesystems.
   #[serde(rename = "filesystem:purge")]
   #[strum(serialize = "filesystem:purge")]
   FilesystemPurge,
 
   // ==== CHECKPOINT ====
   /// Rename checkpoints, change their descriptions, move them to
-  /// another key and rotate their envelope keys. Seeing and reading
-  /// checkpoints follows their file or secret.
+  /// another key, and rotate their envelope keys.
   #[serde(rename = "checkpoint:update")]
   #[strum(serialize = "checkpoint:update")]
   CheckpointUpdate,
-  /// Delete checkpoints for good.
+  /// Permanently delete checkpoints.
   #[serde(rename = "checkpoint:delete")]
   #[strum(serialize = "checkpoint:delete")]
   CheckpointDelete,
 
   // ==== ENCRYPTION KEY ====
-  /// See encryption keys: names and status.
+  /// List encryption keys with their names and status.
   #[serde(rename = "encryption_key:list")]
   #[strum(serialize = "encryption_key:list")]
   EncryptionKeyList,
@@ -271,12 +247,11 @@ pub enum Capability {
   #[serde(rename = "encryption_key:create")]
   #[strum(serialize = "encryption_key:create")]
   EncryptionKeyCreate,
-  /// Update a key's default flag, cipher and relative Disk path.
+  /// Change a key's default flag, cipher, and relative Disk path.
   #[serde(rename = "encryption_key:update")]
   #[strum(serialize = "encryption_key:update")]
   EncryptionKeyUpdate,
-  /// Rename encryption keys. Another Cicada may address a key by
-  /// its name through WrapKey / UnwrapKey.
+  /// Rename encryption keys.
   #[serde(rename = "encryption_key:rename")]
   #[strum(serialize = "encryption_key:rename")]
   EncryptionKeyRename,
@@ -288,22 +263,22 @@ pub enum Capability {
   #[serde(rename = "encryption_key:uninitialize")]
   #[strum(serialize = "encryption_key:uninitialize")]
   EncryptionKeyUninitialize,
-  /// Rotate everything under the key onto another key, which needs
-  /// `encryption_key:attach` as well.
+  /// Rotate everything under the key onto another key.
   #[serde(rename = "encryption_key:rotate")]
   #[strum(serialize = "encryption_key:rotate")]
   EncryptionKeyRotate,
-  /// Reference the key from anything else: an environment, a
-  /// filesystem, a checkpoint, a provider credential or a rotation.
+  /// Reference the key from an environment, a filesystem, a
+  /// checkpoint, a provider credential, or a rotation.
   #[serde(rename = "encryption_key:attach")]
   #[strum(serialize = "encryption_key:attach")]
   EncryptionKeyAttach,
-  /// Take custody of the key: move it to another provider, and
-  /// change the connection of the provider it lives on.
+  /// Take custody of the key, which covers moving it to another
+  /// provider and changing the connection of the provider it lives
+  /// on.
   #[serde(rename = "encryption_key:custody")]
   #[strum(serialize = "encryption_key:custody")]
   EncryptionKeyCustody,
-  /// Use the key through WrapKey / UnwrapKey, while it holds the
+  /// Use the key through `WrapKey` / `UnwrapKey`, while it holds the
   /// `kms` flag.
   #[serde(rename = "encryption_key:wrap")]
   #[strum(serialize = "encryption_key:wrap")]
@@ -316,13 +291,13 @@ pub enum Capability {
   #[serde(rename = "encryption_key:restore")]
   #[strum(serialize = "encryption_key:restore")]
   EncryptionKeyRestore,
-  /// Delete archived encryption keys for good.
+  /// Permanently delete archived encryption keys.
   #[serde(rename = "encryption_key:purge")]
   #[strum(serialize = "encryption_key:purge")]
   EncryptionKeyPurge,
 
   // ==== PROVIDER ====
-  /// See providers: names and kinds, the connection redacted.
+  /// List providers by name and kind, with the connection redacted.
   #[serde(rename = "provider:list")]
   #[strum(serialize = "provider:list")]
   ProviderList,
@@ -334,22 +309,19 @@ pub enum Capability {
   #[serde(rename = "provider:create")]
   #[strum(serialize = "provider:create")]
   ProviderCreate,
-  /// Update a provider's name, cache and poll interval, test and
+  /// Change a provider's name, cache and poll interval, test and
   /// refresh it, and move or rotate its credential's key.
   #[serde(rename = "provider:update")]
   #[strum(serialize = "provider:update")]
   ProviderUpdate,
-  /// Change a provider's connection: its endpoints, credential,
-  /// certificate, Vault namespace and mounts, role, federation and
-  /// project. On a provider keys live on, this also needs
-  /// `encryption_key:custody` on each of them.
+  /// Change a provider's connection, which covers its endpoints,
+  /// credential, certificate, Vault namespace and mounts, role,
+  /// federation, and project.
   #[serde(rename = "provider:connect")]
   #[strum(serialize = "provider:connect")]
   ProviderConnect,
   /// Reference the provider from a secret mapping, a filesystem
-  /// source or an External encryption key living on it. Changing
-  /// what a mapping fetches or where it serves it takes it again,
-  /// and so does testing a mapping.
+  /// source, or an External encryption key living on it.
   #[serde(rename = "provider:attach")]
   #[strum(serialize = "provider:attach")]
   ProviderAttach,
@@ -361,13 +333,13 @@ pub enum Capability {
   #[serde(rename = "provider:restore")]
   #[strum(serialize = "provider:restore")]
   ProviderRestore,
-  /// Delete archived providers for good.
+  /// Permanently delete archived providers.
   #[serde(rename = "provider:purge")]
   #[strum(serialize = "provider:purge")]
   ProviderPurge,
 
   // ==== DEVICE ====
-  /// See devices and their recovery keys.
+  /// List and read devices and their recovery keys.
   #[serde(rename = "device:read")]
   #[strum(serialize = "device:read")]
   DeviceRead,
@@ -375,8 +347,8 @@ pub enum Capability {
   #[serde(rename = "device:create")]
   #[strum(serialize = "device:create")]
   DeviceCreate,
-  /// Update a device's name, enabled state, groups, whitelist, key
-  /// max age and delete after disconnect.
+  /// Change a device's name, enabled state, groups, whitelist, key
+  /// max age, and delete after disconnect.
   #[serde(rename = "device:update")]
   #[strum(serialize = "device:update")]
   DeviceUpdate,
@@ -385,7 +357,7 @@ pub enum Capability {
   #[serde(rename = "device:credential")]
   #[strum(serialize = "device:credential")]
   DeviceCredential,
-  /// Send devices commands (ForceSync, RotateKey).
+  /// Send devices the `ForceSync` and `RotateKey` commands.
   #[serde(rename = "device:command")]
   #[strum(serialize = "device:command")]
   DeviceCommand,
@@ -395,7 +367,8 @@ pub enum Capability {
   DeviceDelete,
 
   // ==== ONBOARDING KEY ====
-  /// See onboarding keys and the trusted issuer rules they bind to.
+  /// List and read onboarding keys and the trusted issuer rules they
+  /// bind to.
   #[serde(rename = "onboarding_key:read")]
   #[strum(serialize = "onboarding_key:read")]
   OnboardingKeyRead,
@@ -413,11 +386,11 @@ pub enum Capability {
   OnboardingKeyDelete,
 
   // ==== USER ====
-  /// See other users' names and avatars.
+  /// List other users' names and avatars.
   #[serde(rename = "user:list")]
   #[strum(serialize = "user:list")]
   UserList,
-  /// Read the full records of the users without admin.
+  /// Read the full records of users without admin.
   #[serde(rename = "user:read")]
   #[strum(serialize = "user:read")]
   UserRead,
@@ -425,7 +398,7 @@ pub enum Capability {
   #[serde(rename = "user:create")]
   #[strum(serialize = "user:create")]
   UserCreate,
-  /// Update a user's username, enabled state, groups and whitelist.
+  /// Change a user's username, enabled state, groups, and whitelist.
   #[serde(rename = "user:update")]
   #[strum(serialize = "user:update")]
   UserUpdate,
@@ -443,7 +416,8 @@ pub enum Capability {
   UserDelete,
 
   // ==== POLICY ====
-  /// See policies and the groups they name.
+  /// List and read policies and the groups they name, and inspect the
+  /// access of the users and devices the caller reads.
   #[serde(rename = "policy:read")]
   #[strum(serialize = "policy:read")]
   PolicyRead,
@@ -452,8 +426,8 @@ pub enum Capability {
   #[serde(rename = "policy:create")]
   #[strum(serialize = "policy:create")]
   PolicyCreate,
-  /// Update the policies of the managed groups, granting no more
-  /// than the caller holds.
+  /// Update the policies of the managed groups, granting no more than
+  /// the caller holds.
   #[serde(rename = "policy:update")]
   #[strum(serialize = "policy:update")]
   PolicyUpdate,
@@ -463,7 +437,7 @@ pub enum Capability {
   PolicyDelete,
 
   // ==== ROLE ====
-  /// See roles and the capabilities they hold.
+  /// List and read roles and the capabilities they hold.
   #[serde(rename = "role:read")]
   #[strum(serialize = "role:read")]
   RoleRead,
@@ -471,10 +445,7 @@ pub enum Capability {
   #[serde(rename = "role:create")]
   #[strum(serialize = "role:create")]
   RoleCreate,
-  /// Update roles, built-in ones included, and reset a built-in
-  /// role to its definition. The change needs `policy:update`
-  /// reaching every policy granting the role, and must add nothing
-  /// the caller lacks to them.
+  /// Edit roles and reset built-in roles.
   #[serde(rename = "role:update")]
   #[strum(serialize = "role:update")]
   RoleUpdate,
@@ -499,13 +470,13 @@ pub enum Capability {
   #[serde(rename = "count:read")]
   #[strum(serialize = "count:read")]
   CountRead,
-  /// See what needs attention on the dashboard, within what the
+  /// Read what needs attention on the dashboard, within what the
   /// other capabilities show.
   #[serde(rename = "health:read")]
   #[strum(serialize = "health:read")]
   HealthRead,
-  /// See the archive overview, within what the other
-  /// capabilities show.
+  /// List archived resources in the archive overview, within what the
+  /// other capabilities show.
   #[serde(rename = "archive:list")]
   #[strum(serialize = "archive:list")]
   ArchiveList,
