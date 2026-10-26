@@ -209,7 +209,7 @@ resource "cicada_encryption_key" "wrapped" {
 
 #### Additional notes
 
-- The provider acts on the remote as one of that Core's users, see [Remote Cicada identities](./access-control/index.md#remote-cicada-identities). That user needs to hold `encryption_key:wrap` on the remote key to use it with the KMS API. The user can attain this grant through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) granting the [`encryption_key:wrap` capability](./access-control/roles-and-capabilities.md#encryption-keys).
+- The provider acts on the remote as one of that Core's users, see [the Cicada provider](./providers.md#cicada). That user needs to hold `encryption_key:wrap` on the remote key to use it with the KMS API. The user can attain this grant through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) granting the [`encryption_key:wrap` capability](./access-control/roles-and-capabilities.md#encryption-keys).
 - The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [For all keys](#for-all-keys), in case the remote Cicada is not accessible.
 - Every wrap and unwrap lands in the remote's [audit trail](./audit-logs.md) and names the key.
 

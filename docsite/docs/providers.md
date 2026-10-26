@@ -91,7 +91,7 @@ The provider authenticates as a dedicated non-admin user of the remote, granted 
 | **Signing key**       | `credential` / `token_path`                  | The private key of one of the remote user's [signing keys](./ecosystem/api.md#signing-keys), with `credential_id` empty. Each request is signed for the host of the remote Cicada's address, and the private key never leaves this Cicada.                                                       |
 | **API key**           | `credential_id`, `credential` / `token_path` | The API key (`K_…_K`) of the remote user, with its secret (`S_…_S`) as the credential. The secret is sent only to the remote's `CreateApiToken` endpoint, which returns a one hour [API token](./ecosystem/api.md#short-lived-api-tokens) used for subsequent requests.                          |
 
-`auth_endpoint` does not apply. See [Remote Cicada identities](./access-control/index.md#remote-cicada-identities) for setting up the remote user and its keys.
+`auth_endpoint` does not apply. The remote user creates its keys on its **Profile** page, one per provider, so each can be rotated or revoked on its own.
 
 ### Terraform example
 
@@ -131,7 +131,7 @@ Over plain `http://`, secret values and file contents cross the network unencryp
 
 ### Additional notes
 
-- Use a dedicated remote user and give the credential a [source IP whitelist](./access-control/index.md#source-ip-whitelists). A remote user with admin rights is logged as a warning, since the provider only needs the `reader` role. See [Remote Cicada identities](./access-control/index.md#remote-cicada-identities).
+- Use a dedicated remote user and give the credential a [source IP whitelist](./access-control/index.md#source-ip-whitelists). A remote user with admin rights is logged as a warning, since the provider only needs the `reader` role.
 - Cicadas can chain, with the remote sourcing its own secrets, filesystems, or keys from a third Cicada.
 - A `token_path` file has to match the method. Core refuses a file holding a private key in API key mode, so a signing key is never sent as a secret.
 

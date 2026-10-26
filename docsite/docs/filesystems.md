@@ -191,7 +191,7 @@ A filesystem sourced from a [Cicada provider](./providers.md#cicada) mirrors a f
 | **Remote Environments** (`source_environments`) | Empty by default (raw contents). Listing remote environments makes the remote render the files, see [Raw or rendered contents](#raw-or-rendered-contents). |
 | `git_ref`                                       | Does not apply, a Cicada source has no ref: setting it is refused with `400`.                                                                              |
 
-The remote user needs read on the remote filesystem and on each listed environment, see [Remote Cicada identities](./access-control/index.md#remote-cicada-identities).
+The remote user needs read on the remote filesystem and on each listed environment, see [the Cicada provider](./providers.md#cicada).
 
 #### Terraform example
 

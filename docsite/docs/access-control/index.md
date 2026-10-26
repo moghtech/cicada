@@ -188,56 +188,8 @@ Every load of an External key goes through its provider, and the answer from the
 
 - **Changing the connection or credential** of a provider keys live on, archived keys included, requires `encryption_key:custody` on every key on it. `provider:connect` alone gets `403`.
 - **Moving a key to another provider** (`provider` on `UpdateEncryptionKey`) requires `encryption_key:custody` on the key for the same reason. It also requires `provider:attach` on the new provider. Sending the current provider is no move.
-- **No built-in role but `manager` holds custody.** Grant it only when required, since it decides who may put a server of their own in a key's loading path.
+- **No built-in role besides `manager` holds custody.** Grant it only when required, since it decides who may put a server of their own in a key's loading path.
 - **A provider the [app key](../encryption.md#app-secrets) loads through** requires an [admin](#admin-only-capabilities) for every sensitive change.
-
-### Remote Cicada identities
-
-A [Cicada provider](../providers.md#cicada) acts on the remote Cicada as one of that it's own users, and is granted access like any other. Give it a user of its own, able to read what this Cicada requires it to, and nothing else.
-
-1. **On the remote, create a dedicated user without admin**, in a group of its own. Give it a policy with the `reader` role and nothing more. Scope it to the environments mapped from here, the filesystems sourced from here, and for a [rendered](../filesystems.md#raw-or-rendered-contents) source the environments it lists. For a [wrapped key](../encryption.md#cicada-keys), grant `encryption_key:wrap` on the remote encryption key it wraps under (`encryption_keys`, or a group named like the key). A grant covers what the environments inherit, so their ancestors' values come along. A user needing only one environment, say `app/prod`, can be in the group `app/prod` instead, which reads it with no policy ([implied access](#implied-access)). Admins bypass policies, so a provider acting as one could read everything on the remote. Core logs a warning when it finds one.
-2. **Pin both to this Core's egress IPs.** Set the user's [source IP whitelist](#source-ip-whitelists), and give the key below the same list.
-3. **Sign in to the remote as that user** (it needs a password, or a login provider, for this), open **Profile**, and create one key per provider, so each can be rotated or revoked on its own. An **API key**'s `K_…_K` is the provider's `credential_id` and its `S_…_S` the provider's credential. For a **signing key**, leave `credential_id` empty. Either paste the private key the remote shows once into the provider's credential, or, better, generate the pair on this Core's host and register only its public key on the remote. The private key then never crosses the network.
-
-```hcl title="On the remote Core"
-resource "cicada_policy" "downstream" {
-  name         = "downstream-core"
-  groups       = ["downstream-core"]
-  roles        = ["reader"]                   # values and contents, no writes
-  environments = [cicada_environment.prod.id] # exactly the environments mapped from here
-  filesystems  = [cicada_filesystem.app.id]   # exactly the filesystems sourced from here
-}
-
-resource "cicada_user" "downstream" {
-  username       = "downstream-core"
-  password       = var.downstream_password # for the profile-page sign-in in step 3
-  groups         = ["downstream-core"]     # a group of its own; admin stays false
-  cidr_whitelist = ["203.0.113.10/32"]     # this Core's egress IPs
-}
-```
-
-```bash
-openssl genpkey -algorithm ed25519 -out /etc/cicada/remote.key  # stays on this Core's host
-openssl pkey -in /etc/cicada/remote.key -pubout                 # the public key to register
-```
-
-Then point the provider's `token_path` at the file, readable by the Core process. This requires an admin, see [Paths on the Core host](#paths-on-the-core-host).
-
-```hcl title="On this Core"
-resource "cicada_provider" "upstream" {
-  name       = "upstream"
-  kind       = "Cicada"
-  endpoint   = "https://cicada.upstream.example.com"
-  token_path = "/etc/cicada/remote.key" # signing key auth: no credential_id; admin only
-}
-```
-
-| Auth        | Depends on                                                                                                                                                                                                                                                                       |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| API key     | No clocks. Its secret travels to the remote about once an hour to mint a token, and the token with every request                                                                                                                                                                 |
-| Signing key | Nothing reusable travels. The remote must be configured with the provider's address (its `host`, or one of its `extra_hosts`), both Cores' clocks must be within the remote's tolerance, and no proxy may rewrite paths or retry requests (see [Cicada](../providers.md#cicada)) |
-
-Keys expire (the profile page offers 90 days by default), so rotate before they do. Create the new key, update the provider's `credential_id` and credential in one request, then delete the old key on the remote. Deleting the old key also cuts off the tokens minted from it.
 
 ## Devices
 
@@ -640,11 +592,11 @@ Every batch request follows the single requests. It is refused with `403` when t
 An encryption key an admin flags [`kms`](../encryption.md#cicada-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to the **users holding [`encryption_key:wrap`](./roles-and-capabilities.md#encryption-keys) on it**. These are admins, the users in the groups of a policy granting it on the key, and the users in the group named like the key. A policy grants it in its `capabilities`, scoped by its `encryption_keys`.
 
 - Anyone else gets a `403`, the same as for a key that does not exist.
-- These reads serve another Cicada Core. That Core connects as one of this Core's users, with an API key, a signing key, or a workload identity. See [Remote Cicada identities](#remote-cicada-identities).
+- These reads serve another Cicada Core. That Core connects as one of this Core's users, with an API key, a signing key, or a workload identity. See [the Cicada provider](../providers.md#cicada).
 - A device never holds `encryption_key:wrap`, from a policy or from implied access. Devices and onboarding keys get a `403`.
 - A grant on an unflagged key waits for the flag. Setting and unsetting the flag is admin only.
 - The capability has no write side. Wrapping and unwrapping both require it, and a consuming Core needs both.
-- Every call, refused ones included, lands in the [audit trail](../audit-logs.md) against the key. Giving each consuming Core its own [remote identity](#remote-cicada-identities) keeps the trail saying which Core wrapped what.
+- Every call, refused ones included, lands in the [audit trail](../audit-logs.md) against the key. Giving each consuming Core its own [remote user](../providers.md#cicada) keeps the trail saying which Core wrapped what.
 
 ### A read grant is a grant of plaintext values
 

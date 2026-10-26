@@ -206,7 +206,7 @@ Only **Map** mode applies to Cicada secret mappings:
 | ------------------------------- | ------------------------------------------------------------------------- |
 | **Remote Environment** (`path`) | Select one environment on the remote by path (`app/prod`) or id (`env_…`) |
 
-The remote user needs `secret:read` on each mapped environment, see [Remote Cicada identities](./access-control/index.md#remote-cicada-identities).
+The remote user needs `secret:read` on each mapped environment, see [the Cicada provider](./providers.md#cicada).
 
 #### Terraform example
 
