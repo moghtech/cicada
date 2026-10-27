@@ -84,29 +84,24 @@ resource "cicada_onboarding_key" "app1" {
 | `App1`      | Not `app1`. The match is case sensitive            | Not `app1`                                    |
 
 - **Read only access.** It grants `secret:read` on the environment and `file:read` on the filesystem, the same capabilities as the `reader` role. That covers secret reads, env file exports, Vault API reads, and interpolation into files. Write access requires a policy.
-- **On top of policies.** A client holds the union of both. Admins hold everything anyway, and a policy scoped to every environment or filesystem (`["*"]`) grants every one either way.
-- **Every client.** Users however they authenticate (sessions, API keys and tokens, the Vault API, workload and OIDC users alike), and devices, with the groups an onboarding key gave them.
-- **Pushed to devices.** An environment or filesystem create, rename, reparent, or restore that moves a group's implied access re-resolves what each connected device is served. It sends the catch-all [change event](../mounts.md#when-hooks-run) to the devices it changes, as a policy write does.
-- **Redundant policies.** A policy that only repeats it (group `app1`, role `reader`, environment `app1`, filesystem `app1`) adds nothing and can be deleted.
-- **In the API.** `ListGroups` entries carry the group's `environment` / `filesystem` ids, `null` when nothing is named like it. `GetCoreInfo` says who reads them, with `user_implied_group_access` and `device_implied_group_access`, and `implied_group_access` true when either is.
 - **Disable implied access** for users or devices in the config. See [Advanced Setup](../setup/advanced.mdx#implied-group-access).
 
 ## Policies
 
 A **policy** grants its groups capabilities over scopes. Policies are additive. A client's [effective access](#inspecting-access) is the union of their [implied access](#implied-access) plus all enabled policies covering their groups. [Admins](#admins) bypass policies.
 
-| Field             | Holds                                                                                                                                      |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `name`            | The policy's name, unique among policies                                                                                                   |
-| `enabled`         | Whether the policy grants anything. Defaults to `true`                                                                                     |
-| `groups`          | The groups the policy applies to. `["*"]` applies it to everyone, every user and every device.                                             |
-| `roles`           | The [roles](#roles) to grant. A built-in role by its name, a custom role by its id                                                         |
-| `capabilities`    | The [capabilities](#capabilities) to grant besides the roles'                                                                              |
-| `environments`    | Environment ids and [subtree entries](#subtree-entries), or `["*"]`                                                                        |
-| `filesystems`     | Filesystem ids and [path entries](#path-entries), or `["*"]`                                                                               |
-| `encryption_keys` | Encryption key ids, or `["*"]`                                                                                                             |
-| `providers`       | Provider ids, or `["*"]`                                                                                                                   |
-| `managed_groups`  | Group names, or `["*"]`. The users, devices, and onboarding keys the identity capabilities reach, and the policies the policy writes reach |
+| Field             | Description                                                                                                                                                                                                                                            |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`            | The policy's name. Guaranteed unique among policies.                                                                                                                                                                                                   |
+| `enabled`         | Whether the policy is active. Defaults to `true`.                                                                                                                                                                                                      |
+| `groups`          | The groups the policy applies to. `["*"]` means the policy applies to every client.                                                                                                                                                                    |
+| `roles`           | The [roles](#roles) granted by the policy. Roles are just pre-assembled sets of capabilities. Built-in roles are passed by name, custom role by id. See [all built-in roles here](./roles-and-capabilities.md#roles).                                  |
+| `capabilities`    | Specific [capabilities](#capabilities) to grant. Additive with any capabilities granted by `roles`. See [all capabilities here](./roles-and-capabilities.md#capabilities).                                                                             |
+| `environments`    | Set the environment [scope](#scopes) of the policy. Accepts environment ids, environment [subtree entries](#subtree-entries), or `["*"]` to scope to all environments.                                                                                 |
+| `filesystems`     | Set the filesystem [scope](#scopes) of the policy. Accepts filesystem ids, [path entries](#path-entries), or `["*"]` to scope to all filesystems.                                                                                                      |
+| `encryption_keys` | Set the encryption key [scope](#scopes) of the policy. Accepts encryption key ids, or `["*"]` to scope to all encryption keys.                                                                                                                         |
+| `providers`       | Set the providers [scope](#scopes) of the policy. Accepts provider ids, or `["*"]` to scope to all providers.                                                                                                                                          |
+| `managed_groups`  | Set the identity [scope](#scopes) of the policy. The policy is scoped to the users, devices, and onboarding keys which are themselves members of of the `managed_groups`. Accepts group names, or `["*"]` to apply to all clients and onboarding keys. |
 
 ```hcl
 resource "cicada_policy" "app_servers" {
@@ -143,9 +138,11 @@ resource "cicada_policy" "platform" {
 
 ### Scopes
 
-Each capability applies to the scope of its kind. A policy holds one scope of each kind.
+Some capabilities require target resources to which they apply. These target resources are known as the **scope** of the policy.
 
-| Scope             | Applies to                                                                                                                                                                                                                                                                               |
+For example, say a client needs to be able to read the secrets of 2 environments, `app1` and `app2`. In this case, the _capability_ is [`secret:read`](./roles-and-capabilities.md#secrets), while the _scope_ is the environments `app1` and `app2`.
+
+| Scope             | Required by                                                                                                                                                                                                                                                                              |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `environments`    | The [`secret:`](./roles-and-capabilities.md#secrets), [`environment:`](./roles-and-capabilities.md#environments), and [`mapping:`](./roles-and-capabilities.md#secret-mappings) capabilities                                                                                             |
 | `filesystems`     | The [`file:`](./roles-and-capabilities.md#files) and [`filesystem:`](./roles-and-capabilities.md#filesystems) capabilities                                                                                                                                                               |
