@@ -119,15 +119,12 @@ resource "cicada_policy" "platform" {
 
 ### Capabilities
 
-A capability names one action on one kind of entity, as `area:verb`. Policies grant every capability, from reading a secret to managing users. [Roles and Capabilities](./roles-and-capabilities.md#capabilities) lists every capability by resource, with its scope.
+A capability names one action on one kind of resource, as `resource:verb`. See the full list under [Roles and Capabilities](./roles-and-capabilities.md#capabilities).
 
 #### List and read
 
-- `:list` shows names and metadata. `:read` shows the values, the contents, or the full record.
-- Any capability on an entity implies its `:list`, and its container's `:list`. `secret:update` on an environment implies `secret:list` and `environment:list` there.
-- `secret:read` also implies `mapping:list` for a user, since an environment's values resolve through its mappings. A device never holds `mapping:list`.
-- An entity is listed when any capability covers it. Full encryption key and provider records require `encryption_key:read` / `provider:read`. Everyone else gets their names and status.
-- A record names the encryption key and provider it points at, in `encryption_key_name` and `provider_name`. Reading an environment, filesystem, secret mapping, secret, file, checkpoint, key, or provider therefore needs nothing on what it references.
+- `:list` capabilities grant access to only names and metadata. `:read` grants the values or contents.
+- `:list` capabilities are implied as required by other capabilities. For example, `secret:update` on an environment implies `secret:list` and `environment:list`. In contrast, `:read` is not implied. Clients with only `:update` capabilities may update values but not read them.
 - Devices and onboarding keys have no `:list`. Any capability of the area shows their full records, within the [identity scope](#identity-scope). A device's recovery keys come along. These records hold nothing secret, and acting on one requires seeing it.
 - Otherwise capabilities are independent. A write does not imply a read.
 
