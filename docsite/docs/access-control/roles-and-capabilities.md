@@ -33,9 +33,8 @@ A role is a named set of capabilities. Cicada ships the built-in roles below. A 
 
 A capability names one action on one kind of entity, as `area:verb`. It applies to the policy [scope](./index.md#scopes) its row names. A capability whose scope is None is global and needs no scope. The sections below list them by resource.
 
-- The **data plane** is the secrets, the files, and the KMS use of keys. A device holds the `secret:` and `file:` capabilities alone.
-- The **control plane** is everything else, which manages Cicada itself. Devices never hold control-plane capabilities.
-- `ListCapabilities` serves this catalog, with each capability's scope and plane. The first sentence of each description below is the one it serves and the UI shows. Every user and device may read it, without any capability.
+- A device holds the `secret:` and `file:` capabilities alone. Every other capability reaches users.
+- `ListCapabilities` serves this catalog, with each capability's scope. The first sentence of each description below is the one it serves and the UI shows. Every user and device may read it, without any capability.
 - Any capability on an entity also shows the entity, see [List and read](./index.md#list-and-read). Otherwise capabilities are independent.
 
 ### Secrets
@@ -124,7 +123,7 @@ The checkpoint capabilities apply to the checkpoint's container, the secret's en
 
 ### Encryption keys
 
-A policy grants the [encryption key](../encryption.md) capabilities over its `encryption_keys` scope. `encryption_key:create` is global. `encryption_key:wrap` alone is data plane, the KMS use of a key by users only.
+A policy grants the [encryption key](../encryption.md) capabilities over its `encryption_keys` scope. `encryption_key:create` is global. `encryption_key:wrap` is the KMS use of a key, by users only.
 
 | Capability                    | Scope             | Description                                                                                                                                                                                                   |
 | ----------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

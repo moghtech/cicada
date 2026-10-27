@@ -532,9 +532,6 @@ pub struct CapabilityEntity {
   pub area: String,
   /// The policy scope it applies to.
   pub scope_kind: ScopeKind,
-  /// Whether it manages Core rather than using what it stores.
-  /// Devices never hold the control plane.
-  pub control_plane: bool,
   /// What it grants.
   pub description: String,
 }
@@ -577,7 +574,6 @@ impl From<Capability> for CapabilityEntity {
       capability,
       area: capability.area().to_string(),
       scope_kind: capability.scope_kind(),
-      control_plane: capability.is_control_plane(),
       description: capability.description(),
     }
   }
@@ -703,18 +699,9 @@ impl Capability {
     lists
   }
 
-  /// Whether the capability manages Core rather than using what it
-  /// stores. The data plane is the secrets, the files and WrapKey /
-  /// UnwrapKey. Everything else is the control plane, which devices
-  /// never hold.
-  pub fn is_control_plane(self) -> bool {
-    !matches!(self.area(), "secret" | "file")
-      && self != Capability::EncryptionKeyWrap
-  }
-
   /// Whether a grant gives the capability to a device: the secrets
-  /// and the files alone. WrapKey / UnwrapKey, the rest of the data
-  /// plane, serve another Core, which calls them as a user.
+  /// and the files alone. WrapKey / UnwrapKey serve another Core,
+  /// which calls them as a user.
   pub fn applies_to_devices(self) -> bool {
     matches!(self.area(), "secret" | "file")
   }
@@ -831,16 +818,15 @@ mod tests {
     }
   }
 
-  /// The data plane is the contents and the kms use of a key:
-  /// what a device may hold.
+  /// A device may hold the secret and file capabilities alone.
   #[test]
-  fn data_plane() {
-    let data = Capability::iter()
-      .filter(|capability| !capability.is_control_plane())
+  fn devices_hold_secrets_and_files() {
+    let held = Capability::iter()
+      .filter(|capability| capability.applies_to_devices())
       .map(Capability::name)
       .collect::<Vec<_>>();
     assert_eq!(
-      data,
+      held,
       [
         "secret:list",
         "secret:read",
@@ -860,7 +846,6 @@ mod tests {
         "file:delete",
         "file:restore",
         "file:purge",
-        "encryption_key:wrap",
       ]
     );
   }

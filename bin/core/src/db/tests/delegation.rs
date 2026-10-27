@@ -84,8 +84,8 @@ pub(super) async fn base_policy_suite() {
     assert!(!access.holds(capability), "{capability}");
   }
   assert_eq!(access.managed_groups(), None);
-  // A device is reached too, and holds none of it: the control
-  // plane.
+  // A device is reached too, and holds none of it: no secret or
+  // file capability among it.
   let device = crate::permission::grants_of(&[], true, false)
     .await
     .unwrap()
@@ -733,8 +733,8 @@ pub(super) async fn delegation_suite() {
   .await
   .unwrap();
 
-  // A device holding a control-plane capability: never, whatever
-  // its policies say.
+  // A device holding a capability beyond the secrets and files:
+  // never, whatever its policies say.
   grant(
     "dlg-device-managers",
     &["dlg-device-group"],

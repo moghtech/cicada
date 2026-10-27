@@ -2759,11 +2759,6 @@ export interface CapabilityEntity {
 	area: string;
 	/** The policy scope it applies to. */
 	scope_kind: ScopeKind;
-	/**
-	 * Whether it manages Core rather than using what it stores.
-	 * Devices never hold the control plane.
-	 */
-	control_plane: boolean;
 	/** What it grants. */
 	description: string;
 }

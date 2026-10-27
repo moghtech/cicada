@@ -70,7 +70,7 @@ func TestCapabilityCatalog(t *testing.T) {
 // refuses what TestCapabilityCatalog relies on it refusing.
 func TestCapabilityCatalogRefusesBrokenFiles(t *testing.T) {
 	entry := func(name, area string) string {
-		return `{"capability": "` + name + `", "area": "` + area + `", "scope_kind": "global", "control_plane": true, "description": "x"}`
+		return `{"capability": "` + name + `", "area": "` + area + `", "scope_kind": "global", "description": "x"}`
 	}
 	for name, data := range map[string]string{
 		"not json":       `{`,

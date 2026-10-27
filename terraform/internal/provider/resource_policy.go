@@ -394,9 +394,8 @@ type capabilityEntry struct {
 	// The entity it acts on: the name's part before the `:`.
 	Area string `json:"area"`
 	// The policy scope it applies to (capabilityScopes).
-	ScopeKind    string `json:"scope_kind"`
-	ControlPlane bool   `json:"control_plane"`
-	Description  string `json:"description"`
+	ScopeKind   string `json:"scope_kind"`
+	Description string `json:"description"`
 }
 
 // capabilityCatalog is the catalog in its order, and by name.

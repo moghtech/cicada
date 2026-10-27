@@ -26,14 +26,14 @@ use crate::{
 
 /// What a write request checks before it touches any row.
 enum Gate {
-  /// `client.require(capability)` first thing, for a control-plane
-  /// capability (CreateDevice: `not_device()` first, and the
+  /// `client.require(capability)` first thing, for a capability a
+  /// device never holds (CreateDevice: `not_device()` first, and the
   /// requirement on users alone, which lets onboarding keys through
-  /// as well): a user whose policies grant data-plane capabilities
-  /// alone and a device get 403 before any lookup. Carries a request
-  /// whose ids do not exist, and whose create bodies name
-  /// `gatecheck-*` rows.
-  ControlPlane(WriteRequest),
+  /// as well): a user whose policies grant the secret and file
+  /// capabilities alone and a device get 403 before any lookup.
+  /// Carries a request whose ids do not exist, and whose create
+  /// bodies name `gatecheck-*` rows.
+  Gated(WriteRequest),
   /// `admin_only()` first thing: a manager (every capability, on
   /// every scope) gets 403 too.
   Admin(WriteRequest),
@@ -50,7 +50,7 @@ enum Gate {
 /// request fails to compile here until it is classified, and a
 /// gated one must bring a request for [admin_gate_suite] to send.
 fn gate(method: WriteRequestMethod) -> Gate {
-  use Gate::{Admin, ControlPlane, Other};
+  use Gate::{Admin, Gated, Other};
   use WriteRequest as R;
   use WriteRequestMethod as M;
 
@@ -74,7 +74,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
 
   match method {
     // ==== USER ====
-    M::CreateUser => ControlPlane(R::CreateUser(CreateUser {
+    M::CreateUser => Gated(R::CreateUser(CreateUser {
       username: name("user"),
       password: None,
       avatar: None,
@@ -83,7 +83,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       admin: Some(true),
       cidr_whitelist: None,
     })),
-    M::UpdateUser => ControlPlane(R::UpdateUser(UpdateUser {
+    M::UpdateUser => Gated(R::UpdateUser(UpdateUser {
       id: user(),
       username: Some(name("renamed-user")),
       enabled: None,
@@ -91,20 +91,18 @@ fn gate(method: WriteRequestMethod) -> Gate {
       admin: Some(true),
       cidr_whitelist: None,
     })),
-    M::DeleteUser => {
-      ControlPlane(R::DeleteUser(DeleteUser { id: user() }))
-    }
+    M::DeleteUser => Gated(R::DeleteUser(DeleteUser { id: user() })),
     // A user's own sessions are theirs to end: covered by
     // end_user_sessions_suite.
     M::EndUserSessions => Other,
     M::BatchDeleteUsers => {
-      ControlPlane(R::BatchDeleteUsers(BatchDeleteUsers {
+      Gated(R::BatchDeleteUsers(BatchDeleteUsers {
         ids: vec![user()],
       }))
     }
 
     // ==== DEVICE ====
-    M::CreateDevice => ControlPlane(R::CreateDevice(CreateDevice {
+    M::CreateDevice => Gated(R::CreateDevice(CreateDevice {
       name: name("device"),
       public_keys: vec![test_public_key(&name("device-pk"))],
       enabled: true,
@@ -113,7 +111,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       key_max_age_secs: 0,
       delete_after_disconnect_secs: 0,
     })),
-    M::UpdateDevice => ControlPlane(R::UpdateDevice(UpdateDevice {
+    M::UpdateDevice => Gated(R::UpdateDevice(UpdateDevice {
       id: device(),
       name: Some(name("renamed-device")),
       public_keys: None,
@@ -124,15 +122,15 @@ fn gate(method: WriteRequestMethod) -> Gate {
       delete_after_disconnect_secs: None,
     })),
     M::DeleteDevice => {
-      ControlPlane(R::DeleteDevice(DeleteDevice { id: device() }))
+      Gated(R::DeleteDevice(DeleteDevice { id: device() }))
     }
     M::BatchDeleteDevices => {
-      ControlPlane(R::BatchDeleteDevices(BatchDeleteDevices {
+      Gated(R::BatchDeleteDevices(BatchDeleteDevices {
         ids: vec![device()],
       }))
     }
     M::SendDeviceCommand => {
-      ControlPlane(R::SendDeviceCommand(SendDeviceCommand {
+      Gated(R::SendDeviceCommand(SendDeviceCommand {
         device: device(),
         command: DeviceCommand::RotateKey {},
       }))
@@ -142,7 +140,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
 
     // ==== ONBOARDING KEY ====
     M::CreateOnboardingKey => {
-      ControlPlane(R::CreateOnboardingKey(CreateOnboardingKey {
+      Gated(R::CreateOnboardingKey(CreateOnboardingKey {
         name: name("onboarding-key"),
         private_key: None,
         enabled: true,
@@ -156,7 +154,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::UpdateOnboardingKey => {
-      ControlPlane(R::UpdateOnboardingKey(UpdateOnboardingKey {
+      Gated(R::UpdateOnboardingKey(UpdateOnboardingKey {
         id: onboarding_key(),
         name: Some(name("renamed-onboarding-key")),
         public_key: None,
@@ -170,42 +168,42 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::DeleteOnboardingKey => {
-      ControlPlane(R::DeleteOnboardingKey(DeleteOnboardingKey {
+      Gated(R::DeleteOnboardingKey(DeleteOnboardingKey {
         id: onboarding_key(),
       }))
     }
-    M::BatchDeleteOnboardingKeys => ControlPlane(
-      R::BatchDeleteOnboardingKeys(BatchDeleteOnboardingKeys {
+    M::BatchDeleteOnboardingKeys => {
+      Gated(R::BatchDeleteOnboardingKeys(BatchDeleteOnboardingKeys {
         ids: vec![onboarding_key()],
-      }),
-    ),
+      }))
+    }
 
     // ==== RECOVERY KEY ====
     M::CreateRecoveryKey => {
-      ControlPlane(R::CreateRecoveryKey(CreateRecoveryKey {
+      Gated(R::CreateRecoveryKey(CreateRecoveryKey {
         device: device(),
         expires: 0,
       }))
     }
     M::DeleteRecoveryKey => {
-      ControlPlane(R::DeleteRecoveryKey(DeleteRecoveryKey {
+      Gated(R::DeleteRecoveryKey(DeleteRecoveryKey {
         id: recovery_key(),
       }))
     }
-    M::BatchDeleteRecoveryKeys => ControlPlane(
-      R::BatchDeleteRecoveryKeys(BatchDeleteRecoveryKeys {
+    M::BatchDeleteRecoveryKeys => {
+      Gated(R::BatchDeleteRecoveryKeys(BatchDeleteRecoveryKeys {
         ids: vec![recovery_key()],
-      }),
-    ),
+      }))
+    }
     // The recovery key's own session.
     M::RecoverDevice => Other,
 
     // ==== FILESYSTEM ====
     M::CreateFilesystem => {
-      ControlPlane(R::CreateFilesystem(filesystem_body(&name("fs"))))
+      Gated(R::CreateFilesystem(filesystem_body(&name("fs"))))
     }
     M::RefreshFilesystem => {
-      ControlPlane(R::RefreshFilesystem(RefreshFilesystem {
+      Gated(R::RefreshFilesystem(RefreshFilesystem {
         id: filesystem(),
       }))
     }
@@ -213,25 +211,25 @@ fn gate(method: WriteRequestMethod) -> Gate {
     // name, the key), see [filesystem_update_gate_suite].
     M::UpdateFilesystem => Other,
     M::DeleteFilesystem => {
-      ControlPlane(R::DeleteFilesystem(DeleteFilesystem {
+      Gated(R::DeleteFilesystem(DeleteFilesystem {
         id: filesystem(),
       }))
     }
-    M::BatchDeleteFilesystems => ControlPlane(
-      R::BatchDeleteFilesystems(BatchDeleteFilesystems {
+    M::BatchDeleteFilesystems => {
+      Gated(R::BatchDeleteFilesystems(BatchDeleteFilesystems {
         ids: vec![filesystem()],
-      }),
-    ),
+      }))
+    }
     M::RestoreFilesystem => {
-      ControlPlane(R::RestoreFilesystem(RestoreFilesystem {
+      Gated(R::RestoreFilesystem(RestoreFilesystem {
         id: filesystem(),
       }))
     }
-    M::BatchRestoreFilesystems => ControlPlane(
-      R::BatchRestoreFilesystems(BatchRestoreFilesystems {
+    M::BatchRestoreFilesystems => {
+      Gated(R::BatchRestoreFilesystems(BatchRestoreFilesystems {
         ids: vec![filesystem()],
-      }),
-    ),
+      }))
+    }
 
     // ==== NODE ==== (filesystem permission)
     M::CreateNode
@@ -249,14 +247,14 @@ fn gate(method: WriteRequestMethod) -> Gate {
 
     // ==== CHECKPOINT ====
     M::UpdateCheckpoint => {
-      ControlPlane(R::UpdateCheckpoint(UpdateCheckpoint {
+      Gated(R::UpdateCheckpoint(UpdateCheckpoint {
         id: checkpoint(),
         name: Some(name("checkpoint")),
         description: None,
       }))
     }
     M::UpdateCheckpointEncryptionKey => {
-      ControlPlane(R::UpdateCheckpointEncryptionKey(
+      Gated(R::UpdateCheckpointEncryptionKey(
         UpdateCheckpointEncryptionKey {
           id: checkpoint(),
           encryption_key: key(),
@@ -264,24 +262,24 @@ fn gate(method: WriteRequestMethod) -> Gate {
       ))
     }
     M::RotateCheckpointEnvelopeKey => {
-      ControlPlane(R::RotateCheckpointEnvelopeKey(
+      Gated(R::RotateCheckpointEnvelopeKey(
         RotateCheckpointEnvelopeKey { id: checkpoint() },
       ))
     }
     M::DeleteCheckpoint => {
-      ControlPlane(R::DeleteCheckpoint(DeleteCheckpoint {
+      Gated(R::DeleteCheckpoint(DeleteCheckpoint {
         id: checkpoint(),
       }))
     }
-    M::BatchDeleteCheckpoints => ControlPlane(
-      R::BatchDeleteCheckpoints(BatchDeleteCheckpoints {
+    M::BatchDeleteCheckpoints => {
+      Gated(R::BatchDeleteCheckpoints(BatchDeleteCheckpoints {
         ids: vec![checkpoint()],
-      }),
-    ),
+      }))
+    }
 
     // ==== ENVIRONMENT ====
     M::CreateEnvironment => {
-      ControlPlane(R::CreateEnvironment(CreateEnvironment {
+      Gated(R::CreateEnvironment(CreateEnvironment {
         name: name("env"),
         parent: None,
         description: String::new(),
@@ -289,7 +287,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::UpdateEnvironment => {
-      ControlPlane(R::UpdateEnvironment(UpdateEnvironment {
+      Gated(R::UpdateEnvironment(UpdateEnvironment {
         id: environment(),
         name: Some(name("renamed-env")),
         parent: None,
@@ -298,25 +296,25 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::DeleteEnvironment => {
-      ControlPlane(R::DeleteEnvironment(DeleteEnvironment {
+      Gated(R::DeleteEnvironment(DeleteEnvironment {
         id: environment(),
       }))
     }
-    M::BatchDeleteEnvironments => ControlPlane(
-      R::BatchDeleteEnvironments(BatchDeleteEnvironments {
+    M::BatchDeleteEnvironments => {
+      Gated(R::BatchDeleteEnvironments(BatchDeleteEnvironments {
         ids: vec![environment()],
-      }),
-    ),
+      }))
+    }
     M::RestoreEnvironment => {
-      ControlPlane(R::RestoreEnvironment(RestoreEnvironment {
+      Gated(R::RestoreEnvironment(RestoreEnvironment {
         id: environment(),
       }))
     }
-    M::BatchRestoreEnvironments => ControlPlane(
-      R::BatchRestoreEnvironments(BatchRestoreEnvironments {
+    M::BatchRestoreEnvironments => {
+      Gated(R::BatchRestoreEnvironments(BatchRestoreEnvironments {
         ids: vec![environment()],
-      }),
-    ),
+      }))
+    }
 
     // ==== SECRET ==== (environment secret permission)
     M::CreateSecret
@@ -330,109 +328,97 @@ fn gate(method: WriteRequestMethod) -> Gate {
     | M::BatchRestoreSecrets => Other,
 
     // ==== PROVIDER ====
-    M::CreateProvider => {
-      ControlPlane(R::CreateProvider(CreateProvider {
-        kms_id: None,
-        auth_endpoint: None,
-        namespace: None,
-        kv_mount: None,
-        auth_mount: None,
-        role: None,
-        certificate: None,
-        certificate_key: None,
-        certificate_path: None,
-        certificate_key_path: None,
-        federation_idp: None,
-        federation_protocol: None,
-        project_id: None,
-        cache_ttl_secs: None,
-        credential_id: None,
-        name: name("fp"),
-        kind: ProviderKind::Git,
-        endpoint: String::from("https://git.gatecheck.invalid"),
-        poll_interval_secs: None,
-        credential: None,
-        encryption_key: None,
-        token_path: None,
-        jwt_path: None,
-      }))
-    }
-    M::UpdateProvider => {
-      ControlPlane(R::UpdateProvider(UpdateProvider {
-        auth_endpoint: None,
-        namespace: None,
-        kv_mount: None,
-        auth_mount: None,
-        role: None,
-        certificate: None,
-        certificate_key: None,
-        certificate_path: None,
-        certificate_key_path: None,
-        federation_idp: None,
-        federation_protocol: None,
-        project_id: None,
-        cache_ttl_secs: None,
-        credential_id: None,
-        id: fs_provider(),
-        name: Some(name("renamed-fp")),
-        endpoint: None,
-        poll_interval_secs: None,
-        credential: None,
-        encryption_key: None,
-        token_path: None,
-        clear_credential: None,
-        jwt_path: None,
-      }))
-    }
-    M::UpdateProviderEncryptionKey => ControlPlane(
+    M::CreateProvider => Gated(R::CreateProvider(CreateProvider {
+      kms_id: None,
+      auth_endpoint: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      cache_ttl_secs: None,
+      credential_id: None,
+      name: name("fp"),
+      kind: ProviderKind::Git,
+      endpoint: String::from("https://git.gatecheck.invalid"),
+      poll_interval_secs: None,
+      credential: None,
+      encryption_key: None,
+      token_path: None,
+      jwt_path: None,
+    })),
+    M::UpdateProvider => Gated(R::UpdateProvider(UpdateProvider {
+      auth_endpoint: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      cache_ttl_secs: None,
+      credential_id: None,
+      id: fs_provider(),
+      name: Some(name("renamed-fp")),
+      endpoint: None,
+      poll_interval_secs: None,
+      credential: None,
+      encryption_key: None,
+      token_path: None,
+      clear_credential: None,
+      jwt_path: None,
+    })),
+    M::UpdateProviderEncryptionKey => Gated(
       R::UpdateProviderEncryptionKey(UpdateProviderEncryptionKey {
         id: fs_provider(),
         encryption_key: key(),
       }),
     ),
     M::RotateProviderEnvelopeKey => {
-      ControlPlane(R::RotateProviderEnvelopeKey(
-        RotateProviderEnvelopeKey { id: fs_provider() },
-      ))
+      Gated(R::RotateProviderEnvelopeKey(RotateProviderEnvelopeKey {
+        id: fs_provider(),
+      }))
     }
     M::RefreshProvider => {
-      ControlPlane(R::RefreshProvider(RefreshProvider {
-        id: fs_provider(),
-      }))
+      Gated(R::RefreshProvider(RefreshProvider { id: fs_provider() }))
     }
-    M::TestRepository => {
-      ControlPlane(R::TestRepository(TestRepository {
-        provider: fs_provider(),
-        repo: String::from("org/repo"),
-      }))
-    }
-    M::TestProvider => ControlPlane(R::TestProvider(TestProvider {
-      id: fs_provider(),
+    M::TestRepository => Gated(R::TestRepository(TestRepository {
+      provider: fs_provider(),
+      repo: String::from("org/repo"),
     })),
+    M::TestProvider => {
+      Gated(R::TestProvider(TestProvider { id: fs_provider() }))
+    }
     M::DeleteProvider => {
-      ControlPlane(R::DeleteProvider(DeleteProvider {
-        id: fs_provider(),
-      }))
+      Gated(R::DeleteProvider(DeleteProvider { id: fs_provider() }))
     }
     M::BatchDeleteProviders => {
-      ControlPlane(R::BatchDeleteProviders(BatchDeleteProviders {
+      Gated(R::BatchDeleteProviders(BatchDeleteProviders {
         ids: vec![fs_provider()],
       }))
     }
     M::RestoreProvider => {
-      ControlPlane(R::RestoreProvider(RestoreProvider {
-        id: fs_provider(),
-      }))
+      Gated(R::RestoreProvider(RestoreProvider { id: fs_provider() }))
     }
     M::BatchRestoreProviders => {
-      ControlPlane(R::BatchRestoreProviders(BatchRestoreProviders {
+      Gated(R::BatchRestoreProviders(BatchRestoreProviders {
         ids: vec![fs_provider()],
       }))
     }
 
     // ==== SECRET MAPPING ====
     M::CreateSecretMapping => {
-      ControlPlane(R::CreateSecretMapping(CreateSecretMapping {
+      Gated(R::CreateSecretMapping(CreateSecretMapping {
         name: name("mapping"),
         environment: environment(),
         provider: secret_provider(),
@@ -443,7 +429,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::UpdateSecretMapping => {
-      ControlPlane(R::UpdateSecretMapping(UpdateSecretMapping {
+      Gated(R::UpdateSecretMapping(UpdateSecretMapping {
         id: mapping(),
         name: None,
         environment: None,
@@ -455,20 +441,18 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::TestSecretMapping => {
-      ControlPlane(R::TestSecretMapping(TestSecretMapping {
-        id: mapping(),
-      }))
+      Gated(R::TestSecretMapping(TestSecretMapping { id: mapping() }))
     }
     M::DeleteSecretMapping => {
-      ControlPlane(R::DeleteSecretMapping(DeleteSecretMapping {
+      Gated(R::DeleteSecretMapping(DeleteSecretMapping {
         id: mapping(),
       }))
     }
-    M::BatchDeleteSecretMappings => ControlPlane(
-      R::BatchDeleteSecretMappings(BatchDeleteSecretMappings {
+    M::BatchDeleteSecretMappings => {
+      Gated(R::BatchDeleteSecretMappings(BatchDeleteSecretMappings {
         ids: vec![mapping()],
-      }),
-    ),
+      }))
+    }
 
     // ==== LOGIN PROVIDER ====
     M::RotateLoginProviderEnvelopeKey => {
@@ -481,7 +465,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
 
     // ==== ENCRYPTION KEY ====
     M::CreateEncryptionKey => {
-      ControlPlane(R::CreateEncryptionKey(CreateEncryptionKey {
+      Gated(R::CreateEncryptionKey(CreateEncryptionKey {
         kms: false,
         name: name("key"),
         kind: EncryptionKeyKind::Memory,
@@ -495,7 +479,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::UpdateEncryptionKey => {
-      ControlPlane(R::UpdateEncryptionKey(UpdateEncryptionKey {
+      Gated(R::UpdateEncryptionKey(UpdateEncryptionKey {
         kms: None,
         id: key(),
         name: Some(name("renamed-key")),
@@ -506,47 +490,45 @@ fn gate(method: WriteRequestMethod) -> Gate {
         cipher: None,
       }))
     }
-    M::InitializeEncryptionKey => ControlPlane(
-      R::InitializeEncryptionKey(InitializeEncryptionKey {
+    M::InitializeEncryptionKey => {
+      Gated(R::InitializeEncryptionKey(InitializeEncryptionKey {
         id: key(),
         key: String::from("gatecheck-not-a-key"),
-      }),
-    ),
+      }))
+    }
     M::UninitializeEncryptionKey => {
-      ControlPlane(R::UninitializeEncryptionKey(
-        UninitializeEncryptionKey { id: key() },
-      ))
+      Gated(R::UninitializeEncryptionKey(UninitializeEncryptionKey {
+        id: key(),
+      }))
     }
     M::RotateEncryptionKey => {
-      ControlPlane(R::RotateEncryptionKey(RotateEncryptionKey {
+      Gated(R::RotateEncryptionKey(RotateEncryptionKey {
         from: key(),
         to: EncryptionKeyId::from_u128(2),
       }))
     }
     M::DeleteEncryptionKey => {
-      ControlPlane(R::DeleteEncryptionKey(DeleteEncryptionKey {
-        id: key(),
-      }))
+      Gated(R::DeleteEncryptionKey(DeleteEncryptionKey { id: key() }))
     }
     M::BatchDeleteEncryptionKeys => {
-      ControlPlane(R::BatchDeleteEncryptionKeys(
-        BatchDeleteEncryptionKeys { ids: vec![key()] },
-      ))
+      Gated(R::BatchDeleteEncryptionKeys(BatchDeleteEncryptionKeys {
+        ids: vec![key()],
+      }))
     }
     M::RestoreEncryptionKey => {
-      ControlPlane(R::RestoreEncryptionKey(RestoreEncryptionKey {
+      Gated(R::RestoreEncryptionKey(RestoreEncryptionKey {
         id: key(),
       }))
     }
     M::BatchRestoreEncryptionKeys => {
-      ControlPlane(R::BatchRestoreEncryptionKeys(
+      Gated(R::BatchRestoreEncryptionKeys(
         BatchRestoreEncryptionKeys { ids: vec![key()] },
       ))
     }
 
     // ==== POLICY ====
     // The worst case: a policy granting its own group everything.
-    M::CreatePolicy => ControlPlane(R::CreatePolicy(CreatePolicy {
+    M::CreatePolicy => Gated(R::CreatePolicy(CreatePolicy {
       name: name("policy"),
       enabled: true,
       groups: Some(vec![name("group")]),
@@ -562,7 +544,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       providers: Default::default(),
       managed_groups: Default::default(),
     })),
-    M::UpdatePolicy => ControlPlane(R::UpdatePolicy(UpdatePolicy {
+    M::UpdatePolicy => Gated(R::UpdatePolicy(UpdatePolicy {
       id: policy(),
       name: None,
       enabled: Some(true),
@@ -576,34 +558,30 @@ fn gate(method: WriteRequestMethod) -> Gate {
       managed_groups: Default::default(),
     })),
     M::DeletePolicy => {
-      ControlPlane(R::DeletePolicy(DeletePolicy { id: policy() }))
+      Gated(R::DeletePolicy(DeletePolicy { id: policy() }))
     }
     M::BatchDeletePolicies => {
-      ControlPlane(R::BatchDeletePolicies(BatchDeletePolicies {
+      Gated(R::BatchDeletePolicies(BatchDeletePolicies {
         ids: vec![policy()],
       }))
     }
 
     // ==== ROLE ====
-    M::CreateRole => ControlPlane(R::CreateRole(CreateRole {
+    M::CreateRole => Gated(R::CreateRole(CreateRole {
       name: name("role"),
       description: String::new(),
       capabilities: Vec::new(),
     })),
-    M::UpdateRole => ControlPlane(R::UpdateRole(UpdateRole {
+    M::UpdateRole => Gated(R::UpdateRole(UpdateRole {
       id: role(),
       name: None,
       description: Some(name("role")),
       capabilities: None,
     })),
-    M::ResetRole => {
-      ControlPlane(R::ResetRole(ResetRole { id: role() }))
-    }
-    M::DeleteRole => {
-      ControlPlane(R::DeleteRole(DeleteRole { id: role() }))
-    }
+    M::ResetRole => Gated(R::ResetRole(ResetRole { id: role() })),
+    M::DeleteRole => Gated(R::DeleteRole(DeleteRole { id: role() })),
     M::BatchDeleteRoles => {
-      ControlPlane(R::BatchDeleteRoles(BatchDeleteRoles {
+      Gated(R::BatchDeleteRoles(BatchDeleteRoles {
         ids: vec![role()],
       }))
     }
@@ -690,11 +668,11 @@ pub(super) async fn admin_gate_suite() {
     }
   };
 
-  let (mut control_plane_gated, mut root_gated) = (0, 0);
+  let (mut capability_gated, mut root_gated) = (0, 0);
   for method in WriteRequestMethod::iter() {
     match gate(method) {
-      Gate::ControlPlane(request) => {
-        control_plane_gated += 1;
+      Gate::Gated(request) => {
+        capability_gated += 1;
         refuse(&request, "user", &user).await;
         refuse(&request, "device", &device).await;
       }
@@ -709,7 +687,7 @@ pub(super) async fn admin_gate_suite() {
   }
   // The walk covered the whole gated surface (update the counts
   // along with [gate]).
-  assert_eq!(control_plane_gated, 67);
+  assert_eq!(capability_gated, 67);
   assert_eq!(root_gated, 1);
 
   // Nothing any create body names came into being.
@@ -1169,8 +1147,8 @@ pub(super) async fn kms_flag_gate_suite() {
 /// UpdateFilesystem's gates: the settings take `filesystem:update`,
 /// a source change (provider / repo / git_ref / subpath /
 /// clear_source) `filesystem:source` and a key change
-/// `encryption_key:attach`, which policies grant none of (the
-/// control plane), however many file capabilities they grant.
+/// `encryption_key:attach`, which the policies grant none of,
+/// however many file capabilities they grant.
 /// Combining clear_source with source fields is refused (400)
 /// before the gate.
 pub(super) async fn filesystem_update_gate_suite() {
@@ -2658,20 +2636,20 @@ pub(super) async fn key_provider_gate_suite() {
 }
 
 /// The declared [Requirement] of every write agrees with its gate:
-/// a control-plane write needs a control-plane capability, an
+/// a gated write needs a capability a device never holds, an
 /// admin-only one is an admin's, and no other write is.
 #[test]
 fn requirements_match_the_gates() {
   use crate::permission::Requirement;
   for method in WriteRequestMethod::iter() {
     match gate(method) {
-      Gate::ControlPlane(request) => match request.requirement() {
+      Gate::Gated(request) => match request.requirement() {
         Requirement::Capability(capability) => assert!(
-          capability.is_control_plane(),
+          !capability.applies_to_devices(),
           "{method} needs {capability}"
         ),
         other => {
-          panic!("{method} is control-plane gated, requires {other}")
+          panic!("{method} is capability gated, requires {other}")
         }
       },
       Gate::Admin(request) => {

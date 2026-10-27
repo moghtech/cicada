@@ -157,8 +157,8 @@ pub(super) async fn policies_suite(
 
   // The policy writes' own checks: an unknown role, and an
   // explicit capability without a scope of its kind, are 400;
-  // repeats are stored once. Control-plane roles and global
-  // capabilities are grants like any other.
+  // repeats are stored once. Roles and global capabilities are
+  // grants like any other.
   let admin = user_client("policies-admin", true, Vec::new()).await;
   let create =
     |roles: &[&str], capabilities: &[Capability]| CreatePolicy {
@@ -1465,9 +1465,9 @@ pub(super) async fn filesystem_write_flag_suite() {
     (Some(false), Some(true))
   );
 
-  // The filesystem's own settings, archive and restore are the
-  // control plane's: refused to the member's file capabilities,
-  // and the admin's writes answer every capability.
+  // The filesystem's own settings, archive and restore take the
+  // filesystem capabilities: refused to the member's file
+  // capabilities, and the admin's writes answer every capability.
   let update = UpdateFilesystem {
     id: writable.id.clone(),
     name: None,

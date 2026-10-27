@@ -1715,9 +1715,8 @@ pub(super) async fn batch_permission_filter_suite() {
   .await
   .unwrap();
   let unknown_fs = FilesystemId::from_u128(new_id().as_u128());
-  // A filesystem's own archive is the control plane's
-  // (`filesystem:delete`), which the member holds nowhere: 403,
-  // whatever its file capabilities.
+  // A filesystem's own archive takes `filesystem:delete`, which the
+  // member holds nowhere: 403, whatever its file capabilities.
   let err = BatchDeleteFilesystems {
     ids: vec![denied.id.clone(), granted.id.clone()],
   }
@@ -3607,8 +3606,8 @@ pub(super) async fn archived_write_suite() {
 /// and its batch deletes leave the archived ids out (the batch
 /// filter contract), archiving the active ones. Granted
 /// `secret:purge` / `file:purge`, it purges. A filesystem's own
-/// archive and purge are the control plane's: refused to the
-/// writer. An admin purges as before.
+/// archive and purge take the filesystem capabilities: refused to
+/// the writer. An admin purges as before.
 pub(super) async fn purge_gate_suite() {
   use axum::http::StatusCode;
   use cicada_client::{

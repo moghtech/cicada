@@ -642,8 +642,8 @@ pub(super) async fn access_inspection_suite() {
   .unwrap();
   assert!(answer.allowed && answer.admin);
 
-  // A device: never the control plane, nor WrapKey, but the lists
-  // of what it reads.
+  // A device: nothing beyond the secrets and files, nor WrapKey,
+  // but the lists of what it reads.
   let device_principal =
     || AccessPrincipal::Device(device.id.0.clone());
   for (capability, target) in [

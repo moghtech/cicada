@@ -69,7 +69,7 @@ resource "cicada_filesystem" "app1" {
   name = "app1"
 }
 
-# The devices in `app1` group can read the above,
+# The devices in `app1` group can read the above resources,
 # no explicit cicada_policy required.
 resource "cicada_onboarding_key" "app1" {
   name   = "app1"
@@ -88,20 +88,7 @@ resource "cicada_onboarding_key" "app1" {
 
 ## Policies
 
-A **policy** grants its groups capabilities over scopes. Policies are additive. A client's [effective access](#inspecting-access) is the union of their [implied access](#implied-access) plus all enabled policies covering their groups. [Admins](#admins) bypass policies.
-
-| Field             | Description                                                                                                                                                                                                                                            |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `name`            | The policy's name. Guaranteed unique among policies.                                                                                                                                                                                                   |
-| `enabled`         | Whether the policy is active. Defaults to `true`.                                                                                                                                                                                                      |
-| `groups`          | The groups the policy applies to. `["*"]` means the policy applies to every client.                                                                                                                                                                    |
-| `roles`           | The [roles](#roles) granted by the policy. Roles are just pre-assembled sets of capabilities. Built-in roles are passed by name, custom role by id. See [all built-in roles here](./roles-and-capabilities.md#roles).                                  |
-| `capabilities`    | Specific [capabilities](#capabilities) to grant. Additive with any capabilities granted by `roles`. See [all capabilities here](./roles-and-capabilities.md#capabilities).                                                                             |
-| `environments`    | Set the environment [scope](#scopes) of the policy. Accepts environment ids, environment [subtree entries](#subtree-entries), or `["*"]` to scope to all environments.                                                                                 |
-| `filesystems`     | Set the filesystem [scope](#scopes) of the policy. Accepts filesystem ids, [path entries](#path-entries), or `["*"]` to scope to all filesystems.                                                                                                      |
-| `encryption_keys` | Set the encryption key [scope](#scopes) of the policy. Accepts encryption key ids, or `["*"]` to scope to all encryption keys.                                                                                                                         |
-| `providers`       | Set the providers [scope](#scopes) of the policy. Accepts provider ids, or `["*"]` to scope to all providers.                                                                                                                                          |
-| `managed_groups`  | Set the identity [scope](#scopes) of the policy. The policy is scoped to the users, devices, and onboarding keys which are themselves members of of the `managed_groups`. Accepts group names, or `["*"]` to apply to all clients and onboarding keys. |
+A **policy** grants its groups [capabilities](#capabilities) over [scopes](#scopes). It names the capabilities directly, or through [roles](#roles), which are named sets of them. Policies are additive. A client's [effective access](#inspecting-access) is the union of their [implied access](#implied-access) plus all enabled policies covering their groups. [Admins](#admins) bypass policies.
 
 ```hcl
 resource "cicada_policy" "app_servers" {
@@ -130,119 +117,9 @@ resource "cicada_policy" "platform" {
 }
 ```
 
-- Roles expand each time Core evaluates a policy. Their capabilities join the policy's own `capabilities`.
-- Grants only add. A policy cannot subtract a capability, and capability names accept no wildcards.
-- A policy with scopes but no roles or capabilities grants nothing.
-- `groups = ["*"]` matches everyone, users and devices alike, current and future. A device still holds only the secret and file capabilities of it.
-- Writing a policy follows the [delegation rules](#delegation). A caller never grants more than it holds.
-
-### Scopes
-
-Some capabilities require target resources to which they apply. These target resources are known as the **scope** of the policy.
-
-For example, say a client needs to be able to read the secrets of 2 environments, `app1` and `app2`. In this case, the _capability_ is [`secret:read`](./roles-and-capabilities.md#secrets), while the _scope_ is the environments `app1` and `app2`.
-
-| Scope             | Required by                                                                                                                                                                                                                                            |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `environments`    | The [`secret:`](./roles-and-capabilities.md#secrets), [`environment:`](./roles-and-capabilities.md#environments), [`mapping:`](./roles-and-capabilities.md#secret-mappings), and [`checkpoint:`](./roles-and-capabilities.md#checkpoints) capabilities |
-| `filesystems`     | The [`file:`](./roles-and-capabilities.md#files), [`filesystem:`](./roles-and-capabilities.md#filesystems), and [`checkpoint:`](./roles-and-capabilities.md#checkpoints) capabilities                                                                  |
-| `encryption_keys` | The [`encryption_key:`](./roles-and-capabilities.md#encryption-keys) capabilities                                                                                                                                                                      |
-| `providers`       | The [`provider:`](./roles-and-capabilities.md#providers) capabilities                                                                                                                                                                                  |
-| `managed_groups`  | The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities               |
-
-- The global capabilities are those of [`role:`](./roles-and-capabilities.md#role-capabilities), and [`log:read`](./roles-and-capabilities.md#audit-log), [`search:read`, `count:read`, `health:read`, and `archive:list`](./roles-and-capabilities.md#search-dashboard-and-archive). They need no scope.
-- The creates are global too. These are `environment:create`, `filesystem:create`, `encryption_key:create`, and `provider:create`. A new resource is in no scope, and its creator gets no grant on it.
-- `environments` also accepts [subtree entries](#subtree-entries). The entry `"<id>/*"` covers every environment below that one, current and future.
-- `filesystems` also accepts [path entries](#path-entries). The entry `"<filesystem id>/<path>"` covers the node at the path, and `"<filesystem id>/<path>/*"` everything below the folder at the path, current and future.
-- `"*"` next to other entries is refused with `400`. An entry listed twice is stored once.
-- An unknown id or role is refused with `400`. So is a malformed entry, such as an environment path. A subtree entry outside `environments` is refused too, and a path entry outside `filesystems`.
-- A capability listed in `capabilities` needs a scope of its kind, unless it is global. Without one the policy is refused with `400`.
-- A role may hold capabilities whose kind the policy does not scope. Those reach nothing. The `reader` role on a policy with `environments` alone grants `secret:read`, and no `file:read`.
-- Different scopes for the same kind require a second policy. Writing in `app/dev` while reading `app/prod` is two policies, see [Separating duties](#separating-duties).
-
-### Roles
-
-A role is a named set of capabilities. A policy grants roles in its `roles` field. Their capabilities apply to the policy's scopes. Cicada ships built-in roles such as `reader`, `writer`, and `manager`. [Roles and Capabilities](./roles-and-capabilities.md#roles) lists each one with its capabilities. [Custom roles](#custom-roles) hold sets of your own. `ListRoles` returns every role with the policies granting it, and `GetRole` returns one. Both need `role:read`.
-
-- The **Roles** page lists the built-in and custom roles, and the policies granting each.
-
-#### Built-in roles
-
-Policies grant a built-in role by its name, as in `roles = ["writer"]`. Core stores each built-in role like a custom role. It keeps the role at its [definition](./roles-and-capabilities.md#roles) while the role's `auto_update` is on. It resets the role to that definition at every start. An upgrade of Cicada therefore brings the new definition along.
-
-| Event        | Role with `auto_update` on      | Role with `auto_update` off (modified)         |
-| ------------ | ------------------------------- | ---------------------------------------------- |
-| Core starts  | Reset to its definition         | Left as it is                                  |
-| `UpdateRole` | Edited. `auto_update` turns off | Edited                                         |
-| `ResetRole`  | No change                       | Back to its definition. `auto_update` turns on |
-
-- An edit keeps the role as edited across upgrades. The **Roles** page marks the role **modified** and offers a reset.
-- `UpdateRole` changes a built-in role's description and capabilities. A built-in role cannot be renamed or deleted. Either is refused with `400`.
-- An edit changes that role alone. The roles including it keep their definitions. Editing `reader` leaves `editor` and `writer` as they are.
-- `ResetRole` restores the role's description and capabilities.
-- The Terraform provider's [`cicada_builtin_role`](../ecosystem/terraform.md#roles) keeps an edit in code. Destroying it resets the role.
-
-#### Custom roles
-
-A custom role is a set of capabilities you choose. `CreateRole` accepts its `name`, `description`, and `capabilities`. Policies grant it by its id, which starts with `role_`.
-
-```hcl
-resource "cicada_role" "release_manager" {
-  name        = "release-manager"
-  description = "Refreshes sources, manages checkpoints and syncs devices."
-  capabilities = [
-    "filesystem:source",
-    "checkpoint:update",
-    "device:read",
-    "device:command",
-  ]
-}
-
-resource "cicada_policy" "release" {
-  name           = "release"
-  groups         = ["release-managers"]
-  roles          = ["writer", cicada_role.release_manager.id] # built-in by name, custom by id
-  environments   = [cicada_environment.prod.id]
-  filesystems    = [cicada_filesystem.app.id]
-  managed_groups = ["prod-servers"] # the devices device:command reaches
-}
-```
-
-- Role names are unique. A built-in role's name is refused with `400`. Another taken name is refused with `409`.
-- A custom role holds capabilities alone. It cannot include other roles.
-- A policy grants a custom role by its id, and a built-in role by its name. A built-in role's id is refused with `400`.
-- A policy reads its `roles` back as written, in the order given. `role_names` holds their names, index aligned.
-- Creating a role grants nothing, so it requires `role:create` alone. A policy granting the role is checked by the [subset rule](#subset) when it is written.
-- `UpdateRole` renames a custom role and changes its description and capabilities. `DeleteRole` and `BatchDeleteRoles` permanently delete custom roles.
-
-#### Editing and deleting roles
-
-An edit of a role reaches every policy granting it at once. Core therefore checks it like a policy edit.
-
-- `UpdateRole` and `ResetRole` require `role:update`. The caller must also hold what the change adds to each policy granting the role, on that policy's scopes. Otherwise the change is refused with `403`, naming the policy. See [Subset](#subset).
-- The edit also needs `policy:update` reaching each policy granting the role. Every group of each such policy falls within the caller's managed groups, see [Policy scope](#policy-scope). This holds for an edit that only narrows the role too.
-- A role granted across teams therefore stays with whoever reaches every team.
-- Adding `secret:purge` to the `release-manager` role above requires `secret:purge` on the environments of the `release` policy.
-- A capability whose kind a policy holds no scope for reaches nothing on that policy. It adds nothing there either.
-- A role edit re-resolves what connected devices are served, as a policy write does. The devices it changes get the catch-all [change event](../mounts.md#when-hooks-run).
-- Deleting a role requires `role:delete`. A role a policy still grants cannot be deleted. The refusal is a `409` naming the policies.
-- `BatchDeleteRoles` deletes in one transaction. A built-in role or a role still granted refuses the whole batch. Unknown ids are skipped.
-- Every role write is recorded in the [audit trail](../audit-logs.md), with the target kind `Role`.
-
-<details>
-<summary>Role records, references, and new built-in roles</summary>
-
-- A role record holds its `name` and `description`, the `builtin` and `auto_update` flags, its `capabilities` in catalog order, and the ids of the `policies` granting it.
-- `includes` names the roles a built-in role includes while Core keeps it at its definition. It is empty on an edited built-in role and on a custom role.
-- `GetRole`, `UpdateRole`, and `ResetRole` accept a role by its id, or a built-in role by its name. A custom role is addressed by its id alone.
-- `ListRoles` lists the built-in roles first, in the order of the [roles table](./roles-and-capabilities.md#roles). The custom roles follow by name.
-- A later release may add a built-in role whose name a custom role already holds. The custom role keeps the name. The built-in role is missing until the custom role is renamed and Core restarts. Core logs a warning at each start until then.
-
-</details>
-
 ### Capabilities
 
-A capability names one action on one kind of entity, as `area:verb`. The **data plane** is the secrets, the files, and the KMS use of keys. Everything else is the **control plane**, which manages Cicada itself. Policies grant both. [Roles and Capabilities](./roles-and-capabilities.md#capabilities) lists every capability by resource, with its scope and plane.
+A capability names one action on one kind of entity, as `area:verb`. Policies grant every capability, from reading a secret to managing users. [Roles and Capabilities](./roles-and-capabilities.md#capabilities) lists every capability by resource, with its scope.
 
 #### List and read
 
@@ -356,7 +233,120 @@ An encryption key an admin flags [`kms`](../encryption.md#cicada-as-a-kms) serve
 - The capability has no write side. Wrapping and unwrapping both require it, and a consuming Core needs both.
 - Every call, refused ones included, lands in the [audit trail](../audit-logs.md) against the key. Giving each consuming Core its own [remote user](../providers.md#cicada) keeps the trail saying which Core wrapped what.
 
-### Grants and the environment tree
+#### Devices and workload users
+
+- A device holds the `secret:` and `file:` capabilities alone, with the lists they imply. It sees the environments and filesystems of what it reads, but never their secret mappings.
+- A device never holds any other capability. A policy granting one to a device's groups reaches the users in them alone.
+- A device never holds `encryption_key:wrap`, from a policy or from implied access. `WrapKey` and `UnwrapKey` serve another Cicada Core. That Core connects as a user, with an API key, a signing key, or a workload identity.
+- Workload users hold capabilities through their rule's groups, like any user. They are never admins, so they never hold an admin-only power.
+
+### Roles
+
+A role is a named set of capabilities. A policy grants roles in its `roles` field. Their capabilities apply to the policy's scopes. Cicada ships built-in roles such as `reader`, `writer`, and `manager`. [Roles and Capabilities](./roles-and-capabilities.md#roles) lists each one with its capabilities. [Custom roles](#custom-roles) hold sets of your own. `ListRoles` returns every role with the policies granting it, and `GetRole` returns one. Both need `role:read`.
+
+- Roles expand each time Core evaluates a policy. Their capabilities join the policy's own `capabilities`.
+- The **Roles** page lists the built-in and custom roles, and the policies granting each.
+
+#### Built-in roles
+
+Policies grant a built-in role by its name, as in `roles = ["writer"]`. Core stores each built-in role like a custom role. It keeps the role at its [definition](./roles-and-capabilities.md#roles) while the role's `auto_update` is on. It resets the role to that definition at every start. An upgrade of Cicada therefore brings the new definition along.
+
+| Event        | Role with `auto_update` on      | Role with `auto_update` off (modified)         |
+| ------------ | ------------------------------- | ---------------------------------------------- |
+| Core starts  | Reset to its definition         | Left as it is                                  |
+| `UpdateRole` | Edited. `auto_update` turns off | Edited                                         |
+| `ResetRole`  | No change                       | Back to its definition. `auto_update` turns on |
+
+- An edit keeps the role as edited across upgrades. The **Roles** page marks the role **modified** and offers a reset.
+- `UpdateRole` changes a built-in role's description and capabilities. A built-in role cannot be renamed or deleted. Either is refused with `400`.
+- An edit changes that role alone. The roles including it keep their definitions. Editing `reader` leaves `editor` and `writer` as they are.
+- `ResetRole` restores the role's description and capabilities.
+- The Terraform provider's [`cicada_builtin_role`](../ecosystem/terraform.md#roles) keeps an edit in code. Destroying it resets the role.
+
+#### Custom roles
+
+A custom role is a set of capabilities you choose. `CreateRole` accepts its `name`, `description`, and `capabilities`. Policies grant it by its id, which starts with `role_`.
+
+```hcl
+resource "cicada_role" "release_manager" {
+  name        = "release-manager"
+  description = "Refreshes sources, manages checkpoints and syncs devices."
+  capabilities = [
+    "filesystem:source",
+    "checkpoint:update",
+    "device:read",
+    "device:command",
+  ]
+}
+
+resource "cicada_policy" "release" {
+  name           = "release"
+  groups         = ["release-managers"]
+  roles          = ["writer", cicada_role.release_manager.id] # built-in by name, custom by id
+  environments   = [cicada_environment.prod.id]
+  filesystems    = [cicada_filesystem.app.id]
+  managed_groups = ["prod-servers"] # the devices device:command reaches
+}
+```
+
+- Role names are unique. A built-in role's name is refused with `400`. Another taken name is refused with `409`.
+- A custom role holds capabilities alone. It cannot include other roles.
+- A policy grants a custom role by its id, and a built-in role by its name. A built-in role's id is refused with `400`.
+- A policy reads its `roles` back as written, in the order given. `role_names` holds their names, index aligned.
+- Creating a role grants nothing, so it requires `role:create` alone. A policy granting the role is checked by the [subset rule](#subset) when it is written.
+- `UpdateRole` renames a custom role and changes its description and capabilities. `DeleteRole` and `BatchDeleteRoles` permanently delete custom roles.
+
+#### Editing and deleting roles
+
+An edit of a role reaches every policy granting it at once. Core therefore checks it like a policy edit.
+
+- `UpdateRole` and `ResetRole` require `role:update`. The caller must also hold what the change adds to each policy granting the role, on that policy's scopes. Otherwise the change is refused with `403`, naming the policy. See [Subset](#subset).
+- The edit also needs `policy:update` reaching each policy granting the role. Every group of each such policy falls within the caller's managed groups, see [Policy scope](#policy-scope). This holds for an edit that only narrows the role too.
+- A role granted across teams therefore stays with whoever reaches every team.
+- Adding `secret:purge` to the `release-manager` role above requires `secret:purge` on the environments of the `release` policy.
+- A capability whose kind a policy holds no scope for reaches nothing on that policy. It adds nothing there either.
+- A role edit re-resolves what connected devices are served, as a policy write does. The devices it changes get the catch-all [change event](../mounts.md#when-hooks-run).
+- Deleting a role requires `role:delete`. A role a policy still grants cannot be deleted. The refusal is a `409` naming the policies.
+- `BatchDeleteRoles` deletes in one transaction. A built-in role or a role still granted refuses the whole batch. Unknown ids are skipped.
+- Every role write is recorded in the [audit trail](../audit-logs.md), with the target kind `Role`.
+
+<details>
+<summary>Role records, references, and new built-in roles</summary>
+
+- A role record holds its `name` and `description`, the `builtin` and `auto_update` flags, its `capabilities` in catalog order, and the ids of the `policies` granting it.
+- `includes` names the roles a built-in role includes while Core keeps it at its definition. It is empty on an edited built-in role and on a custom role.
+- `GetRole`, `UpdateRole`, and `ResetRole` accept a role by its id, or a built-in role by its name. A custom role is addressed by its id alone.
+- `ListRoles` lists the built-in roles first, in the order of the [roles table](./roles-and-capabilities.md#roles). The custom roles follow by name.
+- A later release may add a built-in role whose name a custom role already holds. The custom role keeps the name. The built-in role is missing until the custom role is renamed and Core restarts. Core logs a warning at each start until then.
+
+</details>
+
+### Scopes
+
+Some capabilities require target resources to which they apply. These target resources are known as the **scope** of the policy.
+
+For example, say a client needs to be able to read the secrets of 2 environments, `app1` and `app2`. In this case, the _capability_ is [`secret:read`](./roles-and-capabilities.md#secrets), while the _scope_ is the environments `app1` and `app2`.
+
+| Scope             | Required by                                                                                                                                                                                                                                            |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `environments`    | The [`secret:`](./roles-and-capabilities.md#secrets), [`environment:`](./roles-and-capabilities.md#environments), [`mapping:`](./roles-and-capabilities.md#secret-mappings), and [`checkpoint:`](./roles-and-capabilities.md#checkpoints) capabilities |
+| `filesystems`     | The [`file:`](./roles-and-capabilities.md#files), [`filesystem:`](./roles-and-capabilities.md#filesystems), and [`checkpoint:`](./roles-and-capabilities.md#checkpoints) capabilities                                                                  |
+| `encryption_keys` | The [`encryption_key:`](./roles-and-capabilities.md#encryption-keys) capabilities                                                                                                                                                                      |
+| `providers`       | The [`provider:`](./roles-and-capabilities.md#providers) capabilities                                                                                                                                                                                  |
+| `managed_groups`  | The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities               |
+
+- The global capabilities are those of [`role:`](./roles-and-capabilities.md#role-capabilities), and [`log:read`](./roles-and-capabilities.md#audit-log), [`search:read`, `count:read`, `health:read`, and `archive:list`](./roles-and-capabilities.md#search-dashboard-and-archive). They need no scope.
+- The creates are global too. These are `environment:create`, `filesystem:create`, `encryption_key:create`, and `provider:create`. A new resource is in no scope, and its creator gets no grant on it.
+- `environments` also accepts [subtree entries](#subtree-entries). The entry `"<id>/*"` covers every environment below that one, current and future.
+- `filesystems` also accepts [path entries](#path-entries). The entry `"<filesystem id>/<path>"` covers the node at the path, and `"<filesystem id>/<path>/*"` everything below the folder at the path, current and future.
+- `"*"` next to other entries is refused with `400`. An entry listed twice is stored once.
+- An unknown id or role is refused with `400`. So is a malformed entry, such as an environment path. A subtree entry outside `environments` is refused too, and a path entry outside `filesystems`.
+- A capability listed in `capabilities` needs a scope of its kind, unless it is global. Without one the policy is refused with `400`.
+- A policy with scopes but no roles or capabilities grants nothing.
+- A role may hold capabilities whose kind the policy does not scope. Those reach nothing. The `reader` role on a policy with `environments` alone grants `secret:read`, and no `file:read`.
+- Different scopes for the same kind require a second policy. Writing in `app/dev` while reading `app/prod` is two policies, see [Separating duties](#separating-duties).
+
+#### Grants and the environment tree
 
 Environments form a [tree](../environments.md#environments). A grant on an environment covers that environment alone. What the environment inherits from its ancestors comes through its merged reads, the env file exports, Vault API reads, and interpolation, never through direct reads of the ancestors. An id grants nothing below its environment, and neither does implied access. A [subtree entry](#subtree-entries) is a different mechanism. It applies the policy's grants, writes included, to every environment below the one it names. `environments = ["*"]` covers every environment at any depth.
 
@@ -447,36 +437,6 @@ resource "cicada_policy" "cert_readers" {
 - **Devices.** A device holding a folder mounts the whole filesystem and sees the way down and the folder's contents, nothing else. It can also mount the folder directly with `remote=`, see [Single writer, many readers](#single-writer-many-readers). Events stay per filesystem.
 - **Delegation.** Granting a path entry requires holding the capability on the filesystem, on the same entry, or on a folder entry above it, see [Subset](#subset).
 
-### Delegation
-
-Policies let a client manage part of Cicada for others. Core keeps that delegation safe with the rules below. It checks them on the request, and again on the locked rows as it writes. A refusal is a `403` naming what is missing.
-
-#### Subset
-
-A policy or role write never grants more than the caller holds.
-
-- Creating a policy checks the whole policy.
-- Updating a policy checks what the update adds.
-- Adding groups to a policy, or enabling it, checks the whole policy. The new members receive all of it.
-- Assigning groups to a user, device, or onboarding key checks what the added groups grant, implied access included. Grants on archived resources count too, since a restore brings them back.
-- Handing over a principal's credential checks what all of its groups grant, not only the added ones. The new holder acts with everything the groups grant. These requests are new `public_keys` on a device (`UpdateDevice`), a recovery key (`CreateRecoveryKey`), and a new `public_key` or rule binding of an onboarding key (`UpdateOnboardingKey`).
-- Updating or resetting a role checks what the change adds to each policy granting the role, on that policy's scopes. It also needs `policy:update` reaching each of those policies, see [Editing and deleting roles](#editing-and-deleting-roles).
-- Creating a role checks nothing, since no policy grants a new role yet.
-
-A [subtree entry](#subtree-entries) counts as a grant of its own.
-
-- Granting `app/*` requires holding the capability over `app/*`, over a subtree entry above it, or over every environment.
-- Grants on every current child of `app` do not cover `app/*`. The entry also grants the children created later.
-- A held `app/*` covers a grant on any environment below `app`, archived ones included. That goes for an id and for a subtree entry.
-- Policy updates, role edits, and group assignments follow the same coverage. An update checks a subtree entry it adds. Removing one adds nothing.
-
-A [path entry](#path-entries) counts as a grant of its own too.
-
-- Granting `tls/certs/web/*` or `tls/certs/web` requires holding the capability on the filesystem `tls`, on the same entry, or on a folder entry above it, such as `tls/certs/*`.
-- Explicit entries on every current child of a folder do not cover the folder's entry. The folder entry also grants the nodes created later.
-- A held folder entry covers a grant on any node below its folder, archived ones included. That goes for a node entry and for a folder entry.
-- Policy updates, role edits, and group assignments follow the same coverage.
-
 #### Identity scope
 
 The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), and [`user:`](./roles-and-capabilities.md#users) capabilities reach a principal only inside the caller's `managed_groups`.
@@ -519,6 +479,36 @@ A policy granting a policy capability needs a `managed_groups` scope for it.
 
 - A policy listing one in `capabilities` without a `managed_groups` scope is refused with `400`, like any capability without its scope.
 - The `manager` role holds all four. Its policy needs `managed_groups = ["*"]` to reach every policy. Without a `managed_groups` scope, the role's policy capabilities reach nothing.
+
+### Delegation
+
+Policies let a client manage part of Cicada for others. Core keeps that delegation safe with the rules below. It checks them on the request, and again on the locked rows as it writes. A refusal is a `403` naming what is missing.
+
+#### Subset
+
+A policy or role write never grants more than the caller holds.
+
+- Creating a policy checks the whole policy.
+- Updating a policy checks what the update adds.
+- Adding groups to a policy, or enabling it, checks the whole policy. The new members receive all of it.
+- Assigning groups to a user, device, or onboarding key checks what the added groups grant, implied access included. Grants on archived resources count too, since a restore brings them back.
+- Handing over a principal's credential checks what all of its groups grant, not only the added ones. The new holder acts with everything the groups grant. These requests are new `public_keys` on a device (`UpdateDevice`), a recovery key (`CreateRecoveryKey`), and a new `public_key` or rule binding of an onboarding key (`UpdateOnboardingKey`).
+- Updating or resetting a role checks what the change adds to each policy granting the role, on that policy's scopes. It also needs `policy:update` reaching each of those policies, see [Editing and deleting roles](#editing-and-deleting-roles).
+- Creating a role checks nothing, since no policy grants a new role yet.
+
+A [subtree entry](#subtree-entries) counts as a grant of its own.
+
+- Granting `app/*` requires holding the capability over `app/*`, over a subtree entry above it, or over every environment.
+- Grants on every current child of `app` do not cover `app/*`. The entry also grants the children created later.
+- A held `app/*` covers a grant on any environment below `app`, archived ones included. That goes for an id and for a subtree entry.
+- Policy updates, role edits, and group assignments follow the same coverage. An update checks a subtree entry it adds. Removing one adds nothing.
+
+A [path entry](#path-entries) counts as a grant of its own too.
+
+- Granting `tls/certs/web/*` or `tls/certs/web` requires holding the capability on the filesystem `tls`, on the same entry, or on a folder entry above it, such as `tls/certs/*`.
+- Explicit entries on every current child of a folder do not cover the folder's entry. The folder entry also grants the nodes created later.
+- A held folder entry covers a grant on any node below its folder, archived ones included. That goes for a node entry and for a folder entry.
+- Policy updates, role edits, and group assignments follow the same coverage.
 
 #### Attach
 
@@ -581,13 +571,6 @@ A restore gives a name back. A group could have taken that name while the resour
 - A single restore refused this way answers `403`. A batch restore skips those ids, like the ids without the restore capability.
 - A restore also shows an environment to the holders of the [subtree entries](#subtree-entries) above it again. That requires nothing more. The entries cover archived environments too.
 
-#### Devices and workload users
-
-- A device holds the `secret:` and `file:` capabilities alone, with the lists they imply. It sees the environments and filesystems of what it reads, but never their secret mappings.
-- A device never holds a control-plane capability. A policy granting one to a device's groups reaches the users in them alone.
-- A device never holds `encryption_key:wrap`, from a policy or from implied access. `WrapKey` and `UnwrapKey` serve another Cicada Core. That Core connects as a user, with an API key, a signing key, or a workload identity.
-- Workload users hold capabilities through their rule's groups, like any user. They are never admins, so they never hold an admin-only power.
-
 ### The base policy
 
 A new install gets a policy named `base` when Core first starts, with no policy and no user yet. It grants everyone the `base` role.
@@ -608,7 +591,7 @@ A new install gets a policy named `base` when Core first starts, with no policy 
 
 ### What policies do not cover
 
-Policies grant every capability, the control plane included. A few tiers sit outside them or refine them.
+Policies grant every capability. A few tiers sit outside them or refine them.
 
 | Tier                                                        | Who                                                                                                | Sees                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

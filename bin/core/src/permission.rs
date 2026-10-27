@@ -2863,8 +2863,8 @@ mod tests {
   }
 
   /// A user lists the secret mappings where it reads secrets, and
-  /// holds the control plane its policies grant. A device holds
-  /// neither: the data plane alone.
+  /// holds the other capabilities its policies grant. A device holds
+  /// neither: the secret and file capabilities alone.
   #[test]
   fn users_list_more() {
     let policies = vec![
@@ -2912,7 +2912,7 @@ mod tests {
     ] {
       assert!(!device.holds(capability), "{capability}");
     }
-    // Only the containers its data plane lists.
+    // Only the containers its secret and file capabilities list.
     assert_eq!(
       device.ids(Capability::EnvironmentList),
       ids(&["e1", "e2"])
@@ -3093,8 +3093,8 @@ mod tests {
   }
 
   /// A device holds the secret and file capabilities alone, however
-  /// a policy grants the rest: WrapKey / UnwrapKey and the control
-  /// plane serve users.
+  /// a policy grants the rest: WrapKey / UnwrapKey and everything
+  /// else serve users.
   #[test]
   fn devices_hold_secrets_and_files() {
     let access = device_access(vec![scoped(

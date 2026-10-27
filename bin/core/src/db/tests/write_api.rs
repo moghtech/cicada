@@ -1138,9 +1138,9 @@ pub(super) async fn batch_gate_queries_suite() {
     BatchRestoreFilesystems { ids: ids.clone() }.resolve(&user),
   )
   .await;
-  // A filesystem's archive is the control plane's
-  // (`filesystem:restore`, `filesystem:delete`), which no policy
-  // grants: 403 after the one grants lookup.
+  // A filesystem's archive takes `filesystem:restore` /
+  // `filesystem:delete`, which no policy grants: 403 after the one
+  // grants lookup.
   assert_eq!(
     deleted.unwrap_err().status,
     mogh_error::StatusCode::FORBIDDEN
