@@ -1,5 +1,3 @@
-use std::str::FromStr as _;
-
 use serde::{Deserialize, Serialize};
 use strum::{
   Display, EnumIter, EnumMessage, EnumString, IntoStaticStr,
@@ -17,10 +15,10 @@ use typeshare::typeshare;
 /// Each capability applies to the policy scope of its
 /// [Capability::scope_kind]. `list` shows an entity's name and
 /// status. `read` shows more: the full record, or the values of
-/// secrets and files. Holding any capability on an entity implies
-/// its `list`, and its container's ([Capability::implied_lists]).
-/// Otherwise capabilities are independent: an update does not imply
-/// a read.
+/// secrets and files. Capabilities are independent: a capability
+/// grants the requests it names, an update implies no read and no
+/// capability implies a list. A policy names each one it grants, or
+/// grants a role bundling them ([super::role::BUILTIN_ROLES]).
 ///
 /// The admin-only powers are no capability: no policy or role grants
 /// them. Each variant's doc comment is its catalog description
@@ -672,55 +670,19 @@ impl Capability {
     }
   }
 
-  /// The `list` capabilities holding this one implies, on the same
-  /// scope: any capability on an entity makes it visible, and so
-  /// does any capability on what a container holds (a secret's
-  /// capabilities show its environment, a checkpoint's its
-  /// environment or filesystem). Reading an environment's secrets
-  /// shows its secret mappings too: its values resolve through
-  /// them. A global capability targets no entity, so it shows none.
-  pub fn implied_lists(self) -> Vec<Capability> {
-    if self.scope_kind() == ScopeKind::Global {
-      return Vec::new();
-    }
-    if self == Capability::SecretRead {
-      return vec![
-        Capability::SecretList,
-        Capability::EnvironmentList,
-        Capability::MappingList,
-      ];
-    }
-    let own = Capability::from_str(&format!("{}:list", self.area()))
-      .ok()
-      .filter(|list| *list != self);
-    let containers: &[Capability] = match self.scope_kind() {
-      ScopeKind::Environment => &[Capability::EnvironmentList],
-      ScopeKind::Filesystem => &[Capability::FilesystemList],
-      ScopeKind::Container => {
-        &[Capability::EnvironmentList, Capability::FilesystemList]
-      }
-      _ => &[],
-    };
-    let mut lists = own.into_iter().collect::<Vec<_>>();
-    for container in containers {
-      if *container != self && !lists.contains(container) {
-        lists.push(*container);
-      }
-    }
-    lists
-  }
-
-  /// Whether a grant gives the capability to a device: the secrets
-  /// and the files alone. WrapKey / UnwrapKey serve another Core,
-  /// which calls them as a user.
+  /// Whether a grant gives the capability to a device: the secrets,
+  /// the files, and `filesystem:list`, which a device resolves the
+  /// filesystems it mounts through. WrapKey / UnwrapKey serve
+  /// another Core, which calls them as a user.
   pub fn applies_to_devices(self) -> bool {
     matches!(self.area(), "secret" | "file")
+      || self == Capability::FilesystemList
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use std::collections::HashSet;
+  use std::{collections::HashSet, str::FromStr as _};
 
   use strum::IntoEnumIterator as _;
 
@@ -829,7 +791,8 @@ mod tests {
     }
   }
 
-  /// A device may hold the secret and file capabilities alone.
+  /// A device may hold the secret and file capabilities, and
+  /// `filesystem:list`.
   #[test]
   fn devices_hold_secrets_and_files() {
     let held = Capability::iter()
@@ -857,43 +820,8 @@ mod tests {
         "file:delete",
         "file:restore",
         "file:purge",
+        "filesystem:list",
       ]
     );
-  }
-  /// Any capability on an entity implies its `list` and its
-  /// container's, and nothing else.
-  #[test]
-  fn implied_lists() {
-    use Capability::*;
-    for (capability, lists) in [
-      (SecretUpdate, vec![SecretList, EnvironmentList]),
-      (SecretRead, vec![SecretList, EnvironmentList, MappingList]),
-      (EnvironmentCreate, vec![]),
-      (SecretList, vec![EnvironmentList]),
-      (EnvironmentUpdate, vec![EnvironmentList]),
-      (EnvironmentList, vec![]),
-      (MappingCreate, vec![MappingList, EnvironmentList]),
-      (FileRead, vec![FileList, FilesystemList]),
-      (FilesystemSource, vec![FilesystemList]),
-      (CheckpointUpdate, vec![EnvironmentList, FilesystemList]),
-      (EncryptionKeyWrap, vec![EncryptionKeyList]),
-      (ProviderAttach, vec![ProviderList]),
-      (UserSession, vec![UserList]),
-      (DeviceCommand, vec![DeviceList]),
-      (DeviceList, vec![]),
-      (OnboardingKeyCreate, vec![OnboardingKeyList]),
-      (SearchRead, vec![]),
-    ] {
-      assert_eq!(capability.implied_lists(), lists, "{capability}");
-    }
-    for capability in Capability::iter() {
-      for list in capability.implied_lists() {
-        assert_eq!(
-          list.verb(),
-          "list",
-          "{capability} implies {list}"
-        );
-      }
-    }
   }
 }

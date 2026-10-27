@@ -42,13 +42,12 @@ fn sources_of(
     .unwrap_or_default()
 }
 
-/// A source as (kind, policy name, role name, via, names), for
+/// A source as (kind, policy name, role name, names), for
 /// comparisons.
 type Shown = (
   AccessSourceKind,
   Option<String>,
   Option<String>,
-  Option<Capability>,
   Vec<String>,
 );
 
@@ -60,7 +59,6 @@ fn shown(sources: &[AccessSource]) -> Vec<Shown> {
         source.kind,
         source.policy_name.clone(),
         source.role_name.clone(),
-        source.via,
         source.names.clone(),
       )
     })
@@ -69,41 +67,29 @@ fn shown(sources: &[AccessSource]) -> Vec<Shown> {
   shown
 }
 
-fn role(
-  policy: &str,
-  role: &str,
-  via: Option<Capability>,
-  names: &[&str],
-) -> Shown {
+fn role(policy: &str, role: &str, names: &[&str]) -> Shown {
   (
     AccessSourceKind::Role,
     Some(String::from(policy)),
     Some(String::from(role)),
-    via,
     names.iter().map(|name| name.to_string()).collect(),
   )
 }
 
-fn own(
-  policy: &str,
-  via: Option<Capability>,
-  names: &[&str],
-) -> Shown {
+fn own(policy: &str, names: &[&str]) -> Shown {
   (
     AccessSourceKind::Policy,
     Some(String::from(policy)),
     None,
-    via,
     names.iter().map(|name| name.to_string()).collect(),
   )
 }
 
-fn implied(via: Option<Capability>, names: &[&str]) -> Shown {
+fn implied(names: &[&str]) -> Shown {
   (
     AccessSourceKind::Implied,
     None,
     None,
-    via,
     names.iter().map(|name| name.to_string()).collect(),
   )
 }
@@ -301,10 +287,9 @@ pub(super) async fn access_inspection_suite() {
   }
   assert_eq!(read.names, read_names);
   assert_eq!(read.ids.len(), read_names.len());
-  let mut expected =
-    vec![role("ai-readers", "reader", None, &["ai-env"])];
+  let mut expected = vec![role("ai-readers", "reader", &["ai-env"])];
   if implied_users {
-    expected.push(implied(None, &["ai-ops"]));
+    expected.push(implied(&["ai-ops"]));
   }
   expected.sort_by_key(|source| format!("{source:?}"));
   assert_eq!(
@@ -313,21 +298,13 @@ pub(super) async fn access_inspection_suite() {
   );
   assert_eq!(
     shown(&sources_of(&access, Capability::SecretCreate)),
-    [own("ai-readers", None, &["ai-env"])]
+    [own("ai-readers", &["ai-env"])]
   );
-  // The environment's list comes with each capability on it, once
-  // per source.
-  let mut expected = vec![
-    own("ai-readers", Some(Capability::SecretCreate), &["ai-env"]),
-    role(
-      "ai-readers",
-      "reader",
-      Some(Capability::SecretRead),
-      &["ai-env"],
-    ),
-  ];
+  // The environment's list comes from the `reader` role and from
+  // implied access, never from the policy's own `secret:create`.
+  let mut expected = vec![role("ai-readers", "reader", &["ai-env"])];
   if implied_users {
-    expected.push(implied(Some(Capability::SecretRead), &["ai-ops"]));
+    expected.push(implied(&["ai-ops"]));
   }
   expected.sort_by_key(|source| format!("{source:?}"));
   assert_eq!(
@@ -336,7 +313,7 @@ pub(super) async fn access_inspection_suite() {
   );
   assert_eq!(
     shown(&sources_of(&access, Capability::EncryptionKeyWrap)),
-    [own("ai-readers", None, &["ai-key"])]
+    [own("ai-readers", &["ai-key"])]
   );
   // Every user's policy (the base policy) gives its role
   // everywhere.
@@ -553,13 +530,10 @@ pub(super) async fn access_inspection_suite() {
   assert!(answer.allowed && answer.denial.is_none());
   assert_eq!(
     shown(&answer.matched),
-    [role("ai-readers", "reader", None, &["ai-env"])]
+    [role("ai-readers", "reader", &["ai-env"])]
   );
   if implied_users {
-    assert_eq!(
-      shown(&answer.elsewhere),
-      [implied(None, &["ai-ops"])]
-    );
+    assert_eq!(shown(&answer.elsewhere), [implied(&["ai-ops"])]);
     // Through implied access.
     let answer = explain(
       &auditor,
@@ -570,7 +544,7 @@ pub(super) async fn access_inspection_suite() {
     .await
     .unwrap();
     assert!(answer.allowed);
-    assert_eq!(shown(&answer.matched), [implied(None, &["ai-ops"])]);
+    assert_eq!(shown(&answer.matched), [implied(&["ai-ops"])]);
   }
   // Held elsewhere only.
   let answer = explain(
@@ -609,7 +583,7 @@ pub(super) async fn access_inspection_suite() {
   assert_eq!(answer.outside_groups, ["ai-ops"]);
   assert_eq!(
     shown(&answer.matched),
-    [role("ai-user-managers", "user-manager", None, &["ai-devs"])]
+    [role("ai-user-managers", "user-manager", &["ai-devs"])]
   );
   let answer = explain(
     &auditor,
@@ -643,7 +617,7 @@ pub(super) async fn access_inspection_suite() {
   assert!(answer.allowed && answer.admin);
 
   // A device: nothing beyond the secrets and files, nor WrapKey,
-  // but the lists of what it reads.
+  // nor an environment's list.
   let device_principal =
     || AccessPrincipal::Device(device.id.0.clone());
   for (capability, target) in [
@@ -652,6 +626,7 @@ pub(super) async fn access_inspection_suite() {
       Capability::EncryptionKeyWrap,
       Some(AccessTarget::EncryptionKey(key.id.0.clone())),
     ),
+    (Capability::EnvironmentList, on("ai-env")),
   ] {
     let answer =
       explain(&auditor, device_principal(), capability, target)
@@ -664,15 +639,6 @@ pub(super) async fn access_inspection_suite() {
       "{capability}"
     );
   }
-  let answer = explain(
-    &auditor,
-    device_principal(),
-    Capability::EnvironmentList,
-    on("ai-env"),
-  )
-  .await
-  .unwrap();
-  assert!(answer.allowed, "{answer:?}");
 
   // A disabled user: the grants give it, Core refuses it.
   let answer = explain(

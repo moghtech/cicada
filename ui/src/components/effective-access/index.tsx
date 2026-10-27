@@ -569,8 +569,7 @@ function SourceLine({
  * Where one grant comes from: the policy naming the capability
  * itself, a role a policy grants, or implied group access. The role
  * links to its page for a viewer holding role:read (the role pages
- * take it). A list given with another capability names that one
- * ("via secret:read").
+ * take it).
  */
 function SourceLabel({
   source,
@@ -623,21 +622,6 @@ function SourceLabel({
           ) : (
             <Text fz="sm">{role}</Text>
           )}
-        </>
-      )}
-      {source.via && (
-        <>
-          <Text c="dimmed" fz="sm">
-            via
-          </Text>
-          <Badge
-            variant="light"
-            color={capabilityColor(source.via)}
-            size="sm"
-            tt="none"
-          >
-            {source.via}
-          </Badge>
         </>
       )}
     </Group>

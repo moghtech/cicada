@@ -88,7 +88,15 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     name: "reader",
     description: "Read secret values and file contents.",
     includes: &[],
-    capabilities: &[SecretRead, FileRead],
+    capabilities: &[
+      SecretList,
+      SecretRead,
+      FileList,
+      FileRead,
+      EnvironmentList,
+      MappingList,
+      FilesystemList,
+    ],
   },
   BuiltinRole {
     name: "editor",
@@ -120,6 +128,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
       include purging.",
     includes: &[],
     capabilities: &[
+      EnvironmentList,
       EnvironmentCreate,
       EnvironmentUpdate,
       EnvironmentRename,
@@ -127,11 +136,14 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
       EnvironmentAttach,
       EnvironmentDelete,
       EnvironmentRestore,
+      MappingList,
       MappingCreate,
       MappingUpdate,
       MappingMove,
       MappingDelete,
+      EncryptionKeyList,
       EncryptionKeyAttach,
+      ProviderList,
       ProviderAttach,
     ],
   },
@@ -140,13 +152,16 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     description: "Manage filesystems. Does not include purging.",
     includes: &[],
     capabilities: &[
+      FilesystemList,
       FilesystemCreate,
       FilesystemUpdate,
       FilesystemRename,
       FilesystemSource,
       FilesystemDelete,
       FilesystemRestore,
+      EncryptionKeyList,
       EncryptionKeyAttach,
+      ProviderList,
       ProviderAttach,
     ],
   },
@@ -158,6 +173,8 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     capabilities: &[
       SecretList,
       FileList,
+      EnvironmentList,
+      FilesystemList,
       CheckpointUpdate,
       CheckpointDelete,
     ],
@@ -180,6 +197,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
       key custody, or use through WrapKey / UnwrapKey.",
     includes: &[],
     capabilities: &[
+      EncryptionKeyList,
       EncryptionKeyRead,
       EncryptionKeyCreate,
       EncryptionKeyUpdate,
@@ -197,6 +215,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     description: "Manage providers. Does not include purging.",
     includes: &[],
     capabilities: &[
+      ProviderList,
       ProviderRead,
       ProviderCreate,
       ProviderUpdate,
@@ -211,12 +230,14 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     description: "Manage devices and onboarding keys.",
     includes: &[],
     capabilities: &[
+      DeviceList,
       DeviceRead,
       DeviceCreate,
       DeviceUpdate,
       DeviceCredential,
       DeviceCommand,
       DeviceDelete,
+      OnboardingKeyList,
       OnboardingKeyRead,
       OnboardingKeyCreate,
       OnboardingKeyUpdate,
@@ -228,6 +249,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     description: "Manage users. Does not include admins.",
     includes: &[],
     capabilities: &[
+      UserList,
       UserRead,
       UserCreate,
       UserUpdate,
@@ -249,10 +271,15 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
       MappingList,
       EnvironmentList,
       FilesystemList,
+      EncryptionKeyList,
       EncryptionKeyRead,
+      ProviderList,
       ProviderRead,
+      DeviceList,
       DeviceRead,
+      OnboardingKeyList,
       OnboardingKeyRead,
+      UserList,
       UserRead,
       PolicyRead,
       RoleRead,
@@ -436,7 +463,15 @@ mod tests {
   fn flattening() {
     assert_eq!(
       role("reader").flattened(),
-      [Capability::SecretRead, Capability::FileRead]
+      [
+        Capability::SecretList,
+        Capability::SecretRead,
+        Capability::FileList,
+        Capability::FileRead,
+        Capability::EnvironmentList,
+        Capability::MappingList,
+        Capability::FilesystemList,
+      ]
     );
     let writer = role("writer").flattened();
     for capability in role("editor").flattened() {
@@ -466,8 +501,8 @@ mod tests {
   }
 
   /// Each `<area>-manager` role holds every capability of its
-  /// areas, apart from the purges, key custody, WrapKey use, and
-  /// the lists its other capabilities imply.
+  /// areas, its lists included, apart from the purges, key custody,
+  /// and WrapKey use.
   #[test]
   fn area_managers_cover_their_areas() {
     for (name, areas) in [
@@ -480,16 +515,10 @@ mod tests {
       ("user-manager", &["user"]),
     ] {
       let held = role(name).flattened();
-      let implied = held
-        .iter()
-        .flat_map(|capability| capability.implied_lists())
-        .collect::<HashSet<_>>();
       for capability in
         Capability::iter().filter(|c| areas.contains(&c.area()))
       {
-        if ["purge", "custody", "wrap"].contains(&capability.verb())
-          || implied.contains(&capability)
-        {
+        if ["purge", "custody", "wrap"].contains(&capability.verb()) {
           continue;
         }
         assert!(
@@ -500,18 +529,12 @@ mod tests {
     }
   }
 
-  /// `manager` holds every capability, purge included, counting
-  /// the lists its capabilities imply.
+  /// `manager` holds every capability, purge included.
   #[test]
   fn manager_holds_everything() {
     let manager = role("manager").flattened();
-    let held = manager
-      .iter()
-      .flat_map(|capability| capability.implied_lists())
-      .chain(manager.iter().copied())
-      .collect::<HashSet<_>>();
     for capability in Capability::iter() {
-      assert!(held.contains(&capability), "{capability}");
+      assert!(manager.contains(&capability), "{capability}");
     }
   }
 

@@ -68,7 +68,11 @@ pub(super) async fn subtree_scopes_suite() {
           groups.iter().map(|group| group.to_string()).collect(),
         ),
         roles: None,
-        capabilities: Some(vec![Capability::SecretRead]),
+        capabilities: Some(vec![
+          Capability::SecretList,
+          Capability::SecretRead,
+          Capability::EnvironmentList,
+        ]),
         environments: Some(environments),
         filesystems: None,
         encryption_keys: None,
@@ -119,7 +123,11 @@ pub(super) async fn subtree_scopes_suite() {
   }
   let fs = filesystem("sub-fs").await;
   let err = CreatePolicy {
-    capabilities: Some(vec![Capability::FileRead]),
+    capabilities: Some(vec![
+      Capability::FileList,
+      Capability::FileRead,
+      Capability::FilesystemList,
+    ]),
     environments: None,
     filesystems: Some(vec![format!("{}{SUBTREE_SUFFIX}", fs.id.0)]),
     ..policy("sub-refused", &["sub-refused"], Vec::new())
@@ -333,7 +341,9 @@ pub(super) async fn subtree_scopes_suite() {
     groups: Some(vec![String::from("sub-lead")]),
     roles: None,
     capabilities: Some(vec![
+      Capability::SecretList,
       Capability::SecretRead,
+      Capability::EnvironmentList,
       Capability::PolicyCreate,
       Capability::UserUpdate,
     ]),

@@ -1,5 +1,5 @@
-import { holds, holdsArea, type MyAccess, useMyAccess } from "@/lib/access";
-import type { AreaName, CapabilityName } from "@/lib/capabilities";
+import { holds, type MyAccess, useMyAccess } from "@/lib/access";
+import type { CapabilityName } from "@/lib/capabilities";
 import { ICONS } from "@/lib/icons";
 import { Button, ButtonProps, Divider, ScrollArea, Stack } from "@mantine/core";
 import { Fragment, ReactNode } from "react";
@@ -35,18 +35,16 @@ const PAGES: SidebarPage[][] = [
   [{ label: "Providers", to: "/providers", icon: ICONS.Provider }],
 ];
 
-/** What a page takes: the capability its listing needs, any
- * capability of an area (`{ area }`: the device and onboarding key
- * listings, which any of theirs opens), or an admin (the admin-only
- * pages: login providers, trusted issuers, the supporter key). */
-export type PageRequirement = CapabilityName | { area: AreaName } | "admin";
+/** What a page takes: the capability its listing needs, or an admin
+ * (the admin-only pages: login providers, trusted issuers, the
+ * supporter key). */
+export type PageRequirement = CapabilityName | "admin";
 
 /** Whether the client may open a page requiring `requires`. The
  * router 404s the others, and the sidebar and the search leave them
  * out. */
 export function mayOpen(access: MyAccess, requires: PageRequirement) {
   if (requires === "admin") return access.admin;
-  if (typeof requires === "object") return holdsArea(access, requires.area);
   return holds(access, requires);
 }
 
@@ -65,13 +63,13 @@ const ACCESS_PAGES: (SidebarPage & { requires: PageRequirement })[] = [
     label: "Devices",
     to: "/devices",
     icon: ICONS.Device,
-    requires: { area: "device" },
+    requires: "device:list",
   },
   {
     label: "Onboard",
     to: "/onboarding-keys",
     icon: ICONS.OnboardingKey,
-    requires: { area: "onboarding_key" },
+    requires: "onboarding_key:list",
   },
   {
     label: "Policies",

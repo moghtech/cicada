@@ -193,11 +193,11 @@ async fn environment_issues(
 async fn onboarding_key_issues(
   access: &Access,
 ) -> mogh_error::Result<Vec<HealthIssue>> {
-  if !access.holds_area("onboarding_key") {
+  if !access.holds(Capability::OnboardingKeyList) {
     return Ok(Vec::new());
   }
   let groups = access
-    .area_groups("onboarding_key")
+    .ids(Capability::OnboardingKeyList)
     .map(|groups| groups.into_iter().collect());
   Ok(
     query::dashboard::expiring_onboarding_keys(

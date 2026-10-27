@@ -8,7 +8,6 @@ import {
   effectiveCapabilities,
   grantedCapabilities,
   has,
-  impliedLists,
   isScopeAll,
   pathEntry,
   pathEntryHint,
@@ -33,7 +32,11 @@ const {
   SecretRead,
   SecretCreate,
   SecretUpdate,
+  FileList,
   FileRead,
+  EnvironmentList,
+  MappingList,
+  FilesystemList,
   CheckpointUpdate,
   EncryptionKeyWrap,
   EncryptionKeyCreate,
@@ -42,7 +45,6 @@ const {
   ProviderConnect,
   UserUpdate,
   LogRead,
-  DeviceList,
 } = Types.Capability;
 
 const NO_SCOPES = {
@@ -70,8 +72,13 @@ describe("has", () => {
     expect(has(record, "file:create")).toBe(false);
   });
 
-  it("implies an area's list from any of its capabilities", () => {
-    expect(has({ capabilities: [SecretUpdate] }, "secret:list")).toBe(true);
+  /** A list is a capability like the others: the record names it, or
+   * it is not held. */
+  it("implies no list from another capability of the area", () => {
+    expect(has({ capabilities: [SecretUpdate] }, "secret:list")).toBe(false);
+    expect(
+      has({ capabilities: [SecretList, SecretUpdate] }, "secret:list"),
+    ).toBe(true);
     expect(has({ capabilities: [FileRead] }, "secret:list")).toBe(false);
   });
 
@@ -90,7 +97,16 @@ describe("policy grants", () => {
         ROLES,
         CAPABILITIES,
       ),
-    ).toEqual([SecretList, SecretRead, FileRead, EncryptionKeyWrap]);
+    ).toEqual([
+      SecretList,
+      SecretRead,
+      FileList,
+      FileRead,
+      EnvironmentList,
+      MappingList,
+      FilesystemList,
+      EncryptionKeyWrap,
+    ]);
   });
 
   /** A policy grants a built-in role by its name, a custom one by its
@@ -334,39 +350,6 @@ describe("accessLevel", () => {
   });
 });
 
-describe("impliedLists", () => {
-  const {
-    EnvironmentList,
-    EnvironmentUpdate,
-    FilesystemList,
-    MappingList,
-    FileList,
-    CheckpointDelete,
-    EncryptionKeyList,
-    UserList,
-    UserSession,
-    DeviceCommand,
-  } = Types.Capability;
-
-  /** As `Capability::implied_lists` (client/rs entities/capability.rs). */
-  it.each([
-    [SecretUpdate, [SecretList, EnvironmentList]],
-    [SecretRead, [SecretList, EnvironmentList, MappingList]],
-    [SecretList, [EnvironmentList]],
-    [EnvironmentUpdate, [EnvironmentList]],
-    [EnvironmentList, []],
-    [EnvironmentCreate, []],
-    [FileRead, [FileList, FilesystemList]],
-    [CheckpointDelete, [EnvironmentList, FilesystemList]],
-    [EncryptionKeyWrap, [EncryptionKeyList]],
-    [UserSession, [UserList]],
-    [DeviceCommand, [DeviceList]],
-    [LogRead, []],
-  ])("%s: %j", (capability, lists) => {
-    expect(impliedLists(capability, CAPABILITIES)).toEqual(lists);
-  });
-});
-
 describe("policySubset", () => {
   const { SecretDelete, CheckpointUpdate: Checkpoint } = Types.Capability;
 
@@ -461,16 +444,42 @@ describe("policySubset", () => {
       ]);
     });
 
-    /** Core closes the client's access over the lists its
-     * capabilities imply. */
-    it("counts the lists a held capability implies as held", () => {
+    /** A list is a capability like the others: a read held implies
+     * none, so a role's lists take the lists held. */
+    it("lacks a list the client holds no more than its read", () => {
       const subset = policySubset(
         member(grant(SecretRead, ["env-prod"])),
         draft([SecretList], { environments: ["env-prod"] }),
         undefined,
         CAPABILITIES,
       );
-      expect(subset.lacks).toEqual([]);
+      expect(subset.lacks).toEqual([
+        {
+          capability: SecretList,
+          field: "environments",
+          lacking: ["env-prod"],
+        },
+      ]);
+      expect(subset.lacksOn(SecretList)).toBe("environments");
+      // The reader role's lists, granted by a client holding its
+      // reads alone.
+      const reader = ROLES.find((role) => role.name === "reader")!;
+      const roleSubset = policySubset(
+        member(grant(SecretRead, "all"), grant(FileRead, "all")),
+        draft(reader.capabilities, {
+          environments: ["*"],
+          filesystems: ["*"],
+        }),
+        undefined,
+        CAPABILITIES,
+      );
+      expect(roleSubset.lacks).toEqual([
+        { capability: SecretList, field: "environments", lacking: "all" },
+        { capability: FileList, field: "filesystems", lacking: "all" },
+        { capability: EnvironmentList, field: "environments", lacking: "all" },
+        { capability: MappingList, field: "environments", lacking: "all" },
+        { capability: FilesystemList, field: "filesystems", lacking: "all" },
+      ]);
     });
 
     it("refuses adding a capability lacked on a picked scope", () => {
@@ -602,15 +611,29 @@ describe("policySubset", () => {
       expect(subset.lacks).toHaveLength(1);
     });
 
-    /** The saved policy granted the list with its read. */
-    it("counts the lists the saved policy implied as granted", () => {
+    /** The saved policy granted its read alone: its list is new,
+     * however the read is held. */
+    it("counts a list the saved policy's read did not grant", () => {
       const subset = policySubset(
-        member(),
+        member(grant(SecretRead, "all")),
         draft([SecretList], { environments: ["env-team"] }),
         saved(before),
         CAPABILITIES,
       );
-      expect(subset.lacks).toEqual([]);
+      expect(subset.lacks).toEqual([
+        {
+          capability: SecretList,
+          field: "environments",
+          lacking: ["env-team"],
+        },
+      ]);
+      // Granted with the read, it stays.
+      const listed = draft([SecretList, SecretRead], {
+        environments: ["env-team"],
+      });
+      expect(
+        policySubset(member(), listed, saved(listed), CAPABILITIES).lacks,
+      ).toEqual([]);
     });
 
     it("lets a policy of every environment narrow freely", () => {
@@ -735,17 +758,27 @@ describe("policySubset", () => {
       expect(subset.lacks).toEqual([]);
     });
 
-    /** Core closes the client's access over the lists, subtrees
-     * included. */
-    it("counts the lists a held subtree's capability implies", () => {
-      const subset = policySubset(
-        member(BELOW_APP),
-        draft([SecretList], { environments: ["env_prod/*"] }),
-        undefined,
-        CAPABILITIES,
-        TREE,
-      );
-      expect(subset.lacks).toEqual([]);
+    /** A subtree held for the read holds nothing for the list: the
+     * list takes a subtree of its own. */
+    it("takes the list itself on a subtree, not its read", () => {
+      const listLacks = (client: ClientGrants) =>
+        policySubset(
+          client,
+          draft([SecretList], { environments: ["env_prod/*"] }),
+          undefined,
+          CAPABILITIES,
+          TREE,
+        ).lacks;
+      expect(listLacks(member(BELOW_APP))).toEqual([
+        {
+          capability: SecretList,
+          field: "environments",
+          lacking: ["env_prod/*"],
+        },
+      ]);
+      expect(
+        listLacks(member(BELOW_APP, { ...BELOW_APP, capability: SecretList })),
+      ).toEqual([]);
     });
 
     /** A subtree held on app lists every environment below it, so

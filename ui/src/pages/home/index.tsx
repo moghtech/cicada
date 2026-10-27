@@ -1,7 +1,7 @@
 import ActivityChart from "@/components/activity-chart";
 import { LogsTable } from "@/components/logs-table";
 import { useRead, useSetTitle } from "@/lib/hooks";
-import { holds, holdsArea, type MyAccess, useMyAccess } from "@/lib/access";
+import { holds, type MyAccess, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
 import { ACTOR_ICONS, ACTOR_LABELS, actorLink } from "@/lib/log";
 import {
@@ -145,8 +145,7 @@ function ResourceTiles({
         </>
       ),
     },
-    // Any device capability lists the devices.
-    holdsArea(myAccess, "device") && {
+    holds(myAccess, "device:list") && {
       title: "Devices",
       icon: ICONS.Device,
       path: "/devices",
@@ -176,8 +175,7 @@ function ResourceTiles({
       details: (
         <>
           <Detail value={access?.enabled_policies} label="enabled" />
-          {/* Counted where an onboarding key capability lists them. */}
-          {holdsArea(myAccess, "onboarding_key") && (
+          {holds(myAccess, "onboarding_key:list") && (
             <Detail value={access?.onboarding_keys} label="onboarding keys" />
           )}
         </>

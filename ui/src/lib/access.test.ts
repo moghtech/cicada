@@ -14,8 +14,6 @@ import {
   groupsRequired,
   holds,
   holdsAll,
-  holdsArea,
-  holdsAreaAll,
   managedGroups,
   manages,
   mayName,
@@ -220,24 +218,6 @@ describe("a member", () => {
     expect(groupsRequired(ADMIN, "device:update")).toBeNull();
   });
 
-  /** The device and onboarding key reads take any capability of
-   * their area: acting on a principal needs seeing it. */
-  it("holds an area through any of its capabilities", () => {
-    const access = member(
-      grant("device:credential", ["ops"]),
-      grant("onboarding_key:create", "all"),
-    );
-    expect(holdsArea(access, "device")).toBe(true);
-    expect(holdsAreaAll(access, "device")).toBe(false);
-    expect(holdsArea(access, "onboarding_key")).toBe(true);
-    expect(holdsAreaAll(access, "onboarding_key")).toBe(true);
-    expect(holdsArea(access, "user")).toBe(false);
-    expect(holdsAreaAll(access, "user")).toBe(false);
-    // An admin holds every area on everything.
-    expect(holdsArea(ADMIN, "user")).toBe(true);
-    expect(holdsAreaAll(ADMIN, "device")).toBe(true);
-  });
-
   it("reaches every policy with the capability on every group", () => {
     const access = member(grant("policy:delete", "all"));
     expect(reachesPolicy(access, "policy:delete", { groups: ["ops"] })).toBe(
@@ -310,20 +290,35 @@ describe("nodes by path", () => {
     expect(allowsNode(access, "file:read", "fs-1", "certs")).toBe(false);
   });
 
-  /** Core lists the way down to what a path entry covers. */
-  it("lists the way down to an entry", () => {
-    for (const access of [member(BELOW_CERTS), member(CA)]) {
+  /** Core lists the way down to what a path entry of `file:list`
+   * covers. The list is a capability like the others: a read's entry
+   * lists nothing. */
+  it("lists the way down to an entry of file:list", () => {
+    const listBelowCerts = grant("file:list", [], [], [], ["fs-1/certs/*"]);
+    const listCa = grant("file:list", [], [], [], ["fs-1/certs/ca.pem"]);
+    for (const access of [
+      member(BELOW_CERTS, listBelowCerts),
+      member(CA, listCa),
+    ]) {
       expect(allowsNode(access, "file:list", "fs-1", "")).toBe(true);
       expect(allowsNode(access, "file:list", "fs-1", "certs")).toBe(true);
       expect(allowsNode(access, "file:list", "fs-1", "other")).toBe(false);
     }
     expect(
-      allowsNode(member(BELOW_CERTS), "file:list", "fs-1", "certs/ca.pem"),
+      allowsNode(member(listBelowCerts), "file:list", "fs-1", "certs/ca.pem"),
     ).toBe(true);
-    expect(allowsNode(member(CA), "file:list", "fs-1", "certs/key.pem")).toBe(
+    expect(
+      allowsNode(member(listCa), "file:list", "fs-1", "certs/key.pem"),
+    ).toBe(false);
+    // The read's entry alone lists nothing, not even the way down.
+    for (const access of [member(BELOW_CERTS), member(CA)]) {
+      expect(allowsNode(access, "file:list", "fs-1", "")).toBe(false);
+      expect(allowsNode(access, "file:list", "fs-1", "certs")).toBe(false);
+    }
+    // Nor does a grant on another filesystem, or of another kind.
+    expect(allowsNode(member(listBelowCerts), "file:list", "fs-2", "")).toBe(
       false,
     );
-    // Nothing of the area: nothing to list.
     expect(
       allowsNode(
         member(grant("secret:read", ["env-1"])),

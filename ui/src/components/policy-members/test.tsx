@@ -228,21 +228,18 @@ describe("PolicyMembersSection", () => {
     ).toBeInTheDocument();
     expect(
       membersOf("Devices").getByText(
-        "Listing the devices takes a device capability.",
+        "Listing the devices takes device:list.",
       ),
     ).toBeInTheDocument();
     expect(reads()).not.toContain("ListUsers");
     expect(reads()).not.toContain("ListDevices");
   });
 
-  /** Any device capability lists the devices it is held over. */
-  it("lists the devices to a viewer holding any device capability", async () => {
+  /** device:list lists the devices it is held over: on some groups,
+   * those groups' devices. */
+  it("lists the devices to a viewer holding device:list on some groups", async () => {
     asMember("policy:read");
-    mocks.grants.push({
-      capability: "device:command",
-      all: false,
-      ids: ["ops"],
-    });
+    mocks.grants.push({ capability: "device:list", all: false, ids: ["ops"] });
     serve();
     await renderMembers({ groups: ["ops"], enabled: true });
     expect(
@@ -253,9 +250,26 @@ describe("PolicyMembersSection", () => {
     expect(reads()).toContain("ListDevices");
   });
 
+  /** Another device capability lists nothing: the list is held
+   * itself. */
+  it("lists no devices to a viewer holding another device capability", async () => {
+    asMember("policy:read");
+    mocks.grants.push({
+      capability: "device:command",
+      all: false,
+      ids: ["ops"],
+    });
+    serve();
+    await renderMembers({ groups: ["ops"], enabled: true });
+    expect(
+      membersOf("Devices").getByText(/^Listing the devices takes /),
+    ).toBeInTheDocument();
+    expect(reads()).not.toContain("ListDevices");
+  });
+
   it("tells a viewer without admin what the listings leave out", async () => {
     asMember("policy:read", "user:read");
-    mocks.grants.push({ capability: "device:read", all: false, ids: ["ops"] });
+    mocks.grants.push({ capability: "device:list", all: false, ids: ["ops"] });
     serve();
     await renderMembers({ groups: ["ops"], enabled: true });
     expect(

@@ -8,8 +8,6 @@ import { Types } from "cicada_client";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
 import {
-  type AreaName,
-  areaOf,
   below,
   type CapabilityHolder,
   type CapabilityName,
@@ -86,26 +84,6 @@ export function holdsAll(access: MyAccess, capability: CapabilityName) {
   return access.admin || !!grantOf(access, capability)?.all;
 }
 
-const areaGrants = (access: MyAccess, area: AreaName) =>
-  access.grants.filter((grant) => areaOf(grant.capability) === area);
-
-/**
- * Whether the client holds any capability of `area` anywhere: the
- * gate of the reads any of them opens (Core's "any device
- * capability"). The device and onboarding key listings and pages
- * take one: acting on a principal needs seeing it.
- */
-export function holdsArea(access: MyAccess, area: AreaName) {
-  return access.admin || areaGrants(access, area).length > 0;
-}
-
-/** Whether the client holds a capability of `area` on everything of
- * its kind: every principal of an identity area shows to it. Held on
- * some groups alone, the principals of those groups show. */
-export function holdsAreaAll(access: MyAccess, area: AreaName) {
-  return access.admin || areaGrants(access, area).some((grant) => grant.all);
-}
-
 /** The container kind of an environment or filesystem id, by its
  * prefix. */
 function containerKind(id: string): Types.ScopeKind | undefined {
@@ -165,11 +143,10 @@ const wholeFilesystem = (grant: Types.CapabilityGrant, filesystem: string) =>
  * entry, or a folder entry (`"<id>/<path>/*"`) on a folder above the
  * node. A folder entry never covers its folder itself.
  *
- * `file:list` is implied by every file capability (as Core grants
- * it), and a path entry's holder lists the way down to the entry:
- * `file:list` also holds on a folder above an entry of any file
- * capability, and on the folder a folder entry is anchored at (its
- * name shows, with nothing else of the folder's contents).
+ * A path entry's holder lists the way down to the entry: `file:list`
+ * also holds on a folder above one of its entries, and on the folder
+ * a folder entry is anchored at (its name shows, with nothing else
+ * of the folder's contents).
  */
 export function allowsNode(
   access: MyAccess,
@@ -179,9 +156,9 @@ export function allowsNode(
 ): boolean {
   if (access.admin) return true;
   const list = verbOf(capability) === "list";
-  const grants = list
-    ? areaGrants(access, areaOf(capability) as AreaName)
-    : access.grants.filter((grant) => grant.capability === capability);
+  const grants = access.grants.filter(
+    (grant) => grant.capability === capability,
+  );
   return grants.some((grant) => {
     if (wholeFilesystem(grant, filesystem)) return true;
     return pathEntriesOn(grant, filesystem).some((entry) =>

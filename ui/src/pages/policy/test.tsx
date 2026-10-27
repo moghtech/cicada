@@ -37,7 +37,8 @@ vi.mock("cicada_client", async (importOriginal) => {
 // The logs have their own reads and no part in these tests.
 vi.mock("@/components/logs-table", () => ({ default: () => null }));
 
-/** A reader over every environment: its file reads lack a scope. */
+/** A reader over every environment: its file capabilities lack a
+ * scope, so Core derived the role's environment ones alone. */
 const POLICY: Types.PolicyRecord = {
   id: "pol-1",
   name: "readers",
@@ -46,7 +47,12 @@ const POLICY: Types.PolicyRecord = {
   roles: ["reader"],
   role_names: ["reader"],
   capabilities: [],
-  effective_capabilities: [Types.Capability.SecretRead],
+  effective_capabilities: [
+    Types.Capability.SecretList,
+    Types.Capability.SecretRead,
+    Types.Capability.EnvironmentList,
+    Types.Capability.MappingList,
+  ],
   environments: ["*"],
   environment_names: ["*"],
   filesystems: [],
@@ -129,6 +135,22 @@ const serveScoped = (policy: Types.PolicyRecord) =>
 
 /** The providers the scope picker lists. */
 const PROVIDERS = [{ id: "prov-vault", name: "vault", kind: "Vault" }];
+
+/** The reader role, as the catalog serves it: the policies here
+ * grant it. */
+const READER = ROLES.find((role) => role.name === "reader")!;
+
+/** A grant of `capability` on everything of its kind, as
+ * `GetMyAccess` lists it. */
+const onAll = (capability: string) => ({ capability, all: true, ids: [] });
+
+/** The reader role's lists, held on every environment and every
+ * filesystem: a lead granting the role holds them, as a policy grants
+ * exactly what its roles name. Its reads are held where each test
+ * says. */
+const READER_LISTS = READER.capabilities
+  .filter((capability) => capability.endsWith(":list"))
+  .map(onAll);
 
 beforeAll(installDomShims);
 afterEach(() => {
@@ -530,12 +552,8 @@ describe("PolicyPage reach", () => {
   it("edits a policy within the managed groups, among them alone", async () => {
     lead(["payments", "ops"]);
     // A new group gets the whole policy: the lead holds what it
-    // grants.
-    mocks.access.grants.push({
-      capability: "secret:read",
-      all: true,
-      ids: [],
-    });
+    // grants, the reader role's lists included.
+    mocks.access.grants.push(...READER.capabilities.map(onAll));
     serve();
     await renderPage();
     await accessIn();
@@ -659,7 +677,12 @@ describe("PolicyPage subset rule", () => {
   const option = (name: string) => screen.getByRole("option", { name });
 
   it("offers the environments the lead may grant the policy's reads on", async () => {
-    lead(["ops"], { capability: "secret:read", all: false, ids: ["env_prod"] });
+    // The lists everywhere, the read on app/prod alone.
+    lead(["ops"], ...READER_LISTS, {
+      capability: "secret:read",
+      all: false,
+      ids: ["env_prod"],
+    });
     serveScoped({
       ...POLICY,
       environments: ["env_prod"],
@@ -738,8 +761,11 @@ describe("PolicyPage subset rule", () => {
   });
 
   it("refuses a capability the lead lacks on a picked environment", async () => {
+    // The editor role's capabilities, the secret ones on app/prod
+    // alone.
     lead(
       ["ops"],
+      ...READER_LISTS,
       { capability: "secret:read", all: false, ids: ["env_prod"] },
       { capability: "secret:update", all: false, ids: ["env_prod"] },
       { capability: "file:read", all: true, ids: [] },
@@ -774,7 +800,7 @@ describe("PolicyPage subset rule", () => {
   /** An update counts what it adds: a saved subtree entry stays, and
    * goes, whatever the lead holds. */
   it("keeps a saved subtree entry the lead lacks, offering no new one", async () => {
-    lead(["ops"], {
+    lead(["ops"], ...READER_LISTS, {
       capability: "secret:read",
       all: false,
       ids: ["env_prod", "env_dev"],
@@ -890,13 +916,11 @@ const environmentPills = () => [
 ];
 
 /** A policy of the reader role over certs of configs (everything
- * below it) and the file app.env. */
+ * below it) and the file app.env: every capability of the role
+ * reaches something. */
 const CERT_READERS: Types.PolicyRecord = {
   ...POLICY,
-  effective_capabilities: [
-    Types.Capability.SecretRead,
-    Types.Capability.FileRead,
-  ],
+  effective_capabilities: READER.capabilities,
   filesystems: ["fs-configs/certs/*", "fs-configs/app.env"],
   filesystem_names: ["configs/certs/*", "configs/app.env"],
 };
@@ -970,7 +994,10 @@ describe("PolicyPage path entries", () => {
         { capability: "policy:read", all: true, ids: [] },
         { capability: "policy:update", all: false, ids: ["ops"] },
         { capability: "role:read", all: true, ids: [] },
-        { capability: "secret:read", all: true, ids: [] },
+        // The reader role's capabilities: its lists everywhere, its
+        // file read below certs of configs alone.
+        ...READER_LISTS,
+        onAll("secret:read"),
         {
           capability: "file:read",
           all: false,
@@ -1358,10 +1385,12 @@ describe("PolicyPage draft scopes", () => {
     fireEvent.click(checkbox("secret:list"));
     await done();
     fireEvent.click(allSwitch("All environments")!);
-    // The file capability lacks its scope: it reaches nothing.
+    // The file capabilities lack their scope: they reach nothing.
     expect(preview().getByText("secret:list")).toBeInTheDocument();
     expect(preview().getByText("secret:read")).toBeInTheDocument();
+    expect(preview().getByText("environment:list")).toBeInTheDocument();
     expect(preview().queryByText("file:read")).not.toBeInTheDocument();
+    expect(preview().queryByText("filesystem:list")).not.toBeInTheDocument();
     fireEvent.click(allSwitch("All filesystems")!);
     expect(preview().getByText("file:read")).toBeInTheDocument();
     // Deduped, in catalog order.
@@ -1369,6 +1398,14 @@ describe("PolicyPage draft scopes", () => {
       preview()
         .getAllByText(/^[a-z_]+:[a-z]+$/)
         .map((badge) => badge.textContent),
-    ).toEqual(["secret:list", "secret:read", "file:read"]);
+    ).toEqual([
+      "secret:list",
+      "secret:read",
+      "file:list",
+      "file:read",
+      "environment:list",
+      "mapping:list",
+      "filesystem:list",
+    ]);
   });
 });

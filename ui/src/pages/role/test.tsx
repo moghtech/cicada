@@ -207,11 +207,16 @@ describe("RolePage built-in roles", () => {
         id: EDITOR.id,
         // In catalog order.
         capabilities: [
+          "secret:list",
           "secret:read",
           "secret:create",
           "secret:update",
+          "file:list",
           "file:read",
           "file:update",
+          "environment:list",
+          "mapping:list",
+          "filesystem:list",
         ],
       }),
     );

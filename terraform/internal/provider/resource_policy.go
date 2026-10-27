@@ -93,8 +93,8 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"policy granting more than " +
 			"the caller holds, and a write on a policy whose `groups` do not all fall within the caller's " +
 			"`managed_groups`. A group already reads the " +
-			"environment whose `path` is its name and the filesystem of its name, and uses the kms key of " +
-			"its name, without a policy (implied group access, unless the Core config sets " +
+			"environment whose `path` is its name and the filesystem of its name " +
+			"without a policy (implied group access, unless the Core config sets " +
 			"`disable_implied_group_access`, or `disable_user_implied_group_access` / " +
 			"`disable_device_implied_group_access` for users or devices alone): a policy grants more, and " +
 			"access to anything named otherwise.\n\n" +

@@ -28,9 +28,11 @@ pub(super) async fn policies_suite(
   assert_eq!(policy.roles, ["writer"]);
   assert_eq!(policy.role_names, ["writer"]);
   assert_eq!(policy.capabilities, [Capability::SecretPurge]);
+  // The role's file capabilities have no scope: left out.
   assert_eq!(
     policy.effective_capabilities,
     [
+      Capability::SecretList,
       Capability::SecretRead,
       Capability::SecretCreate,
       Capability::SecretUpdate,
@@ -39,6 +41,8 @@ pub(super) async fn policies_suite(
       Capability::SecretDelete,
       Capability::SecretRestore,
       Capability::SecretPurge,
+      Capability::EnvironmentList,
+      Capability::MappingList,
     ]
   );
   assert_eq!(policy.environments, std::slice::from_ref(&base_env.0));
@@ -50,7 +54,7 @@ pub(super) async fn policies_suite(
   let fetched = query::policy::get_policy(String::from("dev-access"))
     .await
     .unwrap();
-  assert_eq!(fetched.effective_capabilities.len(), 8);
+  assert_eq!(fetched.effective_capabilities.len(), 11);
 
   // A None list leaves its scope or field untouched; the
   // filesystems given bring the role's file capabilities to life.
@@ -310,8 +314,14 @@ pub(super) async fn permissions_suite() {
   // The policy's capabilities: the reads, and the file and secret
   // writes as asked.
   let capabilities = |file_writes: bool, secret_writes: bool| {
-    let mut capabilities =
-      vec![Capability::SecretRead, Capability::FileRead];
+    let mut capabilities = vec![
+      Capability::SecretList,
+      Capability::SecretRead,
+      Capability::EnvironmentList,
+      Capability::FileList,
+      Capability::FileRead,
+      Capability::FilesystemList,
+    ];
     if file_writes {
       capabilities.extend(FILE_WRITES);
     }
@@ -2225,8 +2235,8 @@ pub(super) async fn kms_grant_suite() {
 }
 
 /// Write does not imply read. A write-only grant (`secret:create` /
-/// `secret:update`, `file:create`) writes, sees the names its
-/// capabilities imply, and is answered without the values: the
+/// `secret:update`, `file:create`) writes, sees no names, and is
+/// answered without the values: the
 /// reads of the values, and the writes diffing against them (the
 /// env file import), are refused.
 pub(super) async fn write_only_suite() {
@@ -2298,7 +2308,8 @@ pub(super) async fn write_only_suite() {
   .await
   .unwrap();
   assert_eq!(updated.data, None);
-  // The names: `secret:list` comes with the writes.
+  // Not even the names: the writes come with no list, and the
+  // listing shows the environments `secret:list` is held on.
   let listed = ListSecrets {
     environments: vec![env.clone()],
     terms: Vec::new(),
@@ -2310,7 +2321,7 @@ pub(super) async fn write_only_suite() {
   .resolve(&read_args(writer.clone()))
   .await
   .unwrap();
-  assert_eq!(listed.len(), 1);
+  assert!(listed.is_empty());
   // Never the value, read or diffed.
   let err = GetSecret {
     id: created.id.clone(),
@@ -2349,7 +2360,8 @@ pub(super) async fn write_only_suite() {
   .await
   .unwrap();
   assert_eq!(file.data, None);
-  let listed = ListNodes {
+  // Not even the names: `file:create` comes with no list.
+  let err = ListNodes {
     filesystem: fs.id.clone(),
     parent: 1,
     terms: Vec::new(),
@@ -2360,8 +2372,8 @@ pub(super) async fn write_only_suite() {
   }
   .resolve(&read_args(writer.clone()))
   .await
-  .unwrap();
-  assert_eq!(listed.len(), 1);
+  .unwrap_err();
+  assert_eq!(err.status, forbidden);
   let err = GetNode {
     id: file.id.clone(),
     interpolated: false,

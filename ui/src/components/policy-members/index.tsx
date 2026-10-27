@@ -1,12 +1,6 @@
 import CappedGroup from "@/components/capped-group";
 import ResourceLink from "@/components/resource-link";
-import {
-  holds,
-  holdsAll,
-  holdsArea,
-  holdsAreaAll,
-  useMyAccess,
-} from "@/lib/access";
+import { holds, holdsAll, useMyAccess } from "@/lib/access";
 import { isScopeAll } from "@/lib/capabilities";
 import { requestErrorMessage, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
@@ -31,8 +25,7 @@ export function PolicyMembersSection({
 } & SectionProps) {
   const access = useMyAccess();
   const usersReadable = holds(access, "user:read");
-  // Any device capability lists the devices it is held over.
-  const devicesReadable = holdsArea(access, "device");
+  const devicesReadable = holds(access, "device:list");
   const everyone = isScopeAll(policy.groups);
   const nobody = policy.groups.length === 0;
   // Everyone: no group filter. An empty filter lists everyone, so a
@@ -111,7 +104,7 @@ export function PolicyMembersSection({
                 <Loader size="xs" />
               ) : !devicesReadable ? (
                 <Text c="dimmed" fz="sm">
-                  Listing the devices takes a device capability.
+                  Listing the devices takes device:list.
                 </Text>
               ) : (
                 <Members
@@ -128,7 +121,7 @@ export function PolicyMembersSection({
               )
             }
             note={
-              settled && devicesReadable && !holdsAreaAll(access, "device")
+              settled && devicesReadable && !holdsAll(access, "device:list")
                 ? "You see the devices in your managed groups."
                 : undefined
             }

@@ -133,7 +133,8 @@ impl Resolve<ReadArgs> for ExplainAccess {
     };
     let granted = if principal.admin {
       true
-    } else if !principal.user && !device_may_hold(self.capability) {
+    } else if !principal.user && !self.capability.applies_to_devices()
+    {
       response.denial = Some(AccessDenial::DeviceCapability);
       false
     } else if matches!(target, Target::Principal { admin: true, .. })
@@ -299,19 +300,6 @@ fn sees_user(
 fn outside() -> mogh_error::Error {
   anyhow!("Permission denied: outside your managed groups")
     .status_code(StatusCode::FORBIDDEN)
-}
-
-/// Whether a device can hold `capability` at all: the secret and
-/// file capabilities, and the lists they imply (it sees the
-/// containers of what it reads), the mappings' aside.
-fn device_may_hold(capability: Capability) -> bool {
-  capability != Capability::MappingList
-    && Capability::iter()
-      .filter(|held| held.applies_to_devices())
-      .any(|held| {
-        held == capability
-          || held.implied_lists().contains(&capability)
-      })
 }
 
 /// What [ExplainAccess] checks the capability on, resolved.
@@ -713,7 +701,6 @@ impl GrantsOf<'_> {
           role_name: policy.zip(role).and_then(|(policy, role)| {
             policy.role_names.get(role).cloned()
           }),
-          via: grant.via,
           all: named.all,
           ids: named.ids,
           names: named.names,

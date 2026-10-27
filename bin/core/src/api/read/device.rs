@@ -27,8 +27,7 @@ impl Resolve<ReadArgs> for ListDevices {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // The devices within the groups the caller's `device:list`
-    // reaches (every device capability implies it), their public
-    // keys where `device:read` does.
+    // reaches, their public keys where `device:read` does.
     let access = Access::of(client).await?;
     access.require(Capability::DeviceList)?;
     let mut devices = query::device::list_all_devices(

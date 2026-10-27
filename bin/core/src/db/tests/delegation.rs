@@ -800,15 +800,14 @@ pub(super) async fn delegation_suite() {
   query::policy::delete_policy(everyone.id).await.unwrap();
   query::device::delete_device(groupless_id).await.unwrap();
 
-  // Public keys count as values: `device:list`, which every device
-  // capability implies, lists a device without them, and the
-  // recovery keys are refused. `device:read` reaching the device
-  // serves both.
+  // Public keys count as values: `device:list` lists a device
+  // without them, and the recovery keys are refused. `device:read`
+  // reaching the device serves both.
   let commanders = grant(
     "dlg-device-commanders",
     &["dlg-commanders"],
     &[],
-    &[Capability::DeviceCommand],
+    &[Capability::DeviceList, Capability::DeviceCommand],
     &[],
     &[],
     &[],
@@ -1402,8 +1401,7 @@ pub(super) async fn delegation_suite() {
   // Each count follows its own listing: listing the mappings of
   // `ops_env` and the secrets of `readers_env`, the counter counts
   // the mapping and the secret there, not the secret of `ops_env`.
-  // Both environments count, a content list implying its
-  // container's.
+  // Both environments count, through `environment:list` on each.
   let mut counted = Vec::new();
   for (env, name) in [
     (&ops_env, "DLG_COUNT_OPS"),
@@ -1427,7 +1425,11 @@ pub(super) async fn delegation_suite() {
       "dlg-mapping-counters",
       &["dlg-counter"],
       &[],
-      &[Capability::CountRead, Capability::MappingList],
+      &[
+        Capability::CountRead,
+        Capability::EnvironmentList,
+        Capability::MappingList,
+      ],
       &[&ops_env],
       &[],
       &[],
@@ -1438,7 +1440,7 @@ pub(super) async fn delegation_suite() {
       "dlg-secret-counters",
       &["dlg-counter"],
       &[],
-      &[Capability::SecretList],
+      &[Capability::SecretList, Capability::EnvironmentList],
       &[&readers_env],
       &[],
       &[],

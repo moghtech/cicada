@@ -142,11 +142,11 @@ describe("sidebar", () => {
     ]);
   });
 
-  /** The device and onboarding key listings take any capability of
-   * their area, not their reads alone. */
-  it("shows the device and onboarding key pages to any of their capabilities", async () => {
+  /** The device and onboarding key listings take their lists, as the
+   * other access pages take theirs. */
+  it("shows the device and onboarding key pages to their lists", async () => {
     mocks.user.admin = false;
-    mocks.grants = ["device:credential", "onboarding_key:create"];
+    mocks.grants = ["device:list", "onboarding_key:list"];
     renderSidebar();
     await screen.findByRole("link", { name: "Devices" });
     expect(links().map(([label]) => label)).toEqual([
@@ -157,6 +157,23 @@ describe("sidebar", () => {
       "Providers",
       "Devices",
       "Onboard",
+    ]);
+  });
+
+  /** A capability grants nothing beyond itself: another one of the
+   * area opens no listing. */
+  it("hides the device and onboarding key pages from their other capabilities", async () => {
+    mocks.user.admin = false;
+    mocks.grants = ["device:credential", "onboarding_key:create", "log:read"];
+    renderSidebar();
+    await screen.findByRole("link", { name: "Logs" });
+    expect(links().map(([label]) => label)).toEqual([
+      "Dashboard",
+      "Environments",
+      "Filesystems",
+      "Encryption Keys",
+      "Providers",
+      "Logs",
     ]);
   });
 

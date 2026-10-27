@@ -117,7 +117,11 @@ pub(super) async fn path_scopes_suite() {
   let readers = policy(
     "pth-readers",
     &["pth-readers"],
-    &[Capability::FileRead],
+    &[
+      Capability::FileList,
+      Capability::FileRead,
+      Capability::FilesystemList,
+    ],
     vec![entry("certs/*")],
   )
   .resolve(&aargs())

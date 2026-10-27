@@ -57,7 +57,7 @@ pub type ListTrustedIssuersResponse = Vec<TrustedIssuerRecord>;
   request_body(content = ListTrustedIssuerRules),
   responses(
     (status = 200, description = "The rules, issuers in the order the auth api lists them (the Core config's first)", body = [TrustedIssuerRuleItem]),
-    (status = 403, description = "Needs onboarding_key:list, which every onboarding_key capability implies", body = mogh_error::Serror),
+    (status = 403, description = "Needs onboarding_key:list", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -67,12 +67,11 @@ pub fn list_trusted_issuer_rules() {}
 /// config's and the stored ones) by id and name, with whether an
 /// onboarding key is bound to each: what a client binding an
 /// onboarding key to a rule picks from. The bound key's id and name
-/// come only where the client sees the key (its onboarding key
-/// capabilities reach the key's groups). Needs
-/// `onboarding_key:list`, which every onboarding key capability
-/// implies (403 otherwise), unlike the issuers' configuration,
-/// which stays admin only ([ListTrustedIssuers]): ids, names and
-/// status say nothing of what a rule accepts.
+/// come only where the client sees the key (its
+/// `onboarding_key:list` reaches the key's groups). Needs
+/// `onboarding_key:list` (403 otherwise), unlike the issuers'
+/// configuration, which stays admin only ([ListTrustedIssuers]):
+/// ids, names and status say nothing of what a rule accepts.
 /// Response: [ListTrustedIssuerRulesResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

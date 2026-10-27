@@ -103,14 +103,10 @@ export const Router = () => {
             <Route element={<RequireAccess requires="user:read" />}>
               <Route path="users" element={<Users />} />
             </Route>
-            {/* Any device or onboarding key capability lists them:
-                acting on one needs seeing it. */}
-            <Route element={<RequireAccess requires={{ area: "device" }} />}>
+            <Route element={<RequireAccess requires="device:list" />}>
               <Route path="devices" element={<Devices />} />
             </Route>
-            <Route
-              element={<RequireAccess requires={{ area: "onboarding_key" }} />}
-            >
+            <Route element={<RequireAccess requires="onboarding_key:list" />}>
               <Route path="onboarding-keys" element={<OnboardingKeys />} />
             </Route>
             <Route element={<RequireAccess requires="policy:read" />}>

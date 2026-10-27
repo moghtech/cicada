@@ -537,8 +537,9 @@ fn mounts_hooks_and_rotation() {
 }
 
 /// A device granted one folder of a filesystem, as the docs describe
-/// it under Path entries: `file:read` on `"<fs id>/certs/*"` through
-/// a policy. A whole-filesystem mount shows the way down to the
+/// it under Path entries: the reads (`file:read`, `file:list`,
+/// `filesystem:list`) on `"<fs id>/certs/*"` through a policy. A
+/// whole-filesystem mount shows the way down to the
 /// folder and the folder's files, nothing of a sibling folder or a
 /// root file; a `remote=certs` mount delivers the folder directly.
 /// A file added below the folder later lands on both, a file added
@@ -588,13 +589,16 @@ fn path_grant_mounts() {
   file(creds, "token", "secret\n");
   file(1, "readme.txt", "readme\n");
 
-  // ==== the grant: file:read below certs, nothing else ====
+  // ==== the grant: the reads below certs, nothing else ====
+  // `filesystem:list` resolves the mount, `file:list` the way down
+  // to the folder and its contents, `file:read` the contents.
   let fs_id = fs["id"].as_str().unwrap();
   core
     .write_raw(
       "CreatePolicy",
       json!({ "name": "certs-readers", "enabled": true, "groups": ["certs-readers"],
-              "capabilities": ["file:read"], "filesystems": [format!("{fs_id}/certs/*")] }),
+              "capabilities": ["file:read", "file:list", "filesystem:list"],
+              "filesystems": [format!("{fs_id}/certs/*")] }),
     )
     .unwrap();
   let onboarding_key = core

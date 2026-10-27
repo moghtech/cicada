@@ -119,25 +119,42 @@ describe("HomePage capabilities", () => {
     expect(screen.queryByText("Policies")).not.toBeInTheDocument();
   });
 
-  /** Any device capability lists the devices: their tile shows. */
-  it("shows the devices tile with any device capability", async () => {
-    serve(["count:read", "device:update"]);
+  /** device:list lists the devices: their tile shows to it, not to
+   * another device capability. */
+  it("shows the devices tile with device:list", async () => {
+    serve(["count:read", "device:list"]);
     await renderHome();
     expect(await screen.findByText("Devices")).toBeInTheDocument();
     expect(screen.queryByText("Users")).not.toBeInTheDocument();
   });
 
-  /** The policies tile counts the onboarding keys where an onboarding
-   * key capability lists them. */
-  it("counts the onboarding keys with an onboarding key capability", async () => {
-    serve(["count:read", "policy:read", "onboarding_key:read"]);
+  it("shows no devices tile to another device capability", async () => {
+    serve(["count:read", "device:update"]);
+    await renderHome();
+    expect(await screen.findByText("Environments")).toBeInTheDocument();
+    expect(screen.queryByText("Devices")).not.toBeInTheDocument();
+  });
+
+  /** The policies tile counts the onboarding keys where
+   * onboarding_key:list lists them. */
+  it("counts the onboarding keys with onboarding_key:list", async () => {
+    serve(["count:read", "policy:read", "onboarding_key:list"]);
     await renderHome();
     expect(await screen.findByText("Policies")).toBeInTheDocument();
     expect(screen.getByText("onboarding keys")).toBeInTheDocument();
   });
 
-  it("counts no onboarding keys without one", async () => {
+  it("counts no onboarding keys without it", async () => {
     serve(["count:read", "policy:read"]);
+    await renderHome();
+    expect(await screen.findByText("Policies")).toBeInTheDocument();
+    expect(screen.queryByText("onboarding keys")).not.toBeInTheDocument();
+  });
+
+  /** Another onboarding key capability counts nothing: the list is
+   * held itself. */
+  it("counts no onboarding keys with their read alone", async () => {
+    serve(["count:read", "policy:read", "onboarding_key:read"]);
     await renderHome();
     expect(await screen.findByText("Policies")).toBeInTheDocument();
     expect(screen.queryByText("onboarding keys")).not.toBeInTheDocument();

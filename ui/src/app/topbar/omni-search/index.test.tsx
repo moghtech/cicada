@@ -160,17 +160,15 @@ describe("OmniSearch", () => {
     expect(await screen.findByText("Roles")).toBeInTheDocument();
   });
 
-  /** The device listing takes any device capability, as the sidebar
-   * link does. */
-  it("lists the Devices page to a member holding any device capability", async () => {
+  /** The device listing takes device:list, as the sidebar link does:
+   * on some groups is enough, another device capability is not. */
+  it("lists the Devices page to a member holding device:list", async () => {
     mocks.admin = false;
     mocks.read.mockImplementation(async (type) =>
       type === "GetMyAccess"
         ? {
             admin: false,
-            grants: [
-              { capability: "device:command", all: false, ids: ["ops"] },
-            ],
+            grants: [{ capability: "device:list", all: false, ids: ["ops"] }],
           }
         : [],
     );
@@ -180,6 +178,30 @@ describe("OmniSearch", () => {
       target: { value: "devices" },
     });
     expect(await screen.findByText("Devices")).toBeInTheDocument();
+  });
+
+  it("leaves the Devices page out for a member holding another device capability", async () => {
+    mocks.admin = false;
+    mocks.read.mockImplementation(async (type) =>
+      type === "GetMyAccess"
+        ? {
+            admin: false,
+            grants: [
+              { capability: "device:command", all: false, ids: ["ops"] },
+              { capability: "user:read", all: true, ids: [] },
+            ],
+          }
+        : [],
+    );
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    const input = await screen.findByPlaceholderText("search...");
+    // The access is in once a page it opens shows.
+    fireEvent.change(input, { target: { value: "users" } });
+    expect(await screen.findByText("Users")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "devices" } });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+    expect(screen.queryByText("Devices")).not.toBeInTheDocument();
   });
 
   /** The search takes `search:read`, each access page its listing's

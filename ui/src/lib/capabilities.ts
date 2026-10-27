@@ -24,21 +24,12 @@ export const areaOf = (capability: string) => capability.split(":")[0];
 export const verbOf = (capability: string) => capability.split(":")[1] ?? "";
 
 /**
- * Whether the requester holds `capability` on `record`. Core names
- * on the record the lists it implies: any capability implies its
- * area's `:list` and its container's (`secret:update` gives
- * `secret:list` and `environment:list`, so its holder sees the
- * secrets too). The area's own `:list` is derived here as well, for
- * a record naming the capability alone. Nothing else is implied: an
- * update does not imply a read.
+ * Whether the requester holds `capability` on `record`, as Core
+ * names the requester's capabilities on it. Nothing is implied: an
+ * update implies no read, and no capability implies a list.
  */
 export function has(record: CapabilityHolder, capability: CapabilityName) {
-  const held = record?.capabilities;
-  if (!held?.length) return false;
-  if (held.includes(capability as Types.Capability)) return true;
-  if (verbOf(capability) !== "list") return false;
-  const area = areaOf(capability);
-  return held.some((held) => areaOf(held) === area);
+  return !!record?.capabilities?.includes(capability as Types.Capability);
 }
 
 /** A policy scope list holding this alone covers everything of its
@@ -384,48 +375,6 @@ export function accessLevel(
 
 // ============== THE SUBSET RULE ==============
 
-/**
- * The lists a capability implies, as Core grants them with it
- * (`Capability::implied_lists`): its area's `:list` and its
- * container's (`secret:update` gives `secret:list` and
- * `environment:list`, a checkpoint capability both containers'
- * lists). `secret:read` gives the mappings' list too. A global
- * capability implies none.
- */
-export function impliedLists(
-  capability: Types.Capability,
-  catalog: Types.CapabilityEntity[] | undefined,
-): Types.Capability[] {
-  const kind = scopeKindOf(capability, catalog);
-  if (!kind || kind === Types.ScopeKind.Global) return [];
-  const {
-    SecretRead,
-    SecretList,
-    MappingList,
-    EnvironmentList,
-    FilesystemList,
-  } = Types.Capability;
-  if (capability === SecretRead) {
-    return [SecretList, EnvironmentList, MappingList];
-  }
-  const own = `${areaOf(capability)}:list`;
-  const lists = (catalog ?? [])
-    .map((entry) => entry.capability)
-    .filter((listed) => listed === own && listed !== capability);
-  const containers =
-    kind === Types.ScopeKind.Environment
-      ? [EnvironmentList]
-      : kind === Types.ScopeKind.Filesystem
-        ? [FilesystemList]
-        : kind === Types.ScopeKind.Container
-          ? [EnvironmentList, FilesystemList]
-          : [];
-  for (const list of containers) {
-    if (list !== capability && !lists.includes(list)) lists.push(list);
-  }
-  return lists;
-}
-
 /** Where a capability is granted on one scope list: everything of
  * the list's kind, or the entries it names (ids, an environment's
  * subtree entries, a filesystem's path entries, group names). */
@@ -457,14 +406,12 @@ interface Grant {
 /**
  * Where a policy grants what, as Core's subset rule reads it: each
  * capability on the scope lists of its kind, keyed by capability and
- * list. With `lists`, the lists each one implies too
- * ([impliedLists]), which Core grants along.
+ * list.
  */
 function grantMap(
   capabilities: Types.Capability[],
   scopes: PolicyScopes,
   catalog: Types.CapabilityEntity[] | undefined,
-  lists: boolean,
 ): Map<string, Grant> {
   const map = new Map<string, Grant>();
   const add = (capability: Types.Capability) => {
@@ -482,10 +429,7 @@ function grantMap(
       });
     }
   };
-  for (const capability of capabilities) {
-    add(capability);
-    if (lists) impliedLists(capability, catalog).forEach(add);
-  }
+  capabilities.forEach(add);
   return map;
 }
 
@@ -662,10 +606,9 @@ export interface PolicySubset {
  * does not hold (403 otherwise). A create grants the whole policy, an
  * update what it adds over the saved policy (`saved`), or the whole
  * policy when it adds a group or enables it. A disabled policy grants
- * nothing. Each capability counts on the scope lists of its kind,
- * with the lists it implies, as Core grants them. An admin holds
- * everything; nothing is lacked before the client's access or the
- * catalog is known.
+ * nothing. Each capability counts on the scope lists of its kind.
+ * An admin holds everything; nothing is lacked before the client's
+ * access or the catalog is known.
  *
  * A subtree entry (`"<id>/*"`) takes the capability held on that
  * subtree, on one above it (as `tree` tells), or on every
@@ -694,7 +637,7 @@ export function policySubset(
   const before =
     whole || !saved
       ? undefined
-      : grantMap(saved.effective_capabilities, saved, catalog, true);
+      : grantMap(saved.effective_capabilities, saved, catalog);
   // Whether granting `capability` on `target` of `field` adds to what
   // the saved policy grants there (a path entry adds nothing within a
   // saved folder entry or filesystem, [entriesCover]).
@@ -709,9 +652,7 @@ export function policySubset(
     if (held === "all") return false;
     return all || !entriesCover(held, field, target);
   };
-  // Whether the client holds `capability` there: directly, or as a
-  // list a capability it holds implies (Core closes its access over
-  // them).
+  // Whether the client holds `capability` there.
   const holds = (
     capability: Types.Capability,
     field: ScopeField | "global",
@@ -720,8 +661,7 @@ export function policySubset(
   ) =>
     client.grants.some(
       (grant) =>
-        (grant.capability === capability ||
-          impliedLists(grant.capability, catalog).includes(capability)) &&
+        grant.capability === capability &&
         covers(grant, field, target, all, tree),
     );
   // What the draft grants on `field`, scope or not.
@@ -740,13 +680,11 @@ export function policySubset(
 
   const lacks: LackedGrant[] = [];
   if (!free) {
-    // What the draft grants, without the implied lists: holding a
-    // capability holds its lists, so they lack nothing more.
+    // What the draft grants.
     const after = grantMap(
       effectiveCapabilities(draft.granted, draft, catalog),
       draft,
       catalog,
-      false,
     );
     for (const { capability, field, target } of after.values()) {
       const wanted = beyond(
@@ -790,10 +728,7 @@ export function policySubset(
       const candidates = new Set<string>();
       for (const capability of applying(field)) {
         for (const grant of client.grants) {
-          if (
-            grant.capability === capability ||
-            impliedLists(grant.capability, catalog).includes(capability)
-          ) {
+          if (grant.capability === capability) {
             grant.ids.forEach((group) => candidates.add(group));
           }
         }

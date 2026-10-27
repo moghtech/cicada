@@ -19,8 +19,7 @@ impl Resolve<ReadArgs> for ListOnboardingKeys {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // The keys within the groups the caller's `onboarding_key:list`
-    // reaches (every onboarding key capability implies it), their
-    // public key where `onboarding_key:read` does.
+    // reaches, their public key where `onboarding_key:read` does.
     let access = Access::of(client).await?;
     access.require(Capability::OnboardingKeyList)?;
     let mut keys = query::onboarding_key::list_all_onboarding_keys(

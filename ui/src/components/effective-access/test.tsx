@@ -91,8 +91,8 @@ const ALICE: Types.GetEffectiveAccessResponse = {
       ...NO_SUBTREES,
       all_kinds: [],
       sources: [
-        source({ kind: Role, ...DEPLOY, ...PROD, via: SecretRead }),
-        source({ kind: Implied, ...APP1, via: SecretRead }),
+        source({ kind: Role, ...DEPLOY, ...PROD }),
+        source({ kind: Implied, ...APP1 }),
       ],
     },
     {
@@ -332,8 +332,6 @@ describe("EffectiveAccessSection", () => {
     );
     expect(within(from).getByText("Implied")).toBeInTheDocument();
     expect(within(from).getByText("by group name")).toBeInTheDocument();
-    expect(within(from).getAllByText("via")).toHaveLength(2);
-    expect(within(from).getAllByText("secret:read")).toHaveLength(2);
     expect(
       within(from).getByRole("link", { name: "app/prod" }),
     ).toHaveAttribute("href", "/environments/env_prod");
@@ -343,7 +341,6 @@ describe("EffectiveAccessSection", () => {
 
     // The read itself, given directly.
     const read = await row("secret:read");
-    expect(within(read).queryByText("via")).not.toBeInTheDocument();
     expect(
       within(read).getByRole("link", { name: "deploy" }),
     ).toBeInTheDocument();
@@ -571,9 +568,7 @@ describe("EffectiveAccessSection", () => {
             all: false,
             ...APP_TREE,
             all_kinds: [],
-            sources: [
-              source({ kind: Role, ...DEPLOY, ...APP_TREE, via: SecretRead }),
-            ],
+            sources: [source({ kind: Role, ...DEPLOY, ...APP_TREE })],
           },
           {
             capability: SecretRead,

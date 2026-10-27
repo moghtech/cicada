@@ -125,17 +125,17 @@ async fn resolve_path(
   let access = Access::of(client).await.map_err(VaultError::from)?;
   let candidates =
     query::environment::find_path_prefixes(&segments).await?;
-  // The longest prefix the client lists secrets of wins: an environment
-  // the client is not granted never changes how a path it can use
-  // resolves (a secret named after an ungranted child cannot
-  // exist in the parent, so the fallback finds nothing there, the
-  // same as for a child that does not exist). With no readable
-  // prefix, the longest, refused by the permission check like
-  // before.
+  // The longest prefix the client holds a secret capability on
+  // wins: an environment the client is not granted never changes
+  // how a path it can use resolves (a secret named after an
+  // ungranted child cannot exist in the parent, so the fallback
+  // finds nothing there, the same as for a child that does not
+  // exist). With no granted prefix, the longest, refused by the
+  // permission check like before.
   let (environment, consumed) = candidates
     .iter()
     .find(|(environment, _)| {
-      access.allows(Capability::SecretList, &environment.id)
+      access.allows_area("secret", &environment.id)
     })
     .or_else(|| candidates.first())
     .cloned()
@@ -224,10 +224,10 @@ fn split_name(
 /// every environment anyway), and for a scoped one exactly the
 /// refusal of an environment it is not granted.
 fn no_environment(access: &Access) -> VaultError {
-  if access.ids(Capability::SecretList).is_some() {
-    VaultError::from(denied())
-  } else {
+  if access.everywhere_in_area("secret") {
     VaultError::not_found()
+  } else {
+    VaultError::from(denied())
   }
 }
 
@@ -255,17 +255,21 @@ fn permit(
   }
 }
 
-/// [permit] `secret:list`, run before a handler looks at the rest
-/// of the request (a missing name, the body): an environment the
-/// client does not list secrets of answers the 403 a missing one
-/// does (see [no_environment]), never a 400 / 404 / 405 disclosing
-/// that it exists.
+/// Any secret capability on the environment, checked before a
+/// handler looks at the rest of the request (a missing name, the
+/// body): an environment the client holds nothing on answers the
+/// 403 a missing one does (see [no_environment]), never a 400 /
+/// 404 / 405 disclosing that it exists. The handler then checks
+/// the capability it needs ([permit]).
 fn visible(
   access: &Access,
   environment: &EnvironmentRecord,
 ) -> Result<(), VaultError> {
-  permit(access, &environment.id, &[Capability::SecretList])
-    .map_err(VaultError::from)
+  if access.allows_area("secret", &environment.id) {
+    Ok(())
+  } else {
+    Err(VaultError::from(denied()))
+  }
 }
 
 /// The paths of the environments a scoped client lists secrets of,

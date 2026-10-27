@@ -75,13 +75,16 @@ describe("RoleEditor", () => {
     expect(custom.getByRole("checkbox", { name: "deployers" })).toBeEnabled();
     expect(row("deployers").getByText("Custom")).toBeInTheDocument();
     expect(row("reader").queryByText("Custom")).not.toBeInTheDocument();
-    // The description, then the capabilities it holds.
+    // The description, then the capabilities it holds: the first
+    // three, the rest folded into a count (the next test).
     const reader = row("reader");
     expect(
       reader.getByText("Read secret values and file contents."),
     ).toBeInTheDocument();
+    expect(reader.getByText("secret:list")).toBeInTheDocument();
     expect(reader.getByText("secret:read")).toBeInTheDocument();
-    expect(reader.getByText("file:read")).toBeInTheDocument();
+    expect(reader.getByText("file:list")).toBeInTheDocument();
+    expect(reader.queryByText("file:read")).not.toBeInTheDocument();
     expect(
       screen.getByText("None. Find roles below to add them."),
     ).toBeInTheDocument();
@@ -116,7 +119,7 @@ describe("RoleEditor", () => {
     ).toEqual(rest);
     // Three or fewer show whole.
     expect(
-      row("reader").queryByRole("button", { name: /more:/ }),
+      row("deployers").queryByRole("button", { name: /more:/ }),
     ).not.toBeInTheDocument();
   });
 
@@ -195,8 +198,9 @@ describe("RoleEditor", () => {
         value={["editor"]}
         onChange={onChange}
         catalog={catalog({
+          // The reader's capabilities, its lists included.
           held: (capability) =>
-            capability === "secret:read" || capability === "file:read",
+            role("reader").capabilities.includes(capability),
         })}
       />,
     );
@@ -215,6 +219,28 @@ describe("RoleEditor", () => {
     expect(removeButton("editor")).toBeEnabled();
     fireEvent.click(removeButton("editor"));
     expect(onChange).toHaveBeenCalledWith([]);
+  });
+
+  /** A role grants exactly what it names, its lists included: a
+   * client holding the reads alone grants no reader. */
+  it("offers a role disabled to a client lacking its lists", () => {
+    renderApp(
+      <RoleEditor
+        value={[]}
+        onChange={() => {}}
+        catalog={catalog({
+          held: (capability) =>
+            capability === "secret:read" || capability === "file:read",
+        })}
+      />,
+    );
+    expect(checkbox("reader")).toBeDisabled();
+    expect(
+      screen.getByText(
+        role("reader").description +
+          " You do not hold it, so you cannot grant it.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("takes a refusal of its own", () => {

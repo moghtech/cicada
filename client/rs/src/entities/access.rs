@@ -92,10 +92,6 @@ pub struct AccessSource {
   pub role: Option<String>,
   /// The name of `role`.
   pub role_name: Option<String>,
-  /// The capability this grant is of, when it gives this one as a
-  /// list: any capability on a resource lists it and its container
-  /// (`secret:read` gives `secret:list` and `environment:list`).
-  pub via: Option<Capability>,
   /// Applies to everything of the capability's scope kind (a global
   /// capability: held).
   pub all: bool,

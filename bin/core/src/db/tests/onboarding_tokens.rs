@@ -460,18 +460,18 @@ pub(super) async fn onboarding_tokens_suite() {
         .filter(|item| item.rule_id != "onbtok-periphery")
         .all(|item| !item.bound && item.onboarding_key_id.is_none())
     );
-    // Not for everyone: a client without an onboarding key
-    // capability is refused.
+    // Not for everyone: a client without `onboarding_key:list` is
+    // refused.
     let user = user_client("onbtok-user", false, Vec::new()).await;
     let e = ListTrustedIssuerRules {}
       .resolve(&read_args(user))
       .await
       .unwrap_err();
     assert_eq!(e.status, StatusCode::FORBIDDEN, "{}", e.error);
-    // Any onboarding key capability lists them, the bound key named
-    // only where the client sees it: a creator managing `k8s` (the
-    // key's group) sees it, a reader managing another group sees the
-    // rule taken and nothing of the key.
+    // `onboarding_key:list` lists them, the bound key named only
+    // where it reaches the key: a lister managing `k8s` (the key's
+    // group) sees it, one managing another group sees the rule
+    // taken and nothing of the key.
     let member = async |name: &str, capability, group: &str| {
       let policy = query::policy::create_policy(CreatePolicy {
         name: format!("{name}-policy"),
@@ -503,12 +503,9 @@ pub(super) async fn onboarding_tokens_suite() {
         })
         .unwrap()
     };
-    let (creator_policy, creator) = member(
-      "onbtok-creator",
-      Capability::OnboardingKeyCreate,
-      "k8s",
-    )
-    .await;
+    let (creator_policy, creator) =
+      member("onbtok-creator", Capability::OnboardingKeyList, "k8s")
+        .await;
     let seen = periphery_of(&creator).await;
     assert!(seen.bound);
     assert_eq!(
@@ -521,7 +518,7 @@ pub(super) async fn onboarding_tokens_suite() {
     );
     let (reader_policy, reader) = member(
       "onbtok-reader",
-      Capability::OnboardingKeyRead,
+      Capability::OnboardingKeyList,
       "onbtok-elsewhere",
     )
     .await;

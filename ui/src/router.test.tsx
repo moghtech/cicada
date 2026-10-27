@@ -150,7 +150,7 @@ describe("RequireAccess", () => {
               <Route element={<RequireAccess requires="admin" />}>
                 <Route path="logins" element={<p>the login page</p>} />
               </Route>
-              <Route element={<RequireAccess requires={{ area: "device" }} />}>
+              <Route element={<RequireAccess requires="device:list" />}>
                 <Route path="devices" element={<p>the devices page</p>} />
               </Route>
             </Routes>
@@ -167,21 +167,21 @@ describe("RequireAccess", () => {
     expect(await screen.findByText("the users page")).toBeInTheDocument();
   });
 
-  /** The device listing takes any device capability: acting on a
-   * device needs seeing it. */
-  it("opens an area's page to a member holding any of its capabilities", async () => {
+  /** The device listing takes `device:list`, held on some groups
+   * or on every one. */
+  it("opens the devices page to a member holding device:list", async () => {
     renderUsers(
-      "area-granted",
-      [{ capability: "device:credential", all: false, ids: ["ops"] }],
+      "list-granted",
+      [{ capability: "device:list", all: false, ids: ["ops"] }],
       { at: "/devices" },
     );
     expect(await screen.findByText("the devices page")).toBeInTheDocument();
   });
 
-  it("answers 404 on an area's page to a member holding none of them", async () => {
+  it("answers 404 on the devices page to a member without device:list", async () => {
     renderUsers(
-      "area-denied",
-      [{ capability: "user:read", all: true, ids: [] }],
+      "list-denied",
+      [{ capability: "device:credential", all: false, ids: ["ops"] }],
       { at: "/devices" },
     );
     expect(await screen.findByText("404: Page not found")).toBeInTheDocument();

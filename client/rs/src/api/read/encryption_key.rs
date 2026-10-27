@@ -37,9 +37,8 @@ use crate::{
 pub fn list_encryption_keys() {}
 
 /// List the encryption keys the client holds `encryption_key:list`
-/// on (any key capability implies it). Users only (devices are
-/// refused). Connection config is redacted without
-/// `encryption_key:read` on the key.
+/// on. Users only (devices are refused). Connection config is
+/// redacted without `encryption_key:read` on the key.
 /// Response: [ListEncryptionKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

@@ -10,6 +10,7 @@ use cicada_client::entities::{
   filesystem::{FilesystemId, FilesystemRecord, FilesystemSortBy},
   policy::{PolicyRecord, SCOPE_ALL, SUBTREE_SUFFIX},
   provider::ProviderId,
+  role::builtin_role,
   typeid::ResourceId,
 };
 use mogh_error::AddStatusCodeError as _;
@@ -378,8 +379,7 @@ impl Scope {
   }
 
   /// Whether the scope reaches into `filesystem` at all: whole, or
-  /// through a path entry (the interest of a device, the implied
-  /// `filesystem:list`).
+  /// through a path entry (the interest of a device).
   pub(crate) fn touches(&self, filesystem: &str) -> bool {
     self.contains(filesystem)
       || self
@@ -489,8 +489,8 @@ impl Scope {
   }
 
   /// The scope with each path entry replaced by its filesystem: what
-  /// the container's list (`filesystem:list`) a file grant implies
-  /// applies to.
+  /// `filesystem:list` applies to, a path entry's holder listing the
+  /// filesystem.
   fn containers_listed(&self) -> Scope {
     match self {
       Scope::Ids(ids) => Scope::Ids(
@@ -1047,10 +1047,9 @@ impl Access {
 /// request does not compile until it says. The handlers check it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Requirement {
-  /// The capability, on the request's target. A `list` is met by
-  /// any capability on the target, which implies it. Fields
-  /// reaching into another area need that area's capability as
-  /// well, which the handler checks.
+  /// The capability, on the request's target. Fields reaching into
+  /// another area need that area's capability as well, which the
+  /// handler checks.
   Capability(Capability),
   /// The list of a checkpoint's target: `file:list` for a file's
   /// checkpoint, `secret:list` for a secret's.
@@ -1160,41 +1159,6 @@ impl Access {
     )
   }
 
-  /// Where the client holds any capability of the identity `area`
-  /// (`device`, `onboarding_key`, `user`): the groups an entity of
-  /// it is visible within, None for every group. The visibility
-  /// rule: any capability on an entity makes it visible.
-  pub fn area_groups(&self, area: &str) -> Option<HashSet<String>> {
-    let mut groups = Some(HashSet::new());
-    for capability in Capability::iter()
-      .filter(|capability| capability.area() == area)
-    {
-      match (self.scope(capability), &mut groups) {
-        (Some(Scope::All), _) => return None,
-        (Some(scope), Some(groups)) => {
-          groups.extend(scope.explicit_ids())
-        }
-        _ => {}
-      }
-    }
-    groups
-  }
-
-  /// The principals of the identity `area` the client sees (see
-  /// [Access::area_groups]), None when it holds no capability of
-  /// it. Admin users are the admins' alone (see `ListUsers`).
-  pub fn principals(&self, area: &str) -> Option<Principals> {
-    if !self.holds_area(area) {
-      return None;
-    }
-    Some(Principals {
-      groups: self
-        .area_groups(area)
-        .map(|groups| groups.into_iter().collect()),
-      admins: matches!(self, Access::Admin),
-    })
-  }
-
   /// The principals the identity `capability` reaches (see
   /// [Access::reaches]), None when it holds it nowhere.
   pub fn principals_reached(
@@ -1236,11 +1200,25 @@ impl Access {
     managed
   }
 
-  /// Whether the client holds any capability of `area`.
-  pub fn holds_area(&self, area: &str) -> bool {
+  /// Whether the client holds any capability of `area` on `id`:
+  /// what the Vault api's refusals go by, which never tell an
+  /// environment the client holds nothing on from a missing one.
+  pub fn allows_area<Id: ResourceId>(
+    &self,
+    area: &str,
+    id: &Id,
+  ) -> bool {
     Capability::iter()
       .filter(|capability| capability.area() == area)
-      .any(|capability| self.holds(capability))
+      .any(|capability| self.allows(capability, id))
+  }
+
+  /// Whether the client holds a capability of `area` on everything
+  /// of its kind.
+  pub fn everywhere_in_area(&self, area: &str) -> bool {
+    Capability::iter()
+      .filter(|capability| capability.area() == area)
+      .any(|capability| self.everywhere(capability))
   }
 
   /// The subset rule: FORBIDDEN unless the client holds everything
@@ -1684,34 +1662,30 @@ impl Grants {
 
   /// Every grant, with where it comes from. Each policy grants its
   /// effective capabilities (its own and its roles', see
-  /// [effective_capabilities]) on the scope of each one's kind.
-  /// Implied access grants `secret:read` on the environment whose
-  /// path is a group's name, `file:read` on the filesystem of its
-  /// name and, to a user, `encryption_key:wrap` on the key of its
-  /// name. A device holds the secret and file capabilities alone
-  /// ([Capability::applies_to_devices]). Every grant implies its
-  /// lists ([Capability::implied_lists]), a device's included: it
-  /// sees the containers of what it reads.
+  /// [effective_capabilities]) on the scope of each one's kind: an
+  /// environment capability on the environments, a filesystem one
+  /// on the filesystems, a checkpoint one on both (each kind on its
+  /// own, so every environment reaches no filesystem), and
+  /// `filesystem:list` on the filesystem of each path entry as well
+  /// (a path entry's holder lists the filesystem). Implied access
+  /// grants the `reader` role's capabilities on the environment
+  /// whose path is a group's name and on the filesystem of its name.
+  /// A device holds the capabilities that apply to it alone
+  /// ([Capability::applies_to_devices]).
   fn visit(&self, mut sink: impl FnMut(Capability, &Scope, Origin)) {
-    let implied = Origin {
-      policy: None,
-      via: None,
-    };
-    let implied_grants = [
-      (
-        Capability::SecretRead,
-        Scope::ids(&self.implied.environments),
-      ),
-      (Capability::FileRead, Scope::ids(&self.implied.filesystems)),
-    ];
-    for (capability, scope) in &implied_grants {
-      visit_with_lists(
-        &mut sink,
-        self.user,
-        *capability,
-        scope,
-        implied,
-      );
+    let implied = Origin { policy: None };
+    let implied_environments = Scope::ids(&self.implied.environments);
+    let implied_filesystems = Scope::ids(&self.implied.filesystems);
+    for capability in reader_capabilities() {
+      if !self.user && !capability.applies_to_devices() {
+        continue;
+      }
+      let scope = match capability.scope_kind() {
+        ScopeKind::Environment => &implied_environments,
+        ScopeKind::Filesystem => &implied_filesystems,
+        _ => continue,
+      };
+      sink(*capability, scope, implied);
     }
     for (index, policy) in self.policies.iter().enumerate() {
       let scope = |ids: &[String]| {
@@ -1719,16 +1693,14 @@ impl Grants {
       };
       let environments = self.expanded(scope(&policy.environments));
       let filesystems = scope(&policy.filesystems);
+      let listed_filesystems = filesystems.containers_listed();
       let encryption_keys = scope(&policy.encryption_keys);
       let providers = scope(&policy.providers);
       let managed_groups = scope(&policy.managed_groups);
-      // A checkpoint capability's: each container kind on its own,
-      // so every environment reaches no filesystem.
       let containers =
         Scope::containers(environments.clone(), filesystems.clone());
       let origin = Origin {
         policy: Some(index),
-        via: None,
       };
       for capability in &policy.effective_capabilities {
         if !self.user && !capability.applies_to_devices() {
@@ -1736,31 +1708,19 @@ impl Grants {
         }
         let scope = match capability.scope_kind() {
           ScopeKind::Environment => &environments,
-          ScopeKind::Filesystem => &filesystems,
-          ScopeKind::Container => {
-            // The container lists of a checkpoint capability, each
-            // on its own kind's scope.
-            sink(*capability, &containers, origin);
-            let via = Origin {
-              via: Some(*capability),
-              ..origin
-            };
-            sink(Capability::EnvironmentList, &environments, via);
-            sink(Capability::FilesystemList, &filesystems, via);
-            continue;
+          ScopeKind::Filesystem
+            if *capability == Capability::FilesystemList =>
+          {
+            &listed_filesystems
           }
+          ScopeKind::Filesystem => &filesystems,
+          ScopeKind::Container => &containers,
           ScopeKind::EncryptionKey => &encryption_keys,
           ScopeKind::Provider => &providers,
           ScopeKind::ManagedGroup => &managed_groups,
           ScopeKind::Global => &ALL,
         };
-        visit_with_lists(
-          &mut sink,
-          self.user,
-          *capability,
-          scope,
-          origin,
-        );
+        sink(*capability, scope, origin);
       }
     }
   }
@@ -1769,9 +1729,7 @@ impl Grants {
   /// where the policy takes the capability from: its own list, and
   /// each role holding it. `roles` holds each policy's roles'
   /// capabilities, index aligned with the policies, then with each
-  /// one's `roles`. A list one source gives on one scope through
-  /// several of its capabilities is listed once, as held directly
-  /// when it is.
+  /// one's `roles`.
   pub(crate) fn sourced(
     &self,
     roles: &[Vec<Vec<Capability>>],
@@ -1781,20 +1739,18 @@ impl Grants {
       if scope.is_empty() {
         return;
       }
-      // The capability the policy grants: a list's own, or the one
-      // it comes with.
-      let granted = origin.via.unwrap_or(capability);
       let sources = match origin.policy {
         None => vec![GrantSource::Implied],
         Some(policy) => {
           let mut sources = Vec::new();
-          if self.policies[policy].capabilities.contains(&granted) {
+          if self.policies[policy].capabilities.contains(&capability)
+          {
             sources.push(GrantSource::Policy(policy));
           }
           for (role, held) in
             roles.get(policy).into_iter().flatten().enumerate()
           {
-            if held.contains(&granted) {
+            if held.contains(&capability) {
               sources.push(GrantSource::Role { policy, role });
             }
           }
@@ -1806,19 +1762,17 @@ impl Grants {
         }
       };
       for source in sources {
-        match sourced.iter_mut().find(|grant| {
+        let listed = sourced.iter().any(|grant| {
           grant.capability == capability
             && grant.source == source
             && grant.scope == *scope
-        }) {
-          Some(listed) if origin.via.is_none() => listed.via = None,
-          Some(_) => {}
-          None => sourced.push(SourcedGrant {
+        });
+        if !listed {
+          sourced.push(SourcedGrant {
             capability,
             scope: scope.clone(),
             source,
-            via: origin.via,
-          }),
+          });
         }
       }
     });
@@ -1837,45 +1791,14 @@ struct Origin {
   /// The index of the granting policy in [Grants::policies], None
   /// for implied group access.
   policy: Option<usize>,
-  /// The capability the grant is of, when it gives this one as a
-  /// list ([Capability::implied_lists]).
-  via: Option<Capability>,
 }
 
-/// Reports `capability` on `scope`, then each list it implies
-/// ([Capability::implied_lists]) as given through it.
-fn visit_with_lists(
-  sink: &mut impl FnMut(Capability, &Scope, Origin),
-  user: bool,
-  capability: Capability,
-  scope: &Scope,
-  origin: Origin,
-) {
-  sink(capability, scope, origin);
-  // A path entry lists its filesystem (the container's list), and
-  // what it covers (its own area's).
-  let containers = scope.containers_listed();
-  for list in capability.implied_lists() {
-    // The mappings are the environments' configuration: a user
-    // lists them where it reads the secrets, a device has no use
-    // for them.
-    if !user && list == Capability::MappingList {
-      continue;
-    }
-    let scope = if list.area() == capability.area() {
-      scope
-    } else {
-      &containers
-    };
-    sink(
-      list,
-      scope,
-      Origin {
-        via: Some(capability),
-        ..origin
-      },
-    );
-  }
+/// The `reader` role's capabilities: what implied group access
+/// grants (see [Grants::visit]).
+fn reader_capabilities() -> &'static [Capability] {
+  builtin_role("reader")
+    .map(|role| role.flattened())
+    .unwrap_or_default()
 }
 
 /// One grant of [Grants::sourced]: a capability on a scope, from a
@@ -1886,9 +1809,6 @@ pub(crate) struct SourcedGrant {
   pub capability: Capability,
   pub scope: Scope,
   pub source: GrantSource,
-  /// The capability this grant is of, when it gives this one as a
-  /// list.
-  pub via: Option<Capability>,
 }
 
 /// Where a [SourcedGrant] comes from.
@@ -2539,7 +2459,7 @@ mod tests {
   }
 
   /// A policy's roles and capabilities apply to the scope of each
-  /// one's kind, with the lists they imply, and nothing else.
+  /// one's kind, and nothing else.
   #[test]
   fn policies_grant_on_their_scopes() {
     let access = user_access(vec![
@@ -2560,16 +2480,15 @@ mod tests {
       access.ids(Capability::EncryptionKeyWrap),
       ids(&["k1"])
     );
-    // Any capability on an entity implies its list and its
-    // container's.
+    // The lists come with the `reader` role alone: `secret:create`
+    // and the wrap grant none.
     for (list, granted) in [
-      (Capability::SecretList, ids(&["e1", "e2"])),
-      (Capability::EnvironmentList, ids(&["e1", "e2"])),
+      (Capability::SecretList, ids(&["e1"])),
+      (Capability::EnvironmentList, ids(&["e1"])),
+      (Capability::MappingList, ids(&["e1"])),
       (Capability::FileList, ids(&["f1"])),
       (Capability::FilesystemList, ids(&["f1"])),
-      (Capability::EncryptionKeyList, ids(&["k1"])),
-      // Reading the secrets shows their mappings.
-      (Capability::MappingList, ids(&["e1"])),
+      (Capability::EncryptionKeyList, ids(&[])),
     ] {
       assert_eq!(access.ids(list), granted, "{list}");
     }
@@ -2585,7 +2504,6 @@ mod tests {
         Capability::FileList,
         Capability::FilesystemList,
         Capability::EncryptionKeyWrap,
-        Capability::EncryptionKeyList,
       ])
     );
     assert!(access.require(Capability::UserCreate).is_err());
@@ -2607,8 +2525,8 @@ mod tests {
     );
   }
 
-  /// Write does not imply read: a write-only grant reaches the
-  /// names (its implied lists), never the values.
+  /// Write implies neither read nor list: a write-only grant
+  /// reaches no name and no value.
   #[test]
   fn write_only() {
     let access = device_access(vec![policy(
@@ -2621,10 +2539,10 @@ mod tests {
     let e1 = EnvironmentId(String::from("e1"));
     let f1 = FilesystemId(String::from("f1"));
     assert!(access.allows(Capability::SecretUpdate, &e1));
-    assert!(access.allows(Capability::SecretList, &e1));
+    assert!(!access.allows(Capability::SecretList, &e1));
     assert!(!access.allows(Capability::SecretRead, &e1));
     assert!(access.allows(Capability::FileCreate, &f1));
-    assert!(access.allows(Capability::FileList, &f1));
+    assert!(!access.allows(Capability::FileList, &f1));
     assert!(!access.allows(Capability::FileRead, &f1));
   }
 
@@ -2636,11 +2554,17 @@ mod tests {
     let reader = policy(&["reader"], &[], &["e1"], &[], &[]);
     assert_eq!(
       reader.effective_capabilities,
-      [Capability::SecretRead]
+      [
+        Capability::SecretList,
+        Capability::SecretRead,
+        Capability::EnvironmentList,
+        Capability::MappingList,
+      ]
     );
     let access = device_access(vec![reader]);
     assert!(!access.holds(Capability::FileRead));
     assert!(!access.holds(Capability::FileList));
+    assert!(!access.holds(Capability::FilesystemList));
   }
 
   /// The effective capabilities union the roles' (includes
@@ -2665,11 +2589,16 @@ mod tests {
     assert_eq!(
       effective,
       [
+        Capability::SecretList,
         Capability::SecretRead,
         Capability::SecretUpdate,
         Capability::SecretPurge,
+        Capability::FileList,
         Capability::FileRead,
         Capability::FileUpdate,
+        Capability::EnvironmentList,
+        Capability::MappingList,
+        Capability::FilesystemList,
       ]
     );
     assert!(
@@ -2709,7 +2638,6 @@ mod tests {
       Capability::SecretRead,
       Capability::SecretCreate,
       Capability::SecretList,
-      Capability::EnvironmentList,
     ] {
       assert_eq!(access.ids(capability), None, "{capability}");
     }
@@ -2733,8 +2661,9 @@ mod tests {
       access.ids(Capability::CheckpointUpdate),
       ids(&["e1", "f1"])
     );
-    assert_eq!(access.ids(Capability::EnvironmentList), ids(&["e1"]));
-    assert_eq!(access.ids(Capability::FilesystemList), ids(&["f1"]));
+    // No list comes with it.
+    assert_eq!(access.ids(Capability::EnvironmentList), ids(&[]));
+    assert_eq!(access.ids(Capability::FilesystemList), ids(&[]));
   }
 
   /// Each container kind of a checkpoint capability is a scope of
@@ -2866,15 +2795,14 @@ mod tests {
     ] {
       assert!(!device.holds(capability), "{capability}");
     }
-    // Only the containers its secret and file capabilities list.
-    assert_eq!(
-      device.ids(Capability::EnvironmentList),
-      ids(&["e1", "e2"])
-    );
+    // Nor an environment's list: no environment capability applies
+    // to a device.
+    assert_eq!(device.ids(Capability::EnvironmentList), ids(&[]));
   }
 
-  /// Implied access grants the two reads on what the groups name,
-  /// and the lists they imply, never a write.
+  /// Implied access grants the `reader` role's capabilities on what
+  /// the groups name, never a write; a device holds those that
+  /// apply to it.
   #[test]
   fn implied_access_reads_only() {
     let grants = |user| Grants {
@@ -2901,13 +2829,12 @@ mod tests {
         Capability::FilesystemList,
       ])
     );
-    // A device has no use for the mappings.
+    // A device holds no environment or mapping capability.
     assert_eq!(
       held(&grants(false).access()),
       HashSet::from([
         Capability::SecretRead,
         Capability::SecretList,
-        Capability::EnvironmentList,
         Capability::FileRead,
         Capability::FileList,
         Capability::FilesystemList,
@@ -2916,9 +2843,8 @@ mod tests {
   }
 
   /// Each grant keeps its source: a policy's own capability, each
-  /// role holding it, implied access. A list keeps the capability it
-  /// comes with, listed once per source and scope, as held directly
-  /// when it is. The sources' scopes union to the access.
+  /// role holding it, implied access. The sources' scopes union to
+  /// the access.
   #[test]
   fn sourced_grants() {
     use super::{GrantSource, Scope, SourcedGrant};
@@ -2970,11 +2896,10 @@ mod tests {
     let on = |ids: &[&str]| {
       Scope::Ids(ids.iter().map(|id| id.to_string()).collect())
     };
-    let grant = |capability, scope, source, via| SourcedGrant {
+    let grant = |capability, scope, source| SourcedGrant {
       capability,
       scope,
       source,
-      via,
     };
     assert_eq!(
       of(Capability::SecretRead),
@@ -2982,54 +2907,41 @@ mod tests {
         grant(
           Capability::SecretRead,
           on(&["e2"]),
-          GrantSource::Implied,
-          None
+          GrantSource::Implied
         ),
         grant(
           Capability::SecretRead,
           on(&["e1"]),
-          GrantSource::Policy(0),
-          None
+          GrantSource::Policy(0)
         ),
         grant(
           Capability::SecretRead,
           on(&["e1"]),
           GrantSource::Role { policy: 0, role: 0 },
-          None
         ),
       ]
     );
-    // Named by the policy, and implied by its `secret:read` (and by
-    // the role's `file:read`, which reaches no environment).
+    // Named by the policy, held by its `reader` role, and granted by
+    // implied access (the `reader` role's capabilities).
     let lists = of(Capability::EnvironmentList);
     assert!(lists.contains(&grant(
       Capability::EnvironmentList,
       on(&["e1"]),
       GrantSource::Policy(0),
-      None
     )));
     assert!(lists.contains(&grant(
       Capability::EnvironmentList,
       on(&["e1"]),
       GrantSource::Role { policy: 0, role: 0 },
-      Some(Capability::SecretRead)
     )));
     assert!(lists.contains(&grant(
       Capability::EnvironmentList,
       on(&["e2"]),
       GrantSource::Implied,
-      Some(Capability::SecretRead)
     )));
     assert_eq!(lists.len(), 3, "{lists:#?}");
-    assert_eq!(
-      of(Capability::EncryptionKeyList),
-      [grant(
-        Capability::EncryptionKeyList,
-        on(&["k1"]),
-        GrantSource::Policy(1),
-        Some(Capability::EncryptionKeyWrap)
-      )]
-    );
+    // `encryption_key:wrap` grants no list.
+    assert!(of(Capability::EncryptionKeyList).is_empty());
     // The sources union to the access, capability by capability.
     let access = grants.access();
     for capability in Capability::iter() {
@@ -3173,14 +3085,6 @@ mod tests {
     assert!(access.reaches(Capability::UserList, &groups(&["dev"])));
     assert!(!access.holds(Capability::UserRead));
     assert_eq!(access.managed_groups(), Some(ids(&["ops"])));
-    assert_eq!(
-      access
-        .principals("device")
-        .and_then(|principals| principals.groups),
-      Some(vec![String::from("ops")])
-    );
-    assert!(access.principals("onboarding_key").is_some());
-    assert!(access.principals("user").is_some());
     assert!(
       access.principals_reached(Capability::UserRead).is_none()
     );
@@ -3431,9 +3335,10 @@ mod tests {
   /// A path entry (`<fs id>/<path>`, `<fs id>/<path>/*`) covers the
   /// node at the path, or everything below the folder there, never
   /// the folder itself or a sibling sharing the prefix; it lists the
-  /// filesystem (the implied `filesystem:list`) and the way down to
-  /// it; the subset rule covers a path entry by the filesystem, the
-  /// same entry or a folder entry above it, never by the children.
+  /// filesystem (`filesystem:list` through the entry) and the way
+  /// down to it; the subset rule covers a path entry by the
+  /// filesystem, the same entry or a folder entry above it, never
+  /// by the children.
   #[test]
   fn path_entries() {
     let fs = FilesystemId::from_u128(1);
@@ -3441,7 +3346,11 @@ mod tests {
     let entry = |path: &str| format!("{}/{path}", fs.0);
     let held = Grants::of_policies(vec![policy(
       &[],
-      &[Capability::FileRead],
+      &[
+        Capability::FileList,
+        Capability::FileRead,
+        Capability::FilesystemList,
+      ],
       &[],
       &[&entry("certs/*"), &entry("notes/readme.md")],
       &[],

@@ -460,16 +460,15 @@ impl ReadRequest {
       ListUsers(_) | GetUser(_) => needs(UserRead),
 
       // ==== DEVICE ====
-      // Every device capability implies the list. The public keys
-      // need `device:read`: cleared without it, and the recovery
-      // keys are its own read.
+      // The public keys need `device:read`: cleared without it, and
+      // the recovery keys are its own read.
       ListDevices(_) | GetDevice(_) => needs(DeviceList),
       ListRecoveryKeys(_) => needs(DeviceRead),
       GetDevicePublicKeyInfo(_) => SelfService,
 
       // ==== ONBOARDING KEY ====
-      // Every onboarding key capability implies the list. The
-      // public key needs `onboarding_key:read`: cleared without it.
+      // The public key needs `onboarding_key:read`: cleared without
+      // it.
       ListOnboardingKeys(_) | GetOnboardingKey(_) => {
         needs(OnboardingKeyList)
       }

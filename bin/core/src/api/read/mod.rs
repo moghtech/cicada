@@ -966,8 +966,8 @@ impl Resolve<ReadArgs> for GetUsername {
     // usernames.
     client.users_only()?;
     let user = get_user(&self.user_id).await?;
-    // The own name needs nothing, another user's `user:list` within
-    // its groups (the base policy grants it over every group).
+    // The own name needs nothing, another user's `user:list`
+    // reaching it.
     let own = client.as_user().is_ok_and(|caller| {
       super::write::same_id(&caller.id, &user.id)
     });

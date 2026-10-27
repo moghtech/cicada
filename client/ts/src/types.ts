@@ -479,10 +479,10 @@ export type EnvironmentId = string;
  * Each capability applies to the policy scope of its
  * [Capability::scope_kind]. `list` shows an entity's name and
  * status. `read` shows more: the full record, or the values of
- * secrets and files. Holding any capability on an entity implies
- * its `list`, and its container's ([Capability::implied_lists]).
- * Otherwise capabilities are independent: an update does not imply
- * a read.
+ * secrets and files. Capabilities are independent: a capability
+ * grants the requests it names, an update implies no read and no
+ * capability implies a list. A policy names each one it grants, or
+ * grants a role bundling them ([super::role::BUILTIN_ROLES]).
  * 
  * The admin-only powers are no capability: no policy or role grants
  * them. Each variant's doc comment is its catalog description
@@ -3496,12 +3496,6 @@ export interface AccessSource {
 	/** The name of `role`. */
 	role_name?: string;
 	/**
-	 * The capability this grant is of, when it gives this one as a
-	 * list: any capability on a resource lists it and its container
-	 * (`secret:read` gives `secret:list` and `environment:list`).
-	 */
-	via?: Capability;
-	/**
 	 * Applies to everything of the capability's scope kind (a global
 	 * capability: held).
 	 */
@@ -5903,9 +5897,8 @@ export interface GetCountsResponse {
 
 /**
  * Get a device by id. Needs `device:list` on the device (within
- * the caller's managed groups), which every `device` capability
- * implies. The public keys come only with `device:read` on it:
- * cleared otherwise.
+ * the caller's managed groups). The public keys come only with
+ * `device:read` on it: cleared otherwise.
  * Response: [DeviceRecord].
  */
 export interface GetDevice {
@@ -6337,9 +6330,8 @@ export interface GetNodeInfo {
 
 /**
  * Get an onboarding key by id. Needs `onboarding_key:list` on the
- * key (within the caller's managed groups), which every
- * `onboarding_key` capability implies. The public key comes only
- * with `onboarding_key:read` on it: cleared otherwise.
+ * key (within the caller's managed groups). The public key comes
+ * only with `onboarding_key:read` on it: cleared otherwise.
  * Response: [OnboardingKeyRecord].
  */
 export interface GetOnboardingKey {
@@ -6842,9 +6834,9 @@ export enum DeviceSortBy {
 
 /**
  * List the devices within the caller's managed groups. Needs
- * `device:list`, which every `device` capability implies, and
- * lists the devices it reaches. Their public keys come only where
- * `device:read` reaches the device: cleared otherwise.
+ * `device:list`, and lists the devices it reaches. Their public
+ * keys come only where `device:read` reaches the device: cleared
+ * otherwise.
  * Response: [ListDevicesResponse].
  */
 export interface ListDevices {
@@ -6898,9 +6890,8 @@ export enum EncryptionKeySortBy {
 
 /**
  * List the encryption keys the client holds `encryption_key:list`
- * on (any key capability implies it). Users only (devices are
- * refused). Connection config is redacted without
- * `encryption_key:read` on the key.
+ * on. Users only (devices are refused). Connection config is
+ * redacted without `encryption_key:read` on the key.
  * Response: [ListEncryptionKeysResponse].
  */
 export interface ListEncryptionKeys {
@@ -6955,9 +6946,9 @@ export enum EnvironmentSortBy {
 /**
  * List secret environments, each with the calling client's
  * capabilities on it. Lists the active environments the client
- * holds `environment:list` on (any capability there implies it):
- * every environment for admins, the granted ones for everyone
- * else, by policy or implied by a group of the environment's path.
+ * holds `environment:list` on: every environment for admins, the
+ * granted ones for everyone else, by policy or by implied access
+ * through a group of the environment's path.
  * Response: [ListEnvironmentsResponse].
  */
 export interface ListEnvironments {
@@ -7293,10 +7284,9 @@ export enum OnboardingKeySortBy {
 
 /**
  * List the onboarding keys within the caller's managed groups.
- * Needs `onboarding_key:list`, which every `onboarding_key`
- * capability implies, and lists the keys it reaches. Their public
- * key comes only where `onboarding_key:read` reaches the key:
- * cleared otherwise.
+ * Needs `onboarding_key:list`, and lists the keys it reaches.
+ * Their public key comes only where `onboarding_key:read` reaches
+ * the key: cleared otherwise.
  * Response: [ListOnboardingKeysResponse].
  */
 export interface ListOnboardingKeys {
@@ -7409,10 +7399,9 @@ export enum ProviderSortBy {
 }
 
 /**
- * List the providers the client holds `provider:list` on (any
- * provider capability implies it). Users only (devices are
- * refused). Connection config is redacted without `provider:read`
- * on the provider.
+ * List the providers the client holds `provider:list` on. Users
+ * only (devices are refused). Connection config is redacted
+ * without `provider:read` on the provider.
  * Response: [ListProvidersResponse].
  */
 export interface ListProviders {
@@ -7493,9 +7482,8 @@ export enum SecretMappingSortBy {
 
 /**
  * List secret mappings. Users only (devices are refused). Clients
- * see the mappings of the environments they hold `mapping:list` on
- * (any mapping capability there implies it, and so does
- * `secret:read`), and never those of an archived environment,
+ * see the mappings of the environments they hold `mapping:list` on,
+ * and never those of an archived environment,
  * which are served to admins only (as [GetSecretMapping] has it).
  * Response: [ListSecretMappingsResponse].
  */
@@ -7651,12 +7639,11 @@ export interface ListSigningKeys {
  * config's and the stored ones) by id and name, with whether an
  * onboarding key is bound to each: what a client binding an
  * onboarding key to a rule picks from. The bound key's id and name
- * come only where the client sees the key (its onboarding key
- * capabilities reach the key's groups). Needs
- * `onboarding_key:list`, which every onboarding key capability
- * implies (403 otherwise), unlike the issuers' configuration,
- * which stays admin only ([ListTrustedIssuers]): ids, names and
- * status say nothing of what a rule accepts.
+ * come only where the client sees the key (its
+ * `onboarding_key:list` reaches the key's groups). Needs
+ * `onboarding_key:list` (403 otherwise), unlike the issuers'
+ * configuration, which stays admin only ([ListTrustedIssuers]):
+ * ids, names and status say nothing of what a rule accepts.
  * Response: [ListTrustedIssuerRulesResponse].
  */
 export interface ListTrustedIssuerRules {

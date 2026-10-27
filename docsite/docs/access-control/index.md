@@ -83,7 +83,7 @@ resource "cicada_onboarding_key" "app1" {
 | `app1/prod` | `app1/prod`                                        | None, since a filesystem name cannot have `/` |
 | `App1`      | Not `app1`. The match is case sensitive            | Not `app1`                                    |
 
-- **Read only access.** It grants `secret:read` on the environment and `file:read` on the filesystem, the same capabilities as the `reader` role. That covers secret reads, env file exports, Vault API reads, and interpolation into files. Write access requires a policy.
+- **Read only access.** It grants the `reader` role's capabilities on the environment and on the filesystem. That covers secret reads, env file exports, Vault API reads, and interpolation into files. Write access requires a policy.
 - **Disable implied access** for users or devices in the config. See [Advanced Setup](../setup/advanced.mdx#implied-group-access).
 
 ## Policies
@@ -119,38 +119,25 @@ resource "cicada_policy" "platform" {
 
 ### Capabilities
 
-A capability names one action on one kind of resource, as `resource:verb`. See the full list under [Roles and Capabilities](./roles-and-capabilities.md#capabilities).
+A capability names one action on one kind of resource, as `resource:verb`. They are granted independently. For example, `secret:update` on an environment allows updating its secrets, while listing them requires `secret:list`, reading their values `secret:read`, and reading the environment metadata `environment:list`.
 
-#### List and read
+Note that a policy can grant write without read. The `release-ci` policy above holds `secret:create` and `secret:update` alone, so the CI client may set values but not read any back, nor list the names.
 
-- `:list` capabilities grant access to only names and metadata. `:read` grants the values or contents.
-- `:list` capabilities are implied as required by other capabilities. For example, `secret:update` on an environment implies `secret:list` and `environment:list`. In contrast, `:read` is not implied. Clients with only `:update` capabilities may update values but not read them.
-
-#### Write-only grants
-
-A policy can grant write without read. The `release-ci` policy above holds `secret:create` and `secret:update` alone, so a CI may set values but can never read any back. Clients still sees the secrets' names through the implied `secret:list` capability.
-
-- A write's answer carries no value when the client lacks the read.
-- A secret write answers `data: null` without `secret:read` in the environment.
-- A file write answers `data: null` without `file:read` on the node.
-- The writes comparing against the current values open with the read. `UpdateEnvironmentEnvFile` and `SyncFilesystemFiles` are refused with `403` without it, see [Requests needing several capabilities](#requests-needing-several-capabilities).
+See the [full capability list here](./roles-and-capabilities.md#capabilities).
 
 #### Renames and moves
 
-A name or a parent is an address. Mounts, the loader, interpolation, the Vault API, and `WrapKey` find things by it. Changing one breaks what depends on it. Renames and moves therefore require capabilities of their own.
+Renaming or moving some resources can break dependent devices, so access is gated behind specific `:rename` and `:move` capabilities.
 
-| Verb      | Changes                 | Exists on                                                      |
-| --------- | ----------------------- | -------------------------------------------------------------- |
-| `:rename` | A name, in place        | Environments, filesystems, secrets, files, and encryption keys |
-| `:move`   | A parent or a container | Environments, secrets, files, and secret mappings              |
-| `:update` | The remaining fields    | Every entity                                                   |
+| Verb      | Changes                         | Exists on                                                      |
+| --------- | ------------------------------- | -------------------------------------------------------------- |
+| `:rename` | The name                        | Environments, filesystems, secrets, files, and encryption keys |
+| `:move`   | An attached parent or container | Environments, secrets, files, and secret mappings              |
+| `:update` | Any remaining fields            | Every entity                                                   |
 
-- A label is no address. Providers, secret mappings, checkpoints, policies, roles, users, devices, and onboarding keys are renamed through their `:update`.
-- A request setting several parts needs the capability of each. `UpdateSecret` with a new `name` and `description` requires `secret:rename` and `secret:update`.
-- A request that only renames needs no `:update`.
-- A name or a parent sent unchanged is no rename or move, and needs nothing more.
-- An environment's path changes with its name or its parent. The paths of its descendants change with it. A rename or a move therefore requires `environment:rename` or `environment:move` on each of them.
-- A move also requires `secret:read` on each of them. It can hand them to the holders of a [subtree entry](#subtree-entries).
+- Other resource's names are non-functional, no more than simple labels, so do not need this additional protection. Providers, secret mappings, checkpoints, policies, roles, users, devices, and onboarding keys can be renamed only with `:update`.
+- A request changing several fields needs to hold all required capabilities, or the entire update will fail. For example, `UpdateSecret` with a new `name` and `description` requires both `secret:rename` and `secret:update`.
+- An environment's path also changes with its parent's name, so a rename or a move to a parent environment requires `environment:rename` or `environment:move` on all its child environments as well. A move also requires `secret:read` on every environment it moves. They land below the new parent, where the holders of a [subtree entry](#subtree-entries) read everything. It requires `secret:read` on the new parent as well, since the moved environments' readers inherit its secrets.
 - A file's path changes with its name or its parent. The paths of everything below a folder change with it. A rename or a move therefore requires `file:rename` or `file:move` on the node and on everything below it.
 - A rename or a move of a node also requires `file:read` on the node and everything below it, and `file:create` covering the path it lands at. The node lands at a new path, which hands it to that path's readers through a [path entry](#path-entries). The rule holds for every holder, so it tells nothing of where path entries exist.
 - The [naming rule](#naming) applies on top while implied access is on.
@@ -230,8 +217,9 @@ An encryption key an admin flags [`kms`](../encryption.md#cicada-as-a-kms) serve
 
 #### Devices and workload users
 
-- A device holds the `secret:` and `file:` capabilities alone, with the lists they imply. It sees the environments and filesystems of what it reads, but never their secret mappings.
+- A device holds the `secret:` and `file:` capabilities, and `filesystem:list`, which resolves the filesystems it mounts.
 - A device never holds any other capability. A policy granting one to a device's groups reaches the users in them alone.
+- Mounting a filesystem requires `filesystem:list`, `file:list`, and `file:read` on it. Mounting an environment requires `secret:read`. The `reader` role and [implied access](#implied-access) grant all of these.
 - A device never holds `encryption_key:wrap`, from a policy or from implied access. `WrapKey` and `UnwrapKey` serve another Cicada Core. That Core connects as a user, with an API key, a signing key, or a workload identity.
 - Workload users hold capabilities through their rule's groups, like any user. They are never admins, so they never hold an admin-only power.
 
@@ -423,7 +411,7 @@ resource "cicada_policy" "cert_readers" {
 ```
 
 - **Every file capability.** The entry applies to the `file:` capabilities, and to the checkpoint capabilities on the files it covers. The `filesystem:` capabilities stay per whole filesystem.
-- **The way down.** A holder lists the filesystem and sees the folders on the way down to the entry. `ListNodes` on an ancestor shows the folder leading to the entry and nothing else there. A folder nothing is held at or below is refused with `403`. `GetFilesystemFiles` returns the covered files alone. Search, the counts, and the archive listings show the covered nodes.
+- **The way down.** `filesystem:list` on the entry lists the filesystem, and `file:list` on it shows the folders on the way down to the entry. `ListNodes` on an ancestor shows the folder leading to the entry and nothing else there. A folder nothing is held at or below is refused with `403`. `GetFilesystemFiles` returns the covered files alone. Search, the counts, and the archive listings show the covered nodes.
 - **Held by path.** The filesystem is held by id and the path by its text. The path need not exist when the policy is written. A folder a later sync creates at the path is covered at once. A folder renamed or moved away leaves the entry, and a folder placed at the path takes it. A filesystem rename changes nothing.
 - **Archives.** A folder entry covers the archived nodes below it. A restore shows one to the entry's holders again. It requires `file:restore` on the node by the path it comes back to.
 - **Renames, moves, and copies.** A node landing at a covered path is handed to the entry's holders. Every rename, move, and copy therefore requires `file:read` on what it changes and `file:create` covering where it lands, see [Renames and moves](#renames-and-moves). Taking a path someone holds hands them only what the taker puts there.
@@ -950,11 +938,10 @@ Both reads need `policy:read` and the read of the principal. Each must reach the
 - `paths` lists the [path entries](#path-entries) granting the capability, as the policies write them. `path_names` names each by the filesystem's name followed by the path, as in `tls/certs/*`. `ids` lists no filesystem through them.
 - `all_kinds` names a container kind a checkpoint capability is held on whole, `Environment` or `Filesystem`, while `all` is `false`. Its `ids` then list the containers of the other kind.
 - A global capability reads `all: true` when held.
-- `via` names the capability a list comes with. `secret:update` on an environment gives `secret:list` and `environment:list` there. Their sources read `"via": "secret:update"`.
 - An admin reads `admin: true`. It holds every capability on everything, and no capability is listed.
 - A disabled principal is listed with what its grants give once it is enabled. Its `enabled` is `false`, and Core refuses its requests meanwhile.
 - `groups` holds the principal's groups. `implied_access` says whether implied access applies to the principal's kind, by the Core config.
-- A device lists the `secret:` and `file:` capabilities alone, with the lists they imply. See [Devices and workload users](#devices-and-workload-users).
+- A device lists the `secret:` and `file:` capabilities and `filesystem:list` alone. See [Devices and workload users](#devices-and-workload-users).
 
 ### Explaining a capability
 
@@ -984,7 +971,6 @@ Dana is a user in the `developers` group of [Separating duties](#separating-duti
       "policy_name": "dev-team",
       "role": "writer",
       "role_name": "writer",
-      "via": null,
       "all": false,
       "ids": ["env_..."],
       "names": ["app/dev"]

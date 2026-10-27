@@ -27,9 +27,9 @@ pub fn list_environments() {}
 
 /// List secret environments, each with the calling client's
 /// capabilities on it. Lists the active environments the client
-/// holds `environment:list` on (any capability there implies it):
-/// every environment for admins, the granted ones for everyone
-/// else, by policy or implied by a group of the environment's path.
+/// holds `environment:list` on: every environment for admins, the
+/// granted ones for everyone else, by policy or by implied access
+/// through a group of the environment's path.
 /// Response: [ListEnvironmentsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

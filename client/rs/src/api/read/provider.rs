@@ -26,10 +26,9 @@ use crate::{
 )]
 pub fn list_providers() {}
 
-/// List the providers the client holds `provider:list` on (any
-/// provider capability implies it). Users only (devices are
-/// refused). Connection config is redacted without `provider:read`
-/// on the provider.
+/// List the providers the client holds `provider:list` on. Users
+/// only (devices are refused). Connection config is redacted
+/// without `provider:read` on the provider.
 /// Response: [ListProvidersResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

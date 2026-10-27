@@ -257,7 +257,7 @@ pub(super) async fn health_suite() {
       Capability::HealthRead,
       Capability::EncryptionKeyList,
       Capability::FilesystemList,
-      Capability::OnboardingKeyRead,
+      Capability::OnboardingKeyList,
     ]),
     environments: None,
     filesystems: scope(Some(vec![rotating.id.clone()])),

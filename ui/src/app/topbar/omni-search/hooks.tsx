@@ -152,13 +152,13 @@ export function useOmniSearch(): {
             leftSection: <ICONS.User size="1.3rem" />,
             onClick: () => nav("/users"),
           },
-          page({ area: "device" }) && {
+          page("device:list") && {
             id: "Devices",
             label: "Devices",
             leftSection: <ICONS.Device size="1.3rem" />,
             onClick: () => nav("/devices"),
           },
-          page({ area: "onboarding_key" }) && {
+          page("onboarding_key:list") && {
             id: "Onboarding Keys",
             label: "Onboarding Keys",
             leftSection: <ICONS.OnboardingKey size="1.3rem" />,
