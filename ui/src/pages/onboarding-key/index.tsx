@@ -117,8 +117,12 @@ function OnboardingKeyPage() {
   const [deleteAfter, setDeleteAfter] = useState(savedDeleteAfter);
   useEffect(() => setDeleteAfter(savedDeleteAfter), [savedDeleteAfter]);
   // A key bound to a trusted issuer rule holds no key pair: its
-  // issuer and rule are edited instead of a public key.
-  const bound = !!onboardingKey && !onboardingKey.public_key;
+  // issuer and rule are edited instead of a public key. The rule
+  // tells, since Core clears the public key without
+  // onboarding_key:read on the key.
+  const bound = !!onboardingKey && !!onboardingKey.rule_id;
+  const canRead =
+    !!onboardingKey && manages(access, "onboarding_key:read", onboardingKey);
   const savedIssuerId = onboardingKey?.issuer_id ?? "";
   const savedRuleId = onboardingKey?.rule_id ?? "";
   const [issuerId, setIssuerId] = useState(savedIssuerId);
@@ -202,6 +206,10 @@ function OnboardingKeyPage() {
                   </Text>
                 )}
               </>
+            ) : !canRead ? (
+              <Text c="dimmed" fz="sm">
+                Seeing the public key takes onboarding_key:read.
+              </Text>
             ) : (
               <>
                 <Text ff="monospace">Public Key:</Text>

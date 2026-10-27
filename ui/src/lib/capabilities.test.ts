@@ -42,6 +42,7 @@ const {
   ProviderConnect,
   UserUpdate,
   LogRead,
+  DeviceList,
 } = Types.Capability;
 
 const NO_SCOPES = {
@@ -359,7 +360,7 @@ describe("impliedLists", () => {
     [CheckpointDelete, [EnvironmentList, FilesystemList]],
     [EncryptionKeyWrap, [EncryptionKeyList]],
     [UserSession, [UserList]],
-    [DeviceCommand, []],
+    [DeviceCommand, [DeviceList]],
     [LogRead, []],
   ])("%s: %j", (capability, lists) => {
     expect(impliedLists(capability, CAPABILITIES)).toEqual(lists);

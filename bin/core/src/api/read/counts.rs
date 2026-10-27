@@ -65,8 +65,9 @@ impl Resolve<ReadArgs> for GetCounts {
     // shows it, none at all for a client seeing none of them.
     let scope = AccessCountScope {
       users: grants.principals_reached(Capability::UserRead),
-      devices: grants.principals("device"),
-      onboarding_keys: grants.principals("onboarding_key"),
+      devices: grants.principals_reached(Capability::DeviceList),
+      onboarding_keys: grants
+        .principals_reached(Capability::OnboardingKeyList),
       policies: grants.principals_reached(Capability::PolicyRead),
       credentials: grants
         .principals_reached(Capability::UserCredential),

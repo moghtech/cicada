@@ -33,7 +33,6 @@ impl std::fmt::Display for Requirement {
       CheckpointList => f.write_str("file:list | secret:list"),
       CheckpointRead => f.write_str("file:read | secret:read"),
       OwnOr(capability) => write!(f, "own | {capability}"),
-      Area(area) => write!(f, "any {area} capability"),
       Admin => f.write_str("admin"),
       SelfService => f.write_str("self-service"),
       Open => f.write_str("open"),
@@ -461,14 +460,18 @@ impl ReadRequest {
       ListUsers(_) | GetUser(_) => needs(UserRead),
 
       // ==== DEVICE ====
-      ListDevices(_) | GetDevice(_) | ListRecoveryKeys(_) => {
-        Area("device")
-      }
+      // Every device capability implies the list. The public keys
+      // need `device:read`: cleared without it, and the recovery
+      // keys are its own read.
+      ListDevices(_) | GetDevice(_) => needs(DeviceList),
+      ListRecoveryKeys(_) => needs(DeviceRead),
       GetDevicePublicKeyInfo(_) => SelfService,
 
       // ==== ONBOARDING KEY ====
+      // Every onboarding key capability implies the list. The
+      // public key needs `onboarding_key:read`: cleared without it.
       ListOnboardingKeys(_) | GetOnboardingKey(_) => {
-        Area("onboarding_key")
+        needs(OnboardingKeyList)
       }
 
       // ==== POLICY ====
@@ -534,7 +537,7 @@ impl ReadRequest {
       ListLoginProviders(_) | ListTrustedIssuers(_) => Admin,
       // For binding onboarding keys: the bound key's name only where
       // the client sees the key.
-      ListTrustedIssuerRules(_) => Area("onboarding_key"),
+      ListTrustedIssuerRules(_) => needs(OnboardingKeyList),
 
       // ==== ENCRYPTION KEY ====
       // Full records need `encryption_key:read`; the rest come

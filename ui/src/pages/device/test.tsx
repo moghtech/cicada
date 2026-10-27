@@ -123,8 +123,8 @@ afterEach(() => {
 describe("DevicePage capabilities", () => {
   /** The public keys and the recovery keys take device:credential
    * alone: no device:update needed. */
-  it("offers the keys to device:credential alone", async () => {
-    member("device:credential");
+  it("offers the keys to device:credential, seen through device:read", async () => {
+    member("device:read", "device:credential");
     serve();
     await renderPage();
     expect(
@@ -172,5 +172,37 @@ describe("DevicePage capabilities", () => {
       ),
     );
     expect(mocks.write).not.toHaveBeenCalled();
+  });
+});
+
+describe("DevicePage key tier", () => {
+  /** The public keys and the recovery keys are the record's read:
+   * Core clears the keys and refuses the recovery keys without
+   * device:read on the device, so the page says so instead. */
+  it("hides the keys without device:read", async () => {
+    member("device:update", "device:credential");
+    serve();
+    await renderPage();
+    expect(
+      await screen.findByText("Seeing the keys takes device:read."),
+    ).toBeInTheDocument();
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "ListRecoveryKeys",
+      expect.anything(),
+    );
+  });
+
+  it("shows the keys with device:read", async () => {
+    member("device:read");
+    serve();
+    await renderPage();
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("ListRecoveryKeys", {
+        device: "dev1",
+      }),
+    );
+    expect(
+      screen.queryByText("Seeing the keys takes device:read."),
+    ).not.toBeInTheDocument();
   });
 });

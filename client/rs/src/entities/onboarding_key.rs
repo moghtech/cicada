@@ -58,6 +58,17 @@ pub struct OnboardingKeyRecord {
   pub updated_at: Iso8601Timestamp,
 }
 
+impl OnboardingKeyRecord {
+  /// Strips what `onboarding_key:read` serves: the public key. The
+  /// rest (name, status, groups, rule, settings) is what
+  /// `onboarding_key:list` shows. A key bound to a trusted issuer
+  /// rule holds no public key to begin with: `rule_id` tells the
+  /// two apart. New fields must be classified here deliberately.
+  pub fn redact_keys(&mut self) {
+    self.public_key.clear();
+  }
+}
+
 #[typeshare(serialized_as = "string")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

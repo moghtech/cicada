@@ -346,8 +346,57 @@ describe("OnboardingKeyPage capabilities", () => {
     expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
     expect(screen.getByRole("switch")).toBeDisabled();
     expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
+    // The read does not reach the key either: its public key is
+    // Core's to clear, and the page says so.
     expect(
-      screen.getByRole("button", { name: "Save public key" }),
-    ).toBeDisabled();
+      screen.getByText("Seeing the public key takes onboarding_key:read."),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("OnboardingKeyPage key tier", () => {
+  /** The public key is the record's read: Core clears it without
+   * onboarding_key:read on the key, so the page says so instead of
+   * an empty key. A key bound to a rule still shows its rule. */
+  function asOpsUpdater() {
+    mocks.admin = false;
+    mocks.grants = [
+      { capability: "onboarding_key:update", all: false, ids: ["ops"] },
+    ];
+  }
+  const renderPage = () =>
+    renderApp(<OnboardingKeyPage />, {
+      path: "/onboarding-keys/:onboardingKey",
+      at: "/onboarding-keys/ok1",
+    });
+
+  it("hides the public key without onboarding_key:read", async () => {
+    asOpsUpdater();
+    serve([onboardingKey({ groups: ["ops"], public_key: "" })]);
+    renderPage();
+    expect(
+      await screen.findByText(
+        "Seeing the public key takes onboarding_key:read.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Save public key")).not.toBeInTheDocument();
+  });
+
+  it("still shows a bound key's rule without the read", async () => {
+    asOpsUpdater();
+    serve([
+      onboardingKey({
+        groups: ["ops"],
+        public_key: "",
+        issuer_id: "k8s",
+        rule_id: "periphery",
+      }),
+    ]);
+    renderPage();
+    // An updater edits the rule: its inputs carry the saved values.
+    expect(await screen.findByDisplayValue("periphery")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Seeing the public key takes onboarding_key:read."),
+    ).not.toBeInTheDocument();
   });
 });

@@ -15,6 +15,7 @@ use mogh_error::{
 };
 use mogh_resolver::Resolve;
 
+use crate::api::read::redact_unreached;
 use crate::{
   api::{
     requirement::device_update,
@@ -116,7 +117,14 @@ impl Resolve<WriteArgs> for CreateDevice {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    query::device::create_device(self).await
+    let mut device = query::device::create_device(self).await?;
+    // The answer on the reads' tier: the public keys with
+    // `device:read` on the device (an onboarding key, which has no
+    // grants, keeps the keys it just registered).
+    if let Some(access) = &access {
+      redact_unreached(access, std::slice::from_mut(&mut device));
+    }
+    Ok(device)
   }
 }
 
@@ -212,7 +220,7 @@ impl Resolve<WriteArgs> for UpdateDevice {
     // connection so the reconnect re-authenticates against the
     // fresh row.
     registry::kick(&device.id.0, "device updated");
-    Ok(device)
+    Ok(served(&access, device))
   }
 }
 
@@ -239,7 +247,7 @@ impl Resolve<WriteArgs> for DeleteDevice {
       })
       .await?;
     registry::kick(&device.id.0, "device deleted");
-    Ok(device)
+    Ok(served(&access, device))
   }
 }
 
@@ -268,6 +276,7 @@ impl Resolve<WriteArgs> for BatchDeleteDevices {
       registry::kick(&device.id.0, "device deleted");
     }
     in_request_order(&mut devices, &self.ids, |device| &device.id);
+    redact_unreached(&access, &mut devices);
     Ok(devices)
   }
 }
@@ -382,4 +391,11 @@ impl Resolve<WriteArgs> for RetireOtherDevicePublicKeys {
     }
     Ok(RetireOtherDevicePublicKeysResponse { retired })
   }
+}
+
+/// The device record a write answers with, on the tier of the reads
+/// ([redact_unreached]): its keys with `device:read` reaching it.
+fn served(access: &Access, mut record: DeviceRecord) -> DeviceRecord {
+  redact_unreached(access, std::slice::from_mut(&mut record));
+  record
 }

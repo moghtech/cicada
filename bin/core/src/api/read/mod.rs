@@ -131,6 +131,57 @@ config_record!(
     EncryptionKeyRead;
 );
 
+/// A principal record whose keys take its `:read` capability: the
+/// devices (their public keys; the recovery keys are a read of
+/// their own) and the onboarding keys (their public key). Any
+/// capability of the area lists it (its `:list`, implied by the
+/// others), redacted to the record's own `redact_keys`, next to its
+/// fields in cicada_client. Every surface serving these records
+/// (their List / Get reads, Search, the writes' answers) applies it
+/// through [redact_unreached], so the tier is decided in one place.
+pub(crate) trait PrincipalRecord {
+  /// The capability its keys need.
+  const READ: Capability;
+  /// The groups the capability has to reach.
+  fn groups(&self) -> &[String];
+  /// Strips the keys, keeping what the list shows.
+  fn redact_keys(&mut self);
+}
+
+macro_rules! principal_record {
+  ($($record:ty => $read:ident);* $(;)?) => {$(
+    impl PrincipalRecord for $record {
+      const READ: Capability = Capability::$read;
+      fn groups(&self) -> &[String] {
+        &self.groups
+      }
+      fn redact_keys(&mut self) {
+        self.redact_keys()
+      }
+    }
+  )*};
+}
+
+principal_record!(
+  cicada_client::entities::device::DeviceRecord => DeviceRead;
+  cicada_client::entities::onboarding_key::OnboardingKeyRecord =>
+    OnboardingKeyRead;
+);
+
+/// The redaction tier of [PrincipalRecord] records: whole where the
+/// client's `:read` reaches the record's groups, its keys cleared
+/// elsewhere.
+pub(crate) fn redact_unreached<T: PrincipalRecord>(
+  access: &Access,
+  records: &mut [T],
+) {
+  for record in records {
+    if !access.reaches(T::READ, record.groups()) {
+      record.redact_keys();
+    }
+  }
+}
+
 /// The redaction tier of [ConfigRecord] records: whole where the
 /// client holds their `:read`, redacted elsewhere.
 pub(crate) fn redact_unread<T: ConfigRecord>(

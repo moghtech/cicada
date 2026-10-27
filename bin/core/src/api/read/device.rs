@@ -8,8 +8,10 @@ use mogh_error::{
 };
 use mogh_resolver::Resolve;
 
+use cicada_client::entities::capability::Capability;
+
 use crate::{
-  api::read::ReadArgs,
+  api::read::{ReadArgs, redact_unreached},
   auth::middleware::Client,
   db::{
     query,
@@ -24,22 +26,24 @@ impl Resolve<ReadArgs> for ListDevices {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    // The devices within the groups any device capability of the
-    // caller's reaches.
+    // The devices within the groups the caller's `device:list`
+    // reaches (every device capability implies it), their public
+    // keys where `device:read` does.
     let access = Access::of(client).await?;
-    access.require_area("device")?;
+    access.require(Capability::DeviceList)?;
     let mut devices = query::device::list_all_devices(
       &self.terms,
       &self.groups,
       &registry::connected_ids(),
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
-      access.area_groups("device"),
+      access.ids(Capability::DeviceList),
     )
     .await?;
     for device in &mut devices {
       registry::overlay_connection(device);
     }
+    redact_unreached(&access, &mut devices);
     Ok(devices)
   }
 }
@@ -50,10 +54,11 @@ impl Resolve<ReadArgs> for GetDevice {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
-    access.require_area("device")?;
+    access.require(Capability::DeviceList)?;
     let mut device = query::device::get_device(&self.id.0).await?;
-    access.ensure_sees("device", &device.groups)?;
+    access.ensure_reaches(Capability::DeviceList, &device.groups)?;
     registry::overlay_connection(&mut device);
+    redact_unreached(&access, std::slice::from_mut(&mut device));
     Ok(device)
   }
 }

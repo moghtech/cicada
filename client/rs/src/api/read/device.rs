@@ -20,15 +20,16 @@ use crate::{
   request_body(content = ListDevices),
   responses(
     (status = 200, description = "List of devices", body = [DeviceRecord]),
-    (status = 403, description = "Needs a device capability", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:list, which every device capability implies", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_devices() {}
 
 /// List the devices within the caller's managed groups. Needs
-/// `device:read`, or any other `device` capability, which shows the
-/// devices it reaches.
+/// `device:list`, which every `device` capability implies, and
+/// lists the devices it reaches. Their public keys come only where
+/// `device:read` reaches the device: cleared otherwise.
 /// Response: [ListDevicesResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -77,15 +78,17 @@ pub type ListDevicesResponse = Vec<DeviceRecord>;
   request_body(content = GetDevice),
   responses(
     (status = 200, description = "The device", body = GetDeviceResponse),
-    (status = 403, description = "Needs a device capability on the device", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:list on the device", body = mogh_error::Serror),
     (status = 404, description = "Failed to find device with given id", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_device() {}
 
-/// Get a device by id. Needs `device:read` (or any other `device`
-/// capability) on the device (within the caller's managed groups).
+/// Get a device by id. Needs `device:list` on the device (within
+/// the caller's managed groups), which every `device` capability
+/// implies. The public keys come only with `device:read` on it:
+/// cleared otherwise.
 /// Response: [DeviceRecord].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

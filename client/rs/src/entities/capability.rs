@@ -339,7 +339,13 @@ pub enum Capability {
   ProviderPurge,
 
   // ==== DEVICE ====
-  /// List and read devices and their recovery keys.
+  /// List devices with their names, status, groups, mounts, and
+  /// settings, without their keys.
+  #[serde(rename = "device:list")]
+  #[strum(serialize = "device:list")]
+  DeviceList,
+  /// Read full device records, their public keys and recovery keys
+  /// included.
   #[serde(rename = "device:read")]
   #[strum(serialize = "device:read")]
   DeviceRead,
@@ -367,8 +373,12 @@ pub enum Capability {
   DeviceDelete,
 
   // ==== ONBOARDING KEY ====
-  /// List and read onboarding keys and the trusted issuer rules they
-  /// bind to.
+  /// List onboarding keys and the trusted issuer rules they bind to,
+  /// without the keys' public key.
+  #[serde(rename = "onboarding_key:list")]
+  #[strum(serialize = "onboarding_key:list")]
+  OnboardingKeyList,
+  /// Read full onboarding key records, their public key included.
   #[serde(rename = "onboarding_key:read")]
   #[strum(serialize = "onboarding_key:read")]
   OnboardingKeyRead,
@@ -643,10 +653,11 @@ impl Capability {
       ProviderList | ProviderRead | ProviderUpdate | ProviderConnect
       | ProviderAttach | ProviderDelete | ProviderRestore
       | ProviderPurge => ScopeKind::Provider,
-      DeviceRead | DeviceCreate | DeviceUpdate | DeviceCredential
-      | DeviceCommand | DeviceDelete | OnboardingKeyRead
-      | OnboardingKeyCreate | OnboardingKeyUpdate
-      | OnboardingKeyDelete | UserList | UserRead | UserCreate
+      DeviceList | DeviceRead | DeviceCreate | DeviceUpdate
+      | DeviceCredential | DeviceCommand | DeviceDelete
+      | OnboardingKeyList | OnboardingKeyRead | OnboardingKeyCreate
+      | OnboardingKeyUpdate | OnboardingKeyDelete | UserList
+      | UserRead | UserCreate
       | UserUpdate | UserSession | UserCredential | UserDelete
       // A policy capability reaches the policies whose groups all
       // fall within the managed groups, like a principal.
@@ -795,7 +806,7 @@ mod tests {
         area_scopes.entry(area).or_insert(capability.scope_kind());
       assert_eq!(*scope, capability.scope_kind(), "{name}");
     }
-    assert_eq!(names.len(), 95);
+    assert_eq!(names.len(), 97);
   }
 
   /// `restore` and `purge` exist exactly on the areas archived on
@@ -868,7 +879,9 @@ mod tests {
       (EncryptionKeyWrap, vec![EncryptionKeyList]),
       (ProviderAttach, vec![ProviderList]),
       (UserSession, vec![UserList]),
-      (DeviceCommand, vec![]),
+      (DeviceCommand, vec![DeviceList]),
+      (DeviceList, vec![]),
+      (OnboardingKeyCreate, vec![OnboardingKeyList]),
       (SearchRead, vec![]),
     ] {
       assert_eq!(capability.implied_lists(), lists, "{capability}");

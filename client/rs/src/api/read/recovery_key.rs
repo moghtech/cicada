@@ -17,16 +17,16 @@ use crate::{
   request_body(content = ListRecoveryKeys),
   responses(
     (status = 200, description = "The device's recovery keys", body = [RecoveryKeyRecord]),
-    (status = 403, description = "Needs a device capability on the device", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:read on the device", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_recovery_keys() {}
 
 /// List a device's recovery keys, newest first (consumed and
-/// expired ones included). Needs `device:read` (or any other
-/// `device` capability) on the device (within the caller's managed
-/// groups).
+/// expired ones included). Needs `device:read` on the device
+/// (within the caller's managed groups): the keys are the record's
+/// read, like its public keys.
 /// Response: [ListRecoveryKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

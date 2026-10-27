@@ -81,11 +81,12 @@ pub struct SearchResponse {
   /// `policy:read` reaches (empty without it).
   pub policies: Vec<PolicyRecord>,
   /// Devices whose name matches, within the groups the client's
-  /// `device` capabilities reach (empty without one).
+  /// `device:list` reaches (empty without it), their public keys
+  /// cleared where `device:read` does not.
   pub devices: Vec<DeviceRecord>,
   /// Onboarding keys whose name matches, within the groups the
-  /// client's `onboarding_key` capabilities reach (empty without
-  /// one).
+  /// client's `onboarding_key:list` reaches (empty without it),
+  /// their public key cleared where `onboarding_key:read` does not.
   pub onboarding_keys: Vec<OnboardingKeyRecord>,
   /// Users whose username matches, within the groups the client's
   /// `user:read` reaches (empty without it). Admins show to admins

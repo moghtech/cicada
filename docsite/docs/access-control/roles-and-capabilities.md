@@ -164,7 +164,8 @@ The device capabilities reach the [devices](./index.md#devices) in the caller's 
 
 | Capability          | Scope            | Description                                                                                                                                    |
 | ------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `device:read`       | `managed_groups` | List and read devices and their recovery keys. Every other `device:` capability shows them too, see [List and read](./index.md#list-and-read). |
+| `device:list`       | `managed_groups` | List devices with their names, status, groups, mounts, and settings, without their keys. Every other `device:` capability implies it.         |
+| `device:read`       | `managed_groups` | Read full device records, their public keys and recovery keys included.                                                                        |
 | `device:create`     | `managed_groups` | Create devices.                                                                                                                                |
 | `device:update`     | `managed_groups` | Change a device's name, enabled state, groups, whitelist, key max age, and delete after disconnect.                                            |
 | `device:credential` | `managed_groups` | Set a device's public keys, and create and delete its recovery keys.                                                                           |
@@ -177,7 +178,8 @@ The onboarding key capabilities reach the [onboarding keys](../setup/connect-dev
 
 | Capability              | Scope            | Description                                                                                                                                                                      |
 | ----------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `onboarding_key:read`   | `managed_groups` | List and read onboarding keys and the trusted issuer rules they bind to. Every other `onboarding_key:` capability shows them too, see [List and read](./index.md#list-and-read). |
+| `onboarding_key:list`   | `managed_groups` | List onboarding keys and the trusted issuer rules they bind to, without the keys' public key. Every other `onboarding_key:` capability implies it.                              |
+| `onboarding_key:read`   | `managed_groups` | Read full onboarding key records, their public key included.                                                                                                                     |
 | `onboarding_key:create` | `managed_groups` | Create onboarding keys.                                                                                                                                                          |
 | `onboarding_key:update` | `managed_groups` | Update onboarding keys.                                                                                                                                                          |
 | `onboarding_key:delete` | `managed_groups` | Delete onboarding keys.                                                                                                                                                          |

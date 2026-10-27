@@ -390,10 +390,16 @@
     "description": "Permanently delete archived providers."
   },
   {
+    "capability": "device:list",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "description": "List devices with their names, status, groups, mounts, and settings, without their keys."
+  },
+  {
     "capability": "device:read",
     "area": "device",
     "scope_kind": "managed_group",
-    "description": "List and read devices and their recovery keys."
+    "description": "Read full device records, their public keys and recovery keys included."
   },
   {
     "capability": "device:create",
@@ -426,10 +432,16 @@
     "description": "Delete devices."
   },
   {
+    "capability": "onboarding_key:list",
+    "area": "onboarding_key",
+    "scope_kind": "managed_group",
+    "description": "List onboarding keys and the trusted issuer rules they bind to, without the keys' public key."
+  },
+  {
     "capability": "onboarding_key:read",
     "area": "onboarding_key",
     "scope_kind": "managed_group",
-    "description": "List and read onboarding keys and the trusted issuer rules they bind to."
+    "description": "Read full onboarding key records, their public key included."
   },
   {
     "capability": "onboarding_key:create",

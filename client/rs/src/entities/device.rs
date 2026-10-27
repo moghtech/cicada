@@ -86,6 +86,15 @@ pub struct DeviceRecord {
   pub updated_at: Iso8601Timestamp,
 }
 
+impl DeviceRecord {
+  /// Strips what `device:read` serves: the public keys. The rest
+  /// (name, status, groups, mounts, settings) is what `device:list`
+  /// shows. New fields must be classified here deliberately.
+  pub fn redact_keys(&mut self) {
+    self.public_keys.clear();
+  }
+}
+
 #[typeshare(serialized_as = "string")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

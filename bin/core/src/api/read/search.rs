@@ -3,7 +3,7 @@ use cicada_client::entities::capability::Capability;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::read::{ReadArgs, redact_unread},
+  api::read::{ReadArgs, redact_unreached, redact_unread},
   db::query::{self, search::SearchScope},
   permission::Access,
   ws::registry,
@@ -40,8 +40,9 @@ impl Resolve<ReadArgs> for Search {
           .granted(Capability::EncryptionKeyList),
         providers: access.granted(Capability::ProviderList),
         policies: access.principals_reached(Capability::PolicyRead),
-        devices: access.principals("device"),
-        onboarding_keys: access.principals("onboarding_key"),
+        devices: access.principals_reached(Capability::DeviceList),
+        onboarding_keys: access
+          .principals_reached(Capability::OnboardingKeyList),
         users: access.principals_reached(Capability::UserRead),
       },
     )
@@ -59,6 +60,10 @@ impl Resolve<ReadArgs> for Search {
     // serve more than the list endpoints do.
     redact_unread(&access, &mut response.encryption_keys);
     redact_unread(&access, &mut response.providers);
+    // The devices' public keys and the onboarding keys' public key
+    // take their `:read`, like the direct reads.
+    redact_unreached(&access, &mut response.devices);
+    redact_unreached(&access, &mut response.onboarding_keys);
     Ok(response)
   }
 }

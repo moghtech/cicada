@@ -208,7 +208,7 @@ pub(super) async fn delegation_suite() {
   use axum::http::StatusCode;
   use cicada_client::{
     api::{
-      read::ListDevices,
+      read::{GetDevice, ListDevices, ListRecoveryKeys},
       write::{
         BatchDeletePolicies, BatchRestoreEnvironments,
         BatchRestoreFilesystems, CreateDevice, CreateRecoveryKey,
@@ -799,6 +799,103 @@ pub(super) async fn delegation_suite() {
   // Dropped: a policy for everyone reaches the other suites too.
   query::policy::delete_policy(everyone.id).await.unwrap();
   query::device::delete_device(groupless_id).await.unwrap();
+
+  // Public keys count as values: `device:list`, which every device
+  // capability implies, lists a device without them, and the
+  // recovery keys are refused. `device:read` reaching the device
+  // serves both.
+  let commanders = grant(
+    "dlg-device-commanders",
+    &["dlg-commanders"],
+    &[],
+    &[Capability::DeviceCommand],
+    &[],
+    &[],
+    &[],
+    &["dlg-device-group"],
+  )
+  .await;
+  let commander = user_client(
+    "dlg-commander",
+    false,
+    vec![String::from("dlg-commanders")],
+  )
+  .await;
+  let commanded_device = query::device::create_device(device_body(
+    "dlg-commanded-device",
+    &["dlg-device-group"],
+  ))
+  .await
+  .unwrap();
+  let listed_device =
+    |devices: Vec<cicada_client::entities::device::DeviceRecord>| {
+      devices
+        .into_iter()
+        .find(|device| device.id.0 == commanded_device.id.0)
+        .expect("the commanded device is listed")
+    };
+  let listed = listed_device(
+    list_devices()
+      .resolve(&read_args(commander.clone()))
+      .await
+      .unwrap(),
+  );
+  assert!(listed.public_keys.is_empty(), "keys without device:read");
+  let fetched = GetDevice {
+    id: commanded_device.id.clone(),
+  }
+  .resolve(&read_args(commander.clone()))
+  .await
+  .unwrap();
+  assert!(fetched.public_keys.is_empty());
+  forbidden(
+    ListRecoveryKeys {
+      device: commanded_device.id.clone(),
+    }
+    .resolve(&read_args(commander.clone()))
+    .await,
+    "the recovery keys without device:read",
+  );
+  let readers = grant(
+    "dlg-device-readers",
+    &["dlg-commanders"],
+    &[],
+    &[Capability::DeviceRead],
+    &[],
+    &[],
+    &[],
+    &["dlg-device-group"],
+  )
+  .await;
+  let listed = listed_device(
+    list_devices()
+      .resolve(&read_args(commander.clone()))
+      .await
+      .unwrap(),
+  );
+  assert_eq!(listed.public_keys.len(), 1, "keys with device:read");
+  let fetched = GetDevice {
+    id: commanded_device.id.clone(),
+  }
+  .resolve(&read_args(commander.clone()))
+  .await
+  .unwrap();
+  assert_eq!(fetched.public_keys.len(), 1);
+  ListRecoveryKeys {
+    device: commanded_device.id.clone(),
+  }
+  .resolve(&read_args(commander.clone()))
+  .await
+  .unwrap();
+  for policy in [commanders, readers] {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+  query::device::delete_device(commanded_device.id.0.clone())
+    .await
+    .unwrap();
+  query::user::delete_user(commander.as_user().unwrap().id.clone())
+    .await
+    .unwrap();
 
   // ==== naming, parent and attach rules ====
 

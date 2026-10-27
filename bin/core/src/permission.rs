@@ -1061,11 +1061,6 @@ pub enum Requirement {
   /// Nothing on the client's own user (its sessions, its keys), the
   /// capability on another user's.
   OwnOr(Capability),
-  /// Any capability of the identity area (`device`,
-  /// `onboarding_key`), on the principal's groups: these records
-  /// hold nothing secret, and acting on a principal takes seeing
-  /// it, so the area has no `list` of its own.
-  Area(&'static str),
   /// An admin alone.
   Admin,
   /// No capability: the client's own session and credentials (a
@@ -1217,14 +1212,14 @@ impl Access {
   }
 
   /// The groups the client manages through its identity and
-  /// policy capabilities (`user:list` aside, which shows names
-  /// alone): None when it holds none of them, `Some(None)` for
-  /// every group.
+  /// policy capabilities (the `:list` ones aside, which show
+  /// records alone): None when it holds none of them, `Some(None)`
+  /// for every group.
   pub fn managed_groups(&self) -> Option<Option<HashSet<String>>> {
     let mut managed: Option<Option<HashSet<String>>> = None;
     for capability in Capability::iter().filter(|capability| {
       capability.scope_kind() == ScopeKind::ManagedGroup
-        && *capability != Capability::UserList
+        && capability.verb() != "list"
     }) {
       match (self.scope(capability), &mut managed) {
         (None, _) => {}
@@ -1246,47 +1241,6 @@ impl Access {
     Capability::iter()
       .filter(|capability| capability.area() == area)
       .any(|capability| self.holds(capability))
-  }
-
-  /// FORBIDDEN unless the client holds any capability of `area`:
-  /// the gate of the listings any of them makes visible.
-  pub fn require_area(&self, area: &str) -> mogh_error::Result<()> {
-    if self.holds_area(area) {
-      return Ok(());
-    }
-    Err(
-      mogh_error::anyhow::anyhow!(
-        "Permission denied: this needs a capability of '{area}'"
-      )
-      .status_code(StatusCode::FORBIDDEN),
-    )
-  }
-
-  /// Whether a principal of `groups` is visible through the
-  /// identity `area` (see [Access::area_groups]).
-  pub fn sees(&self, area: &str, groups: &[String]) -> bool {
-    self.holds_area(area)
-      && self
-        .area_groups(area)
-        .is_none_or(|visible| within(&Scope::Ids(visible), groups))
-  }
-
-  /// FORBIDDEN unless a principal of `groups` is visible through
-  /// the identity `area`.
-  pub fn ensure_sees(
-    &self,
-    area: &str,
-    groups: &[String],
-  ) -> mogh_error::Result<()> {
-    if self.sees(area, groups) {
-      return Ok(());
-    }
-    Err(
-      mogh_error::anyhow::anyhow!(
-        "Permission denied: outside your managed groups"
-      )
-      .status_code(StatusCode::FORBIDDEN),
-    )
   }
 
   /// The subset rule: FORBIDDEN unless the client holds everything

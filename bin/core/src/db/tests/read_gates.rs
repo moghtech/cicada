@@ -510,18 +510,6 @@ fn requirements_match_the_gates() {
           !capability.applies_to_devices(),
           "{method} needs {capability}"
         ),
-        Requirement::Area(area) => {
-          let capabilities = Capability::iter()
-            .filter(|capability| capability.area() == area)
-            .collect::<Vec<_>>();
-          assert!(!capabilities.is_empty(), "{method}: no {area}");
-          assert!(
-            capabilities
-              .iter()
-              .all(|capability| !capability.applies_to_devices()),
-            "{method} needs any {area} capability"
-          )
-        }
         other => {
           panic!("{method} is capability gated, requires {other}")
         }

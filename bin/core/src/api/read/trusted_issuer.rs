@@ -1,3 +1,4 @@
+use cicada_client::entities::capability::Capability;
 use cicada_client::{
   api::read::*, entities::trusted_issuer::TrustedIssuerRuleItem,
 };
@@ -32,7 +33,7 @@ impl Resolve<ReadArgs> for ListTrustedIssuerRules {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
-    access.require_area("onboarding_key")?;
+    access.require(Capability::OnboardingKeyList)?;
     let issuers =
       mogh_auth_server::provider::workload::list_trusted_issuers(
         &crate::auth::CicadaAuthImpl,
@@ -52,7 +53,8 @@ impl Resolve<ReadArgs> for ListTrustedIssuerRules {
                 key.issuer_id == issuer.id && key.rule_id == rule.id
               });
               let seen = key.filter(|key| {
-                access.sees("onboarding_key", &key.groups)
+                access
+                  .reaches(Capability::OnboardingKeyList, &key.groups)
               });
               TrustedIssuerRuleItem {
                 issuer_id: issuer.id.clone(),

@@ -62,6 +62,10 @@ export default function DevicePage() {
   // device): `device:update` its settings, `device:credential` its
   // public and recovery keys, `device:command` the commands.
   const access = useMyAccess();
+  // The public keys and the recovery keys are the record's read:
+  // Core clears the keys and refuses the recovery keys without
+  // device:read on the device.
+  const canRead = !!device && manages(access, "device:read", device);
   const canUpdate = !!device && manages(access, "device:update", device);
   const canCredential =
     !!device && manages(access, "device:credential", device);
@@ -385,12 +389,18 @@ export default function DevicePage() {
                         label="Public keys"
                         description="The public keys the device's requests are signed with."
                       >
-                        <PublicKeysInput
-                          value={public_keys}
-                          added={device.public_keys}
-                          onChange={(public_keys) => set({ public_keys })}
-                          disabled={!canCredential}
-                        />
+                        {canRead ? (
+                          <PublicKeysInput
+                            value={public_keys}
+                            added={device.public_keys}
+                            onChange={(public_keys) => set({ public_keys })}
+                            disabled={!canCredential}
+                          />
+                        ) : (
+                          <Text c="dimmed" fz="sm">
+                            Seeing the keys takes device:read.
+                          </Text>
+                        )}
                       </ConfigItem>
                     ),
                   },
@@ -465,7 +475,11 @@ export default function DevicePage() {
             }}
           />
 
-          <RecoveryKeysSection device={device} access={access} />
+          <RecoveryKeysSection
+            device={device}
+            access={access}
+            readable={canRead}
+          />
 
           <LogsSection lock={{ involving: device.id }} />
         </EntityPage>
@@ -592,13 +606,20 @@ const RECOVERY_KEY_INTENTS = {
 function RecoveryKeysSection({
   device,
   access,
+  readable,
 }: {
   device: Types.DeviceRecord;
   access: MyAccess;
+  /** device:read reaches the device: the keys are its read. */
+  readable: boolean;
 }) {
   const canCredential = manages(access, "device:credential", device);
   const inv = useInvalidate();
-  const { data } = useRead("ListRecoveryKeys", { device: device.id });
+  const { data } = useRead(
+    "ListRecoveryKeys",
+    { device: device.id },
+    { enabled: readable },
+  );
   const [selected, setSelected] = useState<RowSelectionState>({});
   // Only the listed keys: one deleted meanwhile has no row to
   // name it in the delete confirm.

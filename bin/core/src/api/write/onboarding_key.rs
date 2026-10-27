@@ -4,6 +4,7 @@ use cicada_client::api::write::{
   UpdateOnboardingKey,
 };
 use cicada_client::entities::capability::Capability;
+use cicada_client::entities::onboarding_key::OnboardingKeyRecord;
 use mogh_auth_server::rand::random_string;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode,
@@ -12,6 +13,7 @@ use mogh_error::{
 use mogh_pki::EncodedKeyPair;
 use mogh_resolver::Resolve;
 
+use crate::api::read::redact_unreached;
 use crate::{
   api::write::{WriteArgs, in_request_order},
   auth::{normalize_cidr_whitelist, normalize_opt_cidr_whitelist},
@@ -197,9 +199,12 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     )
     .await?;
 
+    // The record on the reads' tier (its public key with
+    // `onboarding_key:read`); the private key is the write's own
+    // answer, handed out this once.
     Ok(CreateOnboardingKeyResponse {
       private_key,
-      created,
+      created: served(&access, created),
     })
   }
 }
@@ -329,8 +334,11 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
       }
       Ok(())
     };
-    query::onboarding_key::update_onboarding_key_checked(self, check)
-      .await
+    let key = query::onboarding_key::update_onboarding_key_checked(
+      self, check,
+    )
+    .await?;
+    Ok(served(&access, key))
   }
 }
 
@@ -351,13 +359,14 @@ impl Resolve<WriteArgs> for DeleteOnboardingKey {
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
     access.require(Capability::OnboardingKeyDelete)?;
-    query::onboarding_key::delete_onboarding_key_checked(
+    let key = query::onboarding_key::delete_onboarding_key_checked(
       self.id.0,
       |groups| {
         access.ensure_reaches(Capability::OnboardingKeyDelete, groups)
       },
     )
-    .await
+    .await?;
+    Ok(served(&access, key))
   }
 }
 
@@ -386,4 +395,14 @@ impl Resolve<WriteArgs> for BatchDeleteOnboardingKeys {
     in_request_order(&mut deleted, &self.ids, |key| &key.id);
     Ok(deleted)
   }
+}
+
+/// The key record a write answers with, on the tier of the reads
+/// ([redact_unreached]): its keys with `onboarding_key:read` reaching it.
+fn served(
+  access: &Access,
+  mut record: OnboardingKeyRecord,
+) -> OnboardingKeyRecord {
+  redact_unreached(access, std::slice::from_mut(&mut record));
+  record
 }

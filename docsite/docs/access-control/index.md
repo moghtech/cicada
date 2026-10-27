@@ -125,12 +125,10 @@ A capability names one action on one kind of resource, as `resource:verb`. See t
 
 - `:list` capabilities grant access to only names and metadata. `:read` grants the values or contents.
 - `:list` capabilities are implied as required by other capabilities. For example, `secret:update` on an environment implies `secret:list` and `environment:list`. In contrast, `:read` is not implied. Clients with only `:update` capabilities may update values but not read them.
-- Devices and onboarding keys have no `:list`. Any capability of the area shows their full records, within the [identity scope](#identity-scope). A device's recovery keys come along. These records hold nothing secret, and acting on one requires seeing it.
-- Otherwise capabilities are independent. A write does not imply a read.
 
 #### Write-only grants
 
-A policy can grant writes without reads. The `release-ci` policy above holds `secret:create` and `secret:update` alone. CI sets values it can never read back. It still sees the secrets' names through the implied `secret:list`.
+A policy can grant write without read. The `release-ci` policy above holds `secret:create` and `secret:update` alone, so a CI may set values but can never read any back. Clients still sees the secrets' names through the implied `secret:list` capability.
 
 - A write's answer carries no value when the client lacks the read.
 - A secret write answers `data: null` without `secret:read` in the environment.
@@ -442,7 +440,7 @@ The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./role
 - A principal without groups is inside only `managed_groups = ["*"]`. Managing some groups never reaches the principals outside every group.
 - Admin users are never reached. Acting on an admin is an [admin-only power](#admin-only-capabilities).
 - Creating a user, device, or onboarding key needs its groups within the managed groups. Creating one without groups needs `["*"]`.
-- `user:list` only shows names and avatars. Reading a user's record requires `user:read` on it.
+- `user:list` only shows names and avatars. Reading a user's record requires `user:read` on it. `device:list` and `onboarding_key:list` show the records without their keys.
 - No user, device, or onboarding key is given the group `*`, which gets `400`. On a policy, `*` stands for everyone.
 
 | Caller's `managed_groups` | Target's groups               | Reached |

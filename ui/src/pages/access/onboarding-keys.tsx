@@ -77,9 +77,9 @@ export default function OnboardingKeysPage() {
             id: "credential",
             enableSorting: false,
             cell: ({ row }) =>
-              row.original.public_key
-                ? "Key pair"
-                : `${row.original.issuer_id} / ${row.original.rule_id}`,
+              row.original.rule_id
+                ? `${row.original.issuer_id} / ${row.original.rule_id}`
+                : "Key pair",
           },
           {
             header: "Groups",

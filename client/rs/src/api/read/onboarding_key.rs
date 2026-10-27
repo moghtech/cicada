@@ -19,15 +19,17 @@ use crate::{
   request_body(content = ListOnboardingKeys),
   responses(
     (status = 200, description = "List of onboarding keys", body = [OnboardingKeyRecord]),
-    (status = 403, description = "Needs an onboarding_key capability", body = mogh_error::Serror),
+    (status = 403, description = "Needs onboarding_key:list, which every onboarding_key capability implies", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_onboarding_keys() {}
 
 /// List the onboarding keys within the caller's managed groups.
-/// Needs `onboarding_key:read`, or any other `onboarding_key`
-/// capability, which shows the keys it reaches.
+/// Needs `onboarding_key:list`, which every `onboarding_key`
+/// capability implies, and lists the keys it reaches. Their public
+/// key comes only where `onboarding_key:read` reaches the key:
+/// cleared otherwise.
 /// Response: [ListOnboardingKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -76,16 +78,17 @@ pub type ListOnboardingKeysResponse = Vec<OnboardingKeyRecord>;
   request_body(content = GetOnboardingKey),
   responses(
     (status = 200, description = "The onboarding key", body = GetOnboardingKeyResponse),
-    (status = 403, description = "Needs an onboarding_key capability on the key", body = mogh_error::Serror),
+    (status = 403, description = "Needs onboarding_key:list on the key", body = mogh_error::Serror),
     (status = 404, description = "Failed to find onboarding key with given id", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_onboarding_key() {}
 
-/// Get an onboarding key by id. Needs `onboarding_key:read` (or any
-/// other `onboarding_key` capability) on the key (within the
-/// caller's managed groups).
+/// Get an onboarding key by id. Needs `onboarding_key:list` on the
+/// key (within the caller's managed groups), which every
+/// `onboarding_key` capability implies. The public key comes only
+/// with `onboarding_key:read` on it: cleared otherwise.
 /// Response: [OnboardingKeyRecord].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

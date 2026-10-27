@@ -666,7 +666,15 @@ export enum Capability {
 	ProviderRestore = "provider:restore",
 	/** Permanently delete archived providers. */
 	ProviderPurge = "provider:purge",
-	/** List and read devices and their recovery keys. */
+	/**
+	 * List devices with their names, status, groups, mounts, and
+	 * settings, without their keys.
+	 */
+	DeviceList = "device:list",
+	/**
+	 * Read full device records, their public keys and recovery keys
+	 * included.
+	 */
 	DeviceRead = "device:read",
 	/** Create devices. */
 	DeviceCreate = "device:create",
@@ -685,9 +693,11 @@ export enum Capability {
 	/** Delete devices. */
 	DeviceDelete = "device:delete",
 	/**
-	 * List and read onboarding keys and the trusted issuer rules they
-	 * bind to.
+	 * List onboarding keys and the trusted issuer rules they bind to,
+	 * without the keys' public key.
 	 */
+	OnboardingKeyList = "onboarding_key:list",
+	/** Read full onboarding key records, their public key included. */
 	OnboardingKeyRead = "onboarding_key:read",
 	/** Create onboarding keys. */
 	OnboardingKeyCreate = "onboarding_key:create",
@@ -5892,8 +5902,10 @@ export interface GetCountsResponse {
 }
 
 /**
- * Get a device by id. Needs `device:read` (or any other `device`
- * capability) on the device (within the caller's managed groups).
+ * Get a device by id. Needs `device:list` on the device (within
+ * the caller's managed groups), which every `device` capability
+ * implies. The public keys come only with `device:read` on it:
+ * cleared otherwise.
  * Response: [DeviceRecord].
  */
 export interface GetDevice {
@@ -6324,9 +6336,10 @@ export interface GetNodeInfo {
 }
 
 /**
- * Get an onboarding key by id. Needs `onboarding_key:read` (or any
- * other `onboarding_key` capability) on the key (within the
- * caller's managed groups).
+ * Get an onboarding key by id. Needs `onboarding_key:list` on the
+ * key (within the caller's managed groups), which every
+ * `onboarding_key` capability implies. The public key comes only
+ * with `onboarding_key:read` on it: cleared otherwise.
  * Response: [OnboardingKeyRecord].
  */
 export interface GetOnboardingKey {
@@ -6829,8 +6842,9 @@ export enum DeviceSortBy {
 
 /**
  * List the devices within the caller's managed groups. Needs
- * `device:read`, or any other `device` capability, which shows the
- * devices it reaches.
+ * `device:list`, which every `device` capability implies, and
+ * lists the devices it reaches. Their public keys come only where
+ * `device:read` reaches the device: cleared otherwise.
  * Response: [ListDevicesResponse].
  */
 export interface ListDevices {
@@ -7279,8 +7293,10 @@ export enum OnboardingKeySortBy {
 
 /**
  * List the onboarding keys within the caller's managed groups.
- * Needs `onboarding_key:read`, or any other `onboarding_key`
- * capability, which shows the keys it reaches.
+ * Needs `onboarding_key:list`, which every `onboarding_key`
+ * capability implies, and lists the keys it reaches. Their public
+ * key comes only where `onboarding_key:read` reaches the key:
+ * cleared otherwise.
  * Response: [ListOnboardingKeysResponse].
  */
 export interface ListOnboardingKeys {
@@ -7437,9 +7453,9 @@ export interface ListProviders {
 
 /**
  * List a device's recovery keys, newest first (consumed and
- * expired ones included). Needs `device:read` (or any other
- * `device` capability) on the device (within the caller's managed
- * groups).
+ * expired ones included). Needs `device:read` on the device
+ * (within the caller's managed groups): the keys are the record's
+ * read, like its public keys.
  * Response: [ListRecoveryKeysResponse].
  */
 export interface ListRecoveryKeys {
@@ -7636,8 +7652,9 @@ export interface ListSigningKeys {
  * onboarding key is bound to each: what a client binding an
  * onboarding key to a rule picks from. The bound key's id and name
  * come only where the client sees the key (its onboarding key
- * capabilities reach the key's groups). Needs any onboarding key
- * capability (403 otherwise), unlike the issuers' configuration,
+ * capabilities reach the key's groups). Needs
+ * `onboarding_key:list`, which every onboarding key capability
+ * implies (403 otherwise), unlike the issuers' configuration,
  * which stays admin only ([ListTrustedIssuers]): ids, names and
  * status say nothing of what a rule accepts.
  * Response: [ListTrustedIssuerRulesResponse].
@@ -8219,13 +8236,14 @@ export interface SearchResponse {
 	policies: PolicyRecord[];
 	/**
 	 * Devices whose name matches, within the groups the client's
-	 * `device` capabilities reach (empty without one).
+	 * `device:list` reaches (empty without it), their public keys
+	 * cleared where `device:read` does not.
 	 */
 	devices: DeviceRecord[];
 	/**
 	 * Onboarding keys whose name matches, within the groups the
-	 * client's `onboarding_key` capabilities reach (empty without
-	 * one).
+	 * client's `onboarding_key:list` reaches (empty without it),
+	 * their public key cleared where `onboarding_key:read` does not.
 	 */
 	onboarding_keys: OnboardingKeyRecord[];
 	/**
