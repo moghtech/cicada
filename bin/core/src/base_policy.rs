@@ -1,10 +1,11 @@
 //! The base policy. Every user may search, and read the dashboard
 //! counts and the archive overview. Those come from the built-in
-//! `base` role, which a new install grants to every user through a
-//! policy named `base` (`groups = ["*"]`). Core creates it at
-//! startup on a new install: no policy and
-//! no user yet. It is a regular policy afterwards: narrow it, disable
-//! it, delete it. Deleted, it stays deleted, as users exist then.
+//! `base` role, which a new install grants everyone through a
+//! policy named `base` (`groups = ["*"]`); a device holds nothing
+//! from it, as the role has no secret or file capability. Core
+//! creates it at startup on a new install: no policy and no user
+//! yet. It is a regular policy afterwards: narrow it, disable it,
+//! delete it. Deleted, it stays deleted, as users exist then.
 //! `skip_base_policy_creation` opts out.
 
 use cicada_client::{

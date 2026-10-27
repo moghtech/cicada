@@ -178,24 +178,25 @@ describe("PolicyMembersSection", () => {
     });
   });
 
-  it("applies a policy for every user to every user and no device", async () => {
+  it("applies a policy for everyone to every user and every device", async () => {
     serve();
     await renderMembers({ groups: ["*"], enabled: true });
     await waitFor(() => expect(hrefs("Users")).toHaveLength(USERS.length));
-    // Every user: no group filter.
+    await waitFor(() => expect(hrefs("Devices")).toHaveLength(DEVICES.length));
+    // Everyone: no group filter on either listing.
     expect(mocks.read).toHaveBeenCalledWith("ListUsers", {
       limit: 0,
       groups: [],
     });
-    expect(hrefs("Devices")).toEqual([]);
-    expect(membersOf("Devices").getByText("None")).toBeInTheDocument();
+    expect(mocks.read).toHaveBeenCalledWith("ListDevices", {
+      limit: 0,
+      groups: [],
+    });
     expect(
       screen.getByText(
-        "This policy applies to every user, current and future. It applies to no device.",
+        "This policy applies to every user and every device, current and future.",
       ),
     ).toBeInTheDocument();
-    // No device can match: none is listed.
-    expect(reads()).not.toContain("ListDevices");
   });
 
   it("says a policy without groups applies to nobody", async () => {

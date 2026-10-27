@@ -33,7 +33,7 @@ pub const SUBTREE_SUFFIX: &str = "/*";
 /// `managed_groups`, and the policy writes to the policies whose
 /// groups do. A scope holding `"*"` alone ([SCOPE_ALL])
 /// covers everything of its kind, current and future; `groups =
-/// ["*"]` applies the policy to every user.
+/// ["*"]` applies the policy to everyone, users and devices alike.
 ///
 /// [ScopeKind]: crate::entities::capability::ScopeKind
 ///
@@ -108,7 +108,7 @@ pub struct PolicyRecord {
   /// and the policy writes apply within, or `["*"]` for every group:
   /// such a capability reaches a principal, or a policy, whose
   /// groups all fall within these. A principal or policy of no
-  /// group, and a policy for every user, take `["*"]`. Admins are
+  /// group, and a policy for everyone, take `["*"]`. Admins are
   /// never reached.
   pub managed_groups: Vec<String>,
   /// Created at as ISO8601 timestamp.

@@ -17,7 +17,7 @@ import { type ReactNode } from "react";
 
 /**
  * The users and devices a policy applies to: those in one of its
- * groups, or every user and no device for `["*"]`. Core keeps no
+ * groups, or every user and device for `["*"]`. Core keeps no
  * member list: the user and device listings filter by the groups.
  * Each listing takes its own (user:read, any device capability) and
  * holds what the viewer reaches. The user listing leaves the admins
@@ -33,27 +33,27 @@ export function PolicyMembersSection({
   const usersReadable = holds(access, "user:read");
   // Any device capability lists the devices it is held over.
   const devicesReadable = holdsArea(access, "device");
-  const everyUser = isScopeAll(policy.groups);
+  const everyone = isScopeAll(policy.groups);
   const nobody = policy.groups.length === 0;
-  // Every user: no group filter. An empty filter lists everyone, so
-  // a policy naming no group queries nothing.
+  // Everyone: no group filter. An empty filter lists everyone, so a
+  // policy naming no group queries nothing.
+  const groups = everyone ? [] : policy.groups;
   const users = useRead(
     "ListUsers",
-    { limit: 0, groups: everyUser ? [] : policy.groups },
+    { limit: 0, groups },
     { enabled: usersReadable && !nobody },
   );
-  // A policy for every user applies to no device.
   const devices = useRead(
     "ListDevices",
-    { limit: 0, groups: policy.groups },
-    { enabled: devicesReadable && !everyUser && !nobody },
+    { limit: 0, groups },
+    { enabled: devicesReadable && !nobody },
   );
   const members = { users: users.data, devices: devices.data };
 
   const description = nobody
     ? "This policy names no group. It applies to nobody."
-    : (everyUser
-        ? "This policy applies to every user, current and future. It applies to no device."
+    : (everyone
+        ? "This policy applies to every user and every device, current and future."
         : "The users and devices in one of this policy's groups. The policy applies to them.") +
       (policy.enabled ? "" : " It is disabled, so it grants them nothing.");
 
@@ -105,11 +105,9 @@ export function PolicyMembersSection({
           />
           <MemberRow
             label="Devices"
-            count={everyUser ? undefined : members.devices?.length}
+            count={members.devices?.length}
             body={
-              everyUser ? (
-                <Text fz="sm">None</Text>
-              ) : !settled ? (
+              !settled ? (
                 <Loader size="xs" />
               ) : !devicesReadable ? (
                 <Text c="dimmed" fz="sm">
@@ -130,10 +128,7 @@ export function PolicyMembersSection({
               )
             }
             note={
-              !everyUser &&
-              settled &&
-              devicesReadable &&
-              !holdsAreaAll(access, "device")
+              settled && devicesReadable && !holdsAreaAll(access, "device")
                 ? "You see the devices in your managed groups."
                 : undefined
             }

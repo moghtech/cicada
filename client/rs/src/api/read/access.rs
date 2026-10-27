@@ -139,7 +139,7 @@ pub fn explain_access() {}
 /// giving it elsewhere. An identity capability reaches a principal
 /// whose groups all fall within the managed groups of its grants
 /// (never an admin, and one of no group from every group alone),
-/// and a policy write a policy the same way (one for every user, or
+/// and a policy write a policy the same way (one for everyone, or
 /// of no group, from every group alone): the groups no grant covers
 /// are named.
 ///

@@ -565,13 +565,12 @@ pub struct CoreConfig {
   pub skip_first_key_creation: bool,
 
   /// A new install (no policy and no user yet) gets a policy named
-  /// `base` when Core starts: it applies to every user (`groups =
-  /// ["*"]`) and
-  /// grants the `base` role over every provider, encryption key and
-  /// group, so every user can list them, search, and read the
-  /// dashboard counts and the archive overview within what their
-  /// other capabilities show. It is a regular policy afterwards.
-  /// This skips it.
+  /// `base` when Core starts: it applies to everyone (`groups =
+  /// ["*"]`) and grants the `base` role, so every user can search,
+  /// and read the dashboard counts and the archive overview within
+  /// what their other capabilities show. A device holds nothing
+  /// from it, the role having no secret or file capability. It is a
+  /// regular policy afterwards. This skips it.
   /// Default: false
   #[serde(default)]
   pub skip_base_policy_creation: bool,

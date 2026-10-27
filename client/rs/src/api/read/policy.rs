@@ -39,9 +39,9 @@ pub struct ListPolicies {
   #[serde(default)]
   pub terms: Vec<String>,
   /// Only list the policies naming at least one of these groups.
-  /// `*` matches the policies of every user (`groups = ["*"]`), so
-  /// the policies applying to a user are those of its groups and
-  /// `*`. Empty: no group filter. At most 100 groups of at most 256
+  /// `*` matches the policies for everyone (`groups = ["*"]`), so
+  /// the policies applying to a principal are those of its groups
+  /// and `*`. Empty: no group filter. At most 100 groups of at most 256
   /// characters each: more is a 400.
   #[serde(default)]
   pub groups: Vec<String>,

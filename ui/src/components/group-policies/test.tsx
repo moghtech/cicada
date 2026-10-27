@@ -148,7 +148,7 @@ function serve({
         };
       case "ListPolicies": {
         // Core's group filter: the policies naming one of the groups
-        // (`*` names the policies of every user), every policy
+        // (`*` names the policies for everyone), every policy
         // without one.
         const { groups = [] } = params as { groups?: string[] };
         return groups.length
@@ -173,33 +173,22 @@ function serve({
 }
 
 /** Shows once the section's reads are answered. The same queries
- * (the policies of the groups, and for a user every user's; the
- * groups by name), so the section renders their data in the same
+ * (the policies of the groups and everyone's; the groups by name),
+ * so the section renders their data in the same
  * pass: without it, the policy wording (implied access unknown, so
  * off) would pass for the disabled case before Core's info arrives.
  * A query the section makes for no group is not awaited. */
-function Answered({
-  groups,
-  entity,
-}: {
-  groups: string[];
-  entity: "device" | "user";
-}) {
-  const policyGroups = entity === "user" ? [...groups, "*"] : groups;
+function Answered({ groups }: { groups: string[] }) {
   const reads = [
     useRead("GetCoreInfo", {}),
-    useRead(
-      "ListPolicies",
-      { limit: 0, groups: policyGroups },
-      { enabled: policyGroups.length > 0 },
-    ),
+    useRead("ListPolicies", { limit: 0, groups: [...groups, "*"] }),
     useRead(
       "ListGroups",
       { limit: 0, names: groups },
       { enabled: groups.length > 0 },
     ),
   ];
-  const awaited = [true, policyGroups.length > 0, groups.length > 0];
+  const awaited = [true, true, groups.length > 0];
   return reads.every((read, i) => !awaited[i] || read.isSuccess) ? (
     <span>reads answered</span>
   ) : null;
@@ -211,7 +200,7 @@ async function renderSection(
 ) {
   renderApp(
     <>
-      <Answered groups={groups} entity={props.entity ?? "user"} />
+      <Answered groups={groups} />
       <GroupPoliciesSection
         tableKey="test-access-table"
         groups={groups}
@@ -595,9 +584,9 @@ describe("GroupPoliciesSection policies", () => {
   });
 });
 
-describe("GroupPoliciesSection all users", () => {
-  /** `groups = ["*"]` applies a policy to every user, whatever its
-   * groups, and to no device. */
+describe("GroupPoliciesSection everyone", () => {
+  /** `groups = ["*"]` applies a policy to every user and every
+   * device, whatever their groups. */
   const EVERYONE = policy({
     id: "pol-everyone",
     name: "everyone",
@@ -610,15 +599,14 @@ describe("GroupPoliciesSection all users", () => {
     serve({ policies: [EVERYONE] });
     await renderSection(["logs"], { entity: "user" });
     const [row] = rowsWith("everyone");
-    expect(within(row).getByText("All users")).toBeInTheDocument();
+    expect(within(row).getByText("Everyone")).toBeInTheDocument();
   });
 
-  it("leaves it off a device", async () => {
+  it("lists it for a device too", async () => {
     serve({ policies: [EVERYONE] });
     await renderSection(["logs"], { entity: "device" });
-    expect(
-      screen.queryByRole("link", { name: "everyone" }),
-    ).not.toBeInTheDocument();
+    const [row] = rowsWith("everyone");
+    expect(within(row).getByText("Everyone")).toBeInTheDocument();
   });
 });
 

@@ -1432,8 +1432,9 @@ fn beyond(before: Option<&Scope>, scope: &Scope) -> Scope {
 /// The subset rule on a group assignment: FORBIDDEN unless the
 /// client holds what the groups `added` to a principal grant it
 /// (their policies', and their implied access; for a device, its
-/// secret and file capabilities alone). The policies of every user
-/// apply whatever the groups, so they are left out.
+/// secret and file capabilities alone). The policies for everyone
+/// (`groups = ["*"]`) apply whatever the groups, so they are left
+/// out.
 pub async fn ensure_may_assign_groups(
   access: &Access,
   added: &[String],
@@ -2020,7 +2021,7 @@ pub(crate) async fn grants_of(
   let _ =
     GRANT_RESOLUTIONS.try_with(|count| count.set(count.get() + 1));
   let (policies, implied) =
-    list_grants_for_groups(groups, implied, user).await?;
+    list_grants_for_groups(groups, implied).await?;
   let subtrees = subtrees_of(&policies).await?;
   Ok(Grants {
     policies,
@@ -2066,7 +2067,7 @@ pub(crate) async fn sourced_grants_of(
   user: bool,
 ) -> mogh_error::Result<(Grants, Vec<Vec<Vec<Capability>>>)> {
   let (policies, implied) =
-    list_grant_sources_for_groups(groups, implied, user).await?;
+    list_grant_sources_for_groups(groups, implied).await?;
   let (policies, roles): (Vec<_>, _) = policies.into_iter().unzip();
   let subtrees = subtrees_of(&policies).await?;
   Ok((

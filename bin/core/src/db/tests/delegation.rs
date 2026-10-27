@@ -3,9 +3,9 @@ use super::*;
 /// The base policy of a new install
 /// ([create_base_policy](crate::base_policy::create_base_policy)):
 /// created only while no policy exists, applying the `base` role to
-/// every user and to no device. Runs early, on the empty policies
-/// table, and leaves the policy in place: the other suites' users
-/// hold it, as every user of a new install does.
+/// everyone (a device holds nothing from it). Runs early, on the
+/// empty policies table, and leaves the policy in place: the other
+/// suites' users hold it, as every user of a new install does.
 pub(super) async fn base_policy_suite() {
   use cicada_client::entities::{
     capability::Capability, policy::SCOPE_ALL,
@@ -84,7 +84,8 @@ pub(super) async fn base_policy_suite() {
     assert!(!access.holds(capability), "{capability}");
   }
   assert_eq!(access.managed_groups(), None);
-  // A device holds none of it: the control plane.
+  // A device is reached too, and holds none of it: the control
+  // plane.
   let device = crate::permission::grants_of(&[], true, false)
     .await
     .unwrap()
@@ -764,6 +765,40 @@ pub(super) async fn delegation_suite() {
     list_devices().resolve(&read_args(device_client)).await,
     "a device listing devices",
   );
+  // A policy for everyone (`groups = ["*"]`) reaches every device
+  // as well, one of no group included: its secret and file
+  // capabilities, like any policy's, and nothing else.
+  let everyone_env = environment("dlg-everyone-env").await;
+  let everyone = grant(
+    "dlg-everyone-reads",
+    &["*"],
+    &["reader"],
+    &[],
+    &[&everyone_env],
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  let groupless_device = query::device::create_device(device_body(
+    "dlg-groupless-device",
+    &[],
+  ))
+  .await
+  .unwrap();
+  let groupless_id = groupless_device.id.0.clone();
+  let groupless_access = Access::of(
+    &crate::auth::middleware::Client::Device(groupless_device),
+  )
+  .await
+  .unwrap();
+  assert!(
+    groupless_access.allows(Capability::SecretRead, &everyone_env)
+  );
+  assert!(!groupless_access.holds(Capability::SearchRead));
+  // Dropped: a policy for everyone reaches the other suites too.
+  query::policy::delete_policy(everyone.id).await.unwrap();
+  query::device::delete_device(groupless_id).await.unwrap();
 
   // ==== naming, parent and attach rules ====
 
@@ -1828,7 +1863,7 @@ pub(super) async fn delegation_suite() {
     .await,
     "a policy update adding a role beyond the writer's",
   );
-  // Every user's policy (`groups = ["*"]`) is out of reach of a
+  // Everyone's policy (`groups = ["*"]`) is out of reach of a
   // writer managing some groups, and would be checked whole.
   forbidden(
     UpdatePolicy {

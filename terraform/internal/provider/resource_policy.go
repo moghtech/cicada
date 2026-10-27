@@ -121,12 +121,12 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Default:             booldefault.StaticBool(true),
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "The groups this policy applies to, or `[\"*\"]` alone for every user.",
+				MarkdownDescription: "The groups this policy applies to, or `[\"*\"]` alone for everyone: every user and every device.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
 				Default:             setdefault.StaticValue(emptyStringSet()),
-				Validators:          append(groupsValidators(), scopeAllAlone{every: "every user", others: "groups"}),
+				Validators:          append(groupsValidators(), scopeAllAlone{every: "everyone", others: "groups"}),
 			},
 			"roles": schema.SetAttribute{
 				MarkdownDescription: "The roles to grant: a built-in role by its name, a custom role " +
@@ -243,7 +243,7 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"`policy:update`, `policy:delete`) apply within. Such a capability reaches a device, " +
 					"onboarding key or user whose groups all fall within these, never an admin; one of no " +
 					"group takes `[\"*\"]`. A policy write reaches the policies whose `groups` all fall within " +
-					"these; a policy for every user (`groups = [\"*\"]`), or of no group, takes `[\"*\"]`. " +
+					"these; a policy for everyone (`groups = [\"*\"]`), or of no group, takes `[\"*\"]`. " +
 					"`policy:read` and the role capabilities stay global. Group names, or `[\"*\"]` alone for " +
 					"every group.",
 				ElementType: types.StringType,

@@ -426,7 +426,7 @@ export function groupsRequired(
  * `policy:update`, `policy:delete`) reaches a policy of `groups`.
  * An admin reaches every policy. Anyone else reaches a policy whose
  * groups all fall within the client's managed groups for the
- * capability. A policy of no group, or of every user (`"*"`), takes
+ * capability. A policy of no group, or for everyone (`"*"`), takes
  * the capability on every group.
  */
 export function reachesPolicy(

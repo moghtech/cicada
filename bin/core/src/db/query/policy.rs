@@ -467,7 +467,7 @@ impl SortWhitelist for PolicySortBy {
 }
 
 /// `groups` keeps the policies naming one of them (a policy for
-/// every user names `*`), see `ListPolicies`.
+/// everyone names `*`), see `ListPolicies`.
 pub async fn list_all_policies(
   terms: &[String],
   groups: &[String],
@@ -499,24 +499,24 @@ pub async fn list_all_policies(
 }
 
 /// A client's grants (see [crate::permission]) in one statement:
-/// the enabled policies naming one of `groups`, those with
-/// `groups = ["*"]` with `every_user` alone (a group named `*` on a
-/// device does not reach them), and with `implied`
-/// the active environments / filesystems named like one of them
-/// ([ImpliedGrants]).
+/// the enabled policies naming one of `groups` or everyone
+/// (`groups = ["*"]`, users and devices alike), and with `implied`
+/// the active environments / filesystems named like one of the
+/// groups ([ImpliedGrants]).
 pub async fn list_grants_for_groups(
   groups: &[String],
   implied: bool,
-  every_user: bool,
 ) -> mogh_error::Result<(Vec<PolicyRecord>, ImpliedGrants)> {
-  grants_with(groups, implied, every_user, false, policy_record).await
+  grants_with(groups, implied, true, false, policy_record).await
 }
 
 /// [list_grants_for_groups] for a group assignment's subset rule:
-/// the implied access counts archived environments and filesystems
-/// too. A restore brings an archived one back to the group's
-/// members of the day, so an assignment made while it sat in the
-/// archive must not slip past what it will grant.
+/// the policies for everyone are left out, since they apply
+/// whatever the groups, and the implied access counts archived
+/// environments and filesystems too. A restore brings an archived
+/// one back to the group's members of the day, so an assignment
+/// made while it sat in the archive must not slip past what it
+/// will grant.
 pub async fn list_assignment_grants_for_groups(
   groups: &[String],
   implied: bool,
@@ -530,31 +530,24 @@ pub async fn list_assignment_grants_for_groups(
 pub async fn list_grant_sources_for_groups(
   groups: &[String],
   implied: bool,
-  every_user: bool,
 ) -> mogh_error::Result<(
   Vec<(PolicyRecord, Vec<Vec<Capability>>)>,
   ImpliedGrants,
 )> {
-  grants_with(
-    groups,
-    implied,
-    every_user,
-    false,
-    policy_record_and_roles,
-  )
-  .await
+  grants_with(groups, implied, true, false, policy_record_and_roles)
+    .await
 }
 
 /// The statement of [list_grants_for_groups], each policy row read
-/// by `parse`.
+/// by `parse`, with the policies for everyone only with `everyone`.
 async fn grants_with<T>(
   groups: &[String],
   implied: bool,
-  every_user: bool,
+  everyone: bool,
   with_archived: bool,
   parse: fn(&PgRow) -> mogh_error::Result<T>,
 ) -> mogh_error::Result<(Vec<T>, ImpliedGrants)> {
-  if groups.is_empty() && !every_user {
+  if groups.is_empty() && !everyone {
     return Ok((Vec::new(), ImpliedGrants::default()));
   }
   let implied_groups: &[String] = if implied { groups } else { &[] };
@@ -582,7 +575,7 @@ async fn grants_with<T>(
   ))
   .bind(groups)
   .bind(implied_groups)
-  .bind(every_user)
+  .bind(everyone)
   .bind(with_archived)
   .fetch_all(pool())
   .await

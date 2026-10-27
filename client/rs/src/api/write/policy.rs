@@ -29,7 +29,7 @@ pub fn create_policy() {}
 
 /// Create a policy. Needs `policy:create` within the managed groups
 /// over the policy's `groups`: all of them fall within, and a policy
-/// for every user (`["*"]`) or of no group takes `["*"]`.
+/// for everyone (`["*"]`) or of no group takes `["*"]`.
 /// Response: [CreatePolicyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -45,7 +45,8 @@ pub struct CreatePolicy {
   #[serde(default = "default_enabled")]
   pub enabled: bool,
   /// The groups to which this policy applies, or `["*"]` alone for
-  /// every user. Stored trimmed, without empty or repeated groups.
+  /// everyone: every user and every device, current and future.
+  /// Stored trimmed, without empty or repeated groups.
   pub groups: Option<Vec<String>>,
   /// The roles to grant: a built-in role by its name, a custom
   /// role by its id ([ListRoles]). An unknown role, or a built-in

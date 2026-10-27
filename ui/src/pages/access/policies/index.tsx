@@ -76,7 +76,7 @@ export default function PoliciesPage() {
             header: "Groups",
             accessorKey: "groups",
             cell: ({ row }) => (
-              <NamePills names={row.original.groups} all="All users" />
+              <NamePills names={row.original.groups} all="Everyone" />
             ),
           },
           {

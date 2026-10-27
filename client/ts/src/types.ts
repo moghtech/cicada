@@ -1187,7 +1187,7 @@ export type PolicyId = string;
  * `managed_groups`, and the policy writes to the policies whose
  * groups do. A scope holding `"*"` alone ([SCOPE_ALL])
  * covers everything of its kind, current and future; `groups =
- * ["*"]` applies the policy to every user.
+ * ["*"]` applies the policy to everyone, users and devices alike.
  * 
  * [ScopeKind]: crate::entities::capability::ScopeKind
  * 
@@ -1285,7 +1285,7 @@ export interface PolicyRecord {
 	 * and the policy writes apply within, or `["*"]` for every group:
 	 * such a capability reaches a principal, or a policy, whose
 	 * groups all fall within these. A principal or policy of no
-	 * group, and a policy for every user, take `["*"]`. Admins are
+	 * group, and a policy for everyone, take `["*"]`. Admins are
 	 * never reached.
 	 */
 	managed_groups: string[];
@@ -4545,7 +4545,7 @@ export interface CreateOnboardingKeyResponse {
 /**
  * Create a policy. Needs `policy:create` within the managed groups
  * over the policy's `groups`: all of them fall within, and a policy
- * for every user (`["*"]`) or of no group takes `["*"]`.
+ * for everyone (`["*"]`) or of no group takes `["*"]`.
  * Response: [CreatePolicyResponse].
  */
 export interface CreatePolicy {
@@ -4558,7 +4558,8 @@ export interface CreatePolicy {
 	enabled: boolean;
 	/**
 	 * The groups to which this policy applies, or `["*"]` alone for
-	 * every user. Stored trimmed, without empty or repeated groups.
+	 * everyone: every user and every device, current and future.
+	 * Stored trimmed, without empty or repeated groups.
 	 */
 	groups?: string[];
 	/**
@@ -5450,7 +5451,7 @@ export type AccessTarget =
  * giving it elsewhere. An identity capability reaches a principal
  * whose groups all fall within the managed groups of its grants
  * (never an admin, and one of no group from every group alone),
- * and a policy write a policy the same way (one for every user, or
+ * and a policy write a policy the same way (one for everyone, or
  * of no group, from every group alone): the groups no grant covers
  * are named.
  * 
@@ -7347,9 +7348,9 @@ export interface ListPolicies {
 	terms?: string[];
 	/**
 	 * Only list the policies naming at least one of these groups.
-	 * `*` matches the policies of every user (`groups = ["*"]`), so
-	 * the policies applying to a user are those of its groups and
-	 * `*`. Empty: no group filter. At most 100 groups of at most 256
+	 * `*` matches the policies for everyone (`groups = ["*"]`), so
+	 * the policies applying to a principal are those of its groups
+	 * and `*`. Empty: no group filter. At most 100 groups of at most 256
 	 * characters each: more is a 400.
 	 */
 	groups?: string[];

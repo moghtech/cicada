@@ -1748,7 +1748,7 @@ pub(super) async fn sorting_suite() {
 
 /// The filters the listings apply in their query: the principals in
 /// any of the `groups`, the policies naming any of them (`*` naming
-/// the policies of every user), the groups of the `names`, and the
+/// the policies for everyone), the groups of the `names`, and the
 /// archived keys on a `provider`.
 pub(super) async fn group_filters_suite() {
   use cicada_client::{
@@ -1910,7 +1910,7 @@ pub(super) async fn group_filters_suite() {
     ["gf-onboarding-a"]
   );
 
-  // A user's policies: those of its groups, and every user's.
+  // A principal's policies: those of its groups, and everyone's.
   let policies_naming = async |of: &[&str]| {
     let listed = ListPolicies {
       terms: vec![String::from("gf-policy")],

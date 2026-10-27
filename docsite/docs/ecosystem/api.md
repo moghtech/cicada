@@ -368,7 +368,7 @@ Some listings also filter by group or provider. Each filter runs in the query, b
 | Request                                            | Filter                                                                                              |
 | -------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `ListUsers`, `ListDevices`, `ListOnboardingKeys`   | `groups`: the principals in at least one of these groups                                            |
-| `ListPolicies`                                     | `groups`: the policies naming at least one of these groups. `*` matches the policies for every user |
+| `ListPolicies`                                     | `groups`: the policies naming at least one of these groups. `*` matches the policies for everyone   |
 | `ListGroups`                                       | `names`: the groups of exactly these names                                                          |
 | `ListEncryptionKeys`, `ListArchivedEncryptionKeys` | `provider`: the keys living on this provider                                                        |
 

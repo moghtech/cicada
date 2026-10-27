@@ -57,13 +57,9 @@ export function GroupPoliciesSection({
   // The WrapKey / UnwrapKey api refuses devices, so the encryption
   // keys a policy grants only reach a user.
   const kms = entity === "user";
-  // The policies naming the groups, and for a user every user's
-  // (`*`). An empty filter lists every policy, so a device of no
-  // group queries none.
-  const policyGroups = useMemo(
-    () => (entity === "user" ? [...groups, "*"] : groups),
-    [entity, groups],
-  );
+  // The policies naming the groups, and everyone's (`*`), which
+  // reach a user and a device alike.
+  const policyGroups = useMemo(() => [...groups, "*"], [groups]);
   // The policy reads take policy:read. Until the access is known it
   // is neither held nor lacked.
   const access = useMyAccess();
@@ -72,7 +68,7 @@ export function GroupPoliciesSection({
   const { data: listed } = useRead(
     "ListPolicies",
     { limit: 0, groups: policyGroups },
-    { enabled: policiesReadable && policyGroups.length > 0 },
+    { enabled: policiesReadable },
   );
   const policies = policiesReadable ? listed : undefined;
   // Core leaves out the groups' implied targets while implied group
@@ -177,7 +173,7 @@ export function GroupPoliciesSection({
               cell: ({ row: { original: row } }) =>
                 (row.kind === "Policy"
                   ? isScopeAll(row.policy.groups)
-                    ? ["All users"]
+                    ? ["Everyone"]
                     : row.policy.groups.filter((g) => groups.includes(g))
                   : [row.group.name]
                 ).map((group) => (

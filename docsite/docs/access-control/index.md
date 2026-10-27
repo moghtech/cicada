@@ -69,64 +69,37 @@ resource "cicada_filesystem" "app1" {
   name = "app1"
 }
 
-# No cicada_policy: the devices this key onboards read both.
+# The devices in `app1` group can read the above,
+# no explicit cicada_policy required.
 resource "cicada_onboarding_key" "app1" {
   name   = "app1"
   groups = ["app1"]
 }
 ```
 
-| Group                                         | Reads the environment                                    | Reads the filesystem                       |
-| --------------------------------------------- | -------------------------------------------------------- | ------------------------------------------ |
-| `app1`                                        | `app1` alone, nothing below it such as `app1/prod`       | `app1`                                     |
-| `app1/prod`                                   | `app1/prod`, and through it what it inherits from `app1` | None, since a filesystem name holds no `/` |
-| `App1`                                        | Not `app1`. The match is case sensitive                  | Not `app1`                                 |
-| `/app1/`, or the id of `app1` (`env_01m0...`) | Not `app1`. A group is never resolved like a reference   | Not `app1`                                 |
+| Group       | Reads the environment                              | Reads the filesystem                          |
+| ----------- | -------------------------------------------------- | --------------------------------------------- |
+| `app1`      | `app1` alone, nothing below it such as `app1/prod` | `app1`                                        |
+| `app1/prod` | `app1/prod`                                        | None, since a filesystem name cannot have `/` |
+| `App1`      | Not `app1`. The match is case sensitive            | Not `app1`                                    |
 
-- **Read only.** It grants `secret:read` on the environment and `file:read` on the filesystem, the capabilities of the `reader` role. [Plaintext values](#a-read-grant-is-a-grant-of-plaintext-values) are included. That covers secret reads, env file exports, Vault API reads and interpolation into files, and the filesystem's files. Writing requires a policy.
+- **Read only access.** It grants `secret:read` on the environment and `file:read` on the filesystem, the same capabilities as the `reader` role. That covers secret reads, env file exports, Vault API reads, and interpolation into files. Write access requires a policy.
 - **On top of policies.** A client holds the union of both. Admins hold everything anyway, and a policy scoped to every environment or filesystem (`["*"]`) grants every one either way.
 - **Every client.** Users however they authenticate (sessions, API keys and tokens, the Vault API, workload and OIDC users alike), and devices, with the groups an onboarding key gave them.
 - **Pushed to devices.** An environment or filesystem create, rename, reparent, or restore that moves a group's implied access re-resolves what each connected device is served. It sends the catch-all [change event](../mounts.md#when-hooks-run) to the devices it changes, as a policy write does.
 - **Redundant policies.** A policy that only repeats it (group `app1`, role `reader`, environment `app1`, filesystem `app1`) adds nothing and can be deleted.
 - **In the API.** `ListGroups` entries carry the group's `environment` / `filesystem` ids, `null` when nothing is named like it. `GetCoreInfo` says who reads them, with `user_implied_group_access` and `device_implied_group_access`, and `implied_group_access` true when either is.
-
-Setting `disable_implied_group_access` in the Core config takes every grant from policies instead. `disable_user_implied_group_access` / `disable_device_implied_group_access` decide for users or devices alone, overriding it (see [Advanced Setup](../setup/advanced.mdx#implied-group-access)). While it is on for one kind, `ListGroups` keeps listing the targets, and the per kind fields of `GetCoreInfo` say whether a user or a device reads them. With it off for both, `ListGroups` returns `environment` / `filesystem` as `null`, and `GetCoreInfo` answers `implied_group_access: false`.
-
-```toml title="core.config.toml"
-disable_implied_group_access = false        # CICADA_DISABLE_IMPLIED_GROUP_ACCESS, false by default
-disable_user_implied_group_access = true    # users: policies only. Devices keep reading by group name
-```
-
-<details>
-<summary>Group names from an OIDC provider</summary>
-
-- [OIDC group mapping](../setup/authentication.mdx#oidc-group-mapping) copies every group the provider reports onto the user as it is named there, not only the `allowed_groups`. A provider group named like an environment's path or a filesystem reads it. Whoever creates or names groups at the provider then decides what Cicada grants.
-- Set `disable_user_implied_group_access` when the provider's group names are not fully under your control. It reaches users alone. Devices get their groups from an onboarding key or a device manager, so they keep reading by group name. `disable_implied_group_access` turns it off for both.
-- The groups of a [workload identity](../setup/authentication.mdx#trusted-issuers) rule are set by an admin. They reach an environment or filesystem by name only the way any other group does.
-
-</details>
-
-<details>
-<summary>Renames, restores, and archived environments or filesystems</summary>
-
-- Policies grant by id, so a renamed environment keeps its policies. Implied access follows the name instead. Renaming or reparenting an environment (which moves the paths of its whole subtree), renaming a filesystem, or a restore that adds the ` (restored)` suffix changes which group reads it.
-- Creating an environment or filesystem named like a group grants that group at once.
-- Creating, renaming, moving, or restoring these requires their capabilities. Renaming one requires its `:rename` capability. Moving an environment requires `environment:move`. See [Renames and moves](#renames-and-moves).
-- While implied access is on, a rename or a restore also requires the capability the name grants. This holds for every name, whether or not a principal holds it as a group yet. A new environment under a parent requires `secret:read` on the parent instead. An environment move requires `secret:read` on what it moves, with implied access on or off. See [Naming](#naming).
-- Groups are edited through `user:update`, `device:update`, and `onboarding_key:update`, within the caller's [managed groups](#identity-scope). An OIDC provider's group mapping (above) sets them too.
-- Archived environments and filesystems are not covered. Archiving one ends the access, and a restore brings it back under the name it is restored with. Meanwhile a client reading it only through its group treats it like any environment or filesystem it is not granted. That means `403` by id, where a policy grant answers the `404` of a missing one, and absence from that client's [Archive page](../checkpoints.md#archive).
-
-</details>
+- **Disable implied access** for users or devices in the config. See [Advanced Setup](../setup/advanced.mdx#implied-group-access).
 
 ## Policies
 
-A **policy** grants its groups capabilities over scopes. Policies are additive. [Effective access](#inspecting-access) is the union of a client's [implied access](#implied-access) and all enabled policies covering its groups. There are no deny rules, and disabling a policy instantly revokes what it granted. [Admins](#admins) bypass policies, since they hold every capability.
+A **policy** grants its groups capabilities over scopes. Policies are additive. A client's [effective access](#inspecting-access) is the union of their [implied access](#implied-access) plus all enabled policies covering their groups. [Admins](#admins) bypass policies.
 
 | Field             | Holds                                                                                                                                      |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `name`            | The policy's name, unique among policies                                                                                                   |
 | `enabled`         | Whether the policy grants anything. Defaults to `true`                                                                                     |
-| `groups`          | The groups the policy applies to. `["*"]` applies it to every user, never to a device                                                      |
+| `groups`          | The groups the policy applies to. `["*"]` applies it to everyone, every user and every device.                                             |
 | `roles`           | The [roles](#roles) to grant. A built-in role by its name, a custom role by its id                                                         |
 | `capabilities`    | The [capabilities](#capabilities) to grant besides the roles'                                                                              |
 | `environments`    | Environment ids and [subtree entries](#subtree-entries), or `["*"]`                                                                        |
@@ -165,7 +138,7 @@ resource "cicada_policy" "platform" {
 - Roles expand each time Core evaluates a policy. Their capabilities join the policy's own `capabilities`.
 - Grants only add. A policy cannot subtract a capability, and capability names accept no wildcards.
 - A policy with scopes but no roles or capabilities grants nothing.
-- `groups = ["*"]` matches every user. It never matches a device, which a policy reaches through the device's own groups only.
+- `groups = ["*"]` matches everyone, users and devices alike, current and future. A device still holds only the secret and file capabilities of it.
 - Writing a policy follows the [delegation rules](#delegation). A caller never grants more than it holds.
 
 ### Scopes
@@ -390,15 +363,6 @@ An encryption key an admin flags [`kms`](../encryption.md#cicada-as-a-kms) serve
 - The capability has no write side. Wrapping and unwrapping both require it, and a consuming Core needs both.
 - Every call, refused ones included, lands in the [audit trail](../audit-logs.md) against the key. Giving each consuming Core its own [remote user](../providers.md#cicada) keeps the trail saying which Core wrapped what.
 
-### A read grant is a grant of plaintext values
-
-- `secret:read` on an environment is a grant of its **plaintext values**, not only of interpolation. A client holding it reads the environment's own secrets through `GetSecret` and `FindSecret`. Grant it, by policy or by naming a group after the environment's path, only to groups that may see the values.
-- No capability covers interpolation alone. Interpolating a file needs `secret:read` on each environment named.
-- `secret:list` shows names and metadata without values. Granted alone, it gives an overview of what an environment holds.
-- What the environment inherits from its ancestors comes through the merged reads. These are the env file exports, [Vault API](../ecosystem/vault-api.md) reads, and interpolation into files. The environment's own secret wins over an ancestor's of the same name.
-- The secret reads stay with the environment itself. A grant of `app/prod` alone gets a `403` for `GetSecret` on a secret stored in `app`, and a `404` from `FindSecret` on `app/prod` for a name it only inherits. An ancestor's secret that the child overrides is out of that grant's reach entirely.
-- A filesystem [rendered by another Cicada Core](../filesystems.md#raw-or-rendered-contents) holds that Core's secret values in its files. `file:read` on it grants those values too.
-
 ### Grants and the environment tree
 
 Environments form a [tree](../environments.md#environments). A grant on an environment covers that environment alone. What the environment inherits from its ancestors comes through its merged reads, the env file exports, Vault API reads, and interpolation, never through direct reads of the ancestors. An id grants nothing below its environment, and neither does implied access. A [subtree entry](#subtree-entries) is a different mechanism. It applies the policy's grants, writes included, to every environment below the one it names. `environments = ["*"]` covers every environment at any depth.
@@ -412,18 +376,6 @@ Environments form a [tree](../environments.md#environments). A grant on an envir
 Writes stay with the granted environment. `secret:update` on `app/prod` never changes a secret stored in `app`. A subtree entry carries every capability of its policy, so `secret:update` over `app/*` writes in every environment below `app`.
 
 Nesting an environment under `app` requires `environment:attach` on `app`. The child serves `app`'s secrets to its own readers. A move under `app` therefore also requires `secret:read` on `app`, and so does a create while implied access is on. Every move also requires `secret:read` on the environments it moves. A move can place them below a [subtree entry](#subtree-entries). See [Attach](#attach).
-
-<details>
-<summary>Policy records and narrowed listings</summary>
-
-- Policy records read back `role_names` (index aligned with `roles`) and `effective_capabilities`. The effective capabilities are the roles' joined with the explicit ones, each once, in catalog order. Those the policy holds no scope for are left out.
-- Policy records also read back `environment_names` (the environments' paths), `filesystem_names`, `encryption_key_names`, and `provider_names` next to the id lists. They are index aligned and resolved at read time, so they follow renames. A `"*"` scope reads back `"*"`. The name lists are informational, since grants are written by id and the name lists are ignored on write.
-- A subtree entry reads back as written. Its name is its environment's path followed by `/*`, as in `app/*`.
-- A path entry reads back as written. Its name is the filesystem's name followed by the path, as in `tls/certs/*` for a folder entry.
-- Access to secrets is scoped by environment on both axes. A group holding `secret:read` on `app/prod` reads those secrets but never modifies them. No policy combination shows it a secret, or an environment, outside its grants.
-- Every listing is narrowed to what the client's capabilities cover, `GetCounts`, `GetHealth`, `Search`, and the archive listings included.
-
-</details>
 
 #### Subtree entries
 
@@ -541,7 +493,7 @@ The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./role
 - Admin users are never reached. Acting on an admin is an [admin-only power](#admin-only-capabilities).
 - Creating a user, device, or onboarding key needs its groups within the managed groups. Creating one without groups needs `["*"]`.
 - `user:list` only shows names and avatars. Reading a user's record requires `user:read` on it.
-- No user, device, or onboarding key is given the group `*`, which gets `400`. On a policy, `*` stands for every user.
+- No user, device, or onboarding key is given the group `*`, which gets `400`. On a policy, `*` stands for everyone.
 
 | Caller's `managed_groups` | Target's groups               | Reached |
 | ------------------------- | ----------------------------- | ------- |
@@ -555,7 +507,7 @@ The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./role
 `policy:create`, `policy:update`, and `policy:delete` apply to the `managed_groups` scope, like the identity capabilities. A policy write reaches a policy whose `groups` all fall within the caller's managed groups. A team lead managing `payments` writes the policies for `payments` alone. See [Team leads](#team-leads).
 
 - An update checks the policy's groups before and after the change.
-- A policy for every user (`groups = ["*"]`) or without groups is reached only by `managed_groups = ["*"]`.
+- A policy for everyone (`groups = ["*"]`) or without groups is reached only by `managed_groups = ["*"]`.
 - The [subset rule](#subset) applies on top. The writer grants nothing it lacks.
 - A write on a policy out of reach is refused with `403`. A lead cannot edit, disable, or delete another team's policy.
 - `BatchDeletePolicies` skips the policies out of reach. It answers `403` when the caller holds `policy:delete` nowhere.
@@ -619,11 +571,11 @@ A create needs nothing for its name, since the caller gains nothing by it. A gro
 
 A rename or a move always requires its own capability, see [Renames and moves](#renames-and-moves). A move always requires `secret:read` too. While implied access is on, the naming rule adds the capability the new name grants.
 
-| Request                    | Always                                                                       | While implied access is on                                |
-| -------------------------- | ---------------------------------------------------------------------------- | --------------------------------------------------------- |
-| Renaming an environment    | `environment:rename` on every environment whose path changes                 | `secret:read` on every environment whose path changes     |
-| Moving an environment      | `environment:move` and `secret:read` on every environment whose path changes | Nothing more                                              |
-| Renaming a filesystem      | `filesystem:rename` on it                                                    | `file:read` on it                                         |
+| Request                 | Always                                                                       | While implied access is on                            |
+| ----------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------- |
+| Renaming an environment | `environment:rename` on every environment whose path changes                 | `secret:read` on every environment whose path changes |
+| Moving an environment   | `environment:move` and `secret:read` on every environment whose path changes | Nothing more                                          |
+| Renaming a filesystem   | `filesystem:rename` on it                                                    | `file:read` on it                                     |
 
 - The environments whose path changes are the environment and its descendants.
 - A move requires `secret:read` on the environments it moves, with implied access on or off. It can place them below a [subtree entry](#subtree-entries). The entry's holders then read them. Every move requires the read, so the rule reveals nothing about where subtree entries exist.
@@ -645,7 +597,7 @@ A restore gives a name back. A group could have taken that name while the resour
 
 ### The base policy
 
-A new install gets a policy named `base` when Core first starts, with no policy and no user yet. It grants every user the `base` role.
+A new install gets a policy named `base` when Core first starts, with no policy and no user yet. It grants everyone the `base` role.
 
 | Field    | Value      |
 | -------- | ---------- |
@@ -654,6 +606,7 @@ A new install gets a policy named `base` when Core first starts, with no policy 
 
 - `GetUsername` answers the caller's own username without any capability. Another user's requires `user:list` reaching it.
 - Every user searches, and reads the dashboard and the archive overview. Both show only the entities the user's other capabilities list.
+- A device holds nothing from it. The `base` role has no secret or file capability.
 - It is a regular policy afterwards. Edit it to narrow what users see, or delete it.
 - The `base` role is a [built-in role](#built-in-roles), listed in [Roles and Capabilities](./roles-and-capabilities.md#roles). Editing the role changes what the policy grants as well.
 - Once deleted, it stays deleted. Core creates it on a new install alone.
@@ -997,7 +950,7 @@ Two reads show what a user or device may do, and why. The user or device is the 
 | `ExplainAccess`      | Whether the principal holds one capability on one target, and the grants deciding it |
 
 - A user's or device's page shows its effective access. An explain tool there checks one capability on one target with `ExplainAccess`.
-- A policy's page lists its members. These are the users and devices in the groups the policy names. A policy with `groups = ["*"]` lists every user and no device.
+- A policy's page lists its members. These are the users and devices in the groups the policy names. A policy with `groups = ["*"]` lists every user and every device.
 - `GetMyAccess` answers for the caller itself, without the grants behind each capability. It needs no capability.
 - The [API docs](../ecosystem/api.md#inspecting-access) cover the requests and their refusals.
 

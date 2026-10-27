@@ -406,7 +406,7 @@ describe("PolicyPage scopes", () => {
   it("shows the provider and managed group scopes, and all users", async () => {
     serve(HELPDESK);
     await renderPage();
-    expect(allSwitch("All users")).toBeChecked();
+    expect(allSwitch("Everyone")).toBeChecked();
     expect(allSwitch("All providers")).toBeChecked();
     // The role's user capabilities call for the managed groups.
     expect(allSwitch("All groups")).not.toBeChecked();
@@ -522,8 +522,8 @@ describe("PolicyPage reach", () => {
       expect(screen.getByRole("button", { name: "Edit roles" })).toBeDisabled(),
     );
     // Shown, as the policy holds it, but locked.
-    expect(allSwitch("All users")).toBeChecked();
-    expect(allSwitch("All users")).toBeDisabled();
+    expect(allSwitch("Everyone")).toBeChecked();
+    expect(allSwitch("Everyone")).toBeDisabled();
     expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
   });
 
@@ -545,7 +545,7 @@ describe("PolicyPage reach", () => {
       screen.getByRole("button", { name: "Delete Policy" }),
     ).toBeInTheDocument();
     // Every user takes policy:update on every group.
-    expect(allSwitch("All users")).toBeNull();
+    expect(allSwitch("Everyone")).toBeNull();
     const groups = screen.getByRole("combobox", { name: "Groups" });
     fireEvent.click(groups);
     expect(
@@ -590,7 +590,7 @@ describe("PolicyPage reach", () => {
     serve();
     await renderPage();
     await accessIn();
-    await waitFor(() => expect(allSwitch("All users")).toBeEnabled());
+    await waitFor(() => expect(allSwitch("Everyone")).toBeEnabled());
     expect(screen.getByTitle("Rename")).toBeInTheDocument();
   });
 });

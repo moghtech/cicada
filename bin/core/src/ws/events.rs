@@ -20,8 +20,10 @@ use std::{
 use cicada_client::{
   api::ws::{ChangeEvent, MountInfo},
   entities::{
-    environment::EnvironmentId, filesystem::FilesystemId,
-    policy::PolicyId, typeid::ResourceId as _,
+    environment::EnvironmentId,
+    filesystem::FilesystemId,
+    policy::{PolicyId, SCOPE_ALL},
+    typeid::ResourceId as _,
   },
 };
 use futures_util::{StreamExt as _, stream};
@@ -116,11 +118,15 @@ struct Affected {
 }
 
 impl Affected {
+  /// Whether a device of `groups` is concerned: one of them is
+  /// affected, or at or under an affected path, or a policy for
+  /// everyone (`groups = ["*"]`) is, which every device holds.
   fn concerns(&self, groups: &[String]) -> bool {
-    groups.iter().any(|group| {
-      self.groups.contains(group)
-        || self.paths.iter().any(|path| at_or_under(group, path))
-    })
+    self.groups.contains(SCOPE_ALL)
+      || groups.iter().any(|group| {
+        self.groups.contains(group)
+          || self.paths.iter().any(|path| at_or_under(group, path))
+      })
   }
 }
 
@@ -531,5 +537,14 @@ mod tests {
     assert!(exact.concerns(&groups(&["app"])));
     assert!(!exact.concerns(&groups(&["app/prod"])));
     assert!(!Affected::default().concerns(&groups(&["app"])));
+
+    // A policy for everyone concerns every device, one of no group
+    // included.
+    let everyone = Affected {
+      groups: [String::from(SCOPE_ALL)].into(),
+      paths: Vec::new(),
+    };
+    assert!(everyone.concerns(&groups(&["app"])));
+    assert!(everyone.concerns(&[]));
   }
 }

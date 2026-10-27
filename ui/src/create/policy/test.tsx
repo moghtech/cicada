@@ -56,7 +56,7 @@ function PolicyStub() {
 
 /** Opens the form, the client holding `access` (an admin by
  * default), beside the page of the policy it creates. Resolves once
- * the access is in: with the "All users" switch it brings a client
+ * the access is in: with the "Everyone" switch it brings a client
  * holding policy:create on every group (`allUsers`, the default).
  * Returns the name input. */
 async function openForm(access: unknown = ADMIN, { allUsers = true } = {}) {
@@ -80,15 +80,15 @@ async function openForm(access: unknown = ADMIN, { allUsers = true } = {}) {
   );
   fireEvent.click(screen.getByRole("button", { name: "Create Policy" }));
   const name = await screen.findByLabelText(/^Name/);
-  if (allUsers) await screen.findByRole("switch", { name: /^All users/ });
+  if (allUsers) await screen.findByRole("switch", { name: /^Everyone/ });
   return name;
 }
 
-/** The "All users" switch, by its label (its badge follows in the
+/** The "Everyone" switch, by its label (its badge follows in the
  * name). */
-const allSwitch = () => screen.getByRole("switch", { name: /^All users/ });
+const allSwitch = () => screen.getByRole("switch", { name: /^Everyone/ });
 const queryAllSwitch = () =>
-  screen.queryByRole("switch", { name: /^All users/ });
+  screen.queryByRole("switch", { name: /^Everyone/ });
 
 /** The form's own submit button, under the one opening it. */
 const submitButton = () =>
@@ -130,10 +130,10 @@ describe("CreatePolicy", () => {
     expect(screen.queryByLabelText(/^Name/)).not.toBeInTheDocument();
   });
 
-  it('sends "*" alone for every user', async () => {
+  it('sends "*" alone for everyone', async () => {
     fireEvent.change(await openForm(), { target: { value: "everyone" } });
     fireEvent.keyDown(allSwitch(), { key: "Enter" });
-    expect(screen.getByPlaceholderText("All users")).toBeDisabled();
+    expect(screen.getByPlaceholderText("Everyone")).toBeDisabled();
     submit();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("CreatePolicy", {
@@ -144,7 +144,7 @@ describe("CreatePolicy", () => {
     );
   });
 
-  it("brings back the picked groups when All users goes off", async () => {
+  it("brings back the picked groups when Everyone goes off", async () => {
     await openForm();
     pickGroup("ops");
     fireEvent.click(allSwitch());
@@ -224,8 +224,8 @@ describe("CreatePolicy all users switch", () => {
     // Handled: no implicit submit of the form.
     expect(fireEvent.keyDown(allSwitch(), { key: "Enter" })).toBe(false);
     expect(allSwitch()).toBeChecked();
-    // The selector gives way to "All users".
-    expect(screen.getByPlaceholderText("All users")).toBeDisabled();
+    // The selector gives way to "Everyone".
+    expect(screen.getByPlaceholderText("Everyone")).toBeDisabled();
     // Still the focused element: a second Enter reaches it.
     expect(allSwitch()).toHaveFocus();
     fireEvent.keyDown(document.activeElement!, { key: "Enter" });

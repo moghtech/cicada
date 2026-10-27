@@ -557,7 +557,8 @@ export function LackedGrantsAlert({
 }
 
 /**
- * Pick the groups a policy applies to, or every user (`["*"]`).
+ * Pick the groups a policy applies to, or everyone (`["*"]`): every
+ * user and every device.
  */
 export function PolicyGroupsPicker({
   value,
@@ -578,8 +579,8 @@ export function PolicyGroupsPicker({
   /**
    * The groups the client may pick: its managed groups for the
    * policy write at hand (`managedGroups`), or `"all"` (the default)
-   * for any group, new ones included, and every user. Core refuses a
-   * policy of other groups, and a policy of every user short of
+   * for any group, new ones included, and everyone. Core refuses a
+   * policy of other groups, and a policy for everyone short of
    * every group.
    */
   within?: "all" | string[];
@@ -590,7 +591,7 @@ export function PolicyGroupsPicker({
       ariaLabel="Groups"
       description={description}
       noun="groups"
-      allLabel="All users"
+      allLabel="Everyone"
       value={value}
       onChange={onChange}
       disabled={disabled}
