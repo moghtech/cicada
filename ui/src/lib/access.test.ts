@@ -464,22 +464,9 @@ describe("the naming rule", () => {
     expect(mayName(access, "file:read", "fs_other", OFF)).toBe(true);
   });
 
-  /** The WrapKey / UnwrapKey API refuses devices. */
-  it("takes a kms key's wrap while implied access is on for users", () => {
-    const access = member(grant("encryption_key:wrap", ["key_named"]));
-    expect(mayName(access, "encryption_key:wrap", "key_named", ON)).toBe(true);
-    expect(mayName(access, "encryption_key:wrap", "key_other", ON)).toBe(false);
-    expect(
-      mayName(access, "encryption_key:wrap", "key_other", {
-        users: false,
-        devices: true,
-      }),
-    ).toBe(true);
-  });
-
   it("lets an admin name anything", () => {
     expect(mayName(ADMIN, "secret:read", "env_any", ON)).toBe(true);
-    expect(mayName(ADMIN, "encryption_key:wrap", "key_any", ON)).toBe(true);
+    expect(mayName(ADMIN, "file:read", "fs_any", ON)).toBe(true);
   });
 });
 

@@ -21,8 +21,7 @@ import { useMemo } from "react";
  * A row of the access table: a policy applied through the groups,
  * or the access one of the groups implies by its name (read access
  * to the environment at the group's path and the filesystem of the
- * group's name, and for a user the WrapKey / UnwrapKey api of the
- * encryption key of the group's name).
+ * group's name).
  */
 type AccessRow =
   | { kind: "Policy"; policy: Types.PolicyRecord }
@@ -56,8 +55,7 @@ export function GroupPoliciesSection({
   const implied =
     entity === "user" ? impliedGroupAccess.users : impliedGroupAccess.devices;
   // The WrapKey / UnwrapKey api refuses devices, so the encryption
-  // keys a policy grants, or a group implies by its name, only
-  // reach a user.
+  // keys a policy grants only reach a user.
   const kms = entity === "user";
   // The policies naming the groups, and for a user every user's
   // (`*`). An empty filter lists every policy, so a device of no
@@ -93,17 +91,10 @@ export function GroupPoliciesSection({
         (policy): AccessRow => ({ kind: "Policy", policy }),
       ),
       ...(listGroups ? (groupEntities ?? []) : [])
-        .filter(
-          (group) =>
-            !!(
-              group.environment ||
-              group.filesystem ||
-              (kms && group.encryption_key)
-            ),
-        )
+        .filter((group) => !!(group.environment || group.filesystem))
         .map((group): AccessRow => ({ kind: "Implied", group })),
     ],
-    [policies, groupEntities, policyGroups, listGroups, kms],
+    [policies, groupEntities, policyGroups, listGroups],
   );
   return (
     <Section
@@ -166,11 +157,7 @@ export function GroupPoliciesSection({
                 ) : (
                   <Group gap="xs" wrap="nowrap">
                     <Tooltip
-                      label={`The group reads the environment and filesystem named like it${
-                        kms
-                          ? ", and uses the encryption key named like it through the WrapKey / UnwrapKey API"
-                          : ""
-                      }, without a policy.`}
+                      label="The group reads the environment and filesystem named like it, without a policy."
                       multiline
                       maw={300}
                     >
@@ -327,23 +314,14 @@ function RowEnvironments({ row }: { row: AccessRow }) {
 }
 
 /**
- * The encryption keys a row grants the use of through the WrapKey /
- * UnwrapKey api, each while it holds the kms flag: a key without
- * the flag is marked, since the api refuses it until an admin
- * flags it.
+ * The encryption keys a policy row grants the use of through the
+ * WrapKey / UnwrapKey api, each while it holds the kms flag: a key
+ * without the flag is marked, since the api refuses it until an
+ * admin flags it. A group's name grants no key.
  */
 function RowEncryptionKeys({ row }: { row: AccessRow }) {
   if (row.kind === "Implied") {
-    const { encryption_key } = row.group;
-    return encryption_key ? (
-      <Group>
-        {/* The key whose name is the group's name. */}
-        <KeyLink id={encryption_key} />
-        <KmsBadge />
-      </Group>
-    ) : (
-      <Text c="dimmed">None</Text>
-    );
+    return <Text c="dimmed">None</Text>;
   }
   const { policy } = row;
   return (

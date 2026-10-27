@@ -132,8 +132,7 @@ pub struct GetCoreInfoResponse {
   /// Core's database, so it survives restarts. No client needs it.
   pub id: String,
   /// Whether a group reads the environment and the filesystem named
-  /// like it, and uses the kms encryption key named like it,
-  /// without a policy (implied group access), for users or
+  /// like it without a policy (implied group access), for users or
   /// devices: false when the Core config turns it off for both
   /// (`disable_implied_group_access`, unless a per kind setting
   /// keeps it on).

@@ -129,8 +129,7 @@ impl WriteRequest {
         needs(EnvironmentDelete)
       }
       // While implied access is on, a restore also needs the read
-      // its name grants (the naming rule); so do the filesystems'
-      // and the kms keys'.
+      // its name grants (the naming rule); so do the filesystems'.
       RestoreEnvironment(_) | BatchRestoreEnvironments(_) => {
         needs(EnvironmentRestore)
       }

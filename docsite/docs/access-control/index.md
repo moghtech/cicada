@@ -58,7 +58,7 @@ resource "cicada_user" "alice" {
 
 ## Implied access
 
-With impled access enabled, group members may read the environment whose path is the group's name, and the filesystem of the group's name, without any policy. For example, devices in the group `app1` may read the environment `app1` and the filesystem `app1`. This also works to the encryption key named `app1` through the [KMS API](../encryption.md#cicada-as-a-kms), once an admin flags it. An application whose group, environment, and filesystem share one name therefore needs no policy to read them. The match is exact and case sensitive, and covers active environments, filesystems, and encryption keys only.
+With impled access enabled, group members may read the environment whose path is the group's name, and the filesystem of the group's name, without any policy. For example, devices in the group `app1` may read the environment `app1` and the filesystem `app1`. The match is exact and case sensitive.
 
 ```hcl
 resource "cicada_environment" "app1" {
@@ -76,22 +76,21 @@ resource "cicada_onboarding_key" "app1" {
 }
 ```
 
-| Group                                         | Reads the environment                                    | Reads the filesystem                       | Uses the encryption key               |
-| --------------------------------------------- | -------------------------------------------------------- | ------------------------------------------ | ------------------------------------- |
-| `app1`                                        | `app1` alone, nothing below it such as `app1/prod`       | `app1`                                     | `app1`, while it holds the `kms` flag |
-| `app1/prod`                                   | `app1/prod`, and through it what it inherits from `app1` | None, since a filesystem name holds no `/` | `app1/prod`, a key name may hold `/`  |
-| `App1`                                        | Not `app1`. The match is case sensitive                  | Not `app1`                                 | Not `app1`                            |
-| `/app1/`, or the id of `app1` (`env_01m0...`) | Not `app1`. A group is never resolved like a reference   | Not `app1`                                 | Not `app1`                            |
+| Group                                         | Reads the environment                                    | Reads the filesystem                       |
+| --------------------------------------------- | -------------------------------------------------------- | ------------------------------------------ |
+| `app1`                                        | `app1` alone, nothing below it such as `app1/prod`       | `app1`                                     |
+| `app1/prod`                                   | `app1/prod`, and through it what it inherits from `app1` | None, since a filesystem name holds no `/` |
+| `App1`                                        | Not `app1`. The match is case sensitive                  | Not `app1`                                 |
+| `/app1/`, or the id of `app1` (`env_01m0...`) | Not `app1`. A group is never resolved like a reference   | Not `app1`                                 |
 
 - **Read only.** It grants `secret:read` on the environment and `file:read` on the filesystem, the capabilities of the `reader` role. [Plaintext values](#a-read-grant-is-a-grant-of-plaintext-values) are included. That covers secret reads, env file exports, Vault API reads and interpolation into files, and the filesystem's files. Writing requires a policy.
-- **The KMS API.** A group's users also hold `encryption_key:wrap` on the encryption key named like it. They use the key through `WrapKey` / `UnwrapKey` while it holds the [`kms` flag](../encryption.md#cicada-as-a-kms). A device never holds it. Those reads serve another Cicada Core. That Core connects as a user.
 - **On top of policies.** A client holds the union of both. Admins hold everything anyway, and a policy scoped to every environment or filesystem (`["*"]`) grants every one either way.
 - **Every client.** Users however they authenticate (sessions, API keys and tokens, the Vault API, workload and OIDC users alike), and devices, with the groups an onboarding key gave them.
 - **Pushed to devices.** An environment or filesystem create, rename, reparent, or restore that moves a group's implied access re-resolves what each connected device is served. It sends the catch-all [change event](../mounts.md#when-hooks-run) to the devices it changes, as a policy write does.
 - **Redundant policies.** A policy that only repeats it (group `app1`, role `reader`, environment `app1`, filesystem `app1`) adds nothing and can be deleted.
-- **In the API.** `ListGroups` entries carry the group's `environment` / `filesystem` / `encryption_key` ids, `null` when nothing is named like it. `GetCoreInfo` says who reads them, with `user_implied_group_access` and `device_implied_group_access`, and `implied_group_access` true when either is.
+- **In the API.** `ListGroups` entries carry the group's `environment` / `filesystem` ids, `null` when nothing is named like it. `GetCoreInfo` says who reads them, with `user_implied_group_access` and `device_implied_group_access`, and `implied_group_access` true when either is.
 
-Setting `disable_implied_group_access` in the Core config takes every grant from policies instead. `disable_user_implied_group_access` / `disable_device_implied_group_access` decide for users or devices alone, overriding it (see [Advanced Setup](../setup/advanced.mdx#implied-group-access)). While it is on for one kind, `ListGroups` keeps listing the targets, and the per kind fields of `GetCoreInfo` say whether a user or a device reads them. With it off for both, `ListGroups` returns `environment` / `filesystem` / `encryption_key` as `null`, and `GetCoreInfo` answers `implied_group_access: false`.
+Setting `disable_implied_group_access` in the Core config takes every grant from policies instead. `disable_user_implied_group_access` / `disable_device_implied_group_access` decide for users or devices alone, overriding it (see [Advanced Setup](../setup/advanced.mdx#implied-group-access)). While it is on for one kind, `ListGroups` keeps listing the targets, and the per kind fields of `GetCoreInfo` say whether a user or a device reads them. With it off for both, `ListGroups` returns `environment` / `filesystem` as `null`, and `GetCoreInfo` answers `implied_group_access: false`.
 
 ```toml title="core.config.toml"
 disable_implied_group_access = false        # CICADA_DISABLE_IMPLIED_GROUP_ACCESS, false by default
@@ -110,8 +109,8 @@ disable_user_implied_group_access = true    # users: policies only. Devices keep
 <details>
 <summary>Renames, restores, and archived environments or filesystems</summary>
 
-- Policies grant by id, so a renamed environment keeps its policies. Implied access follows the name instead. Renaming or reparenting an environment (which moves the paths of its whole subtree), renaming a filesystem or an encryption key, or a restore that adds the ` (restored)` suffix changes which group reads or uses it.
-- Creating an environment, filesystem, or encryption key named like a group grants that group at once.
+- Policies grant by id, so a renamed environment keeps its policies. Implied access follows the name instead. Renaming or reparenting an environment (which moves the paths of its whole subtree), renaming a filesystem, or a restore that adds the ` (restored)` suffix changes which group reads it.
+- Creating an environment or filesystem named like a group grants that group at once.
 - Creating, renaming, moving, or restoring these requires their capabilities. Renaming one requires its `:rename` capability. Moving an environment requires `environment:move`. See [Renames and moves](#renames-and-moves).
 - While implied access is on, a rename or a restore also requires the capability the name grants. This holds for every name, whether or not a principal holds it as a group yet. A new environment under a parent requires `secret:read` on the parent instead. An environment move requires `secret:read` on what it moves, with implied access on or off. See [Naming](#naming).
 - Groups are edited through `user:update`, `device:update`, and `onboarding_key:update`, within the caller's [managed groups](#identity-scope). An OIDC provider's group mapping (above) sets them too.
@@ -382,11 +381,11 @@ Every batch request follows the single requests. It is refused with `403` when t
 
 #### The KMS use of keys
 
-An encryption key an admin flags [`kms`](../encryption.md#cicada-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to the **users holding [`encryption_key:wrap`](./roles-and-capabilities.md#encryption-keys) on it**. These are admins, the users in the groups of a policy granting it on the key, and the users in the group named like the key. A policy grants it in its `capabilities`, scoped by its `encryption_keys`.
+An encryption key an admin flags [`kms`](../encryption.md#cicada-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to the **users holding [`encryption_key:wrap`](./roles-and-capabilities.md#encryption-keys) on it**. These are admins and the users in the groups of a policy granting it on the key. A policy grants it in its `capabilities`, scoped by its `encryption_keys`.
 
 - Anyone else gets a `403`, the same as for a key that does not exist.
 - These reads serve another Cicada Core. That Core connects as one of this Core's users, with an API key, a signing key, or a workload identity. See [the Cicada provider](../providers.md#cicada).
-- A device never holds `encryption_key:wrap`, from a policy or from implied access. Devices and onboarding keys get a `403`.
+- A device never holds `encryption_key:wrap`. Devices and onboarding keys get a `403`.
 - A grant on an unflagged key waits for the flag. Setting and unsetting the flag is admin only.
 - The capability has no write side. Wrapping and unwrapping both require it, and a consuming Core needs both.
 - Every call, refused ones included, lands in the [audit trail](../audit-logs.md) against the key. Giving each consuming Core its own [remote user](../providers.md#cicada) keeps the trail saying which Core wrapped what.
@@ -625,18 +624,15 @@ A rename or a move always requires its own capability, see [Renames and moves](#
 | Renaming an environment    | `environment:rename` on every environment whose path changes                 | `secret:read` on every environment whose path changes     |
 | Moving an environment      | `environment:move` and `secret:read` on every environment whose path changes | Nothing more                                              |
 | Renaming a filesystem      | `filesystem:rename` on it                                                    | `file:read` on it                                         |
-| Renaming an encryption key | `encryption_key:rename` on it                                                | `encryption_key:wrap` on it, when it holds the `kms` flag |
 
 - The environments whose path changes are the environment and its descendants.
 - A move requires `secret:read` on the environments it moves, with implied access on or off. It can place them below a [subtree entry](#subtree-entries). The entry's holders then read them. Every move requires the read, so the rule reveals nothing about where subtree entries exist.
 - A move also requires `environment:attach` and `secret:read` on the new parent, with implied access on or off. See [Attach](#attach).
-- The key's check applies while implied access is on for users. A key without the flag grants nothing by its name, and only an admin sets the flag.
 
 A restore gives a name back. A group could have taken that name while the resource was archived. A restore therefore follows the same rule.
 
 - Restoring an environment needs `secret:read` on it.
 - Restoring a filesystem needs `file:read` on it.
-- Restoring an encryption key holding the `kms` flag needs `encryption_key:wrap` on it. This rule applies while implied access is on for users.
 - A single restore refused this way answers `403`. A batch restore skips those ids, like the ids without the restore capability.
 - A restore also shows an environment to the holders of the [subtree entries](#subtree-entries) above it again. That requires nothing more. The entries cover archived environments too.
 

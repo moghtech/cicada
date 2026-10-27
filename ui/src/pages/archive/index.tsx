@@ -101,11 +101,10 @@ const ARCHIVE_CAPABILITIES: Record<
 
 /** The read a restore gives a group by the item's name (Core's
  * naming rule, [mayName]): an environment's secrets, a filesystem's
- * files, a kms key's wrap. */
+ * files. */
 const NAMED_READS: Partial<Record<ArchivedType, NamedRead>> = {
   Environment: "secret:read",
   Filesystem: "file:read",
-  "Encryption Key": "encryption_key:wrap",
 };
 
 /** What an archived item carries along, e.g. `2 folders, 3 files`. */
@@ -380,13 +379,13 @@ export default function ArchivePage() {
     where(row, ARCHIVE_CAPABILITIES[row.type].purge) &&
     (access.admin || row.type !== "Encryption Key" || !row.kms);
   // Why the naming rule refuses the row's restore, if it does: an
-  // environment, a filesystem or a kms key coming back gives a group
-  // of its name the read, which the client must hold there while
-  // implied group access is on.
+  // environment or a filesystem coming back gives a group of its
+  // name the read, which the client must hold there while implied
+  // group access is on.
   const implied = useImpliedGroupAccess();
   const restoreLock = (row: ArchivedRow) => {
     const read = NAMED_READS[row.type];
-    if (!read || (row.type === "Encryption Key" && !row.kms)) return undefined;
+    if (!read) return undefined;
     return mayName(access, read, row.scope, implied)
       ? undefined
       : RESTORE_NAMING_RULE[read];

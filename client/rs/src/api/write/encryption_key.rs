@@ -190,9 +190,7 @@ pub struct UpdateEncryptionKey {
   /// The encryption key ID
   pub id: EncryptionKeyId,
   /// The name of the encryption key. A rename needs
-  /// `encryption_key:rename`. Renaming a key holding the `kms` flag
-  /// also needs `encryption_key:wrap` on it while implied group
-  /// access is on: a group of its name uses the key.
+  /// `encryption_key:rename`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Disk kind only. Update the path to the key file
@@ -609,7 +607,7 @@ pub type BatchDeleteEncryptionKeysResponse = Vec<EncryptionKeyEntity>;
   request_body(content = RestoreEncryptionKey),
   responses(
     (status = 200, description = "The restored encryption key", body = RestoreEncryptionKeyResponse),
-    (status = 403, description = "Needs encryption_key:restore, and encryption_key:wrap on a key holding the kms flag while implied group access is on for users", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:restore", body = mogh_error::Serror),
     (status = 404, description = "Encryption Key not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -617,10 +615,7 @@ pub type BatchDeleteEncryptionKeysResponse = Vec<EncryptionKeyEntity>;
 pub fn restore_encryption_key() {}
 
 /// Restore an archived encryption key. Needs `encryption_key:restore`
-/// on it. A key holding the `kms` flag also needs
-/// `encryption_key:wrap` on it while implied group access is on for
-/// users (the naming rule): the users of a group of its name wrap
-/// and unwrap with it again.
+/// on it.
 /// Response: [RestoreEncryptionKeyResponse].
 ///
 /// If an active key took the name in the meantime, the restored key
@@ -657,7 +652,7 @@ pub type RestoreEncryptionKeyResponse = EncryptionKeyEntity;
   request_body(content = BatchRestoreEncryptionKeys),
   responses(
     (status = 200, description = "The restored encryption keys", body = [EncryptionKeyEntity]),
-    (status = 403, description = "Needs encryption_key:restore, and encryption_key:wrap on a key holding the kms flag while implied group access is on for users", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:restore", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -665,10 +660,7 @@ pub fn batch_restore_encryption_keys() {}
 
 /// Batch restore archived encryption keys. Needs
 /// `encryption_key:restore` (403 when it is held nowhere): the ids
-/// without it are left out, and so are the keys holding the `kms`
-/// flag without
-/// `encryption_key:wrap` while implied group access is on for users
-/// (see [RestoreEncryptionKey]).
+/// without it are left out.
 /// Response: [BatchRestoreEncryptionKeysResponse].
 ///
 /// Restores apply per id in order (see [RestoreEncryptionKey],

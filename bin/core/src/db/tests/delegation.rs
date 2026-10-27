@@ -209,10 +209,9 @@ pub(super) async fn delegation_suite() {
     api::{
       read::ListDevices,
       write::{
-        BatchDeletePolicies, BatchRestoreEncryptionKeys,
-        BatchRestoreEnvironments, BatchRestoreFilesystems,
-        CreateDevice, CreateRecoveryKey, CreateSecretMapping,
-        DeleteDevice, DeletePolicy, MoveNode, RestoreEncryptionKey,
+        BatchDeletePolicies, BatchRestoreEnvironments,
+        BatchRestoreFilesystems, CreateDevice, CreateRecoveryKey,
+        CreateSecretMapping, DeleteDevice, DeletePolicy, MoveNode,
         RestoreEnvironment, RestoreFilesystem, TestSecretMapping,
         UpdateDevice, UpdateEnvironment, UpdateFilesystem,
         UpdateOnboardingKey, UpdatePolicy, UpdateSecret,
@@ -967,21 +966,12 @@ pub(super) async fn delegation_suite() {
   // A restore gives a name back, which a group could have joined
   // while the resource sat in the archive: while implied access is
   // on, it takes the read that name grants.
-  let admin = admin_client("dlg-restore-admin").await;
   let archived_env = environment("dlg-archived").await;
   query::environment::delete_environment(archived_env.clone())
     .await
     .unwrap();
   let archived_fs = filesystem("dlg-archived-fs").await;
   query::filesystem::delete_filesystem(archived_fs.id.clone())
-    .await
-    .unwrap();
-  let kms_key = seeded_memory_key("dlg-kms-key", 73).await;
-  set_kms_key(&kms_key.id, true)
-    .resolve(&write_args(admin))
-    .await
-    .unwrap();
-  query::encryption_key::delete_encryption_key(kms_key.id.0.clone())
     .await
     .unwrap();
   let restorers = grant(
@@ -991,11 +981,10 @@ pub(super) async fn delegation_suite() {
     &[
       Capability::EnvironmentRestore,
       Capability::FilesystemRestore,
-      Capability::EncryptionKeyRestore,
     ],
     &[&archived_env],
     &[&archived_fs.id],
-    &[&kms_key.id],
+    &[],
     &[],
   )
   .await;
@@ -1024,15 +1013,6 @@ pub(super) async fn delegation_suite() {
     "a filesystem restored without file:read on it",
     "a group of this name",
   );
-  forbidden_for(
-    RestoreEncryptionKey {
-      id: kms_key.id.clone(),
-    }
-    .resolve(&stargs())
-    .await,
-    "a kms key restored without encryption_key:wrap on it",
-    "a group of this name",
-  );
   // The batches leave them out.
   assert!(
     BatchRestoreEnvironments {
@@ -1052,27 +1032,14 @@ pub(super) async fn delegation_suite() {
     .unwrap()
     .is_empty()
   );
-  assert!(
-    BatchRestoreEncryptionKeys {
-      ids: vec![kms_key.id.clone()],
-    }
-    .resolve(&stargs())
-    .await
-    .unwrap()
-    .is_empty()
-  );
   let restore_readers = grant(
     "dlg-restore-readers",
     &["dlg-restorer"],
     &[],
-    &[
-      Capability::SecretRead,
-      Capability::FileRead,
-      Capability::EncryptionKeyWrap,
-    ],
+    &[Capability::SecretRead, Capability::FileRead],
     &[&archived_env],
     &[&archived_fs.id],
-    &[&kms_key.id],
+    &[],
     &[],
   )
   .await;
@@ -1089,22 +1056,11 @@ pub(super) async fn delegation_suite() {
   .await
   .unwrap();
   assert_eq!(restored.len(), 1);
-  RestoreEncryptionKey {
-    id: kms_key.id.clone(),
-  }
-  .resolve(&stargs())
-  .await
-  .unwrap();
   for policy in [restorers, restore_readers] {
     query::policy::delete_policy(policy.id).await.unwrap();
   }
   purge_env(&archived_env).await;
   purge_fs(&archived_fs.id).await;
-  set_kms_key(&kms_key.id, false)
-    .resolve(&write_args(admin_client("dlg-unflag-admin").await))
-    .await
-    .unwrap();
-  purge_key(&kms_key.id).await;
 
   // A mapping on a provider you can't attach.
   let provider = crate::db::query::provider::create_provider(

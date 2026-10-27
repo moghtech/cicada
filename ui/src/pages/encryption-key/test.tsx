@@ -521,38 +521,20 @@ describe("EncryptionKeyPage kms flag", () => {
 
 describe("EncryptionKeyPage restore", () => {
   const ARCHIVED_KMS_KEY = { ...KEY, kms: true, archived: ARCHIVED_AT };
-  const LOCKED =
-    "Users in the group named like the key use it through WrapKey / UnwrapKey without a policy (kms flag): restoring it takes encryption_key:wrap on it.";
 
   // A title left by an earlier test would pass for this one's.
   beforeEach(() => {
     document.title = "";
   });
 
-  /** Core's info is read: the title follows it, as the implied group
-   * access flags do. */
+  /** Core's info is read: the title follows it. */
   const coreInfoRead = () =>
     waitFor(() => expect(document.title).toBe("key-one | Encryption | Cicada"));
 
-  /** A group of the key's name uses it while implied group access is
-   * on for users: its name coming back takes the wrap it gives. */
-  it("locks restoring a kms key without encryption_key:wrap on it", async () => {
+  /** A restore takes encryption_key:restore alone, the kms flag
+   * aside: a key's name grants nothing. */
+  it("restores an archived kms key with encryption_key:restore", async () => {
     member(["encryption_key:list", "encryption_key:restore"]);
-    mocks.implied = { users: true, devices: true };
-    serve(ARCHIVED_KMS_KEY, emptyUsage());
-    renderKey();
-    await coreInfoRead();
-    const restore = await screen.findByRole("button", { name: "Restore" });
-    await waitFor(() => expect(restore).toBeDisabled());
-    expect(screen.getByText(LOCKED)).toBeInTheDocument();
-  });
-
-  it("restores a kms key with encryption_key:wrap on it", async () => {
-    member([
-      "encryption_key:list",
-      "encryption_key:restore",
-      "encryption_key:wrap",
-    ]);
     mocks.implied = { users: true, devices: true };
     mocks.write.mockResolvedValue(KEY);
     serve(ARCHIVED_KMS_KEY, emptyUsage());
@@ -560,7 +542,6 @@ describe("EncryptionKeyPage restore", () => {
     await coreInfoRead();
     const restore = await screen.findByRole("button", { name: "Restore" });
     await waitFor(() => expect(restore).toBeEnabled());
-    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
     fireEvent.click(restore);
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("RestoreEncryptionKey", {
@@ -568,70 +549,20 @@ describe("EncryptionKeyPage restore", () => {
       }),
     );
   });
-
-  /** The WrapKey / UnwrapKey API refuses devices. */
-  it("restores a kms key while implied group access is off for users", async () => {
-    member(["encryption_key:list", "encryption_key:restore"]);
-    mocks.implied = { users: false, devices: true };
-    serve(ARCHIVED_KMS_KEY, emptyUsage());
-    renderKey();
-    await coreInfoRead();
-    expect(
-      await screen.findByRole("button", { name: "Restore" }),
-    ).toBeEnabled();
-    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
-  });
-
-  it("restores a key without the kms flag", async () => {
-    member(["encryption_key:list", "encryption_key:restore"]);
-    mocks.implied = { users: true, devices: true };
-    serve({ ...KEY, archived: ARCHIVED_AT }, emptyUsage());
-    renderKey();
-    await coreInfoRead();
-    expect(
-      await screen.findByRole("button", { name: "Restore" }),
-    ).toBeEnabled();
-  });
 });
 
 describe("EncryptionKeyPage rename", () => {
-  const KMS_KEY = { ...KEY, kms: true };
-  const LOCKED =
-    "Users in the group named like the key use it through WrapKey / UnwrapKey without a policy (kms flag): renaming it takes encryption_key:wrap on it.";
-
   // A title left by an earlier test would pass for this one's.
   beforeEach(() => {
     document.title = "";
   });
 
-  /** A group of the key's name uses it while implied group access is
-   * on for users: a new name takes the wrap it gives. */
-  it("locks renaming a kms key without encryption_key:wrap on it", async () => {
+  /** A rename takes encryption_key:rename alone, the kms flag
+   * aside: a key's name grants nothing. */
+  it("renames a kms key with encryption_key:rename", async () => {
     member(["encryption_key:list", "encryption_key:rename"]);
     mocks.implied = { users: true, devices: true };
-    serve(KMS_KEY, emptyUsage());
-    renderKey();
-    expect(await screen.findByText(LOCKED)).toBeInTheDocument();
-    expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
-  });
-
-  it("renames a kms key with encryption_key:wrap on it", async () => {
-    member([
-      "encryption_key:list",
-      "encryption_key:rename",
-      "encryption_key:wrap",
-    ]);
-    mocks.implied = { users: true, devices: true };
-    serve(KMS_KEY, emptyUsage());
-    renderKey();
-    expect(await screen.findByTitle("Rename")).toBeInTheDocument();
-    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
-  });
-
-  it("renames a key without the kms flag", async () => {
-    member(["encryption_key:list", "encryption_key:rename"]);
-    mocks.implied = { users: true, devices: true };
-    serve(KEY, emptyUsage());
+    serve({ ...KEY, kms: true }, emptyUsage());
     renderKey();
     expect(await screen.findByTitle("Rename")).toBeInTheDocument();
   });

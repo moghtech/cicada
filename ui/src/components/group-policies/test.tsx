@@ -98,26 +98,19 @@ const POLICIES = [
 ];
 
 /** The groups as Core lists them with implied group access on: the
- * active environment at each group's path, the filesystem and the
- * encryption key of its name. */
+ * active environment at each group's path and the filesystem of its
+ * name. */
 const GROUPS = [
-  group("app1", {
-    environment: "env-app1",
-    filesystem: "fs-app1",
-    encryption_key: "key-app1",
-  }),
+  group("app1", { environment: "env-app1", filesystem: "fs-app1" }),
   group("logs", { filesystem: "fs-logs" }),
   group("ops"),
   group("other", { environment: "env-other", filesystem: "fs-other" }),
-  group("signer", { encryption_key: "key-signer" }),
-  group("plain", { encryption_key: "key-plain" }),
+  group("signer"),
 ];
 
 /** The encryption keys the links fetch (by id). `plain` lacks the
  * kms flag: the api refuses it until an admin flags it. */
 const KEYS = [
-  { id: "key-app1", name: "app1", initialized: true, kms: true },
-  { id: "key-signer", name: "signer", initialized: true, kms: true },
   { id: "key-kms", name: "kms", initialized: true, kms: true },
   { id: "key-plain", name: "plain", initialized: true, kms: false },
 ];
@@ -171,9 +164,7 @@ function serve({
           : GROUPS;
         return users || devices
           ? listed
-          : listed.map(
-              ({ environment, filesystem, encryption_key, ...rest }) => rest,
-            );
+          : listed.map(({ environment, filesystem, ...rest }) => rest);
       }
       default:
         throw new Error(`unexpected read ${type}`);
@@ -256,33 +247,29 @@ afterEach(() => {
 });
 
 describe("GroupPoliciesSection implied access", () => {
-  it("lists the environment, filesystem and encryption key a group reaches by its name", async () => {
+  it("lists the environment and filesystem a group reaches by its name", async () => {
     serve();
     await renderSection(["app1", "ops", "logs"]);
 
     const app1 = impliedRow("app1");
-    // All named like the group, which labels the environment and
-    // filesystem links; the key link fetches its key.
+    // Both named like the group, which labels the environment and
+    // filesystem links.
     await waitFor(() =>
       expect(within(app1).getAllByRole("link", { name: "app1" })).toHaveLength(
-        3,
+        2,
       ),
     );
     expect(
       within(app1)
         .getAllByRole("link", { name: "app1" })
         .map((link) => link.getAttribute("href")),
-    ).toEqual([
-      "/filesystems/fs-app1",
-      "/environments/env-app1",
-      "/encryption-keys/key-app1",
-    ]);
+    ).toEqual(["/filesystems/fs-app1", "/environments/env-app1"]);
     expect(within(app1).getAllByText("Read only")).toHaveLength(2);
-    expect(within(app1).getByText("Wrap / Unwrap")).toBeInTheDocument();
+    // A group's name grants no key.
+    expect(within(app1).queryByText("Wrap / Unwrap")).not.toBeInTheDocument();
     expect(within(app1).getByText("by group name")).toBeInTheDocument();
 
-    // A filesystem alone: no environment at the group's path, no
-    // key of its name.
+    // A filesystem alone: no environment at the group's path.
     const logs = impliedRow("logs");
     expect(within(logs).getByRole("link", { name: "logs" })).toHaveAttribute(
       "href",
@@ -299,23 +286,9 @@ describe("GroupPoliciesSection implied access", () => {
     expect(reads).not.toContain("GetFilesystem");
   });
 
-  it("lists a group reaching an encryption key alone, for a user", async () => {
-    serve();
-    await renderSection(["signer"]);
-
-    const signer = impliedRow("signer");
-    expect(
-      await within(signer).findByRole("link", { name: "signer" }),
-    ).toHaveAttribute("href", "/encryption-keys/key-signer");
-    expect(within(signer).getByText("Wrap / Unwrap")).toBeInTheDocument();
-    // Fetched (named), and flagged.
-    expect(within(signer).queryByText("No KMS flag")).not.toBeInTheDocument();
-    expect(within(signer).getAllByText("None")).toHaveLength(2);
-    expect(screen.getByText("Encryption Keys")).toBeInTheDocument();
-  });
-
-  /** The WrapKey / UnwrapKey api refuses devices: the keys a group
-   * reaches by its name make no row, and no column. */
+  /** The WrapKey / UnwrapKey api refuses devices: a device's access
+   * has no encryption key column, and a group without an
+   * environment or filesystem of its name makes no row. */
   it("keeps the encryption keys off a device's access", async () => {
     serve();
     await renderSection(["app1", "signer"], { entity: "device" });
@@ -392,18 +365,14 @@ describe("GroupPoliciesSection implied access", () => {
     const app1 = impliedRow("app1");
     await waitFor(() =>
       expect(within(app1).getAllByRole("link", { name: "app1" })).toHaveLength(
-        3,
+        2,
       ),
     );
     expect(
       within(app1)
         .getAllByRole("link", { name: "app1" })
         .map((link) => link.getAttribute("href")),
-    ).toEqual([
-      "/filesystems/fs-app1",
-      "/environments/env-app1",
-      "/encryption-keys/key-app1",
-    ]);
+    ).toEqual(["/filesystems/fs-app1", "/environments/env-app1"]);
   });
 });
 
@@ -465,7 +434,7 @@ describe("GroupPoliciesSection policies", () => {
         }),
       ],
     });
-    await renderSection(["ops", "plain"]);
+    await renderSection(["ops"]);
 
     const [row] = rowsWith("signing");
     const plain = await within(row).findByRole("link", { name: "plain" });
@@ -480,12 +449,6 @@ describe("GroupPoliciesSection policies", () => {
       within(kms.parentElement!).queryByText("No KMS flag"),
     ).not.toBeInTheDocument();
     expect(within(row).getByText("Wrap / Unwrap")).toBeInTheDocument();
-
-    // The key a group reaches by its name likewise.
-    const implied = impliedRow("plain");
-    await within(implied).findByRole("link", { name: "plain" });
-    expect(within(implied).getByText("No KMS flag")).toBeInTheDocument();
-    expect(within(implied).getByText("Wrap / Unwrap")).toBeInTheDocument();
   });
 
   it("shows a policy granting every encryption key", async () => {

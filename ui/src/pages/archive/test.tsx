@@ -162,9 +162,9 @@ describe("ArchivePage permanent delete", () => {
 
 const ARCHIVED_AT = "2026-10-07T10:00:00Z";
 
-/** What a restore names, as `ListArchive` lists it: an environment,
- * a filesystem and a key holding the kms flag (a group of each name
- * reads it, or uses the key), and a key without the flag. */
+/** What a restore names, as `ListArchive` lists it: an environment
+ * and a filesystem (a group of each name reads it), and two keys,
+ * one holding the kms flag, whose names grant nothing. */
 const NAMED = [
   {
     type: "Environment",
@@ -279,20 +279,21 @@ describe("ArchivePage naming rule", () => {
     serveNamed(ON);
     renderApp(<ArchivePage />);
     await coreInfoRead();
-    for (const name of ["old-env", "old-files", "kms-key"]) {
+    for (const name of ["old-env", "old-files"]) {
       await waitFor(async () => expect(await rowRestore(name)).toBeDisabled());
     }
-    // The key without the kms flag gives no group anything.
+    // A key's name gives no group anything, the kms flag aside.
+    expect(await rowRestore("kms-key")).toBeEnabled();
     expect(await rowRestore("plain-key")).toBeEnabled();
     // Nor does the context menu offer the locked restore.
-    fireEvent.contextMenu(await rowOf("kms-key"));
+    fireEvent.contextMenu(await rowOf("old-env"));
     expect(
       screen.queryByRole("menuitem", { name: "Restore" }),
     ).not.toBeInTheDocument();
   });
 
   it("restores with the read the name gives", async () => {
-    serveNamed(ON, ["secret:read", "file:read", "encryption_key:wrap"]);
+    serveNamed(ON, ["secret:read", "file:read"]);
     renderApp(<ArchivePage />);
     await coreInfoRead();
     for (const name of ["old-env", "old-files", "kms-key", "plain-key"]) {
@@ -309,33 +310,20 @@ describe("ArchivePage naming rule", () => {
     }
   });
 
-  /** The WrapKey / UnwrapKey API refuses devices: a kms key's name
-   * gives nothing while implied access is on for devices alone. */
-  it("takes a kms key's wrap while implied access is on for users alone", async () => {
-    serveNamed({ users: false, devices: true });
-    renderApp(<ArchivePage />);
-    await coreInfoRead();
-    await waitFor(async () =>
-      expect(await rowRestore("old-env")).toBeDisabled(),
-    );
-    expect(await rowRestore("old-files")).toBeDisabled();
-    expect(await rowRestore("kms-key")).toBeEnabled();
-  });
-
   /** Core skips what the rule refuses: the batch keeps the rest. */
   it("keeps the batch restore, leaving out the rows the rule locks", async () => {
     serveNamed(ON, ["secret:read"]);
     renderApp(<ArchivePage />);
     await coreInfoRead();
     await waitFor(async () =>
-      expect(await rowRestore("kms-key")).toBeDisabled(),
+      expect(await rowRestore("old-files")).toBeDisabled(),
     );
     fireEvent.click(screen.getByRole("checkbox", { name: "Select all rows" }));
     await waitFor(() => expect(batchRestore()).toBeEnabled());
     fireEvent.click(batchRestore());
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("BatchRestoreEncryptionKeys", {
-        ids: ["key_plain"],
+        ids: ["key_kms", "key_plain"],
       }),
     );
     expect(mocks.write).toHaveBeenCalledWith("BatchRestoreEnvironments", {

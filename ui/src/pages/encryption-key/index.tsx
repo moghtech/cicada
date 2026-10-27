@@ -8,13 +8,7 @@ import {
 import { kindLabel } from "@/kinds/provider";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
-import {
-  useImpliedGroupAccess,
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { DISK_PATH_ADMIN, hostPathDescription } from "@/lib/host-paths";
 import { formatBytes } from "@/lib/format";
@@ -45,14 +39,7 @@ import {
 } from "@/components/record-details";
 import LogsSection from "@/components/logs-table";
 import { keyedByParam } from "@/lib/keyed-page";
-import {
-  allows,
-  mayName,
-  RENAME_NAMING_RULE,
-  RESTORE_NAMING_RULE,
-  useMyAccess,
-  holds,
-} from "@/lib/access";
+import { allows, useMyAccess, holds } from "@/lib/access";
 import type { CapabilityName } from "@/lib/capabilities";
 
 /** Why the provider of an External key is locked to the viewer. */
@@ -96,8 +83,6 @@ function EncryptionKeyPage() {
 
   const inv = useInvalidate();
   const nav = useNavigate();
-  const impliedGroupAccess = useImpliedGroupAccess();
-
   const { data: encryptionKey, isPending } = useRead("GetEncryptionKey", {
     id: _encryptionKey,
   });
@@ -208,17 +193,6 @@ function EncryptionKeyPage() {
   const holdsClientSecrets = (usage?.login_providers.length ?? 0) > 0;
   const uninitLocked = (!!encryptionKey?.app || holdsClientSecrets) && !admin;
   const kmsLocked = !!encryptionKey?.kms && !admin;
-  // A key holding the kms flag serves the users of the group named
-  // like it (implied group access): a new name, or its name coming
-  // back, takes the wrap it grants (Core's naming rule).
-  const namingLocked =
-    !!encryptionKey?.kms &&
-    !mayName(access, "encryption_key:wrap", _encryptionKey, impliedGroupAccess);
-  const restoreLocked = namingLocked;
-  // Said once the client's access is in: until then its wrap is
-  // unknown.
-  const renameLocked =
-    canRename && !archived && namingLocked && (access.loaded || admin);
   // Deleting an active key archives it; deleting an archived one is
   // for good.
   const canDelete = can(
@@ -249,7 +223,7 @@ function EncryptionKeyPage() {
                   : "Good"
             }
             onRename={
-              canRename && !archived && !namingLocked
+              canRename && !archived
                 ? async (name) =>
                     await updateEncryptionKey({ id: encryptionKey.id, name })
                 : undefined
@@ -292,12 +266,6 @@ function EncryptionKeyPage() {
               )
             }
           />
-
-          {renameLocked && (
-            <Text c="dimmed" fz="sm">
-              {RENAME_NAMING_RULE["encryption_key:wrap"]}
-            </Text>
-          )}
 
           {!archived && encryptionKey.app && unrotatedApp > 0 && (
             <UnfinishedAppMove
@@ -344,7 +312,6 @@ function EncryptionKeyPage() {
                       <RestoreButton
                         onClick={() => restore({ id: encryptionKey.id })}
                         loading={restorePending}
-                        disabled={restoreLocked}
                       />
                     )
                   : manageable &&
@@ -377,11 +344,6 @@ function EncryptionKeyPage() {
                         : "Other Cores wrap their keys under this key (kms flag): uninitializing it takes an admin."}
                   </Text>
                 )}
-              {canRestore && archived && restoreLocked && (
-                <Text size="sm" c="dimmed">
-                  {RESTORE_NAMING_RULE["encryption_key:wrap"]}
-                </Text>
-              )}
               {/* The kind's details come with the full record. */}
               {canRead && (
                 <EncryptionKeyKindInfo

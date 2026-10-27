@@ -248,7 +248,7 @@ resource "cicada_filesystem_folder" "certs" {
 - `environments` also accepts [subtree entries](../access-control/index.md#subtree-entries), an environment id followed by `/*`. The provider checks the entries at plan time. A subtree entry by path, or one in another scope, is refused.
 - `filesystems` also accepts [path entries](../access-control/index.md#path-entries), a filesystem id followed by `/` and a path inside it. `"<id>/<path>"` covers the node at the path, and `"<id>/<path>/*"` everything below the folder at the path, current and future, but not the folder itself. The provider checks the entries at plan time. `"<id>/*"` is refused, write the id. So are a trailing slash, an empty, `.`, `..`, or `*` component, and a path entry in another scope.
 - Each capability applies to the scope of its kind. A capability in `capabilities` without a scope of its kind is refused, unless it is global. One from a role reaches nothing then.
-- `encryption_keys` scopes the [`encryption_key:`](../access-control/roles-and-capabilities.md#encryption-keys) capabilities. `encryption_key:wrap` gives users the WrapKey / UnwrapKey api of keys holding the [kms flag](../encryption.md#cicada-as-a-kms). This Core then acts as a KMS for other Cores. A group's users use the flagged key of its name without a policy. A device never holds `encryption_key:wrap`.
+- `encryption_keys` scopes the [`encryption_key:`](../access-control/roles-and-capabilities.md#encryption-keys) capabilities. `encryption_key:wrap` gives users the WrapKey / UnwrapKey api of keys holding the [kms flag](../encryption.md#cicada-as-a-kms). This Core then acts as a KMS for other Cores. A device never holds `encryption_key:wrap`.
 - A grant on `app/prod` covers `app/prod` alone. Its merged reads return what it inherits from `app`, while `app` itself stays out of reach. Granting `app` grants nothing below it. See [Grants and the environment tree](../access-control/index.md#grants-and-the-environment-tree).
 - A subtree entry applies the policy's grants, writes included, below an environment. `"${cicada_environment.app.id}/*"` covers every environment below `app`, at any depth, current and future. It does not cover `app` itself. The `app_team` policy lists both.
 - A path entry grants a folder or a file alone. `"${cicada_filesystem.tls.id}/certs/*"` covers the files below `certs`, those the `certs` folder resource syncs there later included, and nothing else of `tls`. The `cert_readers` policy reads that folder alone, and its devices mount it with `remote=certs`. See [Single writer, many readers](../access-control/index.md#single-writer-many-readers).
@@ -448,7 +448,7 @@ resource "cicada_user" "deployer" {
 
 ### Devices and onboarding keys
 
-`cicada_onboarding_key` is the credential new Periphery devices start with. They come up in its `groups`, with what those are [granted](../access-control/index.md#groups). `cicada_device` registers a device whose key pair you made yourself.
+`cicada_onboarding_key` is the credential new Periphery devices start with. They come up in its `groups`, with what those are [granted](../access-control/index.md#implied-access). `cicada_device` registers a device whose key pair you made yourself.
 
 ```hcl
 resource "cicada_onboarding_key" "app" {
@@ -739,7 +739,7 @@ resource "cicada_encryption_key" "wrapped" {
 - A `Cicada` provider's `endpoint` is the remote Core's address, `http://` or `https://`. Prefer https, see the [warning](../providers.md#cicada). `http://` is accepted with a plan warning. `auth_endpoint`, `kms_id`, and the certificate fields do not apply. A Cicada provider always needs a credential or a workload identity. Changing `credential_id` sends the credential along, as an endpoint change does, so with `token_path` it needs an admin key too.
 - A `cicada_secret_mapping` on a Cicada provider accepts `Map` mode (the default) and no `field`, with the remote environment's id (preferred) or path as `path`.
 - A `cicada_filesystem` sourced from one names the remote filesystem's id (preferred) or name as `repo`, and accepts no `git_ref`. It lists remote environments in `source_environments` for [rendered contents](../filesystems.md#raw-or-rendered-contents). Those hold the remote secrets, so anyone granted the filesystem reads them.
-- An `External` `cicada_encryption_key` on a Cicada provider names the remote encryption key as `key_id`. That key must hold the [kms flag](../encryption.md#cicada-as-a-kms) there, and the remote user must hold `encryption_key:wrap` on it (a `cicada_policy` naming the capability and listing the key under `encryption_keys`, or a group of the key's name). The key may bring its own `key` (wrapped as it is), and accepts no `path`.
+- An `External` `cicada_encryption_key` on a Cicada provider names the remote encryption key as `key_id`. That key must hold the [kms flag](../encryption.md#cicada-as-a-kms) there, and the remote user must hold `encryption_key:wrap` on it (a `cicada_policy` naming the capability and listing the key under `encryption_keys`). The key may bring its own `key` (wrapped as it is), and accepts no `path`.
 
 </details>
 

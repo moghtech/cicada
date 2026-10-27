@@ -449,17 +449,16 @@ export function reachesPolicy(
 /** The read a name gives a group through implied group access: an
  * environment's secrets, a filesystem's files, a kms key's WrapKey /
  * UnwrapKey (for users alone). */
-export type NamedRead = "secret:read" | "file:read" | "encryption_key:wrap";
+export type NamedRead = "secret:read" | "file:read";
 
 /**
  * Core's naming rule: a group reads the environment and the
- * filesystem named like it, and its users use the kms key named like
- * it, without a policy (implied group access). So a new name (a
- * rename) or a name coming back (a restore) takes `read` on the
- * entity `id`, while implied access is on: for users or devices, or
- * for users alone for a key's wrap. Core checks an environment's
- * descendants too, whose paths change with it. An environment's move
- * takes the read whatever the implied access ([mayMove]).
+ * filesystem named like it without a policy (implied group access).
+ * So a new name (a rename) or a name coming back (a restore) takes
+ * `read` on the entity `id`, while implied access is on for users
+ * or devices. Core checks an environment's descendants too, whose
+ * paths change with it. An environment's move takes the read
+ * whatever the implied access ([mayMove]).
  */
 export function mayName(
   access: MyAccess,
@@ -467,11 +466,7 @@ export function mayName(
   id: string,
   implied: ImpliedGroupAccess,
 ) {
-  const on =
-    read === "encryption_key:wrap"
-      ? implied.users
-      : implied.users || implied.devices;
-  return !on || allows(access, read, id);
+  return !(implied.users || implied.devices) || allows(access, read, id);
 }
 
 /** Why the naming rule ([mayName]) refuses a rename, by the read
@@ -481,8 +476,6 @@ export const RENAME_NAMING_RULE: Record<NamedRead, string> = {
     "A group named like the environment's path reads it without a policy: renaming it takes secret:read on it and on every environment below it.",
   "file:read":
     "A group named like the filesystem reads it without a policy: renaming it takes file:read on it.",
-  "encryption_key:wrap":
-    "Users in the group named like the key use it through WrapKey / UnwrapKey without a policy (kms flag): renaming it takes encryption_key:wrap on it.",
 };
 
 /** Why the naming rule ([mayName]) refuses a restore, by the read
@@ -492,6 +485,4 @@ export const RESTORE_NAMING_RULE: Record<NamedRead, string> = {
     "A group named like the environment's path reads it without a policy: restoring it takes secret:read on it.",
   "file:read":
     "A group named like the filesystem reads it without a policy: restoring it takes file:read on it.",
-  "encryption_key:wrap":
-    "Users in the group named like the key use it through WrapKey / UnwrapKey without a policy (kms flag): restoring it takes encryption_key:wrap on it.",
 };

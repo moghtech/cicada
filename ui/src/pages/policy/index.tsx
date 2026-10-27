@@ -221,7 +221,7 @@ export default function PolicyPage() {
                   note={
                     "The groups lose the access this policy granted." +
                     (impliedSubjects
-                      ? ` ${impliedSubjects} in a group still read the environment and filesystem named like it.${impliedGroupAccess.users ? " Users also use the encryption key named like it through the WrapKey / UnwrapKey API." : ""}`
+                      ? ` ${impliedSubjects} in a group still read the environment and filesystem named like it.`
                       : "") +
                     " This cannot be undone."
                   }

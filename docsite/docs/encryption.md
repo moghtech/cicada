@@ -383,23 +383,20 @@ The `plaintext` is never stored by Cicada, nor revealed in any logs.
 
 ### Access control
 
-In addition to being limited to keys with `kms = true`, KMS API access is also restricted to users holding `encryption_key:wrap` on the key's scope. The remote user must be granted access through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) granting the [`encryption_key:wrap` capability](./access-control/roles-and-capabilities.md#encryption-keys). Every KMS API request (including refusals) is recorded in the [audit trail](./audit-logs.md), naming the user and key. The plaintext is never stored in the database or exposed through any logs.
-
-Renaming a key always requires `encryption_key:rename`. While implied access is on for users, renaming or restoring a key holding the `kms` flag also requires `encryption_key:wrap` on the key's scope. See [Naming](./access-control/index.md#naming) and [Renames and moves](./access-control/index.md#renames-and-moves).
+In addition to being limited to keys with `kms = true`, KMS API access is also restricted to users holding `encryption_key:wrap` on the key's scope. The remote user must be granted access through a [policy](./access-control/index.md#policies) naming the capability and the encryption key (see example below). Every KMS API request (including refusals) is recorded in the [audit trail](./audit-logs.md), naming the user and key. The plaintext is never stored in the database or exposed through any logs.
 
 ```hcl
-# The remote user of a consuming Core uses the key through its group ...
-resource "cicada_user" "core_b" {
-  username = "core-b"
-  groups   = ["kek"] # the key's name: implied access, no policy needed
-}
-
-# ... or through a policy, for a key named otherwise.
+# The remote user of a consuming Core uses the key through a policy.
 resource "cicada_policy" "core_b_kms" {
   name            = "core-b-kms"
-  groups          = ["core-b"]
+  groups          = ["kek"]
   capabilities    = ["encryption_key:wrap"]
   encryption_keys = [cicada_encryption_key.kek.id]
+}
+
+resource "cicada_user" "core_b" {
+  username = "core-b"
+  groups   = ["kek"]
 }
 ```
 

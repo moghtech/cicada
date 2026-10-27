@@ -2817,16 +2817,6 @@ export interface GroupEntity {
 	 * and devices alike.
 	 */
 	filesystem?: FilesystemId;
-	/**
-	 * The active encryption key named like the group, whether or
-	 * not it holds the `kms` flag yet: the group's users use it
-	 * through the WrapKey / UnwrapKey api without a policy (implied
-	 * access) once it does, while implied group access is on for
-	 * users (`GetCoreInfo.user_implied_group_access`). Null when
-	 * there is none, or when the Core config turns implied group
-	 * access off for users and devices alike.
-	 */
-	encryption_key?: EncryptionKeyId;
 }
 
 /** Response for [ListGroups]. */
@@ -3479,9 +3469,7 @@ export enum AccessSourceKind {
 	Role = "Role",
 	/**
 	 * Implied group access: the environment whose path is one of the
-	 * principal's groups, the filesystem of a group's name, or, for
-	 * a user, the encryption key of a group's name (which serves
-	 * WrapKey / UnwrapKey while it holds the `kms` flag).
+	 * principal's groups, or the filesystem of a group's name.
 	 */
 	Implied = "Implied",
 }
@@ -3839,10 +3827,7 @@ export interface BatchDeleteUsers {
 /**
  * Batch restore archived encryption keys. Needs
  * `encryption_key:restore` (403 when it is held nowhere): the ids
- * without it are left out, and so are the keys holding the `kms`
- * flag without
- * `encryption_key:wrap` while implied group access is on for users
- * (see [RestoreEncryptionKey]).
+ * without it are left out.
  * Response: [BatchRestoreEncryptionKeysResponse].
  * 
  * Restores apply per id in order (see [RestoreEncryptionKey],
@@ -5845,8 +5830,7 @@ export interface GetCoreInfoResponse {
 	id: string;
 	/**
 	 * Whether a group reads the environment and the filesystem named
-	 * like it, and uses the kms encryption key named like it,
-	 * without a policy (implied group access), for users or
+	 * like it without a policy (implied group access), for users or
 	 * devices: false when the Core config turns it off for both
 	 * (`disable_implied_group_access`, unless a per kind setting
 	 * keeps it on).
@@ -7865,10 +7849,7 @@ export interface ResetRole {
 
 /**
  * Restore an archived encryption key. Needs `encryption_key:restore`
- * on it. A key holding the `kms` flag also needs
- * `encryption_key:wrap` on it while implied group access is on for
- * users (the naming rule): the users of a group of its name wrap
- * and unwrap with it again.
+ * on it.
  * Response: [RestoreEncryptionKeyResponse].
  * 
  * If an active key took the name in the meantime, the restored key
@@ -8691,9 +8672,7 @@ export interface UpdateEncryptionKey {
 	id: EncryptionKeyId;
 	/**
 	 * The name of the encryption key. A rename needs
-	 * `encryption_key:rename`. Renaming a key holding the `kms` flag
-	 * also needs `encryption_key:wrap` on it while implied group
-	 * access is on: a group of its name uses the key.
+	 * `encryption_key:rename`.
 	 */
 	name?: string;
 	/**
@@ -9840,8 +9819,7 @@ export interface UpdateUser {
  * signing key, or a workload identity. A user granted the key may
  * call this naming a flagged key: an admin, a user whose policy
  * grants `encryption_key:wrap` on the key (or on every key,
- * `encryption_keys = ["*"]`), or a member of a group of the key's
- * name (implied access). Devices are refused (403), and so is a
+ * `encryption_keys = ["*"]`). Devices are refused (403), and so is a
  * user without a grant (403, the same answer as for a key that
  * does not exist); a key without the flag is refused (403),
  * an archived one too (409 by id; names address active keys, so

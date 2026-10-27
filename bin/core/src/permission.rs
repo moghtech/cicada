@@ -1465,12 +1465,11 @@ pub async fn ensure_may_assign_groups(
 
 /// The naming rule. Implied access gives the principals of a group
 /// `capability` on the resource of the group's name: `secret:read`
-/// on the environment of that path, `file:read` on the filesystem
-/// of that name, and, to its users, `encryption_key:wrap` on the
-/// key of that name. So a name a write gives (or gives back) to a
-/// resource must not grant more than the client holds there: while
-/// implied access is on for a principal kind the name grants to,
-/// the client must hold `capability` on the resource `id`. A
+/// on the environment of that path and `file:read` on the
+/// filesystem of that name. So a name a write gives (or gives back)
+/// to a resource must not grant more than the client holds there:
+/// while implied access is on for users or devices, the client
+/// must hold `capability` on the resource `id`. A
 /// rename, a move or a restore checks the resource itself. A new
 /// environment under a parent is checked on the parent, whose
 /// secrets it serves. A new root environment or filesystem holds
@@ -1480,13 +1479,7 @@ pub fn may_name<Id: ResourceId>(
   capability: Capability,
   id: &Id,
 ) -> bool {
-  let implied = implied_group_access();
-  let granted = if capability == Capability::EncryptionKeyWrap {
-    implied.users
-  } else {
-    implied.any()
-  };
-  !granted || access.allows(capability, id)
+  !implied_group_access().any() || access.allows(capability, id)
 }
 
 /// FORBIDDEN unless the naming rule lets the client give a name to
@@ -1750,19 +1743,13 @@ impl Grants {
       policy: None,
       via: None,
     };
-    let mut implied_grants = vec![
+    let implied_grants = [
       (
         Capability::SecretRead,
         Scope::ids(&self.implied.environments),
       ),
       (Capability::FileRead, Scope::ids(&self.implied.filesystems)),
     ];
-    if self.user {
-      implied_grants.push((
-        Capability::EncryptionKeyWrap,
-        Scope::ids(&self.implied.encryption_keys),
-      ));
-    }
     for (capability, scope) in &implied_grants {
       visit_with_lists(
         &mut sink,
@@ -2440,7 +2427,6 @@ mod tests {
   use cicada_client::entities::{
     capability::{Capability, ScopeKind},
     config::core::CoreConfig,
-    encryption_key::EncryptionKeyId,
     environment::EnvironmentId,
     filesystem::FilesystemId,
     policy::{PolicyId, PolicyRecord},
@@ -2760,7 +2746,6 @@ mod tests {
       implied: ImpliedGrants {
         environments: vec![EnvironmentId(String::from("e2"))],
         filesystems: Vec::new(),
-        encryption_keys: Vec::new(),
       },
       user: false,
       subtrees: Default::default(),
@@ -2889,7 +2874,6 @@ mod tests {
     let implied = ImpliedGrants {
       environments: vec![EnvironmentId(String::from("e2"))],
       filesystems: Vec::new(),
-      encryption_keys: Vec::new(),
     };
     let user = Grants {
       policies: policies.clone(),
@@ -2935,7 +2919,7 @@ mod tests {
     );
   }
 
-  /// Implied access grants the three reads on what the groups name,
+  /// Implied access grants the two reads on what the groups name,
   /// and the lists they imply, never a write.
   #[test]
   fn implied_access_reads_only() {
@@ -2944,7 +2928,6 @@ mod tests {
       implied: ImpliedGrants {
         environments: vec![EnvironmentId(String::from("e1"))],
         filesystems: vec![FilesystemId(String::from("f1"))],
-        encryption_keys: vec![EncryptionKeyId(String::from("k1"))],
       },
       user,
       subtrees: Default::default(),
@@ -2952,10 +2935,6 @@ mod tests {
     let access = grants(true).access();
     assert_eq!(access.ids(Capability::SecretRead), ids(&["e1"]));
     assert_eq!(access.ids(Capability::FileRead), ids(&["f1"]));
-    assert_eq!(
-      access.ids(Capability::EncryptionKeyWrap),
-      ids(&["k1"])
-    );
     assert_eq!(
       held(&access),
       HashSet::from([
@@ -2966,12 +2945,9 @@ mod tests {
         Capability::FileRead,
         Capability::FileList,
         Capability::FilesystemList,
-        Capability::EncryptionKeyWrap,
-        Capability::EncryptionKeyList,
       ])
     );
-    // A device reads alone: WrapKey / UnwrapKey serve users, and it
-    // has no use for the mappings.
+    // A device has no use for the mappings.
     assert_eq!(
       held(&grants(false).access()),
       HashSet::from([
@@ -3025,7 +3001,6 @@ mod tests {
       implied: ImpliedGrants {
         environments: vec![EnvironmentId(String::from("e2"))],
         filesystems: Vec::new(),
-        encryption_keys: Vec::new(),
       },
       user: true,
       subtrees: Default::default(),

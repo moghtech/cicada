@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use cicada_client::entities::{
-  device::DeviceId, encryption_key::EncryptionKeyId,
-  environment::EnvironmentId, filesystem::FilesystemId,
-  group::GroupEntity, onboarding_key::OnboardingKeyId,
-  policy::PolicyId, user::UserId,
+  device::DeviceId, environment::EnvironmentId,
+  filesystem::FilesystemId, group::GroupEntity,
+  onboarding_key::OnboardingKeyId, policy::PolicyId, user::UserId,
 };
 use mogh_error::anyhow::Context as _;
 
@@ -132,13 +131,11 @@ fn group_entry(
     onboarding_keys: Vec::new(),
     environment: None,
     filesystem: None,
-    encryption_key: None,
   })
 }
 
-/// Sets each listed group's implied environment / filesystem /
-/// encryption key (see [ImpliedGrants]), in one statement for the
-/// page.
+/// Sets each listed group's implied environment / filesystem (see
+/// [ImpliedGrants]), in one statement for the page.
 async fn fill_implied_targets(
   groups: &mut [GroupEntity],
 ) -> mogh_error::Result<()> {
@@ -149,38 +146,31 @@ async fn fill_implied_targets(
     .iter()
     .map(|group| group.name.clone())
     .collect::<Vec<_>>();
-  let targets = sqlx::query_as::<
-    _,
-    (String, Option<Uuid>, Option<Uuid>, Option<Uuid>),
-  >(
-    "SELECT g,
+  let targets =
+    sqlx::query_as::<_, (String, Option<Uuid>, Option<Uuid>)>(
+      "SELECT g,
        (SELECT id FROM environments
         WHERE path = g AND archived IS NULL),
        (SELECT id FROM filesystems
-        WHERE name = g AND archived IS NULL),
-       (SELECT id FROM encryption_keys
         WHERE name = g AND archived IS NULL)
      FROM unnest($1::text[]) g",
-  )
-  .bind(names)
-  .fetch_all(pool())
-  .await
-  .context("Failed to query the access implied by groups")?
-  .into_iter()
-  .map(|(name, environment, filesystem, encryption_key)| {
-    (name, (environment, filesystem, encryption_key))
-  })
-  .collect::<HashMap<_, _>>();
+    )
+    .bind(names)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query the access implied by groups")?
+    .into_iter()
+    .map(|(name, environment, filesystem)| {
+      (name, (environment, filesystem))
+    })
+    .collect::<HashMap<_, _>>();
   for group in groups {
-    if let Some((environment, filesystem, encryption_key)) =
-      targets.get(&group.name)
+    if let Some((environment, filesystem)) = targets.get(&group.name)
     {
       group.environment =
         environment.map(|id| EnvironmentId::from_u128(id.as_u128()));
       group.filesystem =
         filesystem.map(|id| FilesystemId::from_u128(id.as_u128()));
-      group.encryption_key = encryption_key
-        .map(|id| EncryptionKeyId::from_u128(id.as_u128()));
     }
   }
   Ok(())
@@ -188,9 +178,7 @@ async fn fill_implied_targets(
 
 /// The read access a client's groups imply, policy or not: secret
 /// reads in the active environment whose path is a group's name,
-/// reads of the active filesystem of a group's name, and the
-/// WrapKey / UnwrapKey api of the active encryption key of a
-/// group's name (while it holds the kms flag; see
+/// and reads of the active filesystem of a group's name (see
 /// [crate::permission]). Exact, case sensitive matches: a group is
 /// never resolved like a reference (no id lookup, no trimmed
 /// slashes), so `app/prod` reads `app/prod` (and, through it, what
@@ -202,5 +190,4 @@ async fn fill_implied_targets(
 pub struct ImpliedGrants {
   pub environments: Vec<EnvironmentId>,
   pub filesystems: Vec<FilesystemId>,
-  pub encryption_keys: Vec<EncryptionKeyId>,
 }

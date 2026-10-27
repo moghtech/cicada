@@ -267,8 +267,7 @@ pub fn wrap_key() {}
 /// signing key, or a workload identity. A user granted the key may
 /// call this naming a flagged key: an admin, a user whose policy
 /// grants `encryption_key:wrap` on the key (or on every key,
-/// `encryption_keys = ["*"]`), or a member of a group of the key's
-/// name (implied access). Devices are refused (403), and so is a
+/// `encryption_keys = ["*"]`). Devices are refused (403), and so is a
 /// user without a grant (403, the same answer as for a key that
 /// does not exist); a key without the flag is refused (403),
 /// an archived one too (409 by id; names address active keys, so

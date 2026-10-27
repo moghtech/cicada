@@ -9,7 +9,7 @@ Devices are registered with Cicada through the onboarding flow.
 ## Onboard with an onboarding key
 
 1. Create an **onboarding key** on the UI's Onboarding Keys page (requires [`onboarding_key:create`](../access-control/roles-and-capabilities.md#onboarding-keys)). Keep the default `Key pair` option as the credential. Save the `O_..._O` key.
-2. Add [**groups**](../access-control/index.md#groups) to the key. Onboarded devices will inherit these groups to gain access to filesysystems and environments.
+2. Add [**groups**](../access-control/index.md#implied-access) to the key. Onboarded devices will inherit these groups to gain access to filesysystems and environments.
 3. Add the saved `O_..._O` key to the application or cperiphery environment. Unregistered devices which include it in their configuration will use it to register themselves on first start.
 
 ```sh
@@ -315,7 +315,7 @@ Bind mounting a FUSE mount into a container is fragile: a Periphery restart recr
 
 ## Managing devices
 
-Devices are managed on the UI's Devices page by clients holding the `device:` [capabilities](../access-control/roles-and-capabilities.md#devices). Disabling one instantly cuts off all file access and closes its live connection. Its groups can be edited to change its [access grants](../access-control/index.md#groups). A deleted device must re-onboard before connecting again.
+Devices are managed on the UI's Devices page by clients holding the `device:` [capabilities](../access-control/roles-and-capabilities.md#devices). Disabling one instantly cuts off all file access and closes its live connection. Its groups can be edited to change its [access grants](../access-control/index.md#implied-access). A deleted device must re-onboard before connecting again.
 
 | Core status code         | Meaning                                                                                                                                                                | Periphery behavior                                                                    |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |

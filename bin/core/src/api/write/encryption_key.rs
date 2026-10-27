@@ -35,7 +35,7 @@ use crate::{
     rotate_app_secrets_onto_key, usable_encryption_key,
   },
   names::validate_plain_name,
-  permission::{Access, delete_mode, ensure_naming, may_name},
+  permission::{Access, delete_mode},
   providers::{ensure_bootstrap_key, resolve_key_credential},
 };
 
@@ -814,20 +814,9 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       .as_ref()
       .is_some_and(|name| *name != encryption_key.name);
     // Another Core may address the key by its name (WrapKey /
-    // UnwrapKey): a rename takes `encryption_key:rename`. A group of
-    // its name uses a kms key through implied access: renaming one
-    // needs `encryption_key:wrap` on it too (the naming rule). A key
-    // without the flag grants nothing by its name, and setting the
-    // flag is an admin's.
+    // UnwrapKey): a rename takes `encryption_key:rename`.
     if renamed {
       access.ensure(Capability::EncryptionKeyRename, &self.id)?;
-    }
-    if encryption_key.kms && renamed {
-      ensure_naming(
-        &access,
-        Capability::EncryptionKeyWrap,
-        &encryption_key.id,
-      )?;
     }
     // `true` always takes an admin (it moves the app secrets,
     // also as a re-run on the current holder), `false` only on the
@@ -1486,16 +1475,6 @@ impl Resolve<WriteArgs> for RestoreEncryptionKey {
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
     access.ensure(Capability::EncryptionKeyRestore, &self.id)?;
-    // A key holding the kms flag serves the users of a group of its
-    // name (implied access): its name coming back takes the wrap it
-    // grants, the naming rule.
-    if query::encryption_key::is_kms_encryption_key(&self.id).await? {
-      ensure_naming(
-        &access,
-        Capability::EncryptionKeyWrap,
-        &self.id,
-      )?;
-    }
     ensure_key_provider_active(&self.id).await?;
     let restored =
       query::encryption_key::restore_encryption_key(self.id).await?;
@@ -1569,18 +1548,8 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
     // The request's gate first: ids it may not act on are left
     // out, but a client holding the capability nowhere gets 403.
     access.require(Capability::EncryptionKeyRestore)?;
-    // Left out too: a key holding the kms flag the naming rule
-    // refuses (see RestoreEncryptionKey).
-    let mut ids = Vec::new();
-    for id in
-      access.permitted(Capability::EncryptionKeyRestore, self.ids)?
-    {
-      if may_name(&access, Capability::EncryptionKeyWrap, &id)
-        || !query::encryption_key::is_kms_encryption_key(&id).await?
-      {
-        ids.push(id);
-      }
-    }
+    let ids =
+      access.permitted(Capability::EncryptionKeyRestore, self.ids)?;
     // Only the transaction's connection: a pool query here would
     // hold it while waiting on a second one. The restore checks the
     // provider itself, locked ([RestoreEncryptionKey]'s rule).

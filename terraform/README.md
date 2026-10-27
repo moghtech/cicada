@@ -285,7 +285,7 @@ endpoint (the other kinds always hold one).
 `cicada_encryption_key`'s `app` flag needs an admin key to change (setting it moves every app secret onto the key),
 and so does destroying the app key; the provider sends `app` only when it changes, so other updates of the key work
 without it. The `kms` flag follows the same rule (setting it opens the key to the users a `cicada_policy` grants
-`encryption_key:wrap` on it, or a group of its name, through the WrapKey / UnwrapKey api; unsetting it cuts the Cores
+`encryption_key:wrap` on it through the WrapKey / UnwrapKey api; unsetting it cuts the Cores
 wrapped under it off): sent only when it changes. Moving an `External` key to another `provider_id` takes
 `encryption_key:custody` on the key (every load of the key goes through its provider, which is handed the key's
 location on the KMS, or its wrapped material), and creating a `Vault` key whose `path` already holds a key, or a

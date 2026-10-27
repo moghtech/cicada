@@ -72,9 +72,7 @@ pub enum AccessSourceKind {
   /// A role the policy grants.
   Role,
   /// Implied group access: the environment whose path is one of the
-  /// principal's groups, the filesystem of a group's name, or, for
-  /// a user, the encryption key of a group's name (which serves
-  /// WrapKey / UnwrapKey while it holds the `kms` flag).
+  /// principal's groups, or the filesystem of a group's name.
   Implied,
 }
 

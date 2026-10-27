@@ -44,7 +44,7 @@ Deleting an **archived** resource is permanent. That requires the `:purge` capab
 
 - Name collisions on restore get a ` (restored)` suffix.
 - An archived secret, file, or folder cannot be updated. Restore it first to edit it.
-- While implied access is on, restoring an environment requires `secret:read`, and restoring a filesystem requires `file:read`. While it is on for users, restoring a key holding the `kms` flag also requires `encryption_key:wrap`. See [Naming](./access-control/index.md#naming).
+- While implied access is on, restoring an environment requires `secret:read`, and restoring a filesystem requires `file:read`. See [Naming](./access-control/index.md#naming).
 - An archived provider resolves no secret mapping and syncs no filesystem. Its sourced filesystems stay locked until it is restored. Deleting it permanently drops its mappings, and releases its filesystems with their synced files in place.
 - An archived filesystem's files stay as they were, but no read serves them (`404`) until the filesystem is restored.
 - A provider with a non-archived encryption key attached can not be archived. [Archive the key first](./encryption.md#archiving-keys).

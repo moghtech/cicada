@@ -502,8 +502,8 @@ pub async fn list_all_policies(
 /// the enabled policies naming one of `groups`, those with
 /// `groups = ["*"]` with `every_user` alone (a group named `*` on a
 /// device does not reach them), and with `implied`
-/// the active environments / filesystems / encryption keys named
-/// like one of them ([ImpliedGrants]).
+/// the active environments / filesystems named like one of them
+/// ([ImpliedGrants]).
 pub async fn list_grants_for_groups(
   groups: &[String],
   implied: bool,
@@ -513,8 +513,8 @@ pub async fn list_grants_for_groups(
 }
 
 /// [list_grants_for_groups] for a group assignment's subset rule:
-/// the implied access counts archived environments, filesystems and
-/// keys too. A restore brings an archived one back to the group's
+/// the implied access counts archived environments and filesystems
+/// too. A restore brings an archived one back to the group's
 /// members of the day, so an assignment made while it sat in the
 /// archive must not slip past what it will grant.
 pub async fn list_assignment_grants_for_groups(
@@ -570,9 +570,6 @@ async fn grants_with<T>(
        ARRAY(SELECT id FROM filesystems
              WHERE name = ANY($2) AND ($4 OR archived IS NULL))
          AS implied_filesystems,
-       ARRAY(SELECT id FROM encryption_keys
-             WHERE name = ANY($2) AND ($4 OR archived IS NULL))
-         AS implied_encryption_keys,
        p.*
      FROM (SELECT 1) AS one
      LEFT JOIN LATERAL (
@@ -604,11 +601,6 @@ async fn grants_with<T>(
           .try_get::<Vec<Uuid>, _>("implied_filesystems")?
           .into_iter()
           .map(|id| FilesystemId::from_u128(id.as_u128()))
-          .collect(),
-        encryption_keys: row
-          .try_get::<Vec<Uuid>, _>("implied_encryption_keys")?
-          .into_iter()
-          .map(|id| EncryptionKeyId::from_u128(id.as_u128()))
           .collect(),
       };
     }

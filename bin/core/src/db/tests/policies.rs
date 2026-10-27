@@ -1950,33 +1950,24 @@ pub(super) async fn implied_access_suite() {
 
 /// The user side of the WrapKey / UnwrapKey grant
 /// ([crate::permission::usable_kms_key]): a flagged key serves
-/// admins, the users a policy grants `encryption_key:wrap` on it (by
-/// list, or every key with `["*"]`) and the members of a group of
-/// its name
-/// (implied access), while everyone else is refused with 403 — the
-/// same 403 as for a key that does not exist, so a scoped user
-/// cannot probe the keys outside its grants (an unscoped one gets
-/// the 404). The key's own gates (the flag, the archive) come after
-/// the grant, a purge drops the grant, and `ListGroups` names the
-/// key a group implies.
+/// admins and the users a policy grants `encryption_key:wrap` on it
+/// (by list, or every key with `["*"]`), while everyone else is
+/// refused with 403 — the same 403 as for a key that does not
+/// exist, so a scoped user cannot probe the keys outside its grants
+/// (an unscoped one gets the 404). The key's own gates (the flag,
+/// the archive) come after the grant, and a purge drops the grant.
 pub(super) async fn kms_grant_suite() {
   use cicada_client::{
     api::{
       read::{UnwrapKey, WrapKey},
-      write::{
-        DeleteEncryptionKey, RestoreEncryptionKey,
-        UpdateEncryptionKey,
-      },
+      write::{DeleteEncryptionKey, UpdateEncryptionKey},
     },
     entities::encryption_key::EncryptionKeyId,
   };
   use mogh_error::StatusCode;
   use mogh_resolver::Resolve as _;
 
-  use crate::{
-    auth::middleware::Client,
-    permission::{ImpliedGroupAccess, client_grants_with},
-  };
+  use crate::auth::middleware::Client;
 
   let super_admin = admin_client("kms-grant-super").await;
   let admin = user_client("kms-grant-admin", true, Vec::new()).await;
@@ -2022,14 +2013,6 @@ pub(super) async fn kms_grant_suite() {
     vec![String::from("kms-grant-nobody")],
   )
   .await;
-  // Implied access: a group of the key's name.
-  let namesake = user_client(
-    "kms-grant-namesake",
-    false,
-    vec![String::from("kms-grant-other")],
-  )
-  .await;
-
   let material = data_encoding::BASE64.encode(&[9u8; 32]);
   let wrap = async |client: &Client, key: &str| {
     WrapKey {
@@ -2136,58 +2119,6 @@ pub(super) async fn kms_grant_suite() {
     unserved.error
   );
 
-  // Implied access: the group of the key's name uses that key and
-  // nothing else, while implied access is on for users.
-  wrap(&namesake, "kms-grant-other").await.unwrap();
-  let implied_blob = wrap(&namesake, &other.id.0).await.unwrap().blob;
-  unwrap(&namesake, "kms-grant-other", &implied_blob)
-    .await
-    .unwrap();
-  assert_eq!(status(wrap(&namesake, "kms-grant-kek").await), denied);
-  assert_eq!(status(wrap(&namesake, &kek.id.0).await), denied);
-  let on = client_grants_with(
-    &namesake,
-    ImpliedGroupAccess {
-      users: true,
-      devices: true,
-    },
-  )
-  .await
-  .unwrap()
-  .access();
-  assert!(
-    on.allows(Capability::EncryptionKeyWrap, &other.id)
-      && !on.allows(Capability::EncryptionKeyWrap, &kek.id)
-  );
-  let off = client_grants_with(
-    &namesake,
-    ImpliedGroupAccess {
-      users: false,
-      devices: true,
-    },
-  )
-  .await
-  .unwrap()
-  .access();
-  assert!(!off.allows(Capability::EncryptionKeyWrap, &other.id));
-  // The implied grant is read from the groups, so `ListGroups`
-  // names the key.
-  let groups = query::group::list_groups(
-    &[String::from("kms-grant-other")],
-    Page::ALL,
-    true,
-  )
-  .await
-  .unwrap();
-  let group = groups
-    .iter()
-    .find(|g| g.name == "kms-grant-other")
-    .expect("the namesake's group");
-  assert_eq!(
-    group.encryption_key.as_ref().map(|k| k.0.as_str()),
-    Some(other.id.0.as_str())
-  );
-
   // `["*"]`: every key, current and future; the user is unscoped
   // meanwhile (a missing key is its 404).
   let all = query::policy::update_policy(update(None, scope_all()))
@@ -2225,34 +2156,8 @@ pub(super) async fn kms_grant_suite() {
       .await
       .unwrap()
   };
-  // Implied access covers active keys alone: the namesake loses
-  // its key while archived, by id and by name, and gets it back
-  // with the restore.
-  archive(&other.id).await;
-  assert_eq!(status(wrap(&namesake, &other.id.0).await), denied);
-  assert_eq!(
-    status(wrap(&namesake, "kms-grant-other").await),
-    denied
-  );
-  RestoreEncryptionKey {
-    id: other.id.clone(),
-  }
-  .resolve(&write_args(super_admin.clone()))
-  .await
-  .unwrap();
-  // The archive unloaded the Memory key; a restore does not load
-  // it back (Initialize would, with real material), so the seeded
-  // material goes back in by hand.
-  crate::encryption::encryption_keys().insert(
-    other.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [122u8; 32]),
-    Default::default(),
-  );
-  wrap(&namesake, &other.id.0).await.unwrap();
-
-  // A rename moves implied access (the group's name names no key
-  // any more, and `ListGroups` says so), while a policy grant
-  // follows the id and its read-back name follows the key.
+  // A policy grant follows the id, and its read-back name follows
+  // the key.
   let rename = async |id: &EncryptionKeyId, name: &str| {
     UpdateEncryptionKey {
       name: Some(String::from(name)),
@@ -2263,27 +2168,6 @@ pub(super) async fn kms_grant_suite() {
     .await
     .unwrap()
   };
-  rename(&other.id, "kms-grant-other-renamed").await;
-  assert_eq!(status(wrap(&namesake, &other.id.0).await), denied);
-  assert_eq!(
-    status(wrap(&namesake, "kms-grant-other-renamed").await),
-    denied
-  );
-  let groups = query::group::list_groups(
-    &[String::from("kms-grant-other")],
-    Page::ALL,
-    true,
-  )
-  .await
-  .unwrap();
-  assert!(
-    groups
-      .iter()
-      .find(|g| g.name == "kms-grant-other")
-      .expect("the namesake's group")
-      .encryption_key
-      .is_none()
-  );
   rename(&kek.id, "kms-grant-kek-renamed").await;
   wrap(&granted, "kms-grant-kek-renamed").await.unwrap();
   wrap(&granted, &kek.id.0).await.unwrap();
