@@ -142,16 +142,15 @@ Some capabilities require target resources to which they apply. These target res
 
 For example, say a client needs to be able to read the secrets of 2 environments, `app1` and `app2`. In this case, the _capability_ is [`secret:read`](./roles-and-capabilities.md#secrets), while the _scope_ is the environments `app1` and `app2`.
 
-| Scope             | Required by                                                                                                                                                                                                                                                                              |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `environments`    | The [`secret:`](./roles-and-capabilities.md#secrets), [`environment:`](./roles-and-capabilities.md#environments), and [`mapping:`](./roles-and-capabilities.md#secret-mappings) capabilities                                                                                             |
-| `filesystems`     | The [`file:`](./roles-and-capabilities.md#files) and [`filesystem:`](./roles-and-capabilities.md#filesystems) capabilities                                                                                                                                                               |
-| `encryption_keys` | The [`encryption_key:`](./roles-and-capabilities.md#encryption-keys) capabilities                                                                                                                                                                                                        |
-| `providers`       | The [`provider:`](./roles-and-capabilities.md#providers) capabilities                                                                                                                                                                                                                    |
-| `managed_groups`  | The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), and [`user:`](./roles-and-capabilities.md#users) capabilities, and [`policy:create`, `policy:update`, and `policy:delete`](./roles-and-capabilities.md#policies) |
-| None              | The global capabilities                                                                                                                                                                                                                                                                  |
+| Scope             | Required by                                                                                                                                                                                                                              |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `environments`    | The [`secret:`](./roles-and-capabilities.md#secrets), [`environment:`](./roles-and-capabilities.md#environments), and [`mapping:`](./roles-and-capabilities.md#secret-mappings) capabilities                                             |
+| `filesystems`     | The [`file:`](./roles-and-capabilities.md#files) and [`filesystem:`](./roles-and-capabilities.md#filesystems) capabilities                                                                                                               |
+| `encryption_keys` | The [`encryption_key:`](./roles-and-capabilities.md#encryption-keys) capabilities                                                                                                                                                        |
+| `providers`       | The [`provider:`](./roles-and-capabilities.md#providers) capabilities                                                                                                                                                                    |
+| `managed_groups`  | The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities |
 
-- The global capabilities are [`policy:read`](./roles-and-capabilities.md#policies), those of [`role:`](./roles-and-capabilities.md#role-capabilities), and [`log:read`](./roles-and-capabilities.md#audit-log), [`search:read`, `count:read`, `health:read`, and `archive:list`](./roles-and-capabilities.md#search-dashboard-and-archive). They need no scope.
+- The global capabilities are those of [`role:`](./roles-and-capabilities.md#role-capabilities), and [`log:read`](./roles-and-capabilities.md#audit-log), [`search:read`, `count:read`, `health:read`, and `archive:list`](./roles-and-capabilities.md#search-dashboard-and-archive). They need no scope.
 - The creates are global too. These are `environment:create`, `filesystem:create`, `encryption_key:create`, and `provider:create`. A new resource is in no scope, and its creator gets no grant on it.
 - [`checkpoint:update` and `checkpoint:delete`](./roles-and-capabilities.md#checkpoints) apply to the checkpoint's container. That is the secret's environment or the file's filesystem.
 - A checkpoint capability uses the `environments` scope for the secrets' checkpoints and the `filesystems` scope for the files'. Each scope applies on its own. A policy with `environments = ["*"]` and no `filesystems` gives a checkpoint capability on every environment and on no filesystem.
@@ -501,14 +500,14 @@ The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./role
 
 #### Policy scope
 
-`policy:create`, `policy:update`, and `policy:delete` apply to the `managed_groups` scope, like the identity capabilities. A policy write reaches a policy whose `groups` all fall within the caller's managed groups. A team lead managing `payments` writes the policies for `payments` alone. See [Team leads](#team-leads).
+The `policy:` capabilities apply to the `managed_groups` scope, like the identity capabilities. A group has two sides, its members and its policies, and `managed_groups` reaches both. A policy capability reaches a policy whose `groups` all fall within the caller's managed groups. A team lead managing `payments` reads and writes the policies for `payments` alone. See [Team leads](#team-leads).
 
 - An update checks the policy's groups before and after the change.
 - A policy for everyone (`groups = ["*"]`) or without groups is reached only by `managed_groups = ["*"]`.
 - The [subset rule](#subset) applies on top. The writer grants nothing it lacks.
 - A write on a policy out of reach is refused with `403`. A lead cannot edit, disable, or delete another team's policy.
 - `BatchDeletePolicies` skips the policies out of reach. It answers `403` when the caller holds `policy:delete` nowhere.
-- `policy:read` is global. Every policy shows to a reader.
+- `policy:read` reaches policies the same way. A lead lists and reads the policies of its managed groups alone. Reading another team's policy is refused with `403`.
 - The role capabilities are global too. A role is shared by every policy granting it, so editing one is a job for those managing access across every team.
 - A role edit also needs `policy:update` reaching every policy granting the role. A lead edits a role only while every policy granting it is the lead's team's.
 
@@ -519,10 +518,10 @@ The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./role
 | `["payments"]`            | `["*"]`, or none          | No      |
 | `["*"]`                   | Any                       | Yes     |
 
-A policy granting the policy writes needs a `managed_groups` scope for them.
+A policy granting a policy capability needs a `managed_groups` scope for it.
 
 - A policy listing one in `capabilities` without a `managed_groups` scope is refused with `400`, like any capability without its scope.
-- The `manager` role holds all three. Its policy needs `managed_groups = ["*"]` to write every policy. Without a `managed_groups` scope, the role's policy writes reach nothing.
+- The `manager` role holds all four. Its policy needs `managed_groups = ["*"]` to reach every policy. Without a `managed_groups` scope, the role's policy capabilities reach nothing.
 
 #### Attach
 
@@ -853,7 +852,7 @@ With no group named `app/prod`, nobody outside `prod-servers`, `operators`, and 
 
 ### Team leads
 
-A team lead can manage their own team's access. Give the lead a policy naming the team in `managed_groups`, with the policy writes. The lead then adds members to the team and writes the team's policies. A [subtree entry](#subtree-entries) hands the team the environments the lead creates.
+A team lead can manage their own team's access. Give the lead a policy naming the team in `managed_groups`, with the policy capabilities. The lead then adds members to the team and writes the team's policies. A [subtree entry](#subtree-entries) hands the team the environments the lead creates.
 
 ```hcl
 resource "cicada_policy" "payments_lead" {
@@ -894,7 +893,7 @@ resource "cicada_policy" "payments_team" {
 - `environment:create` and `environment:attach` let the lead create environments below `payments`, such as `payments/staging`. The team's subtree entry covers each new one at once. No policy needs an edit.
 - `user-manager` lets the lead create users in `payments`, and manage the users whose groups all fall within it. See [Identity scope](#identity-scope).
 - The lead's own policy names `payments-leads`, which is out of the lead's reach. So are other teams' policies. The lead cannot edit, disable, or delete them.
-- `policy:read` shows the lead every policy. Only the writes stay within `payments`.
+- `policy:read` is scoped like the writes. The lead lists and reads the policies for `payments` alone.
 
 ### Single writer, many readers
 
@@ -953,12 +952,12 @@ Two reads show what a user or device may do, and why. The user or device is the 
 
 ### Who may inspect access
 
-Both reads need `policy:read`. They also need the read of the principal, within the caller's [managed groups](#identity-scope).
+Both reads need `policy:read` and the read of the principal. Each must reach the principal, within the caller's [managed groups](#identity-scope).
 
-- A user requires `user:read` reaching it. The caller's own user needs none.
+- A user requires `user:read` reaching it. The caller's own user needs neither capability.
 - A device requires `device:read` reaching it.
 - An admin user is an admin's to inspect, as a principal or as a target. Anyone else gets a `403`.
-- `ExplainAccess` also needs the target in sight. An environment, filesystem, encryption key, or provider requires its `:list` capability. A user, device, or onboarding key requires its `:read` capability. A policy requires nothing more, since `policy:read` shows every policy.
+- `ExplainAccess` also needs the target in sight. An environment, filesystem, encryption key, or provider requires its `:list` capability. A user, device, or onboarding key requires its `:read` capability. A policy requires `policy:read` reaching it.
 - The built-in `auditor` role holds all of these. Its policy needs `managed_groups` covering the principals, and the other scopes covering the targets.
 
 ### Effective access
@@ -1031,5 +1030,5 @@ Dana is a user in the `developers` group of [Separating duties](#separating-duti
 - A grant through a [subtree entry](#subtree-entries) names the entry. Its source lists the entry's environment in `subtrees`, and that environment's path in `subtree_names`.
 - A grant through a [path entry](#path-entries) names the entry in `paths` and `path_names`. A filesystem target asks for the filesystem whole, so a path entry inside it shows under `elsewhere`. Explain the capability on the file or folder instead, with a `Node` target: the entry covering it shows under `matched`.
 - An identity capability accepts the user, device, or onboarding key it would act on. `matched` holds the grants covering any of the target's groups. `outside_groups` names the target's groups that no grant's managed groups cover. The capability reaches the target only when none is outside. See [Identity scope](#identity-scope).
-- A policy write accepts the policy it would act on, as `{ "type": "Policy", "id": "<id or name>" }`. Its groups count like a principal's. `outside_groups` names the policy's groups that no grant's managed groups cover. See [Policy scope](#policy-scope).
+- A policy capability accepts the policy it would act on, as `{ "type": "Policy", "id": "<id or name>" }`. Its groups count like a principal's. `outside_groups` names the policy's groups that no grant's managed groups cover. See [Policy scope](#policy-scope).
 - An admin principal reads `admin: true`. It holds every capability on every target.

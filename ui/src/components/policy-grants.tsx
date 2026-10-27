@@ -344,7 +344,7 @@ export const SCOPE_DESCRIPTIONS: Record<ScopeField, string> = {
   encryption_keys: "The encryption keys the capabilities apply to.",
   providers: "The providers the capabilities apply to.",
   managed_groups:
-    "The groups the user, device, onboarding key and policy writes apply within.",
+    "The groups the user, device, onboarding key and policy capabilities apply within.",
 };
 
 /** A scope list's label, eg. "Environments". */

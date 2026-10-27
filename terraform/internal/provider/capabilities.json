@@ -576,9 +576,9 @@
   {
     "capability": "policy:read",
     "area": "policy",
-    "scope_kind": "global",
+    "scope_kind": "managed_group",
     "control_plane": true,
-    "description": "List and read policies and the groups they name, and inspect the access of the users and devices the caller reads."
+    "description": "List and read the policies of the managed groups and the groups they name, and inspect the access of the users and devices the caller reads."
   },
   {
     "capability": "policy:create",

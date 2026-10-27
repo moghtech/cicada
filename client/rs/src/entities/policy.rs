@@ -30,7 +30,7 @@ pub const SUBTREE_SUFFIX: &str = "/*";
 /// capabilities to `environments` / `filesystems` /
 /// `encryption_keys` / `providers`, the device, onboarding key and
 /// user capabilities to the principals whose groups all fall within
-/// `managed_groups`, and the policy writes to the policies whose
+/// `managed_groups`, and the policy capabilities to the policies whose
 /// groups do. A scope holding `"*"` alone ([SCOPE_ALL])
 /// covers everything of its kind, current and future; `groups =
 /// ["*"]` applies the policy to everyone, users and devices alike.
@@ -105,7 +105,7 @@ pub struct PolicyRecord {
   /// Resolved when read, so the list follows renames.
   pub provider_names: Vec<String>,
   /// The groups the device, onboarding key and user capabilities
-  /// and the policy writes apply within, or `["*"]` for every group:
+  /// and the policy capabilities apply within, or `["*"]` for every group:
   /// such a capability reaches a principal, or a policy, whose
   /// groups all fall within these. A principal or policy of no
   /// group, and a policy for everyone, take `["*"]`. Admins are

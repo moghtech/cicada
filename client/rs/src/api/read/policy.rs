@@ -23,7 +23,10 @@ use crate::{
 )]
 pub fn list_policies() {}
 
-/// List policies. Needs `policy:read`.
+/// List policies. Needs `policy:read`, and lists the policies it
+/// reaches: those whose groups all fall within the caller's managed
+/// groups, like a principal's (a policy for everyone, or of no
+/// group, from every group alone).
 /// Response: [ListPoliciesResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -74,13 +77,15 @@ pub type ListPoliciesResponse = Vec<PolicyRecord>;
   request_body(content = GetPolicy),
   responses(
     (status = 200, description = "The requested policy", body = PolicyRecord),
-    (status = 403, description = "Needs policy:read", body = mogh_error::Serror),
+    (status = 403, description = "Needs policy:read reaching the policy", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn get_policy() {}
 
-/// Get a specific policy by id or name. Needs `policy:read`.
+/// Get a specific policy by id or name. Needs `policy:read`
+/// reaching it: its groups all fall within the caller's managed
+/// groups (see [ListPolicies]).
 /// Response: [GetPolicyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

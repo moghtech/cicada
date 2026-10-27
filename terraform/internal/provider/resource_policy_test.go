@@ -48,7 +48,7 @@ func TestCapabilityCatalog(t *testing.T) {
 	}
 	for name, scope := range map[string]string{
 		"secret:read": "environment", "secret:purge": "environment", "file:move": "filesystem",
-		"checkpoint:update": "container", "encryption_key:wrap": "encryption_key", "policy:read": "global",
+		"checkpoint:update": "container", "encryption_key:wrap": "encryption_key", "policy:read": "managed_group",
 		"encryption_key:custody": "encryption_key", "environment:create": "global", "provider:create": "global",
 		"provider:attach": "provider", "device:credential": "managed_group", "user:create": "managed_group",
 	} {
@@ -141,7 +141,9 @@ func TestPolicyPlanTimeChecks(t *testing.T) {
 		{"checkpoint capability without a container", with(map[string]tftypes.Value{"capabilities": caps("checkpoint:update"), "encryption_keys": tfStringSet("*")}), "`environments` or `filesystems`"},
 		{"wrap", with(map[string]tftypes.Value{"capabilities": caps("encryption_key:wrap"), "encryption_keys": tfStringSet("enckey_1")}), ""},
 		{"wrap without keys", with(map[string]tftypes.Value{"capabilities": caps("encryption_key:wrap"), "environments": tfStringSet("*")}), "`encryption_keys`"},
-		{"global capability", with(map[string]tftypes.Value{"capabilities": caps("policy:read", "environment:create")}), ""},
+		{"global capability", with(map[string]tftypes.Value{"capabilities": caps("role:read", "environment:create")}), ""},
+		{"policy read", with(map[string]tftypes.Value{"capabilities": caps("policy:read"), "managed_groups": tfStringSet("ops")}), ""},
+		{"policy read without managed groups", with(map[string]tftypes.Value{"capabilities": caps("policy:read")}), "`managed_groups`"},
 		{"provider capability", with(map[string]tftypes.Value{"capabilities": caps("provider:attach"), "providers": tfStringSet("prov_1")}), ""},
 		{"provider capability over every provider", with(map[string]tftypes.Value{"capabilities": caps("provider:attach"), "providers": tfStringSet("*")}), ""},
 		{"provider capability without providers", with(map[string]tftypes.Value{"capabilities": caps("provider:attach"), "environments": tfStringSet("*")}), "`providers`"},

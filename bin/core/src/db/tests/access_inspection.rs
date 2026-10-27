@@ -5,6 +5,7 @@
 use cicada_client::{
   api::read::{
     ExplainAccess, GetEffectiveAccess, GetEffectiveAccessResponse,
+    GetPolicy, ListGroups, ListPolicies,
   },
   api::write::CreateDevice,
   entities::{
@@ -206,7 +207,7 @@ pub(super) async fn access_inspection_suite() {
     filesystems: Default::default(),
     encryption_keys: Default::default(),
     providers: Default::default(),
-    managed_groups: Default::default(),
+    managed_groups: Some(vec![String::from("ai-policy-only")]),
   })
   .await;
 
@@ -424,6 +425,82 @@ pub(super) async fn access_inspection_suite() {
     Some(StatusCode::NOT_FOUND)
   );
 
+  // `policy:read` is scoped like the policy writes: the limited
+  // caller, managing `ai-leads`, lists and reads the leads' policy
+  // alone, and lists the groups it manages. One managing its own
+  // group alone lists its own policy alone.
+  let policy_names = async |caller: &Client| {
+    ListPolicies {
+      terms: vec![String::from("ai-")],
+      groups: Vec::new(),
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    }
+    .resolve(&read_args(caller.clone()))
+    .await
+    .map(|policies| {
+      let mut names = policies
+        .into_iter()
+        .map(|policy| policy.name)
+        .collect::<Vec<_>>();
+      names.sort();
+      names
+    })
+  };
+  assert_eq!(
+    policy_names(&limited).await.unwrap(),
+    ["ai-user-managers"]
+  );
+  let seen_by_auditor = policy_names(&auditor).await.unwrap();
+  for name in ["ai-readers", "ai-user-managers", "ai-limited"] {
+    assert!(
+      seen_by_auditor.iter().any(|seen| seen == name),
+      "{name}"
+    );
+  }
+  assert_eq!(
+    policy_names(&policy_only).await.unwrap(),
+    ["ai-policy-only"]
+  );
+  assert_eq!(
+    status(policy_names(&plain).await),
+    Some(StatusCode::FORBIDDEN)
+  );
+  let get_policy = async |caller: &Client, name: &str| {
+    GetPolicy {
+      id: String::from(name),
+    }
+    .resolve(&read_args(caller.clone()))
+    .await
+  };
+  get_policy(&limited, "ai-user-managers").await.unwrap();
+  assert_eq!(
+    status(get_policy(&limited, "ai-readers").await),
+    Some(StatusCode::FORBIDDEN)
+  );
+  assert_eq!(
+    status(get_policy(&policy_only, "ai-readers").await),
+    Some(StatusCode::FORBIDDEN)
+  );
+  let managed = ListGroups {
+    terms: Vec::new(),
+    names: Vec::new(),
+    limit: Some(0),
+    page: None,
+  }
+  .resolve(&read_args(limited.clone()))
+  .await
+  .unwrap();
+  assert_eq!(
+    managed
+      .into_iter()
+      .map(|group| group.name)
+      .collect::<Vec<_>>(),
+    ["ai-leads"]
+  );
+
   // Without `user:read` / `device:read`, a caller can't tell which
   // principals exist: 403 whether or not one does. Its own user
   // needs nothing, as the principal and as a target.
@@ -570,7 +647,7 @@ pub(super) async fn access_inspection_suite() {
   let device_principal =
     || AccessPrincipal::Device(device.id.0.clone());
   for (capability, target) in [
-    (Capability::PolicyRead, None),
+    (Capability::RoleRead, None),
     (
       Capability::EncryptionKeyWrap,
       Some(AccessTarget::EncryptionKey(key.id.0.clone())),

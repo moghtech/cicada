@@ -59,7 +59,9 @@ pub struct AccessCountScope {
   pub users: Option<Principals>,
   pub devices: Option<Principals>,
   pub onboarding_keys: Option<Principals>,
-  pub policies: bool,
+  /// The policies counted: those whose groups all fall within the
+  /// groups `policy:read` reaches.
+  pub policies: Option<Principals>,
   /// The users whose api keys and signing keys are counted
   /// (`user:credential`).
   pub credentials: Option<Principals>,
@@ -82,7 +84,7 @@ pub async fn access_counts(
       users: every(),
       devices: every(),
       onboarding_keys: every(),
-      policies: true,
+      policies: every(),
       credentials: every(),
     },
   )
@@ -111,6 +113,7 @@ pub async fn access_counts_in(
     shown(&scope.onboarding_keys);
   let (credentials, credential_groups, credential_admins) =
     shown(&scope.credentials);
+  let (policies, policy_groups, _) = shown(&scope.policies);
   let row = sqlx::query(
     "WITH
       u AS (SELECT * FROM users
@@ -135,8 +138,14 @@ pub async fn access_counts_in(
         WHERE $7 AND ($8::text[] IS NULL
          OR (groups <@ $8 AND cardinality(groups) > 0)))
         AS onboarding_keys,
-      (SELECT COUNT(*) FROM policies WHERE $9) AS policies,
-      (SELECT COUNT(*) FROM policies WHERE $9 AND enabled)
+      (SELECT COUNT(*) FROM policies
+        WHERE $9 AND ($13::text[] IS NULL
+         OR (groups <@ $13 AND cardinality(groups) > 0)))
+        AS policies,
+      (SELECT COUNT(*) FROM policies
+        WHERE $9 AND ($13::text[] IS NULL
+         OR (groups <@ $13 AND cardinality(groups) > 0))
+          AND enabled)
         AS enabled_policies,
       (SELECT COUNT(*) FROM api_keys
         WHERE user_id IN (SELECT id FROM owners)) AS api_keys,
@@ -151,10 +160,11 @@ pub async fn access_counts_in(
   .bind(device_groups)
   .bind(onboarding_keys)
   .bind(onboarding_key_groups)
-  .bind(scope.policies)
+  .bind(policies)
   .bind(credentials)
   .bind(credential_groups)
   .bind(credential_admins)
+  .bind(policy_groups)
   .fetch_one(pool())
   .await
   .context("Failed to count access resources")?;

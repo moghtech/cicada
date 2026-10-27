@@ -67,7 +67,7 @@ impl Resolve<ReadArgs> for GetCounts {
       users: grants.principals_reached(Capability::UserRead),
       devices: grants.principals("device"),
       onboarding_keys: grants.principals("onboarding_key"),
-      policies: grants.holds(Capability::PolicyRead),
+      policies: grants.principals_reached(Capability::PolicyRead),
       credentials: grants
         .principals_reached(Capability::UserCredential),
     };
@@ -75,7 +75,7 @@ impl Resolve<ReadArgs> for GetCounts {
       if scope.users.is_none()
         && scope.devices.is_none()
         && scope.onboarding_keys.is_none()
-        && !scope.policies
+        && scope.policies.is_none()
       {
         return Ok(None);
       }

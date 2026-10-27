@@ -14,17 +14,12 @@ impl Resolve<ReadArgs> for ListGroups {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Groups are the access model's wiring (which users, devices
-    // and policies share a name): every group to `policy:read`, and
-    // to a client managing principals or policies without it the
-    // groups it manages, which its group pickers offer.
+    // and policies share a name): listed within the groups the
+    // client manages through any capability scoped by them, which
+    // its group pickers offer (every group to one held on `*`).
     let access = Access::of(client).await?;
-    let within = if access.holds(Capability::PolicyRead) {
-      None
-    } else {
-      match access.managed_groups() {
-        Some(managed) => managed,
-        None => return Err(denied(Capability::PolicyRead)),
-      }
+    let Some(within) = access.managed_groups() else {
+      return Err(denied(Capability::PolicyRead));
     };
     query::group::list_groups_within(
       &self.terms,

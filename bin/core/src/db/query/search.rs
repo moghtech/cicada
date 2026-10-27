@@ -65,8 +65,9 @@ pub struct SearchScope {
   pub environments: Option<Vec<EnvironmentId>>,
   pub encryption_keys: Option<Vec<EncryptionKeyId>>,
   pub providers: Option<Vec<ProviderId>>,
-  /// Whether policies are searched (`policy:read`).
-  pub policies: bool,
+  /// The policies searched: those whose groups all fall within the
+  /// groups `policy:read` reaches (None without it).
+  pub policies: Option<Principals>,
   pub devices: Option<Principals>,
   pub onboarding_keys: Option<Principals>,
   pub users: Option<Principals>,
@@ -241,17 +242,20 @@ pub async fn search_in(
   // when the client sees any of it. Policies carry no `archived`
   // (deleted outright), nor do devices, onboarding keys or users.
   let policies = async {
-    if !scope.policies {
+    let Some(seen) = &scope.policies else {
       return Ok(Vec::new());
-    }
+    };
     query_dyn(format!(
       "SELECT {cols} FROM policies
-       WHERE name ILIKE $1 OR name % $2
+       WHERE ($3::text[] IS NULL
+         OR (groups <@ $3 AND cardinality(groups) > 0))
+         AND (name ILIKE $1 OR name % $2)
        {RANKING}",
       cols = super::policy::record_cols("policies"),
     ))
     .bind(pattern.clone())
     .bind(keyword.clone())
+    .bind(seen.groups.clone())
     .fetch_all(pool())
     .await
   };
@@ -389,7 +393,7 @@ pub async fn search(
       environments,
       encryption_keys: None,
       providers: None,
-      policies: include_admin,
+      policies: every(),
       devices: every(),
       onboarding_keys: every(),
       users: every(),

@@ -8,19 +8,33 @@ use crate::{
     query::{self, policy::list_all_policies},
     sql::{Page, Sort},
   },
+  permission::Access,
 };
+
+/// The managed groups `policy:read` reaches: None for an admin (no
+/// filter), `Some(None)` for every group, else the groups.
+fn policy_scope(
+  access: &Access,
+) -> Option<Option<std::collections::HashSet<String>>> {
+  match access {
+    Access::Admin => None,
+    Access::Granted(_) => Some(access.ids(Capability::PolicyRead)),
+  }
+}
 
 impl Resolve<ReadArgs> for ListPolicies {
   async fn resolve(
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.require(Capability::PolicyRead).await?;
+    let access = Access::of(client).await?;
+    access.require(Capability::PolicyRead)?;
     list_all_policies(
       &self.terms,
       &self.groups,
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
+      policy_scope(&access),
     )
     .await
   }
@@ -31,7 +45,15 @@ impl Resolve<ReadArgs> for GetPolicy {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.require(Capability::PolicyRead).await?;
-    query::policy::get_policy(self.id).await
+    let access = Access::of(client).await?;
+    // Before the lookup: a caller without the capability cannot
+    // tell which policies exist. Then the reach, like GetUser.
+    access.require(Capability::PolicyRead)?;
+    let policy = query::policy::get_policy(self.id).await?;
+    access.ensure_reaches_policy(
+      Capability::PolicyRead,
+      &policy.groups,
+    )?;
+    Ok(policy)
   }
 }

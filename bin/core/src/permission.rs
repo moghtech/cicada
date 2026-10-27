@@ -1128,11 +1128,10 @@ impl Access {
     )
   }
 
-  /// FORBIDDEN unless the policy write `capability` reaches a
-  /// policy of `groups`: they all fall within the client's managed
-  /// groups, as a principal's do (see [Access::reaches]). A policy
-  /// for every user (`*`) or of no group takes the capability on
-  /// every group.
+  /// FORBIDDEN unless the policy `capability` reaches a policy of
+  /// `groups`: they all fall within the client's managed groups, as
+  /// a principal's do (see [Access::reaches]). A policy for everyone
+  /// (`*`) or of no group takes the capability on every group.
   pub fn ensure_reaches_policy(
     &self,
     capability: Capability,
@@ -1149,8 +1148,8 @@ impl Access {
     {
       return Err(
         mogh_error::anyhow::anyhow!(
-          "Permission denied: a policy of no group, or for every \
-          user, takes '{capability}' on every group"
+          "Permission denied: a policy of no group, or for \
+          everyone, takes '{capability}' on every group"
         )
         .status_code(StatusCode::FORBIDDEN),
       );
@@ -1217,10 +1216,10 @@ impl Access {
     })
   }
 
-  /// The groups the client manages through its identity
-  /// capabilities and policy writes (`user:list` aside, which shows
-  /// names alone): None
-  /// when it holds none of them, `Some(None)` for every group.
+  /// The groups the client manages through its identity and
+  /// policy capabilities (`user:list` aside, which shows names
+  /// alone): None when it holds none of them, `Some(None)` for
+  /// every group.
   pub fn managed_groups(&self) -> Option<Option<HashSet<String>>> {
     let mut managed: Option<Option<HashSet<String>>> = None;
     for capability in Capability::iter().filter(|capability| {

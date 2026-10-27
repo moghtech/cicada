@@ -467,27 +467,37 @@ impl SortWhitelist for PolicySortBy {
 }
 
 /// `groups` keeps the policies naming one of them (a policy for
-/// everyone names `*`), see `ListPolicies`.
+/// everyone names `*`), see `ListPolicies`. `scope` keeps the
+/// policies the client reaches: those whose groups all fall within
+/// the managed groups (`Some(Some(groups))`), every policy for
+/// `None` (an admin) or `Some(None)` (held on every group).
 pub async fn list_all_policies(
   terms: &[String],
   groups: &[String],
   page: Page,
   sort: Sort<PolicySortBy>,
+  scope: Option<Option<std::collections::HashSet<String>>>,
 ) -> mogh_error::Result<Vec<PolicyRecord>> {
   let (limit, offset) = page.binds();
   let order = sort.order();
-  let terms_sql = terms_clause("name", 4, terms);
+  let terms_sql = terms_clause("name", 5, terms);
+  let managed_groups = scope
+    .flatten()
+    .map(|groups| groups.into_iter().collect::<Vec<_>>());
   bind_terms(
     query_dyn(format!(
       "SELECT {cols} FROM policies
-       WHERE (cardinality($3::text[]) = 0 OR groups && $3){terms_sql}
+       WHERE ($4::text[] IS NULL
+         OR (groups <@ $4 AND cardinality(groups) > 0))
+         AND (cardinality($3::text[]) = 0 OR groups && $3){terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2",
       cols = record_cols("policies"),
     ))
     .bind(limit)
     .bind(offset)
-    .bind(groups),
+    .bind(groups)
+    .bind(managed_groups),
     terms,
   )
   .fetch_all(pool())

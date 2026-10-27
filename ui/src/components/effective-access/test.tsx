@@ -1112,11 +1112,11 @@ describe("EffectiveAccessSection explain", () => {
       explain: answer({ denial: Types.AccessDenial.DeviceCapability }),
     });
     renderSection({ type: "Device", id: "dev_1" });
-    await pickCapability("policy:read");
+    await pickCapability("role:read");
     await waitFor(() =>
       expect(mocks.read).toHaveBeenCalledWith("ExplainAccess", {
         principal: { type: "Device", id: "dev_1" },
-        capability: "policy:read",
+        capability: "role:read",
       }),
     );
     const result = await theAnswer();

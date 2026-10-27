@@ -77,8 +77,8 @@ pub struct SearchResponse {
   /// Nodes whose name matches, narrowed to granted filesystems
   /// (nodes of archived filesystems excluded).
   pub nodes: Vec<NodeListItem>,
-  /// Policies whose name matches. Needs `policy:read`, empty
-  /// without it.
+  /// Policies whose name matches, within the groups the client's
+  /// `policy:read` reaches (empty without it).
   pub policies: Vec<PolicyRecord>,
   /// Devices whose name matches, within the groups the client's
   /// `device` capabilities reach (empty without one).

@@ -62,7 +62,7 @@ pub struct GetMyAccessResponse {
   request_body(content = GetEffectiveAccess),
   responses(
     (status = 200, description = "The principal's access", body = GetEffectiveAccessResponse),
-    (status = 403, description = "Needs policy:read, and user:read / device:read reaching the principal (an admin's access is an admin's to see)", body = mogh_error::Serror),
+    (status = 403, description = "Needs policy:read and user:read / device:read reaching the principal (an admin's access is an admin's to see)", body = mogh_error::Serror),
     (status = 404, description = "No such user or device", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -76,9 +76,9 @@ pub fn get_effective_access() {}
 /// listed. A disabled principal is listed with what its grants give
 /// once it is enabled.
 ///
-/// Needs `policy:read`, and `user:read` / `device:read` reaching the
-/// principal (the caller's own user needs no `user:read`). An admin
-/// user is an admin's to inspect.
+/// Needs `policy:read` and `user:read` / `device:read` reaching the
+/// principal (the caller's own user needs neither). An admin user is
+/// an admin's to inspect.
 /// Response: [GetEffectiveAccessResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -127,7 +127,7 @@ pub struct GetEffectiveAccessResponse {
   responses(
     (status = 200, description = "The answer and the grants behind it", body = ExplainAccessResponse),
     (status = 400, description = "The target does not fit the capability's scope kind", body = mogh_error::Serror),
-    (status = 403, description = "Needs policy:read, user:read / device:read reaching the principal, and the target's list (or read, for a principal)", body = mogh_error::Serror),
+    (status = 403, description = "Needs policy:read and user:read / device:read reaching the principal, and the target's list (or read, for a principal)", body = mogh_error::Serror),
     (status = 404, description = "No such principal or target", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -139,15 +139,16 @@ pub fn explain_access() {}
 /// giving it elsewhere. An identity capability reaches a principal
 /// whose groups all fall within the managed groups of its grants
 /// (never an admin, and one of no group from every group alone),
-/// and a policy write a policy the same way (one for everyone, or
-/// of no group, from every group alone): the groups no grant covers
-/// are named.
+/// and a policy capability a policy the same way (one for everyone,
+/// or of no group, from every group alone): the groups no grant
+/// covers are named.
 ///
 /// Needs what [GetEffectiveAccess] needs, and the target in sight:
 /// the list capability of an environment, filesystem, encryption key
 /// or provider, `file:list` on a node (or the node on the way down
 /// to a path the caller holds), the read of a user, device or
-/// onboarding key (an admin user an admin's). A file capability
+/// onboarding key (an admin user an admin's), `policy:read`
+/// reaching a policy. A file capability
 /// takes a filesystem (held whole) or a node (by its path: the
 /// filesystem whole, the node's own path entry, or a folder entry
 /// above it). A target that does not fit the capability's scope

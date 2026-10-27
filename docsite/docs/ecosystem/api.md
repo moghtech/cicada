@@ -477,7 +477,7 @@ curl https://cicada.example.com/read/GetActivity \
 <details>
 <summary>Search scoping and limits, the health issues, and how activity is counted</summary>
 
-- `Search`: the keyword is at most 256 characters (`400` above). Each kind is narrowed to what its listing shows before the per-kind limit. Filesystems and nodes follow `file:list`, and environments, secrets, and mappings follow `secret:list`. Keys and providers follow their `:list`, with the record redacted without `:read`. Policies need `policy:read`, and users, devices, and onboarding keys follow the [identity scope](../access-control/index.md#identity-scope). Archived parents hide their children, as in `ListSecrets` and `GetCounts`.
+- `Search`: the keyword is at most 256 characters (`400` above). Each kind is narrowed to what its listing shows before the per-kind limit. Filesystems and nodes follow `file:list`, and environments, secrets, and mappings follow `secret:list`. Keys and providers follow their `:list`, with the record redacted without `:read`. Policies follow `policy:read` within the [policy scope](../access-control/index.md#policy-scope), and users, devices, and onboarding keys follow the [identity scope](../access-control/index.md#identity-scope). Archived parents hide their children, as in `ListSecrets` and `GetCounts`.
 - `GetHealth` sorts the issues critical first, then by kind in the order of the table below. Within a kind they sort by name. The onboarding key kinds sort by expiry, soonest first. An empty list means nothing needs attention.
 - `GetHealth` narrows each kind of entity like its listing. Keys follow `encryption_key:list`. The app key move and the cipher conversion also require `encryption_key:read` on the key, like those counts on the key's record. Filesystems follow `filesystem:list`, and environments follow `environment:list`. Onboarding keys follow any onboarding key capability, within the [identity scope](../access-control/index.md#identity-scope). Archived keys, filesystems, and environments are left out.
 - `GetActivity`: a file's requests count for its filesystem. A secret's requests, and file reads interpolated with an environment, count for the environment. Figures count audit records. Deduped reads count as their `count`, and a request recorded against several resources counts once per resource.
@@ -717,7 +717,7 @@ curl https://cicada.example.com/auth/manage/CreateTrustedIssuer \
 
 ### Groups
 
-`ListGroups` returns every group in use with what it connects: the users, devices, policies, and onboarding keys naming it, and the environment and filesystem it reads by [implied access](../access-control/index.md#implied-access). It needs `policy:read`, which lists every group. A client holding only identity capabilities or policy writes sees its [managed groups](../access-control/index.md#identity-scope) alone. `user:list` does not count for this.
+`ListGroups` returns every group in use with what it connects: the users, devices, policies, and onboarding keys naming it, and the environment and filesystem it reads by [implied access](../access-control/index.md#implied-access). It needs a capability scoped by `managed_groups`, and lists the groups within them, see [Identity scope](../access-control/index.md#identity-scope). A capability held on `["*"]` lists every group. `user:list` does not count for this.
 
 ```bash
 curl https://cicada.example.com/read/ListGroups \
@@ -735,7 +735,7 @@ curl https://cicada.example.com/read/ListGroups \
 
 ### Policies
 
-The [policy writes](../access-control/roles-and-capabilities.md#policies) reach the policies of the caller's managed groups. A policy is in reach when all of its `groups` fall within them. A write also grants nothing the caller lacks. See [Policy scope](../access-control/index.md#policy-scope) and [Subset](../access-control/index.md#subset).
+The [policy capabilities](../access-control/roles-and-capabilities.md#policies) reach the policies of the caller's managed groups. A policy is in reach when all of its `groups` fall within them. A write also grants nothing the caller lacks. See [Policy scope](../access-control/index.md#policy-scope) and [Subset](../access-control/index.md#subset).
 
 ```bash
 # Needs policy:create with "payments" in the managed groups, and writer
@@ -754,10 +754,10 @@ curl https://cicada.example.com/write/CreatePolicy \
 | `DeletePolicy`        | `policy:delete` over the policy's `groups`                                                   | `403` for a policy out of reach. `404` for an unknown one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `BatchDeletePolicies` | `policy:delete`                                                                              | Skips the policies out of reach. `403` when the caller holds `policy:delete` nowhere                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
-- `ListPolicies` and `GetPolicy` require `policy:read`, which shows every policy.
+- `ListPolicies` and `GetPolicy` require `policy:read` reaching the policy, see [Policy scope](../access-control/index.md#policy-scope). `ListPolicies` lists the policies in reach.
 - A policy reads its `environments` back as written. `environment_names` names a subtree entry by its environment's path followed by `/*`, as in `app/*`.
 - A policy reads its `filesystems` back as written. `filesystem_names` names a path entry by the filesystem's name followed by the path, as in `tls/certs/*` for a folder entry.
-- A policy listing a policy write in `capabilities` needs a `managed_groups` scope, `400` otherwise. The `manager` role's policy writes reach every policy with `managed_groups = ["*"]`, and nothing without a `managed_groups` scope.
+- A policy listing a policy capability in `capabilities` needs a `managed_groups` scope, `400` otherwise. The `manager` role's policy capabilities reach every policy with `managed_groups = ["*"]`, and nothing without a `managed_groups` scope.
 
 ### Roles
 
@@ -795,7 +795,7 @@ curl https://cicada.example.com/write/ResetRole \
 `GetEffectiveAccess` and `ExplainAccess` show what a user or device may do, and why. [Inspecting access](../access-control/index.md#inspecting-access) explains their answers. The `principal` is `{ "type": "User", "id": "<id or username>" }` or `{ "type": "Device", "id": "<device id>" }`.
 
 ```bash
-# Needs policy:read, and user:read reaching alice
+# Needs policy:read and user:read reaching alice
 curl https://cicada.example.com/read/GetEffectiveAccess \
   --header "Content-Type: application/json" \
   --header "X-Api-Key: your_api_key" \
@@ -810,7 +810,7 @@ curl https://cicada.example.com/read/GetEffectiveAccess \
 #                        "all": false, "ids": ["env_..."], "names": ["billing"] }] },
 #        { "capability": "secret:read", ... }, ...] }
 
-# Needs policy:read, device:read reaching the device, and encryption_key:list on the key
+# Needs policy:read and device:read reaching the device, and encryption_key:list on the key
 curl https://cicada.example.com/read/ExplainAccess \
   --header "Content-Type: application/json" \
   --header "X-Api-Key: your_api_key" \
@@ -824,7 +824,7 @@ curl https://cicada.example.com/read/ExplainAccess \
 | Request              | Who                                                                                                                                                       | Does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Refusals and notes                                                                                                                                                                           |
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GetMyAccess`        | Any user or device                                                                                                                                        | Returns `admin` and `grants`, every capability the caller holds with where. A checkpoint capability held on every environment or every filesystem alone names that kind in `all_kinds`. A grant through a subtree entry lists its environment in `subtrees`, and `ids` lists every environment held now. A grant through a path entry lists the entry in `paths`, and `ids` lists no filesystem through it                                                                                                                                                                                                                                                                                                                                             | `403` for an onboarding or recovery key                                                                                                                                                      |
-| `GetEffectiveAccess` | `policy:read`, and `user:read` / `device:read` reaching the `principal`. The caller's own user needs no `user:read`. Only an admin inspects an admin user | Returns every capability the `principal` holds, with where and the grants it comes from. An admin reads `admin: true`, with no capability listed. A disabled principal shows what it holds once enabled. `subtrees` and `subtree_names` name the subtree entries, and `paths` and `path_names` the path entries, on each capability and each source                                                                                                                                                                                                                                                                                                                                                                                                    | `403` without them. `404` for an unknown user or device                                                                                                                                      |
+| `GetEffectiveAccess` | `policy:read` and `user:read` / `device:read` reaching the `principal`. The caller's own user needs neither. Only an admin inspects an admin user       | Returns every capability the `principal` holds, with where and the grants it comes from. An admin reads `admin: true`, with no capability listed. A disabled principal shows what it holds once enabled. `subtrees` and `subtree_names` name the subtree entries, and `paths` and `path_names` the path entries, on each capability and each source                                                                                                                                                                                                                                                                                                                                                                                                    | `403` without them. `404` for an unknown user or device                                                                                                                                      |
 | `ExplainAccess`      | As `GetEffectiveAccess`. The `target` must be in sight too, see below                                                                                     | Decides `capability` on `target` for the `principal`. Returns `allowed`, the `matched` and `elsewhere` grants, and the `denial`. A file capability accepts a filesystem, held whole, or a file or folder (`{ "type": "Node", "id": "node_…" }`), decided by its path: a path entry's holder is allowed on the nodes the entry covers, and on the filesystem gets `allowed: false` with the entry under `elsewhere`. A grant through a subtree entry names it in `subtrees` and `subtree_names`, and one through a path entry in `paths` and `path_names`. A filesystem target requires a grant of the filesystem whole, so a path entry inside it counts among `elsewhere`. An identity capability or a policy write also returns the `outside_groups` | `400` for a `target` that does not fit the capability's scope kind, a `target` on a global capability, or none on another. `403` without the reads. `404` for an unknown principal or target |
 
 The `target` names a resource of the capability's [scope](../access-control/index.md#scopes) kind, as its Get read accepts it.
@@ -838,12 +838,12 @@ The `target` names a resource of the capability's [scope](../access-control/inde
 | `User`          | Its id or username                   | `user:read` reaching it. Only an admin sees an admin user |
 | `Device`        | Its id                               | `device:read` reaching it                                 |
 | `OnboardingKey` | Its id                               | `onboarding_key:read` reaching it                         |
-| `Policy`        | Its id or name                       | `policy:read`, which the read requires anyway             |
+| `Policy`        | Its id or name                       | `policy:read` reaching it                                 |
 
 - A checkpoint capability accepts an `Environment` or a `Filesystem`.
 - An identity capability accepts a `User`, `Device`, or `OnboardingKey`.
-- A policy write accepts a `Policy`, as `{ "type": "Policy", "id": "<id or name>" }`. The policy writes are `policy:create`, `policy:update`, and `policy:delete`. The policy's groups count like a principal's.
-- A global capability accepts no `target`. That includes `policy:read`.
+- A policy capability accepts a `Policy`, as `{ "type": "Policy", "id": "<id or name>" }`. The policy's groups count like a principal's.
+- A global capability accepts no `target`.
 
 <details>
 <summary>Targets out of sight</summary>

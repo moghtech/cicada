@@ -126,22 +126,22 @@ The checkpoint capabilities apply to the checkpoint's container, the secret's en
 
 A policy grants the [encryption key](../encryption.md) capabilities over its `encryption_keys` scope. `encryption_key:create` is global. `encryption_key:wrap` alone is data plane, the KMS use of a key by users only.
 
-| Capability                    | Scope             | Description                                                                                                                                                                                             |
-| ----------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `encryption_key:list`         | `encryption_keys` | List encryption keys with their names and status.                                                                                                                                                       |
-| `encryption_key:read`         | `encryption_keys` | Read full encryption key records and their usage.                                                                                                                                                       |
-| `encryption_key:create`       | None              | Create encryption keys.                                                                                                                                                                                 |
-| `encryption_key:update`       | `encryption_keys` | Change a key's default flag, cipher, and relative Disk path.                                                                                                                                            |
-| `encryption_key:rename`       | `encryption_keys` | Rename encryption keys. Another Cicada Core may name a key in its `WrapKey` / `UnwrapKey` calls.                                                                                                        |
-| `encryption_key:initialize`   | `encryption_keys` | Load the key material.                                                                                                                                                                                  |
-| `encryption_key:uninitialize` | `encryption_keys` | Unload the key material.                                                                                                                                                                                |
-| `encryption_key:rotate`       | `encryption_keys` | Rotate everything under the key onto another key. The client must also hold `encryption_key:attach` on the target key.                                                                                  |
-| `encryption_key:attach`       | `encryption_keys` | Reference the key from an environment, a filesystem, a checkpoint, a provider credential, or a rotation.                                                                                                |
+| Capability                    | Scope             | Description                                                                                                                                                                                                   |
+| ----------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `encryption_key:list`         | `encryption_keys` | List encryption keys with their names and status.                                                                                                                                                             |
+| `encryption_key:read`         | `encryption_keys` | Read full encryption key records and their usage.                                                                                                                                                             |
+| `encryption_key:create`       | None              | Create encryption keys.                                                                                                                                                                                       |
+| `encryption_key:update`       | `encryption_keys` | Change a key's default flag, cipher, and relative Disk path.                                                                                                                                                  |
+| `encryption_key:rename`       | `encryption_keys` | Rename encryption keys. Another Cicada Core may name a key in its `WrapKey` / `UnwrapKey` calls.                                                                                                              |
+| `encryption_key:initialize`   | `encryption_keys` | Load the key material.                                                                                                                                                                                        |
+| `encryption_key:uninitialize` | `encryption_keys` | Unload the key material.                                                                                                                                                                                      |
+| `encryption_key:rotate`       | `encryption_keys` | Rotate everything under the key onto another key. The client must also hold `encryption_key:attach` on the target key.                                                                                        |
+| `encryption_key:attach`       | `encryption_keys` | Reference the key from an environment, a filesystem, a checkpoint, a provider credential, or a rotation.                                                                                                      |
 | `encryption_key:custody`      | `encryption_keys` | Take custody of the key, which covers moving it to another provider and changing the connection of the provider it lives on. See [Providers with keys on them](../encryption.md#providers-with-keys-on-them). |
-| `encryption_key:delete`       | `encryption_keys` | Archive encryption keys.                                                                                                                                                                                |
-| `encryption_key:restore`      | `encryption_keys` | Restore archived encryption keys.                                                                                                                                                                       |
-| `encryption_key:purge`        | `encryption_keys` | Permanently delete archived encryption keys.                                                                                                                                                            |
-| `encryption_key:wrap`         | `encryption_keys` | Use the key through `WrapKey` / `UnwrapKey`, while it holds the [`kms` flag](../encryption.md#cicada-as-a-kms). Granted to users only, see [The KMS use of keys](./index.md#the-kms-use-of-keys).       |
+| `encryption_key:delete`       | `encryption_keys` | Archive encryption keys.                                                                                                                                                                                      |
+| `encryption_key:restore`      | `encryption_keys` | Restore archived encryption keys.                                                                                                                                                                             |
+| `encryption_key:purge`        | `encryption_keys` | Permanently delete archived encryption keys.                                                                                                                                                                  |
+| `encryption_key:wrap`         | `encryption_keys` | Use the key through `WrapKey` / `UnwrapKey`, while it holds the [`kms` flag](../encryption.md#cicada-as-a-kms). Granted to users only, see [The KMS use of keys](./index.md#the-kms-use-of-keys).             |
 
 ### Providers
 
@@ -199,14 +199,14 @@ The user capabilities reach the [users](./index.md#users) without admin in the c
 
 ### Policies
 
-The policy writes reach the [policies](./index.md#policies) of the caller's `managed_groups`, see [Policy scope](./index.md#policy-scope). `policy:read` is global.
+The policy capabilities reach the [policies](./index.md#policies) of the caller's `managed_groups`, see [Policy scope](./index.md#policy-scope). A lead reads and writes the policies of its own groups alone.
 
-| Capability      | Scope            | Description                                                                                                                                        |
-| --------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `policy:read`   | None             | List and read policies and the groups they name, and [inspect the access](./index.md#inspecting-access) of the users and devices the caller reads. |
-| `policy:create` | `managed_groups` | Create policies for the managed groups, granting no more than the caller holds. See [Policy scope](./index.md#policy-scope).                       |
-| `policy:update` | `managed_groups` | Update the policies of the managed groups, granting no more than the caller holds.                                                                 |
-| `policy:delete` | `managed_groups` | Delete the policies of the managed groups.                                                                                                         |
+| Capability      | Scope            | Description                                                                                                                                  |
+| --------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `policy:read` | `managed_groups` | List and read the policies of the managed groups and the groups they name, and [inspect the access](./index.md#inspecting-access) of the users and devices the caller reads. |
+| `policy:create` | `managed_groups` | Create policies for the managed groups, granting no more than the caller holds. See [Policy scope](./index.md#policy-scope).                 |
+| `policy:update` | `managed_groups` | Update the policies of the managed groups, granting no more than the caller holds.                                                           |
+| `policy:delete` | `managed_groups` | Delete the policies of the managed groups.                                                                                                   |
 
 ### Roles {#role-capabilities}
 

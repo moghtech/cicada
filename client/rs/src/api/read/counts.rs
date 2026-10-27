@@ -86,7 +86,7 @@ pub struct AccessCounts {
   pub connected_devices: u32,
   /// Onboarding keys, expired ones included.
   pub onboarding_keys: u32,
-  /// All policies.
+  /// Policies, within the groups `policy:read` reaches.
   pub policies: u32,
   /// Policies with `enabled` set.
   pub enabled_policies: u32,

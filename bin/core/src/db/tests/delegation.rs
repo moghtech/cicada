@@ -1953,8 +1953,8 @@ pub(super) async fn delegation_suite() {
     team_policy("dlg-everyone-policy", &["*"])
       .resolve(&largs())
       .await,
-    "a policy for every user",
-    "every user",
+    "a policy for everyone",
+    "everyone",
   );
   forbidden_for(
     team_policy("dlg-nobody-policy", &[])

@@ -416,8 +416,9 @@ pub enum Capability {
   UserDelete,
 
   // ==== POLICY ====
-  /// List and read policies and the groups they name, and inspect the
-  /// access of the users and devices the caller reads.
+  /// List and read the policies of the managed groups and the groups
+  /// they name, and inspect the access of the users and devices the
+  /// caller reads.
   #[serde(rename = "policy:read")]
   #[strum(serialize = "policy:read")]
   PolicyRead,
@@ -510,9 +511,9 @@ pub enum ScopeKind {
   EncryptionKey,
   /// `providers`.
   Provider,
-  /// `managed_groups`: the principals
-  /// (users, devices, onboarding keys) whose groups all fall
-  /// within them.
+  /// `managed_groups`: the principals (users, devices, onboarding
+  /// keys) whose groups all fall within them, and the policies
+  /// whose groups do.
   ManagedGroup,
   /// No scope: the capability applies to the whole Core.
   Global,
@@ -651,14 +652,12 @@ impl Capability {
       | OnboardingKeyCreate | OnboardingKeyUpdate
       | OnboardingKeyDelete | UserList | UserRead | UserCreate
       | UserUpdate | UserSession | UserCredential | UserDelete
-      // A policy write reaches the policies whose groups all fall
-      // within the managed groups, like a principal.
-      | PolicyCreate | PolicyUpdate | PolicyDelete => {
+      // A policy capability reaches the policies whose groups all
+      // fall within the managed groups, like a principal.
+      | PolicyRead | PolicyCreate | PolicyUpdate | PolicyDelete => {
         ScopeKind::ManagedGroup
       }
-      // Every policy shows to a reader.
-      PolicyRead | RoleRead | RoleCreate | RoleUpdate | RoleDelete
-      | LogRead
+      RoleRead | RoleCreate | RoleUpdate | RoleDelete | LogRead
       | SearchRead | CountRead | HealthRead | ArchiveList
       // Creating takes no target: a new resource is in no scope.
       | EnvironmentCreate | FilesystemCreate | EncryptionKeyCreate
@@ -799,12 +798,9 @@ mod tests {
       );
       assert!(!capability.description().contains('\n'));
       // One scope kind per area, but for the creates of the
-      // entities a scope names (a new one is in no scope yet), and
-      // `policy:read`, which shows every policy while the writes
-      // reach the managed groups' policies.
-      if (verb == "create"
-        && capability.scope_kind() == ScopeKind::Global)
-        || capability == Capability::PolicyRead
+      // entities a scope names (a new one is in no scope yet).
+      if verb == "create"
+        && capability.scope_kind() == ScopeKind::Global
       {
         continue;
       }

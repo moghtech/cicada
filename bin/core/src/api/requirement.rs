@@ -453,8 +453,8 @@ impl ReadRequest {
       ListArchive(_) => needs(ArchiveList),
 
       // ==== GROUP ====
-      // Without it, a client holding an identity capability or a
-      // policy write lists the groups it manages.
+      // Or any other capability scoped by managed groups: the
+      // client lists the groups it manages.
       ListGroups(_) => needs(PolicyRead),
 
       // ==== USER ====

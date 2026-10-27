@@ -1291,7 +1291,7 @@ pub(super) async fn sorting_suite() {
     true,
     |sort, page| {
       Box::pin(async move {
-        query::policy::list_all_policies(&[], &[], page, sort)
+        query::policy::list_all_policies(&[], &[], page, sort, None)
           .await
           .unwrap()
           .into_iter()

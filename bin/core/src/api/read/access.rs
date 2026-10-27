@@ -61,7 +61,6 @@ impl Resolve<ReadArgs> for GetEffectiveAccess {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
-    access.require(Capability::PolicyRead)?;
     let principal =
       principal(&access, client, &self.principal).await?;
     let implied_access = principal.implied_access();
@@ -119,7 +118,6 @@ impl Resolve<ReadArgs> for ExplainAccess {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
-    access.require(Capability::PolicyRead)?;
     let principal =
       principal(&access, client, &self.principal).await?;
     let target =
@@ -203,10 +201,12 @@ impl Principal {
   }
 }
 
-/// The principal, FORBIDDEN unless the caller reads it:
-/// `user:read` / `device:read` reaching its groups (the caller's own
-/// user aside, see [visible_user]). An admin user is an admin's to
-/// inspect, like `GetUser`.
+/// The principal, FORBIDDEN unless the caller inspects it:
+/// `policy:read` and `user:read` / `device:read` reaching its
+/// groups, the capabilities required before the lookup (a caller
+/// without them cannot tell which principals exist). The caller's
+/// own user needs neither, like `GetMyAccess` (see [visible_user]).
+/// An admin user is an admin's to inspect, like `GetUser`.
 async fn principal(
   access: &Access,
   client: &Client,
@@ -214,7 +214,15 @@ async fn principal(
 ) -> mogh_error::Result<Principal> {
   match principal {
     AccessPrincipal::User(reference) => {
+      let own = is_caller(client, reference);
+      if !own {
+        access.require(Capability::PolicyRead)?;
+      }
       let user = visible_user(access, client, reference).await?;
+      if !own && !access.reaches(Capability::PolicyRead, &user.groups)
+      {
+        return Err(outside());
+      }
       Ok(Principal {
         id: user.id.0,
         name: user.username,
@@ -225,9 +233,12 @@ async fn principal(
       })
     }
     AccessPrincipal::Device(id) => {
+      access.require(Capability::PolicyRead)?;
       access.require(Capability::DeviceRead)?;
       let device = query::device::get_device(id).await?;
-      if !access.reaches(Capability::DeviceRead, &device.groups) {
+      if !access.reaches(Capability::DeviceRead, &device.groups)
+        || !access.reaches(Capability::PolicyRead, &device.groups)
+      {
         return Err(outside());
       }
       Ok(Principal {
@@ -253,9 +264,8 @@ async fn visible_user(
   client: &Client,
   reference: &str,
 ) -> mogh_error::Result<UserEntity> {
-  if let Ok(caller) = client.as_user()
-    && (caller.id.0 == reference || caller.username == reference)
-  {
+  if is_caller(client, reference) {
+    let caller = client.as_user()?;
     return query::user::find_user_entity(caller.id.0.clone()).await;
   }
   access.require(Capability::UserRead)?;
@@ -265,6 +275,14 @@ async fn visible_user(
     return Err(outside());
   }
   Ok(user)
+}
+
+/// Whether `reference` (an id or username) names the caller's own
+/// user.
+fn is_caller(client: &Client, reference: &str) -> bool {
+  client.as_user().is_ok_and(|caller| {
+    caller.id.0 == reference || caller.username == reference
+  })
 }
 
 /// Whether the caller reads a user of `groups`: an admin is an
@@ -341,7 +359,7 @@ async fn target(
 ) -> mogh_error::Result<Target> {
   use AccessTarget as T;
   let kind = capability.scope_kind();
-  let policy_write = capability.area() == "policy";
+  let policy_area = capability.area() == "policy";
   let Some(target) = target else {
     if kind == ScopeKind::Global {
       return Ok(Target::Global);
@@ -426,28 +444,30 @@ async fn target(
       let provider = query::provider::get_provider(&id.0).await?;
       Ok(Target::Resource(provider.id.0))
     }
-    // A policy write reaches a policy like a principal: by its
-    // groups. Every policy shows to `policy:read`, which the
-    // explanation takes already.
+    // A policy capability reaches a policy like a principal: by
+    // its groups. In sight with `policy:read` reaching it, checked
+    // after the lookup like a user's read.
     (ScopeKind::ManagedGroup, T::Policy(reference))
-      if policy_write =>
+      if policy_area =>
     {
+      access.require(Capability::PolicyRead)?;
       let policy = query::policy::get_policy(reference).await?;
+      if !access.reaches(Capability::PolicyRead, &policy.groups) {
+        return Err(outside());
+      }
       Ok(Target::Principal {
         groups: policy.groups,
         admin: false,
       })
     }
-    (ScopeKind::ManagedGroup, T::User(reference))
-      if !policy_write =>
-    {
+    (ScopeKind::ManagedGroup, T::User(reference)) if !policy_area => {
       let user = visible_user(access, client, &reference).await?;
       Ok(Target::Principal {
         groups: user.groups,
         admin: user.admin,
       })
     }
-    (ScopeKind::ManagedGroup, T::Device(id)) if !policy_write => {
+    (ScopeKind::ManagedGroup, T::Device(id)) if !policy_area => {
       access.require(Capability::DeviceRead)?;
       let device = query::device::get_device(&id).await?;
       if !access.reaches(Capability::DeviceRead, &device.groups) {
@@ -459,7 +479,7 @@ async fn target(
       })
     }
     (ScopeKind::ManagedGroup, T::OnboardingKey(id))
-      if !policy_write =>
+      if !policy_area =>
     {
       access.require(Capability::OnboardingKeyRead)?;
       let key =

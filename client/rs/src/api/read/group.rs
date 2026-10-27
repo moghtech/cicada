@@ -16,18 +16,17 @@ use crate::{
   request_body(content = ListGroups),
   responses(
     (status = 200, description = "List of groups", body = [GroupEntity]),
-    (status = 403, description = "Needs policy:read, an identity capability or a policy write", body = mogh_error::Serror),
+    (status = 403, description = "Needs a capability scoped by managed groups", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_groups() {}
 
 /// List groups. Response: [ListGroupsResponse].
-/// Needs `policy:read`, which lists every group. A client holding
-/// identity capabilities (`device:*`, `onboarding_key:*`, `user:*`
-/// but `user:list`) or policy writes (`policy:create`, `update`,
-/// `delete`) without it lists the groups it manages, which its
-/// group pickers offer.
+/// Needs a capability scoped by managed groups (`policy:*`,
+/// `device:*`, `onboarding_key:*`, `user:*` but `user:list`), and
+/// lists the groups those capabilities manage, which its group
+/// pickers offer: every group to one held on `["*"]`.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

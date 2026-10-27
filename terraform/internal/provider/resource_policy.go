@@ -84,9 +84,9 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"over typed scopes: the secret and environment " +
 			"capabilities apply to its `environments`, the file and filesystem capabilities to its " +
 			"`filesystems`, the encryption key capabilities to its `encryption_keys`, the provider " +
-			"capabilities to its `providers`, and the device, onboarding key and user capabilities and the " +
-			"policy writes (`policy:create` / `policy:update` / `policy:delete`) within its `managed_groups`; " +
-			"the global ones (creating environments, filesystems, keys and providers, `policy:read`, " +
+			"capabilities to its `providers`, and the device, onboarding key, user and policy capabilities " +
+			"within its `managed_groups`; " +
+			"the global ones (creating environments, filesystems, keys and providers, " +
 			"`role:*`, `log:read`, ...) need no scope. A scope holds ids, or `[\"*\"]` alone for " +
 			"everything of its kind, current and future. `environments` also takes subtree entries " +
 			"(`\"<id>/*\"`): every environment below that one, current and future. Core refuses (403) a " +
@@ -159,8 +159,8 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"time): `secret:*` / `environment:*` / `mapping:*` the `environments`, `file:*` / " +
 					"`filesystem:*` the `filesystems`, `checkpoint:*` either, `encryption_key:*` the " +
 					"`encryption_keys`, `provider:*` the `providers`, `device:*` / `onboarding_key:*` / " +
-					"`user:*` and `policy:create` / `policy:update` / `policy:delete` the `managed_groups`. The " +
-					"global ones (the creates of environments, filesystems, keys and providers, `policy:read`, " +
+					"`user:*` / `policy:*` the `managed_groups`. The " +
+					"global ones (the creates of environments, filesystems, keys and providers, " +
 					"`role:*`, `log:read`, ...) need none.",
 				ElementType: types.StringType,
 				Optional:    true,
@@ -244,7 +244,7 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"onboarding key or user whose groups all fall within these, never an admin; one of no " +
 					"group takes `[\"*\"]`. A policy write reaches the policies whose `groups` all fall within " +
 					"these; a policy for everyone (`groups = [\"*\"]`), or of no group, takes `[\"*\"]`. " +
-					"`policy:read` and the role capabilities stay global. Group names, or `[\"*\"]` alone for " +
+					"The role capabilities stay global. Group names, or `[\"*\"]` alone for " +
 					"every group.",
 				ElementType: types.StringType,
 				Optional:    true,

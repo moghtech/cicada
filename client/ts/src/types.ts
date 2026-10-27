@@ -710,8 +710,9 @@ export enum Capability {
 	/** Delete users. */
 	UserDelete = "user:delete",
 	/**
-	 * List and read policies and the groups they name, and inspect the
-	 * access of the users and devices the caller reads.
+	 * List and read the policies of the managed groups and the groups
+	 * they name, and inspect the access of the users and devices the
+	 * caller reads.
 	 */
 	PolicyRead = "policy:read",
 	/**
@@ -1184,7 +1185,7 @@ export type PolicyId = string;
  * capabilities to `environments` / `filesystems` /
  * `encryption_keys` / `providers`, the device, onboarding key and
  * user capabilities to the principals whose groups all fall within
- * `managed_groups`, and the policy writes to the policies whose
+ * `managed_groups`, and the policy capabilities to the policies whose
  * groups do. A scope holding `"*"` alone ([SCOPE_ALL])
  * covers everything of its kind, current and future; `groups =
  * ["*"]` applies the policy to everyone, users and devices alike.
@@ -1282,7 +1283,7 @@ export interface PolicyRecord {
 	provider_names: string[];
 	/**
 	 * The groups the device, onboarding key and user capabilities
-	 * and the policy writes apply within, or `["*"]` for every group:
+	 * and the policy capabilities apply within, or `["*"]` for every group:
 	 * such a capability reaches a principal, or a policy, whose
 	 * groups all fall within these. A principal or policy of no
 	 * group, and a policy for everyone, take `["*"]`. Admins are
@@ -2737,9 +2738,9 @@ export enum ScopeKind {
 	/** `providers`. */
 	Provider = "provider",
 	/**
-	 * `managed_groups`: the principals
-	 * (users, devices, onboarding keys) whose groups all fall
-	 * within them.
+	 * `managed_groups`: the principals (users, devices, onboarding
+	 * keys) whose groups all fall within them, and the policies
+	 * whose groups do.
 	 */
 	ManagedGroup = "managed_group",
 	/** No scope: the capability applies to the whole Core. */
@@ -3451,7 +3452,7 @@ export interface AccessCounts {
 	connected_devices: number;
 	/** Onboarding keys, expired ones included. */
 	onboarding_keys: number;
-	/** All policies. */
+	/** Policies, within the groups `policy:read` reaches. */
 	policies: number;
 	/** Policies with `enabled` set. */
 	enabled_policies: number;
@@ -5451,15 +5452,16 @@ export type AccessTarget =
  * giving it elsewhere. An identity capability reaches a principal
  * whose groups all fall within the managed groups of its grants
  * (never an admin, and one of no group from every group alone),
- * and a policy write a policy the same way (one for everyone, or
- * of no group, from every group alone): the groups no grant covers
- * are named.
+ * and a policy capability a policy the same way (one for everyone,
+ * or of no group, from every group alone): the groups no grant
+ * covers are named.
  * 
  * Needs what [GetEffectiveAccess] needs, and the target in sight:
  * the list capability of an environment, filesystem, encryption key
  * or provider, `file:list` on a node (or the node on the way down
  * to a path the caller holds), the read of a user, device or
- * onboarding key (an admin user an admin's). A file capability
+ * onboarding key (an admin user an admin's), `policy:read`
+ * reaching a policy. A file capability
  * takes a filesystem (held whole) or a node (by its path: the
  * filesystem whole, the node's own path entry, or a folder entry
  * above it). A target that does not fit the capability's scope
@@ -5946,9 +5948,9 @@ export interface GetDevicePublicKeyInfoResponse {
  * listed. A disabled principal is listed with what its grants give
  * once it is enabled.
  * 
- * Needs `policy:read`, and `user:read` / `device:read` reaching the
- * principal (the caller's own user needs no `user:read`). An admin
- * user is an admin's to inspect.
+ * Needs `policy:read` and `user:read` / `device:read` reaching the
+ * principal (the caller's own user needs neither). An admin user is
+ * an admin's to inspect.
  * Response: [GetEffectiveAccessResponse].
  */
 export interface GetEffectiveAccess {
@@ -6338,7 +6340,9 @@ export interface GetOnboardingKey {
 }
 
 /**
- * Get a specific policy by id or name. Needs `policy:read`.
+ * Get a specific policy by id or name. Needs `policy:read`
+ * reaching it: its groups all fall within the caller's managed
+ * groups (see [ListPolicies]).
  * Response: [GetPolicyResponse].
  */
 export interface GetPolicy {
@@ -7034,11 +7038,10 @@ export interface ListFilesystems {
 
 /**
  * List groups. Response: [ListGroupsResponse].
- * Needs `policy:read`, which lists every group. A client holding
- * identity capabilities (`device:*`, `onboarding_key:*`, `user:*`
- * but `user:list`) or policy writes (`policy:create`, `update`,
- * `delete`) without it lists the groups it manages, which its
- * group pickers offer.
+ * Needs a capability scoped by managed groups (`policy:*`,
+ * `device:*`, `onboarding_key:*`, `user:*` but `user:list`), and
+ * lists the groups those capabilities manage, which its group
+ * pickers offer: every group to one held on `["*"]`.
  */
 export interface ListGroups {
 	/**
@@ -7335,7 +7338,10 @@ export enum PolicySortBy {
 }
 
 /**
- * List policies. Needs `policy:read`.
+ * List policies. Needs `policy:read`, and lists the policies it
+ * reaches: those whose groups all fall within the caller's managed
+ * groups, like a principal's (a policy for everyone, or of no
+ * group, from every group alone).
  * Response: [ListPoliciesResponse].
  */
 export interface ListPolicies {
@@ -8212,8 +8218,8 @@ export interface SearchResponse {
 	 */
 	nodes: NodeListItem[];
 	/**
-	 * Policies whose name matches. Needs `policy:read`, empty
-	 * without it.
+	 * Policies whose name matches, within the groups the client's
+	 * `policy:read` reaches (empty without it).
 	 */
 	policies: PolicyRecord[];
 	/**

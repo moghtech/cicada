@@ -39,7 +39,7 @@ impl Resolve<ReadArgs> for Search {
         encryption_keys: access
           .granted(Capability::EncryptionKeyList),
         providers: access.granted(Capability::ProviderList),
-        policies: access.holds(Capability::PolicyRead),
+        policies: access.principals_reached(Capability::PolicyRead),
         devices: access.principals("device"),
         onboarding_keys: access.principals("onboarding_key"),
         users: access.principals_reached(Capability::UserRead),
