@@ -222,16 +222,15 @@ resource "cicada_policy" "app_team" {
 
 Here `app` stands for the id of `app`:
 
-| `environments`   | Covers                                |
-| ---------------- | ------------------------------------- |
-| `[app]`          | `app` alone                           |
-| `["app/*"]`      | Everything below `app`|
-| `[app, "app/*"]` | `app` and everything below it         |
-| `["*"]`          | Every environment                     |
+| `environments`   | Covers                        |
+| ---------------- | ----------------------------- |
+| `[app]`          | `app` alone                   |
+| `["app/*"]`      | Everything below `app`        |
+| `[app, "app/*"]` | `app` and everything below it |
 
 #### Filesystem path entries
 
-A path entry is a filesystem id followed by a `/<path>` inside the filesystem. The policy then grants that folder or a file alone. With `/*` appended it covers everything below the folder at the path, at any depth. Like [subtree entries](#environment-subtree-entries), the folder entry does not cover the folder itself. List both to cover the folder and its contents.
+A path entry is a filesystem id followed by a `/<path>` inside the filesystem. The policy then grants that folder or a file alone. With `/*` appended it covers everything below the folder at the path, at any depth. Like [subtree entries](#environment-subtree-entries), a `folder/*` entry does not cover the folder itself.
 
 ```hcl
 # certs/ holds the certificates, synced from a local folder.
@@ -248,90 +247,35 @@ resource "cicada_policy" "cert_readers" {
   name         = "cert-readers"
   groups       = ["cert-readers"]
   capabilities = ["file:read"]
-  # certs and everything below it, current and future
+  # everything below certs, not the folder itself
   filesystems = ["${cicada_filesystem.tls.id}/certs/*"]
 }
 ```
 
 Here `tls` stands for the id of the filesystem `tls`:
 
-| `filesystems`                  | Covers                                                                                                                                         |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `[tls]`                        | The whole filesystem                                                                                                                           |
-| `["tls/certs/*"]`              | Everything below the folder `certs`, now and later                                                                                             |
-| `["tls/certs"]`                | The folder `certs` itself. Its modes and settings, not its contents. Its name changes everything below it, so a rename requires a folder entry |
-| `["tls/certs", "tls/certs/*"]` | The folder and everything below it                                                                                                             |
-| `["tls/certs/ca.pem"]`         | That file                                                                                                                                      |
-| `["*"]`                        | Every filesystem                                                                                                                               |
-
-- **Every file capability.** The entry applies to the `file:` capabilities, and to the checkpoint capabilities on the files it covers. The `filesystem:` capabilities stay per whole filesystem.
-- **The way down.** `filesystem:list` on the entry lists the filesystem, and `file:list` on it shows the folders on the way down to the entry. `ListNodes` on an ancestor shows the folder leading to the entry and nothing else there. A folder nothing is held at or below is refused with `403`. `GetFilesystemFiles` returns the covered files alone. Search, the counts, and the archive listings show the covered nodes.
-- **Held by path.** The filesystem is held by id and the path by its text. The path need not exist when the policy is written. A folder a later sync creates at the path is covered at once. A folder renamed or moved away leaves the entry, and a folder placed at the path takes it. A filesystem rename changes nothing.
-- **Archives.** A folder entry covers the archived nodes below it. A restore shows one to the entry's holders again. It requires `file:restore` on the node by the path it comes back to.
-- **Renames, moves, and copies.** A node landing at a covered path is handed to the entry's holders. Every rename, move, and copy therefore requires `file:read` on what it changes and `file:create` covering where it lands, see [Renames and moves](#renames-and-moves). Taking a path someone holds hands them only what the taker puts there.
-- **Grammar.** `"*"` still stands alone. `"<id>/*"` is refused, write the id. A trailing slash, an empty, `.`, `..`, or `*` component, a path on another scope, and an unknown filesystem id are refused with `400`. `*` is only the trailing "everything below" and never a wildcard elsewhere, so `tls/a*/b` names the folder `a*`. No file or folder may be named `*`.
-- **Implied access stays by filesystem.** A group named `tls` reads the whole filesystem `tls`.
-- **Devices.** A device holding a folder mounts the whole filesystem and sees the way down and the folder's contents, nothing else. It can also mount the folder directly with `remote=`, see [Single writer, many readers](#single-writer-many-readers). Events stay per filesystem.
-- **Delegation.** Granting a path entry requires holding the capability on the filesystem, on the same entry, or on a folder entry above it, see [Subset](#subset).
+| `filesystems`                  | Covers                                          |
+| ------------------------------ | ----------------------------------------------- |
+| `[tls]`                        | The whole filesystem                            |
+| `["tls/certs/*"]`              | Everything below the folder `certs`             |
+| `["tls/certs"]`                | The folder `certs` itself, but not its contents |
+| `["tls/certs", "tls/certs/*"]` | The folder and everything below it              |
+| `["tls/certs/ca.pem"]`         | A single file                                   |
 
 #### Identity scope
 
-The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), and [`user:`](./roles-and-capabilities.md#users) capabilities reach a principal only inside the caller's `managed_groups`.
+The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities are scoped by `managed_groups`. A user, device, onboarding key, or policy is in scope when all of its groups fall within the managed groups. The wildcard `managed_groups = ["*"]` can also be used to reach them all, even ones with no groups. Admin users are never in scope however, since acting on another admin is an [admin-only power](#admin-only-capabilities).
 
-- A principal is inside when all of its groups fall within the managed groups. This must hold before and after the change.
-- A principal without groups is inside only `managed_groups = ["*"]`. Managing some groups never reaches the principals outside every group.
-- Admin users are never reached. Acting on an admin is an [admin-only power](#admin-only-capabilities).
-- Creating a user, device, or onboarding key needs its groups within the managed groups. Creating one without groups needs `["*"]`.
-- `user:list` only shows names and avatars. Reading a user's record requires `user:read` on it. `device:list` and `onboarding_key:list` show the records without their keys.
-- No user, device, or onboarding key is given the group `*`, which gets `400`. On a policy, `*` stands for everyone.
-
-| Caller's `managed_groups` | Target's groups               | Reached |
-| ------------------------- | ----------------------------- | ------- |
-| `["prod-servers"]`        | `["prod-servers"]`            | Yes     |
-| `["prod-servers"]`        | `[]`                          | No      |
-| `["prod-servers"]`        | `["prod-servers", "billing"]` | No      |
-| `["*"]`                   | Any, unless the user is admin | Yes     |
-
-#### Policy scope
-
-The `policy:` capabilities apply to the `managed_groups` scope, like the identity capabilities. A group has two sides, its members and its policies, and `managed_groups` reaches both. A policy capability reaches a policy whose `groups` all fall within the caller's managed groups. A team lead managing `payments` reads and writes the policies for `payments` alone. See [Team leads](#team-leads).
-
-- An update checks the policy's groups before and after the change.
-- A policy for everyone (`groups = ["*"]`) or without groups is reached only by `managed_groups = ["*"]`.
-- The [subset rule](#subset) applies on top. The writer grants nothing it lacks.
-- A write on a policy out of reach is refused with `403`. A lead cannot edit, disable, or delete another team's policy.
-- `BatchDeletePolicies` skips the policies out of reach. It answers `403` when the caller holds `policy:delete` nowhere.
-- `policy:read` reaches policies the same way. A lead lists and reads the policies of its managed groups alone. Reading another team's policy is refused with `403`.
-- The role capabilities are global too. A role is shared by every policy granting it, so editing one is a job for those managing access across every team.
-- A role edit also needs `policy:update` reaching every policy granting the role. A lead edits a role only while every policy granting it is the lead's team's.
-
-| Caller's `managed_groups` | Policy's `groups`         | Reached |
-| ------------------------- | ------------------------- | ------- |
-| `["payments"]`            | `["payments"]`            | Yes     |
-| `["payments"]`            | `["payments", "billing"]` | No      |
-| `["payments"]`            | `["*"]`, or none          | No      |
-| `["*"]`                   | Any                       | Yes     |
-
-A policy granting a policy capability needs a `managed_groups` scope for it.
-
-- A policy listing one in `capabilities` without a `managed_groups` scope is refused with `400`, like any capability without its scope.
-- The `manager` role holds all four. Its policy needs `managed_groups = ["*"]` to reach every policy. Without a `managed_groups` scope, the role's policy capabilities reach nothing.
+| `managed_groups`   | Target's groups                          | In scope |
+| ------------------ | ---------------------------------------- | -------- |
+| `["prod-servers"]` | `["prod-servers"]`                       | Yes      |
+| `["prod-servers"]` | `[]`                                     | No       |
+| `["prod-servers"]` | `["prod-servers", "billing"]`            | No       |
+| `["*"]`            | All targets, unless the user is an admin | Yes      |
 
 ### Delegation
 
-Policies let a client manage part of Cicada for others. Core keeps that delegation safe with the rules below. It checks them on the request, and again on the locked rows as it writes. A refusal is a `403` naming what is missing.
-
-#### Subset
-
-A policy or role write never grants more than the caller holds.
-
-- Creating a policy checks the whole policy.
-- Updating a policy checks what the update adds.
-- Adding groups to a policy, or enabling it, checks the whole policy. The new members receive all of it.
-- Assigning groups to a user, device, or onboarding key checks what the added groups grant, implied access included. Grants on archived resources count too, since a restore brings them back.
-- Handing over a principal's credential checks what all of its groups grant, not only the added ones. The new holder acts with everything the groups grant. These requests are new `public_keys` on a device (`UpdateDevice`), a recovery key (`CreateRecoveryKey`), and a new `public_key` or rule binding of an onboarding key (`UpdateOnboardingKey`).
-- Updating or resetting a role checks what the change adds to each policy granting the role, on that policy's scopes. It also needs `policy:update` reaching each of those policies, see [Policy scope](#policy-scope).
-- Creating a role checks nothing, since no policy grants a new role yet.
+[`user:`](./roles-and-capabilities.md#users) and [`policy:`](./roles-and-capabilities.md#users) capabilities let a team lead manage a subset of Cicada for other users. Core keeps that delegation safe by not allowing the team lead to grant more access than they themselves have. For instance, a client trying to assign groups to a user will check what those groups grant, and deny the assignment if the client does not hold those grants themselves.
 
 A [subtree entry](#environment-subtree-entries) counts as a grant of its own.
 
@@ -526,15 +470,6 @@ resource "cicada_onboarding_key" "app" {
   cidr_whitelist = ["192.0.2.0/24"] # where a Periphery may onboard from; onboarded devices inherit it
 }
 ```
-
-<details>
-<summary>Refusal codes and the password exception</summary>
-
-- A request from outside the list is refused with `403 Forbidden`, distinct from the `401` of bad credentials.
-- Invalid entries are refused with `400` on write. Entries are trimmed and blanks dropped rather than rejected, so a trailing comma or an empty line is not an error.
-- The password step of a login is the exception. A correct password from outside the user's list is answered like a wrong one (`401 Invalid login credentials`, with the reason in Core's log). The answer never confirms the password to whoever tries it from elsewhere.
-
-</details>
 
 :::info
 The whitelist is only as trustworthy as the client IP Core sees. Behind a reverse proxy, configure [`trusted_proxies`](../setup/advanced.mdx#client-ip-and-trusted-proxies).
