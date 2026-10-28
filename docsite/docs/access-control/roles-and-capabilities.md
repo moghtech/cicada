@@ -200,12 +200,12 @@ The user capabilities reach the [users](./index.md#users) without admin in the c
 
 ### Policies
 
-The policy capabilities reach the [policies](./index.md#policies) of the caller's `managed_groups`, see [Policy scope](./index.md#policy-scope). A lead reads and writes the policies of its own groups alone.
+The policy capabilities reach the [policies](./index.md#policies) of the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope). A lead reads and writes the policies of its own groups alone.
 
 | Capability      | Scope            | Description                                                                                                                                  |
 | --------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
 | `policy:read` | `managed_groups` | List and read the policies of the managed groups and the groups they name, and [inspect the access](./index.md#inspecting-access) of the users and devices the caller reads. |
-| `policy:create` | `managed_groups` | Create policies for the managed groups, granting no more than the caller holds. See [Policy scope](./index.md#policy-scope).                 |
+| `policy:create` | `managed_groups` | Create policies for the managed groups, granting no more than the caller holds. See [Identity scope](./index.md#identity-scope).                 |
 | `policy:update` | `managed_groups` | Update the policies of the managed groups, granting no more than the caller holds.                                                           |
 | `policy:delete` | `managed_groups` | Delete the policies of the managed groups.                                                                                                   |
 
@@ -217,7 +217,7 @@ The role capabilities are global. They manage the [custom roles](./index.md#cust
 | ------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `role:read`   | None  | List and read roles and the capabilities they hold. Required for `ListRoles` and `GetRole`.                                                                                                                                        |
 | `role:create` | None  | Create custom roles.                                                                                                                                                                                                               |
-| `role:update` | None  | Edit roles and reset built-in roles. The client must also hold `policy:update` reaching every policy granting the role, and what the change adds to them. See [Policy scope](./index.md#policy-scope). |
+| `role:update` | None  | Edit roles and reset built-in roles. The client must also hold `policy:update` reaching every policy granting the role, and what the change adds to them. See [Identity scope](./index.md#identity-scope). |
 | `role:delete` | None  | Delete custom roles.                                                                                                                                                                                                               |
 
 ### Audit log

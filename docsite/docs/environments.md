@@ -147,7 +147,7 @@ Secrets support [checkpoints](./checkpoints.md) for version history, and deletin
 
 Creating and configuring environments requires the [`environment:` capabilities](./access-control/roles-and-capabilities.md#environments), and their secret mappings the `mapping:` ones. Nesting an environment under another requires `environment:attach` on the parent, see [Attach](./access-control/index.md#attach). Renaming or moving an environment changes its path and the paths below it, so also requires `environment:rename` or `environment:move` on each environment whose path changes, see [Renames and moves](./access-control/index.md#renames-and-moves). A move also requires `secret:read` on each side of the move.
 
-A grant on an environment covers that environment alone. Its merged reads return the values it inherits from its parents, but the parent environments themselves stay out of reach. A direct read of a parent's secret is refused. Policies can use [subtree entries](./access-control/index.md#environment-subtree-entries) to apply all grants, writes included, to child of the named environment. See [Grants and the environment tree](./access-control/index.md#grants-and-the-environment-tree).
+A grant on an environment covers that environment alone. Its merged reads return the values it inherits from its parents, but the parent environments themselves stay out of reach. A direct read of a parent's secret is refused. Policies can use [subtree entries](./access-control/index.md#environment-subtree-entries) to apply all grants, writes included, to child of the named environment. See [Environment subtree entries](./access-control/index.md#environment-subtree-entries).
 
 ## External Secret Providers
 

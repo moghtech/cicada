@@ -103,7 +103,7 @@ resource "cicada_policy" "terraform" {
 ```
 
 - Full provider and key records require `provider:read` / `encryption_key:read`. Without them, reads redact connection config, which shows up as spurious diffs.
-- `managed_groups = ["*"]` lets the user write every policy, and manage every user without admin, device, and onboarding key. A narrower list narrows both. See [Policy scope](../access-control/index.md#policy-scope).
+- `managed_groups = ["*"]` lets the user write every policy, and manage every user without admin, device, and onboarding key. A narrower list narrows both. See [Identity scope](../access-control/index.md#identity-scope).
 - The [delegation rules](../access-control/index.md#delegation) apply to Terraform like any client. Its user cannot grant more than it holds, nor reach admin users.
 - A [workload user](../setup/authentication.mdx#workload-users) is never an admin. Terraform running on a trusted issuer token manages no admin-only resource.
 
@@ -249,7 +249,7 @@ resource "cicada_filesystem_folder" "certs" {
 - `filesystems` also accepts [path entries](../access-control/index.md#filesystem-path-entries), a filesystem id followed by `/` and a path inside it. `"<id>/<path>"` covers the node at the path, and `"<id>/<path>/*"` everything below the folder at the path, current and future, but not the folder itself. The provider checks the entries at plan time. `"<id>/*"` is refused, write the id. So are a trailing slash, an empty, `.`, `..`, or `*` component, and a path entry in another scope.
 - Each capability applies to the scope of its kind. A capability in `capabilities` without a scope of its kind is refused, unless it is global. One from a role reaches nothing then.
 - `encryption_keys` scopes the [`encryption_key:`](../access-control/roles-and-capabilities.md#encryption-keys) capabilities. `encryption_key:wrap` gives users the WrapKey / UnwrapKey api of keys holding the [kms flag](../encryption.md#cicada-as-a-kms). This Core then acts as a KMS for other Cores. A device never holds `encryption_key:wrap`.
-- A grant on `app/prod` covers `app/prod` alone. Its merged reads return what it inherits from `app`, while `app` itself stays out of reach. Granting `app` grants nothing below it. See [Grants and the environment tree](../access-control/index.md#grants-and-the-environment-tree).
+- A grant on `app/prod` covers `app/prod` alone. Its merged reads return what it inherits from `app`, while `app` itself stays out of reach. Granting `app` grants nothing below it. See [Environment subtree entries](../access-control/index.md#environment-subtree-entries).
 - A subtree entry applies the policy's grants, writes included, below an environment. `"${cicada_environment.app.id}/*"` covers every environment below `app`, at any depth, current and future. It does not cover `app` itself. The `app_team` policy lists both.
 - A path entry grants a folder or a file alone. `"${cicada_filesystem.tls.id}/certs/*"` covers the files below `certs`, those the `certs` folder resource syncs there later included, and nothing else of `tls`. The `cert_readers` policy reads that folder alone, and its devices mount it with `remote=certs`. See [Single writer, many readers](../access-control/index.md#single-writer-many-readers).
 - The [delegation rules](../access-control/index.md#delegation) apply. The provider's user cannot write a policy granting more than it holds. It writes only the policies whose `groups` all fall within its `managed_groups`.
@@ -296,7 +296,7 @@ resource "cicada_builtin_role" "base" {
 ```
 
 - A `cicada_role` holds capabilities alone, never other roles. The provider checks their names at plan time. Core refuses a built-in role's `name` with `400`.
-- Creating a `cicada_role` requires [`role:create`](../access-control/roles-and-capabilities.md#role-capabilities), and grants nothing until a policy grants it. Updating one requires `role:update`, and `policy:update` reaching every policy granting the role. A capability change also needs what it adds to those policies, on their scopes (see [Subset](../access-control/index.md#subset)).
+- Creating a `cicada_role` requires [`role:create`](../access-control/roles-and-capabilities.md#role-capabilities), and grants nothing until a policy grants it. Updating one requires `role:update`, and `policy:update` reaching every policy granting the role. A capability change also needs what it adds to those policies, on their scopes (see [Subset](../access-control/index.md#delegation)).
 - Destroying a `cicada_role` deletes it. Core refuses that with `409` while a policy still grants the role. Terraform changes the `cicada_policy` resources referencing it first.
 - `cicada_builtin_role` names the built-in role in `name`. Its `description` and `capabilities` replace the role's, and an attribute left out keeps the role's current value. It requires `role:update`, under the same rule.
 - While the resource manages the role, its `auto_update` is `false`. Core stops resetting the role at startup, so Cicada upgrades leave it as configured.

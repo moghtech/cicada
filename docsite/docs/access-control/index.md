@@ -277,80 +277,37 @@ The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./role
 
 [`user:`](./roles-and-capabilities.md#users) and [`policy:`](./roles-and-capabilities.md#users) capabilities let a team lead manage a subset of Cicada for other users. Core keeps that delegation safe by not allowing the team lead to grant more access than they themselves have. For instance, a client trying to assign groups to a user will check what those groups grant, and deny the assignment if the client does not hold those grants themselves.
 
-A [subtree entry](#environment-subtree-entries) counts as a grant of its own.
+A [subtree entry](#environment-subtree-entries) counts as a grant of its own. Granting `app/*` requires holding the capability over `app/*`, over a subtree entry above it, or over every environment. Grants on each current child do not add up to it. The entry also covers the children created later.
 
-- Granting `app/*` requires holding the capability over `app/*`, over a subtree entry above it, or over every environment.
-- Grants on every current child of `app` do not cover `app/*`. The entry also grants the children created later.
-- A held `app/*` covers a grant on any environment below `app`, archived ones included. That goes for an id and for a subtree entry.
-- Policy updates, role edits, and group assignments follow the same coverage. An update checks a subtree entry it adds. Removing one adds nothing.
-
-A [path entry](#filesystem-path-entries) counts as a grant of its own too.
-
-- Granting `tls/certs/web/*` or `tls/certs/web` requires holding the capability on the filesystem `tls`, on the same entry, or on a folder entry above it, such as `tls/certs/*`.
-- Explicit entries on every current child of a folder do not cover the folder's entry. The folder entry also grants the nodes created later.
-- A held folder entry covers a grant on any node below its folder, archived ones included. That goes for a node entry and for a folder entry.
-- Policy updates, role edits, and group assignments follow the same coverage.
+A [path entry](#filesystem-path-entries) works the same way. Granting `tls/certs/web/*` requires holding the capability on the filesystem `tls`, on the same entry, or on a folder entry above it.
 
 #### Attach
 
-Referencing an entity from another one requires the `attach` capability on it.
+Referencing a resource from another one requires the `attach` capability. This keeps a client from pointing an environment at a key they may not use, or a secret mapping at a provider they may not read.
 
-- Referencing an encryption key requires `encryption_key:attach` on it. That covers the key of an environment, a filesystem, a checkpoint, or a provider credential, and a rotation's target.
-- Referencing a provider requires `provider:attach` on it. That covers a secret mapping, a filesystem source, and an External key's provider.
-- A mapping update that changes what the mapping fetches, or where it serves it, references the provider again. Changing its provider, mode, path, field, or environment requires `provider:attach` on the provider. A rename or a new position does not.
-- A filesystem created with a source requires `filesystem:create` and `provider:attach` on the provider. The first source comes with the create. Changing the source later requires `filesystem:source` on that filesystem, and `provider:attach` on the provider. Clearing or refreshing it requires `filesystem:source` alone.
-- Nesting an environment under another requires `environment:attach` on the parent. That covers creating a child under it and moving one under it.
+- An encryption key requires `encryption_key:attach`, wherever a key is chosen. That is an environment, a filesystem, a checkpoint, a provider credential, or a rotation's target.
+- A provider requires `provider:attach`, wherever a provider is chosen. That is a secret mapping, a filesystem source, or an External key. Changing a filesystem's source later also requires `filesystem:source` on the filesystem.
+- A parent environment requires `environment:attach`, when creating or moving a child under it.
 
-A child serves its parent's secrets to the child's readers. That is why nesting may also require `secret:read` on the parent.
-
-- A move always requires it. The moved environments' readers start reading the parent's secrets.
-- A move also requires `secret:read` on the environments it moves, see [Naming](#naming).
-- A create requires it while implied access is on. A group named like the new path reads the child.
-- `environment:attach` does not imply `secret:read`. The built-in `environment-manager` role holds the first alone. `data-manager` holds both.
-
-A provider serves its content to whoever reads what it is attached to. A secret mapping serves the provider's secrets to the environment's readers. A source serves the provider's files to the filesystem's readers.
-
-- A resource named after a group is readable to the group's members through [implied access](#implied-access).
-- A client in that group, or running a device in it, then reads what the provider serves through the resource. Core does not check the groups behind a name.
-- This requires `provider:attach` on the provider, with `mapping:create` or `mapping:update` on the environment, or `filesystem:source` on the filesystem. A new sourced filesystem requires `filesystem:create` and `provider:attach` alone.
-- Grant `provider:attach` only where the provider's content may be read.
+A provider serves its content to whoever reads the resource it is attached to. Grant `provider:attach` only where the provider's content may be read. A child serves its parent's secrets to the child's readers, so nesting under a parent requires `secret:read` on the parent as well, a move always and a create while implied access is on. The `environment-manager` role holds `environment:attach` alone. `data-manager` holds both.
 
 #### Naming
 
-While [implied access](#implied-access) is on, a name can grant access. Any name may match a group, now or later. Core therefore checks a name wherever it could grant something the caller lacks.
+While [implied access](#implied-access) is on, a name can grant access. Any name may match a group, including ones created later on. Core therefore checks new names wherever they could grant something the caller lacks.
 
-- Creating a root environment or a filesystem needs only its create capability. The new resource holds nothing a name could grant. A new filesystem with a source serves the provider's files. That reach comes with `provider:attach`, see [Attach](#attach).
-- Creating an environment under a parent needs `environment:attach` on the parent, see [Attach](#attach). While implied access is on, it also needs `secret:read` on the parent. A group named like the new path reads the child, and the child serves the parent's secrets.
+- Renaming an environment requires `secret:read` on every environment whose path changes. Renaming a filesystem requires `file:read` on it.
+- Moving an environment requires `secret:read` on the moved environments and on the new parent, with implied access on or off, see [Renames and moves](#renames-and-moves).
+- Restoring an environment or a filesystem follows the same rule. A group could have taken the name while the resource was archived.
 
 :::warning Names taken ahead of a group
 
-A create needs nothing for its name, since the caller gains nothing by it. A group can gain, though. A creator can give a root environment or a filesystem the name a group will want later. Once principals hold that group, they read what the creator put there. Core does not check this.
+A create needs nothing for its name. A creator can name a root environment or a filesystem after a group that does not exist yet. Whoever holds that group later reads what the creator put there.
 
-- Agree on naming conventions that keep the names of groups and resources apart, such as a prefix per team.
+- Keep the names of groups and resources apart by convention, such as a prefix per team.
 - Grant `environment:create` and `filesystem:create` only to clients trusted to choose names.
-- Grant access to names outside the conventions through policies. `disable_implied_group_access` turns the reads by name off.
-- An admin renames a resource that took a name meant for a group.
+- `disable_implied_group_access` turns the reads by name off.
 
 :::
-
-A rename or a move always requires its own capability, see [Renames and moves](#renames-and-moves). A move always requires `secret:read` too. While implied access is on, the naming rule adds the capability the new name grants.
-
-| Request                 | Always                                                                       | While implied access is on                            |
-| ----------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Renaming an environment | `environment:rename` on every environment whose path changes                 | `secret:read` on every environment whose path changes |
-| Moving an environment   | `environment:move` and `secret:read` on every environment whose path changes | Nothing more                                          |
-| Renaming a filesystem   | `filesystem:rename` on it                                                    | `file:read` on it                                     |
-
-- The environments whose path changes are the environment and its descendants.
-- A move requires `secret:read` on the environments it moves, with implied access on or off. It can place them below a [subtree entry](#environment-subtree-entries). The entry's holders then read them. Every move requires the read, so the rule reveals nothing about where subtree entries exist.
-- A move also requires `environment:attach` and `secret:read` on the new parent, with implied access on or off. See [Attach](#attach).
-
-A restore gives a name back. A group could have taken that name while the resource was archived. A restore therefore follows the same rule.
-
-- Restoring an environment needs `secret:read` on it.
-- Restoring a filesystem needs `file:read` on it.
-- A single restore refused this way answers `403`. A batch restore skips those ids, like the ids without the restore capability.
-- A restore also shows an environment to the holders of the [subtree entries](#environment-subtree-entries) above it again. That requires nothing more. The entries cover archived environments too.
 
 ### The base policy
 
@@ -427,7 +384,7 @@ A device is a machine running the Periphery agent, authenticated by its public k
 
 - The list normally holds one key. It holds two while the Periphery [rotates its key pair](../setup/connect-devices.mdx#key-rotation) or a manager stages a replacement (`device:credential`). A rotation ends with only the new key.
 - A client holding `device:update` can give a device's keys a max age, after which each [expires](../setup/connect-devices.mdx#key-expiry). The Periphery rotates before then. A client holding `device:credential` can also issue a single-use [recovery key](../setup/connect-devices.mdx#recovery-keys) for a device whose own key no longer works.
-- New keys and a recovery key take over everything the device's groups grant. Every one of those groups must grant nothing the caller lacks, see [Subset](#subset).
+- New keys and a recovery key take over everything the device's groups grant. Every one of those groups must grant nothing the caller lacks, see [Subset](#delegation).
 - Disabled devices cannot access any files. Devices get their groups and [source IP whitelist](#source-ip-whitelists) from a client holding `device:update`, or from the [onboarding key](../setup/connect-devices.mdx) that registered them.
 - These device capabilities reach a device only within the caller's [managed groups](#identity-scope).
 - A device holds the [`secret:`](./roles-and-capabilities.md#secrets) and [`file:`](./roles-and-capabilities.md#files) capabilities alone, whatever its groups grant. See [Devices](#devices).
@@ -514,7 +471,7 @@ resource "cicada_policy" "managers" {
 ```
 
 :::info
-The [identity capabilities](./roles-and-capabilities.md#users) on the `manager` role are scoped by `managed_groups`. With `["*"]` they reach every user without admin, every device and onboarding key, and every policy. See [Policy scope](#policy-scope).
+The [identity capabilities](./roles-and-capabilities.md#users) on the `manager` role are scoped by `managed_groups`. With `["*"]` they reach every user without admin, every device and onboarding key, and every policy. See [Identity scope](#identity-scope).
 :::
 
 ### Paths on the Core host
@@ -598,7 +555,7 @@ resource "cicada_policy" "prod_release" {
 }
 ```
 
-Developers edit templates and manage dev secrets, reading what `app/dev` inherits from `app` along the way. They cannot touch `app/prod` values. Production devices, onboarded with a key carrying the `prod-servers` group, deliver fully resolved config but cannot modify anything. Operators rotate existing prod secrets. They also run the production fleet, managing only the devices and onboarding keys within `prod-servers`. Handing out that group passes the [subset rule](#subset), since they read everything it grants. They read the templates but cannot edit them. The release pipeline adds and updates prod secrets but never reads a value.
+Developers edit templates and manage dev secrets, reading what `app/dev` inherits from `app` along the way. They cannot touch `app/prod` values. Production devices, onboarded with a key carrying the `prod-servers` group, deliver fully resolved config but cannot modify anything. Operators rotate existing prod secrets. They also run the production fleet, managing only the devices and onboarding keys within `prod-servers`. Handing out that group passes the [subset rule](#delegation), since they read everything it grants. They read the templates but cannot edit them. The release pipeline adds and updates prod secrets but never reads a value.
 
 With no group named `app/prod`, nobody outside `prod-servers`, `operators`, and admins can read a prod secret. With none named `app`, nobody is granted `app` itself, so its shared values are only ever read through the stages. A group of either name would read that environment through [implied access](#implied-access), and one named `app` the `app` filesystem too. Keep those names out of the groups, or set `disable_implied_group_access`.
 
@@ -640,8 +597,8 @@ resource "cicada_policy" "payments_team" {
 }
 ```
 
-- The lead writes policies whose `groups` all fall within `payments`. See [Policy scope](#policy-scope).
-- Each policy grants a subset of the lead's own access, by the [subset rule](#subset). `editor` on `payments` and `payments/*` passes, since the lead holds `writer` there.
+- The lead writes policies whose `groups` all fall within `payments`. See [Identity scope](#identity-scope).
+- Each policy grants a subset of the lead's own access, by the [subset rule](#delegation). `editor` on `payments` and `payments/*` passes, since the lead holds `writer` there.
 - `environment:create` and `environment:attach` let the lead create environments below `payments`, such as `payments/staging`. The team's subtree entry covers each new one at once. No policy needs an edit.
 - `user-manager` lets the lead create users in `payments`, and manage the users whose groups all fall within it. See [Identity scope](#identity-scope).
 - The lead's own policy names `payments-leads`, which is out of the lead's reach. So are other teams' policies. The lead cannot edit, disable, or delete them.
@@ -780,5 +737,5 @@ Dana is a user in the `developers` group of [Separating duties](#separating-duti
 - A grant through a [subtree entry](#environment-subtree-entries) names the entry. Its source lists the entry's environment in `subtrees`, and that environment's path in `subtree_names`.
 - A grant through a [path entry](#filesystem-path-entries) names the entry in `paths` and `path_names`. A filesystem target asks for the filesystem whole, so a path entry inside it shows under `elsewhere`. Explain the capability on the file or folder instead, with a `Node` target: the entry covering it shows under `matched`.
 - An identity capability accepts the user, device, or onboarding key it would act on. `matched` holds the grants covering any of the target's groups. `outside_groups` names the target's groups that no grant's managed groups cover. The capability reaches the target only when none is outside. See [Identity scope](#identity-scope).
-- A policy capability accepts the policy it would act on, as `{ "type": "Policy", "id": "<id or name>" }`. Its groups count like a principal's. `outside_groups` names the policy's groups that no grant's managed groups cover. See [Policy scope](#policy-scope).
+- A policy capability accepts the policy it would act on, as `{ "type": "Policy", "id": "<id or name>" }`. Its groups count like a principal's. `outside_groups` names the policy's groups that no grant's managed groups cover. See [Identity scope](#identity-scope).
 - An admin principal reads `admin: true`. It holds every capability on every target.

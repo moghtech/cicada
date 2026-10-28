@@ -439,7 +439,7 @@ A **recovery key** restores a device whose own key no longer works because it ex
 #### Additional notes
 
 - The recovery flow needs a `file:` type private key, as rotation does.
-- A recovery key takes over everything the device's groups grant. Creating one therefore needs every one of those groups to grant nothing the creator lacks, see [Subset](../access-control/index.md#subset).
+- A recovery key takes over everything the device's groups grant. Creating one therefore needs every one of those groups to grant nothing the creator lacks, see [Delegation](../access-control/index.md#delegation).
 - While the device's existing keys authenticate successfuly, Periphery ignores the recovery key and warns that it can be removed. A used one left in the environment does nothing.
 - Without a recovery key, a Periphery whose key file was lost cannot onboard again under the same name, since Core reports the name taken. Trying to onboard again will log this failure, then retry with backoff until the device is deleted.
 - The device page lists its recovery keys as active, expired, or consumed, and they are deleted with the device.
