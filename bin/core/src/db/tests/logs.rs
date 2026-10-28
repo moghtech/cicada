@@ -1269,7 +1269,8 @@ pub(super) async fn logs_suite() {
     )
     .await
     .unwrap();
-    let activity = dashboard::activity(window, 10).await.unwrap();
+    let activity =
+      dashboard::activity(window, 10, None).await.unwrap();
     assert_eq!(
       dates(&activity),
       [
@@ -1307,7 +1308,8 @@ pub(super) async fn logs_suite() {
     )
     .await
     .unwrap();
-    let activity = dashboard::activity(window, 10).await.unwrap();
+    let activity =
+      dashboard::activity(window, 10, None).await.unwrap();
     assert_eq!(
       dates(&activity),
       [
@@ -3106,6 +3108,7 @@ pub(super) async fn logs_id_filter_suite() {
       .unwrap();
     let plan = query::log::explain_list_logs(
       &mut tx,
+      None,
       filters,
       &[],
       Page::api(None, None),
@@ -3251,4 +3254,316 @@ pub(super) async fn log_error_cap_suite() {
     .execute(crate::db::pool())
     .await
     .unwrap();
+}
+
+/// A non-admin reads the records of what its other capabilities
+/// list, its own, and those without a target of the principals it
+/// reaches ([query::log::LogVisibility]); an admin reads everything.
+/// The dashboard counts the same records.
+pub(super) async fn logs_visibility_suite() {
+  use cicada_client::{
+    api::{
+      read::{GetActivity, ListLogs},
+      write::CreatePolicy,
+    },
+    entities::{
+      ClientType,
+      capability::Capability,
+      log::{LogOperation, LogTargetKind},
+    },
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::db::query::log::CreateLogQuery;
+
+  let env_a = environment("lv-env-a").await;
+  let env_b = environment("lv-env-b").await;
+  let fs = filesystem("lv-fs").await;
+  let teammate =
+    user_client("lv-teammate", false, vec![String::from("lv-team")])
+      .await;
+  let outsider = user_client(
+    "lv-outsider",
+    false,
+    vec![String::from("lv-others")],
+  )
+  .await;
+  let viewer =
+    user_client("lv-viewer", false, vec![String::from("lv-viewers")])
+      .await;
+  let admin = user_client("lv-admin", true, Vec::new()).await;
+  let uuid = |client: &crate::auth::middleware::Client| {
+    crate::db::sql::id_uuid(&client.as_user().unwrap().id).unwrap()
+  };
+  let policy = |name: &str,
+                capabilities: Vec<Capability>,
+                environments: Option<Vec<EnvironmentId>>,
+                managed_groups: Vec<&str>| {
+    CreatePolicy {
+      name: String::from(name),
+      enabled: true,
+      groups: Some(vec![String::from("lv-viewers")]),
+      roles: None,
+      capabilities: Some(capabilities),
+      environments: scope(environments),
+      filesystems: None,
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Some(
+        managed_groups
+          .iter()
+          .map(|group| group.to_string())
+          .collect(),
+      ),
+    }
+  };
+  // The viewer lists the secrets of `lv-env-a` and reads the users
+  // of `lv-team`, and reads the trail.
+  let narrow = query::policy::create_policy(policy(
+    "lv-policy",
+    vec![
+      Capability::LogRead,
+      Capability::SecretList,
+      Capability::UserRead,
+    ],
+    Some(vec![env_a.clone()]),
+    vec!["lv-team"],
+  ))
+  .await
+  .unwrap();
+
+  // One row per rule, each with a method of its own.
+  let row = |method: &str,
+             actor: (ClientType, uuid::Uuid, &str),
+             target: Option<(LogTargetKind, Option<uuid::Uuid>)>,
+             target_environments: Vec<&EnvironmentId>| {
+    CreateLogQuery {
+      operation: if method == "LvLoginTeam" {
+        LogOperation::Login
+      } else {
+        LogOperation::Read
+      },
+      method: String::from(method),
+      actor_type: actor.0,
+      actor_id: actor.1,
+      actor_name: String::from(actor.2),
+      ip: TEST_IP,
+      target_type: target.map(|target| target.0),
+      target_id: target.and_then(|target| target.1),
+      target_name: target.map(|_| format!("{method}-target")),
+      target_filesystem: (target.map(|target| target.0)
+        == Some(LogTargetKind::Node))
+      .then(|| crate::db::sql::id_uuid(&fs.id).unwrap()),
+      target_environments: target_environments
+        .iter()
+        .map(|environment| query::log::AuditEnvironment {
+          id: Some(crate::db::sql::id_uuid(*environment).unwrap()),
+          name: String::from("lv-env"),
+        })
+        .collect(),
+      error: (method == "LvFailOut" || method == "LvOwn")
+        .then(|| String::from("Permission denied")),
+      login_expires_at: None,
+      read_dedupe_disabled: true,
+    }
+  };
+  let outsider_actor =
+    (ClientType::User, uuid(&outsider), "lv-outsider");
+  let rows = [
+    row(
+      "LvSecretA",
+      outsider_actor,
+      Some((LogTargetKind::Secret, None)),
+      vec![&env_a],
+    ),
+    row(
+      "LvSecretB",
+      outsider_actor,
+      Some((LogTargetKind::Secret, None)),
+      vec![&env_b],
+    ),
+    row(
+      "LvNodeF",
+      outsider_actor,
+      Some((LogTargetKind::Node, None)),
+      Vec::new(),
+    ),
+    row(
+      "LvEnvA",
+      outsider_actor,
+      Some((
+        LogTargetKind::Environment,
+        Some(crate::db::sql::id_uuid(&env_a).unwrap()),
+      )),
+      Vec::new(),
+    ),
+    row(
+      "LvUserTeam",
+      outsider_actor,
+      Some((LogTargetKind::User, Some(uuid(&teammate)))),
+      Vec::new(),
+    ),
+    row(
+      "LvUserOut",
+      outsider_actor,
+      Some((LogTargetKind::User, Some(uuid(&outsider)))),
+      Vec::new(),
+    ),
+    row(
+      "LvLoginTeam",
+      (ClientType::User, uuid(&teammate), "lv-teammate"),
+      None,
+      Vec::new(),
+    ),
+    row("LvFailOut", outsider_actor, None, Vec::new()),
+    row(
+      "LvOwn",
+      (ClientType::User, uuid(&viewer), "lv-viewer"),
+      None,
+      Vec::new(),
+    ),
+    row(
+      "LvRole",
+      outsider_actor,
+      Some((LogTargetKind::Role, Some(uuid::Uuid::new_v4()))),
+      Vec::new(),
+    ),
+    row(
+      "LvSystem",
+      (ClientType::System, uuid::Uuid::nil(), "Core"),
+      None,
+      Vec::new(),
+    ),
+  ];
+  let methods = rows
+    .iter()
+    .map(|row| row.method.clone())
+    .collect::<Vec<_>>();
+  for row in rows {
+    query::log::create_log(row).await.unwrap();
+  }
+  let listed = async |client: &crate::auth::middleware::Client| {
+    let mut methods = ListLogs {
+      operations: Vec::new(),
+      actors: Vec::new(),
+      targets: Vec::new(),
+      involving: Vec::new(),
+      target_kinds: Vec::new(),
+      target_names: Vec::new(),
+      ips: Vec::new(),
+      methods: methods.clone(),
+      failed: None,
+      terms: Vec::new(),
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    }
+    .resolve(&read_args(client.clone()))
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|log| log.method)
+    .collect::<Vec<_>>();
+    methods.sort();
+    methods
+  };
+  let charted = async |client: &crate::auth::middleware::Client| {
+    let mut methods = GetActivity {
+      days: Some(1),
+      timezone: None,
+      top: Some(100),
+    }
+    .resolve(&read_args(client.clone()))
+    .await
+    .unwrap()
+    .methods
+    .into_iter()
+    .map(|method| method.method)
+    .filter(|method| method.starts_with("Lv"))
+    .collect::<Vec<_>>();
+    methods.sort();
+    methods
+  };
+  let expect = |names: &[&str]| {
+    let mut names = names
+      .iter()
+      .map(|name| name.to_string())
+      .collect::<Vec<_>>();
+    names.sort();
+    names
+  };
+  // The narrow viewer: the secret of the listed environment (not
+  // the environment's own row, which takes `environment:list`),
+  // the teammate's row and login, and its own failed request.
+  let narrow_view =
+    expect(&["LvSecretA", "LvUserTeam", "LvLoginTeam", "LvOwn"]);
+  assert_eq!(listed(&viewer).await, narrow_view);
+  assert_eq!(charted(&viewer).await, narrow_view);
+  // The admin: everything.
+  let mut all = methods.clone();
+  all.sort();
+  assert_eq!(listed(&admin).await, all);
+  assert_eq!(charted(&admin).await, all);
+  // Reading every user reaches the outsider's rows, its failed
+  // request and Core's own; `role:read` the role's.
+  let wide = query::policy::create_policy(policy(
+    "lv-policy-wide",
+    vec![Capability::UserRead, Capability::RoleRead],
+    None,
+    vec!["*"],
+  ))
+  .await
+  .unwrap();
+  let wide_view = expect(&[
+    "LvSecretA",
+    "LvUserTeam",
+    "LvLoginTeam",
+    "LvOwn",
+    "LvUserOut",
+    "LvFailOut",
+    "LvRole",
+    "LvSystem",
+  ]);
+  assert_eq!(listed(&viewer).await, wide_view);
+  assert_eq!(charted(&viewer).await, wide_view);
+  // A member without `log:read` is refused, listing or chart.
+  let err = ListLogs {
+    operations: Vec::new(),
+    actors: Vec::new(),
+    targets: Vec::new(),
+    involving: Vec::new(),
+    target_kinds: Vec::new(),
+    target_names: Vec::new(),
+    ips: Vec::new(),
+    methods: methods.clone(),
+    failed: None,
+    terms: Vec::new(),
+    limit: Some(0),
+    page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
+  }
+  .resolve(&read_args(teammate.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
+
+  // Later suites start without these rows and fixtures.
+  sqlx::query("DELETE FROM logs WHERE method = ANY($1)")
+    .bind(methods)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  for policy in [narrow, wide] {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+  for client in [teammate, outsider, viewer, admin] {
+    query::user::delete_user(client.as_user().unwrap().id.clone())
+      .await
+      .unwrap();
+  }
+  purge_env(&env_a).await;
+  purge_env(&env_b).await;
+  purge_fs(&fs.id).await;
 }

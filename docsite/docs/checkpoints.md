@@ -40,7 +40,7 @@ Deleting an **active** resource archives it rather than destroying it. To do so,
 Deleting an **archived** resource is permanent. That requires the `:purge` capability, such as `file:purge` on the filesystem. Until then, archived resources are not included in normal listings and fail device mounts. They stay encrypted in the database and can be **restored** at any time.
 
 - The [purge capabilities](./access-control/roles-and-capabilities.md#capabilities) exist for secrets, files, environments, filesystems, encryption keys, and providers. Of the built-in roles, only `manager` holds these capabilities.
-- A multi-select delete is refused with `403` when the caller holds neither the `:delete` nor the `:purge` capability on any target. Otherwise it skips the items the caller lacks the required capability on. See [Archiving and purging](./access-control/index.md#archiving-and-purging).
+- A multi-select delete is refused with `403` when the caller holds neither the `:delete` nor the `:purge` capability on any target. Otherwise it skips the items the caller lacks the required capability on.
 
 - Name collisions on restore get a ` (restored)` suffix.
 - An archived secret, file, or folder cannot be updated. Restore it first to edit it.

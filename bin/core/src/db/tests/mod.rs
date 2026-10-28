@@ -756,6 +756,7 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, logs_id_filter_suite());
   suite!(suites, logs_page_cap_suite());
   suite!(suites, log_error_cap_suite());
+  suite!(suites, logs_visibility_suite());
   suite!(suites, permissions_suite());
   suite!(suites, implied_access_suite());
   suite!(suites, filesystem_write_flag_suite());

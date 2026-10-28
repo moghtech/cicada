@@ -2,8 +2,11 @@ use cicada_client::{
   api::read::{GetActivity, ListLogs},
   entities::{
     capability::Capability,
+    encryption_key::EncryptionKeyId,
     environment::EnvironmentId,
-    typeid::{ResourceId as _, decode_any},
+    filesystem::FilesystemId,
+    provider::ProviderId,
+    typeid::{ResourceId, decode_any},
   },
 };
 use mogh_auth_server::request_ip::cidr::parse_cidr;
@@ -13,11 +16,87 @@ use uuid::Uuid;
 
 use crate::{
   api::read::ReadArgs,
+  auth::middleware::Client,
   db::{
-    query::{self, log::LogFilters},
-    sql::{Page, Sort},
+    query::{
+      self,
+      log::{LogFilters, LogVisibility},
+    },
+    sql::{Page, Sort, id_uuid, ids_uuid},
   },
+  permission::Access,
 };
+
+/// What the client sees of the trail: everything for an admin
+/// (None), else the records of what its other capabilities list
+/// ([LogVisibility]): a record shows when the client lists its
+/// target, its own records always, and the records without a
+/// target (logins, failed lookups) when it reaches their actor.
+async fn visibility(
+  client: &Client,
+) -> mogh_error::Result<Option<LogVisibility>> {
+  let access = Access::of(client).await?;
+  if matches!(access, Access::Admin) {
+    return Ok(None);
+  }
+  // `log:read` is a user capability: the gate refused the others.
+  let user = client.as_user()?;
+  let users = access.principals_reached(Capability::UserRead);
+  Ok(Some(LogVisibility {
+    actor: id_uuid(&user.id)?,
+    environments: uuids::<EnvironmentId>(
+      &access,
+      Capability::EnvironmentList,
+    )?,
+    secrets: uuids::<EnvironmentId>(&access, Capability::SecretList)?,
+    mappings: uuids::<EnvironmentId>(
+      &access,
+      Capability::MappingList,
+    )?,
+    filesystems: uuids::<FilesystemId>(
+      &access,
+      Capability::FilesystemList,
+    )?,
+    // The filesystems held whole: a path entry shows no records.
+    files: access
+      .file_scope(Capability::FileList)
+      .filesystems
+      .as_deref()
+      .map(ids_uuid)
+      .transpose()?,
+    encryption_keys: uuids::<EncryptionKeyId>(
+      &access,
+      Capability::EncryptionKeyList,
+    )?,
+    providers: uuids::<ProviderId>(
+      &access,
+      Capability::ProviderList,
+    )?,
+    // Core's own rows go with reading every user.
+    system: users
+      .as_ref()
+      .is_some_and(|users| users.groups.is_none()),
+    users,
+    devices: access.principals_reached(Capability::DeviceList),
+    onboarding_keys: access
+      .principals_reached(Capability::OnboardingKeyList),
+    policies: access.principals_reached(Capability::PolicyRead),
+    roles: access.holds(Capability::RoleRead),
+  }))
+}
+
+/// The ids the client holds `capability` on, as database ids: None
+/// when it holds it on everything.
+fn uuids<Id: ResourceId>(
+  access: &Access,
+  capability: Capability,
+) -> mogh_error::Result<Option<Vec<Uuid>>> {
+  access
+    .granted::<Id>(capability)
+    .as_deref()
+    .map(ids_uuid)
+    .transpose()
+}
 
 /// The database ids for a wire id filter. Malformed ids can't
 /// match anything, so they are dropped rather than erroring, but
@@ -88,35 +167,48 @@ impl Resolve<ReadArgs> for ListLogs {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.require(Capability::LogRead).await?;
-    query::log::list_logs(
-      LogFilters {
-        operations: self.operations,
-        actors: filter_ids(&self.actors),
-        targets: filter_ids(&self.targets),
-        involving: filter_ids(&self.involving),
-        target_kinds: self.target_kinds,
-        target_names: self
-          .target_names
-          .iter()
-          .map(|name| name.trim().to_string())
-          .collect(),
-        ips: filter_ips(&self.ips)?,
-        methods: self
-          .methods
-          .iter()
-          .map(|method| method.trim().to_string())
-          .filter(|method| !method.is_empty())
-          .collect(),
-        failed: self.failed,
-        environment_ids: Some(environment_ids(
-          self.targets.iter().chain(&self.involving),
-        )),
-      },
-      &self.terms,
-      Page::api(self.limit, self.page).capped(LIST_LOGS_MAX_LIMIT),
-      Sort::api(self.sort_by, self.sort_desc),
-    )
-    .await
+    let visibility = visibility(client).await?;
+    let filters = LogFilters {
+      operations: self.operations,
+      actors: filter_ids(&self.actors),
+      targets: filter_ids(&self.targets),
+      involving: filter_ids(&self.involving),
+      target_kinds: self.target_kinds,
+      target_names: self
+        .target_names
+        .iter()
+        .map(|name| name.trim().to_string())
+        .collect(),
+      ips: filter_ips(&self.ips)?,
+      methods: self
+        .methods
+        .iter()
+        .map(|method| method.trim().to_string())
+        .filter(|method| !method.is_empty())
+        .collect(),
+      failed: self.failed,
+      environment_ids: Some(environment_ids(
+        self.targets.iter().chain(&self.involving),
+      )),
+    };
+    let page =
+      Page::api(self.limit, self.page).capped(LIST_LOGS_MAX_LIMIT);
+    let sort = Sort::api(self.sort_by, self.sort_desc);
+    match visibility {
+      None => {
+        query::log::list_logs(filters, &self.terms, page, sort).await
+      }
+      Some(visibility) => {
+        query::log::list_visible_logs(
+          &visibility,
+          filters,
+          &self.terms,
+          page,
+          sort,
+        )
+        .await
+      }
+    }
   }
 }
 
@@ -126,6 +218,7 @@ impl Resolve<ReadArgs> for GetActivity {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.require(Capability::LogRead).await?;
+    let visibility = visibility(client).await?;
     let days = self.days.unwrap_or(7).clamp(1, 90);
     let top = self.top.unwrap_or(10).clamp(1, 100);
     // Postgres takes ' Europe/Berlin' as an unknown zone,
@@ -141,7 +234,7 @@ impl Resolve<ReadArgs> for GetActivity {
       timezone,
     )
     .await?;
-    query::dashboard::activity(window, top).await
+    query::dashboard::activity(window, top, visibility.as_ref()).await
   }
 }
 

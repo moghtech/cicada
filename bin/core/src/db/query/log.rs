@@ -5,6 +5,7 @@ use cicada_client::entities::{
 use mogh_error::anyhow::Context as _;
 use uuid::Uuid;
 
+use super::search::Principals;
 use crate::db::{
   pool,
   row::log_record,
@@ -48,6 +49,316 @@ pub struct LogFilters {
   /// these ids pay for that lookup (see [list_logs]). None: unknown,
   /// every id is looked up there too (the same results, slower).
   pub environment_ids: Option<Vec<Uuid>>,
+}
+
+/// What a non-admin client sees of the trail: a record shows when
+/// the client lists its target, each kind of record through the
+/// list of its kind (see [visibility_clause]). An id list is `None`
+/// when the client lists everything of the kind, a principal set
+/// `None` when it reaches none. The api layer builds it from the
+/// client's access; an admin passes none and sees everything.
+#[derive(Debug, Clone, Default)]
+pub struct LogVisibility {
+  /// The client's own actor id: its rows always show.
+  pub actor: Uuid,
+  /// `environment:list`: the environment rows.
+  pub environments: Option<Vec<Uuid>>,
+  /// `secret:list`: the secret rows and every row concerning the
+  /// environment (an interpolated read's, an export's), and the
+  /// rows of the secrets' checkpoints.
+  pub secrets: Option<Vec<Uuid>>,
+  /// `mapping:list`: the secret mapping rows, through the mapping's
+  /// environment.
+  pub mappings: Option<Vec<Uuid>>,
+  /// `filesystem:list`: the filesystem rows.
+  pub filesystems: Option<Vec<Uuid>>,
+  /// `file:list` on whole filesystems: the node rows and the rows
+  /// of the files' checkpoints. A path entry shows no records.
+  pub files: Option<Vec<Uuid>>,
+  /// `encryption_key:list`: the key rows.
+  pub encryption_keys: Option<Vec<Uuid>>,
+  /// `provider:list`: the provider rows.
+  pub providers: Option<Vec<Uuid>>,
+  /// `user:read`: the user rows, their credentials' (api keys,
+  /// tokens, signing keys), their logins, and the rows without a
+  /// target they made.
+  pub users: Option<Principals>,
+  /// `device:list`: the device and recovery key rows, and the rows
+  /// without a target the devices made.
+  pub devices: Option<Principals>,
+  /// `onboarding_key:list`: the onboarding key rows, and the rows
+  /// without a target the keys made.
+  pub onboarding_keys: Option<Principals>,
+  /// `policy:read`: the policy rows.
+  pub policies: Option<Principals>,
+  /// `role:read`: the role rows.
+  pub roles: bool,
+  /// Core's own rows (the `System` actor): `user:read` on every
+  /// group.
+  pub system: bool,
+}
+
+/// A parameter of [visibility_clause], bound in order by
+/// [bind_visibility].
+pub(crate) enum VisibilityBind {
+  Uuid(Uuid),
+  Uuids(Vec<Uuid>),
+  /// The groups a principal set reaches: NULL for every group.
+  Groups(Option<Vec<String>>),
+  Bool(bool),
+}
+
+/// The predicate narrowing the trail to what `visibility` shows,
+/// as `(a OR b ...)` over the logs columns (unqualified, so it
+/// reads inside any `FROM logs` whose joins carry none of the
+/// same names), with its parameters numbered from `next` on, which
+/// it advances. Every branch tests `target_type` or `actor_id`
+/// first, so the joins run on the rows of their kind alone. A row
+/// of a kind the client holds nothing of never shows; the rows of
+/// the kinds no capability covers (login providers, trusted
+/// issuers) stay with the admins, as do the rows of purged
+/// mappings, checkpoints and credentials, whose joins find
+/// nothing.
+pub(crate) fn visibility_clause(
+  visibility: &LogVisibility,
+  next: &mut usize,
+) -> (String, Vec<VisibilityBind>) {
+  let mut parts = Vec::<String>::new();
+  let mut binds = Vec::<VisibilityBind>::new();
+  let mut param = |binds: &mut Vec<VisibilityBind>, bind| {
+    let n = *next;
+    *next += 1;
+    binds.push(bind);
+    format!("${n}")
+  };
+  // The own rows.
+  let actor =
+    param(&mut binds, VisibilityBind::Uuid(visibility.actor));
+  parts.push(format!("actor_id = {actor}"));
+  // An id list: the kind's rows the client lists, through a column
+  // or a join (`{ids}` in `scoped` is the bound list), all of them
+  // when it lists everything of the kind (`all`).
+  let mut by_ids = |binds: &mut Vec<VisibilityBind>,
+                    ids: &Option<Vec<Uuid>>,
+                    all: &str,
+                    scoped: &str| {
+    match ids {
+      None => parts.push(all.to_string()),
+      Some(ids) if ids.is_empty() => {}
+      Some(ids) => {
+        let bound = param(binds, VisibilityBind::Uuids(ids.clone()));
+        parts.push(scoped.replace("{ids}", &bound));
+      }
+    }
+  };
+  by_ids(
+    &mut binds,
+    &visibility.environments,
+    "target_type = 'Environment'",
+    "(target_type = 'Environment' AND target_id = ANY({ids}))",
+  );
+  by_ids(
+    &mut binds,
+    &visibility.secrets,
+    "(target_environments IS NOT NULL \
+      OR (target_type = 'Checkpoint' AND EXISTS (\
+        SELECT 1 FROM checkpoints c \
+        WHERE c.id = target_id AND c.secret_id IS NOT NULL)))",
+    "(target_environments && {ids} \
+      OR (target_type = 'Checkpoint' AND EXISTS (\
+        SELECT 1 FROM checkpoints c JOIN secrets s ON s.id = c.secret_id \
+        WHERE c.id = target_id AND s.environment = ANY({ids}))))",
+  );
+  by_ids(
+    &mut binds,
+    &visibility.mappings,
+    "target_type = 'SecretMapping'",
+    "(target_type = 'SecretMapping' AND EXISTS (\
+      SELECT 1 FROM secret_mappings m \
+      WHERE m.id = target_id AND m.environment_id = ANY({ids})))",
+  );
+  by_ids(
+    &mut binds,
+    &visibility.filesystems,
+    "target_type = 'Filesystem'",
+    "(target_type = 'Filesystem' AND target_id = ANY({ids}))",
+  );
+  by_ids(
+    &mut binds,
+    &visibility.files,
+    "(target_type = 'Node' \
+      OR (target_type = 'Checkpoint' AND EXISTS (\
+        SELECT 1 FROM checkpoints c \
+        WHERE c.id = target_id AND c.node_id IS NOT NULL)))",
+    "((target_type = 'Node' AND target_filesystem = ANY({ids})) \
+      OR (target_type = 'Checkpoint' AND EXISTS (\
+        SELECT 1 FROM checkpoints c JOIN nodes n ON n.id = c.node_id \
+        WHERE c.id = target_id AND n.filesystem = ANY({ids}))))",
+  );
+  by_ids(
+    &mut binds,
+    &visibility.encryption_keys,
+    "target_type = 'EncryptionKey'",
+    "(target_type = 'EncryptionKey' AND target_id = ANY({ids}))",
+  );
+  by_ids(
+    &mut binds,
+    &visibility.providers,
+    "target_type = 'Provider'",
+    "(target_type = 'Provider' AND target_id = ANY({ids}))",
+  );
+  // A principal set: the rows about (and, without a target, by)
+  // the principals of `table` whose groups all fall within the
+  // reached groups (`{reach}` in each branch is the predicate on
+  // the row alias the branch names).
+  let mut by_reach =
+    |binds: &mut Vec<VisibilityBind>,
+     principals: &Option<Principals>,
+     extra: &str,
+     branches: &[(&str, &str)]| {
+      let Some(principals) = principals else {
+        return;
+      };
+      let groups = param(
+        binds,
+        VisibilityBind::Groups(principals.groups.clone()),
+      );
+      let admins =
+        param(binds, VisibilityBind::Bool(principals.admins));
+      for (alias, branch) in branches {
+        let reach = format!(
+          "({groups}::text[] IS NULL \
+          OR ({alias}.groups <@ {groups} \
+            AND cardinality({alias}.groups) > 0)){}",
+          extra
+            .replace("{alias}", alias)
+            .replace("{admins}", &admins)
+        );
+        parts.push(branch.replace("{reach}", &reach));
+      }
+    };
+  by_reach(
+    &mut binds,
+    &visibility.users,
+    " AND ({admins} OR NOT {alias}.admin)",
+    &[
+      (
+        "u",
+        "(target_type = 'User' AND EXISTS (\
+          SELECT 1 FROM users u WHERE u.id = target_id AND {reach}))",
+      ),
+      (
+        "u",
+        "(target_type = 'ApiKey' AND EXISTS (\
+          SELECT 1 FROM api_keys k JOIN users u ON u.id = k.user_id \
+          WHERE k.id = target_id AND {reach}))",
+      ),
+      (
+        "u",
+        "(target_type = 'ApiToken' AND EXISTS (\
+          SELECT 1 FROM api_tokens t \
+          JOIN api_keys k ON k.id = t.api_key_id \
+          JOIN users u ON u.id = k.user_id \
+          WHERE t.id = target_id AND {reach}))",
+      ),
+      (
+        "u",
+        "(target_type = 'SigningKey' AND EXISTS (\
+          SELECT 1 FROM signing_keys k JOIN users u ON u.id = k.user_id \
+          WHERE k.id = target_id AND {reach}))",
+      ),
+      (
+        "u",
+        "(target_type IS NULL AND actor_type = 'User' AND EXISTS (\
+          SELECT 1 FROM users u WHERE u.id = actor_id AND {reach}))",
+      ),
+    ],
+  );
+  by_reach(
+    &mut binds,
+    &visibility.devices,
+    "",
+    &[
+      (
+        "d",
+        "(target_type = 'Device' AND EXISTS (\
+          SELECT 1 FROM devices d WHERE d.id = target_id AND {reach}))",
+      ),
+      (
+        "d",
+        "(target_type = 'RecoveryKey' AND EXISTS (\
+          SELECT 1 FROM recovery_keys r \
+          JOIN devices d ON d.id = r.device_id \
+          WHERE r.id = target_id AND {reach}))",
+      ),
+      (
+        "d",
+        "(target_type IS NULL AND actor_type = 'Device' AND EXISTS (\
+          SELECT 1 FROM devices d WHERE d.id = actor_id AND {reach}))",
+      ),
+    ],
+  );
+  by_reach(
+    &mut binds,
+    &visibility.onboarding_keys,
+    "",
+    &[
+      (
+        "k",
+        "(target_type = 'OnboardingKey' AND EXISTS (\
+          SELECT 1 FROM onboarding_keys k \
+          WHERE k.id = target_id AND {reach}))",
+      ),
+      (
+        "k",
+        "(target_type IS NULL AND actor_type = 'OnboardingKey' \
+          AND EXISTS (\
+            SELECT 1 FROM onboarding_keys k \
+            WHERE k.id = actor_id AND {reach}))",
+      ),
+    ],
+  );
+  by_reach(
+    &mut binds,
+    &visibility.policies,
+    "",
+    &[(
+      "p",
+      "(target_type = 'Policy' AND EXISTS (\
+        SELECT 1 FROM policies p WHERE p.id = target_id AND {reach}))",
+    )],
+  );
+  if visibility.roles {
+    parts.push(String::from("target_type = 'Role'"));
+  }
+  if visibility.system {
+    parts.push(String::from("actor_type = 'System'"));
+  }
+  (format!(" AND ({})", parts.join(" OR ")), binds)
+}
+
+/// Binds the parameters of [visibility_clause], in order.
+pub(crate) fn bind_visibility(
+  mut query: sqlx::query::Query<
+    'static,
+    sqlx::Postgres,
+    sqlx::postgres::PgArguments,
+  >,
+  binds: Vec<VisibilityBind>,
+) -> sqlx::query::Query<
+  'static,
+  sqlx::Postgres,
+  sqlx::postgres::PgArguments,
+> {
+  for bind in binds {
+    query = match bind {
+      VisibilityBind::Uuid(id) => query.bind(id),
+      VisibilityBind::Uuids(ids) => query.bind(ids),
+      VisibilityBind::Groups(groups) => query.bind(groups),
+      VisibilityBind::Bool(flag) => query.bind(flag),
+    };
+  }
+  query
 }
 
 impl SortWhitelist for LogSortBy {
@@ -111,7 +422,25 @@ pub async fn list_logs(
   page: Page,
   sort: Sort<LogSortBy>,
 ) -> mogh_error::Result<Vec<LogRecord>> {
-  list_logs_query("", filters, terms, page, sort)
+  list_logs_query("", None, filters, terms, page, sort)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query for Logs")?
+    .iter()
+    .map(log_record)
+    .collect()
+}
+
+/// [list_logs] narrowed to what `visibility` shows a non-admin
+/// client (see [LogVisibility]).
+pub async fn list_visible_logs(
+  visibility: &LogVisibility,
+  filters: LogFilters,
+  terms: &[String],
+  page: Page,
+  sort: Sort<LogSortBy>,
+) -> mogh_error::Result<Vec<LogRecord>> {
+  list_logs_query("", Some(visibility), filters, terms, page, sort)
     .fetch_all(pool())
     .await
     .context("Failed to query for Logs")?
@@ -126,25 +455,35 @@ pub async fn list_logs(
 #[cfg(test)]
 pub async fn explain_list_logs(
   conn: &mut sqlx::PgConnection,
+  visibility: Option<&LogVisibility>,
   filters: LogFilters,
   terms: &[String],
   page: Page,
   sort: Sort<LogSortBy>,
 ) -> mogh_error::Result<Vec<String>> {
   use sqlx::Row as _;
-  list_logs_query("EXPLAIN (COSTS OFF) ", filters, terms, page, sort)
-    .fetch_all(conn)
-    .await
-    .context("Failed to explain the Logs query")?
-    .iter()
-    .map(|row| row.try_get(0).context("Invalid plan row"))
-    .collect::<Result<_, _>>()
-    .map_err(Into::into)
+  list_logs_query(
+    "EXPLAIN (COSTS OFF) ",
+    visibility,
+    filters,
+    terms,
+    page,
+    sort,
+  )
+  .fetch_all(conn)
+  .await
+  .context("Failed to explain the Logs query")?
+  .iter()
+  .map(|row| row.try_get(0).context("Invalid plan row"))
+  .collect::<Result<_, _>>()
+  .map_err(Into::into)
 }
 
-/// [list_logs]'s statement, after `prefix` (empty, or an `EXPLAIN`).
+/// [list_logs]'s statement, after `prefix` (empty, or an `EXPLAIN`),
+/// narrowed to what `visibility` shows when given.
 fn list_logs_query(
   prefix: &str,
+  visibility: Option<&LogVisibility>,
   mut filters: LogFilters,
   terms: &[String],
   page: Page,
@@ -246,6 +585,15 @@ fn list_logs_query(
     Some(false) => clauses.push_str(" AND error IS NULL"),
     None => {}
   }
+  // What a non-admin client sees, a predicate on every branch below.
+  let visibility_binds = match visibility {
+    Some(visibility) => {
+      let (clause, binds) = visibility_clause(visibility, &mut next);
+      clauses.push_str(&clause);
+      binds
+    }
+    None => Vec::new(),
+  };
   // The per-column lookups' params: the page end (NULL without
   // pagination), the ids, and the environment ids among them.
   let (end, ids, environments) = (next, next + 1, next + 2);
@@ -353,6 +701,7 @@ fn list_logs_query(
   if !filters.methods.is_empty() {
     query = query.bind(filters.methods);
   }
+  query = bind_visibility(query, visibility_binds);
   if !lookup_ids.is_empty() {
     query = query
       .bind((limit > 0).then(|| offset.saturating_add(limit)))

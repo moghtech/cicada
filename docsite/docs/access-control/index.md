@@ -135,124 +135,32 @@ Renaming or moving some resources can break dependent devices, so access is gate
 | `:move`   | An attached parent or container | Environments, secrets, files, and secret mappings              |
 | `:update` | Any remaining fields            | Every entity                                                   |
 
-- Other resource's names are non-functional, no more than simple labels, so do not need this additional protection. Providers, secret mappings, checkpoints, policies, roles, users, devices, and onboarding keys can be renamed only with `:update`.
-- A request changing several fields needs to hold all required capabilities, or the entire update will fail. For example, `UpdateSecret` with a new `name` and `description` requires both `secret:rename` and `secret:update`.
-- An environment's path also changes with its parent's name, so a rename or a move to a parent environment requires `environment:rename` or `environment:move` on all its child environments as well. A move also requires `secret:read` on every environment it moves. They land below the new parent, where the holders of a [subtree entry](#subtree-entries) read everything. It requires `secret:read` on the new parent as well, since the moved environments' readers inherit its secrets.
-- A file's path changes with its name or its parent. The paths of everything below a folder change with it. A rename or a move therefore requires `file:rename` or `file:move` on the node and on everything below it.
-- A rename or a move of a node also requires `file:read` on the node and everything below it, and `file:create` covering the path it lands at. The node lands at a new path, which hands it to that path's readers through a [path entry](#path-entries). The rule holds for every holder, so it tells nothing of where path entries exist.
-- The [naming rule](#naming) applies on top while implied access is on.
+- An environment's path also changes with its parent's name, so a rename or a move to a parent environment requires `environment:rename` or `environment:move` on all its child environments as well.
+- An environment move additionally requires `secret:read` on the moved environment and every child moved along with it. They land below the new parent, where the holders of a [subtree entry](#environment-subtree-entries) read everything. Moves require `secret:read` on the new parent as well, since the moved environments' readers inherit its secrets.
+- A file's path changes with its name or its parent. The paths of everything inside a folder change with it. A rename / move therefore requires `file:rename` / `file:move` and `file:read` on the node and on everything below it, as well as `file:create` to cover creating the new path it lands at.
+- While [implied access](#implied-access) is on, the [naming rule](#naming) applies on top.
+- Other resource's names are non-functional, no more than simple labels, so do not need this additional protection. Providers, secret mappings, checkpoints, policies, roles, users, devices, and onboarding keys can be renamed with the `:update` capability.
 
-#### Requests needing several capabilities
+#### Devices
 
-Some requests touch two scopes or several verbs. Each part needs its own capability.
-
-An update request may set several parts at once. A part with a capability of its own requires that capability alone, without the area's `:update`. The settings still require `:update`.
-
-| Part of an update                                                                                          | Requires                                                                             |
-| ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| A new name                                                                                                 | Its `:rename` capability, see [Renames and moves](#renames-and-moves)                |
-| A new parent or container                                                                                  | Its `:move` capability                                                               |
-| An existing filesystem's source fields                                                                     | `filesystem:source`, and `provider:attach` on the source's provider                  |
-| Clearing a filesystem's source (`clear_source`)                                                            | `filesystem:source`                                                                  |
-| An External key's `provider`                                                                               | `encryption_key:custody`, and `provider:attach` on the new provider                  |
-| A provider's endpoints, credential, certificate, Vault namespace and mounts, role, federation, and project | `provider:connect`, and `encryption_key:custody` on every key living on the provider |
-| A device's `public_keys`                                                                                   | `device:credential`                                                                  |
-| Every other field                                                                                          | The area's `:update`                                                                 |
-
-- An update request needs one of its parts' capabilities. Without any of them it is refused with `403`.
-- A request setting several parts requires the capability of each.
-
-Some writes also need a read.
-
-- `UpdateEnvironmentEnvFile` needs `secret:read` on the environment. It compares the file with the current values and reports the names left unchanged. Without the read, that report would confirm a guessed value.
-- `SyncFilesystemFiles` needs `file:read` covering the target folder and everything below it, for the same reason.
-- Both then need `create`, `update`, and `delete` for what they change, as the table shows.
-- Moving a secret to another environment needs the read of the old one. The move hands the values to the new environment's readers.
-- Renaming, moving, or copying a file or folder needs `file:read` on it, a folder's subtree included, and `file:create` covering the path it lands at. A rename or a move hands the node to the new path's readers, and a copy hands its contents to the copy's readers. See [Path entries](#path-entries).
-
-| Request                                                           | Needs                                                                                                                                                                                                                                         |
-| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `UpdateSecret` moving a secret to another `environment`           | `secret:move` and `secret:read` on the old environment, and `secret:create` on the new one                                                                                                                                                    |
-| `MoveNode`, within a filesystem or into another                   | `file:move` and `file:read` on the node, a folder's subtree included, and `file:create` covering the destination                                                                                                                              |
-| `UpdateNode` renaming or moving within a filesystem               | `file:rename` for a new `name` and `file:move` for a new `parent`. Each also requires `file:read` on the node, a folder's subtree included, and `file:create` covering the new path. Changing other fields as well requires `file:update` too |
-| `CopyNode`                                                        | `file:read` on the source, a folder's subtree included, and `file:create` covering the copy's path                                                                                                                                            |
-| `DeleteNode` with `move_children`                                 | `file:delete` on the folder. Each child moves first, with `file:move` and `file:read` on it, a child folder's subtree included, and `file:create` covering the folder it moves to                                                             |
-| `UpdateEnvironment` renaming or moving an environment             | `environment:rename` or `environment:move` on the environment and each descendant. A move also requires `secret:read` on each of them. A new `parent` also requires `environment:attach` and `secret:read` on it                              |
-| `UpdateSecretMapping` moving a mapping to another `environment`   | `mapping:move` on the old environment and `mapping:create` on the new one. The mapping's provider requires `provider:attach`                                                                                                                  |
-| `UpdateSecretMapping` changing its provider, mode, path, or field | `mapping:update`, and `provider:attach` on the provider. Switching to another provider requires `provider:attach` on that one                                                                                                                 |
-| `TestSecretMapping`                                               | `mapping:update`, and `provider:attach` on the mapping's provider. The test answers the names the provider serves                                                                                                                             |
-| `UpdateEnvironmentEnvFile`                                        | `secret:read`. Then `secret:create` for the names it adds and `secret:update` for those it changes. `delete_unlisted` requires `secret:delete`                                                                                                |
-| `SyncFilesystemFiles`                                             | `file:read` covering the target folder and everything below it. Then `file:create` for the files it adds and `file:update` for those it changes. `delete_unlisted` requires `file:delete`                                                     |
-| Interpolation (interpolated reads, device mounts)                 | `secret:read` on each environment named, on top of `file:read`                                                                                                                                                                                |
-
-#### Archiving and purging
-
-Secrets, files, environments, filesystems, encryption keys, and providers are archived on delete. Each of them has a `:purge` capability next to its `:delete` and `:restore`.
-
-| Request                                                | Requires                                                                                                    |
-| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
-| Deleting an active one, which archives it              | Its `:delete` capability                                                                                    |
-| Deleting an archived one, which removes it permanently | Its `:purge` capability alone                                                                               |
-| Restoring an archived one                              | Its `:restore` capability. While implied access is on, also the read its name grants, see [Naming](#naming) |
-
-- A single delete without the capability it needs is refused with `403`.
-- A batch delete is refused with `403` when the caller holds neither `:delete` nor `:purge` anywhere. It then skips the ids the caller lacks the needed capability on.
-- Purging is scoped like every other capability. Of the built-in roles, only `manager` purges.
-- Archiving the app key requires an admin. So do archiving and purging a key holding the `kms` flag. `BatchDeleteEncryptionKeys` refuses the whole batch for one of them.
-- The Vault API's destroy of secret versions requires `secret:purge`.
-- The other entities have no archive. Their `:delete` removes them permanently, as for secret mappings, checkpoints, and devices.
-
-Every batch request follows the single requests. It is refused with `403` when the caller holds the capability it needs nowhere. Otherwise it skips the ids the caller lacks the capability on. That covers the batches of secrets and files as well as those of environments, filesystems, encryption keys, and providers. See [Batch requests](../ecosystem/api.md#batch-requests).
-
-#### The KMS use of keys
-
-An encryption key an admin flags [`kms`](../encryption.md#cicada-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to the **users holding [`encryption_key:wrap`](./roles-and-capabilities.md#encryption-keys) on it**. These are admins and the users in the groups of a policy granting it on the key. A policy grants it in its `capabilities`, scoped by its `encryption_keys`.
-
-- Anyone else gets a `403`, the same as for a key that does not exist.
-- These reads serve another Cicada Core. That Core connects as one of this Core's users, with an API key, a signing key, or a workload identity. See [the Cicada provider](../providers.md#cicada).
-- A device never holds `encryption_key:wrap`. Devices and onboarding keys get a `403`.
-- A grant on an unflagged key waits for the flag. Setting and unsetting the flag is admin only.
-- The capability has no write side. Wrapping and unwrapping both require it, and a consuming Core needs both.
-- Every call, refused ones included, lands in the [audit trail](../audit-logs.md) against the key. Giving each consuming Core its own [remote user](../providers.md#cicada) keeps the trail saying which Core wrapped what.
-
-#### Devices and workload users
-
-- A device holds the `secret:` and `file:` capabilities, and `filesystem:list`, which resolves the filesystems it mounts.
-- A device never holds any other capability. A policy granting one to a device's groups reaches the users in them alone.
+- A device may only hold the `secret:` and `file:` capabilities, plus `filesystem:list`. Any other capabilities only apply to user clients.
 - Mounting a filesystem requires `filesystem:list`, `file:list`, and `file:read` on it. Mounting an environment requires `secret:read`. The `reader` role and [implied access](#implied-access) grant all of these.
-- A device never holds `encryption_key:wrap`, from a policy or from implied access. `WrapKey` and `UnwrapKey` serve another Cicada Core. That Core connects as a user, with an API key, a signing key, or a workload identity.
-- Workload users hold capabilities through their rule's groups, like any user. They are never admins, so they never hold an admin-only power.
 
 ### Roles
 
-A role is a named set of capabilities. A policy grants roles in its `roles` field. Their capabilities apply to the policy's scopes. Cicada ships built-in roles such as `reader`, `writer`, and `manager`. [Roles and Capabilities](./roles-and-capabilities.md#roles) lists each one with its capabilities. [Custom roles](#custom-roles) hold sets of your own. `ListRoles` returns every role with the policies granting it, and `GetRole` returns one. Both need `role:read`.
-
-- Roles expand each time Core evaluates a policy. Their capabilities join the policy's own `capabilities`.
-- The **Roles** page lists the built-in and custom roles, and the policies granting each.
+A role is a named set of capabilities. Cicada ships built-in roles such as `reader`, `writer`, and `manager`. [Roles and Capabilities](./roles-and-capabilities.md#roles) lists each one with its capabilities. [Custom roles](#custom-roles) can also be created to hold specific sets of capabilities. Both built-in and custom roles can be managed in the UI or with Terraform, with clients requiring [`role:` capabilities](./roles-and-capabilities.md#role-capabilities).
 
 #### Built-in roles
 
-Policies grant a built-in role by its name, as in `roles = ["writer"]`. Core stores each built-in role like a custom role. It keeps the role at its [definition](./roles-and-capabilities.md#roles) while the role's `auto_update` is on. It resets the role to that definition at every start. An upgrade of Cicada therefore brings the new definition along.
-
-| Event        | Role with `auto_update` on      | Role with `auto_update` off (modified)         |
-| ------------ | ------------------------------- | ---------------------------------------------- |
-| Core starts  | Reset to its definition         | Left as it is                                  |
-| `UpdateRole` | Edited. `auto_update` turns off | Edited                                         |
-| `ResetRole`  | No change                       | Back to its definition. `auto_update` turns on |
-
-- An edit keeps the role as edited across upgrades. The **Roles** page marks the role **modified** and offers a reset.
-- `UpdateRole` changes a built-in role's description and capabilities. A built-in role cannot be renamed or deleted. Either is refused with `400`.
-- An edit changes that role alone. The roles including it keep their definitions. Editing `reader` leaves `editor` and `writer` as they are.
-- `ResetRole` restores the role's description and capabilities.
-- The Terraform provider's [`cicada_builtin_role`](../ecosystem/terraform.md#roles) keeps an edit in code. Destroying it resets the role.
+Policies grant a built-in role by its name, as in `roles = ["writer"]`. Built-in roles may be customized, but can also be kept locked at its upstream [definition](./roles-and-capabilities.md#roles) by keeping `auto_update` enabled. This option resets the role to the built-in definition at every start. With `auto_update` enabled, the built-in roles will be kept up to date with future version of Cicada. The Terraform provider's [`cicada_builtin_role`](../ecosystem/terraform.md#roles) allows for easy customization of the built-in roles. Destroying the resource resets the role with `auto_update` enabled.
 
 #### Custom roles
 
-A custom role is a set of capabilities you choose. `CreateRole` accepts its `name`, `description`, and `capabilities`. Policies grant it by its id, which starts with `role_`.
+A custom role is a set of capabilities you choose. These can be used along the built-ins for complex access policies.
 
 ```hcl
 resource "cicada_role" "release_manager" {
-  name        = "release-manager"
+  name        = "release-manager" # must be unique among roles
   description = "Refreshes sources, manages checkpoints and syncs devices."
   capabilities = [
     "filesystem:source",
@@ -265,96 +173,42 @@ resource "cicada_role" "release_manager" {
 resource "cicada_policy" "release" {
   name           = "release"
   groups         = ["release-managers"]
-  roles          = ["writer", cicada_role.release_manager.id] # built-in by name, custom by id
+  roles          = ["writer", cicada_role.release_manager.id] # use built-ins by name, custom roles by id
   environments   = [cicada_environment.prod.id]
   filesystems    = [cicada_filesystem.app.id]
   managed_groups = ["prod-servers"] # the devices device:command reaches
 }
 ```
 
-- Role names are unique. A built-in role's name is refused with `400`. Another taken name is refused with `409`.
-- A custom role holds capabilities alone. It cannot include other roles.
-- A policy grants a custom role by its id, and a built-in role by its name. A built-in role's id is refused with `400`.
-- A policy reads its `roles` back as written, in the order given. `role_names` holds their names, index aligned.
-- Creating a role grants nothing, so it requires `role:create` alone. A policy granting the role is checked by the [subset rule](#subset) when it is written.
-- `UpdateRole` renames a custom role and changes its description and capabilities. `DeleteRole` and `BatchDeleteRoles` permanently delete custom roles.
-
-#### Editing and deleting roles
-
-An edit of a role reaches every policy granting it at once. Core therefore checks it like a policy edit.
-
-- `UpdateRole` and `ResetRole` require `role:update`. The caller must also hold what the change adds to each policy granting the role, on that policy's scopes. Otherwise the change is refused with `403`, naming the policy. See [Subset](#subset).
-- The edit also needs `policy:update` reaching each policy granting the role. Every group of each such policy falls within the caller's managed groups, see [Policy scope](#policy-scope). This holds for an edit that only narrows the role too.
-- A role granted across teams therefore stays with whoever reaches every team.
-- Adding `secret:purge` to the `release-manager` role above requires `secret:purge` on the environments of the `release` policy.
-- A capability whose kind a policy holds no scope for reaches nothing on that policy. It adds nothing there either.
-- A role edit re-resolves what connected devices are served, as a policy write does. The devices it changes get the catch-all [change event](../mounts.md#when-hooks-run).
-- Deleting a role requires `role:delete`. A role a policy still grants cannot be deleted. The refusal is a `409` naming the policies.
-- `BatchDeleteRoles` deletes in one transaction. A built-in role or a role still granted refuses the whole batch. Unknown ids are skipped.
-- Every role write is recorded in the [audit trail](../audit-logs.md), with the target kind `Role`.
-
-<details>
-<summary>Role records, references, and new built-in roles</summary>
-
-- A role record holds its `name` and `description`, the `builtin` and `auto_update` flags, its `capabilities` in catalog order, and the ids of the `policies` granting it.
-- `includes` names the roles a built-in role includes while Core keeps it at its definition. It is empty on an edited built-in role and on a custom role.
-- `GetRole`, `UpdateRole`, and `ResetRole` accept a role by its id, or a built-in role by its name. A custom role is addressed by its id alone.
-- `ListRoles` lists the built-in roles first, in the order of the [roles table](./roles-and-capabilities.md#roles). The custom roles follow by name.
-- A later release may add a built-in role whose name a custom role already holds. The custom role keeps the name. The built-in role is missing until the custom role is renamed and Core restarts. Core logs a warning at each start until then.
-
-</details>
-
 ### Scopes
 
-Some capabilities require target resources to which they apply. These target resources are known as the **scope** of the policy.
+Most capabilities require target resources to which they apply. These target resources are known as the **scope**. For a concrete example, say a client needs to be able to read the secrets of 2 environments, `app1` and `app2`. In this case, the _capability_ is [`secret:read`](./roles-and-capabilities.md#secrets), while the _scope_ is the environments `app1` and `app2`.
 
-For example, say a client needs to be able to read the secrets of 2 environments, `app1` and `app2`. In this case, the _capability_ is [`secret:read`](./roles-and-capabilities.md#secrets), while the _scope_ is the environments `app1` and `app2`.
+Note that a role may hold capabilities whose kind the policy does not scope. Those capabilities grant nothing. The `reader` role on a policy with `environments` alone grants `secret:read`, but no `file:read`.
 
-| Scope             | Required by                                                                                                                                                                                                                                            |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `environments`    | The [`secret:`](./roles-and-capabilities.md#secrets), [`environment:`](./roles-and-capabilities.md#environments), [`mapping:`](./roles-and-capabilities.md#secret-mappings), and [`checkpoint:`](./roles-and-capabilities.md#checkpoints) capabilities |
-| `filesystems`     | The [`file:`](./roles-and-capabilities.md#files), [`filesystem:`](./roles-and-capabilities.md#filesystems), and [`checkpoint:`](./roles-and-capabilities.md#checkpoints) capabilities                                                                  |
-| `encryption_keys` | The [`encryption_key:`](./roles-and-capabilities.md#encryption-keys) capabilities                                                                                                                                                                      |
-| `providers`       | The [`provider:`](./roles-and-capabilities.md#providers) capabilities                                                                                                                                                                                  |
-| `managed_groups`  | The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities               |
+| Scope             | Required by                                                                                                                                                                                                                                                                                                      |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `environments`    | The [`secret:`](./roles-and-capabilities.md#secrets), [`environment:`](./roles-and-capabilities.md#environments), [`mapping:`](./roles-and-capabilities.md#secret-mappings), and [`checkpoint:`](./roles-and-capabilities.md#checkpoints) capabilities. Accepts [subtree entries](#environment-subtree-entries). |
+| `filesystems`     | The [`file:`](./roles-and-capabilities.md#files), [`filesystem:`](./roles-and-capabilities.md#filesystems), and [`checkpoint:`](./roles-and-capabilities.md#checkpoints) capabilities. Accepts [path entries](#filesystem-path-entries).                                                                         |
+| `encryption_keys` | The [`encryption_key:`](./roles-and-capabilities.md#encryption-keys) capabilities.                                                                                                                                                                                                                               |
+| `providers`       | The [`provider:`](./roles-and-capabilities.md#providers) capabilities.                                                                                                                                                                                                                                           |
+| `managed_groups`  | The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities.                                                                        |
 
-- The global capabilities are those of [`role:`](./roles-and-capabilities.md#role-capabilities), and [`log:read`](./roles-and-capabilities.md#audit-log), [`search:read`, `count:read`, `health:read`, and `archive:list`](./roles-and-capabilities.md#search-dashboard-and-archive). They need no scope.
-- The creates are global too. These are `environment:create`, `filesystem:create`, `encryption_key:create`, and `provider:create`. A new resource is in no scope, and its creator gets no grant on it.
-- `environments` also accepts [subtree entries](#subtree-entries). The entry `"<id>/*"` covers every environment below that one, current and future.
-- `filesystems` also accepts [path entries](#path-entries). The entry `"<filesystem id>/<path>"` covers the node at the path, and `"<filesystem id>/<path>/*"` everything below the folder at the path, current and future.
-- `"*"` next to other entries is refused with `400`. An entry listed twice is stored once.
-- An unknown id or role is refused with `400`. So is a malformed entry, such as an environment path. A subtree entry outside `environments` is refused too, and a path entry outside `filesystems`.
-- A capability listed in `capabilities` needs a scope of its kind, unless it is global. Without one the policy is refused with `400`.
-- A policy with scopes but no roles or capabilities grants nothing.
-- A role may hold capabilities whose kind the policy does not scope. Those reach nothing. The `reader` role on a policy with `environments` alone grants `secret:read`, and no `file:read`.
-- Different scopes for the same kind require a second policy. Writing in `app/dev` while reading `app/prod` is two policies, see [Separating duties](#separating-duties).
+#### Global capabilities
 
-#### Grants and the environment tree
+A few capabilities don't have any scope, but rather grant access to a particular ability or API.
 
-Environments form a [tree](../environments.md#environments). A grant on an environment covers that environment alone. What the environment inherits from its ancestors comes through its merged reads, the env file exports, Vault API reads, and interpolation, never through direct reads of the ancestors. An id grants nothing below its environment, and neither does implied access. A [subtree entry](#subtree-entries) is a different mechanism. It applies the policy's grants, writes included, to every environment below the one it names. `environments = ["*"]` covers every environment at any depth.
+- The create capabilities: `environment:create`, `filesystem:create`, `encryption_key:create`, and `provider:create`.
+- The [`role:`](./roles-and-capabilities.md#role-capabilities) capabilities
 
-| Grant      | Sees                                                                                      |
-| ---------- | ----------------------------------------------------------------------------------------- |
-| `app/prod` | `app/prod`'s own secrets, plus what it inherits from `app` through the merged reads above |
-| `app`      | `app` only. Nothing in `app/prod` or any other environment below it                       |
-| `app/*`    | Every environment below `app`, at any depth, now and later. Not `app` itself              |
+The below capabilities grant access which is still be bounded by other policies, ie. `search:read` grants the search API, but it only returns results for resources which the client additionally has `:list` access to.
 
-Writes stay with the granted environment. `secret:update` on `app/prod` never changes a secret stored in `app`. A subtree entry carries every capability of its policy, so `secret:update` over `app/*` writes in every environment below `app`.
+- The dashboard and archive capabilities: [`search:read`, `count:read`, `health:read`, and `archive:list`](./roles-and-capabilities.md#search-dashboard-and-archive).
+- Audit log access: [`log:read`](./roles-and-capabilities.md#audit-log)
 
-Nesting an environment under `app` requires `environment:attach` on `app`. The child serves `app`'s secrets to its own readers. A move under `app` therefore also requires `secret:read` on `app`, and so does a create while implied access is on. Every move also requires `secret:read` on the environments it moves. A move can place them below a [subtree entry](#subtree-entries). See [Attach](#attach).
+#### Environment subtree entries
 
-#### Subtree entries
-
-A subtree entry is an environment id followed by `/*`. It applies every capability the policy grants, writes included, to every environment below that environment, at any depth. An environment created there later is covered at once. The entry does not cover the environment itself. List its id as well to cover both.
-
-| `environments`   | Covers                                |
-| ---------------- | ------------------------------------- |
-| `[app]`          | `app` alone                           |
-| `["app/*"]`      | Everything below `app`, now and later |
-| `[app, "app/*"]` | `app` and everything below it         |
-| `["*"]`          | Every environment                     |
-
-Here `app` stands for the id of `app`.
+A subtree entry is an environment id followed by `/*`. It applies every capability the policy grants, writes included, to every environment below that environment, at any depth. The entry does not cover the environment itself, list its id as well to cover both.
 
 ```hcl
 resource "cicada_policy" "app_team" {
@@ -366,29 +220,18 @@ resource "cicada_policy" "app_team" {
 }
 ```
 
-- **Every environment capability.** The entry applies to the `secret:`, `environment:`, and `mapping:` capabilities. The checkpoint capabilities reach the checkpoints of the secrets below it.
-- **Anchored by id.** The entry follows its environment through renames and moves.
-- **Moves.** An environment moved below the entry is covered from then on. One moved out is not. Every move therefore requires `secret:read` on the environments it moves, see [Naming](#naming).
-- **Archives.** The entry covers the archived environments below it too. A restore shows one to the entry's holders again and requires nothing more.
-- **The entry's own environment.** Archiving it keeps the entry. Purging it drops the entry.
-- **Implied access stays exact.** A group named `app` reads `app` alone.
-- **Pushed to devices.** Creating, moving, or restoring an environment below the entry re-resolves what the connected devices holding it are served. The devices it changes get the catch-all [change event](../mounts.md#when-hooks-run).
-- **Delegation.** Granting a subtree entry requires holding it, see [Subset](#subset).
+Here `app` stands for the id of `app`:
 
-#### Path entries
+| `environments`   | Covers                                |
+| ---------------- | ------------------------------------- |
+| `[app]`          | `app` alone                           |
+| `["app/*"]`      | Everything below `app`|
+| `[app, "app/*"]` | `app` and everything below it         |
+| `["*"]`          | Every environment                     |
 
-A path entry is a filesystem id, a `/`, and a path inside the filesystem. It grants a folder or a file alone, where an id grants the whole filesystem. The entry `"<id>/<path>"` covers the node at the path. With `/*` appended it covers everything below the folder at the path, at any depth. A file added there later is covered at once. The folder entry does not cover the folder itself. List both to cover the folder and its contents.
+#### Filesystem path entries
 
-| `filesystems`                  | Covers                                                                                                                                         |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `[tls]`                        | The whole filesystem                                                                                                                           |
-| `["tls/certs/*"]`              | Everything below the folder `certs`, now and later                                                                                             |
-| `["tls/certs"]`                | The folder `certs` itself. Its modes and settings, not its contents. Its name changes everything below it, so a rename requires a folder entry |
-| `["tls/certs", "tls/certs/*"]` | The folder and everything below it                                                                                                             |
-| `["tls/certs/ca.pem"]`         | That file                                                                                                                                      |
-| `["*"]`                        | Every filesystem                                                                                                                               |
-
-Here `tls` stands for the id of the filesystem `tls`.
+A path entry is a filesystem id followed by a `/<path>` inside the filesystem. The policy then grants that folder or a file alone. With `/*` appended it covers everything below the folder at the path, at any depth. Like [subtree entries](#environment-subtree-entries), the folder entry does not cover the folder itself. List both to cover the folder and its contents.
 
 ```hcl
 # certs/ holds the certificates, synced from a local folder.
@@ -409,6 +252,17 @@ resource "cicada_policy" "cert_readers" {
   filesystems = ["${cicada_filesystem.tls.id}/certs/*"]
 }
 ```
+
+Here `tls` stands for the id of the filesystem `tls`:
+
+| `filesystems`                  | Covers                                                                                                                                         |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[tls]`                        | The whole filesystem                                                                                                                           |
+| `["tls/certs/*"]`              | Everything below the folder `certs`, now and later                                                                                             |
+| `["tls/certs"]`                | The folder `certs` itself. Its modes and settings, not its contents. Its name changes everything below it, so a rename requires a folder entry |
+| `["tls/certs", "tls/certs/*"]` | The folder and everything below it                                                                                                             |
+| `["tls/certs/ca.pem"]`         | That file                                                                                                                                      |
+| `["*"]`                        | Every filesystem                                                                                                                               |
 
 - **Every file capability.** The entry applies to the `file:` capabilities, and to the checkpoint capabilities on the files it covers. The `filesystem:` capabilities stay per whole filesystem.
 - **The way down.** `filesystem:list` on the entry lists the filesystem, and `file:list` on it shows the folders on the way down to the entry. `ListNodes` on an ancestor shows the folder leading to the entry and nothing else there. A folder nothing is held at or below is refused with `403`. `GetFilesystemFiles` returns the covered files alone. Search, the counts, and the archive listings show the covered nodes.
@@ -476,17 +330,17 @@ A policy or role write never grants more than the caller holds.
 - Adding groups to a policy, or enabling it, checks the whole policy. The new members receive all of it.
 - Assigning groups to a user, device, or onboarding key checks what the added groups grant, implied access included. Grants on archived resources count too, since a restore brings them back.
 - Handing over a principal's credential checks what all of its groups grant, not only the added ones. The new holder acts with everything the groups grant. These requests are new `public_keys` on a device (`UpdateDevice`), a recovery key (`CreateRecoveryKey`), and a new `public_key` or rule binding of an onboarding key (`UpdateOnboardingKey`).
-- Updating or resetting a role checks what the change adds to each policy granting the role, on that policy's scopes. It also needs `policy:update` reaching each of those policies, see [Editing and deleting roles](#editing-and-deleting-roles).
+- Updating or resetting a role checks what the change adds to each policy granting the role, on that policy's scopes. It also needs `policy:update` reaching each of those policies, see [Policy scope](#policy-scope).
 - Creating a role checks nothing, since no policy grants a new role yet.
 
-A [subtree entry](#subtree-entries) counts as a grant of its own.
+A [subtree entry](#environment-subtree-entries) counts as a grant of its own.
 
 - Granting `app/*` requires holding the capability over `app/*`, over a subtree entry above it, or over every environment.
 - Grants on every current child of `app` do not cover `app/*`. The entry also grants the children created later.
 - A held `app/*` covers a grant on any environment below `app`, archived ones included. That goes for an id and for a subtree entry.
 - Policy updates, role edits, and group assignments follow the same coverage. An update checks a subtree entry it adds. Removing one adds nothing.
 
-A [path entry](#path-entries) counts as a grant of its own too.
+A [path entry](#filesystem-path-entries) counts as a grant of its own too.
 
 - Granting `tls/certs/web/*` or `tls/certs/web` requires holding the capability on the filesystem `tls`, on the same entry, or on a folder entry above it, such as `tls/certs/*`.
 - Explicit entries on every current child of a folder do not cover the folder's entry. The folder entry also grants the nodes created later.
@@ -544,7 +398,7 @@ A rename or a move always requires its own capability, see [Renames and moves](#
 | Renaming a filesystem   | `filesystem:rename` on it                                                    | `file:read` on it                                     |
 
 - The environments whose path changes are the environment and its descendants.
-- A move requires `secret:read` on the environments it moves, with implied access on or off. It can place them below a [subtree entry](#subtree-entries). The entry's holders then read them. Every move requires the read, so the rule reveals nothing about where subtree entries exist.
+- A move requires `secret:read` on the environments it moves, with implied access on or off. It can place them below a [subtree entry](#environment-subtree-entries). The entry's holders then read them. Every move requires the read, so the rule reveals nothing about where subtree entries exist.
 - A move also requires `environment:attach` and `secret:read` on the new parent, with implied access on or off. See [Attach](#attach).
 
 A restore gives a name back. A group could have taken that name while the resource was archived. A restore therefore follows the same rule.
@@ -552,7 +406,7 @@ A restore gives a name back. A group could have taken that name while the resour
 - Restoring an environment needs `secret:read` on it.
 - Restoring a filesystem needs `file:read` on it.
 - A single restore refused this way answers `403`. A batch restore skips those ids, like the ids without the restore capability.
-- A restore also shows an environment to the holders of the [subtree entries](#subtree-entries) above it again. That requires nothing more. The entries cover archived environments too.
+- A restore also shows an environment to the holders of the [subtree entries](#environment-subtree-entries) above it again. That requires nothing more. The entries cover archived environments too.
 
 ### The base policy
 
@@ -632,7 +486,7 @@ A device is a machine running the Periphery agent, authenticated by its public k
 - New keys and a recovery key take over everything the device's groups grant. Every one of those groups must grant nothing the caller lacks, see [Subset](#subset).
 - Disabled devices cannot access any files. Devices get their groups and [source IP whitelist](#source-ip-whitelists) from a client holding `device:update`, or from the [onboarding key](../setup/connect-devices.mdx) that registered them.
 - These device capabilities reach a device only within the caller's [managed groups](#identity-scope).
-- A device holds the [`secret:`](./roles-and-capabilities.md#secrets) and [`file:`](./roles-and-capabilities.md#files) capabilities alone, whatever its groups grant. See [Devices and workload users](#devices-and-workload-users).
+- A device holds the [`secret:`](./roles-and-capabilities.md#secrets) and [`file:`](./roles-and-capabilities.md#files) capabilities alone, whatever its groups grant. See [Devices](#devices).
 
 ```hcl
 resource "cicada_device" "manual" {
@@ -815,7 +669,7 @@ With no group named `app/prod`, nobody outside `prod-servers`, `operators`, and 
 
 ### Team leads
 
-A team lead can manage their own team's access. Give the lead a policy naming the team in `managed_groups`, with the policy capabilities. The lead then adds members to the team and writes the team's policies. A [subtree entry](#subtree-entries) hands the team the environments the lead creates.
+A team lead can manage their own team's access. Give the lead a policy naming the team in `managed_groups`, with the policy capabilities. The lead then adds members to the team and writes the team's policies. A [subtree entry](#environment-subtree-entries) hands the team the environments the lead creates.
 
 ```hcl
 resource "cicada_policy" "payments_lead" {
@@ -860,7 +714,7 @@ resource "cicada_policy" "payments_team" {
 
 ### Single writer, many readers
 
-One team writes a filesystem, and many devices read one folder of it. A [path entry](#path-entries) grants the folder alone. The devices mount the folder directly.
+One team writes a filesystem, and many devices read one folder of it. A [path entry](#filesystem-path-entries) grants the folder alone. The devices mount the folder directly.
 
 ```hcl
 resource "cicada_filesystem" "tls" {
@@ -934,14 +788,14 @@ Both reads need `policy:read` and the read of the principal. Each must reach the
 | `Implied`     | [Implied access](#implied-access) through the name of one of the principal's groups                                                |
 
 - `all` is `true` for a capability held on everything of its kind. Otherwise `ids` lists where it is held, and `names` gives their names in the same order. An environment's name is its path. An identity capability lists its managed groups in both.
-- `subtrees` lists the environments of the [subtree entries](#subtree-entries) granting the capability, and `subtree_names` their paths. `ids` lists every environment those entries cover now.
-- `paths` lists the [path entries](#path-entries) granting the capability, as the policies write them. `path_names` names each by the filesystem's name followed by the path, as in `tls/certs/*`. `ids` lists no filesystem through them.
+- `subtrees` lists the environments of the [subtree entries](#environment-subtree-entries) granting the capability, and `subtree_names` their paths. `ids` lists every environment those entries cover now.
+- `paths` lists the [path entries](#filesystem-path-entries) granting the capability, as the policies write them. `path_names` names each by the filesystem's name followed by the path, as in `tls/certs/*`. `ids` lists no filesystem through them.
 - `all_kinds` names a container kind a checkpoint capability is held on whole, `Environment` or `Filesystem`, while `all` is `false`. Its `ids` then list the containers of the other kind.
 - A global capability reads `all: true` when held.
 - An admin reads `admin: true`. It holds every capability on everything, and no capability is listed.
 - A disabled principal is listed with what its grants give once it is enabled. Its `enabled` is `false`, and Core refuses its requests meanwhile.
 - `groups` holds the principal's groups. `implied_access` says whether implied access applies to the principal's kind, by the Core config.
-- A device lists the `secret:` and `file:` capabilities and `filesystem:list` alone. See [Devices and workload users](#devices-and-workload-users).
+- A device lists the `secret:` and `file:` capabilities and `filesystem:list` alone. See [Devices](#devices).
 
 ### Explaining a capability
 
@@ -988,8 +842,8 @@ Dana is a user in the `developers` group of [Separating duties](#separating-duti
 | `Disabled`         | The grants give it, but the principal is disabled. Core refuses a disabled principal before any capability counts |
 
 - The target is a resource of the capability's [scope](#scopes) kind. A checkpoint capability accepts an environment or a filesystem. A global capability accepts no target.
-- A grant through a [subtree entry](#subtree-entries) names the entry. Its source lists the entry's environment in `subtrees`, and that environment's path in `subtree_names`.
-- A grant through a [path entry](#path-entries) names the entry in `paths` and `path_names`. A filesystem target asks for the filesystem whole, so a path entry inside it shows under `elsewhere`. Explain the capability on the file or folder instead, with a `Node` target: the entry covering it shows under `matched`.
+- A grant through a [subtree entry](#environment-subtree-entries) names the entry. Its source lists the entry's environment in `subtrees`, and that environment's path in `subtree_names`.
+- A grant through a [path entry](#filesystem-path-entries) names the entry in `paths` and `path_names`. A filesystem target asks for the filesystem whole, so a path entry inside it shows under `elsewhere`. Explain the capability on the file or folder instead, with a `Node` target: the entry covering it shows under `matched`.
 - An identity capability accepts the user, device, or onboarding key it would act on. `matched` holds the grants covering any of the target's groups. `outside_groups` names the target's groups that no grant's managed groups cover. The capability reaches the target only when none is outside. See [Identity scope](#identity-scope).
 - A policy capability accepts the policy it would act on, as `{ "type": "Policy", "id": "<id or name>" }`. Its groups count like a principal's. `outside_groups` names the policy's groups that no grant's managed groups cover. See [Policy scope](#policy-scope).
 - An admin principal reads `admin: true`. It holds every capability on every target.

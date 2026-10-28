@@ -76,7 +76,7 @@ pub struct SearchScope {
 /// The principals of an identity category a client sees: those
 /// whose groups all fall within `groups` (None for any groups), and
 /// for users the admins only when `admins`.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Principals {
   pub groups: Option<Vec<String>>,
   pub admins: bool,

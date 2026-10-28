@@ -33,9 +33,9 @@ A role is a named set of capabilities. Cicada ships the built-in roles below. A 
 
 A capability names one action on one kind of entity, as `area:verb`. It applies to the policy [scope](./index.md#scopes) its row names. A capability whose scope is None is global and needs no scope. The sections below list them by resource.
 
-- A device holds the `secret:` and `file:` capabilities alone. Every other capability reaches users.
+- A device holds the `secret:` and `file:` capabilities, and `filesystem:list`. Every other capability reaches users.
 - `ListCapabilities` serves this catalog, with each capability's scope. The first sentence of each description below is the one it serves and the UI shows. Every user and device may read it, without any capability.
-- Any capability on an entity also shows the entity, see [List and read](./index.md#list-and-read). Otherwise capabilities are independent.
+- Capabilities are independent. Each grants the requests it names, and none implies a list, see [Capabilities](./index.md#capabilities).
 
 ### Secrets
 
@@ -55,7 +55,7 @@ Secrets live in [environments](../environments.md). A policy grants these capabi
 
 ### Files
 
-Files live in [filesystems](../filesystems.md). A policy grants these capabilities over its `filesystems` scope, on whole filesystems or through [path entries](./index.md#path-entries), and a device may hold them.
+Files live in [filesystems](../filesystems.md). A policy grants these capabilities over its `filesystems` scope, on whole filesystems or through [path entries](./index.md#filesystem-path-entries), and a device may hold them.
 
 | Capability     | Scope         | Description                                                                                                                                                                                                                                                   |
 | -------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -140,7 +140,7 @@ A policy grants the [encryption key](../encryption.md) capabilities over its `en
 | `encryption_key:delete`       | `encryption_keys` | Archive encryption keys.                                                                                                                                                                                      |
 | `encryption_key:restore`      | `encryption_keys` | Restore archived encryption keys.                                                                                                                                                                             |
 | `encryption_key:purge`        | `encryption_keys` | Permanently delete archived encryption keys.                                                                                                                                                                  |
-| `encryption_key:wrap`         | `encryption_keys` | Use the key through `WrapKey` / `UnwrapKey`, while it holds the [`kms` flag](../encryption.md#cicada-as-a-kms). Granted to users only, see [The KMS use of keys](./index.md#the-kms-use-of-keys).             |
+| `encryption_key:wrap`         | `encryption_keys` | Use the key through `WrapKey` / `UnwrapKey`, while it holds the [`kms` flag](../encryption.md#cicada-as-a-kms). Granted to users only, see [Cicada as a KMS](../encryption.md#cicada-as-a-kms).             |
 
 ### Providers
 
@@ -217,12 +217,12 @@ The role capabilities are global. They manage the [custom roles](./index.md#cust
 | ------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `role:read`   | None  | List and read roles and the capabilities they hold. Required for `ListRoles` and `GetRole`.                                                                                                                                        |
 | `role:create` | None  | Create custom roles.                                                                                                                                                                                                               |
-| `role:update` | None  | Edit roles and reset built-in roles. The client must also hold `policy:update` reaching every policy granting the role, and what the change adds to them. See [Editing and deleting roles](./index.md#editing-and-deleting-roles). |
+| `role:update` | None  | Edit roles and reset built-in roles. The client must also hold `policy:update` reaching every policy granting the role, and what the change adds to them. See [Policy scope](./index.md#policy-scope). |
 | `role:delete` | None  | Delete custom roles.                                                                                                                                                                                                               |
 
 ### Audit log
 
-`log:read` is global. It reads the [audit log](../audit-logs.md).
+`log:read` is global. It reads the [audit log](../audit-logs.md) of what the client's other capabilities list, and all of it for an admin, see [Viewing the trail](../audit-logs.md#viewing-the-trail).
 
 | Capability | Scope | Description                                    |
 | ---------- | ----- | ---------------------------------------------- |

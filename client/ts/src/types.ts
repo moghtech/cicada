@@ -5660,7 +5660,8 @@ export interface FindSecret {
  * its `count`, and a request addressing several resources (a
  * batch delete, a secret create recorded against the secret and
  * its environment) counts once per resource. Failed requests are
- * counted separately as errors. Needs `log:read`, like [ListLogs].
+ * counted separately as errors. Needs `log:read`, and counts the
+ * records [ListLogs] shows the client.
  * Response: [GetActivityResponse].
  */
 export interface GetActivity {
@@ -7094,7 +7095,9 @@ export enum LogSortBy {
 
 /**
  * List audit logs, most recent first, at most 1000 per page (see
- * `limit`). Needs `log:read`.
+ * `limit`). Needs `log:read`. An admin lists every record, another
+ * client the records of what its other capabilities list, its own,
+ * and those without a target of the principals it reaches.
  * Response: [ListLogsResponse].
  */
 export interface ListLogs {
