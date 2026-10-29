@@ -125,7 +125,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   BuiltinRole {
     name: "environment-manager",
     description: "Manage environments and secret mappings. Does not \
-      include purging.",
+      include purging or access to secret values.",
     includes: &[],
     capabilities: &[
       EnvironmentList,
@@ -149,7 +149,8 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   },
   BuiltinRole {
     name: "filesystem-manager",
-    description: "Manage filesystems. Does not include purging.",
+    description: "Manage filesystems. Does not include purging or \
+      access to file contents.",
     includes: &[],
     capabilities: &[
       FilesystemList,
@@ -182,7 +183,9 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   BuiltinRole {
     name: "data-manager",
     description: "Manage secrets, files, environments, filesystems, \
-      secret mappings, and checkpoints. Does not include purging.",
+      secret mappings, and checkpoints. Includes full read / write \
+      access to secret values and file contents. Does not include \
+      purging.",
     includes: &[
       "writer",
       "environment-manager",
