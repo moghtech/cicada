@@ -561,7 +561,7 @@
     "capability": "log:read",
     "area": "log",
     "scope_kind": "global",
-    "description": "Read the audit log and the activity it charts."
+    "description": "Read the audit log and dashboard activity charts."
   },
   {
     "capability": "search:read",

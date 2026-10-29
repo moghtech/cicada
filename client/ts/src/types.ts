@@ -767,7 +767,7 @@ export enum Capability {
 	RoleUpdate = "role:update",
 	/** Delete custom roles. */
 	RoleDelete = "role:delete",
-	/** Read the audit log and the activity it charts. */
+	/** Read the audit log and dashboard activity charts. */
 	LogRead = "log:read",
 	/** Search names across every kind of entity. */
 	SearchRead = "search:read",

@@ -469,7 +469,7 @@ pub enum Capability {
   RoleDelete,
 
   // ==== LOG ====
-  /// Read the audit log and the activity it charts.
+  /// Read the audit log and dashboard activity charts.
   #[serde(rename = "log:read")]
   #[strum(serialize = "log:read")]
   LogRead,
