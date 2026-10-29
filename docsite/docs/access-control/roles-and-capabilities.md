@@ -1,45 +1,12 @@
 # Roles and Capabilities
 
-This page lists the built-in roles and every capability, for reference. A [policy](./index.md#policies) grants them to its groups over its scopes. [Access Control](./index.md) explains how the grants work.
-
-## Roles
-
-A role is a named set of capabilities. Cicada ships the built-in roles below. A policy grants one by its name, as in `roles = ["writer"]`. A policy grants a single capability without a role, as in `capabilities = ["encryption_key:wrap"]`. [Custom roles](./index.md#custom-roles) hold sets of your own.
-
-| Role                  | Description                                                                                                     | Capabilities                                                                                                                                                                                                                                                                                                                                                      |
-| --------------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `base`                | Use search, the dashboard, and the archive overview.                                                            | `search:read`, `count:read`, `health:read`, `archive:list`                                                                                                                                                                                                                                                                                                        |
-| `reader`              | Read secret values and file contents.                                                                           | `secret:list`, `secret:read`, `file:list`, `file:read`, `environment:list`, `mapping:list`, `filesystem:list`                                                                                                                                                                                                                                                     |
-| `editor`              | Read and update existing secrets and files.                                                                     | `reader` + `secret:update`, `file:update`                                                                                                                                                                                                                                                                                                                         |
-| `writer`              | Read, create, update, rename, move, archive, and restore secrets and files.                                     | `editor` + `secret:create`, `secret:rename`, `secret:move`, `secret:delete`, `secret:restore`, `file:create`, `file:rename`, `file:move`, `file:delete`, `file:restore`                                                                                                                                                                                           |
-| `environment-manager` | Manage environments and secret mappings. Does not include purging.                                              | `environment:list`, `environment:create`, `environment:update`, `environment:rename`, `environment:move`, `environment:attach`, `environment:delete`, `environment:restore`, `mapping:list`, `mapping:create`, `mapping:update`, `mapping:move`, `mapping:delete`, `encryption_key:list`, `encryption_key:attach`, `provider:list`, `provider:attach`             |
-| `filesystem-manager`  | Manage filesystems. Does not include purging.                                                                   | `filesystem:list`, `filesystem:create`, `filesystem:update`, `filesystem:rename`, `filesystem:source`, `filesystem:delete`, `filesystem:restore`, `encryption_key:list`, `encryption_key:attach`, `provider:list`, `provider:attach`                                                                                                                              |
-| `checkpoint-manager`  | Manage the checkpoints of secrets and files. Does not include access to secret values or file contents.         | `secret:list`, `file:list`, `environment:list`, `filesystem:list`, `checkpoint:update`, `checkpoint:delete`                                                                                                                                                                                                                                                       |
-| `data-manager`        | Manage secrets, files, environments, filesystems, secret mappings, and checkpoints. Does not include purging.   | `writer`, `environment-manager`, `filesystem-manager`, `checkpoint-manager`                                                                                                                                                                                                                                                                                       |
-| `key-manager`         | Manage encryption keys. Does not include purging, key custody, or use through `WrapKey` / `UnwrapKey`.          | `encryption_key:list`, `encryption_key:read`, `encryption_key:create`, `encryption_key:update`, `encryption_key:rename`, `encryption_key:initialize`, `encryption_key:uninitialize`, `encryption_key:rotate`, `encryption_key:attach`, `encryption_key:delete`, `encryption_key:restore`                                                                          |
-| `provider-manager`    | Manage providers. Does not include purging.                                                                     | `provider:list`, `provider:read`, `provider:create`, `provider:update`, `provider:connect`, `provider:attach`, `provider:delete`, `provider:restore`                                                                                                                                                                                                              |
-| `device-manager`      | Manage devices and onboarding keys.                                                                             | `device:list`, `device:read`, `device:create`, `device:update`, `device:credential`, `device:command`, `device:delete`, `onboarding_key:list`, `onboarding_key:read`, `onboarding_key:create`, `onboarding_key:update`, `onboarding_key:delete`                                                                                                                   |
-| `user-manager`        | Manage users. Does not include admins.                                                                          | `user:list`, `user:read`, `user:create`, `user:update`, `user:assign`, `user:session`, `user:credential`, `user:delete`                                                                                                                                                                                                                                                          |
-| `auditor`             | Read the audit log and the metadata of every entity. Does not include access to secret values or file contents. | `base` + `log:read`, `secret:list`, `file:list`, `mapping:list`, `environment:list`, `filesystem:list`, `encryption_key:list`, `encryption_key:read`, `provider:list`, `provider:read`, `device:list`, `device:read`, `onboarding_key:list`, `onboarding_key:read`, `user:list`, `user:read`, `policy:read`, `role:read`                                          |
-| `manager`             | Every capability, including purging and key custody.                                                            | `data-manager`, `key-manager`, `provider-manager`, `device-manager`, `user-manager`, `auditor` + `encryption_key:custody`, `encryption_key:wrap`, `secret:purge`, `file:purge`, `environment:purge`, `filesystem:purge`, `encryption_key:purge`, `provider:purge`, `policy:create`, `policy:update`, `policy:delete`, `role:create`, `role:update`, `role:delete` |
-
-- A built-in role holds the capabilities of the roles it includes, named before the `+`.
-- A role named after an area, such as `key-manager`, manages that one kind of entity. `data-manager` groups `writer` with the managers of environments, filesystems, and checkpoints. `manager` groups every role.
-- The table shows each role as Cicada defines it. Core keeps a built-in role at its definition until someone edits the role, see [Built-in roles](./index.md#built-in-roles).
-- `base` is what the [base policy](./index.md#the-base-policy) grants every user.
-- `manager` holds every capability. No other built-in role purges or takes [key custody](../encryption.md#providers-with-keys-on-them).
+This page lists every capability with its description, followed by the built-in roles. Use it for reference when building policies.
 
 ## Capabilities
 
-A capability names one action on one kind of entity, as `area:verb`. It applies to the policy [scope](./index.md#scopes) its row names. A capability whose scope is None is global and needs no scope. The sections below list them by resource.
-
-- A device holds the `secret:` and `file:` capabilities, and `filesystem:list`. Every other capability reaches users.
-- `ListCapabilities` serves this catalog, with each capability's scope. The first sentence of each description below is the one it serves and the UI shows. Every user and device may read it, without any capability.
-- Capabilities are independent. Each grants the requests it names, and none implies a list, see [Capabilities](./index.md#capabilities).
-
 ### Secrets
 
-Secrets live in [environments](../environments.md). A policy grants these capabilities over its `environments` scope, and a device may hold them.
+Secrets live in [environments](../environments.md). A policy grants these capabilities over its [`environments` scope](./index.md#scopes), which supports [subtree entries](./index.md#environment-subtree-entries). They can be granted to devices.
 
 | Capability       | Scope          | Description                                                                                                                                                                                                      |
 | ---------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -55,7 +22,7 @@ Secrets live in [environments](../environments.md). A policy grants these capabi
 
 ### Files
 
-Files live in [filesystems](../filesystems.md). A policy grants these capabilities over its `filesystems` scope, on whole filesystems or through [path entries](./index.md#filesystem-path-entries), and a device may hold them.
+Files live in [filesystems](../filesystems.md). A policy grants these capabilities over its [`filesystems` scope](./index.md#scopes), which supports [path entries](./index.md#filesystem-path-entries). They can be granted to devices.
 
 | Capability     | Scope         | Description                                                                                                                                                                                                                                                   |
 | -------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -71,7 +38,7 @@ Files live in [filesystems](../filesystems.md). A policy grants these capabiliti
 
 ### Environments
 
-The environment capabilities manage the [environments](../environments.md) themselves, over the `environments` scope. `environment:create` is global.
+The environment capabilities manage the [environments](../environments.md) themselves, over the `environments` scope. `environment:create` is global. They cannot be granted to devices.
 
 | Capability            | Scope          | Description                                                                                                                                                                                                                                                                                |
 | --------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -87,7 +54,7 @@ The environment capabilities manage the [environments](../environments.md) thems
 
 ### Secret mappings
 
-A [secret mapping](../environments.md#external-secret-providers) serves a provider's secrets into an environment. A policy grants these capabilities over its `environments` scope.
+A [secret mapping](../environments.md#external-secret-providers) serves a provider's secrets into an environment. A policy grants these capabilities over its `environments` scope. They cannot be granted to devices.
 
 | Capability       | Scope          | Description                                                                                                                                               |
 | ---------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -99,7 +66,7 @@ A [secret mapping](../environments.md#external-secret-providers) serves a provid
 
 ### Filesystems
 
-The filesystem capabilities manage the [filesystems](../filesystems.md) themselves, over the `filesystems` scope. `filesystem:create` is global.
+The filesystem capabilities manage the [filesystems](../filesystems.md) themselves, over the `filesystems` scope. `filesystem:create` is global. They cannot be granted to devices.
 
 | Capability           | Scope         | Description                                                                                                                                                                                                                |
 | -------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -114,7 +81,7 @@ The filesystem capabilities manage the [filesystems](../filesystems.md) themselv
 
 ### Checkpoints
 
-The checkpoint capabilities apply to the checkpoint's container, the secret's environment or the file's filesystem. Listing and reading a checkpoint follows its secret or file, see [Reading checkpoints](../checkpoints.md#reading-checkpoints).
+The checkpoint capabilities apply to the checkpoint's container resource, ie. a secret's environment or a file's filesystem. Listing / reading a checkpoint follows the grant on the associated secret or file, see [Reading checkpoints](../checkpoints.md#reading-checkpoints). They cannot be granted to devices.
 
 | Capability          | Scope                          | Description                                                                                                                                                            |
 | ------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -123,7 +90,7 @@ The checkpoint capabilities apply to the checkpoint's container, the secret's en
 
 ### Encryption keys
 
-A policy grants the [encryption key](../encryption.md) capabilities over its `encryption_keys` scope. `encryption_key:create` is global. `encryption_key:wrap` is the KMS use of a key, by users only.
+A policy grants the [encryption key](../encryption.md) capabilities over its `encryption_keys` scope. `encryption_key:create` is global. They cannot be granted to devices.
 
 | Capability                    | Scope             | Description                                                                                                                                                                                                                  |
 | ----------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -140,11 +107,11 @@ A policy grants the [encryption key](../encryption.md) capabilities over its `en
 | `encryption_key:delete`       | `encryption_keys` | Archive encryption keys.                                                                                                                                                                                                     |
 | `encryption_key:restore`      | `encryption_keys` | Restore archived encryption keys.                                                                                                                                                                                            |
 | `encryption_key:purge`        | `encryption_keys` | Permanently delete archived encryption keys.                                                                                                                                                                                 |
-| `encryption_key:wrap`         | `encryption_keys` | Use the key through `WrapKey` / `UnwrapKey`, while it holds the [`kms` flag](../encryption.md#cicada-as-a-kms). Granted to users only, see [Cicada as a KMS](../encryption.md#cicada-as-a-kms).                              |
+| `encryption_key:wrap`         | `encryption_keys` | Use the key through `WrapKey` / `UnwrapKey`, while it holds the [`kms` flag](../encryption.md#cicada-as-a-kms). See [Cicada as a KMS](../encryption.md#cicada-as-a-kms).                                                     |
 
 ### Providers
 
-The provider capabilities manage the [providers](../providers.md) over the `providers` scope. `provider:create` is global.
+The provider capabilities manage the [providers](../providers.md) over the `providers` scope. `provider:create` is global. They cannot be granted to devices.
 
 | Capability         | Scope       | Description                                                                                                                                                                                                                                      |
 | ------------------ | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -160,7 +127,7 @@ The provider capabilities manage the [providers](../providers.md) over the `prov
 
 ### Devices
 
-The device capabilities reach the [devices](../setup/connect-devices.mdx) in the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope).
+The device capabilities reach the [devices](../setup/connect-devices.mdx) in scope of the policy's `managed_groups`, see [Identity scope](./index.md#identity-scope). They cannot be granted to devices.
 
 | Capability          | Scope            | Description                                                                                         |
 | ------------------- | ---------------- | --------------------------------------------------------------------------------------------------- |
@@ -174,7 +141,7 @@ The device capabilities reach the [devices](../setup/connect-devices.mdx) in the
 
 ### Onboarding keys
 
-The onboarding key capabilities reach the [onboarding keys](../setup/connect-devices.mdx#onboard-with-an-onboarding-key) in the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope).
+The onboarding key capabilities reach the [onboarding keys](../setup/connect-devices.mdx#onboard-with-an-onboarding-key) in scope of the policy's `managed_groups`. See [Identity scope](./index.md#identity-scope). They cannot be granted to devices.
 
 | Capability              | Scope            | Description                                                                                   |
 | ----------------------- | ---------------- | --------------------------------------------------------------------------------------------- |
@@ -186,22 +153,22 @@ The onboarding key capabilities reach the [onboarding keys](../setup/connect-dev
 
 ### Users
 
-The user capabilities reach the [users](./index.md#users) without admin in the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope).
+The user capabilities reach the [users](./index.md#users) without admin in scope of the policy's `managed_groups`, see [Identity scope](./index.md#identity-scope). They cannot be granted to devices.
 
-| Capability        | Scope            | Description                                                                         |
-| ----------------- | ---------------- | ----------------------------------------------------------------------------------- |
-| `user:list`       | `managed_groups` | List other users' names and avatars.                                                |
-| `user:read`       | `managed_groups` | Read the full records of users without admin.                                       |
-| `user:create`     | `managed_groups` | Create users without admin, their password included.                                |
-| `user:update`     | `managed_groups` | Change a user's username, enabled state, groups, and whitelist.                     |
-| `user:assign`     | `managed_groups` | Add or remove the managed groups on any user, and list the members of those groups. |
-| `user:session`    | `managed_groups` | End another user's sessions.                                                        |
-| `user:credential` | `managed_groups` | Manage another user's API keys and signing keys.                                    |
-| `user:delete`     | `managed_groups` | Delete users.                                                                       |
+| Capability        | Scope            | Description                                                                                                                              |
+| ----------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `user:list`       | `managed_groups` | List other users' names and avatars.                                                                                                     |
+| `user:read`       | `managed_groups` | Read the full records of users without admin.                                                                                            |
+| `user:create`     | `managed_groups` | Create users without admin, their password included.                                                                                     |
+| `user:update`     | `managed_groups` | Change a user's username, enabled state, groups, and whitelist.                                                                          |
+| `user:assign`     | `managed_groups` | Add or remove the managed groups on any user, and list the members of those groups. See [Assigning groups](./index.md#assigning-groups). |
+| `user:session`    | `managed_groups` | End another user's sessions.                                                                                                             |
+| `user:credential` | `managed_groups` | Manage another user's API keys and signing keys.                                                                                         |
+| `user:delete`     | `managed_groups` | Delete users.                                                                                                                            |
 
 ### Policies
 
-The policy capabilities reach the [policies](./index.md#policies) of the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope). A lead reads and writes the policies of its own groups alone.
+The policy capabilities reach the [policies](./index.md#policies) in scope of the policy's `managed_groups`, see [Identity scope](./index.md#identity-scope). A lead reads and writes the policies of its own groups alone. They cannot be granted to devices.
 
 | Capability      | Scope            | Description                                                                                                                                  |
 | --------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -212,18 +179,18 @@ The policy capabilities reach the [policies](./index.md#policies) of the caller'
 
 ### Roles {#role-capabilities}
 
-The role capabilities are global. They manage the [custom roles](./index.md#custom-roles) and the [built-in roles](./index.md#built-in-roles).
+The role capabilities are global. They allow users to manage both the [built-in roles](./index.md#built-in-roles) and the [custom roles](./index.md#custom-roles). They cannot be granted to devices.
 
-| Capability    | Scope | Description                                                                                                                                                                                                |
-| ------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `role:read`   | None  | List and read roles and the capabilities they hold. Required for `ListRoles` and `GetRole`.                                                                                                                |
-| `role:create` | None  | Create custom roles.                                                                                                                                                                                       |
-| `role:update` | None  | Edit roles and reset built-in roles. The client must also hold `policy:update` reaching every policy granting the role, and what the change adds to them. See [Identity scope](./index.md#identity-scope). |
-| `role:delete` | None  | Delete custom roles.                                                                                                                                                                                       |
+| Capability    | Scope | Description                                                                                                                                                                                                                                  |
+| ------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `role:read`   | None  | List and read roles and the capabilities they hold. Required for `ListRoles` and `GetRole`.                                                                                                                                                  |
+| `role:create` | None  | Create custom roles.                                                                                                                                                                                                                         |
+| `role:update` | None  | Edit roles and reset built-in roles. The client must also hold `policy:update` reaching every policy granting the role, and themselves already be granted any new access the role change grants by the [subset rule](./index.md#delegation). |
+| `role:delete` | None  | Delete custom roles. Built-in roles cannot be deleted.                                                                                                                                                                                       |
 
 ### Audit log
 
-`log:read` is global. It reads the [audit log](../audit-logs.md) of what the client's other capabilities list, and all of it for an admin, see [Viewing the trail](../audit-logs.md#viewing-the-trail).
+`log:read` is global. It allows clients to read the [audit logs](../audit-logs.md) only within the scope of what the client is granted by other policies, see [Viewing the audit trail](../audit-logs.md#viewing-the-audit-trail). It cannot be granted to devices.
 
 | Capability | Scope | Description                                    |
 | ---------- | ----- | ---------------------------------------------- |
@@ -231,7 +198,7 @@ The role capabilities are global. They manage the [custom roles](./index.md#cust
 
 ### Search, dashboard, and archive
 
-These reads are global. Each covers only the entities the caller's other capabilities list, and the `base` role holds them all.
+These reads grants are global. Each is restricted only to results within the scope of what the client is granted by other policies. The [`base` role / policy](./index.md#the-base-policy) grants these to all users by default. They cannot be granted to devices.
 
 | Capability     | Scope | Description                                      |
 | -------------- | ----- | ------------------------------------------------ |
@@ -239,3 +206,22 @@ These reads are global. Each covers only the entities the caller's other capabil
 | `count:read`   | None  | Count entities for the dashboard.                |
 | `health:read`  | None  | Read what needs attention on the dashboard.      |
 | `archive:list` | None  | List archived resources in the archive overview. |
+
+## Roles
+
+| Role                  | Description                                                                                                     | Capabilities                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `base`                | Use search, the dashboard, and the archive overview.                                                            | `search:read`, `count:read`, `health:read`, `archive:list`                                                                                                                                                                                                                                                                                                        |
+| `reader`              | Read secret values and file contents.                                                                           | `secret:list`, `secret:read`, `file:list`, `file:read`, `environment:list`, `mapping:list`, `filesystem:list`                                                                                                                                                                                                                                                     |
+| `editor`              | Read and update existing secrets and files.                                                                     | `reader` + `secret:update`, `file:update`                                                                                                                                                                                                                                                                                                                         |
+| `writer`              | Read, create, update, rename, move, archive, and restore secrets and files.                                     | `editor` + `secret:create`, `secret:rename`, `secret:move`, `secret:delete`, `secret:restore`, `file:create`, `file:rename`, `file:move`, `file:delete`, `file:restore`                                                                                                                                                                                           |
+| `environment-manager` | Manage environments and secret mappings. Does not include purging.                                              | `environment:list`, `environment:create`, `environment:update`, `environment:rename`, `environment:move`, `environment:attach`, `environment:delete`, `environment:restore`, `mapping:list`, `mapping:create`, `mapping:update`, `mapping:move`, `mapping:delete`, `encryption_key:list`, `encryption_key:attach`, `provider:list`, `provider:attach`             |
+| `filesystem-manager`  | Manage filesystems. Does not include purging.                                                                   | `filesystem:list`, `filesystem:create`, `filesystem:update`, `filesystem:rename`, `filesystem:source`, `filesystem:delete`, `filesystem:restore`, `encryption_key:list`, `encryption_key:attach`, `provider:list`, `provider:attach`                                                                                                                              |
+| `checkpoint-manager`  | Manage the checkpoints of secrets and files. Does not include access to secret values or file contents.         | `secret:list`, `file:list`, `environment:list`, `filesystem:list`, `checkpoint:update`, `checkpoint:delete`                                                                                                                                                                                                                                                       |
+| `data-manager`        | Manage secrets, files, environments, filesystems, secret mappings, and checkpoints. Does not include purging.   | `writer`, `environment-manager`, `filesystem-manager`, `checkpoint-manager`                                                                                                                                                                                                                                                                                       |
+| `key-manager`         | Manage encryption keys. Does not include purging, key custody, or use through `WrapKey` / `UnwrapKey`.          | `encryption_key:list`, `encryption_key:read`, `encryption_key:create`, `encryption_key:update`, `encryption_key:rename`, `encryption_key:initialize`, `encryption_key:uninitialize`, `encryption_key:rotate`, `encryption_key:attach`, `encryption_key:delete`, `encryption_key:restore`                                                                          |
+| `provider-manager`    | Manage providers. Does not include purging.                                                                     | `provider:list`, `provider:read`, `provider:create`, `provider:update`, `provider:connect`, `provider:attach`, `provider:delete`, `provider:restore`                                                                                                                                                                                                              |
+| `device-manager`      | Manage devices and onboarding keys.                                                                             | `device:list`, `device:read`, `device:create`, `device:update`, `device:credential`, `device:command`, `device:delete`, `onboarding_key:list`, `onboarding_key:read`, `onboarding_key:create`, `onboarding_key:update`, `onboarding_key:delete`                                                                                                                   |
+| `user-manager`        | Manage users. Does not include admins.                                                                          | `user:list`, `user:read`, `user:create`, `user:update`, `user:assign`, `user:session`, `user:credential`, `user:delete`                                                                                                                                                                                                                                           |
+| `auditor`             | Read the audit log and the metadata of every entity. Does not include access to secret values or file contents. | `base` + `log:read`, `secret:list`, `file:list`, `mapping:list`, `environment:list`, `filesystem:list`, `encryption_key:list`, `encryption_key:read`, `provider:list`, `provider:read`, `device:list`, `device:read`, `onboarding_key:list`, `onboarding_key:read`, `user:list`, `user:read`, `policy:read`, `role:read`                                          |
+| `manager`             | Every capability, including purging and key custody.                                                            | `data-manager`, `key-manager`, `provider-manager`, `device-manager`, `user-manager`, `auditor` + `encryption_key:custody`, `encryption_key:wrap`, `secret:purge`, `file:purge`, `environment:purge`, `filesystem:purge`, `encryption_key:purge`, `provider:purge`, `policy:create`, `policy:update`, `policy:delete`, `role:create`, `role:update`, `role:delete` |

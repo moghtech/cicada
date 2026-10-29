@@ -276,7 +276,7 @@ A prefix entry is a group name followed by `/*`, such as `payments/*`. It puts e
 
 #### Assigning groups
 
-`user:assign` is scoped a bit differently to enable [cross-team user management](#team-leads). When granted on a policy, the `managed_groups` instead are interpreted as **the groups a client may add and remove from _any_ non-admin user**. For example, a client granted `user:assign` with `managed_groups = "billing"` then controls which users are _in_ the `billing` group. Nothing else about users is in reach without other capabilities.
+`user:assign` is scoped a bit differently to enable [cross-team user management](#team-leads). When granted on a policy, the `managed_groups` instead are interpreted as **the groups a client may add and remove from _any_ non-admin user**. For example, a client granted `user:assign` with `managed_groups = ["billing"]` then controls which users are _in_ the `billing` group. Nothing else about users is in reach without other capabilities.
 
 :::note
 The client still cannot add a group which grants more access than that client holds, by the [subset rule](#delegation).

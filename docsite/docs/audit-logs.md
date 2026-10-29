@@ -118,28 +118,28 @@ audit_log_retention_days = 90 # CICADA_AUDIT_LOG_RETENTION_DAYS
 
 </details>
 
-## Viewing the trail
+## Viewing the audit trail
 
 The logs require [`log:read`](./access-control/roles-and-capabilities.md#audit-log), on the UI's **Logs** page or over the `ListLogs` API, newest first. The dashboard also charts them per day and ranks the busiest clients, methods, filesystems, and environments via `GetActivity`.
 
 An admin sees every record. Another client sees the records of the resources its other capabilities list, its own records, and the logins and failed requests of the principals it reaches. The dashboard counts the same records. A record shows when the client holds the capability for its target.
 
-| Record about                                                  | Shown by                                                                                                                                    |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| An environment                                                | `environment:list` on it                                                                                                                    |
+| Record about                                                   | Shown by                                                                                                                                 |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| An environment                                                 | `environment:list` on it                                                                                                                 |
 | A secret, a read of its environment's secrets, its checkpoints | `secret:list` on the environment. A read interpolating or exporting an environment shows to the listers of every environment it revealed |
-| A secret mapping                                              | `mapping:list` on its environment                                                                                                           |
-| A filesystem                                                  | `filesystem:list` on it                                                                                                                     |
-| A file, its checkpoints                                       | `file:list` on the whole filesystem. A [path entry](./access-control/index.md#filesystem-path-entries) shows no records                               |
-| An encryption key, a provider                                 | `encryption_key:list`, `provider:list` on it                                                                                                |
-| A user, their API keys, tokens, signing keys, and logins      | `user:read` reaching the user. Admin users' records stay with admins                                                                        |
-| A device, its recovery keys                                   | `device:list` reaching the device                                                                                                           |
-| An onboarding key                                             | `onboarding_key:list` reaching it                                                                                                           |
-| A policy                                                      | `policy:read` reaching it                                                                                                                   |
-| A role                                                        | `role:read`                                                                                                                                 |
-| A failed request naming no target                             | Reaching its actor, by `user:read`, `device:list`, or `onboarding_key:list`                                                                 |
-| Core's own work, such as the startup sync of workload users   | `user:read` on every group                                                                                                                  |
-| A login provider, a trusted issuer                            | Admins only                                                                                                                                 |
+| A secret mapping                                               | `mapping:list` on its environment                                                                                                        |
+| A filesystem                                                   | `filesystem:list` on it                                                                                                                  |
+| A file, its checkpoints                                        | `file:list` on the whole filesystem. A [path entry](./access-control/index.md#filesystem-path-entries) shows no records                  |
+| An encryption key, a provider                                  | `encryption_key:list`, `provider:list` on it                                                                                             |
+| A user, their API keys, tokens, signing keys, and logins       | `user:read` reaching the user. Admin users' records stay with admins                                                                     |
+| A device, its recovery keys                                    | `device:list` reaching the device                                                                                                        |
+| An onboarding key                                              | `onboarding_key:list` reaching it                                                                                                        |
+| A policy                                                       | `policy:read` reaching it                                                                                                                |
+| A role                                                         | `role:read`                                                                                                                              |
+| A failed request naming no target                              | Reaching its actor, by `user:read`, `device:list`, or `onboarding_key:list`                                                              |
+| Core's own work, such as the startup sync of workload users    | `user:read` on every group                                                                                                               |
+| A login provider, a trusted issuer                             | Admins only                                                                                                                              |
 
 - The records of a purged mapping, checkpoint, or credential show to admins alone. Their target is gone, so nothing says which environment, filesystem, or user they belonged to.
 - The `targets`, `involving`, and other filters apply on top. A filter never widens what the client sees.
