@@ -587,7 +587,7 @@ resource "cicada_policy" "payments_editors" {
 
 ### Single writer, many readers
 
-One client may write a filesystem while many devices read it. This example has a single writer loading TLS certificates via DNS-01 challenge, which storing both certificates and DNS account credentials in the filesystem. The credentials are only for the writers, so a [path entry](#filesystem-path-entries) is used to grant readers only the certificates under `certs/*`. Proxy devices mount this folder on tmpfs and use [change hooks](../mounts.md#change-hooks) to reload the reverse proxy when certificates change.
+One client may write a filesystem while many devices read it. This example has a single writer loading TLS certificates via DNS-01 challenge, which storing both certificates and DNS account credentials in the filesystem. The credentials are only for the writers, so a [path entry](#filesystem-path-entries) is used to grant readers only the certificates under `certs/*`. Proxy devices mount this folder on tmpfs and use [change hooks](../mounts.md#container-restart-or-signal-containers) to reload the reverse proxy when certificates change.
 
 ```hcl
 resource "cicada_filesystem" "tls" {
@@ -618,11 +618,5 @@ resource "cicada_onboarding_key" "tls_readers" {
 
 ```sh title="Periphery Environment"
 CICADA_FILESYSTEMS="tls|remote=certs|local=certs" # mount the certs at /run/cicada/tls/certs
-CICADA_HOOKS="tls|http=" # trigger graceful caddy reload
+CICADA_HOOKS="tls|container=nginx|signal=HUP"     # nginx reloads its certificates
 ```
-
-- A device in `tls-readers` sees `certs` and its files. It sees nothing of `creds`, and nothing else at the root.
-- A whole mount of `tls` (`filesystems = ["tls"]`) works too. It holds the way down to `certs` and the folder's files, nothing else.
-- A file the writers add below `certs` reaches the devices at once. A file added to `creds` never does.
-- The writers rename, move, and copy within `tls`. Each requires `file:read` on what it changes and `file:create` where it lands. The `writer` role holds both on the whole filesystem.
-- The folder need not exist when the policy is applied. A `cicada_filesystem_folder` syncing `certs/` later is covered as soon as it lands.
