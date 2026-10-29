@@ -271,8 +271,8 @@ pub enum Capability {
   #[strum(serialize = "encryption_key:attach")]
   EncryptionKeyAttach,
   /// Take custody of the key, which covers moving it to another
-  /// provider and changing the connection of the provider it lives
-  /// on.
+  /// provider, changing the connection of the provider it lives on,
+  /// and its kms flag.
   #[serde(rename = "encryption_key:custody")]
   #[strum(serialize = "encryption_key:custody")]
   EncryptionKeyCustody,

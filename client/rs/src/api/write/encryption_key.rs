@@ -36,7 +36,8 @@ pub fn create_encryption_key() {}
 /// the key lives. Needs `encryption_key:create`, and
 /// `provider:attach` on an External key's provider. An absolute
 /// Disk `path`, adopting a key that already exists, and the `app`
-/// and `kms` flags take an admin (see `path`, `app`, `kms`).
+/// flag take an admin, the `kms` flag `encryption_key:custody` on
+/// every key (see `path`, `app`, `kms`).
 /// Response: [CreateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Clone, Serialize, Deserialize, Resolve)]
@@ -112,7 +113,8 @@ pub struct CreateEncryptionKey {
   /// [WrapKey](crate::api::read::WrapKey) /
   /// [UnwrapKey](crate::api::read::UnwrapKey) api, callable by the
   /// users holding `encryption_key:wrap` on it (each call audited).
-  /// Admin only.
+  /// Needs `encryption_key:custody` on every key, as the new key
+  /// is in no scope yet: otherwise create the key, then flag it.
   #[serde(default)]
   pub kms: bool,
   /// Create the key as the explicit default for newly encrypted
@@ -268,9 +270,10 @@ pub struct UpdateEncryptionKey {
   /// holding `encryption_key:wrap` on it may call the api naming it
   /// (each call audited). `false` unsets it, cutting those Cores
   /// off (their keys stop loading). Any number of keys may hold the
-  /// flag. Admin only whenever it changes the flag (`true`, or
-  /// `false` on a key holding it), and so are uninitializing,
-  /// archiving and permanently deleting a key holding it.
+  /// flag. Needs `encryption_key:custody` on the key whenever it
+  /// changes the flag (`true`, or `false` on a key holding it), and
+  /// so do uninitializing, archiving and permanently deleting a key
+  /// holding it.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub kms: Option<bool>,
   /// Switch the cipher the key encrypts with, and re-encrypt
@@ -377,9 +380,9 @@ pub fn uninitialize_encryption_key() {}
 /// again. So does a key a login provider's client secret still
 /// rests under, and any key on the load chain of either (a
 /// bootstrap key of a provider they load through): their providers
-/// show as disabled until it loads again. So does a key holding the
-/// `kms` flag: the Cores wrapped under it cannot load their keys
-/// until it loads again.
+/// show as disabled until it loads again. A key holding the `kms`
+/// flag takes `encryption_key:custody` on it: the Cores wrapped
+/// under it cannot load their keys until it loads again.
 /// Response: [UninitializeEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -531,11 +534,11 @@ pub fn delete_encryption_key() {}
 /// them. It either lands first (and the delete is refused) or
 /// waits for the archive.
 ///
-/// Archiving the app key takes an admin (403 otherwise), and so do
+/// Archiving the app key takes an admin (403 otherwise), and
 /// archiving and permanently deleting a key holding the `kms` flag
-/// (it survives the archive): the Cores wrapped under it pause
-/// until the key is restored, and lose their keys for good once it
-/// is purged.
+/// (it survives the archive) `encryption_key:custody` on it: the
+/// Cores wrapped under it pause until the key is restored, and lose
+/// their keys for good once it is purged.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -577,8 +580,9 @@ pub fn batch_delete_encryption_keys() {}
 ///
 /// One transaction over the whole batch. A key still in use by
 /// active items (or an unknown id) refuses the request, leaving
-/// every key in it untouched, and so does a key only an admin
-/// may delete (403: the app key, a key holding the `kms` flag).
+/// every key in it untouched, and so does a key the client may not
+/// delete (403: the app key without an admin, a key holding the
+/// `kms` flag without `encryption_key:custody` on it).
 /// Archived items do not count: they cannot be restored until
 /// their key is (409), and they block its permanent deletion (400)
 /// until purged.

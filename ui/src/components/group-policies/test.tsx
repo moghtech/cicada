@@ -109,7 +109,7 @@ const GROUPS = [
 ];
 
 /** The encryption keys the links fetch (by id). `plain` lacks the
- * kms flag: the api refuses it until an admin flags it. */
+ * kms flag: the api refuses it until a custodian flags it. */
 const KEYS = [
   { id: "key-kms", name: "kms", initialized: true, kms: true },
   { id: "key-plain", name: "plain", initialized: true, kms: false },

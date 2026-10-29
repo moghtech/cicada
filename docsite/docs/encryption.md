@@ -348,15 +348,19 @@ Deleting or deactivating the service key in the OVHcloud KMS makes the wrapped m
 
 This is the other side of a [Cicada key](#cicada-keys). Any Cicada instance serves as a KMS for encryption keys holding the **`kms` flag**. Any number of keys can hold the flag.
 
+Setting or unsetting the kms flag, as well as uninitializing, archiving, or purging a kms-flagged key, require [`encryption_key:custody`](./access-control/roles-and-capabilities.md#encryption-keys) on the key's scope.
+
 ```hcl
-# Never rotated by replacement: what is wrapped under it only unwraps with it.
 resource "cicada_encryption_key" "kek" {
   name = "kek"
   kind = "Disk"
   kms  = true # Must be set to enable the KMS API
-  lifecycle { create_before_destroy = true }
 }
 ```
+
+:::warning
+Use caution when deleting `kms` encryption keys. When a key encrypts data _locally_, Cicada will not allow it to be deleted, as it would leave the data unreadable. Data must be rotated to another encryption key before it can be deleted. Remote data encrypted with a `kms` key has no such protections, so it is up to Cicada operators to ensure remote data is rotated to a new encryption key before the old key is deleted.
+:::
 
 ### Curl example
 

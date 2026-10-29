@@ -1187,10 +1187,12 @@ pub async fn repoint_encryption_key(
 /// on a key that startup skips (data reading as uninitialized).
 ///
 /// An active key that active items still reference is a 400, an
-/// unknown id is a 404. Archiving the active app key, and
-/// archiving or purging a key holding the kms flag (it survives
-/// the archive), take an admin (`admin`, checked under
-/// the lock): a 403 otherwise. Archived items do not hold the
+/// unknown id is a 404. Archiving the active app key takes an admin
+/// (`admin`), and archiving or purging a key holding the kms flag
+/// (it survives the archive) `encryption_key:custody` on it
+/// (`custody`: the keys the client holds it on, None for every
+/// key), both checked under the lock: a 403 otherwise. Archived
+/// items do not hold the
 /// archive back, they keep referencing the archived key. Purging an
 /// archived key needs no check: the database restricts the delete
 /// while anything, archived items included, references it (a 400
@@ -1198,6 +1200,7 @@ pub async fn repoint_encryption_key(
 pub async fn batch_delete_encryption_keys_checked(
   keys: Vec<(EncryptionKeyId, Purge)>,
   admin: bool,
+  custody: Option<Vec<EncryptionKeyId>>,
 ) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
   let purges = keys
     .iter()
@@ -1267,11 +1270,19 @@ pub async fn batch_delete_encryption_keys_checked(
   }
   // Archiving pauses every Core wrapped under a kms key, purging
   // cuts them off for good (what they wrapped never unwraps
-  // again): the admin's, like unsetting the flag.
-  if !admin && let Some(key) = locked.iter().find(|key| key.kms) {
+  // again): custody of the key, like unsetting the flag.
+  let in_custody = |key: &EncryptionKeyRecord| {
+    custody
+      .as_ref()
+      .is_none_or(|keys| keys.iter().any(|held| held.0 == key.id.0))
+  };
+  if let Some(key) =
+    locked.iter().find(|key| key.kms && !in_custody(key))
+  {
     return Err(
       anyhow!(
-        "Encryption key '{}' holds the kms flag: only an admin can {} it",
+        "Encryption key '{}' holds the kms flag: to {} it needs \
+        'encryption_key:custody' on it",
         key.name,
         if key.archived.is_some() {
           "permanently delete"

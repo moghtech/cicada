@@ -65,12 +65,14 @@ export function EncryptionKeysTable({
         selectOptions={{
           ...table.selectOptions,
           // The selection serves the batch archive: the keys the
-          // client may archive. The app key and a key holding the kms
-          // flag are an admin's (Core refuses a batch holding one,
-          // 403).
+          // client may archive. The app key is an admin's, a key
+          // holding the kms flag takes custody of it (Core refuses a
+          // batch holding one, 403).
           canSelectRow: (row) =>
             allows(access, "encryption_key:delete", row.original.id) &&
-            (access.admin || (!row.original.app && !row.original.kms)),
+            (access.admin || !row.original.app) &&
+            (!row.original.kms ||
+              allows(access, "encryption_key:custody", row.original.id)),
         }}
         columns={[
           {

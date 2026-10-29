@@ -190,9 +190,9 @@ describe("EncryptionKeysTable archive selection", () => {
     });
   }
 
-  /** Archiving takes encryption_key:delete on the key, and the app
-   * key or a key holding the kms flag an admin (Core refuses a batch
-   * holding one, 403). */
+  /** Archiving takes encryption_key:delete on the key, the app key
+   * an admin, and a key holding the kms flag encryption_key:custody
+   * on it (Core refuses a batch holding one, 403). */
   it("selects the keys the client may archive", async () => {
     member(["encryption_key:delete"], ["k1", "k2", "k3"]);
     serveKeys();

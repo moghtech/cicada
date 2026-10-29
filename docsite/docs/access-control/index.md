@@ -384,7 +384,6 @@ An admin holds every capability on all scopes, as well as the admin-only capabil
 - **Managing the signing keys and API keys** of other admins. See [Managing keys](#managing-keys).
 - **Choosing, unsetting, or archiving the [app key](../encryption.md#app-secrets)**.
 - **Managing any part of the [app key](../encryption.md#app-secrets) loading chain**, if the app key is using an [external provider](../encryption.md#external-keys).
-- **Setting and unsetting the [`kms` flag](../encryption.md#cicada-as-a-kms)** of an encryption key. Archiving or purging a key holding the flag is admin-only too.
 - Any configuration naming [custom paths on the Core host](#paths-on-the-core-host).
 - Managing the [supporter key](../ecosystem/api.md#supporter).
 

@@ -206,26 +206,37 @@ function member(capabilities: string[], ids = ["k1"]) {
   }));
 }
 
+/** Every key capability a policy grants. */
+const KEY_CAPABILITIES = [
+  "encryption_key:list",
+  "encryption_key:read",
+  "encryption_key:update",
+  "encryption_key:rename",
+  "encryption_key:initialize",
+  "encryption_key:uninitialize",
+  "encryption_key:rotate",
+  "encryption_key:attach",
+  "encryption_key:custody",
+  "encryption_key:wrap",
+  "encryption_key:delete",
+  "encryption_key:restore",
+  "encryption_key:purge",
+];
+
 /** A non-admin holding every key capability on both keys: all a
- * policy grants, which leaves out the admin-only powers (the app and kms
- * flags, an absolute key file path). */
+ * policy grants, which leaves out the admin-only powers (the app
+ * flag, an absolute key file path). */
 function keyManager() {
+  member(KEY_CAPABILITIES, ["k1", "k2"]);
+}
+
+/** The same without `encryption_key:custody`: the kms flag, and
+ * unloading, archiving or purging a flagged key, stay out of reach. */
+function keyManagerWithoutCustody() {
   member(
-    [
-      "encryption_key:list",
-      "encryption_key:read",
-      "encryption_key:update",
-      "encryption_key:rename",
-      "encryption_key:initialize",
-      "encryption_key:uninitialize",
-      "encryption_key:rotate",
-      "encryption_key:attach",
-      "encryption_key:custody",
-      "encryption_key:wrap",
-      "encryption_key:delete",
-      "encryption_key:restore",
-      "encryption_key:purge",
-    ],
+    KEY_CAPABILITIES.filter(
+      (capability) => capability !== "encryption_key:custody",
+    ),
     ["k1", "k2"],
   );
 }
@@ -447,11 +458,11 @@ describe("EncryptionKeyPage kms flag", () => {
     return input as unknown as HTMLInputElement;
   }
 
-  it("leaves the kms flag to admins, badge for everyone", async () => {
-    keyManager();
+  it("leaves the kms flag to encryption_key:custody, badge for everyone", async () => {
+    keyManagerWithoutCustody();
     serve({ ...KEY, kms: true }, emptyUsage());
     renderKey();
-    // The member's access is in: the gate below is the admin one.
+    // The member's access is in: the gate below is the custody one.
     await deleteButton();
     expect(await screen.findByText("KMS")).toBeInTheDocument();
     expect(await kmsSwitch()).toBeDisabled();
@@ -463,8 +474,8 @@ describe("EncryptionKeyPage kms flag", () => {
     expect(await screen.findByText("KMS")).toBeInTheDocument();
   });
 
-  it("leaves archiving and purging a kms key to admins", async () => {
-    keyManager();
+  it("leaves archiving and purging a kms key to encryption_key:custody", async () => {
+    keyManagerWithoutCustody();
     serve({ ...KEY, kms: true }, emptyUsage());
     renderKey();
     const button = await deleteButton();
@@ -472,8 +483,8 @@ describe("EncryptionKeyPage kms flag", () => {
     expect(button).toBeDisabled();
   });
 
-  it("leaves purging an archived kms key to admins", async () => {
-    keyManager();
+  it("leaves purging an archived kms key to encryption_key:custody", async () => {
+    keyManagerWithoutCustody();
     serve({ ...KEY, kms: true, archived: ARCHIVED_AT }, emptyUsage());
     renderKey();
     const button = await deleteButton();
@@ -497,7 +508,8 @@ describe("EncryptionKeyPage kms flag", () => {
     await waitFor(() => expect(button).toBeEnabled());
   });
 
-  it("lets an admin set the kms flag", async () => {
+  it("lets encryption_key:custody set the kms flag", async () => {
+    keyManager();
     mocks.write.mockResolvedValue({ ...KEY, kms: true });
     serve(KEY, emptyUsage());
     renderKey();
@@ -695,15 +707,15 @@ describe("EncryptionKeyPage uninitialize", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("leaves uninitializing a kms key to admins", async () => {
-    keyManager();
+  it("leaves uninitializing a kms key to encryption_key:custody", async () => {
+    keyManagerWithoutCustody();
     serve({ ...MEMORY_KEY, kms: true }, emptyUsage());
     renderKey();
     await deleteButton();
     expect(await uninitializeButton()).toBeDisabled();
     expect(
       screen.getByText(
-        "Other Cores wrap their keys under this key (kms flag): uninitializing it takes an admin.",
+        "Other Cores wrap their keys under this key (kms flag): uninitializing it takes encryption_key:custody.",
       ),
     ).toBeInTheDocument();
   });

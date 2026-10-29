@@ -397,8 +397,9 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"keys, not the ones this Core's own data rests under. Any number of keys may hold the " +
 					"flag, and it survives the archive (wrap / unwrap refuse an archived key, and resume on " +
 					"restore). Unsetting it cuts the Cores wrapped under the key off: their keys stop " +
-					"loading. Changing it needs an **admin** key, so other updates leave it out, and so " +
-					"does destroying a flagged key (archiving it pauses those Cores); like `default` and " +
+					"loading. Changing it needs `encryption_key:custody` on the key (creating a flagged key, " +
+					"on every key), so other updates leave it out, and so does destroying a flagged key " +
+					"(archiving it pauses those Cores); like `default` and " +
 					"`app`, a flag changed outside Terraform is taken back by the next apply.",
 				Optional: true,
 				Computed: true,
@@ -875,9 +876,9 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	if appChanged {
 		body["app"] = plan.App.ValueBool()
 	}
-	// `kms` follows the same pattern: changing it needs an admin (it
-	// opens the key to the users granted it through WrapKey /
-	// UnwrapKey, or cuts wrapped Cores off).
+	// `kms` follows the same pattern: changing it needs custody of
+	// the key (it opens the key to the users granted it through
+	// WrapKey / UnwrapKey, or cuts wrapped Cores off).
 	if !plan.Kms.Equal(state.Kms) {
 		body["kms"] = plan.Kms.ValueBool()
 	}

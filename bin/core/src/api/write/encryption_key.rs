@@ -64,24 +64,28 @@ pub(super) fn admin_for(
   }
 }
 
-/// [admin_for], with the kms flag's own rationale: the flag
-/// opens the key to the users granted it (by policy, or by a group
-/// of its name) through WrapKey / UnwrapKey, and unsetting it (or
-/// unloading, archiving or purging the key) cuts off every Core
-/// wrapped under it.
-pub(super) fn admin_for_kms(
-  client: &crate::auth::middleware::Client,
+/// `encryption_key:custody` on the key (403 otherwise), the kms
+/// flag's gate: the flag opens the key to the users a policy grants
+/// `encryption_key:wrap` on it through WrapKey / UnwrapKey, and
+/// unsetting it (or unloading, archiving or purging the key) cuts
+/// off every Core wrapped under it. Custody is the tier of the key
+/// operations with that reach, like moving the key to another
+/// provider.
+pub(super) fn ensure_kms_custody(
+  access: &Access,
+  key: &EncryptionKeyId,
   action: &str,
 ) -> mogh_error::Result<()> {
-  if client.is_admin_user() {
+  if access.allows(Capability::EncryptionKeyCustody, key) {
     Ok(())
   } else {
     Err(
       anyhow!(
-        "Only an admin can {action}: a flagged key serves \
-        the users granted it through WrapKey / UnwrapKey, and \
-        unsetting the flag (or unloading, archiving or deleting \
-        the key) cuts off every Core wrapped under it"
+        "Permission denied: to {action} needs 'encryption_key:custody' \
+        on it. A flagged key serves the users granted it through \
+        WrapKey / UnwrapKey, and unsetting the flag (or unloading, \
+        archiving or deleting the key) cuts off every Core wrapped \
+        under it"
       )
       .status_code(StatusCode::FORBIDDEN),
     )
@@ -469,11 +473,20 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     if self.app {
       admin_for(client, "choose the app key")?;
     }
-    if self.kms {
-      admin_for_kms(
-        client,
-        "flag a key for the WrapKey / UnwrapKey api",
-      )?;
+    // A flagged key serves other Cores from the start: custody on
+    // every key, as the new key is in no scope yet. Otherwise the
+    // flag is set on the key after creating it.
+    if self.kms
+      && !access.everywhere(Capability::EncryptionKeyCustody)
+    {
+      return Err(
+        anyhow!(
+          "Permission denied: creating a key with the kms flag needs \
+          'encryption_key:custody' on every key. Create the key, then \
+          flag it with 'encryption_key:custody' on it"
+        )
+        .status_code(StatusCode::FORBIDDEN),
+      );
     }
 
     self.name = validate_plain_name("encryption key", &self.name)?;
@@ -833,23 +846,31 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       Some(false) if !client.is_admin_user() => self.app = None,
       _ => {}
     }
-    // The kms flag follows the same pattern: `true` always takes an
-    // admin (it opens the key to the users granted it through
-    // WrapKey / UnwrapKey), `false` only when the key holds the
-    // flag (unsetting cuts off the Cores wrapped under it); for
-    // anyone else `false` is dropped, not passed on. No archived
-    // check either way: the flag survives the archive, and wrap /
-    // unwrap refuse an archived key themselves.
+    // The kms flag follows the same pattern with custody: `true`
+    // always takes `encryption_key:custody` on the key (it opens
+    // the key to the users granted it through WrapKey / UnwrapKey),
+    // `false` only when the key holds the flag (unsetting cuts off
+    // the Cores wrapped under it); for anyone else `false` is
+    // dropped, not passed on. No archived check either way: the
+    // flag survives the archive, and wrap / unwrap refuse an
+    // archived key themselves.
     match self.kms {
-      Some(true) => admin_for_kms(
-        client,
+      Some(true) => ensure_kms_custody(
+        &access,
+        &self.id,
         "flag a key for the WrapKey / UnwrapKey api",
       )?,
-      Some(false) if encryption_key.kms => admin_for_kms(
-        client,
+      Some(false) if encryption_key.kms => ensure_kms_custody(
+        &access,
+        &self.id,
         "unset a key's WrapKey / UnwrapKey flag",
       )?,
-      Some(false) if !client.is_admin_user() => self.kms = None,
+      Some(false)
+        if !access
+          .allows(Capability::EncryptionKeyCustody, &self.id) =>
+      {
+        self.kms = None
+      }
       _ => {}
     }
     if self.default == Some(true) && encryption_key.archived.is_some()
@@ -1124,9 +1145,8 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    Access::of(client)
-      .await?
-      .ensure(Capability::EncryptionKeyUninitialize, &self.id)?;
+    let access = Access::of(client).await?;
+    access.ensure(Capability::EncryptionKeyUninitialize, &self.id)?;
     // Unloading the app key takes every app secret with it (TOTP
     // logins, stored login providers), for everyone: an
     // admin's, like the app key's other gates. So is unloading a
@@ -1140,15 +1160,16 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
       "uninitialize",
     )
     .await?;
-    // So is unloading a key holding the kms flag: the Cores wrapped
-    // under it cannot load their keys until it loads again (a
-    // Memory key only once initialized).
-    if !client.is_admin_user()
+    // Unloading a key holding the kms flag takes custody of it: the
+    // Cores wrapped under it cannot load their keys until it loads
+    // again (a Memory key only once initialized).
+    if !access.allows(Capability::EncryptionKeyCustody, &self.id)
       && query::encryption_key::is_kms_encryption_key(&self.id)
         .await?
     {
-      admin_for_kms(
-        client,
+      ensure_kms_custody(
+        &access,
+        &self.id,
         "uninitialize a key holding the kms flag",
       )?;
     }
@@ -1333,8 +1354,9 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
 /// Purging an archived key needs no check, the database restricts
 /// the delete while anything (archived items included) references
 /// it. Archiving clears the default and app flags; archiving the app
-/// key, and archiving or purging a key holding the kms flag, take an
-/// admin (checked under the same lock).
+/// key takes an admin, and archiving or purging a key holding the
+/// kms flag `encryption_key:custody` on it (checked under the same
+/// lock).
 impl Resolve<WriteArgs> for DeleteEncryptionKey {
   #[instrument(
     "DeleteEncryptionKey",
@@ -1379,6 +1401,7 @@ impl Resolve<WriteArgs> for DeleteEncryptionKey {
       query::encryption_key::batch_delete_encryption_keys_checked(
         vec![(self.id, purge)],
         client.is_admin_user(),
+        access.granted(Capability::EncryptionKeyCustody),
       )
       .await?
       .pop()
@@ -1444,6 +1467,7 @@ impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
           })
           .collect(),
         client.is_admin_user(),
+        access.granted(Capability::EncryptionKeyCustody),
       )
       .await?
       .into_iter()

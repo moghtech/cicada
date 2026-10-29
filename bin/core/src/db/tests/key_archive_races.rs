@@ -185,6 +185,7 @@ pub(super) async fn key_archive_races_suite() {
   ek::batch_delete_encryption_keys_checked(
     vec![(old.id.clone(), crate::db::sql::Purge::ALLOWED)],
     true,
+    None,
   )
   .await
   .unwrap();
@@ -395,6 +396,7 @@ pub(super) async fn key_archive_races_suite() {
       ek::batch_delete_encryption_keys_checked(
         vec![(held, crate::db::sql::Purge::ALLOWED)],
         true,
+        None,
       )
       .await
     })

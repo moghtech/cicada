@@ -968,19 +968,21 @@ pub(super) async fn app_key_gate_suite() {
   assert!(!held);
 }
 
-/// The kms flag (the WrapKey / UnwrapKey service) is an
-/// admin's both ways, like the app key, and a manager's
-/// `false` on an unflagged key is dropped, not refused. Unlike
+/// The kms flag (the WrapKey / UnwrapKey service) takes
+/// `encryption_key:custody` on the key both ways, and creating a
+/// flagged key custody on every key; a holder without custody has
+/// its `false` on an unflagged key dropped, not refused. Unlike
 /// default / app it is not a single-holder flag, and it survives
 /// the archive.
 pub(super) async fn kms_flag_gate_suite() {
-  let manager = manager_client("kms-gate-manager").await;
-  let admin = admin_client("kms-gate-admin").await;
+  // The custodian holds the manager role: custody on every key.
+  let custodian = manager_client("kms-gate-custodian").await;
+  let holder = custody_free_client("kms-gate-holder").await;
   let k1 = seeded_memory_key("kms-gate-k1", 111).await;
   let k2 = seeded_memory_key("kms-gate-k2", 112).await;
   fn forbidden<T>(result: mogh_error::Result<T>, what: &str) {
     match result {
-      Ok(_) => panic!("{what} must refuse a manager"),
+      Ok(_) => panic!("{what} must refuse a holder without custody"),
       Err(e) => assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}"),
     }
   }
@@ -1005,23 +1007,25 @@ pub(super) async fn kms_flag_gate_suite() {
     cipher: None,
   };
   forbidden(
-    create.clone().resolve(&write_args(manager.clone())).await,
+    create.clone().resolve(&write_args(holder.clone())).await,
     "CreateEncryptionKey kms",
   );
-  let created =
-    create.resolve(&write_args(admin.clone())).await.unwrap();
+  let created = create
+    .resolve(&write_args(custodian.clone()))
+    .await
+    .unwrap();
   assert!(created.kms);
 
   // Flagging and unflagging.
   forbidden(
     set_kms_key(&k1.id, true)
-      .resolve(&write_args(manager.clone()))
+      .resolve(&write_args(holder.clone()))
       .await,
     "UpdateEncryptionKey kms: true",
   );
   assert!(!is_kms(k1.id.clone()).await);
   let flagged = set_kms_key(&k1.id, true)
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(custodian.clone()))
     .await
     .unwrap();
   assert!(flagged.kms);
@@ -1029,14 +1033,14 @@ pub(super) async fn kms_flag_gate_suite() {
   assert!(is_kms(created.id.clone()).await);
   forbidden(
     set_kms_key(&k1.id, false)
-      .resolve(&write_args(manager.clone()))
+      .resolve(&write_args(holder.clone()))
       .await,
     "UpdateEncryptionKey kms: false on a flagged key",
   );
   assert!(is_kms(k1.id.clone()).await);
-  // `false` on an unflagged key changes nothing: a manager's too.
+  // `false` on an unflagged key changes nothing: without custody too.
   let untouched = set_kms_key(&k2.id, false)
-    .resolve(&write_args(manager.clone()))
+    .resolve(&write_args(holder.clone()))
     .await
     .unwrap();
   assert!(!untouched.kms);
@@ -1044,18 +1048,18 @@ pub(super) async fn kms_flag_gate_suite() {
 
   // Unloading, archiving and purging a flagged key cut off the
   // Cores wrapped under it (for good, once purged), like unsetting
-  // the flag: an admin's, as for the app key. A refused batch
-  // leaves every key in it untouched.
+  // the flag: custody of the key. A refused batch leaves every key
+  // in it untouched.
   forbidden(
     UninitializeEncryptionKey { id: k1.id.clone() }
-      .resolve(&write_args(manager.clone()))
+      .resolve(&write_args(holder.clone()))
       .await,
     "UninitializeEncryptionKey of a kms key",
   );
   assert!(crate::encryption::encryption_keys().contains(&k1.id.0));
   forbidden(
     DeleteEncryptionKey { id: k1.id.clone() }
-      .resolve(&write_args(manager.clone()))
+      .resolve(&write_args(holder.clone()))
       .await,
     "DeleteEncryptionKey archiving a kms key",
   );
@@ -1063,7 +1067,7 @@ pub(super) async fn kms_flag_gate_suite() {
     BatchDeleteEncryptionKeys {
       ids: vec![k2.id.clone(), k1.id.clone()],
     }
-    .resolve(&write_args(manager.clone()))
+    .resolve(&write_args(holder.clone()))
     .await,
     "BatchDeleteEncryptionKeys with a kms key",
   );
@@ -1079,13 +1083,13 @@ pub(super) async fn kms_flag_gate_suite() {
   // The flag survives the archive (unlike default / app) and the
   // restore.
   let archived_key = DeleteEncryptionKey { id: k1.id.clone() }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(custodian.clone()))
     .await
     .unwrap();
   assert!(archived_key.archived.is_some() && archived_key.kms);
   forbidden(
     DeleteEncryptionKey { id: k1.id.clone() }
-      .resolve(&write_args(manager.clone()))
+      .resolve(&write_args(holder.clone()))
       .await,
     "DeleteEncryptionKey purging an archived kms key",
   );
@@ -1093,13 +1097,13 @@ pub(super) async fn kms_flag_gate_suite() {
     BatchDeleteEncryptionKeys {
       ids: vec![k1.id.clone()],
     }
-    .resolve(&write_args(manager.clone()))
+    .resolve(&write_args(holder.clone()))
     .await,
     "BatchDeleteEncryptionKeys purging an archived kms key",
   );
   assert!(archived(k1.id.clone()).await);
   let restored = RestoreEncryptionKey { id: k1.id.clone() }
-    .resolve(&write_args(manager.clone()))
+    .resolve(&write_args(holder.clone()))
     .await
     .unwrap();
   assert!(restored.archived.is_none() && restored.kms);
@@ -1109,20 +1113,20 @@ pub(super) async fn kms_flag_gate_suite() {
     Default::default(),
   );
   let unloaded = UninitializeEncryptionKey { id: k1.id.clone() }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(custodian.clone()))
     .await
     .unwrap();
   assert!(unloaded.removed);
-  // An admin takes the flag off; then a manager archives and
-  // purges the key again.
+  // The custodian takes the flag off; then the holder archives
+  // and purges the key again.
   let unset = set_kms_key(&k1.id, false)
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(custodian.clone()))
     .await
     .unwrap();
   assert!(!unset.kms);
   for _ in 0..2 {
     DeleteEncryptionKey { id: k1.id.clone() }
-      .resolve(&write_args(manager.clone()))
+      .resolve(&write_args(holder.clone()))
       .await
       .unwrap();
   }
@@ -1131,12 +1135,12 @@ pub(super) async fn kms_flag_gate_suite() {
       .await
       .is_err()
   );
-  // An admin purges a flagged key.
+  // The custodian purges a flagged key.
   for _ in 0..2 {
     DeleteEncryptionKey {
       id: created.id.clone(),
     }
-    .resolve(&write_args(admin.clone()))
+    .resolve(&write_args(custodian.clone()))
     .await
     .unwrap();
   }

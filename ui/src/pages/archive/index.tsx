@@ -373,11 +373,13 @@ export default function ArchivePage() {
   const canRestore = (row: ArchivedRow) =>
     where(row, ARCHIVE_CAPABILITIES[row.type].restore);
   // Purging a key holding the kms flag pauses the Cores wrapped
-  // under it for good: an admin's (Core refuses a batch holding one,
-  // 403).
+  // under it for good: custody of the key (Core refuses a batch
+  // holding one, 403).
   const canPurge = (row: ArchivedRow) =>
     where(row, ARCHIVE_CAPABILITIES[row.type].purge) &&
-    (access.admin || row.type !== "Encryption Key" || !row.kms);
+    (row.type !== "Encryption Key" ||
+      !row.kms ||
+      allows(access, "encryption_key:custody", row.id));
   // Why the naming rule refuses the row's restore, if it does: an
   // environment or a filesystem coming back gives a group of its
   // name the read, which the client must hold there while implied

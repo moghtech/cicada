@@ -59,8 +59,9 @@ function EncryptionKeyPage() {
   // page offers (admins hold them all).
   const access = useMyAccess();
   // Only admins choose or move the app key (the secrets under it
-  // decide who can log in), set the kms flag, and name an absolute
-  // path on the Core host for a Disk key's file.
+  // decide who can log in) and name an absolute path on the Core
+  // host for a Disk key's file. The kms flag takes custody of the
+  // key.
   const admin = access.admin;
   const can = (capability: CapabilityName) =>
     allows(access, capability, _encryptionKey);
@@ -192,7 +193,7 @@ function EncryptionKeyPage() {
   // cannot load their keys meanwhile).
   const holdsClientSecrets = (usage?.login_providers.length ?? 0) > 0;
   const uninitLocked = (!!encryptionKey?.app || holdsClientSecrets) && !admin;
-  const kmsLocked = !!encryptionKey?.kms && !admin;
+  const kmsLocked = !!encryptionKey?.kms && !canCustody;
   // Deleting an active key archives it; deleting an archived one is
   // for good.
   const canDelete = can(
@@ -247,8 +248,8 @@ function EncryptionKeyPage() {
                   // Archiving waits only on active items (usage
                   // lists archived ones too); the purge of an
                   // archived key on anything still referencing it.
-                  // Archiving the app key takes an admin, and so
-                  // do archiving and purging a kms key. Without
+                  // Archiving the app key takes an admin, archiving
+                  // and purging a kms key custody of it. Without
                   // `:read` the usage is unknown here: Core refuses
                   // what is still in use.
                   disabled={
@@ -341,7 +342,7 @@ function EncryptionKeyPage() {
                       ? "This is the app key: uninitializing it takes an admin."
                       : uninitLocked
                         ? "Login provider client secrets rest under this key: uninitializing it takes an admin."
-                        : "Other Cores wrap their keys under this key (kms flag): uninitializing it takes an admin."}
+                        : "Other Cores wrap their keys under this key (kms flag): uninitializing it takes encryption_key:custody."}
                   </Text>
                 )}
               {/* The kind's details come with the full record. */}
@@ -404,6 +405,7 @@ function EncryptionKeyPage() {
               updatable={canUpdate}
               fullRecord={canRead}
               admin={admin}
+              custody={canCustody}
               providerLocked={!canCustody}
               reencrypted={usage && reencryptedVolume(usage)}
               onSave={() =>
@@ -437,6 +439,7 @@ function EncryptionKeyConfig({
   updatable,
   fullRecord,
   admin,
+  custody,
   providerLocked,
   reencrypted,
   onSave,
@@ -459,9 +462,11 @@ function EncryptionKeyConfig({
   /** The Disk key's file path comes with the full record
    * (`encryption_key:read`): Core redacts it from anyone else. */
   fullRecord: boolean;
-  /** Only an admin changes the app and kms flags or sets an
-   * absolute key file path. */
+  /** Only an admin changes the app flag or sets an absolute key
+   * file path. */
   admin: boolean;
+  /** `encryption_key:custody` on the key: the kms flag. */
+  custody: boolean;
   /** What a change of the cipher re-encrypts, once the usage is
    * loaded (`encryption_key:read`). */
   reencrypted: ReencryptedVolume | undefined;
@@ -514,8 +519,8 @@ function EncryptionKeyConfig({
                 label: "KMS (WrapKey / UnwrapKey)",
                 type: "boolean",
                 description:
-                  "Serves WrapKey / UnwrapKey to other Cores and the users granted it. Admins only.",
-                disabled: !admin,
+                  "Serves WrapKey / UnwrapKey to other Cores and the users granted it. Takes encryption_key:custody.",
+                disabled: !custody,
               },
             },
           },

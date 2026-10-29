@@ -309,7 +309,7 @@
     "capability": "encryption_key:custody",
     "area": "encryption_key",
     "scope_kind": "encryption_key",
-    "description": "Take custody of the key, which covers moving it to another provider and changing the connection of the provider it lives on."
+    "description": "Take custody of the key, which covers moving it to another provider, changing the connection of the provider it lives on, and its kms flag."
   },
   {
     "capability": "encryption_key:wrap",
