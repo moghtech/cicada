@@ -447,7 +447,7 @@ Non-admins holding `encryption_key:create` and `encryption_key:update` may set a
 
 ## Separating duties
 
-Say an organization runs staging and production environments for an application. Developers build in staging while operators run production, and only the production servers ever read production values in full. The environment tree and policies split those duties without a single shared credential.
+Say an organization runs staging and production environments for an application. Developers build in staging while operators run production, and only the production servers ever read production values in full. The environment tree and policies split those duties clearly.
 
 ```hcl
 # Staging and prod inherit the shared config in the shop environment.
@@ -521,7 +521,7 @@ resource "cicada_policy" "auditors" {
 
 ### Team leads
 
-A team lead can manage their own team's access. Give the lead a policy naming the team in `managed_groups`, with the policy capabilities. The lead then adds members to the team and writes the team's policies. A [subtree entry](#environment-subtree-entries) grants the team any environments the lead creates.
+A team lead can manage their own team's access. Give the lead a policy naming the team in `managed_groups` along with the [`policy:` capabilities](./roles-and-capabilities.md#policies). The lead then adds members to the team and manages the team's policies. A [subtree entry](#environment-subtree-entries) grants the team any environments the lead creates. The result is a scalable access control model capable of supporting arbitrarily many teams and users through delegation.
 
 ```hcl
 resource "cicada_policy" "payments_lead" {
@@ -545,11 +545,20 @@ resource "cicada_policy" "payments_lead" {
   managed_groups = ["payments"] # the users and policies the lead manages
 }
 
-# The team lead can create and manage this policy
+# The team lead can create and manage multiple policies
 # for their team members (users with the "payments" group).
-resource "cicada_policy" "payments_team" {
-  name   = "payments-team"
+resource "cicada_policy" "payments_reader" {
+  name   = "payments-reader"
   groups = ["payments"]
+  roles  = ["reader"]
+  environments = [
+    cicada_environment.payments.id,
+    "${cicada_environment.payments.id}/*",
+  ]
+}
+resource "cicada_policy" "payments_editor" {
+  name   = "payments-editor"
+  groups = ["payments-editor"]
   roles  = ["editor"]
   environments = [
     cicada_environment.payments.id,
