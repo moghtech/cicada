@@ -571,7 +571,7 @@ A node's `perm` (`CreateNode`, `UpdateNode`, `SyncFilesystemFiles`) is a file mo
 
 ### Names, nesting, and restores
 
-A name or a parent is an address. Mounts, the loader, interpolation, the Vault API, and `WrapKey` find things by it. Renaming an environment, a filesystem, a file, a secret, or an encryption key requires its `:rename` capability. Moving an environment, a file, a secret, or a secret mapping requires its `:move` capability. The other fields require `:update`. See [Renames and moves](../access-control/index.md#renames-and-moves).
+A name or a parent is an address. Mounts, the loader, interpolation, the Vault API, and `WrapKey` find things by it. Renaming an environment, a filesystem, a file, a secret, or an encryption key requires its `:rename` capability. Moving an environment, a file, a secret, or a secret mapping requires its `:move` capability. The other fields require `:update`. See [Naming](../access-control/index.md#naming).
 
 A group reads the environment and the filesystem named like it, through [implied access](../access-control/index.md#implied-access). The requests giving a name or a parent therefore check what it grants. See [Naming](../access-control/index.md#naming) and [Attach](../access-control/index.md#attach).
 
@@ -618,7 +618,7 @@ curl https://cicada.example.com/write/UpdateEnvironment \
 - A single request lacking one of these is refused with `403`.
 - An update request needs one of its parts' capabilities. Without any of them it gets `403`. A name or a parent sent unchanged is no rename or move.
 - A file capability is held on a filesystem or through a [path entry](../access-control/index.md#filesystem-path-entries). Through an entry, `ListNodes` lists the children the entry covers and the folders on the way down to it. A folder nothing is held at or below is a `403`. `GetFilesystemFiles` returns the covered files alone. `ListArchivedNodes`, `Search`, and `GetCounts` show the covered nodes. Each archived node item carries `path`, the path the node comes back to, which a path entry is matched against.
-- A part with a capability of its own needs no `:update`. Besides renames and moves, these are a filesystem's source, a key's provider, a provider's connection (`provider:connect`) and a device's `public_keys` (`device:credential`). See [Renames and moves](../access-control/index.md#renames-and-moves).
+- A part with a capability of its own needs no `:update`. Besides renames and moves, these are a filesystem's source, a key's provider, a provider's connection (`provider:connect`) and a device's `public_keys` (`device:credential`). See [Naming](../access-control/index.md#naming).
 - A batch restore skips the ids lacking the naming read, like the ids without the restore capability. It answers `403` when the caller holds the restore capability nowhere.
 - A provider attached to a resource named after a group serves its content to the group's members. See [Attach](../access-control/index.md#attach).
 

@@ -140,7 +140,7 @@ A policy grants the [encryption key](../encryption.md) capabilities over its `en
 | `encryption_key:delete`       | `encryption_keys` | Archive encryption keys.                                                                                                                                                                                      |
 | `encryption_key:restore`      | `encryption_keys` | Restore archived encryption keys.                                                                                                                                                                             |
 | `encryption_key:purge`        | `encryption_keys` | Permanently delete archived encryption keys.                                                                                                                                                                  |
-| `encryption_key:wrap`         | `encryption_keys` | Use the key through `WrapKey` / `UnwrapKey`, while it holds the [`kms` flag](../encryption.md#cicada-as-a-kms). Granted to users only, see [Cicada as a KMS](../encryption.md#cicada-as-a-kms).             |
+| `encryption_key:wrap`         | `encryption_keys` | Use the key through `WrapKey` / `UnwrapKey`, while it holds the [`kms` flag](../encryption.md#cicada-as-a-kms). Granted to users only, see [Cicada as a KMS](../encryption.md#cicada-as-a-kms).               |
 
 ### Providers
 
@@ -160,29 +160,29 @@ The provider capabilities manage the [providers](../providers.md) over the `prov
 
 ### Devices
 
-The device capabilities reach the [devices](./index.md#devices) in the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope).
+The device capabilities reach the [devices](../setup/connect-devices.mdx) in the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope).
 
-| Capability          | Scope            | Description                                                                                                                                    |
-| ------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `device:list`       | `managed_groups` | List devices with their names, status, groups, mounts, and settings, without their keys.         |
-| `device:read`       | `managed_groups` | Read full device records, their public keys and recovery keys included.                                                                        |
-| `device:create`     | `managed_groups` | Create devices.                                                                                                                                |
-| `device:update`     | `managed_groups` | Change a device's name, enabled state, groups, whitelist, key max age, and delete after disconnect.                                            |
-| `device:credential` | `managed_groups` | Set a device's public keys, and create and delete its recovery keys.                                                                           |
-| `device:command`    | `managed_groups` | Send devices the `ForceSync` and `RotateKey` commands.                                                                                         |
-| `device:delete`     | `managed_groups` | Delete devices.                                                                                                                                |
+| Capability          | Scope            | Description                                                                                         |
+| ------------------- | ---------------- | --------------------------------------------------------------------------------------------------- |
+| `device:list`       | `managed_groups` | List devices with their names, status, groups, mounts, and settings, without their keys.            |
+| `device:read`       | `managed_groups` | Read full device records, their public keys and recovery keys included.                             |
+| `device:create`     | `managed_groups` | Create devices.                                                                                     |
+| `device:update`     | `managed_groups` | Change a device's name, enabled state, groups, whitelist, key max age, and delete after disconnect. |
+| `device:credential` | `managed_groups` | Set a device's public keys, and create and delete its recovery keys.                                |
+| `device:command`    | `managed_groups` | Send devices the `ForceSync` and `RotateKey` commands.                                              |
+| `device:delete`     | `managed_groups` | Delete devices.                                                                                     |
 
 ### Onboarding keys
 
 The onboarding key capabilities reach the [onboarding keys](../setup/connect-devices.mdx#onboard-with-an-onboarding-key) in the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope).
 
-| Capability              | Scope            | Description                                                                                                                                                                      |
-| ----------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `onboarding_key:list`   | `managed_groups` | List onboarding keys and the trusted issuer rules they bind to, without the keys' public key.                              |
-| `onboarding_key:read`   | `managed_groups` | Read full onboarding key records, their public key included.                                                                                                                     |
-| `onboarding_key:create` | `managed_groups` | Create onboarding keys.                                                                                                                                                          |
-| `onboarding_key:update` | `managed_groups` | Update onboarding keys.                                                                                                                                                          |
-| `onboarding_key:delete` | `managed_groups` | Delete onboarding keys.                                                                                                                                                          |
+| Capability              | Scope            | Description                                                                                   |
+| ----------------------- | ---------------- | --------------------------------------------------------------------------------------------- |
+| `onboarding_key:list`   | `managed_groups` | List onboarding keys and the trusted issuer rules they bind to, without the keys' public key. |
+| `onboarding_key:read`   | `managed_groups` | Read full onboarding key records, their public key included.                                  |
+| `onboarding_key:create` | `managed_groups` | Create onboarding keys.                                                                       |
+| `onboarding_key:update` | `managed_groups` | Update onboarding keys.                                                                       |
+| `onboarding_key:delete` | `managed_groups` | Delete onboarding keys.                                                                       |
 
 ### Users
 
@@ -202,23 +202,23 @@ The user capabilities reach the [users](./index.md#users) without admin in the c
 
 The policy capabilities reach the [policies](./index.md#policies) of the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope). A lead reads and writes the policies of its own groups alone.
 
-| Capability      | Scope            | Description                                                                                                                                  |
-| --------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `policy:read` | `managed_groups` | List and read the policies of the managed groups and the groups they name, and [inspect the access](./index.md#inspecting-access) of the users and devices the caller reads. |
-| `policy:create` | `managed_groups` | Create policies for the managed groups, granting no more than the caller holds. See [Identity scope](./index.md#identity-scope).                 |
-| `policy:update` | `managed_groups` | Update the policies of the managed groups, granting no more than the caller holds.                                                           |
-| `policy:delete` | `managed_groups` | Delete the policies of the managed groups.                                                                                                   |
+| Capability      | Scope            | Description                                                                                                                                                                  |
+| --------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `policy:read`   | `managed_groups` | List and read the policies of the managed groups and the groups they name, and [inspect the access](./index.md#inspecting-access) of the users and devices the caller reads. |
+| `policy:create` | `managed_groups` | Create policies for the managed groups, granting no more than the caller holds. See [Identity scope](./index.md#identity-scope).                                             |
+| `policy:update` | `managed_groups` | Update the policies of the managed groups, granting no more than the caller holds.                                                                                           |
+| `policy:delete` | `managed_groups` | Delete the policies of the managed groups.                                                                                                                                   |
 
 ### Roles {#role-capabilities}
 
 The role capabilities are global. They manage the [custom roles](./index.md#custom-roles) and the [built-in roles](./index.md#built-in-roles).
 
-| Capability    | Scope | Description                                                                                                                                                                                                                        |
-| ------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `role:read`   | None  | List and read roles and the capabilities they hold. Required for `ListRoles` and `GetRole`.                                                                                                                                        |
-| `role:create` | None  | Create custom roles.                                                                                                                                                                                                               |
+| Capability    | Scope | Description                                                                                                                                                                                                |
+| ------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `role:read`   | None  | List and read roles and the capabilities they hold. Required for `ListRoles` and `GetRole`.                                                                                                                |
+| `role:create` | None  | Create custom roles.                                                                                                                                                                                       |
 | `role:update` | None  | Edit roles and reset built-in roles. The client must also hold `policy:update` reaching every policy granting the role, and what the change adds to them. See [Identity scope](./index.md#identity-scope). |
-| `role:delete` | None  | Delete custom roles.                                                                                                                                                                                                               |
+| `role:delete` | None  | Delete custom roles.                                                                                                                                                                                       |
 
 ### Audit log
 

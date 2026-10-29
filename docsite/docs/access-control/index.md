@@ -1,6 +1,6 @@
 # Access Control
 
-Cicada has a granular access control model, enabling admins to scope client access only to intended data and capabilities. The core premise is that **groups** grant access when given to **users** and **devices**. For basic permissioning, a environment or filesystem name can be used directly as a group for read access. This is called [implied access](#implied-access). More complex cases are covered with [**Policies**](#policies), which grant groups [capabilities](#capabilities), such as `secret:read` or `device:update`, over [scopes](#scopes). Scopes name [environments](../environments.md), [filesystems](../filesystems.md), [encryption keys](../encryption.md), [providers](../providers.md), and the other groups a policy manages (`managed_groups`). [Roles](#roles) bundle common sets of capabilities, making policies less repetitive and easier to write.
+Cicada has a granular access control model enabling admins to scope client access only to intended data and capabilities. The core premise is that **groups** grant access when given to **users** and **devices**. For basic permissioning, a environment or filesystem name can be used directly as a group for read access. This is called [implied access](#implied-access). More complex cases are covered with [**Policies**](#policies), which grant groups [capabilities](#capabilities), such as `secret:read` or `device:update`, over [scopes](#scopes). Scopes name [environments](../environments.md), [filesystems](../filesystems.md), [encryption keys](../encryption.md), [providers](../providers.md), and the other groups a policy manages (`managed_groups`). [Roles](#roles) bundle common sets of capabilities, making policies less repetitive and easier to write.
 
 ```mermaid
 flowchart LR
@@ -119,27 +119,11 @@ resource "cicada_policy" "platform" {
 
 ### Capabilities
 
-A capability names one action on one kind of resource, as `resource:verb`. They are granted independently. For example, `secret:update` on an environment allows updating its secrets, while listing them requires `secret:list`, reading their values `secret:read`, and reading the environment metadata `environment:list`.
+A capability names one ability on one kind of resource, as `resource:ability`. They are granted independently. For example, `secret:update` on an environment allows updating its secrets, while listing them requires `secret:list`, reading their values `secret:read`, and reading the environment metadata `environment:list`.
 
 Note that a policy can grant write without read. The `release-ci` policy above holds `secret:create` and `secret:update` alone, so the CI client may set values but not read any back, nor list the names.
 
 See the [full capability list here](./roles-and-capabilities.md#capabilities).
-
-#### Renames and moves
-
-Renaming or moving some resources can break dependent devices, so access is gated behind specific `:rename` and `:move` capabilities.
-
-| Verb      | Changes                         | Exists on                                                      |
-| --------- | ------------------------------- | -------------------------------------------------------------- |
-| `:rename` | The name                        | Environments, filesystems, secrets, files, and encryption keys |
-| `:move`   | An attached parent or container | Environments, secrets, files, and secret mappings              |
-| `:update` | Any remaining fields            | Every entity                                                   |
-
-- An environment's path also changes with its parent's name, so a rename or a move to a parent environment requires `environment:rename` or `environment:move` on all its child environments as well.
-- An environment move additionally requires `secret:read` on the moved environment and every child moved along with it. They land below the new parent, where the holders of a [subtree entry](#environment-subtree-entries) read everything. Moves require `secret:read` on the new parent as well, since the moved environments' readers inherit its secrets.
-- A file's path changes with its name or its parent. The paths of everything inside a folder change with it. A rename / move therefore requires `file:rename` / `file:move` and `file:read` on the node and on everything below it, as well as `file:create` to cover creating the new path it lands at.
-- While [implied access](#implied-access) is on, the [naming rule](#naming) applies on top.
-- Other resource's names are non-functional, no more than simple labels, so do not need this additional protection. Providers, secret mappings, checkpoints, policies, roles, users, devices, and onboarding keys can be renamed with the `:update` capability.
 
 #### Devices
 
@@ -156,7 +140,7 @@ Policies grant a built-in role by its name, as in `roles = ["writer"]`. Built-in
 
 #### Custom roles
 
-A custom role is a set of capabilities you choose. These can be used along the built-ins for complex access policies.
+A custom role is a set of capabilities you choose. These can be used alongside the built-ins for complex access policies.
 
 ```hcl
 resource "cicada_role" "release_manager" {
@@ -182,7 +166,7 @@ resource "cicada_policy" "release" {
 
 ### Scopes
 
-Most capabilities require target resources to which they apply. These target resources are known as the **scope**. For a concrete example, say a client needs to be able to read the secrets of 2 environments, `app1` and `app2`. In this case, the _capability_ is [`secret:read`](./roles-and-capabilities.md#secrets), while the _scope_ is the environments `app1` and `app2`.
+Most capabilities require also configuring the target resources to which they apply. These target resources are known as the **scope**. For a concrete example, say a client needs to be able to read the secrets of 2 environments, `app1` and `app2`. In this case, the _capability_ is [`secret:read`](./roles-and-capabilities.md#secrets), while the _scope_ is the environments `app1` and `app2`.
 
 Note that a role may hold capabilities whose kind the policy does not scope. Those capabilities grant nothing. The `reader` role on a policy with `environments` alone grants `secret:read`, but no `file:read`.
 
@@ -201,7 +185,7 @@ A few capabilities don't have any scope, but rather grant access to a particular
 - The create capabilities: `environment:create`, `filesystem:create`, `encryption_key:create`, and `provider:create`.
 - The [`role:`](./roles-and-capabilities.md#role-capabilities) capabilities
 
-The below capabilities grant access which is still be bounded by other policies, ie. `search:read` grants the search API, but it only returns results for resources which the client additionally has `:list` access to.
+Additionally, some capabilities are global, but grant access which is still be bounded by other policies. Eg. `search:read` grants the search API, but it only returns results for resources which the client additionally has `:list` access to. These are:
 
 - The dashboard and archive capabilities: [`search:read`, `count:read`, `health:read`, and `archive:list`](./roles-and-capabilities.md#search-dashboard-and-archive).
 - Audit log access: [`log:read`](./roles-and-capabilities.md#audit-log)
@@ -230,7 +214,7 @@ Here `app` stands for the id of `app`:
 
 #### Filesystem path entries
 
-A path entry is a filesystem id followed by a `/<path>` inside the filesystem. The policy then grants that folder or a file alone. With `/*` appended it covers everything below the folder at the path, at any depth. Like [subtree entries](#environment-subtree-entries), a `folder/*` entry does not cover the folder itself.
+A path entry is a filesystem id followed by a `/<path>` inside the filesystem. The policy then grants that folder or a file alone. With `/*` appended it covers everything below the folder at the path, at any depth. Like [subtree entries](#environment-subtree-entries), a `folder/*` entry does not scope the folder itself.
 
 ```hcl
 # certs/ holds the certificates, synced from a local folder.
@@ -264,7 +248,7 @@ Here `tls` stands for the id of the filesystem `tls`:
 
 #### Identity scope
 
-The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities are scoped by `managed_groups`. A user, device, onboarding key, or policy is in scope when all of its groups fall within the managed groups. The wildcard `managed_groups = ["*"]` can also be used to reach them all, even ones with no groups. Admin users are never in scope however, since acting on another admin is an [admin-only power](#admin-only-capabilities).
+The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities are scoped by `managed_groups`. A user, device, onboarding key, or policy is in scope when all of its groups fall within the managed groups. The wildcard `managed_groups = ["*"]` can be used to put them all in scope, even ones with no groups.
 
 | `managed_groups`   | Target's groups                          | In scope |
 | ------------------ | ---------------------------------------- | -------- |
@@ -273,71 +257,54 @@ The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./role
 | `["prod-servers"]` | `["prod-servers", "billing"]`            | No       |
 | `["*"]`            | All targets, unless the user is an admin | Yes      |
 
+:::note
+Admin users are never in scope, since acting on another admin is an [admin-only power](#admin-only-capabilities).
+:::
+
+### Attach
+
+Referencing a resource from another one requires the `attach` capability. Clients must hold:
+
+- `encryption_key:attach` on a particular key's scope to use it with other resources (environments, filesystems).
+- `provider:attach` on a provider's scope to use it with secret mappings, filesystem sources, or with external keys.
+- `environment:attach` on an environment's scope to create or move a child under it.
+
+:::warning
+Grant the `provider:attach` and `environment:attach` capabilities with care. A provider supplies its contents to any clients which can read the resource it is attached to. A child environment serves its parent's secret values to the child's readers. The `:attach` capability is usually comparable to direct access to the provider or environment itself.
+:::
+
 ### Delegation
 
-[`user:`](./roles-and-capabilities.md#users) and [`policy:`](./roles-and-capabilities.md#users) capabilities let a team lead manage a subset of Cicada for other users. Core keeps that delegation safe by not allowing the team lead to grant more access than they themselves have. For instance, a client trying to assign groups to a user will check what those groups grant, and deny the assignment if the client does not hold those grants themselves.
+[`user:`](./roles-and-capabilities.md#users) and [`policy:`](./roles-and-capabilities.md#users) capabilities let a team lead manage a subset of Cicada for other users. Core keeps that delegation safe by not allowing the team lead to grant more access than they themselves have. For instance, a client trying to assign groups to a user will check what those groups grant, and deny the assignment if that client does not hold the grants themselves.
 
-A [subtree entry](#environment-subtree-entries) counts as a grant of its own. Granting `app/*` requires holding the capability over `app/*`, over a subtree entry above it, or over every environment. Grants on each current child do not add up to it. The entry also covers the children created later.
+### Naming
 
-A [path entry](#filesystem-path-entries) works the same way. Granting `tls/certs/web/*` requires holding the capability on the filesystem `tls`, on the same entry, or on a folder entry above it.
+While [implied access](#implied-access) is on, a name can grant access. Any name may match a group, including ones created later on. To prevent this from being exploited for unintended access, Cicada checks new names wherever they could grant something the caller lacks.
 
-#### Attach
-
-Referencing a resource from another one requires the `attach` capability. This keeps a client from pointing an environment at a key they may not use, or a secret mapping at a provider they may not read.
-
-- An encryption key requires `encryption_key:attach`, wherever a key is chosen. That is an environment, a filesystem, a checkpoint, a provider credential, or a rotation's target.
-- A provider requires `provider:attach`, wherever a provider is chosen. That is a secret mapping, a filesystem source, or an External key. Changing a filesystem's source later also requires `filesystem:source` on the filesystem.
-- A parent environment requires `environment:attach`, when creating or moving a child under it.
-
-A provider serves its content to whoever reads the resource it is attached to. Grant `provider:attach` only where the provider's content may be read. A child serves its parent's secrets to the child's readers, so nesting under a parent requires `secret:read` on the parent as well, a move always and a create while implied access is on. The `environment-manager` role holds `environment:attach` alone. `data-manager` holds both.
-
-#### Naming
-
-While [implied access](#implied-access) is on, a name can grant access. Any name may match a group, including ones created later on. Core therefore checks new names wherever they could grant something the caller lacks.
-
-- Renaming an environment requires `secret:read` on every environment whose path changes. Renaming a filesystem requires `file:read` on it.
-- Moving an environment requires `secret:read` on the moved environments and on the new parent, with implied access on or off, see [Renames and moves](#renames-and-moves).
+- Renaming an environment requires `secret:read` on every environment whose path changes. Renaming a filesystem requires `file:read`.
+- Moving an environment requires `secret:read` on the moved environments and on the new parent, with implied access on or off.
 - Restoring an environment or a filesystem follows the same rule. A group could have taken the name while the resource was archived.
 
-:::warning Names taken ahead of a group
-
-A create needs nothing for its name. A creator can name a root environment or a filesystem after a group that does not exist yet. Whoever holds that group later reads what the creator put there.
+:::warning
+A client with `:create` or `:rename` can name an environment or filesystem after a group that does not exist yet. Whoever holds that group later on may read the contents, which can lead to unintented access. Take these steps to prevent this from happening:
 
 - Keep the names of groups and resources apart by convention, such as a prefix per team.
-- Grant `environment:create` and `filesystem:create` only to clients trusted to choose names.
-- `disable_implied_group_access` turns the reads by name off.
-
-:::
+- Grant `:create` and `:rename` only to trusted clients.
+- Consider [`disable_implied_group_access = true`](../setup/advanced.mdx#implied-group-access) to remove any risk in more complex permissioning situations. Implied access is solely for convenience and the same results can be accomplished more verbosely with policies.
+  :::
 
 ### The base policy
 
-A new install gets a policy named `base` when Core first starts, with no policy and no user yet. It grants everyone the `base` role.
+New installs are initialized with a single policy named `base` with `roles = ["base"]` and `groups = ["*"]`, which grants every user the `base` role. This role includes the global dashboard capabilities [`search:read`, `count:read`, `health:read`, and `archive:list`](./roles-and-capabilities.md#search-dashboard-and-archive).
 
-| Field    | Value      |
-| -------- | ---------- |
-| `groups` | `["*"]`    |
-| `roles`  | `["base"]` |
+- All of these APIs are scoped by the user's resource grants, so users with the base policy and nothing else can _call_ the APIs, but they always return nothing. Once the user is granted more access, these APIs will return information scoped to the user's access grants.
+- The `base` role is a [built-in role](#built-in-roles), listed in [Roles and Capabilities](./roles-and-capabilities.md#roles). Editing the `base` role changes what the `base` policy grants as well.
+- If the policy is deleted, it stays deleted. Cicada only creates the base policy on new installs.
+- `skip_base_policy_creation = true` skips creating the policy, see [Advanced Setup](../setup/advanced.mdx#base-policy).
 
-- `GetUsername` answers the caller's own username without any capability. Another user's requires `user:list` reaching it.
-- Every user searches, and reads the dashboard and the archive overview. Both show only the entities the user's other capabilities list.
-- A device holds nothing from it. The `base` role has no secret or file capability.
-- It is a regular policy afterwards. Edit it to narrow what users see, or delete it.
-- The `base` role is a [built-in role](#built-in-roles), listed in [Roles and Capabilities](./roles-and-capabilities.md#roles). Editing the role changes what the policy grants as well.
-- Once deleted, it stays deleted. Core creates it on a new install alone.
-- `skip_base_policy_creation = true` skips it, see [Advanced Setup](../setup/advanced.mdx#base-policy).
-- Without a base policy, a user without other grants cannot search or read the dashboard.
-
-### What policies do not cover
-
-Policies grant every capability. A few tiers sit outside them or refine them.
-
-| Tier                                                        | Who                                                                                                | Sees                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Admin-only powers](#admin-only-capabilities)               | Admins                                                                                             | Acting on other admins and the admin flag, login providers and trusted issuers, paths on the Core host, the app key and its load chain, the `kms` flag, and the supporter key. No capability grants them                                                                                                                                                                                                                                                                        |
-| [Archived resources](../checkpoints.md#archive) by id       | Admins                                                                                             | Archived secrets, files, providers, and encryption keys, the secrets and secret mappings of an archived environment, the files of an archived filesystem, and their checkpoints. Also a soft-deleted secret's versions and metadata over the [Vault API](../ecosystem/vault-api.md#versions-delete-undelete-destroy). Everyone else gets the `404` of a missing resource, granted or not, while the [Archive page](../checkpoints.md#archive) still lists what they are granted |
-| [Checkpoint history](../checkpoints.md#reading-checkpoints) | **Users** holding `secret:list` on the secret's environment / `file:list` on the file's filesystem | `ListCheckpoints` and `GetCheckpointInfo` on that secret or file. `GetCheckpoint` returns the contents and requires `secret:read` / `file:read` there. Devices get a `403`, even on a grant                                                                                                                                                                                                                                                                                     |
-| Rendered content                                            | Devices (Periphery)                                                                                | Interpolated files, environment files, change fingerprints. Never provider topology, secret inventories, checkpoint history, usernames, or groups, which are user-only. Devices and onboarding keys read no instance metadata at all                                                                                                                                                                                                                                            |
-| A _granted_ sourced filesystem's record                     | Anyone holding a capability on that filesystem                                                     | Its repo link (provider endpoint + repo path, or the remote Cicada filesystem's page). This is metadata of an entity the client was explicitly granted, never a credential                                                                                                                                                                                                                                                                                                      |
+:::info
+Without a base policy, even users with other grants cannot search or read the dashboard, unless the dashboard capabilities are granted elsewhere.
+:::
 
 ## Users
 
@@ -356,62 +323,33 @@ Two flags control user access, `enabled` and `admin`. Users are not allowed to c
 
 The first user to sign up becomes an enabled admin. Cicada can also [create that user from the config](../setup/index.mdx#first-login).
 
-### Workload users
-
-Machines can act as users too, without a stored credential. With [workload identity](../setup/authentication.mdx#trusted-issuers), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token. It then acts as the user of the rule it matched. A workload user is never an admin. Its rule's groups grant its access. See [Trusted issuers](../setup/authentication.mdx#trusted-issuers).
-
 ### Signing keys and API keys
 
-Signing keys and API keys let tools and scripts act as a user. Both carry the full permissions of their user. A [signing key](../ecosystem/api.md#signing-keys) signs each request with a private key Core never sees. An [API key](../ecosystem/api.md#authentication) sends its secret with every request, or mints [short-lived API tokens](../ecosystem/api.md#short-lived-api-tokens) that travel instead. The [API docs](../ecosystem/api.md#signing-keys) compare the two.
+Signing keys and API keys let tools and scripts act as a user. Both carry the full permissions of their user. A [signing key](../ecosystem/api.md#signing-keys) signs each request with a private key to authenticate, while the private key itself is never directly transmitted or exposed. An [API key](../ecosystem/api.md#authentication) sends its secret with every request, but can also mint [short-lived API tokens](../ecosystem/api.md#short-lived-api-tokens) to limit direct secret exposure. The [API docs](../ecosystem/api.md#signing-keys) compare the two.
 
-- A user creates their own keys from the profile page. Creating one requires a recent login. A key cannot create another key.
-- A key can be given an expiry and [source IP whitelist](#source-ip-whitelists). The UI sets an expiry of 90 days by default, and also offers 180 days, 1 year, or never.
-- A disabled user's keys are refused.
+- A user may only create their own keys from the profile page. Creating one requires a recent login.
+- A key can be disabled, given an expiry, and restricted by [source IP whitelist](#source-ip-whitelists).
+- A request authenticated with keys which asks to create another signing or API key will be rejected.
+- A disabled user's keys are always refused.
 - A workload user is not allowed to hold any keys.
 
 #### Managing keys
 
-Keys are self-service. A user manages **their own** from the profile page. A client holding `user:credential` also manages the keys of users without admin in its [managed groups](#identity-scope). Admins manage every key. Disabling a compromised key does not need its owner.
+Keys are self-service. A user may always manage **their own keys** from the profile page. Additionally, any client holding `user:credential` may also manage the keys of non-admin users in its [managed groups](#identity-scope). Admins can manage every key. Whoever manages a key can disable, re-enable, delete, rename, or restrict it. Only an admin can manage another admin's keys.
 
-- Whoever manages a key can disable, re-enable, delete, rename, or restrict it.
-- Only an admin manages another admin's keys. Anyone else is refused with `403`, even to disable one.
-- Anyone else acting on someone else's key without `user:credential` over its owner is refused with `403`.
-- A multi-select delete skips the keys the caller may not manage.
+### Workload users
 
-## Devices
+Platform workloads can act as users too, without a stored credential. With [workload identity](../setup/authentication.mdx#trusted-issuers), a CI job or Kubernetes service account exchanges an injected platform token for a short-lived Cicada token, and then may authenticate as the user of the matched rule. A workload user may never be an admin. See [Trusted issuers](../setup/authentication.mdx#trusted-issuers).
 
-A device is a machine running the Periphery agent, authenticated by its public keys. A request signed with any of them is that device. A key belongs to one device, and to no other credential such as a user's signing key.
-
-- The list normally holds one key. It holds two while the Periphery [rotates its key pair](../setup/connect-devices.mdx#key-rotation) or a manager stages a replacement (`device:credential`). A rotation ends with only the new key.
-- A client holding `device:update` can give a device's keys a max age, after which each [expires](../setup/connect-devices.mdx#key-expiry). The Periphery rotates before then. A client holding `device:credential` can also issue a single-use [recovery key](../setup/connect-devices.mdx#recovery-keys) for a device whose own key no longer works.
-- New keys and a recovery key take over everything the device's groups grant. Every one of those groups must grant nothing the caller lacks, see [Subset](#delegation).
-- Disabled devices cannot access any files. Devices get their groups and [source IP whitelist](#source-ip-whitelists) from a client holding `device:update`, or from the [onboarding key](../setup/connect-devices.mdx) that registered them.
-- These device capabilities reach a device only within the caller's [managed groups](#identity-scope).
-- A device holds the [`secret:`](./roles-and-capabilities.md#secrets) and [`file:`](./roles-and-capabilities.md#files) capabilities alone, whatever its groups grant. See [Devices](#devices).
-
-```hcl
-resource "cicada_device" "manual" {
-  name             = "manual-device"
-  public_keys      = [var.device_public_key] # base64 SPKI, the device's own key pair
-  groups           = ["app-servers"]
-  key_max_age_secs = 30 * 24 * 60 * 60
-  # A Periphery rotating its key changes the list on the server.
-  lifecycle { ignore_changes = [public_keys] }
-}
-```
+:::note
+This is specifically to authenticate as a user through workload identity. While somewhat similar to Device authentication flows, workload users can be granted a higher level of access than devices, making this method suitable for Terraform in CI.
+:::
 
 ## Source IP whitelists
 
-Users, devices, API keys, signing keys, and onboarding keys each carry a `cidr_whitelist`. It lists the CIDR ranges (`10.0.0.0/8`, `fd00::/8`) or bare IPs the credential is accepted from. An empty list (the default) allows every IP. The checks stack. A request with an API key or signing key must satisfy both the key's list and the owning user's. They apply everywhere the credential is presented.
+Users, devices, API keys, signing keys, and onboarding keys each carry a `cidr_whitelist`. It lists the CIDR ranges (`10.0.0.0/8`, `fd00::/8`) or bare IPs where their associated requests are accepted from. An empty list (the default) allows every IP.
 
-| Credential                                                      | The list applies to                                                                                                                                                                                                                                                                                                                                  |
-| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| User                                                            | Every login flow (password, 2FA completion, OIDC / GitHub / Google callbacks) and every API call made as the user, by session, API key, signing key, or token, the [Vault API](../ecosystem/vault-api.md) included                                                                                                                                   |
-| Device                                                          | The device websocket and its signed HTTP requests                                                                                                                                                                                                                                                                                                    |
-| API key                                                         | Every call with the key, on top of its user's list                                                                                                                                                                                                                                                                                                   |
-| Signing key                                                     | Every request signed with it, on top of its user's list                                                                                                                                                                                                                                                                                              |
-| Onboarding key                                                  | Device onboarding, meaning where the key may be presented from. A device registered through it inherits the list, like the key's groups. The Periphery can declare its own with `device_cidr_whitelist` / `CICADA_DEVICE_CIDR_WHITELIST`, which must include the address it onboards from. A client holding `device:update` can change it afterwards |
-| [Short-lived token](../ecosystem/api.md#short-lived-api-tokens) | Every request with the token, against the minting key's and user's lists. A whitelist change cuts existing tokens off on their next request, and minting is refused from outside                                                                                                                                                                     |
+The checks are additive. A request with an API key or signing key must satisfy both the key's list and the owning user's.
 
 ```hcl
 resource "cicada_user" "deployer" {
@@ -424,23 +362,25 @@ resource "cicada_user" "deployer" {
 resource "cicada_onboarding_key" "app" {
   name           = "app-servers"
   groups         = ["app-servers"]
-  cidr_whitelist = ["192.0.2.0/24"] # where a Periphery may onboard from; onboarded devices inherit it
+  # Restrict IPs where devices may onboard from.
+  # Onboarded devices will inherit this whitelist by default.
+  cidr_whitelist = ["192.0.2.0/24"]
 }
 ```
 
 :::info
-The whitelist is only as trustworthy as the client IP Core sees. Behind a reverse proxy, configure [`trusted_proxies`](../setup/advanced.mdx#client-ip-and-trusted-proxies).
+See [Client IP and trusted proxies](../setup/advanced.mdx#client-ip-and-trusted-proxies) to ensure IP whitelists cannot be bypassed.
 :::
 
 ## Admins
 
-An admin holds every capability on all scopes, and the powers below that no capability grants. Only another admin sets the [`admin` flag](#user-flags), and the [first user](#the-first-user) gets it.
+An admin holds every capability on all scopes, as well as the admin-only capabilities below. The [first user to sign up](../setup/index.mdx#first-login) is made an admin.
 
 ### Admin-only capabilities
 
 - **Setting or clearing the `admin` flag** on another user.
 - **Acting on another admin.** That covers any edit or delete, `enabled` included, plus ending the admin's sessions.
-- **Managing [login providers and trusted issuers](../setup/authentication.mdx#external-login)**. That includes the `ListLoginProviders` and `ListTrustedIssuers` reads and `RotateLoginProviderEnvelopeKey`.
+- **Managing [login providers and trusted issuers](../setup/authentication.mdx#external-login)**.
 - **Managing the signing keys and API keys** of other admins. See [Managing keys](#managing-keys).
 - **Choosing, unsetting, or archiving the [app key](../encryption.md#app-secrets)**.
 - **Managing any part of the [app key](../encryption.md#app-secrets) loading chain**, if the app key is using an [external provider](../encryption.md#external-keys).
@@ -687,7 +627,6 @@ Both reads need `policy:read` and the read of the principal. Each must reach the
 - An admin reads `admin: true`. It holds every capability on everything, and no capability is listed.
 - A disabled principal is listed with what its grants give once it is enabled. Its `enabled` is `false`, and Core refuses its requests meanwhile.
 - `groups` holds the principal's groups. `implied_access` says whether implied access applies to the principal's kind, by the Core config.
-- A device lists the `secret:` and `file:` capabilities and `filesystem:list` alone. See [Devices](#devices).
 
 ### Explaining a capability
 
