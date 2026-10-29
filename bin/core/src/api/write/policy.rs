@@ -3,7 +3,7 @@ use cicada_client::api::write::{
 };
 use cicada_client::entities::{
   capability::Capability,
-  policy::{PolicyRecord, SCOPE_ALL},
+  policy::{PolicyRecord, SCOPE_ALL, SUBTREE_SUFFIX},
 };
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
@@ -49,7 +49,10 @@ fn normalize_capabilities(
 
 /// A group list a policy write gives (`groups`, `managed_groups`),
 /// normalized like every group list, where `"*"` stands for every
-/// group and alone (400 next to names).
+/// group and alone (400 next to names). The managed groups take
+/// prefix entries too (`<prefix>/*`, every group below the prefix),
+/// `groups` names the groups the policy applies to and takes none
+/// (400), as no principal is named like one.
 fn normalize_group_scope(
   field: &str,
   groups: Vec<String>,
@@ -64,6 +67,32 @@ fn normalize_group_scope(
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
+  }
+  if let Some(entry) = groups
+    .iter()
+    .filter(|group| *group != SCOPE_ALL)
+    .find(|group| group.ends_with(SUBTREE_SUFFIX))
+  {
+    let prefix = &entry[..entry.len() - SUBTREE_SUFFIX.len()];
+    if field != "managed_groups" {
+      return Err(
+        anyhow!(
+          "'{entry}' in '{field}' is no group name: a prefix entry \
+          ('<prefix>{SUBTREE_SUFFIX}') goes in managed_groups"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    if prefix.is_empty() {
+      return Err(
+        anyhow!(
+          "'{entry}' in '{field}' names no prefix: a prefix entry is \
+          '<prefix>{SUBTREE_SUFFIX}', every group below the prefix, \
+          or '{SCOPE_ALL}' for every group"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
   }
   Ok(groups)
 }

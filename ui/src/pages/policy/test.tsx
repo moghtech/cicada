@@ -566,9 +566,10 @@ describe("PolicyPage reach", () => {
     expect(allSwitch("Everyone")).toBeNull();
     const groups = screen.getByRole("combobox", { name: "Groups" });
     fireEvent.click(groups);
+    // The managed groups not picked yet (ops is).
     expect(
       (await screen.findAllByRole("option")).map((o) => o.textContent),
-    ).toEqual(["ops", "payments"]);
+    ).toEqual(["payments"]);
     fireEvent.click(screen.getByRole("option", { name: "payments" }));
 
     await save();
@@ -588,9 +589,10 @@ describe("PolicyPage reach", () => {
     await renderPage();
     await accessIn();
     await waitFor(() => expect(checkbox("reader")).toBeEnabled());
-    fireEvent.click(screen.getByRole("combobox", { name: "Groups" }));
-    // Picked again, it goes.
-    fireEvent.click(await screen.findByRole("option", { name: "ops" }));
+    const groups = screen.getByRole("combobox", { name: "Groups" });
+    // Backspace in the empty input takes the last group off.
+    groups.focus();
+    fireEvent.keyDown(groups, { key: "Backspace" });
     await save();
     await waitFor(() =>
       expect(notifications.show).toHaveBeenCalledWith(

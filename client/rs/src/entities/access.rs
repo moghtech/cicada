@@ -96,9 +96,10 @@ pub struct AccessSource {
   /// capability: held).
   pub all: bool,
   /// Otherwise the ids it applies to: of environments, filesystems,
-  /// encryption keys or providers, or the group names of the
-  /// managed groups. The environments below a subtree it applies to
-  /// (`subtrees`) are listed too, as they are now.
+  /// encryption keys or providers, or the entries of the managed
+  /// groups (group names, and prefix entries `"<prefix>/*"` for
+  /// every group below a prefix). The environments below a subtree
+  /// it applies to (`subtrees`) are listed too, as they are now.
   pub ids: Vec<String>,
   /// The names of `ids`, index aligned with it: environment paths,
   /// the names of the other resources, the group names again.

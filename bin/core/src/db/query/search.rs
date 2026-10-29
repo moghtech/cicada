@@ -248,7 +248,7 @@ pub async fn search_in(
     query_dyn(format!(
       "SELECT {cols} FROM policies
        WHERE ($3::text[] IS NULL
-         OR (groups <@ $3 AND cardinality(groups) > 0))
+         OR within_groups(groups, $3))
          AND (name ILIKE $1 OR name % $2)
        {RANKING}",
       cols = super::policy::record_cols("policies"),
@@ -266,7 +266,7 @@ pub async fn search_in(
     query_dyn(format!(
       "SELECT d.*, {PUBLIC_KEYS_COL} FROM devices d
        WHERE ($3::text[] IS NULL
-         OR (groups <@ $3 AND cardinality(groups) > 0))
+         OR within_groups(groups, $3))
          AND (name ILIKE $1 OR name % $2)
        {RANKING}"
     ))
@@ -283,7 +283,7 @@ pub async fn search_in(
     query_dyn(format!(
       "SELECT * FROM onboarding_keys
        WHERE ($3::text[] IS NULL
-         OR (groups <@ $3 AND cardinality(groups) > 0))
+         OR within_groups(groups, $3))
          AND (name ILIKE $1 OR name % $2)
        {RANKING}"
     ))
@@ -300,7 +300,7 @@ pub async fn search_in(
     query_dyn(format!(
       "SELECT * FROM users
        WHERE ($3::text[] IS NULL
-         OR (groups <@ $3 AND cardinality(groups) > 0))
+         OR within_groups(groups, $3))
          AND ($4 OR NOT admin)
          AND (username ILIKE $1 OR username % $2)
        {USERNAME_RANKING}"

@@ -124,14 +124,14 @@ pub async fn access_counts_in(
     "WITH
       u AS (SELECT * FROM users
         WHERE $2 AND ($3::text[] IS NULL
-         OR (groups <@ $3 AND cardinality(groups) > 0))
+         OR within_groups(groups, $3))
           AND ($4 OR NOT admin)),
       d AS (SELECT * FROM devices
         WHERE $5 AND ($6::text[] IS NULL
-         OR (groups <@ $6 AND cardinality(groups) > 0))),
+         OR within_groups(groups, $6))),
       owners AS (SELECT id FROM users
         WHERE $10 AND ($11::text[] IS NULL
-         OR (groups <@ $11 AND cardinality(groups) > 0))
+         OR within_groups(groups, $11))
           AND ($12 OR NOT admin))
     SELECT
       (SELECT COUNT(*) FROM u) AS users,
@@ -142,15 +142,15 @@ pub async fn access_counts_in(
         AS connected_devices,
       (SELECT COUNT(*) FROM onboarding_keys
         WHERE $7 AND ($8::text[] IS NULL
-         OR (groups <@ $8 AND cardinality(groups) > 0)))
+         OR within_groups(groups, $8)))
         AS onboarding_keys,
       (SELECT COUNT(*) FROM policies
         WHERE $9 AND ($13::text[] IS NULL
-         OR (groups <@ $13 AND cardinality(groups) > 0)))
+         OR within_groups(groups, $13)))
         AS policies,
       (SELECT COUNT(*) FROM policies
         WHERE $9 AND ($13::text[] IS NULL
-         OR (groups <@ $13 AND cardinality(groups) > 0))
+         OR within_groups(groups, $13))
           AND enabled)
         AS enabled_policies,
       (SELECT COUNT(*) FROM api_keys
@@ -293,7 +293,7 @@ pub async fn expiring_onboarding_keys(
      WHERE enabled AND expires_at IS NOT NULL
        AND expires_at < now() + make_interval(secs => $2)
        AND ($1::text[] IS NULL
-         OR (groups <@ $1 AND cardinality(groups) > 0))
+         OR within_groups(groups, $1))
      ORDER BY expires_at, id",
   )
   .bind(groups)

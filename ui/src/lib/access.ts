@@ -14,6 +14,7 @@ import {
   has,
   type PathEntry,
   pathEntry,
+  reachesGroup,
   SCOPE_ALL,
   verbOf,
 } from "@/lib/capabilities";
@@ -340,7 +341,9 @@ export function useNodePath(
 /**
  * The groups a device, onboarding key, user or policy write
  * `capability` reaches within: `"all"` for every group, otherwise
- * the managed groups' names (none without the capability).
+ * the managed groups' entries as the grant lists them (none without
+ * the capability): group names, and prefix entries (`"<prefix>/*"`)
+ * for every group below a prefix, which [reachesGroup] reads.
  */
 export function managedGroups(
   access: MyAccess,
@@ -353,9 +356,10 @@ export function managedGroups(
 
 /**
  * Whether the client holds the managed group capability
- * `capability` on the group `group`: on every group, or on the
- * group by name. What `user:assign` takes on a group to list its
- * members and to add or remove them, whatever else they belong to.
+ * `capability` on the group `group`: on every group, on the group
+ * by name, or on a prefix entry above it. What `user:assign` takes
+ * on a group to list its members and to add or remove them,
+ * whatever else they belong to.
  */
 export function managesGroup(
   access: MyAccess,
@@ -363,7 +367,7 @@ export function managesGroup(
   group: string,
 ) {
   const groups = managedGroups(access, capability);
-  return groups === "all" || groups.includes(group);
+  return groups === "all" || reachesGroup(groups, group);
 }
 
 /** A principal a managed group capability may reach: a user, a
@@ -378,9 +382,9 @@ export interface Principal {
 /**
  * Whether `capability` reaches `principal`. An admin reaches every
  * principal. Anyone else reaches a principal whose groups all fall
- * within the client's managed groups, and never an admin user. A
- * principal without groups takes the capability on every group
- * ([groupsRequired]).
+ * within the client's managed groups (named, or below a prefix
+ * entry), and never an admin user. A principal without groups takes
+ * the capability on every group ([groupsRequired]).
  */
 export function manages(
   access: MyAccess,
@@ -393,7 +397,7 @@ export function manages(
   return (
     groups === "all" ||
     (principal.groups.length > 0 &&
-      principal.groups.every((group) => groups.includes(group)))
+      principal.groups.every((group) => reachesGroup(groups, group)))
   );
 }
 
@@ -418,8 +422,9 @@ export function groupsRequired(
  * `policy:update`, `policy:delete`) reaches a policy of `groups`.
  * An admin reaches every policy. Anyone else reaches a policy whose
  * groups all fall within the client's managed groups for the
- * capability. A policy of no group, or for everyone (`"*"`), takes
- * the capability on every group.
+ * capability (named, or below a prefix entry). A policy of no
+ * group, or for everyone (`"*"`), takes the capability on every
+ * group.
  */
 export function reachesPolicy(
   access: MyAccess,
@@ -433,7 +438,7 @@ export function reachesPolicy(
     groups === "all" ||
     (policy.groups.length > 0 &&
       policy.groups.every(
-        (group) => group !== SCOPE_ALL && groups.includes(group),
+        (group) => group !== SCOPE_ALL && reachesGroup(groups, group),
       ))
   );
 }

@@ -214,7 +214,7 @@ pub async fn batch_delete_users(
     "DELETE FROM users
      WHERE id = ANY($1) AND NOT ($2 AND admin)
        AND ($3::text[] IS NULL
-         OR (groups <@ $3 AND cardinality(groups) > 0))
+         OR within_groups(groups, $3))
      RETURNING *",
   )
   .bind(ids)

@@ -19,7 +19,7 @@ use crate::{
   },
   db::{query, records::UserRecord},
   names::principal_groups,
-  permission::{Access, ensure_may_assign_groups},
+  permission::{Access, ensure_may_assign_groups, reaches_group},
 };
 
 /// The 409 of a principal whose groups changed between the check of
@@ -402,7 +402,7 @@ fn membership(access: &Access, user: UserRecord) -> UserMembership {
       .filter(|group| {
         managed
           .as_ref()
-          .is_none_or(|managed| managed.contains(group))
+          .is_none_or(|managed| reaches_group(managed, group))
       })
       .collect(),
     id: user.id,

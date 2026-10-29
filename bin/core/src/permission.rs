@@ -183,6 +183,34 @@ fn below(path: &str, folder: &str) -> bool {
     && path.as_bytes()[folder.len()] == b'/'
 }
 
+/// The anchor of a group prefix entry of the managed groups:
+/// `<prefix>/*` ([SUBTREE_SUFFIX]) stands for every group named
+/// `<prefix>/...`, at any depth, current and future, never the
+/// group `<prefix>` itself (named on its own, like an environment
+/// next to its subtree entry). None for a group name, or `/*`
+/// alone. An environment subtree entry and a path entry end the
+/// same way: they are told apart by their ids, so a scope of
+/// another kind never reads one as a prefix ([subtree_anchor],
+/// [path_entry]).
+pub(crate) fn group_prefix(entry: &str) -> Option<&str> {
+  entry
+    .strip_suffix(SUBTREE_SUFFIX)
+    .filter(|anchor| !anchor.is_empty())
+}
+
+/// Whether the managed group entries `entries` reach the group
+/// `group`: named, or below a prefix entry (`team/*` reaches
+/// `team/eu`, not `team` or `teams`).
+pub(crate) fn reaches_group(
+  entries: &HashSet<String>,
+  group: &str,
+) -> bool {
+  entries.contains(group)
+    || entries.iter().any(|entry| {
+      group_prefix(entry).is_some_and(|anchor| below(group, anchor))
+    })
+}
+
 /// Where a client holds a file capability (see [Access::file_scope]).
 pub struct FileScope {
   /// The filesystems held whole, None for every filesystem.
@@ -331,6 +359,17 @@ impl Scope {
     }
   }
 
+  /// Whether the scope of an identity capability reaches the group
+  /// `group`: every group, or named, or below a prefix entry
+  /// ([reaches_group]).
+  pub(crate) fn contains_group(&self, group: &str) -> bool {
+    match self {
+      Scope::All => true,
+      Scope::Ids(ids) => reaches_group(ids, group),
+      Scope::Containers { .. } => false,
+    }
+  }
+
   pub(crate) fn is_empty(&self) -> bool {
     match self {
       Scope::All => false,
@@ -344,8 +383,11 @@ impl Scope {
 
   /// Whether the scope covers `entry` as the subset rule asks it:
   /// an id it holds, a subtree entry (`<id>/*`) at or below a
-  /// subtree it holds, or a path entry on a filesystem it holds
-  /// whole, held itself, or below a folder entry it holds.
+  /// subtree it holds, a path entry on a filesystem it holds
+  /// whole, held itself, or below a folder entry it holds, or of
+  /// the managed groups a group it names or below a prefix entry
+  /// it holds, and a prefix entry (`<prefix>/*`) at or below one it
+  /// holds (never by the group of its name).
   fn covers(&self, entry: &str) -> bool {
     if let Some(anchor) = subtree_anchor(entry) {
       return self.contains(&format!("{anchor}{SUBTREE_SUFFIX}"))
@@ -360,7 +402,17 @@ impl Scope {
             && below(wanted.path, held.path)
         });
     }
-    self.contains(entry)
+    if let Some(anchor) = group_prefix(entry) {
+      return match self {
+        Scope::All => true,
+        Scope::Ids(ids) => ids.iter().any(|held| {
+          group_prefix(held)
+            .is_some_and(|held| held == anchor || below(anchor, held))
+        }),
+        Scope::Containers { .. } => false,
+      };
+    }
+    self.contains(entry) || self.contains_group(entry)
   }
 
   /// The path entries the scope holds.
@@ -580,14 +632,15 @@ impl Scope {
 
 /// Whether a principal of `groups` falls within `managed`, the
 /// managed groups of an identity capability: each of its groups is
-/// among them, and it has one. A principal of no group falls within
-/// every group alone.
+/// among them, named or below a prefix entry ([reaches_group]), and
+/// it has one. A principal of no group falls within every group
+/// alone.
 pub(crate) fn within(managed: &Scope, groups: &[String]) -> bool {
   match managed {
     Scope::All => true,
     managed => {
       !groups.is_empty()
-        && groups.iter().all(|group| managed.contains(group))
+        && groups.iter().all(|group| managed.contains_group(group))
     }
   }
 }
@@ -3088,6 +3141,47 @@ mod tests {
     assert!(
       access.principals_reached(Capability::UserRead).is_none()
     );
+    // A prefix entry reaches the groups below the prefix, at any
+    // depth, not the prefix's own group or a name sharing it.
+    let lead = user_access(vec![scoped(
+      &["device-manager"],
+      &[],
+      &[],
+      &[],
+      &[],
+      &[],
+      &["team/*"],
+    )]);
+    for reached in
+      [&["team/eu"][..], &["team/eu/west"], &["team/eu", "team/us"]]
+    {
+      assert!(
+        lead.reaches(Capability::DeviceUpdate, &groups(reached)),
+        "{reached:?}"
+      );
+    }
+    for outside in [&["team"][..], &["teams"], &["team/eu", "ops"]] {
+      assert!(
+        !lead.reaches(Capability::DeviceUpdate, &groups(outside)),
+        "{outside:?}"
+      );
+    }
+    assert_eq!(lead.managed_groups(), Some(ids(&["team/*"])));
+    // Next to the group of its name, both are reached.
+    let both = user_access(vec![scoped(
+      &["device-manager"],
+      &[],
+      &[],
+      &[],
+      &[],
+      &[],
+      &["team", "team/*"],
+    )]);
+    assert!(both.reaches(
+      Capability::DeviceUpdate,
+      &groups(&["team", "team/eu"])
+    ));
+
     // The base policy alone manages nothing.
     let base = user_access(vec![scoped(
       &["base"],
@@ -3318,7 +3412,10 @@ mod tests {
     );
     assert!(explicit.ensure_covers(&wants(&[&eu])).is_ok());
 
-    // A group named like an entry stays a group.
+    // A prefix entry of the managed groups is no subtree entry: it
+    // stays among the ids (the listings' filters read it), and the
+    // subset rule covers by it the groups below the prefix and the
+    // prefix entries at or below it, never the prefix's own group.
     let managed = Grants::of_policies(vec![scoped(
       &[],
       &[Capability::DeviceRead],
@@ -3330,6 +3427,47 @@ mod tests {
     )])
     .access();
     assert_eq!(managed.ids(Capability::DeviceRead), ids(&["team/*"]));
+    let wants = |groups: &[&str]| {
+      Grants::of_policies(vec![scoped(
+        &[],
+        &[Capability::DeviceRead],
+        &[],
+        &[],
+        &[],
+        &[],
+        groups,
+      )])
+      .access()
+    };
+    for covered in [
+      &["team/eu"][..],
+      &["team/eu/west"],
+      &["team/*"],
+      &["team/eu/*"],
+      &["team/eu", "team/eu/*"],
+    ] {
+      assert!(
+        managed.ensure_covers(&wants(covered)).is_ok(),
+        "{covered:?}"
+      );
+    }
+    for lacking in [
+      &["team"][..],
+      &["teams"],
+      &["teams/*"],
+      &["other/eu"],
+      &["*"],
+    ] {
+      assert!(
+        managed.ensure_covers(&wants(lacking)).is_err(),
+        "{lacking:?}"
+      );
+    }
+    // The group of the prefix's name covers that group alone.
+    let named = wants(&["team"]);
+    assert!(named.ensure_covers(&wants(&["team"])).is_ok());
+    assert!(named.ensure_covers(&wants(&["team/*"])).is_err());
+    assert!(named.ensure_covers(&wants(&["team/eu"])).is_err());
   }
 
   /// A path entry (`<fs id>/<path>`, `<fs id>/<path>/*`) covers the

@@ -357,7 +357,9 @@ export const scopeLabel = (field: ScopeField) => SCOPE_PICKERS[field].label;
  * subtree too (`"<id>/*"`, shown as `<path>/*`): everything below
  * it. The filesystems take path entries besides the ids
  * ([PathEntriesPicker]): a folder's contents (`"<id>/<path>/*"`) or
- * a node (`"<id>/<path>"`). Under the subset rule (`subset`), only
+ * a node (`"<id>/<path>"`). The managed groups take prefix entries
+ * (`"<prefix>/*"`, every group below the prefix), typed like a
+ * group name. Under the subset rule (`subset`), only
  * what the client may grant on is offered: the other options show
  * disabled, and the "All" switch shows where it may grant on
  * everything (or to turn a saved `["*"]` off).
@@ -411,8 +413,11 @@ export function ScopePicker({
           <GroupMultiSelector
             {...props}
             // The groups the client may grant on alone (any group,
-            // new ones included, where it may grant on every one).
+            // new ones included, where it may grant on every one):
+            // names, and the prefix entries it holds.
             within={subset?.groupsWithin() ?? "all"}
+            // The managed groups take prefix entries.
+            prefixes
             comboboxProps={{ withinPortal }}
             w={{ base: "100%", sm: "400" }}
           />
@@ -469,7 +474,9 @@ export function ScopePicker({
                 ? ` Everything below an environment takes ${lacked} on everything below it, or below an environment above it.`
                 : field === "filesystems"
                   ? ` A folder or file inside a filesystem takes ${lacked} on the filesystem, on the same path, or on a folder above it.`
-                  : "")
+                  : field === "managed_groups"
+                    ? " A group below a prefix entry you hold, or a prefix entry at or below it, can be added."
+                    : "")
       }
     />
   );
@@ -579,9 +586,10 @@ export function PolicyGroupsPicker({
   /**
    * The groups the client may pick: its managed groups for the
    * policy write at hand (`managedGroups`), or `"all"` (the default)
-   * for any group, new ones included, and everyone. Core refuses a
-   * policy of other groups, and a policy for everyone short of
-   * every group.
+   * for any group, new ones included, and everyone. A prefix entry
+   * among them (`"<prefix>/*"`) lets a new group below it be typed;
+   * the policy's groups take no prefix entry. Core refuses a policy
+   * of other groups, and a policy for everyone short of every group.
    */
   within?: "all" | string[];
 }) {

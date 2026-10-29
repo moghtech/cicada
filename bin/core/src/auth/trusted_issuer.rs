@@ -186,11 +186,31 @@ pub fn ensure_no_admin_rules(
   Ok(())
 }
 
+/// Refuses (400) an issuer with a rule naming a group no principal
+/// may be named: the rule's groups become its workload users'
+/// ([principal_groups](crate::names::principal_groups)).
+pub fn ensure_rule_groups(
+  issuer: &TrustedIssuer,
+) -> mogh_error::Result<()> {
+  for rule in &issuer.rules {
+    if let Err(e) =
+      crate::names::principal_groups(rule.groups.clone())
+    {
+      return Err(
+        anyhow!("The rule '{}': {:#}", rule.name, e.error)
+          .status_code(e.status),
+      );
+    }
+  }
+  Ok(())
+}
+
 pub async fn create_issuer(
   issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
   ensure_issuer_urls(&issuer)?;
   ensure_no_admin_rules(&issuer)?;
+  ensure_rule_groups(&issuer)?;
   let created = query::create_trusted_issuer(&issuer).await;
   CACHE.invalidate();
   created
@@ -209,6 +229,7 @@ pub async fn update_issuer(
 ) -> mogh_error::Result<TrustedIssuerId> {
   ensure_issuer_urls(&issuer)?;
   ensure_no_admin_rules(&issuer)?;
+  ensure_rule_groups(&issuer)?;
   let updated = query::update_trusted_issuer(&issuer).await;
   CACHE.invalidate();
   let (id, sync) = updated?;

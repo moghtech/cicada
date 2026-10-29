@@ -45,7 +45,9 @@ export const isScopeAll = (scope: string[] | undefined) =>
  * `"<id>/*"` covers every environment below that one, at any depth,
  * current and future, but not that one. A policy lists both to cover
  * both. It follows the environment through renames and moves, as it
- * names its id. The other scopes take no subtree entries.
+ * names its id. The managed groups take prefix entries ending the
+ * same way (`"<prefix>/*"`, [groupPrefix]), the filesystems path
+ * entries ([pathEntry]); the other scopes take ids alone.
  */
 export const SUBTREE_SUFFIX = "/*";
 
@@ -136,6 +138,57 @@ export function pathEntryHint(entry: PathEntry, filesystem: string): string {
   return entry.descendants
     ? `Everything below the folder ${entry.path} of ${filesystem}, current and future, but not the folder itself.`
     : `The file or folder at ${entry.path} of ${filesystem} alone: a folder's modes and settings, not its contents nor its name.`;
+}
+
+// ============== GROUP PREFIX ENTRIES ==============
+
+/**
+ * The prefix of a prefix entry of a policy's managed groups:
+ * `"<prefix>/*"` reaches every group named `<prefix>/...`, at any
+ * depth, current and future, never the group `<prefix>` itself
+ * (named on its own, like an environment next to its subtree
+ * entry). Undefined for a group name, or `"/*"` alone, which Core
+ * refuses. No principal is named like a prefix entry, and a
+ * policy's `groups` take none: the managed groups alone do.
+ */
+export function groupPrefix(entry: string): string | undefined {
+  return entry.length > SUBTREE_SUFFIX.length && entry.endsWith(SUBTREE_SUFFIX)
+    ? entry.slice(0, -SUBTREE_SUFFIX.length)
+    : undefined;
+}
+
+/**
+ * Whether the managed group entries `entries` reach the group
+ * `group`: named, or below a prefix entry (`team/*` reaches
+ * `team/eu` and `team/eu/west`, not `team` or `teams`). Core's
+ * `within` rule reads a principal's groups so.
+ */
+export function reachesGroup(entries: string[], group: string): boolean {
+  return (
+    entries.includes(group) ||
+    entries.some((entry) => {
+      const prefix = groupPrefix(entry);
+      return prefix !== undefined && below(group, prefix);
+    })
+  );
+}
+
+/**
+ * Whether the managed group entries `entries` cover `entry`, one
+ * entry of a managed groups scope, as the subset rule asks it
+ * (Core's `Scope::covers`): a group by its name or a prefix entry
+ * above it ([reachesGroup]), a prefix entry by the same entry or a
+ * prefix entry above it (`team/*` covers `team/eu/*`). A group name
+ * never covers a prefix entry (`team` does not cover `team/*`), and
+ * a prefix entry never covers the group of its name.
+ */
+export function coversGroupEntry(entries: string[], entry: string): boolean {
+  const prefix = groupPrefix(entry);
+  if (prefix === undefined) return reachesGroup(entries, entry);
+  return entries.some((held) => {
+    const above = groupPrefix(held);
+    return above !== undefined && (above === prefix || below(prefix, above));
+  });
 }
 
 /**
@@ -377,7 +430,8 @@ export function accessLevel(
 
 /** Where a capability is granted on one scope list: everything of
  * the list's kind, or the entries it names (ids, an environment's
- * subtree entries, a filesystem's path entries, group names). */
+ * subtree entries, a filesystem's path entries, group names and
+ * prefix entries). */
 type GrantTarget = "all" | Set<string>;
 
 /** The scope lists a capability is granted on: those of its kind (a
@@ -436,10 +490,12 @@ function grantMap(
 /**
  * Whether the entries `held` of the scope list `field` cover
  * `target`, one entry of it (Core's `Scope::covers` on a saved
- * policy's scope): the entry itself, and for a path entry also the
+ * policy's scope): the entry itself, for a path entry also the
  * filesystem held whole or a folder entry on a folder above its path
- * (`fs/a/*` covers `fs/a/b` and `fs/a/b/*`, not `fs/a`). Explicit
- * entries on every current child never cover a folder entry.
+ * (`fs/a/*` covers `fs/a/b` and `fs/a/b/*`, not `fs/a`), and for a
+ * managed group entry a prefix entry above a group, or at or above
+ * a prefix entry ([coversGroupEntry]). Explicit entries on every
+ * current child never cover a folder or a prefix entry.
  */
 function entriesCover(
   held: Set<string>,
@@ -447,6 +503,7 @@ function entriesCover(
   target: string,
 ): boolean {
   if (held.has(target)) return true;
+  if (field === "managed_groups") return coversGroupEntry([...held], target);
   const wanted = field === "filesystems" ? pathEntry(target) : undefined;
   if (!wanted) return false;
   if (held.has(wanted.filesystem)) return true;
@@ -507,6 +564,11 @@ export type EnvironmentTree = (
  * its path (its `paths`: `fs/a/*` covers `fs/a/b` and `fs/a/b/*`, not
  * `fs/a`). Entries on every current child cover no folder entry, and
  * no entry covers the filesystem whole.
+ *
+ * A managed group takes the grant on it by name or on a prefix
+ * entry above it, a prefix entry (`"<prefix>/*"`) the grant on the
+ * same entry or on a prefix entry above it: the grant's `ids` list
+ * both ([coversGroupEntry]).
  */
 function covers(
   grant: Types.CapabilityGrant,
@@ -519,6 +581,7 @@ function covers(
   const kind = FIELD_KINDS[field];
   if (kind && (grant.all_kinds ?? []).includes(kind)) return true;
   if (all) return false;
+  if (field === "managed_groups") return coversGroupEntry(grant.ids, target);
   if (field === "filesystems") {
     return entriesCover(
       new Set([...grant.ids, ...(grant.paths ?? [])]),
@@ -568,7 +631,7 @@ export interface LackedGrant {
   /** The scope list it is lacked on, `global` for a global one. */
   field: ScopeField | "global";
   /** Everything of the list's kind, or the entries (ids, subtree
-   * entries, path entries, group names). */
+   * entries, path entries, group names and prefix entries). */
   lacking: "all" | string[];
 }
 
@@ -581,8 +644,9 @@ export interface PolicySubset {
   /** What the draft grants beyond what the client holds, which Core
    * refuses (403). */
   lacks: LackedGrant[];
-  /** Whether `entry` (an id, a group name, an environment's subtree
-   * entry or a filesystem's path entry) may join the scope list
+  /** Whether `entry` (an id, a group name or prefix entry, an
+   * environment's subtree entry or a filesystem's path entry) may
+   * join the scope list
    * `field`: the client holds there what the draft grants on the
    * list, where the saved policy did not grant it already. */
   mayPick: (field: ScopeField, entry: string) => boolean;
@@ -592,8 +656,9 @@ export interface PolicySubset {
   /** What the draft grants on `field` that the client holds on some
    * of its kind alone: why options are disabled. */
   limiting: (field: ScopeField) => Types.Capability[];
-  /** The managed groups the client may pick: `"all"` for any group,
-   * otherwise their names. */
+  /** The managed group entries the client may pick: `"all"` for any
+   * group, otherwise the group names and the prefix entries it holds
+   * the capabilities on (a prefix entry fits itself), sorted. */
   groupsWithin: () => "all" | string[];
   /** The scope list where adding `capability` to the draft grants
    * what the client lacks, on what is picked there; undefined where
@@ -618,6 +683,11 @@ export interface PolicySubset {
  * takes the capability held on the filesystem whole, on the same
  * entry, or on a folder entry above its path. A held filesystem
  * covers any entry in it.
+ *
+ * A prefix entry of the managed groups (`"<prefix>/*"`) takes the
+ * capability held on the same entry, on a prefix entry above it, or
+ * on every group. A held prefix entry covers the groups below it,
+ * never the group of its name.
  */
 export function policySubset(
   client: ClientGrants,
@@ -640,7 +710,8 @@ export function policySubset(
       : grantMap(saved.effective_capabilities, saved, catalog);
   // Whether granting `capability` on `target` of `field` adds to what
   // the saved policy grants there (a path entry adds nothing within a
-  // saved folder entry or filesystem, [entriesCover]).
+  // saved folder entry or filesystem, a group nothing below a saved
+  // prefix entry, [entriesCover]).
   const adds = (
     capability: Types.Capability,
     field: ScopeField,
@@ -722,9 +793,9 @@ export function policySubset(
     groupsWithin: () => {
       const field = "managed_groups";
       if (mayPickAll(field)) return "all";
-      // The groups the client holds the capabilities on, and the
-      // saved policy's: the candidates, of which those fitting
-      // every capability.
+      // The entries (group names, prefix entries) the client holds
+      // the capabilities on, and the saved policy's: the candidates,
+      // of which those fitting every capability.
       const candidates = new Set<string>();
       for (const capability of applying(field)) {
         for (const grant of client.grants) {

@@ -562,9 +562,11 @@ pub struct CapabilityGrant {
   /// held).
   pub all: bool,
   /// Otherwise the ids it is held on: of environments,
-  /// filesystems, encryption keys or providers, or the group names
-  /// of the managed groups. The environments below a subtree it is
-  /// held on (`subtrees`) are listed too, as they are now.
+  /// filesystems, encryption keys or providers, or the entries of
+  /// the managed groups (group names, and prefix entries
+  /// `"<prefix>/*"` for every group below a prefix). The
+  /// environments below a subtree it is held on (`subtrees`) are
+  /// listed too, as they are now.
   pub ids: Vec<String>,
   /// The environments it is held on every environment below of,
   /// current and future: the anchors of the subtree entries

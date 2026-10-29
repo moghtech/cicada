@@ -78,7 +78,7 @@ pub async fn delete_recovery_key(
     "DELETE FROM recovery_keys r USING devices d
      WHERE r.id = $1 AND d.id = r.device_id
        AND ($2::text[] IS NULL
-         OR (d.groups <@ $2 AND cardinality(d.groups) > 0))
+         OR within_groups(d.groups, $2))
      RETURNING r.*",
   )
   .bind(parse_id::<RecoveryKeyId>(&id.0)?)
@@ -104,7 +104,7 @@ pub async fn batch_delete_recovery_keys(
     "DELETE FROM recovery_keys r USING devices d
      WHERE r.id = ANY($1) AND d.id = r.device_id
        AND ($2::text[] IS NULL
-         OR (d.groups <@ $2 AND cardinality(d.groups) > 0))
+         OR within_groups(d.groups, $2))
      RETURNING r.*",
   )
   .bind(ids_uuid(ids)?)

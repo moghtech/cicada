@@ -448,6 +448,28 @@ CREATE TRIGGER providers_acyclic_chain
   )
   EXECUTE FUNCTION ensure_acyclic_key_chain();
 
+-- Whether every group of a principal or a policy falls within the
+-- managed groups `managed` of an identity capability: named, or
+-- below a prefix entry ('<prefix>/*', the groups named
+-- '<prefix>/...' at any depth, never '<prefix>' itself). A row of
+-- no group falls within none: the capability on every group alone
+-- reaches it, and that case binds NULL instead of calling this.
+-- The listings' filters, see permission::within for the same rule
+-- on one principal.
+CREATE FUNCTION within_groups(groups TEXT[], managed TEXT[])
+RETURNS BOOLEAN LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+  SELECT cardinality(groups) > 0 AND NOT EXISTS (
+    SELECT 1 FROM unnest(groups) AS g
+    WHERE NOT EXISTS (
+      SELECT 1 FROM unnest(managed) AS m
+      WHERE m = g
+         OR (length(m) > 2 AND right(m, 2) = '/*'
+             AND starts_with(g, left(m, -1))
+             AND length(g) > length(m) - 1)
+    )
+  )
+$$;
+
 CREATE TABLE users (
   id                 UUID PRIMARY KEY,
   username           TEXT NOT NULL UNIQUE,

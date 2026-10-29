@@ -94,7 +94,7 @@ pub async fn list_all_users(
       "SELECT * FROM users
        WHERE NOT ($3 AND admin)
          AND ($4::text[] IS NULL
-         OR (groups <@ $4 AND cardinality(groups) > 0))
+         OR within_groups(groups, $4))
          AND (cardinality($5::text[]) = 0 OR groups && $5){terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
@@ -492,8 +492,9 @@ pub async fn create_user(
 }
 
 /// The users of `group` without admin, at the membership tier (see
-/// `ListGroupMembers`): each with its groups among `managed`, None
-/// for every group. Sorted by username.
+/// `ListGroupMembers`): each with its groups among `managed` (named
+/// or below a prefix entry), None for every group. Sorted by
+/// username.
 pub async fn list_group_members(
   group: &str,
   managed: Option<Vec<String>>,
@@ -502,7 +503,7 @@ pub async fn list_group_members(
     "SELECT id, username, avatar, enabled,
       ARRAY(
         SELECT g FROM unnest(groups) AS g
-        WHERE $2::text[] IS NULL OR g = ANY($2)
+        WHERE $2::text[] IS NULL OR within_groups(ARRAY[g], $2)
       )::text[] AS groups
     FROM users
     WHERE $1 = ANY(groups) AND NOT admin

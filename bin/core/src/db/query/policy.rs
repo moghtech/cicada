@@ -488,7 +488,7 @@ pub async fn list_all_policies(
     query_dyn(format!(
       "SELECT {cols} FROM policies
        WHERE ($4::text[] IS NULL
-         OR (groups <@ $4 AND cardinality(groups) > 0))
+         OR within_groups(groups, $4))
          AND (cardinality($3::text[]) = 0 OR groups && $3){terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2",

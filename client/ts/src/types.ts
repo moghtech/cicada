@@ -1317,7 +1317,10 @@ export interface PolicyRecord {
 	 * The groups the device, onboarding key and user capabilities
 	 * and the policy capabilities apply within, or `["*"]` for every group:
 	 * such a capability reaches a principal, or a policy, whose
-	 * groups all fall within these. A principal or policy of no
+	 * groups all fall within these. A group is named, or below a
+	 * prefix entry `"<prefix>/*"` ([SUBTREE_SUFFIX]): every group
+	 * named `<prefix>/...`, at any depth, current and future, never
+	 * `<prefix>` itself. A principal or policy of no
 	 * group, and a policy for everyone, take `["*"]`. Admins are
 	 * never reached.
 	 */
@@ -3527,9 +3530,10 @@ export interface AccessSource {
 	all: boolean;
 	/**
 	 * Otherwise the ids it applies to: of environments, filesystems,
-	 * encryption keys or providers, or the group names of the
-	 * managed groups. The environments below a subtree it applies to
-	 * (`subtrees`) are listed too, as they are now.
+	 * encryption keys or providers, or the entries of the managed
+	 * groups (group names, and prefix entries `"<prefix>/*"` for
+	 * every group below a prefix). The environments below a subtree
+	 * it applies to (`subtrees`) are listed too, as they are now.
 	 */
 	ids: string[];
 	/**
@@ -4001,9 +4005,11 @@ export interface CapabilityGrant {
 	all: boolean;
 	/**
 	 * Otherwise the ids it is held on: of environments,
-	 * filesystems, encryption keys or providers, or the group names
-	 * of the managed groups. The environments below a subtree it is
-	 * held on (`subtrees`) are listed too, as they are now.
+	 * filesystems, encryption keys or providers, or the entries of
+	 * the managed groups (group names, and prefix entries
+	 * `"<prefix>/*"` for every group below a prefix). The
+	 * environments below a subtree it is held on (`subtrees`) are
+	 * listed too, as they are now.
 	 */
 	ids: string[];
 	/**

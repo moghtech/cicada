@@ -161,7 +161,7 @@ impl Resolve<ReadArgs> for ExplainAccess {
           }
           response.outside_groups = groups
             .iter()
-            .filter(|group| !reached.contains(group))
+            .filter(|group| !reached.contains_group(group))
             .cloned()
             .collect();
           within(&reached, groups)
@@ -333,8 +333,8 @@ impl Target {
         scope.covers_path(filesystem, path)
       }
       Target::Principal { groups, .. } => {
-        matches!(scope, Scope::All)
-          || groups.iter().any(|group| scope.contains(group))
+        groups.iter().any(|group| scope.contains_group(group))
+          || matches!(scope, Scope::All)
       }
     }
   }

@@ -21,6 +21,11 @@ pub const SCOPE_ALL: &str = "*";
 /// filesystem is held by id, the path by its text: a node renamed
 /// or moved out of the path leaves the entry, and one placed at it
 /// takes it. A path need not exist when the policy is written.
+///
+/// A prefix entry of `managed_groups` (`"<prefix>/*"`) reaches
+/// every group named `<prefix>/...`, at any depth, current and
+/// future, never the group `<prefix>` itself, which its own name
+/// entry does. No principal is named like one.
 pub const SUBTREE_SUFFIX: &str = "/*";
 
 /// Grants groups capabilities over scopes. The capabilities are
@@ -107,7 +112,10 @@ pub struct PolicyRecord {
   /// The groups the device, onboarding key and user capabilities
   /// and the policy capabilities apply within, or `["*"]` for every group:
   /// such a capability reaches a principal, or a policy, whose
-  /// groups all fall within these. A principal or policy of no
+  /// groups all fall within these. A group is named, or below a
+  /// prefix entry `"<prefix>/*"` ([SUBTREE_SUFFIX]): every group
+  /// named `<prefix>/...`, at any depth, current and future, never
+  /// `<prefix>` itself. A principal or policy of no
   /// group, and a policy for everyone, take `["*"]`. Admins are
   /// never reached.
   pub managed_groups: Vec<String>,

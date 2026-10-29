@@ -228,8 +228,7 @@ pub(crate) fn visibility_clause(
       for (alias, branch) in branches {
         let reach = format!(
           "({groups}::text[] IS NULL \
-          OR ({alias}.groups <@ {groups} \
-            AND cardinality({alias}.groups) > 0)){}",
+          OR within_groups({alias}.groups, {groups})){}",
           extra
             .replace("{alias}", alias)
             .replace("{admins}", &admins)

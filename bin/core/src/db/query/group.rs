@@ -28,7 +28,8 @@ pub async fn list_groups(
 /// [ImpliedGrants]): off when the Core config turns implied group
 /// access off for users and devices alike. `names` keeps the groups
 /// of those names (empty for every name), and `within` those groups
-/// alone (None for every group), before the page is cut.
+/// alone (None for every group; a prefix entry `<prefix>/*` keeps
+/// the groups below it), before the page is cut.
 pub async fn list_groups_within(
   terms: &[String],
   names: &[String],
@@ -109,7 +110,9 @@ pub async fn list_groups_within(
       .filter(|group| terms_match(&group.name, terms))
       .filter(|group| names.is_empty() || names.contains(&group.name))
       .filter(|group| {
-        within.is_none_or(|within| within.contains(&group.name))
+        within.is_none_or(|within| {
+          crate::permission::reaches_group(within, &group.name)
+        })
       })
       .collect(),
   );

@@ -260,6 +260,18 @@ The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./role
 | `["prod-servers", "billing"]` | `["prod-servers", "ops"]`                | No       |
 | `["*"]`                       | All targets, unless the user is an admin | Yes      |
 
+#### Group prefix entries
+
+A prefix entry is a group name followed by `/*`, such as `payments/*`. It puts every group named `payments/...` in scope, at any depth, current and future. Like a [subtree entry](#environment-subtree-entries), it does not cover the group `payments` itself. A team then gets a namespace of groups to go with its namespace of environments, and team leads can create more groups below it without an admin.
+
+| `managed_groups`             | Target's groups               | In scope |
+| ---------------------------- | ----------------------------- | -------- |
+| `["payments/*"]`             | `["payments/editors"]`        | Yes      |
+| `["payments/*"]`             | `["payments/eu/editors"]`     | Yes      |
+| `["payments/*"]`             | `["payments"]`                | No       |
+| `["payments/*"]`             | `["payments-leads"]`          | No       |
+| `["payments", "payments/*"]` | `["payments", "payments/eu"]` | Yes      |
+
 #### Assigning groups
 
 `user:assign` is scoped a bit differently to enable [cross-team user management](#team-leads). When granted on a policy, the `managed_groups` instead are interpreted as **the groups a client may add and remove from _any_ non-admin user**. For example, a client granted `user:assign` with `managed_groups = "billing"` then controls which users are _in_ the `billing` group. Nothing else about users is in reach without other capabilities.
@@ -521,7 +533,7 @@ resource "cicada_policy" "auditors" {
 
 ### Team leads
 
-A team lead can manage their own team's access. Give the lead a policy naming the team in `managed_groups` along with the [`policy:` capabilities](./roles-and-capabilities.md#policies). The lead then adds members to the team and manages the team's policies. A [subtree entry](#environment-subtree-entries) grants the team any environments the lead creates. The result is a scalable access control model capable of supporting arbitrarily many teams and users through delegation.
+A team lead can manage their own team's access. Give the lead a policy naming the team's groups in `managed_groups` along with the [`policy:` capabilities](./roles-and-capabilities.md#policies). A [prefix entry](#group-prefix-entries) hands the lead every group below `payments/`, and a [subtree entry](#environment-subtree-entries) every environment below `payments`. The lead then creates environments, groups, and policies for the team, and adds members, without an admin. The result is a scalable access control model capable of supporting arbitrarily many teams and users through delegation.
 
 ```hcl
 resource "cicada_policy" "payments_lead" {
@@ -531,24 +543,24 @@ resource "cicada_policy" "payments_lead" {
   capabilities = [
     "environment:create",
     "environment:attach", # create environments below payments
-    "user:assign",        # add and remove payments on any user
+    "user:assign",        # add and remove the team's groups on any user
     "policy:read",
     "policy:create",
     "policy:update",
     "policy:delete",
   ]
-  # scopes payments and every environment below it, current and future
+  # payments and every environment below it, current and future
   environments = [
     cicada_environment.payments.id,
     "${cicada_environment.payments.id}/*",
   ]
-  managed_groups = ["payments"] # the users and policies the lead manages
+  # the group payments and every group below payments/, current and future
+  managed_groups = ["payments", "payments/*"]
 }
 
-# The team lead can create and manage multiple policies
-# for their team members (users with the "payments" group).
-resource "cicada_policy" "payments_reader" {
-  name   = "payments-reader"
+# The lead's own policies: the whole team reads, the editors write.
+resource "cicada_policy" "payments_readers" {
+  name   = "payments-readers"
   groups = ["payments"]
   roles  = ["reader"]
   environments = [
@@ -556,9 +568,9 @@ resource "cicada_policy" "payments_reader" {
     "${cicada_environment.payments.id}/*",
   ]
 }
-resource "cicada_policy" "payments_editor" {
-  name   = "payments-editor"
-  groups = ["payments-editor"]
+resource "cicada_policy" "payments_editors" {
+  name   = "payments-editors"
+  groups = ["payments/editors"]
   roles  = ["editor"]
   environments = [
     cicada_environment.payments.id,
@@ -567,12 +579,12 @@ resource "cicada_policy" "payments_editor" {
 }
 ```
 
-- The lead writes policies whose `groups` all fall within `payments`. See [Identity scope](#identity-scope).
+- The lead writes policies whose `groups` all fall within `payments` and `payments/*`. A new tier is a new group below `payments/`, such as `payments/editors`. No admin edit is needed. See [Identity scope](#identity-scope).
 - Each policy grants a subset of the lead's own access, by the [subset rule](#delegation). `editor` on `payments` and `payments/*` passes, since the lead holds `writer` there.
-- `environment:create` and `environment:attach` let the lead create environments below `payments`, such as `payments/staging`. The team's subtree entry covers each new one at once. No policy needs an edit.
-- `user:assign` lets the lead add `payments` to any user and remove it again, members of other teams included, and list the team's members. Creating users, resetting passwords, and disabling accounts stay with the admins. See [Identity scope](#identity-scope).
-- The lead's own policy names `payments-leads`, which is out of the lead's reach. So are other teams' policies. The lead cannot edit, disable, or delete them.
-- `policy:read` is scoped like the writes. The lead lists and reads the policies for `payments` alone.
+- `environment:create` and `environment:attach` let the lead create environments below `payments`, such as `payments/staging`. The team's subtree entry covers each new one at once.
+- `user:assign` lets the lead add `payments` or `payments/editors` to any user and remove them again, members of other teams included, and list the members of each. Creating users, resetting passwords, and disabling accounts stay with the admins.
+- The lead's own group `payments-leads` sits outside `payments/`, so the lead's policy is out of the lead's reach. So are other teams' policies. The lead cannot edit, disable, or delete them.
+- `policy:read` is scoped like the writes. The lead lists and reads the team's policies alone.
 
 ### Single writer, many readers
 

@@ -264,7 +264,7 @@ pub async fn list_all_devices(
       "SELECT d.*, {PUBLIC_KEYS_COL}, (d.id = ANY($3)) AS connected
        FROM devices d
        WHERE ($4::text[] IS NULL
-         OR (d.groups <@ $4 AND cardinality(d.groups) > 0))
+         OR within_groups(d.groups, $4))
          AND (cardinality($5::text[]) = 0 OR d.groups && $5){terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
@@ -909,7 +909,7 @@ pub async fn batch_delete_devices(
     "WITH d AS (
        DELETE FROM devices
        WHERE id = ANY($1) AND ($2::text[] IS NULL
-         OR (groups <@ $2 AND cardinality(groups) > 0))
+         OR within_groups(groups, $2))
        RETURNING *
      )
      SELECT d.*, {PUBLIC_KEYS_COL} FROM d"

@@ -5,8 +5,10 @@ import {
   accessLevel,
   below,
   type ClientGrants,
+  coversGroupEntry,
   effectiveCapabilities,
   grantedCapabilities,
+  groupPrefix,
   has,
   isScopeAll,
   pathEntry,
@@ -14,6 +16,7 @@ import {
   pathEntryOf,
   policyGrantsState,
   policySubset,
+  reachesGroup,
   roleModified,
   roleRef,
   scopeEntryHint,
@@ -335,6 +338,50 @@ describe("path entries", () => {
       scopeEntryHint("environments", "env_star", "other/*"),
     ).toBeUndefined();
     expect(scopeEntryHint("encryption_keys", "key/x", "k/x")).toBeUndefined();
+  });
+});
+
+/** A prefix entry of the managed groups (`"<prefix>/*"`): every
+ * group below the prefix, never the group of its name. */
+describe("group prefix entries", () => {
+  it("tells a prefix entry's prefix", () => {
+    expect(groupPrefix("team/*")).toBe("team");
+    expect(groupPrefix("team/eu/*")).toBe("team/eu");
+    expect(groupPrefix("team")).toBeUndefined();
+    expect(groupPrefix("team/eu")).toBeUndefined();
+    expect(groupPrefix("*")).toBeUndefined();
+    // Core refuses it: no prefix.
+    expect(groupPrefix("/*")).toBeUndefined();
+  });
+
+  it("reaches a named group, or one below a prefix entry", () => {
+    const entries = ["team", "team/*", "ops"];
+    for (const group of ["team", "team/eu", "team/eu/west", "ops"]) {
+      expect(reachesGroup(entries, group), group).toBe(true);
+    }
+    for (const group of ["teams", "team2/eu", "other", "*", "/*"]) {
+      expect(reachesGroup(entries, group), group).toBe(false);
+    }
+    // The prefix entry alone leaves the group of its name out.
+    expect(reachesGroup(["team/*"], "team")).toBe(false);
+    expect(reachesGroup(["team/*"], "team/eu")).toBe(true);
+    expect(reachesGroup([], "team")).toBe(false);
+  });
+
+  it("covers a group by name or a prefix entry above it, a prefix entry by one at or above it", () => {
+    const held = ["team/*"];
+    for (const entry of ["team/eu", "team/eu/west", "team/*", "team/eu/*"]) {
+      expect(coversGroupEntry(held, entry), entry).toBe(true);
+    }
+    for (const entry of ["team", "teams", "teams/*", "other/eu", "*"]) {
+      expect(coversGroupEntry(held, entry), entry).toBe(false);
+    }
+    // The group of the prefix's name covers that group alone.
+    expect(coversGroupEntry(["team"], "team")).toBe(true);
+    expect(coversGroupEntry(["team"], "team/*")).toBe(false);
+    expect(coversGroupEntry(["team"], "team/eu")).toBe(false);
+    // Entries on every current group below cover no prefix entry.
+    expect(coversGroupEntry(["team/eu", "team/us"], "team/*")).toBe(false);
   });
 });
 
@@ -955,6 +1002,113 @@ describe("policySubset", () => {
         expect(kept.mayPick("filesystems", "fs_x/app.env")).toBe(true);
         expect(kept.mayPick("filesystems", "fs_x/other.env")).toBe(false);
         expect(update(["fs_x/app.env"], []).lacks).toEqual([]);
+      });
+    });
+  });
+
+  /** A prefix entry of the managed groups takes the capability held
+   * on the same entry or on a prefix entry above it; a held prefix
+   * entry covers the groups below it, never the group of its name. */
+  describe("group prefix entries", () => {
+    const lacking = (client: ClientGrants, managed_groups: string[]) =>
+      policySubset(
+        client,
+        draft([UserUpdate], { managed_groups }),
+        undefined,
+        CAPABILITIES,
+      ).lacks;
+    const lacks = (entries: string[] | "all") => [
+      { capability: UserUpdate, field: "managed_groups", lacking: entries },
+    ];
+    /** `user:update` on every group below team alone. */
+    const client = member(grant(UserUpdate, ["team/*"]));
+
+    it("covers the groups below a held prefix entry, and the prefix entries at or below it", () => {
+      for (const covered of [
+        ["team/eu"],
+        ["team/eu/west"],
+        ["team/*"],
+        ["team/eu/*"],
+        ["team/eu", "team/eu/*"],
+      ]) {
+        expect(lacking(client, covered), covered.join(", ")).toEqual([]);
+      }
+      const subset = policySubset(
+        client,
+        draft([UserUpdate], { managed_groups: ["team/eu"] }),
+        undefined,
+        CAPABILITIES,
+      );
+      expect(subset.lacks).toEqual([]);
+      expect(subset.mayPick("managed_groups", "team/eu")).toBe(true);
+      expect(subset.mayPick("managed_groups", "team/eu/*")).toBe(true);
+      expect(subset.mayPick("managed_groups", "team")).toBe(false);
+      expect(subset.mayPickAll("managed_groups")).toBe(false);
+      expect(subset.limiting("managed_groups")).toEqual([UserUpdate]);
+      // The held entry is the candidate offered: it fits itself.
+      expect(subset.groupsWithin()).toEqual(["team/*"]);
+    });
+
+    it("lacks the group of the prefix's name, a name sharing its text, and every group", () => {
+      for (const outside of [
+        ["team"],
+        ["teams"],
+        ["teams/*"],
+        ["other"],
+        ["other/eu"],
+      ]) {
+        expect(lacking(client, outside), outside.join(", ")).toEqual(
+          lacks(outside),
+        );
+      }
+      expect(lacking(client, ["*"])).toEqual(lacks("all"));
+      // Of a mixed list, the entries outside.
+      expect(lacking(client, ["team/eu", "team"])).toEqual(lacks(["team"]));
+    });
+
+    /** The group of the prefix's name covers that group alone. */
+    it("takes no prefix entry on the group of its name", () => {
+      const named = member(grant(UserUpdate, ["team"]));
+      expect(lacking(named, ["team"])).toEqual([]);
+      expect(lacking(named, ["team/*"])).toEqual(lacks(["team/*"]));
+      expect(lacking(named, ["team/eu"])).toEqual(lacks(["team/eu"]));
+      // Entries on every current group below cover no prefix entry.
+      const each = member(grant(UserUpdate, ["team/eu", "team/us"]));
+      expect(lacking(each, ["team/*"])).toEqual(lacks(["team/*"]));
+      expect(
+        policySubset(
+          each,
+          draft([UserUpdate]),
+          undefined,
+          CAPABILITIES,
+        ).groupsWithin(),
+      ).toEqual(["team/eu", "team/us"]);
+    });
+
+    describe("an update", () => {
+      const update = (before: string[], after: string[]) =>
+        policySubset(
+          client,
+          draft([UserUpdate], { managed_groups: after }),
+          saved(draft([UserUpdate], { managed_groups: before })),
+          CAPABILITIES,
+        );
+
+      /** Core's `beyond` reads the saved scope with its coverage. */
+      it("adds nothing below a saved prefix entry", () => {
+        expect(
+          update(["ops/*"], ["ops/*", "ops/eu", "ops/eu/*"]).lacks,
+        ).toEqual([]);
+        // Beyond it, what the client holds counts.
+        expect(update(["ops/*"], ["ops/*", "team/eu"]).lacks).toEqual([]);
+        expect(update(["ops/*"], ["ops/*", "ops"]).lacks).toEqual(
+          lacks(["ops"]),
+        );
+        // The saved entries stay and go freely, and are offered.
+        const kept = update(["ops"], ["ops", "team/eu"]);
+        expect(kept.lacks).toEqual([]);
+        expect(kept.groupsWithin()).toEqual(["ops", "team/*"]);
+        expect(update(["ops"], []).lacks).toEqual([]);
       });
     });
   });

@@ -185,6 +185,47 @@ describe("a member", () => {
     expect(managesGroup(everywhere, "user:assign", "prod")).toBe(true);
   });
 
+  /** A prefix entry (`team/*`) reaches the groups below the prefix,
+   * at any depth, not the prefix's own group (named next to it) or
+   * a name sharing its text. */
+  it("reaches the groups below a held prefix entry", () => {
+    const access = member(
+      grant("user:update", ["team", "team/*"]),
+      grant("policy:update", ["team", "team/*"]),
+    );
+    // The entries as the grant lists them.
+    expect(managedGroups(access, "user:update")).toEqual(["team", "team/*"]);
+    for (const group of ["team", "team/eu", "team/eu/west"]) {
+      expect(managesGroup(access, "user:update", group)).toBe(true);
+      expect(manages(access, "user:update", { groups: [group] })).toBe(true);
+      expect(reachesPolicy(access, "policy:update", { groups: [group] })).toBe(
+        true,
+      );
+    }
+    const below = { groups: ["team/eu", "team/us"] };
+    expect(manages(access, "user:update", below)).toBe(true);
+    expect(reachesPolicy(access, "policy:update", below)).toBe(true);
+    // Not a name sharing the text, nor a group outside.
+    expect(managesGroup(access, "user:update", "teams")).toBe(false);
+    expect(manages(access, "user:update", { groups: ["teams"] })).toBe(false);
+    const outside = { groups: ["team/eu", "ops"] };
+    expect(manages(access, "user:update", outside)).toBe(false);
+    expect(reachesPolicy(access, "policy:update", outside)).toBe(false);
+    // The prefix entry alone leaves the group of its name out.
+    const prefixAlone = member(grant("user:update", ["team/*"]));
+    expect(managesGroup(prefixAlone, "user:update", "team")).toBe(false);
+    expect(manages(prefixAlone, "user:update", { groups: ["team"] })).toBe(
+      false,
+    );
+    expect(manages(prefixAlone, "user:update", { groups: ["team/eu"] })).toBe(
+      true,
+    );
+    // Some groups still: a principal keeps a group.
+    expect(groupsRequired(prefixAlone, "user:update")).toBe(
+      "Pick at least one of your managed groups.",
+    );
+  });
+
   it("never reaches an admin user, even within every group", () => {
     const access = member(grant("user:update", "all"));
     expect(managedGroups(access, "user:update")).toBe("all");

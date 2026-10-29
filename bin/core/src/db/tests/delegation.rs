@@ -1092,6 +1092,283 @@ pub(super) async fn delegation_suite() {
     purge_env(&wide_env).await;
   }
 
+  // ==== group prefix entries: `<prefix>/*` reaches the groups below ====
+  // A lead managing `dlg-team` and `dlg-team/*` creates a tier below
+  // the prefix and reaches its users and policies, hands a prefix
+  // entry on, and reaches neither a name sharing the text nor, by
+  // the prefix alone, the prefix's own group.
+  {
+    use cicada_client::{
+      api::{
+        read::{
+          ExplainAccess, ListGroupMembers, ListGroups, ListPolicies,
+        },
+        write::{AssignUserGroups, CreatePolicy},
+      },
+      entities::access::{AccessPrincipal, AccessTarget},
+    };
+    let team_env = environment("dlg-team-env").await;
+    let lead_policy = grant(
+      "dlg-team-lead",
+      &["dlg-team-leads"],
+      &["reader"],
+      &[
+        Capability::UserRead,
+        Capability::UserUpdate,
+        Capability::UserAssign,
+        Capability::PolicyRead,
+        Capability::PolicyCreate,
+        Capability::PolicyUpdate,
+        Capability::PolicyDelete,
+      ],
+      &[&team_env],
+      &[],
+      &[],
+      &["dlg-team", "dlg-team/*"],
+    )
+    .await;
+    let lead = user_client(
+      "dlg-team-lead-user",
+      false,
+      vec![String::from("dlg-team-leads")],
+    )
+    .await;
+    let root = user_client("dlg-team-root", true, Vec::new()).await;
+    let member = user_client(
+      "dlg-team-member",
+      false,
+      vec![String::from("dlg-team/editors")],
+    )
+    .await;
+    let member_id = member.as_user().unwrap().id.clone();
+    let stranger = user_client(
+      "dlg-team-stranger",
+      false,
+      vec![String::from("dlg-teams")],
+    )
+    .await;
+    let stranger_id = stranger.as_user().unwrap().id.clone();
+    let plain = user_client(
+      "dlg-team-plain",
+      false,
+      vec![String::from("dlg-team")],
+    )
+    .await;
+    let plain_id = plain.as_user().unwrap().id.clone();
+    let user_update =
+      |id: &cicada_client::entities::user::UserId| UpdateUser {
+        id: id.clone(),
+        username: None,
+        enabled: Some(true),
+        groups: None,
+        admin: None,
+        cidr_whitelist: None,
+      };
+    // The identity writes reach a user below the prefix and the
+    // prefix's own group by its name, not a name sharing the text.
+    for id in [&member_id, &plain_id] {
+      user_update(id)
+        .resolve(&write_args(lead.clone()))
+        .await
+        .unwrap();
+    }
+    forbidden(
+      user_update(&stranger_id)
+        .resolve(&write_args(lead.clone()))
+        .await,
+      "updating a user of a group sharing the prefix's text",
+    );
+    // The listings' filters agree: the members of the tier, and the
+    // groups below the prefix.
+    let members = ListGroupMembers {
+      group: String::from("dlg-team/editors"),
+    }
+    .resolve(&read_args(lead.clone()))
+    .await
+    .unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].id.0, member_id.0);
+    assert_eq!(members[0].groups, ["dlg-team/editors"]);
+    let groups = ListGroups {
+      terms: vec![String::from("dlg-team")],
+      names: Vec::new(),
+      limit: Some(0),
+      page: None,
+    }
+    .resolve(&read_args(lead.clone()))
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|group| group.name)
+    .collect::<Vec<_>>();
+    assert!(groups.contains(&String::from("dlg-team")), "{groups:?}");
+    assert!(
+      groups.contains(&String::from("dlg-team/editors")),
+      "{groups:?}"
+    );
+    assert!(
+      !groups.contains(&String::from("dlg-teams")),
+      "{groups:?}"
+    );
+    assert!(
+      !groups.contains(&String::from("dlg-team-leads")),
+      "{groups:?}"
+    );
+    // The lead creates the tier's policy and hands a prefix entry
+    // below its own on; not a policy of a group outside, nor a
+    // prefix entry it does not hold.
+    let create =
+      |name: &str, groups: &[&str], managed: &[&str]| CreatePolicy {
+        name: String::from(name),
+        enabled: true,
+        groups: Some(
+          groups.iter().map(|group| group.to_string()).collect(),
+        ),
+        roles: Some(vec![String::from("reader")]),
+        capabilities: (!managed.is_empty())
+          .then(|| vec![Capability::UserAssign]),
+        environments: Some(vec![team_env.0.clone()]),
+        filesystems: None,
+        encryption_keys: None,
+        providers: None,
+        managed_groups: (!managed.is_empty()).then(|| {
+          managed.iter().map(|entry| entry.to_string()).collect()
+        }),
+      };
+    let editors =
+      create("dlg-team-editors", &["dlg-team/editors"], &[])
+        .resolve(&write_args(lead.clone()))
+        .await
+        .unwrap();
+    let sub_lead = create(
+      "dlg-team-sub-lead",
+      &["dlg-team/editors"],
+      &["dlg-team/eu/*", "dlg-team/eu"],
+    )
+    .resolve(&write_args(lead.clone()))
+    .await
+    .unwrap();
+    forbidden(
+      create("dlg-teams-readers", &["dlg-teams"], &[])
+        .resolve(&write_args(lead.clone()))
+        .await,
+      "a policy of a group sharing the prefix's text",
+    );
+    forbidden(
+      create(
+        "dlg-team-over",
+        &["dlg-team/editors"],
+        &["dlg-other/*"],
+      )
+      .resolve(&write_args(lead.clone()))
+      .await,
+      "handing on a prefix entry the lead does not hold",
+    );
+    forbidden(
+      create(
+        "dlg-team-over",
+        &["dlg-team/editors"],
+        &["dlg-team-leads"],
+      )
+      .resolve(&write_args(lead.clone()))
+      .await,
+      "handing on a group outside the prefix",
+    );
+    // The spellings: no prefix entry among a policy's groups, and
+    // a prefix entry names a prefix.
+    for (groups, managed) in [
+      (&["dlg-team/*"][..], &[][..]),
+      (&["dlg-team/editors"], &["/*"]),
+    ] {
+      let err = create("dlg-team-bad", groups, managed)
+        .resolve(&write_args(lead.clone()))
+        .await
+        .unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{groups:?}");
+    }
+    let listed = ListPolicies {
+      terms: vec![String::from("dlg-team")],
+      groups: Vec::new(),
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    }
+    .resolve(&read_args(lead.clone()))
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|policy| policy.name)
+    .collect::<Vec<_>>();
+    assert!(
+      listed.contains(&String::from("dlg-team-editors")),
+      "{listed:?}"
+    );
+    assert!(
+      !listed.contains(&String::from("dlg-team-lead")),
+      "{listed:?}"
+    );
+    // A new group below the prefix on any user, named on the spot.
+    let membership = AssignUserGroups {
+      user: String::from("dlg-team-stranger"),
+      add: vec![String::from("dlg-team/eu")],
+      remove: Vec::new(),
+    }
+    .resolve(&write_args(lead.clone()))
+    .await
+    .unwrap();
+    assert_eq!(membership.groups, ["dlg-team/eu"]);
+    forbidden(
+      AssignUserGroups {
+        user: String::from("dlg-team-stranger"),
+        add: vec![String::from("dlg-teams")],
+        remove: Vec::new(),
+      }
+      .resolve(&write_args(lead.clone()))
+      .await,
+      "assigning a group outside the prefix",
+    );
+    // No principal is named like a prefix entry.
+    let err = UpdateUser {
+      id: member_id.clone(),
+      username: None,
+      enabled: None,
+      groups: Some(vec![String::from("dlg-team/*")]),
+      admin: None,
+      cidr_whitelist: None,
+    }
+    .resolve(&write_args(root.clone()))
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    // Inspection reads the prefix the same way.
+    let explain = async |target: &str| {
+      ExplainAccess {
+        principal: AccessPrincipal::User(
+          lead.as_user().unwrap().id.0.clone(),
+        ),
+        capability: Capability::UserUpdate,
+        target: Some(AccessTarget::User(String::from(target))),
+      }
+      .resolve(&read_args(root.clone()))
+      .await
+      .unwrap()
+    };
+    assert!(explain(&member_id.0).await.allowed);
+    let outside = explain(&stranger_id.0).await;
+    assert!(!outside.allowed);
+    assert_eq!(outside.outside_groups, ["dlg-teams"]);
+    for policy in [lead_policy, editors, sub_lead] {
+      query::policy::delete_policy(policy.id).await.unwrap();
+    }
+    for client in [lead, root, member, stranger, plain] {
+      query::user::delete_user(client.as_user().unwrap().id.clone())
+        .await
+        .unwrap();
+    }
+    purge_env(&team_env).await;
+  }
+
   // ==== naming, parent and attach rules ====
 
   let key = seeded_memory_key("dlg-key", 71).await;

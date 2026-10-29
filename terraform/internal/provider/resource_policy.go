@@ -244,8 +244,9 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"onboarding key or user whose groups all fall within these, never an admin; one of no " +
 					"group takes `[\"*\"]`. A policy write reaches the policies whose `groups` all fall within " +
 					"these; a policy for everyone (`groups = [\"*\"]`), or of no group, takes `[\"*\"]`. " +
-					"The role capabilities stay global. Group names, or `[\"*\"]` alone for " +
-					"every group.",
+					"The role capabilities stay global. Group names, prefix entries (`\"<prefix>/*\"`: every " +
+					"group named `<prefix>/...`, current and future, not `<prefix>` itself), or `[\"*\"]` " +
+					"alone for every group.",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,

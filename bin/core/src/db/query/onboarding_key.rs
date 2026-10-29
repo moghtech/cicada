@@ -66,7 +66,7 @@ pub async fn list_all_onboarding_keys(
     query_dyn(format!(
       "SELECT * FROM onboarding_keys
        WHERE ($3::text[] IS NULL
-         OR (groups <@ $3 AND cardinality(groups) > 0))
+         OR within_groups(groups, $3))
          AND (cardinality($4::text[]) = 0 OR groups && $4){terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
@@ -356,7 +356,7 @@ pub async fn batch_delete_onboarding_keys(
   sqlx::query(
     "DELETE FROM onboarding_keys
      WHERE id = ANY($1) AND ($2::text[] IS NULL
-         OR (groups <@ $2 AND cardinality(groups) > 0))
+         OR within_groups(groups, $2))
      RETURNING *",
   )
   .bind(ids)

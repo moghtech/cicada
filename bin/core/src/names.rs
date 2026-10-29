@@ -5,7 +5,7 @@
 //! Enforced at the api boundary (400) rather than the database,
 //! so the reason reaches the client.
 
-use cicada_client::entities::policy::SCOPE_ALL;
+use cicada_client::entities::policy::{SCOPE_ALL, SUBTREE_SUFFIX};
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
@@ -110,7 +110,9 @@ pub(crate) fn normalize_groups(groups: Vec<String>) -> Vec<String> {
 
 /// [normalize_groups] for a user, a device or an onboarding key,
 /// refusing the group `*` (400): on a policy it stands for every
-/// user, so no principal is named it.
+/// user, so no principal is named it. A name ending in `/*` is
+/// refused too: in a policy's `managed_groups` it is a prefix
+/// entry, every group below the prefix.
 pub(crate) fn principal_groups(
   groups: Vec<String>,
 ) -> mogh_error::Result<Vec<String>> {
@@ -120,6 +122,18 @@ pub(crate) fn principal_groups(
       anyhow!(
         "'{SCOPE_ALL}' is no group name: on a policy it stands for \
         every user"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if let Some(group) =
+    groups.iter().find(|group| group.ends_with(SUBTREE_SUFFIX))
+  {
+    return Err(
+      anyhow!(
+        "'{group}' is no group name: in a policy's managed_groups \
+        '<prefix>{SUBTREE_SUFFIX}' stands for every group below the \
+        prefix"
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
@@ -534,6 +548,26 @@ mod tests {
       .to_vec();
     assert_eq!(normalize_groups(groups), ["ops", "dev", "a b"]);
     assert!(normalize_groups(vec![String::from(" ")]).is_empty());
+  }
+
+  /// A principal is never named `*` (every user) or `<prefix>/*` (a
+  /// prefix entry of the managed groups); a group below a prefix
+  /// is a name like any other.
+  #[test]
+  fn principal_groups_refuse_the_policy_spellings() {
+    for group in ["*", "team/*", "/*"] {
+      let err =
+        principal_groups(vec![String::from(group)]).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{group}");
+    }
+    assert_eq!(
+      principal_groups(vec![
+        String::from("team/eu"),
+        String::from("*x")
+      ])
+      .unwrap(),
+      ["team/eu", "*x"]
+    );
   }
 
   #[test]

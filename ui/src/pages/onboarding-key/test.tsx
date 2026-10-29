@@ -294,9 +294,10 @@ describe("OnboardingKeyPage capabilities", () => {
     const groups = await screen.findByPlaceholderText("Select groups");
     expect(await screen.findByTitle("Rename")).toBeInTheDocument();
     fireEvent.click(groups);
+    // The managed groups not picked yet (ops is).
     expect(
       (await screen.findAllByRole("option")).map((o) => o.textContent),
-    ).toEqual(["dev", "ops"]);
+    ).toEqual(["dev"]);
     fireEvent.click(screen.getByRole("option", { name: "dev" }));
     const save = screen.getByRole("button", { name: "Save groups" });
     await waitFor(() => expect(save).toBeEnabled());
@@ -312,9 +313,9 @@ describe("OnboardingKeyPage capabilities", () => {
     renderPage();
     const groups = await screen.findByPlaceholderText("Select groups");
     await screen.findByTitle("Rename");
-    fireEvent.click(groups);
-    // Picked again, it goes.
-    fireEvent.click(await screen.findByRole("option", { name: "ops" }));
+    // Backspace in the empty input takes the last group off.
+    groups.focus();
+    fireEvent.keyDown(groups, { key: "Backspace" });
     expect(
       await screen.findByText("Pick at least one of your managed groups."),
     ).toBeInTheDocument();

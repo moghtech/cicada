@@ -221,7 +221,8 @@ resource "cicada_policy" "terraform" {
 Core refuses a policy granting more than its writer holds (403), so an admin sets this one up. The policy writes
 reach only the policies whose `groups` all fall within the writer's `managed_groups`: `["*"]` lets the provider manage
 every `cicada_policy`, and without a `managed_groups` scope the role's policy writes reach none. A narrower
-configuration works with a narrower policy. The table lists what each resource needs, each capability over the scope
+configuration works with a narrower policy, such as `managed_groups = ["payments", "payments/*"]` for the group
+`payments` and every group named `payments/...`. The table lists what each resource needs, each capability over the scope
 of its kind (see `cicada_policy`). A refresh needs the matching `:list` or `:read` too: `secret:read` for a
 `cicada_secret`, `file:read` for a `cicada_node`, `role:read` for a role. A provider or an encryption key reads
 redacted without `provider:read` / `encryption_key:read` on it, so managing (or even refreshing) it without them
