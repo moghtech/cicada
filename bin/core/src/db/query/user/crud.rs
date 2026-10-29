@@ -9,7 +9,9 @@ use cicada_client::{
     external_login::ExternalLoginRecord,
     signing_key::SigningKeyRecord,
     typeid::ResourceId as _,
-    user::{UserEntity, UserId, UserListItem, UserSortBy},
+    user::{
+      UserEntity, UserId, UserListItem, UserMembership, UserSortBy,
+    },
   },
 };
 use mogh_error::{
@@ -487,4 +489,40 @@ pub async fn create_user(
     .context("Failed to create User on database")
     .map_err(|e| conflict_on_unique_violation(e.into()))
     .map(|row| user_record(&row))?
+}
+
+/// The users of `group` without admin, at the membership tier (see
+/// `ListGroupMembers`): each with its groups among `managed`, None
+/// for every group. Sorted by username.
+pub async fn list_group_members(
+  group: &str,
+  managed: Option<Vec<String>>,
+) -> mogh_error::Result<Vec<UserMembership>> {
+  sqlx::query(
+    "SELECT id, username, avatar, enabled,
+      ARRAY(
+        SELECT g FROM unnest(groups) AS g
+        WHERE $2::text[] IS NULL OR g = ANY($2)
+      )::text[] AS groups
+    FROM users
+    WHERE $1 = ANY(groups) AND NOT admin
+    ORDER BY username",
+  )
+  .bind(group)
+  .bind(managed)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query group members")?
+  .iter()
+  .map(|r| {
+    use sqlx::Row as _;
+    Ok(UserMembership {
+      id: crate::db::row::get_id::<UserId>(r, "id")?,
+      username: r.try_get("username")?,
+      avatar: r.try_get("avatar")?,
+      enabled: r.try_get("enabled")?,
+      groups: r.try_get("groups")?,
+    })
+  })
+  .collect()
 }

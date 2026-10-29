@@ -241,6 +241,7 @@ export const ROLES: Types.RoleEntity[] = [
       "user:read",
       "user:create",
       "user:update",
+      "user:assign",
       "user:session",
       "user:credential",
       "user:delete",

@@ -188,6 +188,23 @@ export type ApiTokenId = string;
 export type UserId = string;
 
 /**
+ * A user as the holders of `user:assign` see it, the membership
+ * tier: with the caller's managed groups the user is in and none
+ * of its other groups (see `ListGroupMembers`, `AssignUserGroups`).
+ */
+export interface UserMembership {
+	id: UserId;
+	username: string;
+	avatar: string;
+	enabled: boolean;
+	/** The caller's managed groups the user is in. */
+	groups: string[];
+}
+
+/** Response for [AssignUserGroups]: the user at the membership tier. */
+export type AssignUserGroupsResponse = UserMembership;
+
+/**
  * Call the Cicada API using API keys. The secret is shown once,
  * when the key is created; its bcrypt hash never leaves Core, so no
  * response carries it.
@@ -713,6 +730,11 @@ export enum Capability {
 	UserCreate = "user:create",
 	/** Change a user's username, enabled state, groups, and whitelist. */
 	UserUpdate = "user:update",
+	/**
+	 * Add or remove the managed groups on any user, and list the
+	 * members of those groups.
+	 */
+	UserAssign = "user:assign",
 	/** End another user's sessions. */
 	UserSession = "user:session",
 	/** Manage another user's API keys and signing keys. */
@@ -2791,6 +2813,9 @@ export type ListEnvironmentsResponse = EnvironmentRecord[];
 /** Response for [ListFilesystems]. */
 export type ListFilesystemsResponse = FilesystemRecord[];
 
+/** Response for [ListGroupMembers]. */
+export type ListGroupMembersResponse = UserMembership[];
+
 /** Group entity produced by database query */
 export interface GroupEntity {
 	/** The name of the group */
@@ -3589,6 +3614,28 @@ export interface AddDevicePublicKey {
 	 * (400 otherwise).
 	 */
 	public_key: string;
+}
+
+/**
+ * Add or remove the caller's managed groups on a user, whatever
+ * else the user belongs to: `user:assign` reaches groups, not
+ * users. Response: [AssignUserGroupsResponse].
+ * 
+ * Every named group needs `user:assign` on it (403 otherwise),
+ * and each group the user gains must grant nothing the caller
+ * lacks (403). The user's other groups stay as they are. An admin
+ * user is never reached (403), and a workload user's groups are
+ * its rule's (400). A group already held or already absent changes
+ * nothing. Naming no group, or one group in both lists, is a 400.
+ * The caller may be the user itself.
+ */
+export interface AssignUserGroups {
+	/** The user, by id or username. */
+	user: string;
+	/** The groups to add, normalized like [CreateUser]'s. */
+	add?: string[];
+	/** The groups to remove. */
+	remove?: string[];
 }
 
 /**
@@ -7041,6 +7088,18 @@ export interface ListFilesystems {
 }
 
 /**
+ * List the users in one of the caller's managed groups, at the
+ * membership tier: id, username, avatar, whether enabled, and the
+ * caller's managed groups each is in. Needs `user:assign` on the
+ * group (403 otherwise). Admin users are never listed.
+ * Response: [ListGroupMembersResponse].
+ */
+export interface ListGroupMembers {
+	/** The group, by name. */
+	group: string;
+}
+
+/**
  * List groups. Response: [ListGroupsResponse].
  * Needs a capability scoped by managed groups (`policy:*`,
  * `device:*`, `onboarding_key:*`, `user:*` but `user:list`), and
@@ -9917,6 +9976,7 @@ export type ReadRequest =
 	| { type: "ListGroups", params: ListGroups }
 	| { type: "ListUsers", params: ListUsers }
 	| { type: "GetUser", params: GetUser }
+	| { type: "ListGroupMembers", params: ListGroupMembers }
 	| { type: "ListDevices", params: ListDevices }
 	| { type: "GetDevice", params: GetDevice }
 	| { type: "GetDevicePublicKeyInfo", params: GetDevicePublicKeyInfo }
@@ -10035,6 +10095,7 @@ export enum Timelength {
 export type WriteRequest = 
 	| { type: "CreateUser", params: CreateUser }
 	| { type: "UpdateUser", params: UpdateUser }
+	| { type: "AssignUserGroups", params: AssignUserGroups }
 	| { type: "DeleteUser", params: DeleteUser }
 	| { type: "BatchDeleteUsers", params: BatchDeleteUsers }
 	| { type: "EndUserSessions", params: EndUserSessions }

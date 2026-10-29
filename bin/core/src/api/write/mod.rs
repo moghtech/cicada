@@ -375,6 +375,7 @@ pub(crate) enum WriteRequest {
   // ==== USER ====
   CreateUser(CreateUser),
   UpdateUser(UpdateUser),
+  AssignUserGroups(AssignUserGroups),
   DeleteUser(DeleteUser),
   BatchDeleteUsers(BatchDeleteUsers),
   EndUserSessions(EndUserSessions),
@@ -521,6 +522,7 @@ impl WriteRequest {
       // ==== USER ====
       CreateUser(r) => AuditTarget::name(User, &r.username),
       UpdateUser(r) => AuditTarget::id(User, &r.id),
+      AssignUserGroups(r) => AuditTarget::user_ref(&r.user),
       DeleteUser(r) => AuditTarget::id(User, &r.id),
       BatchDeleteUsers(r) => {
         return AuditTarget::ids(User, &r.ids);
@@ -840,6 +842,7 @@ impl WriteRequest {
       // Everything else acts on an existing resource: updates,
       // moves, restores, rotations, refreshes, inits, tests.
       UpdateUser
+      | AssignUserGroups
       | EndUserSessions
       | UpdateDevice
       | AddDevicePublicKey

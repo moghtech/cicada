@@ -8,6 +8,7 @@ use crate::api::write;
     // USER
     write::create_user,
     write::update_user,
+    write::assign_user_groups,
     write::delete_user,
     write::batch_delete_users,
     write::end_user_sessions,

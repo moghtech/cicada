@@ -248,7 +248,7 @@ Here `tls` stands for the id of the filesystem `tls`:
 
 #### Identity scope
 
-The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities are scoped by `managed_groups`. A user, device, onboarding key, or policy is in scope when all of its groups fall within the managed groups. The wildcard `managed_groups = ["*"]` can be used to put them all in scope, even ones with no groups.
+The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities are scoped by `managed_groups`. A user, device, onboarding key, or policy is in scope when all of its groups fall within the managed groups. The wildcard `managed_groups = ["*"]` can be used to put them all in scope, even ones with no groups. Admin users are never in scope, since acting on another admin is an [admin-only power].
 
 | `managed_groups`              | Target's groups                          | In scope |
 | ----------------------------- | ---------------------------------------- | -------- |
@@ -260,8 +260,12 @@ The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./role
 | `["prod-servers", "billing"]` | `["prod-servers", "ops"]`                | No       |
 | `["*"]`                       | All targets, unless the user is an admin | Yes      |
 
+#### Assigning groups
+
+`user:assign` is scoped a bit differently to enable [cross-team user management](#team-leads). When granted on a policy, the `managed_groups` instead are interpreted as **the groups a client may add and remove from _any_ non-admin user**. For example, a client granted `user:assign` with `managed_groups = "billing"` then controls which users are _in_ the `billing` group. Nothing else about users is in reach without other capabilities.
+
 :::note
-Admin users are never in scope, since acting on another admin is an [admin-only power](#admin-only-capabilities).
+The client still cannot add a group which grants more access than that client holds, by the [subset rule](#delegation).
 :::
 
 ### Attach
@@ -523,10 +527,11 @@ A team lead can manage their own team's access. Give the lead a policy naming th
 resource "cicada_policy" "payments_lead" {
   name   = "payments-lead"
   groups = ["payments-leads"]
-  roles  = ["writer", "user-manager"]
+  roles  = ["writer"]
   capabilities = [
     "environment:create",
     "environment:attach", # create environments below payments
+    "user:assign",        # add and remove payments on any user
     "policy:read",
     "policy:create",
     "policy:update",
@@ -556,7 +561,7 @@ resource "cicada_policy" "payments_team" {
 - The lead writes policies whose `groups` all fall within `payments`. See [Identity scope](#identity-scope).
 - Each policy grants a subset of the lead's own access, by the [subset rule](#delegation). `editor` on `payments` and `payments/*` passes, since the lead holds `writer` there.
 - `environment:create` and `environment:attach` let the lead create environments below `payments`, such as `payments/staging`. The team's subtree entry covers each new one at once. No policy needs an edit.
-- `user-manager` lets the lead create users in `payments`, and manage the users whose groups all fall within it. See [Identity scope](#identity-scope).
+- `user:assign` lets the lead add `payments` to any user and remove it again, members of other teams included, and list the team's members. Creating users, resetting passwords, and disabling accounts stay with the admins. See [Identity scope](#identity-scope).
 - The lead's own policy names `payments-leads`, which is out of the lead's reach. So are other teams' policies. The lead cannot edit, disable, or delete them.
 - `policy:read` is scoped like the writes. The lead lists and reads the policies for `payments` alone.
 

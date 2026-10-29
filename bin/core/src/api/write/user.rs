@@ -1,9 +1,9 @@
 use cicada_client::{
   api::write::{
-    BatchDeleteUsers, CreateUser, DeleteUser, EndUserSessions,
-    UpdateUser,
+    AssignUserGroups, BatchDeleteUsers, CreateUser, DeleteUser,
+    EndUserSessions, UpdateUser,
   },
-  entities::{NoData, capability::Capability},
+  entities::{NoData, capability::Capability, user::UserMembership},
 };
 use mogh_auth_server::{AuthImpl, middleware::check_cidr_whitelist};
 use mogh_encryption::Zeroizing;
@@ -302,6 +302,115 @@ impl Resolve<WriteArgs> for UpdateUser {
 }
 
 //
+
+/// `user:assign` reaches groups, not users: the caller's managed
+/// groups are added to or removed from a user whatever else it
+/// belongs to, and nothing else of the user changes. Each named
+/// group must be managed, each gained group must grant nothing the
+/// caller lacks (the subset rule), and an admin user or a workload
+/// user is refused like any identity edit (ensure_may_update_target).
+/// The groups are computed from the row read now and written under
+/// the lock (409 when the row moved meanwhile, like UpdateUser).
+impl Resolve<WriteArgs> for AssignUserGroups {
+  #[instrument(
+    "AssignUserGroups",
+    skip_all,
+    fields(
+      operator = %client,
+      user = self.user,
+      add = ?self.add,
+      remove = ?self.remove,
+    )
+  )]
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let access = Access::of(client).await?;
+    access.require(Capability::UserAssign)?;
+    let add = principal_groups(self.add)?;
+    let remove = principal_groups(self.remove)?;
+    if add.is_empty() && remove.is_empty() {
+      return Err(
+        anyhow!("Name a group to add or remove")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    if let Some(group) =
+      add.iter().find(|group| remove.contains(group))
+    {
+      return Err(
+        anyhow!("The group '{group}' is both added and removed")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    // Every named group is one the caller manages: the refusal
+    // comes before the lookup, so it tells nothing of the user.
+    for group in add.iter().chain(&remove) {
+      access.ensure_reaches(
+        Capability::UserAssign,
+        std::slice::from_ref(group),
+      )?;
+    }
+    let found = query::user::find_user_entity(self.user).await?;
+    let target = query::user::get_user(&found.id.0).await?;
+    ensure_may_update_target(client, true, &target)?;
+    let added = add
+      .iter()
+      .filter(|group| !target.groups.contains(group))
+      .cloned()
+      .collect::<Vec<_>>();
+    ensure_may_assign_groups(&access, &added, true).await?;
+    let groups = target
+      .groups
+      .iter()
+      .filter(|group| !remove.contains(group))
+      .cloned()
+      .chain(added)
+      .collect::<Vec<_>>();
+    let read_groups = target.groups.clone();
+    let check = |locked: &UserRecord| {
+      if locked.groups != read_groups {
+        return Err(groups_changed());
+      }
+      ensure_may_update_target(client, true, locked)
+    };
+    let user = query::user::update_user_checked(
+      UpdateUser {
+        id: target.id.clone(),
+        username: None,
+        enabled: None,
+        groups: Some(groups),
+        admin: None,
+        cidr_whitelist: None,
+      },
+      check,
+    )
+    .await?;
+    Ok(membership(&access, user))
+  }
+}
+
+/// A user at the membership tier of `user:assign`: its groups among
+/// the caller's managed ones, nothing else of the record.
+fn membership(access: &Access, user: UserRecord) -> UserMembership {
+  let managed = access.ids(Capability::UserAssign);
+  UserMembership {
+    groups: user
+      .groups
+      .into_iter()
+      .filter(|group| {
+        managed
+          .as_ref()
+          .is_none_or(|managed| managed.contains(group))
+      })
+      .collect(),
+    id: user.id,
+    username: user.username,
+    avatar: user.avatar,
+    enabled: user.enabled,
+  }
+}
 
 impl Resolve<WriteArgs> for DeleteUser {
   #[instrument(

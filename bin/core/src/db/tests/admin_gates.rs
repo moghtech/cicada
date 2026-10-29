@@ -91,6 +91,13 @@ fn gate(method: WriteRequestMethod) -> Gate {
       admin: Some(true),
       cidr_whitelist: None,
     })),
+    M::AssignUserGroups => {
+      Gated(R::AssignUserGroups(AssignUserGroups {
+        user: user().to_string(),
+        add: vec![name("ops")],
+        remove: Vec::new(),
+      }))
+    }
     M::DeleteUser => Gated(R::DeleteUser(DeleteUser { id: user() })),
     // A user's own sessions are theirs to end: covered by
     // end_user_sessions_suite.
@@ -687,7 +694,7 @@ pub(super) async fn admin_gate_suite() {
   }
   // The walk covered the whole gated surface (update the counts
   // along with [gate]).
-  assert_eq!(capability_gated, 67);
+  assert_eq!(capability_gated, 68);
   assert_eq!(root_gated, 1);
 
   // Nothing any create body names came into being.

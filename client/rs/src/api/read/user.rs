@@ -4,7 +4,9 @@ use typeshare::typeshare;
 
 use crate::{
   api::read::CicadaReadRequest,
-  entities::user::{UserEntity, UserListItem, UserSortBy},
+  entities::user::{
+    UserEntity, UserListItem, UserMembership, UserSortBy,
+  },
 };
 
 //
@@ -96,3 +98,37 @@ pub struct GetUser {
 /// Response for [GetUser].
 #[typeshare]
 pub type GetUserResponse = UserEntity;
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/ListGroupMembers",
+  description = "List the users in one of the caller's managed groups",
+  request_body(content = ListGroupMembers),
+  responses(
+    (status = 200, description = "The members, at the membership tier", body = [UserMembership]),
+    (status = 403, description = "Needs user:assign on the group", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn list_group_members() {}
+
+/// List the users in one of the caller's managed groups, at the
+/// membership tier: id, username, avatar, whether enabled, and the
+/// caller's managed groups each is in. Needs `user:assign` on the
+/// group (403 otherwise). Admin users are never listed.
+/// Response: [ListGroupMembersResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(ListGroupMembersResponse)]
+#[error(mogh_error::Error)]
+pub struct ListGroupMembers {
+  /// The group, by name.
+  pub group: String,
+}
+
+/// Response for [ListGroupMembers].
+#[typeshare]
+pub type ListGroupMembersResponse = Vec<UserMembership>;

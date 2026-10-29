@@ -16,6 +16,7 @@ import {
   holdsAll,
   managedGroups,
   manages,
+  managesGroup,
   mayName,
   type MyAccess,
   nodePath,
@@ -93,6 +94,7 @@ describe("an admin", () => {
   it("manages every group", () => {
     expect(managedGroups(ADMIN, "user:update")).toBe("all");
     expect(managedGroups(ADMIN, "device:update")).toBe("all");
+    expect(managesGroup(ADMIN, "user:assign", "ops")).toBe(true);
   });
 
   it("reaches every principal, other admins included", () => {
@@ -169,6 +171,18 @@ describe("a member", () => {
     // Not without the capability.
     expect(manages(access, "user:delete", { groups: ["ops"] })).toBe(false);
     expect(managedGroups(access, "user:delete")).toEqual([]);
+  });
+
+  /** user:assign reaches groups, not users: held on a group by name,
+   * or on every group. */
+  it("holds a managed group capability on a group by name", () => {
+    const access = member(grant("user:assign", ["ops"]));
+    expect(managesGroup(access, "user:assign", "ops")).toBe(true);
+    expect(managesGroup(access, "user:assign", "prod")).toBe(false);
+    // Not without the capability.
+    expect(managesGroup(access, "user:update", "ops")).toBe(false);
+    const everywhere = member(grant("user:assign", "all"));
+    expect(managesGroup(everywhere, "user:assign", "prod")).toBe(true);
   });
 
   it("never reaches an admin user, even within every group", () => {

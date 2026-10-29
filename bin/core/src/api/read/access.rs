@@ -144,11 +144,16 @@ impl Resolve<ReadArgs> for ExplainAccess {
     } else {
       let grants = PrincipalGrants::of(&principal).await?;
       let held = grants.of_capability(self.capability);
-      let (matched, elsewhere): (Vec<_>, Vec<_>) = held
-        .iter()
-        .copied()
-        .partition(|grant| target.covered_by(&grant.scope));
+      // `user:assign` reaches any user for its managed groups: every
+      // grant of it matches a user, whatever the user's groups.
+      let assigns = self.capability == Capability::UserAssign
+        && matches!(target, Target::Principal { .. });
+      let (matched, elsewhere): (Vec<_>, Vec<_>) =
+        held.iter().copied().partition(|grant| {
+          assigns || target.covered_by(&grant.scope)
+        });
       let granted = match &target {
+        Target::Principal { .. } if assigns => !matched.is_empty(),
         Target::Principal { groups, .. } => {
           let mut reached = Scope::Ids(HashSet::new());
           for grant in held.iter() {
@@ -446,6 +451,19 @@ async fn target(
       Ok(Target::Principal {
         groups: policy.groups,
         admin: false,
+      })
+    }
+    // `user:assign` reaches groups, not users: a user is a target
+    // for it without the read, within the membership tier.
+    (ScopeKind::ManagedGroup, T::User(reference))
+      if capability == Capability::UserAssign =>
+    {
+      access.require(Capability::UserAssign)?;
+      let user =
+        query::user::find_user_entity(reference.to_string()).await?;
+      Ok(Target::Principal {
+        groups: user.groups,
+        admin: user.admin,
       })
     }
     (ScopeKind::ManagedGroup, T::User(reference)) if !policy_area => {

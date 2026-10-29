@@ -6,7 +6,7 @@ use crate::{
   api::write::CicadaWriteRequest,
   entities::{
     NoData,
-    user::{UserEntity, UserId},
+    user::{UserEntity, UserId, UserMembership},
   },
 };
 
@@ -278,3 +278,49 @@ pub struct EndUserSessions {
 /// Response for [EndUserSessions].
 #[typeshare]
 pub type EndUserSessionsResponse = NoData;
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/AssignUserGroups",
+  description = "Add or remove the caller's managed groups on a user",
+  request_body(content = AssignUserGroups),
+  responses(
+    (status = 200, description = "The user's membership of the caller's managed groups", body = AssignUserGroupsResponse),
+    (status = 403, description = "Needs user:assign on every named group, each gained group granting nothing the caller lacks; an admin user is never reached", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn assign_user_groups() {}
+
+/// Add or remove the caller's managed groups on a user, whatever
+/// else the user belongs to: `user:assign` reaches groups, not
+/// users. Response: [AssignUserGroupsResponse].
+///
+/// Every named group needs `user:assign` on it (403 otherwise),
+/// and each group the user gains must grant nothing the caller
+/// lacks (403). The user's other groups stay as they are. An admin
+/// user is never reached (403), and a workload user's groups are
+/// its rule's (400). A group already held or already absent changes
+/// nothing. Naming no group, or one group in both lists, is a 400.
+/// The caller may be the user itself.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(AssignUserGroupsResponse)]
+#[error(mogh_error::Error)]
+pub struct AssignUserGroups {
+  /// The user, by id or username.
+  pub user: String,
+  /// The groups to add, normalized like [CreateUser]'s.
+  #[serde(default)]
+  pub add: Vec<String>,
+  /// The groups to remove.
+  #[serde(default)]
+  pub remove: Vec<String>,
+}
+
+/// Response for [AssignUserGroups]: the user at the membership tier.
+#[typeshare]
+pub type AssignUserGroupsResponse = UserMembership;

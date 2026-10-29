@@ -180,3 +180,18 @@ pub enum UserSortBy {
   /// Sort by last update time, most recent first.
   UpdatedAt,
 }
+
+/// A user as the holders of `user:assign` see it, the membership
+/// tier: with the caller's managed groups the user is in and none
+/// of its other groups (see `ListGroupMembers`, `AssignUserGroups`).
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UserMembership {
+  pub id: UserId,
+  pub username: String,
+  pub avatar: String,
+  pub enabled: bool,
+  /// The caller's managed groups the user is in.
+  pub groups: Vec<String>,
+}

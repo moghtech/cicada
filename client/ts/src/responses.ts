@@ -18,6 +18,7 @@ export type ReadResponses = {
   // ==== USER ====
   ListUsers: Types.ListUsersResponse;
   GetUser: Types.GetUserResponse;
+  ListGroupMembers: Types.ListGroupMembersResponse;
 
   // ==== DEVICE ====
   ListDevices: Types.ListDevicesResponse;
@@ -114,6 +115,7 @@ export type WriteResponses = {
   // ==== USER ====
   CreateUser: Types.CreateUserResponse;
   UpdateUser: Types.UpdateUserResponse;
+  AssignUserGroups: Types.AssignUserGroupsResponse;
   DeleteUser: Types.DeleteUserResponse;
   BatchDeleteUsers: Types.BatchDeleteUsersResponse;
   EndUserSessions: Types.EndUserSessionsResponse;

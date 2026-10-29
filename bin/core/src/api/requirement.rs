@@ -51,6 +51,8 @@ impl WriteRequest {
       // ==== USER ====
       CreateUser(_) => needs(UserCreate),
       UpdateUser(_) => needs(UserUpdate),
+      // Reaches groups, not users: the handler checks each named group.
+      AssignUserGroups(_) => needs(UserAssign),
       DeleteUser(_) | BatchDeleteUsers(_) => needs(UserDelete),
       EndUserSessions(request) if request.id.is_none() => SelfService,
       EndUserSessions(_) => OwnOr(UserSession),
@@ -458,6 +460,7 @@ impl ReadRequest {
 
       // ==== USER ====
       ListUsers(_) | GetUser(_) => needs(UserRead),
+      ListGroupMembers(_) => needs(UserAssign),
 
       // ==== DEVICE ====
       // The public keys need `device:read`: cleared without it, and

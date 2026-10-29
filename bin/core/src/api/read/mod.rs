@@ -266,6 +266,7 @@ pub(crate) enum ReadRequest {
   // ==== USER ====
   ListUsers(ListUsers),
   GetUser(GetUser),
+  ListGroupMembers(ListGroupMembers),
 
   // ==== DEVICE ====
   ListDevices(ListDevices),
@@ -386,6 +387,7 @@ impl ReadRequest {
       GetVersion(_)
       | GetCoreInfo(_)
       | GetUsername(_)
+      | ListGroupMembers(_)
       | Search(_)
       | GetCounts(_)
       | GetHealth(_)
@@ -585,6 +587,7 @@ impl ReadRequest {
       GetVersion(_)
       | GetCoreInfo(_)
       | GetUsername(_)
+      | ListGroupMembers(_)
       | GetCounts(_)
       | GetHealth(_)
       | ListArchive(_)

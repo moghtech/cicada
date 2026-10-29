@@ -90,6 +90,7 @@ use crate::api::read;
     read::get_api_token_info,
     // USER
     read::list_users,
+    read::list_group_members,
     read::get_user,
     // LOG
     read::list_logs,

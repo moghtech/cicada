@@ -224,6 +224,7 @@ impl WriteRequest {
       | BatchDeleteRoles(_)
       | CreateUser(_)
       | UpdateUser(_)
+      | AssignUserGroups(_)
       | DeleteUser(_)
       | BatchDeleteUsers(_)
       | EndUserSessions(_)

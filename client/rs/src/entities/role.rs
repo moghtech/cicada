@@ -253,6 +253,7 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
       UserRead,
       UserCreate,
       UserUpdate,
+      UserAssign,
       UserSession,
       UserCredential,
       UserDelete,

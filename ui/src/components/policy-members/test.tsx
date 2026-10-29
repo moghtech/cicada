@@ -1,12 +1,14 @@
 import { useMyAccess } from "@/lib/access";
 import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PolicyMembersSection } from "./index";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   /** The viewer's admin flag. */
   admin: true,
   /** The viewer's grants (GetMyAccess), for a member. */
@@ -18,12 +20,16 @@ vi.mock("mogh_auth_client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
+vi.mock("@mantine/notifications", () => ({
+  notifications: { show: vi.fn() },
+}));
 vi.mock("cicada_client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("cicada_client")>();
   return {
     ...actual,
     CicadaClient: () => ({
       read: mocks.read,
+      write: mocks.write,
       getUser: async () => ({
         id: "user_viewer",
         username: "viewer",
@@ -85,18 +91,61 @@ function inGroups<T extends { groups: string[] }>(
     : principals;
 }
 
+/** Core's membership tier of a group: its users without admin, with
+ * the viewer's managed groups (user:assign) each is in. */
+function groupMembers(params: unknown): Types.UserMembership[] {
+  const { group } = params as Types.ListGroupMembers;
+  const managed = mocks.grants.find(
+    (grant) => grant.capability === "user:assign",
+  );
+  return USERS.filter((user) => !user.admin && user.groups.includes(group)).map(
+    ({ id, username, avatar, enabled, groups }) => ({
+      id,
+      username,
+      avatar,
+      enabled,
+      groups:
+        mocks.admin || managed?.all
+          ? groups
+          : groups.filter((group) => managed?.ids.includes(group)),
+    }),
+  );
+}
+
 function serve() {
   mocks.read.mockImplementation(async (type, params) => {
     switch (type) {
       case "GetMyAccess":
         return { admin: mocks.admin, grants: mocks.grants };
       case "ListUsers":
-        return inGroups(USERS, params);
+        // The admins show to admins only.
+        return inGroups(USERS, params).filter(
+          (user) => mocks.admin || !user.admin,
+        );
       case "ListDevices":
         return inGroups(DEVICES, params);
+      case "ListGroupMembers":
+        return groupMembers(params);
       default:
         throw new Error(`unexpected read ${type}`);
     }
+  });
+  // An assignment answers with the user at the membership tier.
+  mocks.write.mockImplementation(async (type, params) => {
+    if (type !== "AssignUserGroups") {
+      throw new Error(`unexpected write ${type}`);
+    }
+    const { user: name, add = [] } = params as Types.AssignUserGroups;
+    const found = USERS.find(
+      (user) => user.id === name || user.username === name,
+    );
+    return {
+      id: found?.id ?? `user_${name}`,
+      username: found?.username ?? name,
+      avatar: "",
+      enabled: true,
+      groups: add,
+    } satisfies Types.UserMembership;
   });
 }
 
@@ -121,11 +170,16 @@ async function renderMembers(
 const membersOf = (label: string) =>
   within(screen.getByRole("group", { name: `Member ${label.toLowerCase()}` }));
 
+/** The membership row of `group`, once it shows. */
+const groupRow = async (group: string) =>
+  within(await screen.findByRole("group", { name: `Members of ${group}` }));
+
+/** The links of a row, as their hrefs. */
+const links = (row: { queryAllByRole: (role: string) => HTMLElement[] }) =>
+  row.queryAllByRole("link").map((link) => link.getAttribute("href"));
+
 /** The links of a members row, as their hrefs. */
-const hrefs = (label: string) =>
-  membersOf(label)
-    .queryAllByRole("link")
-    .map((link) => link.getAttribute("href"));
+const hrefs = (label: string) => links(membersOf(label));
 
 /** The reads made, by type. */
 const reads = () => mocks.read.mock.calls.map(([type]) => type);
@@ -138,6 +192,15 @@ function asMember(...capabilities: string[]) {
     all: true,
     ids: [],
   }));
+}
+
+/** The viewer holds user:assign on `groups`, or on every group. */
+function assigns(groups: string[] | "all") {
+  mocks.grants.push({
+    capability: "user:assign",
+    all: groups === "all",
+    ids: groups === "all" ? [] : groups,
+  });
 }
 
 beforeAll(installDomShims);
@@ -227,9 +290,7 @@ describe("PolicyMembersSection", () => {
       membersOf("Users").getByText("Listing the users takes user:read."),
     ).toBeInTheDocument();
     expect(
-      membersOf("Devices").getByText(
-        "Listing the devices takes device:list.",
-      ),
+      membersOf("Devices").getByText("Listing the devices takes device:list."),
     ).toBeInTheDocument();
     expect(reads()).not.toContain("ListUsers");
     expect(reads()).not.toContain("ListDevices");
@@ -300,5 +361,212 @@ describe("PolicyMembersSection", () => {
       membersOf("Users").getByRole("button", { name: "Show 3 more" }),
     );
     expect(hrefs("Users")).toHaveLength(15);
+  });
+});
+
+/** user:assign reaches groups, not users: a group the viewer holds
+ * it on is listed by its membership, every user in it whatever else
+ * they belong to, with the controls adding and removing them. */
+describe("PolicyMembersSection membership", () => {
+  it("lists the members of a group the viewer assigns", async () => {
+    asMember("policy:read");
+    assigns(["ops"]);
+    serve();
+    await renderMembers({ groups: ["ops", "dev"], enabled: true });
+    const ops = await groupRow("ops");
+    // dave, an admin, is never listed.
+    await waitFor(() => expect(links(ops)).toEqual(["/users/user_alice"]));
+    expect(ops.getByText("1")).toBeInTheDocument();
+    expect(
+      ops.getByText("Add a user to the group by username."),
+    ).toBeInTheDocument();
+    expect(mocks.read).toHaveBeenCalledWith("ListGroupMembers", {
+      group: "ops",
+    });
+    // dev is not assigned: listed as before, by user:read, which
+    // the viewer lacks.
+    expect(mocks.read).not.toHaveBeenCalledWith("ListGroupMembers", {
+      group: "dev",
+    });
+    expect(
+      screen.queryByRole("group", { name: "Members of dev" }),
+    ).not.toBeInTheDocument();
+    expect(
+      membersOf("Users").getByText("Listing the users takes user:read."),
+    ).toBeInTheDocument();
+    expect(reads()).not.toContain("ListUsers");
+  });
+
+  it("adds a member by username", async () => {
+    asMember("policy:read");
+    assigns(["ops"]);
+    serve();
+    await renderMembers({ groups: ["ops"], enabled: true });
+    const ops = await groupRow("ops");
+    await waitFor(() => expect(links(ops)).toEqual(["/users/user_alice"]));
+    const input = ops.getByRole("textbox", { name: "Add a member of ops" });
+    const add = ops.getByRole("button", { name: "Add" });
+    // Nothing to add yet.
+    expect(add).toBeDisabled();
+    fireEvent.change(input, { target: { value: " erin " } });
+    expect(add).toBeEnabled();
+    fireEvent.click(add);
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("AssignUserGroups", {
+        user: "erin",
+        add: ["ops"],
+      }),
+    );
+    // The members are read again, and the input cleared for the
+    // next one.
+    await waitFor(() =>
+      expect(
+        reads().filter((type) => type === "ListGroupMembers"),
+      ).toHaveLength(2),
+    );
+    expect(input).toHaveValue("");
+    expect(mocks.write).toHaveBeenCalledTimes(1);
+  });
+
+  it("removes a member", async () => {
+    asMember("policy:read");
+    assigns(["ops"]);
+    serve();
+    await renderMembers({ groups: ["ops"], enabled: true });
+    const ops = await groupRow("ops");
+    fireEvent.click(
+      await ops.findByRole("button", { name: "Remove alice from ops" }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("AssignUserGroups", {
+        user: "user_alice",
+        remove: ["ops"],
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        reads().filter((type) => type === "ListGroupMembers"),
+      ).toHaveLength(2),
+    );
+    expect(mocks.write).toHaveBeenCalledTimes(1);
+  });
+
+  /** A viewer holding user:read too sees the assigned groups by
+   * membership and the rest as before: no group lists twice. */
+  it("lists the assigned groups by membership and the rest as before", async () => {
+    asMember("policy:read", "user:read");
+    assigns(["ops"]);
+    serve();
+    await renderMembers({ groups: ["ops", "dev"], enabled: true });
+    await waitFor(() => expect(hrefs("Users")).toEqual(["/users/user_carol"]));
+    expect(mocks.read).toHaveBeenCalledWith("ListUsers", {
+      limit: 0,
+      groups: ["dev"],
+    });
+    expect(
+      membersOf("Users").getByText(
+        "Admins show to admins only. The groups you assign are listed below.",
+      ),
+    ).toBeInTheDocument();
+    const ops = await groupRow("ops");
+    await waitFor(() => expect(links(ops)).toEqual(["/users/user_alice"]));
+  });
+
+  it("lists every group by membership to a viewer assigning them all", async () => {
+    asMember("policy:read");
+    assigns("all");
+    serve();
+    await renderMembers({ groups: ["ops", "dev"], enabled: true });
+    const dev = await groupRow("dev");
+    await waitFor(() => expect(links(dev)).toEqual(["/users/user_carol"]));
+    expect(links(await groupRow("ops"))).toEqual(["/users/user_alice"]);
+    // Nothing is left for the user listing.
+    expect(
+      screen.queryByRole("group", { name: "Member users" }),
+    ).not.toBeInTheDocument();
+    expect(reads()).not.toContain("ListUsers");
+  });
+
+  it("assigns nothing on a policy for everyone", async () => {
+    asMember("policy:read");
+    assigns("all");
+    serve();
+    await renderMembers({ groups: ["*"], enabled: true });
+    expect(
+      membersOf("Users").getByText("Listing the users takes user:read."),
+    ).toBeInTheDocument();
+    expect(reads()).not.toContain("ListGroupMembers");
+    expect(
+      screen.queryByRole("button", { name: "Add" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("offers no membership controls without user:assign", async () => {
+    asMember("policy:read", "user:read");
+    serve();
+    await renderMembers({ groups: ["ops", "dev"], enabled: true });
+    await waitFor(() =>
+      expect(hrefs("Users")).toEqual([
+        "/users/user_alice",
+        "/users/user_carol",
+      ]),
+    );
+    expect(mocks.read).toHaveBeenCalledWith("ListUsers", {
+      limit: 0,
+      groups: ["ops", "dev"],
+    });
+    expect(reads()).not.toContain("ListGroupMembers");
+    expect(
+      screen.queryByRole("button", { name: "Add" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^Remove / }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  });
+
+  /** An admin keeps the full listing, admins included, and reaches
+   * every user through its page. */
+  it("keeps the full listing for an admin", async () => {
+    serve();
+    await renderMembers({ groups: ["ops"], enabled: true });
+    await waitFor(() =>
+      expect(hrefs("Users")).toEqual(["/users/user_alice", "/users/user_dave"]),
+    );
+    expect(reads()).not.toContain("ListGroupMembers");
+    expect(
+      screen.queryByRole("button", { name: "Add" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("says why an assignment was refused", async () => {
+    asMember("policy:read");
+    assigns(["ops"]);
+    serve();
+    const refusal = "Group ops grants more than you hold";
+    mocks.write.mockRejectedValue({
+      status: 403,
+      result: { error: refusal, trace: [] },
+    });
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    await renderMembers({ groups: ["ops"], enabled: true });
+    const ops = await groupRow("ops");
+    const input = await ops.findByRole("textbox", {
+      name: "Add a member of ops",
+    });
+    fireEvent.change(input, { target: { value: "erin" } });
+    fireEvent.click(ops.getByRole("button", { name: "Add" }));
+    expect(await ops.findByText(refusal)).toBeInTheDocument();
+    // The draft stays, to retry.
+    expect(input).toHaveValue("erin");
+    expect(notifications.show).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Write request AssignUserGroups failed",
+      }),
+    );
+    // Nothing changed to read again.
+    expect(reads().filter((type) => type === "ListGroupMembers")).toHaveLength(
+      1,
+    );
   });
 });

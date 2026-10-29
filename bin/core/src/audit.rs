@@ -20,6 +20,7 @@ use cicada_client::{
     node::NodeKind,
     role::RoleId,
     typeid::ResourceId,
+    user::UserId,
   },
 };
 use uuid::Uuid;
@@ -286,6 +287,22 @@ impl AuditTarget {
     .or_else(|| {
       let mut target =
         AuditTarget::name(LogTargetKind::Role, reference)?;
+      target.resolves = true;
+      Some(target)
+    })
+  }
+
+  /// A user referenced by id or username (as `AssignUserGroups`
+  /// takes it): by id when the reference is one, else by name,
+  /// resolved like [role_ref](Self::role_ref).
+  pub fn user_ref(reference: &str) -> Option<AuditTarget> {
+    AuditTarget::id(
+      LogTargetKind::User,
+      &UserId(reference.to_string()),
+    )
+    .or_else(|| {
+      let mut target =
+        AuditTarget::name(LogTargetKind::User, reference)?;
       target.resolves = true;
       Some(target)
     })

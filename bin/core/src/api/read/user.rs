@@ -1,4 +1,6 @@
-use cicada_client::api::read::{GetUser, ListUsers};
+use cicada_client::api::read::{
+  GetUser, ListGroupMembers, ListUsers,
+};
 use cicada_client::entities::capability::Capability;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
@@ -8,7 +10,9 @@ use mogh_resolver::Resolve;
 use crate::{
   api::read::ReadArgs,
   db::{
-    query::user::{find_user_entity, list_all_users},
+    query::user::{
+      find_user_entity, list_all_users, list_group_members,
+    },
     sql::{Page, Sort},
   },
   permission::Access,
@@ -63,5 +67,36 @@ impl Resolve<ReadArgs> for GetUser {
       );
     }
     Ok(user)
+  }
+}
+
+/// `user:assign` lists the members of a managed group at the
+/// membership tier (see [ListGroupMembers]): the group's users
+/// without admin, each with the caller's managed groups it is in.
+impl Resolve<ReadArgs> for ListGroupMembers {
+  async fn resolve(
+    self,
+    ReadArgs { client, .. }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let access = Access::of(client).await?;
+    access.require(Capability::UserAssign)?;
+    let group = self.group.trim().to_string();
+    if group.is_empty() {
+      return Err(
+        anyhow!("Name the group to list")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    access.ensure_reaches(
+      Capability::UserAssign,
+      std::slice::from_ref(&group),
+    )?;
+    list_group_members(
+      &group,
+      access
+        .ids(Capability::UserAssign)
+        .map(|managed| managed.into_iter().collect()),
+    )
+    .await
   }
 }

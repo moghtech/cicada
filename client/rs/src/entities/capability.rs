@@ -410,6 +410,11 @@ pub enum Capability {
   #[serde(rename = "user:update")]
   #[strum(serialize = "user:update")]
   UserUpdate,
+  /// Add or remove the managed groups on any user, and list the
+  /// members of those groups.
+  #[serde(rename = "user:assign")]
+  #[strum(serialize = "user:assign")]
+  UserAssign,
   /// End another user's sessions.
   #[serde(rename = "user:session")]
   #[strum(serialize = "user:session")]
@@ -656,7 +661,8 @@ impl Capability {
       | OnboardingKeyList | OnboardingKeyRead | OnboardingKeyCreate
       | OnboardingKeyUpdate | OnboardingKeyDelete | UserList
       | UserRead | UserCreate
-      | UserUpdate | UserSession | UserCredential | UserDelete
+      | UserUpdate | UserAssign | UserSession | UserCredential
+      | UserDelete
       // A policy capability reaches the policies whose groups all
       // fall within the managed groups, like a principal.
       | PolicyRead | PolicyCreate | PolicyUpdate | PolicyDelete => {
@@ -768,7 +774,7 @@ mod tests {
         area_scopes.entry(area).or_insert(capability.scope_kind());
       assert_eq!(*scope, capability.scope_kind(), "{name}");
     }
-    assert_eq!(names.len(), 97);
+    assert_eq!(names.len(), 98);
   }
 
   /// `restore` and `purge` exist exactly on the areas archived on

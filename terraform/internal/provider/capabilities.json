@@ -486,6 +486,12 @@
     "description": "Change a user's username, enabled state, groups, and whitelist."
   },
   {
+    "capability": "user:assign",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "description": "Add or remove the managed groups on any user, and list the members of those groups."
+  },
+  {
     "capability": "user:session",
     "area": "user",
     "scope_kind": "managed_group",

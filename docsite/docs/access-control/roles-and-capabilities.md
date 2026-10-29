@@ -19,7 +19,7 @@ A role is a named set of capabilities. Cicada ships the built-in roles below. A 
 | `key-manager`         | Manage encryption keys. Does not include purging, key custody, or use through `WrapKey` / `UnwrapKey`.          | `encryption_key:list`, `encryption_key:read`, `encryption_key:create`, `encryption_key:update`, `encryption_key:rename`, `encryption_key:initialize`, `encryption_key:uninitialize`, `encryption_key:rotate`, `encryption_key:attach`, `encryption_key:delete`, `encryption_key:restore`                                                                          |
 | `provider-manager`    | Manage providers. Does not include purging.                                                                     | `provider:list`, `provider:read`, `provider:create`, `provider:update`, `provider:connect`, `provider:attach`, `provider:delete`, `provider:restore`                                                                                                                                                                                                              |
 | `device-manager`      | Manage devices and onboarding keys.                                                                             | `device:list`, `device:read`, `device:create`, `device:update`, `device:credential`, `device:command`, `device:delete`, `onboarding_key:list`, `onboarding_key:read`, `onboarding_key:create`, `onboarding_key:update`, `onboarding_key:delete`                                                                                                                   |
-| `user-manager`        | Manage users. Does not include admins.                                                                          | `user:list`, `user:read`, `user:create`, `user:update`, `user:session`, `user:credential`, `user:delete`                                                                                                                                                                                                                                                          |
+| `user-manager`        | Manage users. Does not include admins.                                                                          | `user:list`, `user:read`, `user:create`, `user:update`, `user:assign`, `user:session`, `user:credential`, `user:delete`                                                                                                                                                                                                                                                          |
 | `auditor`             | Read the audit log and the metadata of every entity. Does not include access to secret values or file contents. | `base` + `log:read`, `secret:list`, `file:list`, `mapping:list`, `environment:list`, `filesystem:list`, `encryption_key:list`, `encryption_key:read`, `provider:list`, `provider:read`, `device:list`, `device:read`, `onboarding_key:list`, `onboarding_key:read`, `user:list`, `user:read`, `policy:read`, `role:read`                                          |
 | `manager`             | Every capability, including purging and key custody.                                                            | `data-manager`, `key-manager`, `provider-manager`, `device-manager`, `user-manager`, `auditor` + `encryption_key:custody`, `encryption_key:wrap`, `secret:purge`, `file:purge`, `environment:purge`, `filesystem:purge`, `encryption_key:purge`, `provider:purge`, `policy:create`, `policy:update`, `policy:delete`, `role:create`, `role:update`, `role:delete` |
 
@@ -188,26 +188,27 @@ The onboarding key capabilities reach the [onboarding keys](../setup/connect-dev
 
 The user capabilities reach the [users](./index.md#users) without admin in the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope).
 
-| Capability        | Scope            | Description                                                     |
-| ----------------- | ---------------- | --------------------------------------------------------------- |
-| `user:list`       | `managed_groups` | List other users' names and avatars.                            |
-| `user:read`       | `managed_groups` | Read the full records of users without admin.                   |
-| `user:create`     | `managed_groups` | Create users without admin, their password included.            |
-| `user:update`     | `managed_groups` | Change a user's username, enabled state, groups, and whitelist. |
-| `user:session`    | `managed_groups` | End another user's sessions.                                    |
-| `user:credential` | `managed_groups` | Manage another user's API keys and signing keys.                |
-| `user:delete`     | `managed_groups` | Delete users.                                                   |
+| Capability        | Scope            | Description                                                                         |
+| ----------------- | ---------------- | ----------------------------------------------------------------------------------- |
+| `user:list`       | `managed_groups` | List other users' names and avatars.                                                |
+| `user:read`       | `managed_groups` | Read the full records of users without admin.                                       |
+| `user:create`     | `managed_groups` | Create users without admin, their password included.                                |
+| `user:update`     | `managed_groups` | Change a user's username, enabled state, groups, and whitelist.                     |
+| `user:assign`     | `managed_groups` | Add or remove the managed groups on any user, and list the members of those groups. |
+| `user:session`    | `managed_groups` | End another user's sessions.                                                        |
+| `user:credential` | `managed_groups` | Manage another user's API keys and signing keys.                                    |
+| `user:delete`     | `managed_groups` | Delete users.                                                                       |
 
 ### Policies
 
 The policy capabilities reach the [policies](./index.md#policies) of the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope). A lead reads and writes the policies of its own groups alone.
 
-| Capability      | Scope            | Description                                                                                                                                 |
-| --------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `policy:read`   | `managed_groups` | List and read the policies of the managed groups and the groups they name, and inspect the access grants of the in-scope users and devices. |
-| `policy:create` | `managed_groups` | Create policies for the managed groups, granting no more than the caller holds. See [Identity scope](./index.md#identity-scope).            |
-| `policy:update` | `managed_groups` | Update the policies of the managed groups, granting no more than the caller holds.                                                          |
-| `policy:delete` | `managed_groups` | Delete the policies of the managed groups.                                                                                                  |
+| Capability      | Scope            | Description                                                                                                                                  |
+| --------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `policy:read`   | `managed_groups` | List and read the policies of the managed groups and the groups they name, and inspect the access of the users and devices the caller reads. |
+| `policy:create` | `managed_groups` | Create policies for the managed groups, granting no more than the caller holds. See [Identity scope](./index.md#identity-scope).             |
+| `policy:update` | `managed_groups` | Update the policies of the managed groups, granting no more than the caller holds.                                                           |
+| `policy:delete` | `managed_groups` | Delete the policies of the managed groups.                                                                                                   |
 
 ### Roles {#role-capabilities}
 

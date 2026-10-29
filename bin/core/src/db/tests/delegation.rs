@@ -896,6 +896,202 @@ pub(super) async fn delegation_suite() {
     .await
     .unwrap();
 
+  // ==== membership: `user:assign` reaches groups, not users ====
+  // Two leads share a user: each adds and removes its own group,
+  // sees the user among its members, and touches nothing else.
+  {
+    use cicada_client::{
+      api::{
+        read::{ExplainAccess, ListGroupMembers},
+        write::AssignUserGroups,
+      },
+      entities::access::{AccessPrincipal, AccessTarget},
+    };
+    let payments_lead = grant(
+      "dlg-payments-lead",
+      &["dlg-payments-leads"],
+      &[],
+      &[Capability::UserAssign],
+      &[],
+      &[],
+      &[],
+      &["dlg-payments"],
+    )
+    .await;
+    let billing_lead = grant(
+      "dlg-billing-lead",
+      &["dlg-billing-leads"],
+      &[],
+      &[Capability::UserAssign],
+      &[],
+      &[],
+      &[],
+      &["dlg-billing"],
+    )
+    .await;
+    let pay = user_client(
+      "dlg-pay-lead",
+      false,
+      vec![String::from("dlg-payments-leads")],
+    )
+    .await;
+    let bill = user_client(
+      "dlg-bill-lead",
+      false,
+      vec![String::from("dlg-billing-leads")],
+    )
+    .await;
+    let shared = user_client(
+      "dlg-shared",
+      false,
+      vec![String::from("dlg-billing")],
+    )
+    .await;
+    let shared_id = shared.as_user().unwrap().id.clone();
+    let root = user_client("dlg-assign-root", true, Vec::new()).await;
+    let assign =
+      |user: &str, add: &[&str], remove: &[&str]| AssignUserGroups {
+        user: String::from(user),
+        add: add.iter().map(|group| group.to_string()).collect(),
+        remove: remove
+          .iter()
+          .map(|group| group.to_string())
+          .collect(),
+      };
+    let groups_of =
+      async |id: &cicada_client::entities::user::UserId| {
+        query::user::get_user(&id.0).await.unwrap().groups
+      };
+    // The payments lead adds its group to a user it cannot read, by
+    // username: the answer shows its own group alone.
+    let membership = assign("dlg-shared", &["dlg-payments"], &[])
+      .resolve(&write_args(pay.clone()))
+      .await
+      .unwrap();
+    assert_eq!(membership.groups, ["dlg-payments"]);
+    assert_eq!(
+      groups_of(&shared_id).await,
+      ["dlg-billing", "dlg-payments"]
+    );
+    // Inspection agrees: the lead's grant matches the user though
+    // the user's groups exceed the lead's reach.
+    let answer = ExplainAccess {
+      principal: AccessPrincipal::User(
+        pay.as_user().unwrap().id.0.clone(),
+      ),
+      capability: Capability::UserAssign,
+      target: Some(AccessTarget::User(shared_id.0.clone())),
+    }
+    .resolve(&read_args(root.clone()))
+    .await
+    .unwrap();
+    assert!(answer.allowed && answer.denial.is_none());
+    assert_eq!(answer.matched.len(), 1);
+    assert!(
+      answer.elsewhere.is_empty() && answer.outside_groups.is_empty()
+    );
+    // Not another's group, added or removed, nor a lead's own user
+    // through a group it does not manage.
+    for (add, remove) in [
+      (&["dlg-billing"][..], &[][..]),
+      (&[], &["dlg-billing"]),
+      (&["dlg-payments", "dlg-billing"], &[]),
+    ] {
+      forbidden(
+        assign("dlg-shared", add, remove)
+          .resolve(&write_args(pay.clone()))
+          .await,
+        "assigning a group outside the managed groups",
+      );
+    }
+    // Naming no group, or one in both lists, is a 400.
+    for (add, remove) in
+      [(&[][..], &[][..]), (&["dlg-payments"], &["dlg-payments"])]
+    {
+      let err = assign("dlg-shared", add, remove)
+        .resolve(&write_args(pay.clone()))
+        .await
+        .unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+    // The billing lead removes its group; the other one stays.
+    let membership = assign(&shared_id.0, &[], &["dlg-billing"])
+      .resolve(&write_args(bill.clone()))
+      .await
+      .unwrap();
+    assert!(membership.groups.is_empty());
+    assert_eq!(groups_of(&shared_id).await, ["dlg-payments"]);
+    // Members: the payments lead lists the user by name alone, the
+    // billing lead manages no such group.
+    let members = ListGroupMembers {
+      group: String::from("dlg-payments"),
+    }
+    .resolve(&read_args(pay.clone()))
+    .await
+    .unwrap();
+    let member = members
+      .iter()
+      .find(|member| member.id.0 == shared_id.0)
+      .expect("the shared user is a member");
+    assert_eq!(member.username, "dlg-shared");
+    assert_eq!(member.groups, ["dlg-payments"]);
+    forbidden(
+      ListGroupMembers {
+        group: String::from("dlg-payments"),
+      }
+      .resolve(&read_args(bill.clone()))
+      .await,
+      "listing the members of an unmanaged group",
+    );
+    // An admin user is never reached.
+    forbidden(
+      assign("dlg-assign-root", &["dlg-payments"], &[])
+        .resolve(&write_args(pay.clone()))
+        .await,
+      "assigning a group to an admin",
+    );
+    // A gained group grants nothing the lead lacks: `dlg-wide` reads
+    // an environment the payments lead holds nothing on.
+    let wide_env = environment("dlg-wide-env").await;
+    let wide = grant(
+      "dlg-wide",
+      &["dlg-wide"],
+      &["reader"],
+      &[],
+      &[&wide_env],
+      &[],
+      &[],
+      &[],
+    )
+    .await;
+    let wide_lead = grant(
+      "dlg-wide-lead",
+      &["dlg-payments-leads"],
+      &[],
+      &[Capability::UserAssign],
+      &[],
+      &[],
+      &[],
+      &["dlg-wide"],
+    )
+    .await;
+    forbidden(
+      assign("dlg-shared", &["dlg-wide"], &[])
+        .resolve(&write_args(pay.clone()))
+        .await,
+      "assigning a group granting more than the lead holds",
+    );
+    for policy in [payments_lead, billing_lead, wide, wide_lead] {
+      query::policy::delete_policy(policy.id).await.unwrap();
+    }
+    for client in [pay, bill, shared, root] {
+      query::user::delete_user(client.as_user().unwrap().id.clone())
+        .await
+        .unwrap();
+    }
+    purge_env(&wide_env).await;
+  }
+
   // ==== naming, parent and attach rules ====
 
   let key = seeded_memory_key("dlg-key", 71).await;

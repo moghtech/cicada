@@ -351,6 +351,21 @@ export function managedGroups(
   return grant?.all ? "all" : (grant?.ids ?? []);
 }
 
+/**
+ * Whether the client holds the managed group capability
+ * `capability` on the group `group`: on every group, or on the
+ * group by name. What `user:assign` takes on a group to list its
+ * members and to add or remove them, whatever else they belong to.
+ */
+export function managesGroup(
+  access: MyAccess,
+  capability: CapabilityName,
+  group: string,
+) {
+  const groups = managedGroups(access, capability);
+  return groups === "all" || groups.includes(group);
+}
+
 /** A principal a managed group capability may reach: a user, a
  * device or an onboarding key. */
 export interface Principal {
