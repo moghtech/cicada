@@ -7,7 +7,9 @@
 //! value counting as unset (the config file's value stays), the
 //! older names still read (with a warning naming both when the
 //! current name is set too, never their values), and errors naming
-//! the variable, never its value.
+//! the variable, never its value. The container engines' own
+//! `CONTAINER_HOST` and `DOCKER_HOST` are read for
+//! `CICADA_CONTAINER_HOST` when it is unset (see [FALLBACKS]).
 
 use std::{ffi::OsString, path::PathBuf};
 
@@ -131,7 +133,7 @@ const FIELDS: [&str; 42] = [
   "default_mount_root_group",
   "ready_marker",
   "auto_shutdown",
-  "docker_host",
+  "container_host",
   "kubernetes_api",
   "kubernetes_token_path",
   "kubernetes_ca_path",
@@ -154,21 +156,45 @@ const FIELDS: [&str; 42] = [
 /// with a warning naming both (unless the current one is blank).
 /// `CICADA_ADDRESS` is the name the compose examples, the clients
 /// and the Terraform provider use for Core's address.
-pub(super) const ALIASES: [(&str, &str); 4] = [
+pub(super) const ALIASES: [(&str, &str); 5] = [
   ("CICADA_ADDRESS", "CICADA_CORE_ADDRESS"),
   ("CICADA_FILESYSTEM", "CICADA_FILESYSTEMS"),
   ("CICADA_ENVIRONMENT", "CICADA_ENVIRONMENTS"),
   ("CICADA_HOOK", "CICADA_HOOKS"),
+  ("CICADA_DOCKER_HOST", "CICADA_CONTAINER_HOST"),
+];
+
+/// The config fields the config type also takes under another key
+/// (`#[serde(alias)]`), which a config file may use: `(field, key)`,
+/// the order of [EnvSource::key_alias] (as [ALIASES] and [FALLBACKS]
+/// follow [EnvSource::alias] and [EnvSource::fallback]). The file's
+/// value moves to the field's own key before a variable sets the
+/// field, so the field isn't there twice.
+const KEY_ALIASES: [(&str, &str); 1] =
+  [("container_host", "docker_host")];
+
+/// The variables of other programs read for a variable of the table
+/// when it is unset under its own names: `(other, variable)`, the
+/// first set winning. The container engines' own: Podman's
+/// `CONTAINER_HOST` and Docker's `DOCKER_HOST` point at the engine's
+/// API the way `container_host` does.
+const FALLBACKS: [(&str, &str); 2] = [
+  ("CONTAINER_HOST", "CICADA_CONTAINER_HOST"),
+  ("DOCKER_HOST", "CICADA_CONTAINER_HOST"),
 ];
 
 /// Periphery's environment variables, see the module docs.
 pub(super) fn periphery_env_source() -> EnvSource {
-  ALIASES
+  let env = ALIASES.into_iter().fold(
+    EnvSource::new("CICADA_").fields(FIELDS),
+    |env, (other, current)| env.alias(other, current),
+  );
+  let env = KEY_ALIASES
     .into_iter()
-    .fold(
-      EnvSource::new("CICADA_").fields(FIELDS),
-      |env, (other, current)| env.alias(other, current),
-    )
+    .fold(env, |env, (path, key)| env.key_alias(path, key));
+  FALLBACKS
+    .into_iter()
+    .fold(env, |env, (other, name)| env.fallback(other, name))
     // `CICADA_PRIVATE_KEY_FILE` names the key file itself, the same
     // as `CICADA_PRIVATE_KEY=file:<path>`: the key is generated there
     // when missing and rewritten there by key rotation, which a key
@@ -281,7 +307,7 @@ mod tests {
     "CICADA_DEFAULT_MOUNT_ROOT_GROUP" = "1001" => |c| c.default_mount_root_group == "1001";
     "CICADA_READY_MARKER" = "/env/ready" => |c| c.ready_marker == Path::new("/env/ready");
     "CICADA_AUTO_SHUTDOWN" = "30s" => |c| c.auto_shutdown == "30s";
-    "CICADA_DOCKER_HOST" = "tcp://proxy:2375" => |c| c.docker_host == "tcp://proxy:2375";
+    "CICADA_CONTAINER_HOST" = "tcp://proxy:2375" => |c| c.container_host == "tcp://proxy:2375";
     "CICADA_KUBERNETES_API" = "https://10.96.0.1:443" => |c| c.kubernetes_api == "https://10.96.0.1:443";
     "CICADA_KUBERNETES_TOKEN_PATH" = "/var/run/token" => |c| c.kubernetes_token_path == Path::new("/var/run/token");
     "CICADA_KUBERNETES_CA_PATH" = "/var/run/ca.crt" => |c| c.kubernetes_ca_path == Path::new("/var/run/ca.crt");
@@ -305,6 +331,7 @@ mod tests {
     "CICADA_FILESYSTEM" = "app1|env=base,prod;app2" => |c| c.filesystems == ["app1|env=base,prod", "app2"];
     "CICADA_ENVIRONMENT" = "base,dev|mount=dev.env" => |c| c.environments == ["base,dev|mount=dev.env"];
     "CICADA_HOOK" = "app|container=app" => |c| c.hooks == ["app|container=app"];
+    "CICADA_DOCKER_HOST" = "tcp://old-proxy:2375" => |c| c.container_host == "tcp://old-proxy:2375";
   };
 
   fn check_values(rows: &[Row]) {
@@ -376,6 +403,55 @@ mod tests {
       .unwrap();
       assert_eq!(config.core_address, "https://alias.example.com");
     }
+  }
+
+  /// `container_host` is also read under `docker_host`, its name from
+  /// when the `container=` hooks were spelled for Docker alone: in a
+  /// config file (a serde alias) and as `CICADA_DOCKER_HOST`. A
+  /// variable still wins over the file's value under either key. The
+  /// engines' own `CONTAINER_HOST` and `DOCKER_HOST` are read last,
+  /// Podman's first, blank counting as unset, without the old-name
+  /// warning (other programs need them set) and without a `_FILE`.
+  #[test]
+  fn the_container_host_is_also_read_under_its_docker_names() {
+    let dir = TestDir::new("container-host");
+    dir.write(
+      "periphery.config.toml",
+      "docker_host = \"tcp://file-proxy:2375\"\n",
+    );
+    let path = dir.path();
+    let paths = ("CICADA_CONFIG_PATHS", path.as_str());
+    let host =
+      |vars: &[(&str, &str)]| load(vars).unwrap().container_host;
+    assert_eq!(host(&[paths]), "tcp://file-proxy:2375");
+    assert_eq!(
+      host(&[paths, ("CICADA_CONTAINER_HOST", "tcp://env:2375")]),
+      "tcp://env:2375"
+    );
+    assert_eq!(
+      host(&[paths, ("CICADA_DOCKER_HOST", "tcp://old-env:2375")]),
+      "tcp://old-env:2375"
+    );
+    assert_eq!(
+      host(&[
+        ("CICADA_DOCKER_HOST", "tcp://old-env:2375"),
+        ("DOCKER_HOST", "tcp://docker:2375"),
+      ]),
+      "tcp://old-env:2375"
+    );
+    assert_eq!(
+      host(&[
+        ("DOCKER_HOST", "tcp://docker:2375"),
+        ("CONTAINER_HOST", "unix:///run/podman/podman.sock"),
+      ]),
+      "unix:///run/podman/podman.sock"
+    );
+    assert_eq!(
+      host(&[("DOCKER_HOST", "tcp://docker:2375")]),
+      "tcp://docker:2375"
+    );
+    assert_eq!(host(&[("DOCKER_HOST", " ")]), "");
+    assert_eq!(host(&[("DOCKER_HOST_FILE", "/nowhere")]), "");
   }
 
   /// `CICADA_PRIVATE_KEY_FILE` names the key file itself, the same

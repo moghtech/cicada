@@ -369,7 +369,7 @@ The mounts are then followed by `|`-separated `key=value` parameters in any orde
 | Parameter                                                         | Meaning                                                                                                                                                       |
 | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`http=`](#http-send-an-http-request)                             | Send a request to a url, such as a reload endpoint or webhook.                                                                                                |
-| [`container=`](#container-restart-or-signal-containers)           | Restart container(s) named or matched by label through the Docker API, or signal them with `signal=`.                                                         |
+| [`container=`](#container-restart-or-signal-containers)           | Restart container(s) named or matched by label through the container engine's API (Docker, Podman), or signal them with `signal=`.                            |
 | [`rollout=`](#rollout-restart-a-kubernetes-workload)              | Roll a Kubernetes Deployment, StatefulSet, or DaemonSet, akin to `kubectl rollout restart`.                                                                   |
 | [`process=`](#process-signal-a-process-in-a-shared-pid-namespace) | Signal a process in a PID namespace Periphery shares, by command name, pid, or pidfile.                                                                       |
 | [`exec=`](#exec-run-a-command)                                    | Execute a shell command. Only for Periphery installs that [run on the directly host](./setup/connect-devices.mdx#run-the-binary-directly), with no container. |
@@ -467,7 +467,7 @@ For these reasons, Periphery logs a warning at startup when a url file inside a 
 
 ### `container=`: Restart or signal container(s)
 
-`container=` restarts the container(s) through the Docker Engine API. You can specify a container by name with `container=<container-name>`, or match by container label: `container=label:<key>=<value>`. The API is reached at `docker_host` (`CICADA_DOCKER_HOST`, same syntax as `DOCKER_HOST`), or the spec's own `host=`.
+`container=` restarts the container(s) through the container engine's API. You can specify a container by name with `container=<container-name>`, or match by container label: `container=label:<key>=<value>`. The API is reached at `container_host` (`CICADA_CONTAINER_HOST`, in `DOCKER_HOST` / `CONTAINER_HOST` syntax), or the spec's own `host=`. Left unset, Periphery attempts to find the engine socket itself, see [Reach the Docker API](#reach-the-docker-api) and [Reach the Podman API](#reach-the-podman-api).
 
 ```toml title="periphery.config.toml"
 hooks = [
@@ -482,16 +482,16 @@ hooks = [
 
 #### Additional parameters
 
-| Parameter         | Default                                                                          | Meaning                                                                                                                                                                                                                                                      |
-| ----------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `signal=`         | none (restart)                                                                   | Send this signal instead of restarting (`docker kill -s`), for applications that can reload through signals: `signal=HUP`.                                                                                                                                   |
-| `timeout=` / `t=` | the container's own stop timeout (compose's `stop_grace_period`, 10s when unset) | How long a restart waits for the container to stop before killing it. Whole seconds: `45`, `45s`, `2m`.                                                                                                                                                      |
-| `all=`            | `false`                                                                          | Let a label match stopped containers too, which a restart starts.                                                                                                                                                                                            |
-| `host=`           | `docker_host` (`unix:///var/run/docker.sock`)                                    | Where the Docker API is, in `DOCKER_HOST` syntax. The daemon accepts no credentials, so any in a `tcp://` or `http(s)://` host are dropped with a warning (a proxy asking for Basic authentication is not supported), and the startup config log hides them. |
+| Parameter         | Default                                                                          | Meaning                                                                                                                          |
+| ----------------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `signal=`         | none (restart)                                                                   | Send this signal instead of restarting (the engine's `kill -s`), for applications that can reload through signals: `signal=HUP`. |
+| `timeout=` / `t=` | the container's own stop timeout (compose's `stop_grace_period`, 10s when unset) | How long a restart waits for the container to stop before killing it. Whole seconds: `45`, `45s`, `2m`.                          |
+| `all=`            | `false`                                                                          | Let a label match stopped containers too, which a restart starts.                                                                |
+| `host=`           | `container_host`, else the socket found                                          | Where the engine's API is, in `DOCKER_HOST` / `CONTAINER_HOST` syntax: `unix:///run/podman/podman.sock`, `tcp://proxy:2375`.     |
 
 #### Reach the Docker API
 
-By default, Periphery reaches the Docker API over the socket and needs a bind mount: `/var/run/docker.sock:/var/run/docker.sock`.
+By default, Periphery reaches the engine API over its socket. With `container_host` unset, it reads `CONTAINER_HOST` or `DOCKER_HOST` from the environment, then falls back to the first socket it finds among `/var/run/docker.sock`, `/run/podman/podman.sock`, and the rootless Podman socket under `$XDG_RUNTIME_DIR`. For Docker, bind mount the socket: `/var/run/docker.sock:/var/run/docker.sock`.
 
 ```yaml title="compose.yaml"
 services:
@@ -503,7 +503,7 @@ services:
       CICADA_HOOKS: "app+prod|container=app"
 ```
 
-Alternatively, you can use a socket proxy like [tecnativa/docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy):
+Alternatively, you can use a socket proxy like [tecnativa/docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy). It filters the API paths, so it works in front of Podman's socket too.
 
 ```yaml title="compose.yaml"
 services:
@@ -518,14 +518,45 @@ services:
   cicada-periphery:
     image: ghcr.io/moghtech/cicada-periphery:0
     environment:
-      CICADA_DOCKER_HOST: tcp://docker-socket-proxy:2375
+      CICADA_CONTAINER_HOST: tcp://docker-socket-proxy:2375
       CICADA_HOOKS: "app+prod|container=app"
 ```
+
+`CICADA_DOCKER_HOST` and `docker_host` are accepted as aliases of `CICADA_CONTAINER_HOST` and `container_host`.
+
+#### Reach the Podman API
+
+When enabled (as root), Podman serves the same API with the `podman.socket` systemd unit (`/run/podman/podman.sock`). For rootless containers, enable and use `$XDG_RUNTIME_DIR/podman/podman.sock` (`/run/user/<uid>/podman/podman.sock`).
+
+```bash
+# As root, for rootful containers
+systemctl enable --now podman.socket # /run/podman/podman.sock
+
+# --------------- OR --------------- #
+
+# As the user running the rootless containers
+systemctl --user enable --now podman.socket # /run/user/<uid>/podman/podman.sock
+```
+
+Bind the socket into the Periphery container at `/run/podman/podman.sock` where it is picked up automatically. A host with SELinux enforcing usually needs `--security-opt label=disable` (compose: `security_opt: ["label=disable"]`) for the socket bind mount.
+
+```bash
+# Rootful: /run/podman/podman.sock. Rootless: $XDG_RUNTIME_DIR/podman/podman.sock
+podman run -d --name cicada-periphery \
+  -v /run/podman/podman.sock:/run/podman/podman.sock:ro \
+  --security-opt label=disable \
+  -e CICADA_HOOKS="app+prod|container=app" \
+  ghcr.io/moghtech/cicada-periphery:0
+```
+
+- The `podman-docker` package links `/var/run/docker.sock` to the rootful Podman socket. The Docker instructions above then apply unchanged.
+- Container names and labels work the same as with Docker. A Quadlet container is named by a `ContainerName=`, or `systemd-<unit name>` otherwise.
 
 #### Additional notes
 
 - Compose's `env_file:` is only read when the container is _created_. A container restart never picks up a changed env file. Instead, bind mount files into the container and have the application read them directly (a `.env` loader, `*_FILE` variables with a [secret directory](#secret-directory-mounts)).
-- A signal reaches the container's PID 1. Applications running as PID 1 must intentionally listen for and and handle the signal, which applications may not handle natively. With `init: true` on the container, [`tini`](https://github.com/krallin/tini) is given PID 1 instead of the application, which handles the signals using default signal handling behavior. `HUP` then terminates an application without a handler, and the restart policy on the container brings it back.
+- A signal reaches the container's PID 1. Applications running as PID 1 must intentionally listen for and handle the signal, which applications may not handle natively. With `init: true` on the container, [`tini`](https://github.com/krallin/tini) is given PID 1 instead of the application, which handles the signals using default signal handling behavior. `HUP` then terminates an application without a handler, and the restart policy on the container brings it back.
+- containerd (`nerdctl`) and CRI-O serve no such API. Under Kubernetes, use [`rollout=`](#rollout-restart-a-kubernetes-workload). On a [binary periphery install](./setup/connect-devices.mdx#run-the-binary-directly), can use [`exec=`](#exec-run-a-command) to invoke the engine's CLI: `exec=nerdctl restart app`.
 
 ### `rollout=`: Restart a Kubernetes workload
 

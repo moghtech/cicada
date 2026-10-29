@@ -171,7 +171,7 @@ pub fn hook_options() -> &'static [Hook] {
         .collect::<Vec<_>>();
       let ctx = ParseContext {
         default_mount_root: &config.default_mount_root,
-        docker_host: &config.docker_host,
+        container_host: &config.container_host,
         mountpoints: &mountpoints,
       };
       hook_specs()

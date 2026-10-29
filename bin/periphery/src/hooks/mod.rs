@@ -38,7 +38,7 @@ use crate::options::{
 };
 
 mod change;
-mod docker;
+mod container;
 mod exec;
 mod http;
 mod rollout;

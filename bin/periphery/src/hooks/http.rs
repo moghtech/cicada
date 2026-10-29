@@ -1,7 +1,7 @@
 //! The `http=` action: a request to a url, for applications with a
 //! reload endpoint (prometheus' `/-/reload`, a Kubernetes rollout
 //! restart as a PATCH of the deployment, any webhook). The
-//! primitive the docker action is built on.
+//! primitive the container action is built on.
 
 use std::{
   path::{Path, PathBuf},
@@ -33,7 +33,7 @@ const VALUE_FILE_LIMIT: usize = 64 * 1024;
 /// endpoint can outgrow a token many times, a bound all the same.
 const BODY_FILE_LIMIT: usize = 4 * 1024 * 1024;
 /// The most of a response body a hook reads: enough for the log
-/// excerpt, or Docker's JSON error message. A url answering with
+/// excerpt, or the engine's JSON error message. A url answering with
 /// something large is never read into memory whole.
 const BODY_READ_LIMIT: usize = 64 * 1024;
 
@@ -824,7 +824,7 @@ mod tests {
     let mut params = HookParams::new(rest);
     let ctx = ParseContext {
       default_mount_root: Path::new("/run/cicada"),
-      docker_host: "unix:///var/run/docker.sock",
+      container_host: "unix:///var/run/docker.sock",
       mountpoints: &[],
     };
     HttpAction::parse(url, &mut params, &ctx).unwrap()
@@ -1087,7 +1087,7 @@ mod tests {
   }
 
   /// A hook never reads a whole large response into memory: its
-  /// start is all the log (or Docker's error message) needs.
+  /// start is all the log (or the engine's error message) needs.
   #[tokio::test]
   async fn response_bodies_are_read_up_to_a_limit() {
     let big: &'static str =
@@ -1164,7 +1164,7 @@ mod tests {
     let mut params = HookParams::new("body=file:");
     let ctx = ParseContext {
       default_mount_root: Path::new("/run/cicada"),
-      docker_host: "unix:///var/run/docker.sock",
+      container_host: "unix:///var/run/docker.sock",
       mountpoints: &[],
     };
     let err =

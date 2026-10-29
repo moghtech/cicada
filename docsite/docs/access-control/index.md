@@ -1,11 +1,13 @@
 # Access Control
 
-Cicada has a granular access control model enabling admins to scope client access only to intended data and capabilities. The core premise is that **groups** grant access when given to **users** and **devices**. For basic permissioning, a environment or filesystem name can be used directly as a group for read access. This is called [implied access](#implied-access). More complex cases are covered with [**Policies**](#policies), which grant groups [capabilities](#capabilities), such as `secret:read` or `device:update`, over [scopes](#scopes). Scopes name [environments](../environments.md), [filesystems](../filesystems.md), [encryption keys](../encryption.md), [providers](../providers.md), and the other groups a policy manages (`managed_groups`). [Roles](#roles) bundle common sets of capabilities, making policies less repetitive and easier to write.
+Cicada has a granular access control model enabling client access to be limited only to the intended resources and capabilities. Under this model, administrative powers may safely be granted to non-admin users on a limited scope, allowing for secure management at scale through [delegation](#delegation) and [separation of duties](#separating-duties).
+
+The main idea is that **groups** grant access when given to **users** and **devices**. For basic permissioning, a environment or filesystem name can be used directly as a group for read access. This is called [**implied access**](#implied-access). More complex cases are covered with [**Policies**](#policies), which grant groups [capabilities](#capabilities), such as `secret:read` or `device:update`, over [scopes](#scopes). Scopes name [environments](../environments.md), [filesystems](../filesystems.md), [encryption keys](../encryption.md), [providers](../providers.md), and the [other groups a policy manages (`managed_groups`)](#identity-scope). [Roles](#roles) bundle common sets of capabilities, making policies less repetitive and easier to write.
 
 ```mermaid
 flowchart LR
-  U[Users] -->|groups| G[Groups]
-  D[Devices] -->|groups| G
+  U[Users] -->|group member| G[Groups]
+  D[Devices] -->|group member| G
   G --> P[Policies]
   R[Roles] -->|capabilities| P
   P -->|"secret:*"| E[Environments / Secrets]
@@ -248,7 +250,7 @@ Here `tls` stands for the id of the filesystem `tls`:
 
 #### Identity scope
 
-The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities are scoped by `managed_groups`. A user, device, onboarding key, or policy is in scope when all of its groups fall within the managed groups. The wildcard `managed_groups = ["*"]` can be used to put them all in scope, even ones with no groups. Admin users are never in scope, since acting on another admin is an [admin-only power].
+The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities are scoped by `managed_groups`. A user, device, onboarding key, or policy is in scope when all of its groups fall within the managed groups. The wildcard `managed_groups = ["*"]` can be used to put them all in scope, even ones with no groups. Admin users are never in scope, since acting on another admin is an [admin-only capability](#admin-only-capabilities).
 
 | `managed_groups`              | Target's groups                          | In scope |
 | ----------------------------- | ---------------------------------------- | -------- |
@@ -294,7 +296,7 @@ Grant the `provider:attach` and `environment:attach` capabilities with care. A p
 
 ### Delegation
 
-[`user:`](./roles-and-capabilities.md#users) and [`policy:`](./roles-and-capabilities.md#users) capabilities let a team lead manage a subset of Cicada for other users. Core keeps that delegation safe by not allowing the team lead to grant more access than they themselves have. For instance, a client trying to assign groups to a user will check what those groups grant, and deny the assignment if that client does not hold the grants themselves.
+[`user:`](./roles-and-capabilities.md#users) and [`policy:`](./roles-and-capabilities.md#users) capabilities let a team lead manage a subset of Cicada for other users. Core keeps that delegation safe by not allowing the team lead to grant more access than they themselves have. For instance, a client trying to assign groups to a user will check what those groups grant, and deny the assignment if that client does not hold the grants themselves. This is called the **subset rule**.
 
 ### Naming
 
@@ -419,7 +421,7 @@ To delegate admin-level access and capabilities on Cicada resources without the 
 resource "cicada_policy" "managers" {
   name            = "managers"
   groups          = ["managers"]
-  roles           = ["manager"] # every capability, no admin-only power
+  roles           = ["manager"] # every capability (besides admin-only ones)
   environments    = ["*"]
   filesystems     = ["*"]
   encryption_keys = ["*"]

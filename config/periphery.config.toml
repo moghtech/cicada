@@ -366,14 +366,15 @@ environments = []
 ## Exactly one action, with its own parameters:
 ## - `container=<container name>` or `container=label:<key>=<value>` (every
 ##   container carrying the label; `label:<key>` for any value):
-##   restarts the container(s) through the Docker API at `docker_host`,
-##   or sends them a signal with `signal=HUP`. `timeout=` (whole
-##   seconds) is how long a restart waits for the container to stop
-##   before killing it; without it the container's own stop timeout
-##   applies (compose `stop_grace_period`, 10s when unset). Periphery
-##   waits for a restart up to that timeout plus 30s (5 minutes without
+##   restarts the container(s) through the container
+##   engine's API at `container_host`, or sends them
+##   a signal with `signal=HUP`. `timeout=` (whole seconds) is how
+##   long a restart waits for the container to stop before killing it;
+##   without it the container's own stop timeout applies (compose
+##   `stop_grace_period`, 10s when unset). Periphery waits for a
+##   restart up to that timeout plus 30s (5 minutes without
 ##   `timeout=`), for label matches one container after another.
-##   `host=` overrides `docker_host`, `all=true` lets a label match
+##   `host=` overrides `container_host`, `all=true` lets a label match
 ##   stopped containers too (a restart starts them).
 ## - `http=<url>`: a request, `POST` unless `method=` says otherwise.
 ##   `header=Name: value` (repeatable), `bearer=` for an
@@ -436,7 +437,7 @@ environments = []
 ## while periphery was down does. Values may not contain `|`; in
 ## CICADA_HOOKS they may not contain `;` either. The startup config log
 ## and the hook log lines redact `bearer=` and `header=` values, and the
-## credentials and query of the `http=` url and the docker `host=`. A
+## credentials and query of the `http=` url and the container `host=`. A
 ## literal url's path is logged, and traced, verbatim.
 ##
 ## Example:
@@ -457,19 +458,27 @@ environments = []
 ## Default: []
 hooks = []
 
-## Where the Docker API is for `container=` hooks, in DOCKER_HOST syntax:
-## `unix:///var/run/docker.sock` (bind the socket into the periphery
+## Where the container engine's API is for `container=` hooks: the
+## Docker Engine API, which Docker serves and Podman serves as its
+## compatibility API (`podman.socket`). In DOCKER_HOST / CONTAINER_HOST
+## syntax: `unix:///var/run/docker.sock` or
+## `unix:///run/podman/podman.sock` (bind the socket into the periphery
 ## container; anything that can talk to it can start a privileged
 ## container, so this is root equivalent), `tcp://host:2375` or
 ## `http://host:2375` (a socket proxy such as
 ## tecnativa/docker-socket-proxy with `POST=1 ALLOW_RESTARTS=1`, which
 ## permits exactly stop, restart and kill by name; `label:` targets
 ## also need `CONTAINERS=1`). Individual hooks override it with `host=`.
-## The daemon takes no credentials: any in the url are dropped with a
+## The engine takes no credentials: any in the url are dropped with a
 ## warning, and the startup config log hides them.
-## Env: CICADA_DOCKER_HOST
-## Default: "unix:///var/run/docker.sock"
-# docker_host = "unix:///var/run/docker.sock"
+## Unset, Periphery reads CONTAINER_HOST then DOCKER_HOST from its own
+## environment, else uses the first socket it finds of
+## /var/run/docker.sock, /run/podman/podman.sock and the rootless Podman
+## socket under $XDG_RUNTIME_DIR (/run/user/<uid>), else the Docker
+## socket. Also read as `docker_host`.
+## Env: CICADA_CONTAINER_HOST (or CICADA_DOCKER_HOST)
+## Default: empty, the engine socket found as above
+# container_host = ""
 
 ## The Kubernetes API server, for `kind=kubernetes` environment mounts
 ## and `rollout=` hooks, as a base url (`https://10.96.0.1:443`).

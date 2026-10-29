@@ -10,9 +10,11 @@ services:
       - /run/cicada:/run/cicada
       # Optional: Mount an additional root CA to trust
       # - /path/to/root_ca.crt:/usr/local/share/ca-certificates/root_ca.crt
-      # Optional: Use the Docker API for CICADA_HOOKS `container=` actions.
+      # Optional: Let CICADA_HOOKS `container=` actions reach the container
+      # engine's API, Docker's socket or Podman's (found on their own).
       # You can also use the socket proxy below.
       # - /var/run/docker.sock:/var/run/docker.sock:ro
+      # - /run/podman/podman.sock:/run/podman/podman.sock:ro
     environment:
       CICADA_CORE_ADDRESS: https://cicada.example.com
       CICADA_ENVIRONMENTS: "my-environment|kind=dir"
@@ -26,14 +28,16 @@ services:
       ## Shutdown / clear secrets from tmpfs after configured time period
       # CICADA_AUTO_SHUTDOWN: 30s
       ## Restart (or signal) the containers reading the mounts when
-      ## their contents change. Needs access to the Docker API/
-      ## Either bind the socket in volumes above, or point at the socket
-      ## proxy below with CICADA_DOCKER_HOST.
+      ## their contents change. Needs the container engine's API (Docker
+      ## or Podman). Either bind its socket in volumes above, or point at
+      ## the socket proxy below with CICADA_CONTAINER_HOST.
       # CICADA_HOOKS: "my-filesystem|container=my-app"
-      # CICADA_DOCKER_HOST: tcp://docker-socket-proxy:2375
+      # CICADA_CONTAINER_HOST: tcp://docker-socket-proxy:2375
 
   ## Optional: a proxy exposing only what the hooks need (stop, restart
-  ## and kill of a container by name) instead of the whole socket.
+  ## and kill of a container by name) instead of the whole socket. It
+  ## filters API paths, so it works in front of Podman's socket too,
+  ## bound at the path below.
   # docker-socket-proxy:
   #   image: tecnativa/docker-socket-proxy
   #   restart: unless-stopped

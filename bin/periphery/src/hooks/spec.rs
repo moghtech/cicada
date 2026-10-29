@@ -8,7 +8,7 @@
 //! filesystem names, environment mount names (the environments
 //! joined with `+`, eg. `app+prod`), absolute mountpoints, paths
 //! relative to `default_mount_root`, or `*` for every mount. Exactly
-//! one action follows: `container=` ([super::docker]), `http=`
+//! one action follows: `container=` ([super::container]), `http=`
 //! ([super::http]), `exec=` ([super::exec]), `process=`
 //! ([super::signal]) or `rollout=` ([super::rollout]), each with its
 //! own parameters, plus the common `debounce=` and `retries=`.
@@ -25,7 +25,7 @@ use cicada_client::entities::config::{
 };
 
 use super::{
-  HookChange, MountRef, docker::DockerAction, exec::ExecAction,
+  HookChange, MountRef, container::ContainerAction, exec::ExecAction,
   http::HttpAction, rollout::RolloutAction, signal::KillAction,
 };
 use crate::options::{
@@ -35,7 +35,9 @@ use crate::options::{
 /// What parsing a spec needs from the periphery config.
 pub struct ParseContext<'a> {
   pub default_mount_root: &'a Path,
-  pub docker_host: &'a str,
+  /// `container_host`, blank finding the engine's socket (see
+  /// [super::container::ContainerHost::configured]).
+  pub container_host: &'a str,
   /// Every configured mount's mountpoint: what is below one (or
   /// below the root) is a Cicada filesystem's content, not the
   /// operator's (see [HttpAction::parse]).
@@ -87,7 +89,7 @@ impl MountSelector {
 /// The action a hook runs.
 #[derive(Clone)]
 pub enum ActionSpec {
-  Docker(DockerAction),
+  Container(ContainerAction),
   Http(HttpAction),
   Exec(ExecAction),
   Kill(KillAction),
@@ -175,7 +177,7 @@ impl ActionSpec {
   /// connection failure, a timeout, a non-zero exit.
   pub async fn run(&self, change: &HookChange) -> anyhow::Result<()> {
     match self {
-      ActionSpec::Docker(action) => action.run(change).await,
+      ActionSpec::Container(action) => action.run(change).await,
       ActionSpec::Http(action) => action.run(change).await,
       ActionSpec::Exec(action) => action.run(change).await,
       ActionSpec::Kill(action) => action.run(change).await,
@@ -185,10 +187,10 @@ impl ActionSpec {
     }
   }
 
-  /// One line for logs and spans, eg. `docker restart app`.
+  /// One line for logs and spans, eg. `container restart app`.
   pub fn describe(&self) -> String {
     match self {
-      ActionSpec::Docker(action) => action.describe(),
+      ActionSpec::Container(action) => action.describe(),
       ActionSpec::Http(action) => action.describe(),
       ActionSpec::Exec(action) => action.describe(),
       ActionSpec::Kill(action) => action.describe(),
@@ -201,13 +203,13 @@ impl ActionSpec {
   /// How long the dispatcher lets one attempt run before counting
   /// it as failed: the action's own timeout plus slack for the rest
   /// of what it does (reading token and url files). None for
-  /// docker, whose requests each carry their own timeout: an
+  /// container, whose requests each carry their own timeout: an
   /// attempt takes one restart per container a label matches, and
   /// how many is only known once it runs.
   pub fn timeout_bound(&self) -> Option<Duration> {
     let slack = Duration::from_secs(5);
     match self {
-      ActionSpec::Docker(_) => None,
+      ActionSpec::Container(_) => None,
       ActionSpec::Http(action) => Some(action.timeout + slack),
       ActionSpec::Exec(action) => Some(action.timeout + slack),
       ActionSpec::Kill(_) => Some(super::signal::TIMEOUT_BOUND),
@@ -220,7 +222,7 @@ impl ActionSpec {
   /// The parameters the action takes, for the unknown-key warning.
   fn params_hint(&self) -> &'static str {
     match self {
-      ActionSpec::Docker(_) => {
+      ActionSpec::Container(_) => {
         "container= hooks take signal=, timeout= (or t=), host=, all=, debounce=, retries="
       }
       ActionSpec::Http(_) => {
@@ -407,7 +409,7 @@ impl Hook {
       ));
     }
     let action = match key {
-      "container" => ActionSpec::Docker(DockerAction::parse(
+      "container" => ActionSpec::Container(ContainerAction::parse(
         target,
         &mut params,
         ctx,
@@ -525,7 +527,7 @@ mod tests {
 
   use super::{
     super::{
-      docker::DockerTarget,
+      container::ContainerTarget,
       http::{UrlSource, ValueSource},
       signal::KillTarget,
     },
@@ -590,7 +592,7 @@ mod tests {
   fn ctx() -> ParseContext<'static> {
     ParseContext {
       default_mount_root: Path::new("/run/cicada"),
-      docker_host: "unix:///var/run/docker.sock",
+      container_host: "unix:///var/run/docker.sock",
       mountpoints: &[],
     }
   }
@@ -692,28 +694,28 @@ mod tests {
 
   #[test]
   fn parses_every_action_and_the_common_params() {
-    let docker = parse("app|container=my-app|signal=hup|timeout=20|all=true|debounce=2s|retries=1").unwrap();
-    assert_eq!(docker.debounce, Some(Duration::from_secs(2)));
-    assert_eq!(docker.retries, Some(1));
-    let ActionSpec::Docker(action) = &docker.action else {
-      panic!("{:?}", docker.action);
+    let container = parse("app|container=my-app|signal=hup|timeout=20|all=true|debounce=2s|retries=1").unwrap();
+    assert_eq!(container.debounce, Some(Duration::from_secs(2)));
+    assert_eq!(container.retries, Some(1));
+    let ActionSpec::Container(action) = &container.action else {
+      panic!("{:?}", container.action);
     };
-    assert_eq!(action.target, DockerTarget::Name("my-app".into()));
+    assert_eq!(action.target, ContainerTarget::Name("my-app".into()));
     assert_eq!(action.signal.as_ref().unwrap().name, "SIGHUP");
     assert_eq!(action.stop_timeout, Some(20));
     assert!(action.all);
     assert_eq!(
-      docker.action.describe(),
-      "docker kill -s SIGHUP my-app"
+      container.action.describe(),
+      "container kill -s SIGHUP my-app"
     );
 
     let label = parse("*|container=label:cicada.reload=app").unwrap();
-    let ActionSpec::Docker(action) = &label.action else {
+    let ActionSpec::Container(action) = &label.action else {
       panic!("{:?}", label.action);
     };
     assert_eq!(
       action.target,
-      DockerTarget::Label {
+      ContainerTarget::Label {
         key: "cicada.reload".into(),
         value: Some("app".into())
       }
@@ -722,16 +724,16 @@ mod tests {
     assert!(!action.all);
     assert_eq!(
       label.action.describe(),
-      "docker restart label:cicada.reload=app"
+      "container restart label:cicada.reload=app"
     );
-    let ActionSpec::Docker(action) =
+    let ActionSpec::Container(action) =
       parse("*|container=label:cicada.reload").unwrap().action
     else {
       unreachable!();
     };
     assert_eq!(
       action.target,
-      DockerTarget::Label {
+      ContainerTarget::Label {
         key: "cicada.reload".into(),
         value: None
       }
@@ -952,12 +954,12 @@ mod tests {
       format!("app|http=https://{marker}@x/hook?{marker}")
     );
     assert!(!basic.label.contains("u:p@"));
-    // So are the docker host='s: every credential-bearing key the
+    // So are the container host='s: every credential-bearing key the
     // parser accepts (bearer, header, http, host) is covered.
-    let docker =
+    let container =
       parse("app|container=app|host=tcp://u:p@proxy:2375").unwrap();
     assert_eq!(
-      docker.label,
+      container.label,
       format!("app|container=app|host=tcp://{marker}@proxy:2375")
     );
     // And a password the url parser cannot find.

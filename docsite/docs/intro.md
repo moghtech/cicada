@@ -138,7 +138,7 @@ services:
       - keys:/config/keys
       # /run is already a tmpfs, so no extra privileges are needed
       - /run/cicada:/run/cicada
-      # Lets the hook reach the Docker Engine API
+      # Lets the hook reach the container engine's API
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       CICADA_CORE_ADDRESS: https://cicada.example.com
@@ -158,7 +158,7 @@ volumes:
 
 - Editing the config or a secret re-renders within a second, and the change hook restarts Prometheus automatically.
 - The hook fires only when the bytes on disk actually changed, so a Periphery restart or upgrade doesn't affect the Prometheus container.
-- Prometheus can also reload over API call instead of through docker restart. Replace the `docker` component with `http=http://prometheus:9090/-/reload` and remove the docker socket mount. Note that Prometheus needs `--web.enable-lifecycle` for this capability. See [change hooks](./mounts.md#change-hooks) for more information.
+- Prometheus can also reload with an API call instead of a container restart. Replace `container=prometheus` with `http=http://prometheus:9090/-/reload` and remove the socket mount. Note that Prometheus needs `--web.enable-lifecycle` for this capability. See [change hooks](./mounts.md#change-hooks) for more information.
 - The tmpfs lifecycle is independent of Periphery. Mounts to containers survive agent restarts without breaking, and contents clear on shutdown by default.
 
 ## Example 3: Short-lived jobs

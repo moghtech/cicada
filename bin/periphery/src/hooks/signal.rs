@@ -1,8 +1,8 @@
 //! The `process=` action: a signal (`signal=`) to a process
 //! periphery shares a PID namespace with (a Kubernetes pod with
 //! `shareProcessNamespace`, or the host), found by command name,
-//! pid (`pid:`) or pid file (`pidfile:`). Also the signal names the docker action
-//! accepts.
+//! pid (`pid:`) or pid file (`pidfile:`). Also the signal names the
+//! container action accepts.
 //!
 //! Signals go through a pidfd (`pidfd_open` + `pidfd_send_signal`),
 //! so a pid recycled between the process scan and the send is never

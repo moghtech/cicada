@@ -1,18 +1,32 @@
 //! The `container=` action: restart a container, or send it a signal,
-//! through the Docker Engine API. Built on the same http client as
-//! [super::http]: a kill is `POST /containers/{id}/kill?signal=`, a
-//! restart `POST /containers/{id}/restart`.
+//! through the container engine's API. That is the Docker Engine
+//! API, the one engine API with more than one implementation:
+//! Docker's own, and Podman's compatibility API (`podman system
+//! service`). OCI standardizes the runtime, the images and the
+//! registries, not an engine API; containerd and CRI-O serve none
+//! over HTTP (`rollout=` and `exec=` cover them). Built on the same
+//! http client as [super::http]: a kill is `POST
+//! /containers/{id}/kill?signal=`, a restart `POST
+//! /containers/{id}/restart`, a `label:` target a filtered `GET
+//! /containers/json`.
 //!
-//! The API is reached at `docker_host` (or the spec's `host=`): the
-//! socket itself (`unix:///var/run/docker.sock`, root equivalent,
-//! since whoever talks to it can start a privileged container) or a
-//! socket proxy such as tecnativa/docker-socket-proxy limiting what
-//! periphery may do (`POST=1 ALLOW_RESTARTS=1` permits exactly stop,
-//! restart and kill by name; `label:` targeting also needs
-//! `CONTAINERS=1`, which opens the container list, inspect, create
-//! and exec).
+//! The API is reached at `container_host` (or the spec's `host=`),
+//! found when blank (see [ContainerHost::configured]): the socket
+//! itself (`unix:///var/run/docker.sock`,
+//! `unix:///run/podman/podman.sock`; root equivalent, since whoever
+//! talks to it can start a privileged container) or a socket proxy
+//! such as tecnativa/docker-socket-proxy limiting what periphery may
+//! do (`POST=1 ALLOW_RESTARTS=1` permits exactly stop, restart and
+//! kill by name; `label:` targeting also needs `CONTAINERS=1`, which
+//! opens the container list, inspect, create and exec).
 
-use std::{fmt, path::PathBuf, time::Duration};
+use std::{
+  fmt,
+  os::unix::fs::FileTypeExt as _,
+  path::PathBuf,
+  sync::OnceLock,
+  time::Duration,
+};
 
 use anyhow::{Context as _, anyhow};
 use cicada_client::reqwest::{self, Client, Response, StatusCode};
@@ -26,10 +40,18 @@ use super::{
   spec::HookParams,
 };
 
-/// Every request path starts with this. Empty selects the daemon's
-/// current API version; the API documents that as deprecated, so a
-/// pinned `/v1.41` is a one-line change here.
-const DOCKER_API_PREFIX: &str = "";
+/// Every request path starts with this. Empty selects the engine's
+/// current API version; Docker documents that as deprecated, so a
+/// pinned `/v1.41` is a one-line change here (Podman's compatibility
+/// API takes the same prefix).
+const API_PREFIX: &str = "";
+/// The sockets a blank `container_host` looks for, in this order:
+/// Docker's (which the `podman-docker` package links to Podman's),
+/// rootful Podman's, then rootless Podman's under the runtime
+/// directory of Periphery's own user (see [candidate_sockets]).
+const DOCKER_SOCKET: &str = "/var/run/docker.sock";
+const PODMAN_SOCKET: &str = "/run/podman/podman.sock";
+const ROOTLESS_PODMAN_SOCKET: &str = "podman/podman.sock";
 /// Every request but a restart: listing and killing answer at once.
 #[cfg(not(test))]
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -54,69 +76,114 @@ const RESTART_CEILING: Duration = Duration::from_secs(6);
 const DEFAULT_PORT: u16 = 2375;
 
 #[derive(Debug, Clone)]
-pub struct DockerAction {
-  pub target: DockerTarget,
+pub struct ContainerAction {
+  pub target: ContainerTarget,
   /// `signal=`: kill with it instead of restarting.
   pub signal: Option<Signal>,
   /// `timeout=`: seconds a restart waits for the container to stop
-  /// before killing it (docker's `t`). Unset, the container's own
+  /// before killing it (the API's `t`). Unset, the container's own
   /// stop timeout applies.
   pub stop_timeout: Option<u64>,
   /// `all=`: a label also matches stopped containers, which a
   /// restart then starts.
   pub all: bool,
-  pub host: DockerHost,
+  pub host: ContainerHost,
   client: Client,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DockerTarget {
+pub enum ContainerTarget {
   Name(String),
   Label { key: String, value: Option<String> },
 }
 
-impl fmt::Display for DockerTarget {
+impl fmt::Display for ContainerTarget {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      DockerTarget::Name(name) => f.write_str(name),
-      DockerTarget::Label {
+      ContainerTarget::Name(name) => f.write_str(name),
+      ContainerTarget::Label {
         key,
         value: Some(value),
       } => write!(f, "label:{key}={value}"),
-      DockerTarget::Label { key, value: None } => {
+      ContainerTarget::Label { key, value: None } => {
         write!(f, "label:{key}")
       }
     }
   }
 }
 
-/// Where the Docker API is: `DOCKER_HOST` syntax.
+/// Where the engine's API is: `DOCKER_HOST` / `CONTAINER_HOST`
+/// syntax, see [Self::parse].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DockerHost {
+pub enum ContainerHost {
   Unix(PathBuf),
   /// The base url, no trailing slash.
   Http(String),
 }
 
-impl DockerHost {
-  pub fn parse(host: &str) -> anyhow::Result<DockerHost> {
+impl ContainerHost {
+  /// The configured `container_host`, or blank the first engine
+  /// socket of [candidate_sockets] which exists, found and logged
+  /// once. None existing, the Docker socket stands: the hook parses,
+  /// and each run reports the missing socket.
+  pub fn configured(value: &str) -> anyhow::Result<ContainerHost> {
+    if !value.trim().is_empty() {
+      return ContainerHost::parse(value).context(
+        "Invalid container_host in the periphery config or environment",
+      );
+    }
+    static FOUND: OnceLock<ContainerHost> = OnceLock::new();
+    Ok(
+      FOUND
+        .get_or_init(|| {
+          let candidates = candidate_sockets(
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+          );
+          match autodetect(&candidates) {
+            Some(path) => {
+              info!(
+                "[HOOK] container: container_host is unset, using the engine socket at {}",
+                path.display()
+              );
+              ContainerHost::Unix(path)
+            }
+            None => {
+              warn!(
+                "[HOOK] container: container_host is unset, and no engine socket exists at {} | set container_host, or bind the socket into the container",
+                candidates
+                  .iter()
+                  .map(|path| path.display().to_string())
+                  .collect::<Vec<_>>()
+                  .join(", ")
+              );
+              ContainerHost::Unix(PathBuf::from(DOCKER_SOCKET))
+            }
+          }
+        })
+        .clone(),
+    )
+  }
+
+  /// `DOCKER_HOST` / `CONTAINER_HOST` syntax: `unix:///path.sock` (or
+  /// a bare absolute path), `tcp://host[:2375]`, `http(s)://host:port`.
+  pub fn parse(host: &str) -> anyhow::Result<ContainerHost> {
     let host = host.trim();
     if let Some(path) = host.strip_prefix("unix://") {
       if path.is_empty() {
         return Err(anyhow!(
-          "Invalid docker host {host:?} | no socket path"
+          "Invalid container host {host:?} | no socket path"
         ));
       }
-      return Ok(DockerHost::Unix(PathBuf::from(path)));
+      return Ok(ContainerHost::Unix(PathBuf::from(path)));
     }
     if host.starts_with('/') {
-      return Ok(DockerHost::Unix(PathBuf::from(host)));
+      return Ok(ContainerHost::Unix(PathBuf::from(host)));
     }
     if let Some(rest) = host.strip_prefix("tcp://") {
       let rest = rest.trim_end_matches('/');
       if rest.is_empty() {
         return Err(anyhow!(
-          "Invalid docker host {:?} | no address",
+          "Invalid container host {:?} | no address",
           redact_url_credentials(host)
         ));
       }
@@ -126,13 +193,13 @@ impl DockerHost {
       } else {
         format!("http://{rest}:{DEFAULT_PORT}")
       };
-      return http_base(&url, host).map(DockerHost::Http);
+      return http_base(&url, host).map(ContainerHost::Http);
     }
     if host.starts_with("http://") || host.starts_with("https://") {
-      return http_base(host, host).map(DockerHost::Http);
+      return http_base(host, host).map(ContainerHost::Http);
     }
     Err(anyhow!(
-      "Invalid docker host {:?} | expected unix:///path/to/docker.sock, tcp://host:2375 or http://host:2375",
+      "Invalid container host {:?} | expected unix:///path/to/engine.sock, tcp://host:2375 or http://host:2375",
       redact_url_credentials(host)
     ))
   }
@@ -141,8 +208,8 @@ impl DockerHost {
   /// unix socket, but the url needs one.
   fn base(&self) -> &str {
     match self {
-      DockerHost::Unix(_) => "http://docker",
-      DockerHost::Http(base) => base,
+      ContainerHost::Unix(_) => "http://docker",
+      ContainerHost::Http(base) => base,
     }
   }
 }
@@ -154,13 +221,13 @@ impl DockerHost {
 fn http_base(url: &str, host: &str) -> anyhow::Result<String> {
   let mut url = reqwest::Url::parse(url).map_err(|e| {
     anyhow!(
-      "Invalid docker host {:?} | {e}",
+      "Invalid container host {:?} | {e}",
       redact_url_credentials(host)
     )
   })?;
   if !url.username().is_empty() || url.password().is_some() {
     warn!(
-      "Ignoring the credentials in docker host {:?} | the Docker API takes none, and they would be logged",
+      "Ignoring the credentials in container host {:?} | the engine's API takes none, and they would be logged",
       redact_url_credentials(host)
     );
   }
@@ -185,8 +252,8 @@ fn has_port(address: &str) -> bool {
   )
 }
 
-/// Docker's own container name rule, and what the socket proxy's
-/// path filter accepts.
+/// Docker's container name rule, Podman's too, and what the socket
+/// proxy's path filter accepts.
 fn valid_container_name(name: &str) -> bool {
   let mut chars = name.chars();
   name.len() >= 2
@@ -205,16 +272,16 @@ struct ContainerSummary {
 }
 
 #[derive(Deserialize)]
-struct DockerError {
+struct ApiError {
   message: String,
 }
 
-impl DockerAction {
+impl ContainerAction {
   pub(super) fn parse(
     target: &str,
     params: &mut HookParams<'_>,
     ctx: &ParseContext<'_>,
-  ) -> anyhow::Result<DockerAction> {
+  ) -> anyhow::Result<ContainerAction> {
     let target = match target.strip_prefix("label:") {
       Some(label) => {
         let label = label.trim();
@@ -229,7 +296,7 @@ impl DockerAction {
             "Invalid container=label:{label} | expected label:<key>=<value> or label:<key>"
           ));
         }
-        DockerTarget::Label {
+        ContainerTarget::Label {
           key: key.to_string(),
           value,
         }
@@ -240,13 +307,12 @@ impl DockerAction {
             "Invalid container={target} | a container name is letters, digits, '_', '.' and '-', or use label:<key>=<value>"
           ));
         }
-        DockerTarget::Name(target.to_string())
+        ContainerTarget::Name(target.to_string())
       }
     };
     let host = match params.one("host") {
-      Some(host) => DockerHost::parse(host)?,
-      None => DockerHost::parse(ctx.docker_host)
-        .context("Invalid docker_host in the periphery config")?,
+      Some(host) => ContainerHost::parse(host)?,
+      None => ContainerHost::configured(ctx.container_host)?,
     };
     let signal =
       params.one("signal").map(parse_signal).transpose()?;
@@ -258,7 +324,7 @@ impl DockerAction {
         Ok(duration) => Some(duration.as_secs()),
         Err(e) => {
           warn!(
-            "Invalid hook spec parameter timeout={value}, using docker's default | {e:#}"
+            "Invalid hook spec parameter timeout={value}, using the container's own stop timeout | {e:#}"
           );
           None
         }
@@ -270,14 +336,14 @@ impl DockerAction {
       .timeout(CLIENT_TIMEOUT)
       .connect_timeout(CONNECT_TIMEOUT)
       .redirect(reqwest::redirect::Policy::none());
-    if let DockerHost::Unix(path) = &host {
+    if let ContainerHost::Unix(path) = &host {
       builder = builder.unix_socket(path.clone());
     }
     let client = builder
       .build()
-      .context("Failed to build the docker client")?;
+      .context("Failed to build the container API client")?;
 
-    Ok(DockerAction {
+    Ok(ContainerAction {
       target,
       signal,
       stop_timeout,
@@ -290,9 +356,9 @@ impl DockerAction {
   pub fn describe(&self) -> String {
     match &self.signal {
       Some(signal) => {
-        format!("docker kill -s {signal} {}", self.target)
+        format!("container kill -s {signal} {}", self.target)
       }
-      None => format!("docker restart {}", self.target),
+      None => format!("container restart {}", self.target),
     }
   }
 
@@ -303,7 +369,7 @@ impl DockerAction {
     let containers = self.resolve().await?;
     if containers.is_empty() {
       warn!(
-        "[HOOK] docker: no container matches {} | nothing to {}",
+        "[HOOK] container: no container matches {} | nothing to {}",
         self.target,
         self.verb()
       );
@@ -311,7 +377,7 @@ impl DockerAction {
     }
     // One after another, a rolling restart of label-matched
     // replicas. Each request carries its own timeout, which bounds
-    // the attempt (the dispatcher sets none for docker).
+    // the attempt (the dispatcher sets none for container).
     let mut failed = None;
     for (id, name) in containers {
       if let Err(e) = self.act(&id, &name).await {
@@ -341,13 +407,13 @@ impl DockerAction {
   }
 
   fn url(&self, path: &str) -> String {
-    format!("{}{DOCKER_API_PREFIX}{path}", self.host.base())
+    format!("{}{API_PREFIX}{path}", self.host.base())
   }
 
   /// The containers to act on, as `(id or name, display name)`.
   async fn resolve(&self) -> anyhow::Result<Vec<(String, String)>> {
-    let DockerTarget::Label { key, value } = &self.target else {
-      let DockerTarget::Name(name) = &self.target else {
+    let ContainerTarget::Label { key, value } = &self.target else {
+      let ContainerTarget::Name(name) = &self.target else {
         unreachable!();
       };
       return Ok(vec![(name.clone(), name.clone())]);
@@ -370,7 +436,7 @@ impl DockerAction {
       .await
       .map_err(|e| {
         anyhow!(
-          "docker: failed to list containers | {}",
+          "container: failed to list containers | {}",
           e.without_url()
         )
       })?;
@@ -380,18 +446,18 @@ impl DockerAction {
       return match status.as_u16() {
         403 => {
           warn!(
-            "[HOOK] docker: listing containers by label denied ({status}: {message}) | a docker socket proxy needs CONTAINERS=1 for label targeting, or target the container by name"
+            "[HOOK] container: listing containers by label denied ({status}: {message}) | a socket proxy must allow it for label targeting (tecnativa/docker-socket-proxy: CONTAINERS=1), or target the container by name"
           );
           Ok(Vec::new())
         }
         400..=499 => {
           warn!(
-            "[HOOK] docker: listing containers failed ({status}: {message}), not retrying"
+            "[HOOK] container: listing containers failed ({status}: {message}), not retrying"
           );
           Ok(Vec::new())
         }
         _ => Err(anyhow!(
-          "docker: listing containers failed | {status}: {message}"
+          "container: listing containers failed | {status}: {message}"
         )),
       };
     }
@@ -400,7 +466,7 @@ impl DockerAction {
       .await
       .map_err(|e| {
       anyhow!(
-        "docker: unexpected container list | {}",
+        "container: unexpected container list | {}",
         e.without_url()
       )
     })?;
@@ -443,21 +509,21 @@ impl DockerAction {
       }
     };
     let response = request.send().await.map_err(|e| {
-      anyhow!("docker: failed to {what} | {}", e.without_url())
+      anyhow!("container: failed to {what} | {}", e.without_url())
     })?;
     let status = response.status();
     match status.as_u16() {
       204 => {
-        info!("[HOOK] docker: {what}: done");
+        info!("[HOOK] container: {what}: done");
         Ok(())
       }
       304 => {
-        info!("[HOOK] docker: {what}: already done");
+        info!("[HOOK] container: {what}: already done");
         Ok(())
       }
       409 => {
         info!(
-          "[HOOK] docker: container {name} is not running, nothing to {} | {}",
+          "[HOOK] container: container {name} is not running, nothing to {} | {}",
           self.verb(),
           error_message(response).await
         );
@@ -465,42 +531,71 @@ impl DockerAction {
       }
       404 => {
         warn!(
-          "[HOOK] docker: no such container: {name} | check the name / label of the hook"
+          "[HOOK] container: no such container: {name} | check the name / label of the hook"
         );
         Ok(())
       }
       403 => {
         warn!(
-          "[HOOK] docker: {what}: denied ({}) | a docker socket proxy needs POST=1 ALLOW_RESTARTS=1 (and CONTAINERS=1 for label targeting)",
+          "[HOOK] container: {what}: denied ({}) | a socket proxy must allow it (tecnativa/docker-socket-proxy: POST=1 ALLOW_RESTARTS=1, and CONTAINERS=1 for label targeting)",
           error_message(response).await
         );
         Ok(())
       }
       400..=499 => {
         warn!(
-          "[HOOK] docker: {what}: {status}, not retrying | {}",
+          "[HOOK] container: {what}: {status}, not retrying | {}",
           error_message(response).await
         );
         Ok(())
       }
       _ => Err(anyhow!(
-        "docker: {what}: {status} | {}",
+        "container: {what}: {status} | {}",
         error_message(response).await
       )),
     }
   }
 }
 
-/// Docker's `{"message": ...}` error body, or an excerpt of
-/// whatever came back.
+/// The engine's `{"message": ...}` error body (Docker's and Podman's
+/// alike), or an excerpt of whatever came back.
 async fn error_message(response: Response) -> String {
   let status: StatusCode = response.status();
   let body = body_start(response).await;
-  match serde_json::from_str::<DockerError>(&body) {
+  match serde_json::from_str::<ApiError>(&body) {
     Ok(error) => error.message,
     Err(_) if body.trim().is_empty() => status.to_string(),
     Err(_) => excerpt(&body),
   }
+}
+
+/// The sockets a blank `container_host` looks for, in order: Docker's
+/// ([DOCKER_SOCKET], which the `podman-docker` package links to
+/// Podman's), rootful Podman's ([PODMAN_SOCKET]), then rootless
+/// Podman's under `runtime_dir` (`$XDG_RUNTIME_DIR`, else `/run/user/`
+/// of Periphery's own uid).
+fn candidate_sockets(runtime_dir: Option<PathBuf>) -> Vec<PathBuf> {
+  let runtime_dir = runtime_dir.unwrap_or_else(|| {
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!("/run/user/{uid}"))
+  });
+  vec![
+    PathBuf::from(DOCKER_SOCKET),
+    PathBuf::from(PODMAN_SOCKET),
+    runtime_dir.join(ROOTLESS_PODMAN_SOCKET),
+  ]
+}
+
+/// The first of `candidates` which is a socket. A bind mount of a
+/// socket the host never had is a directory, passed over.
+fn autodetect(candidates: &[PathBuf]) -> Option<PathBuf> {
+  candidates
+    .iter()
+    .find(|path| {
+      std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_socket())
+    })
+    .cloned()
 }
 
 #[cfg(test)]
@@ -514,14 +609,14 @@ mod tests {
     *,
   };
 
-  fn action(target: &str, rest: &str, host: &str) -> DockerAction {
+  fn action(target: &str, rest: &str, host: &str) -> ContainerAction {
     let ctx = ParseContext {
       default_mount_root: std::path::Path::new("/run/cicada"),
-      docker_host: host,
+      container_host: host,
       mountpoints: &[],
     };
     let mut params = HookParams::new(rest);
-    DockerAction::parse(target, &mut params, &ctx).unwrap()
+    ContainerAction::parse(target, &mut params, &ctx).unwrap()
   }
 
   fn change() -> HookChange {
@@ -532,71 +627,71 @@ mod tests {
   }
 
   #[test]
-  fn hosts_parse_like_docker_host() {
+  fn hosts_parse_in_docker_host_syntax() {
     assert_eq!(
-      DockerHost::parse("unix:///var/run/docker.sock").unwrap(),
-      DockerHost::Unix(PathBuf::from("/var/run/docker.sock"))
+      ContainerHost::parse("unix:///var/run/docker.sock").unwrap(),
+      ContainerHost::Unix(PathBuf::from("/var/run/docker.sock"))
     );
     assert_eq!(
-      DockerHost::parse("/run/podman/podman.sock").unwrap(),
-      DockerHost::Unix(PathBuf::from("/run/podman/podman.sock"))
+      ContainerHost::parse("/run/podman/podman.sock").unwrap(),
+      ContainerHost::Unix(PathBuf::from("/run/podman/podman.sock"))
     );
     assert_eq!(
-      DockerHost::parse("tcp://proxy").unwrap(),
-      DockerHost::Http("http://proxy:2375".into())
+      ContainerHost::parse("tcp://proxy").unwrap(),
+      ContainerHost::Http("http://proxy:2375".into())
     );
     assert_eq!(
-      DockerHost::parse("tcp://proxy:2376/").unwrap(),
-      DockerHost::Http("http://proxy:2376".into())
+      ContainerHost::parse("tcp://proxy:2376/").unwrap(),
+      ContainerHost::Http("http://proxy:2376".into())
     );
     assert_eq!(
-      DockerHost::parse("http://127.0.0.1:2375/").unwrap(),
-      DockerHost::Http("http://127.0.0.1:2375".into())
+      ContainerHost::parse("http://127.0.0.1:2375/").unwrap(),
+      ContainerHost::Http("http://127.0.0.1:2375".into())
     );
     assert_eq!(
-      DockerHost::parse("tcp://[::1]").unwrap(),
-      DockerHost::Http("http://[::1]:2375".into())
+      ContainerHost::parse("tcp://[::1]").unwrap(),
+      ContainerHost::Http("http://[::1]:2375".into())
     );
     assert_eq!(
-      DockerHost::parse("tcp://[::1]:2376").unwrap(),
-      DockerHost::Http("http://[::1]:2376".into())
+      ContainerHost::parse("tcp://[::1]:2376").unwrap(),
+      ContainerHost::Http("http://[::1]:2376".into())
     );
     // Credentials are dropped whatever the scheme: the daemon
     // takes none, and they would be logged.
     assert_eq!(
-      DockerHost::parse("http://u:p@host:2375/?x=1").unwrap(),
-      DockerHost::Http("http://host:2375".into())
+      ContainerHost::parse("http://u:p@host:2375/?x=1").unwrap(),
+      ContainerHost::Http("http://host:2375".into())
     );
     assert_eq!(
-      DockerHost::parse("tcp://u:p@proxy:2375").unwrap(),
-      DockerHost::Http("http://proxy:2375".into())
+      ContainerHost::parse("tcp://u:p@proxy:2375").unwrap(),
+      ContainerHost::Http("http://proxy:2375".into())
     );
     assert_eq!(
-      DockerHost::parse("tcp://u:p@proxy").unwrap(),
-      DockerHost::Http("http://proxy:2375".into())
+      ContainerHost::parse("tcp://u:p@proxy").unwrap(),
+      ContainerHost::Http("http://proxy:2375".into())
     );
     assert_eq!(
-      DockerHost::parse("tcp://u:2376@proxy").unwrap(),
-      DockerHost::Http("http://proxy:2375".into())
+      ContainerHost::parse("tcp://u:2376@proxy").unwrap(),
+      ContainerHost::Http("http://proxy:2375".into())
     );
-    let err = DockerHost::parse("tcp://u:secret@").unwrap_err();
+    let err = ContainerHost::parse("tcp://u:secret@").unwrap_err();
     assert!(!format!("{err:#}").contains("secret"), "{err:#}");
-    assert!(DockerHost::parse("unix://").is_err());
-    assert!(DockerHost::parse("tcp://").is_err());
-    assert!(DockerHost::parse("proxy:2375").is_err());
-    assert!(DockerHost::parse("ssh://host").is_err());
+    assert!(ContainerHost::parse("unix://").is_err());
+    assert!(ContainerHost::parse("tcp://").is_err());
+    assert!(ContainerHost::parse("proxy:2375").is_err());
+    assert!(ContainerHost::parse("ssh://host").is_err());
 
     // The spec's host= overrides the configured one.
     let overridden =
       action("app", "host=tcp://other", "unix:///x.sock");
     assert_eq!(
       overridden.host,
-      DockerHost::Http("http://other:2375".into())
+      ContainerHost::Http("http://other:2375".into())
     );
     let configured = action("app", "", "tcp://cfg:2375");
     assert_eq!(
       configured.host,
-      DockerHost::Http("http://cfg:2375".into())
+      ContainerHost::Http("http://cfg:2375".into())
     );
   }
 
@@ -609,6 +704,49 @@ mod tests {
     assert!(!valid_container_name("-app"));
     assert!(!valid_container_name("app name"));
     assert!(!valid_container_name("app/x"));
+  }
+
+  /// A blank `container_host` takes the first of the candidate
+  /// sockets which exists and is a socket: a bind mount of a socket
+  /// the host never had is a directory, passed over. None, and the
+  /// Docker socket stands, the hook parsing either way.
+  #[test]
+  fn a_blank_host_finds_the_first_engine_socket() {
+    let root = crate::test_util::temp_root("container-autodetect");
+    let missing = root.join("missing.sock");
+    let dir = root.join("dir.sock");
+    std::fs::create_dir(&dir).unwrap();
+    let podman = root.join("podman.sock");
+    let _podman =
+      std::os::unix::net::UnixListener::bind(&podman).unwrap();
+    let later = root.join("later.sock");
+    let _later =
+      std::os::unix::net::UnixListener::bind(&later).unwrap();
+    assert_eq!(
+      autodetect(&[
+        missing.clone(),
+        dir.clone(),
+        podman.clone(),
+        later
+      ]),
+      Some(podman)
+    );
+    assert_eq!(autodetect(&[missing, dir]), None);
+    assert!(matches!(
+      ContainerHost::configured(" ").unwrap(),
+      ContainerHost::Unix(_)
+    ));
+    assert_eq!(
+      candidate_sockets(Some(PathBuf::from("/run/user/1000"))),
+      [
+        PathBuf::from("/var/run/docker.sock"),
+        PathBuf::from("/run/podman/podman.sock"),
+        PathBuf::from("/run/user/1000/podman/podman.sock"),
+      ]
+    );
+    let own = candidate_sockets(None);
+    assert!(own[2].starts_with("/run/user/"), "{own:?}");
+    let _ = std::fs::remove_dir_all(&root);
   }
 
   #[tokio::test]

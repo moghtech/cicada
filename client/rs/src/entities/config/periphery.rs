@@ -394,15 +394,16 @@ pub struct PeripheryConfig {
   /// Exactly one action, with its own parameters:
   /// - `container=<container name>` or `container=label:<key>=<value>`
   ///   (every container carrying the label; `label:<key>` for any
-  ///   value): restarts the container(s) through the Docker API at
-  ///   `docker_host`, or sends them a signal with `signal=HUP`.
+  ///   value): restarts the container(s) through the container
+  ///   engine's API (Docker's, which Podman serves too) at
+  ///   `container_host`, or sends them a signal with `signal=HUP`.
   ///   `timeout=` (whole seconds) is how long a restart waits for
   ///   the container to stop before killing it; without it the
   ///   container's own stop timeout applies (compose
   ///   `stop_grace_period`, 10s when unset). Periphery waits for a
   ///   restart up to that timeout plus 30s (5 minutes without
   ///   `timeout=`), for label matches one container after another.
-  ///   `host=` overrides `docker_host`, `all=true` lets a label
+  ///   `host=` overrides `container_host`, `all=true` lets a label
   ///   match stopped containers too (a restart starts them).
   /// - `http=<url>`: a request, `POST` unless `method=` says
   ///   otherwise. `header=Name: value` (repeatable), `bearer=` for
@@ -468,7 +469,7 @@ pub struct PeripheryConfig {
   /// does. Values may not contain `|`; in `CICADA_HOOKS` they may
   /// not contain `;` either. The startup config log and the hook
   /// log lines redact `bearer=` and `header=` values, and the
-  /// credentials and query of the `http=` url and the docker
+  /// credentials and query of the `http=` url and the container
   /// `host=` (see [sanitize_hook_spec]). A literal url's path is
   /// logged, and traced, verbatim.
   ///
@@ -489,21 +490,32 @@ pub struct PeripheryConfig {
   #[serde(default, deserialize_with = "spec_list")]
   pub hooks: Vec<String>,
 
-  /// Where the Docker API is for `container=` hooks, in `DOCKER_HOST`
-  /// syntax: `unix:///var/run/docker.sock` (bind the socket into
-  /// the periphery container; anything that can talk to it can
-  /// start a privileged container, so this is root equivalent),
+  /// Where the container engine's API is for `container=` hooks: the
+  /// Docker Engine API, which Docker serves and Podman serves as its
+  /// compatibility API (`podman.socket`). In `DOCKER_HOST` /
+  /// `CONTAINER_HOST` syntax: `unix:///var/run/docker.sock` or
+  /// `unix:///run/podman/podman.sock` (bind the socket into the
+  /// periphery container; anything that can talk to it can start a
+  /// privileged container, so this is root equivalent),
   /// `tcp://host:2375` or `http://host:2375` (a socket proxy such
   /// as tecnativa/docker-socket-proxy with `POST=1
   /// ALLOW_RESTARTS=1`, which permits exactly stop, restart and
   /// kill by name; `label:` targets also need `CONTAINERS=1`).
-  /// Individual hooks override it with `host=`. The daemon takes
+  /// Individual hooks override it with `host=`. The engine takes
   /// no credentials: any in the url are dropped with a warning,
   /// and the startup config log hides them.
   ///
-  /// Default: `unix:///var/run/docker.sock`
-  #[serde(default = "default_docker_host")]
-  pub docker_host: String,
+  /// Unset, Periphery reads `CONTAINER_HOST` then `DOCKER_HOST` from
+  /// its own environment, else uses the first socket it finds of
+  /// `/var/run/docker.sock`, `/run/podman/podman.sock` and the
+  /// rootless Podman socket under `$XDG_RUNTIME_DIR`
+  /// (`/run/user/<uid>`), else the Docker socket. Also read as
+  /// `docker_host` / `CICADA_DOCKER_HOST`, its name from when the
+  /// hooks were spelled for Docker alone.
+  ///
+  /// Default: empty, the engine socket found as above
+  #[serde(default, alias = "docker_host")]
+  pub container_host: String,
 
   /// The Kubernetes API server, for `kind=kubernetes` environment
   /// mounts and `rollout=` hooks, as a base url
@@ -691,10 +703,6 @@ fn default_hook_debounce_ms() -> u64 {
   1000
 }
 
-fn default_docker_host() -> String {
-  String::from("unix:///var/run/docker.sock")
-}
-
 fn default_kubernetes_token_path() -> PathBuf {
   PathBuf::from("/var/run/secrets/kubernetes.io/serviceaccount/token")
 }
@@ -747,7 +755,7 @@ impl Default for PeripheryConfig {
       filesystems: Default::default(),
       environments: Default::default(),
       hooks: Default::default(),
-      docker_host: default_docker_host(),
+      container_host: Default::default(),
       kubernetes_api: Default::default(),
       kubernetes_token_path: default_kubernetes_token_path(),
       kubernetes_ca_path: default_kubernetes_ca_path(),
@@ -803,7 +811,7 @@ impl PeripheryConfig {
         .iter()
         .map(|spec| sanitize_hook_spec(spec))
         .collect(),
-      docker_host: redact_url_credentials(&self.docker_host),
+      container_host: redact_url_credentials(&self.container_host),
       kubernetes_api: redact_url_credentials(&self.kubernetes_api),
       kubernetes_token_path: self.kubernetes_token_path.clone(),
       kubernetes_ca_path: self.kubernetes_ca_path.clone(),
@@ -867,7 +875,7 @@ pub(crate) fn split_filesystem_specs(raw: &str) -> Vec<String> {
 /// A hook spec with its credentials redacted, for logs: `bearer=`
 /// values (unless a `file:` path), `header=` values (the name is
 /// kept, a `file:` path too), and the credentials and query of the
-/// `http=` url (unless an `http=file:` path) and of the docker
+/// `http=` url (unless an `http=file:` path) and of the container
 /// `host=` (see [redact_url_credentials]). Everything else, the body
 /// and a url's path included, is kept as is.
 ///
@@ -1010,7 +1018,7 @@ mod tests {
         "http=https://{redacted}@host/hook?{redacted}|method=PATCH"
       )
     );
-    // The docker host= hides its credentials and query too.
+    // The container host= hides its credentials and query too.
     assert_eq!(
       sanitize_hook_spec("app|container=app|host=https://u:p@h:2376"),
       format!("app|container=app|host=https://{redacted}@h:2376/")
@@ -1032,7 +1040,7 @@ mod tests {
     }
   }
 
-  /// The urls Cicada's configs log (the Core address, the docker
+  /// The urls Cicada's configs log (the Core address, the container
   /// host, an otlp endpoint) go through mogh_logger's
   /// redact_url_credentials, which owns the rule and its tests: a
   /// credential never shows, an address without one is as written.
@@ -1084,18 +1092,16 @@ mod tests {
       ]
     );
     assert_eq!(config.hook_debounce_ms, 1000);
-    assert_eq!(config.docker_host, "unix:///var/run/docker.sock");
-    assert_eq!(
-      config.sanitized().docker_host,
-      "unix:///var/run/docker.sock"
-    );
+    // Unset by default: the engine socket is found at hook parsing.
+    assert_eq!(config.container_host, "");
+    assert_eq!(config.sanitized().container_host, "");
 
     // Keys: a file: spec is shown, anything else redacted.
     let config = super::PeripheryConfig {
       private_key: "MC4CAQAwBQYDK2VuBCIEI".to_string(),
       onboarding_key: Some("O-secret".to_string()),
       recovery_key: Some(String::new()),
-      docker_host: "tcp://user:pass@proxy:2375".to_string(),
+      container_host: "tcp://user:pass@proxy:2375".to_string(),
       logging: super::LogConfig {
         otlp_endpoint: "https://otel:hunter2@otel.example.com:4318"
           .to_string(),
@@ -1108,7 +1114,7 @@ mod tests {
     assert_eq!(sanitized.onboarding_key, Some(redacted.clone()));
     assert_eq!(sanitized.recovery_key, Some(String::new()));
     assert_eq!(
-      sanitized.docker_host,
+      sanitized.container_host,
       format!("tcp://{redacted}@proxy:2375")
     );
     // The collector's credentials are not logged either.
