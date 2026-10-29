@@ -88,7 +88,7 @@ resource "cicada_onboarding_key" "app1" {
 
 ## Policies
 
-A **policy** grants its groups [capabilities](#capabilities) over [scopes](#scopes). It names the capabilities directly, or through [roles](#roles), which are named sets of them. Policies are additive. A client's [effective access](#inspecting-access) is the union of their [implied access](#implied-access) plus all enabled policies covering their groups. [Admins](#admins) bypass policies.
+A **policy** grants its groups [capabilities](#capabilities) over [scopes](#scopes). It names the capabilities directly, or through [roles](#roles), which are named sets of them. Policies are additive. A client's effective access is the union of their [implied access](#implied-access) plus all enabled policies covering their groups. [Admins](#admins) bypass policies.
 
 ```hcl
 resource "cicada_policy" "app_servers" {
@@ -250,12 +250,15 @@ Here `tls` stands for the id of the filesystem `tls`:
 
 The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities are scoped by `managed_groups`. A user, device, onboarding key, or policy is in scope when all of its groups fall within the managed groups. The wildcard `managed_groups = ["*"]` can be used to put them all in scope, even ones with no groups.
 
-| `managed_groups`   | Target's groups                          | In scope |
-| ------------------ | ---------------------------------------- | -------- |
-| `["prod-servers"]` | `["prod-servers"]`                       | Yes      |
-| `["prod-servers"]` | `[]`                                     | No       |
-| `["prod-servers"]` | `["prod-servers", "billing"]`            | No       |
-| `["*"]`            | All targets, unless the user is an admin | Yes      |
+| `managed_groups`              | Target's groups                          | In scope |
+| ----------------------------- | ---------------------------------------- | -------- |
+| `["prod-servers"]`            | `["prod-servers"]`                       | Yes      |
+| `["prod-servers"]`            | `[]`                                     | No       |
+| `["prod-servers"]`            | `["prod-servers", "billing"]`            | No       |
+| `["prod-servers", "billing"]` | `["prod-servers", "billing"]`            | Yes      |
+| `["prod-servers", "billing"]` | `["billing"]`                            | Yes      |
+| `["prod-servers", "billing"]` | `["prod-servers", "ops"]`                | No       |
+| `["*"]`                       | All targets, unless the user is an admin | Yes      |
 
 :::note
 Admin users are never in scope, since acting on another admin is an [admin-only power](#admin-only-capabilities).
@@ -415,7 +418,7 @@ The [identity capabilities](./roles-and-capabilities.md#users) on the `manager` 
 
 ### Paths on the Core host
 
-Some fields point Cicada Core to absolute paths on its own disk. Setting or changing one requires an **admin** for both create and update alike. The reason is that whoever sets both the path and the endpoint can make Cicada read any file and send it to a server of their choice. That may include the JWT secret, which is enough to forge an admin's session and break out of the access control system. The rule keeps that power only with admins, who hold every privilege anyway. A [Terraform workspace](../ecosystem/terraform.md) managing these sensitive fields requires an admin credential and should be highly protected.
+Some fields point Cicada Core to absolute paths on its own disk. Setting or changing one requires an **admin** for both creates and updates. The reason is that whoever sets both the path and the endpoint can make Cicada read any file on the host and send it to a server of their choice. That may include the JWT secret, which is enough to forge an admin's session and break out of the access control system. The admin path rule keeps this power only with admins, who hold every capability anyway. A [Terraform workspace](../ecosystem/terraform.md) managing these sensitive fields requires an admin credential and should be highly protected.
 
 | Field                                                                    | Resource                                                             |
 | ------------------------------------------------------------------------ | -------------------------------------------------------------------- |
@@ -440,67 +443,81 @@ Non-admins holding `encryption_key:create` and `encryption_key:update` may set a
 
 ## Separating duties
 
+Say an organization runs staging and production environments for an application. Developers build in staging while operators run production, and only the production servers ever read production values in full. The environment tree and policies split those duties without a single shared credential.
+
 ```hcl
-# The tree: app/dev and app/prod inherit app's shared values.
-resource "cicada_environment" "app" {
-  name = "app"
+# Staging and prod inherit the shared config in the shop environment.
+resource "cicada_environment" "shop" {
+  name = "shop"
 }
-resource "cicada_environment" "dev" {
-  name   = "dev"
-  parent = cicada_environment.app.id
+resource "cicada_environment" "shop_staging" {
+  name   = "staging"
+  parent = cicada_environment.shop.id
 }
-resource "cicada_environment" "prod" {
+resource "cicada_environment" "shop_prod" {
   name   = "prod"
-  parent = cicada_environment.app.id
+  parent = cicada_environment.shop.id
 }
 
-resource "cicada_policy" "dev_team" {
-  name         = "dev-team"
-  groups       = ["developers"]
+# Developers write staging. They hold nothing on prod.
+resource "cicada_policy" "shop_developers" {
+  name         = "shop-developers"
+  groups       = ["shop-developers"]
   roles        = ["writer"]
-  filesystems  = [cicada_filesystem.app.id]
-  environments = [cicada_environment.dev.id]
+  environments = [cicada_environment.shop_staging.id]
 }
 
-resource "cicada_policy" "prod_servers" {
-  name         = "prod-servers"
-  groups       = ["prod-servers"] # the group on the production onboarding key
-  roles        = ["reader"]       # deliver, never modify
-  filesystems  = [cicada_filesystem.app.id]
-  environments = [cicada_environment.prod.id]
+# Production servers read prod.
+resource "cicada_policy" "shop_prod_servers" {
+  name         = "shop-prod-servers"
+  groups       = ["shop-prod-servers"]
+  roles        = ["reader"]
+  environments = [cicada_environment.shop_prod.id]
+}
+resource "cicada_onboarding_key" "shop_prod_servers" {
+  name   = "shop-prod-servers"
+  groups = ["shop-prod-servers"]
 }
 
-resource "cicada_policy" "prod_operators" {
-  name         = "prod-operators"
-  groups       = ["operators"]
-  roles        = ["editor"] # file:update reaches nothing without filesystems
-  environments = [cicada_environment.prod.id]
+# Operators rotate prod secrets and manage the device fleet.
+resource "cicada_policy" "shop_operators" {
+  name           = "shop-operators"
+  groups         = ["shop-operators"]
+  roles          = ["reader", "device-manager"]
+  capabilities   = ["secret:update"] # only rotate, never add or remove
+  environments   = [cicada_environment.shop_prod.id]
+  managed_groups = ["shop-prod-servers"]
 }
 
-resource "cicada_policy" "prod_fleet" {
-  name           = "prod-fleet"
-  groups         = ["operators"]
-  roles          = ["device-manager", "reader"] # reader: all that prod-servers grants
-  filesystems    = [cicada_filesystem.app.id]
-  environments   = [cicada_environment.prod.id]
-  managed_groups = ["prod-servers"]
+# The release pipeline can create and set prod secrets without reading any.
+resource "cicada_policy" "shop_release" {
+  name         = "shop-release"
+  groups       = ["shop-release"]
+  capabilities = ["secret:create", "secret:update"]
+  environments = [cicada_environment.shop_prod.id]
 }
 
-resource "cicada_policy" "prod_release" {
-  name         = "prod-release"
-  groups       = ["release-ci"]
-  capabilities = ["secret:create", "secret:update"] # write only
-  environments = [cicada_environment.prod.id]
+# Auditors see every name, grant, and audit record, but no secret values.
+resource "cicada_policy" "auditors" {
+  name            = "auditors"
+  groups          = ["auditors"]
+  roles           = ["auditor"]
+  environments    = ["*"]
+  filesystems     = ["*"]
+  encryption_keys = ["*"]
+  providers       = ["*"]
+  managed_groups  = ["*"]
 }
 ```
 
-Developers edit templates and manage dev secrets, reading what `app/dev` inherits from `app` along the way. They cannot touch `app/prod` values. Production devices, onboarded with a key carrying the `prod-servers` group, deliver fully resolved config but cannot modify anything. Operators rotate existing prod secrets. They also run the production fleet, managing only the devices and onboarding keys within `prod-servers`. Handing out that group passes the [subset rule](#delegation), since they read everything it grants. They read the templates but cannot edit them. The release pipeline adds and updates prod secrets but never reads a value.
-
-With no group named `app/prod`, nobody outside `prod-servers`, `operators`, and admins can read a prod secret. With none named `app`, nobody is granted `app` itself, so its shared values are only ever read through the stages. A group of either name would read that environment through [implied access](#implied-access), and one named `app` the `app` filesystem too. Keep those names out of the groups, or set `disable_implied_group_access`.
+- Operators may hand out `shop-prod-servers` because they hold everything the group grants, by the [subset rule](#delegation). A developer could not, as prod is outside their scope.
+- The release pipeline's grant is _write only_. It can set values but can never read any back.
+- Auditors read the audit log narrowed by the policy scope. With these wildcard scopes, everything is included.
+- A second application repeats the same pattern with its own tree and groups: `blog`, `blog/prod`, `blog-developers`, `blog-prod-servers`. The two share nothing but the auditors.
 
 ### Team leads
 
-A team lead can manage their own team's access. Give the lead a policy naming the team in `managed_groups`, with the policy capabilities. The lead then adds members to the team and writes the team's policies. A [subtree entry](#environment-subtree-entries) hands the team the environments the lead creates.
+A team lead can manage their own team's access. Give the lead a policy naming the team in `managed_groups`, with the policy capabilities. The lead then adds members to the team and writes the team's policies. A [subtree entry](#environment-subtree-entries) grants the team any environments the lead creates.
 
 ```hcl
 resource "cicada_policy" "payments_lead" {
@@ -515,16 +532,16 @@ resource "cicada_policy" "payments_lead" {
     "policy:update",
     "policy:delete",
   ]
-  # payments and every environment below it, current and future
+  # scopes payments and every environment below it, current and future
   environments = [
     cicada_environment.payments.id,
     "${cicada_environment.payments.id}/*",
   ]
-  filesystems    = [cicada_filesystem.payments.id]
   managed_groups = ["payments"] # the users and policies the lead manages
 }
 
-# Written by the lead, for the team.
+# The team lead can create and manage this policy
+# for their team members (users with the "payments" group).
 resource "cicada_policy" "payments_team" {
   name   = "payments-team"
   groups = ["payments"]
@@ -583,97 +600,3 @@ filesystems = ["tls|remote=certs|local=certs"] # the certs folder alone, at /run
 - A file the writers add below `certs` reaches the devices at once. A file added to `creds` never does.
 - The writers rename, move, and copy within `tls`. Each requires `file:read` on what it changes and `file:create` where it lands. The `writer` role holds both on the whole filesystem.
 - The folder need not exist when the policy is applied. A `cicada_filesystem_folder` syncing `certs/` later is covered as soon as it lands.
-
-## Inspecting access
-
-Two reads show what a user or device may do, and why. The user or device is the principal. Core resolves its grants for these reads as it does for the principal's own requests. What they show is what Core enforces.
-
-| Read                 | Answers                                                                              |
-| -------------------- | ------------------------------------------------------------------------------------ |
-| `GetEffectiveAccess` | Every capability the principal holds, where it holds it, and the grants behind it    |
-| `ExplainAccess`      | Whether the principal holds one capability on one target, and the grants deciding it |
-
-- A user's or device's page shows its effective access. An explain tool there checks one capability on one target with `ExplainAccess`.
-- A policy's page lists its members. These are the users and devices in the groups the policy names. A policy with `groups = ["*"]` lists every user and every device.
-- `GetMyAccess` answers for the caller itself, without the grants behind each capability. It needs no capability.
-- The [API docs](../ecosystem/api.md#inspecting-access) cover the requests and their refusals.
-
-### Who may inspect access
-
-Both reads need `policy:read` and the read of the principal. Each must reach the principal, within the caller's [managed groups](#identity-scope).
-
-- A user requires `user:read` reaching it. The caller's own user needs neither capability.
-- A device requires `device:read` reaching it.
-- An admin user is an admin's to inspect, as a principal or as a target. Anyone else gets a `403`.
-- `ExplainAccess` also needs the target in sight. An environment, filesystem, encryption key, or provider requires its `:list` capability. A user, device, or onboarding key requires its `:read` capability. A policy requires `policy:read` reaching it.
-- The built-in `auditor` role holds all of these. Its policy needs `managed_groups` covering the principals, and the other scopes covering the targets.
-
-### Effective access
-
-`GetEffectiveAccess` lists every capability the principal holds, in catalog order. Each capability carries where it is held and its sources. A source is one grant of the capability.
-
-| Source `kind` | The grant                                                                                                                          |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `Policy`      | A capability the policy names in its own `capabilities`. `policy` and `policy_name` name the policy                                |
-| `Role`        | A role the policy grants. `role` is a built-in role's name or a custom role's id, as the policy writes it. `role_name` is its name |
-| `Implied`     | [Implied access](#implied-access) through the name of one of the principal's groups                                                |
-
-- `all` is `true` for a capability held on everything of its kind. Otherwise `ids` lists where it is held, and `names` gives their names in the same order. An environment's name is its path. An identity capability lists its managed groups in both.
-- `subtrees` lists the environments of the [subtree entries](#environment-subtree-entries) granting the capability, and `subtree_names` their paths. `ids` lists every environment those entries cover now.
-- `paths` lists the [path entries](#filesystem-path-entries) granting the capability, as the policies write them. `path_names` names each by the filesystem's name followed by the path, as in `tls/certs/*`. `ids` lists no filesystem through them.
-- `all_kinds` names a container kind a checkpoint capability is held on whole, `Environment` or `Filesystem`, while `all` is `false`. Its `ids` then list the containers of the other kind.
-- A global capability reads `all: true` when held.
-- An admin reads `admin: true`. It holds every capability on everything, and no capability is listed.
-- A disabled principal is listed with what its grants give once it is enabled. Its `enabled` is `false`, and Core refuses its requests meanwhile.
-- `groups` holds the principal's groups. `implied_access` says whether implied access applies to the principal's kind, by the Core config.
-
-### Explaining a capability
-
-`ExplainAccess` decides one capability on one target, as Core decides it for the principal's requests. A file capability is explained on a filesystem, held whole, or on a file or folder by id, decided by its path. A path entry's holder is allowed on the nodes the entry covers. On the filesystem it gets `allowed: false`, with the entry under `elsewhere`. It answers `allowed`, with the grants giving the capability there (`matched`) and those giving it elsewhere (`elsewhere`). A refusal carries its `denial`.
-
-Dana is a user in the `developers` group of [Separating duties](#separating-duties). She asks why `app/prod` stays out of reach.
-
-```json title="ExplainAccess"
-{
-  "principal": { "type": "User", "id": "dana" },
-  "capability": "secret:read",
-  "target": { "type": "Environment", "id": "app/prod" }
-}
-```
-
-```json title="The answer"
-{
-  "allowed": false,
-  "denial": "NotGranted",
-  "admin": false,
-  "enabled": true,
-  "matched": [],
-  "elsewhere": [
-    {
-      "kind": "Role",
-      "policy": "policy_...",
-      "policy_name": "dev-team",
-      "role": "writer",
-      "role_name": "writer",
-      "all": false,
-      "ids": ["env_..."],
-      "names": ["app/dev"]
-    }
-  ],
-  "outside_groups": []
-}
-```
-
-| `denial`           | Why                                                                                                               |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| `DeviceCapability` | The principal is a device. A device holds the `secret:` and `file:` capabilities alone, with their lists          |
-| `AdminTarget`      | The target is an admin user. The identity capabilities never reach one                                            |
-| `NotGranted`       | No grant gives the capability on the target                                                                       |
-| `Disabled`         | The grants give it, but the principal is disabled. Core refuses a disabled principal before any capability counts |
-
-- The target is a resource of the capability's [scope](#scopes) kind. A checkpoint capability accepts an environment or a filesystem. A global capability accepts no target.
-- A grant through a [subtree entry](#environment-subtree-entries) names the entry. Its source lists the entry's environment in `subtrees`, and that environment's path in `subtree_names`.
-- A grant through a [path entry](#filesystem-path-entries) names the entry in `paths` and `path_names`. A filesystem target asks for the filesystem whole, so a path entry inside it shows under `elsewhere`. Explain the capability on the file or folder instead, with a `Node` target: the entry covering it shows under `matched`.
-- An identity capability accepts the user, device, or onboarding key it would act on. `matched` holds the grants covering any of the target's groups. `outside_groups` names the target's groups that no grant's managed groups cover. The capability reaches the target only when none is outside. See [Identity scope](#identity-scope).
-- A policy capability accepts the policy it would act on, as `{ "type": "Policy", "id": "<id or name>" }`. Its groups count like a principal's. `outside_groups` names the policy's groups that no grant's managed groups cover. See [Identity scope](#identity-scope).
-- An admin principal reads `admin: true`. It holds every capability on every target.

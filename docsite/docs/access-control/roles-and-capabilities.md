@@ -202,12 +202,12 @@ The user capabilities reach the [users](./index.md#users) without admin in the c
 
 The policy capabilities reach the [policies](./index.md#policies) of the caller's `managed_groups`, see [Identity scope](./index.md#identity-scope). A lead reads and writes the policies of its own groups alone.
 
-| Capability      | Scope            | Description                                                                                                                                                                  |
-| --------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `policy:read`   | `managed_groups` | List and read the policies of the managed groups and the groups they name, and [inspect the access](./index.md#inspecting-access) of the users and devices the caller reads. |
-| `policy:create` | `managed_groups` | Create policies for the managed groups, granting no more than the caller holds. See [Identity scope](./index.md#identity-scope).                                             |
-| `policy:update` | `managed_groups` | Update the policies of the managed groups, granting no more than the caller holds.                                                                                           |
-| `policy:delete` | `managed_groups` | Delete the policies of the managed groups.                                                                                                                                   |
+| Capability      | Scope            | Description                                                                                                                                 |
+| --------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `policy:read`   | `managed_groups` | List and read the policies of the managed groups and the groups they name, and inspect the access grants of the in-scope users and devices. |
+| `policy:create` | `managed_groups` | Create policies for the managed groups, granting no more than the caller holds. See [Identity scope](./index.md#identity-scope).            |
+| `policy:update` | `managed_groups` | Update the policies of the managed groups, granting no more than the caller holds.                                                          |
+| `policy:delete` | `managed_groups` | Delete the policies of the managed groups.                                                                                                  |
 
 ### Roles {#role-capabilities}
 
