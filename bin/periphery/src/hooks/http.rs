@@ -29,6 +29,9 @@ const EXCERPT_LEN: usize = 1024;
 /// read: far more than any of them, a bound on what a file someone
 /// else writes can make periphery read.
 const VALUE_FILE_LIMIT: usize = 64 * 1024;
+/// The most of a `body=file:` read: a config posted to a reload
+/// endpoint can outgrow a token many times, a bound all the same.
+const BODY_FILE_LIMIT: usize = 4 * 1024 * 1024;
 /// The most of a response body a hook reads: enough for the log
 /// excerpt, or Docker's JSON error message. A url answering with
 /// something large is never read into memory whole.
@@ -43,8 +46,10 @@ pub struct HttpAction {
   pub headers: Vec<(HeaderName, ValueSource)>,
   /// `bearer=`: an `Authorization: Bearer` header.
   pub bearer: Option<ValueSource>,
-  /// `body=`, with placeholders (see [render_body]).
-  pub body: Option<String>,
+  /// `body=`, with placeholders (see [render_body]): given inline,
+  /// or read from a file when the hook fires (`file:<path>`), as
+  /// written, placeholders included.
+  pub body: Option<ValueSource>,
   /// `content_type=`
   pub content_type: Option<HeaderValue>,
   /// `timeout=` for the whole request.
@@ -80,10 +85,14 @@ impl std::fmt::Debug for HttpAction {
       .field("bearer", &self.bearer.as_ref().map(value))
       .field(
         "body",
-        &self
-          .body
-          .as_ref()
-          .map(|body| format!("{} bytes", body.len())),
+        &self.body.as_ref().map(|body| match body {
+          ValueSource::Literal(body) => {
+            format!("{} bytes", body.len())
+          }
+          ValueSource::File(path) => {
+            format!("file:{}", path.display())
+          }
+        }),
       )
       .field("content_type", &self.content_type)
       .field("timeout", &self.timeout)
@@ -91,9 +100,11 @@ impl std::fmt::Debug for HttpAction {
   }
 }
 
-/// A header (or bearer) value: given inline, or read from a file
-/// when the hook fires (`file:<path>`), so a rotated token, such as
-/// a Kubernetes projected service account token, is always current.
+/// A header (or bearer) value, or the body: given inline, or read
+/// from a file when the hook fires (`file:<path>`), so a rotated
+/// token, such as a Kubernetes projected service account token, is
+/// always current, and a body is the file's current contents (a
+/// config posted to a reload endpoint).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueSource {
   Literal(String),
@@ -108,32 +119,61 @@ impl ValueSource {
     }
   }
 
+  /// A header or bearer value: a file's contents trimmed.
   pub async fn resolve(&self) -> anyhow::Result<String> {
     match self {
       ValueSource::Literal(value) => Ok(value.clone()),
-      ValueSource::File(path) => read_trimmed(path).await,
+      ValueSource::File(path) => {
+        read_file_value(path, VALUE_FILE_LIMIT)
+          .await
+          .map(|contents| contents.trim().to_string())
+      }
+    }
+  }
+
+  /// A body: a file's contents as written, up to
+  /// [BODY_FILE_LIMIT].
+  pub async fn resolve_body(&self) -> anyhow::Result<String> {
+    match self {
+      ValueSource::Literal(value) => Ok(value.clone()),
+      ValueSource::File(path) => {
+        read_file_value(path, BODY_FILE_LIMIT).await
+      }
+    }
+  }
+
+  fn file(&self) -> Option<&Path> {
+    match self {
+      ValueSource::Literal(_) => None,
+      ValueSource::File(path) => Some(path),
     }
   }
 }
 
-/// A `file:` value's contents, trimmed (see [read_value_file]).
-async fn read_trimmed(path: &Path) -> anyhow::Result<String> {
+/// A `file:` value's contents, off the blocking pool (see
+/// [read_value_file]).
+async fn read_file_value(
+  path: &Path,
+  limit: usize,
+) -> anyhow::Result<String> {
   let owned = path.to_path_buf();
-  tokio::task::spawn_blocking(move || read_value_file(&owned))
+  tokio::task::spawn_blocking(move || read_value_file(&owned, limit))
     .await
     .context("The read of a file: value was cancelled")?
-    .map(|contents| contents.trim().to_string())
     .with_context(|| format!("Failed to read {path:?}"))
 }
 
 /// The contents of a `file:` value (the url of `http=file:`, a
-/// `bearer=` or header value). The path is the operator's (a
-/// symlink on it is followed: a Kubernetes token is one), but the
-/// file may be written by someone else, a url file inside a mount
-/// by the mount's writers: only a regular file is read, at most
-/// [VALUE_FILE_LIMIT] bytes, and the open never waits (on a FIFO,
-/// it used to block a blocking-pool thread for good).
-fn read_value_file(path: &Path) -> anyhow::Result<String> {
+/// `bearer=` or header value, a body). The path is the operator's
+/// (a symlink on it is followed: a Kubernetes token is one), but
+/// the file may be written by someone else, a url file inside a
+/// mount by the mount's writers: only a regular file is read, at
+/// most `limit` bytes, and the open never waits (on a FIFO, it used
+/// to block a blocking-pool thread for good).
+fn read_value_file(
+  path: &Path,
+  limit: usize,
+) -> anyhow::Result<String> {
   use std::{io::Read as _, os::unix::fs::OpenOptionsExt as _};
   let file = std::fs::OpenOptions::new()
     .read(true)
@@ -143,11 +183,9 @@ fn read_value_file(path: &Path) -> anyhow::Result<String> {
     return Err(anyhow!("not a regular file"));
   }
   let mut contents = Vec::new();
-  file
-    .take(VALUE_FILE_LIMIT as u64 + 1)
-    .read_to_end(&mut contents)?;
-  if contents.len() > VALUE_FILE_LIMIT {
-    return Err(anyhow!("larger than {VALUE_FILE_LIMIT} bytes"));
+  file.take(limit as u64 + 1).read_to_end(&mut contents)?;
+  if contents.len() > limit {
+    return Err(anyhow!("larger than {limit} bytes"));
   }
   Ok(String::from_utf8(contents)?)
 }
@@ -199,8 +237,9 @@ impl UrlSource {
     match self {
       UrlSource::Literal(url) => Ok(url.clone()),
       UrlSource::File(path) => {
-        let contents = read_trimmed(path).await?;
-        check_file_url(path, &contents, authorization, unix)
+        let contents =
+          read_file_value(path, VALUE_FILE_LIMIT).await?;
+        check_file_url(path, contents.trim(), authorization, unix)
       }
     }
   }
@@ -369,7 +408,7 @@ impl HttpAction {
         // mounts, synced after the hooks are parsed: the hook is
         // kept, and its runs fail (retried like any failure) until
         // the file holds a url.
-        match read_value_file(&path) {
+        match read_value_file(&path, VALUE_FILE_LIMIT) {
           Ok(contents) if !contents.trim().is_empty() => {
             check_file_url(
               &path,
@@ -405,7 +444,36 @@ impl HttpAction {
         "Both content_type= and a Content-Type header are set | use one of them"
       ));
     }
-    let body = params.one("body").map(str::to_string);
+    let body = params.one("body").map(ValueSource::parse);
+    if let Some(path) = body.as_ref().and_then(ValueSource::file) {
+      if path.as_os_str().is_empty() {
+        return Err(anyhow!(
+          "Empty path in body=file: | give it the path of a file holding the body"
+        ));
+      }
+      // Read now too, so a bad file shows at startup. A file not
+      // there yet may be one of this periphery's own mounts, synced
+      // after the hooks are parsed: the hook is kept, and its runs
+      // fail (retried like any failure) until the file is there.
+      if let Err(e) = read_value_file(path, BODY_FILE_LIMIT) {
+        warn!(
+          "[HOOK] Cannot read the body file body=file:{} | the hook fails until it can be read | {e}",
+          path.display()
+        );
+      }
+      if in_a_mount(path, ctx) {
+        warn!(
+          "[HOOK] The body file body=file:{} is inside a mount, so whoever may write that Cicada filesystem chooses what the hook posts to {} | fine when they are trusted with it, as with a config they write for the application anyway",
+          path.display(),
+          match &url {
+            UrlSource::Literal(url) =>
+              redact_url_credentials(url.as_str()),
+            UrlSource::File(path) =>
+              format!("file:{}", path.display()),
+          }
+        );
+      }
+    }
     let timeout = params.duration("timeout", DEFAULT_TIMEOUT);
     let insecure = params.bool("insecure", false);
     let ca = params.one("ca").map(|ca| PathBuf::from(ca.trim()));
@@ -494,7 +562,8 @@ impl HttpAction {
       request = request.header(CONTENT_TYPE, content_type.clone());
     }
     if let Some(body) = &self.body {
-      request = request.body(render_body(body, change));
+      request = request
+        .body(render_body(&body.resolve_body().await?, change));
     }
     let what = self.describe();
     // reqwest's error names the url, query included: dropped.
@@ -835,7 +904,8 @@ mod tests {
     let (tx, rx) = std::sync::mpsc::channel();
     let reading = fifo.clone();
     std::thread::spawn(move || {
-      tx.send(read_value_file(&reading).is_err()).unwrap()
+      tx.send(read_value_file(&reading, VALUE_FILE_LIMIT).is_err())
+        .unwrap()
     });
     assert!(
       rx.recv_timeout(Duration::from_secs(10))
@@ -847,14 +917,16 @@ mod tests {
       .unwrap()
       .set_len(1 << 40)
       .unwrap();
-    let err = read_value_file(&huge).unwrap_err();
+    let err = read_value_file(&huge, VALUE_FILE_LIMIT).unwrap_err();
+    assert!(err.to_string().contains("larger than"), "{err}");
+    let err = read_value_file(&huge, BODY_FILE_LIMIT).unwrap_err();
     assert!(err.to_string().contains("larger than"), "{err}");
 
     let token = dir.join("token");
     std::fs::write(&token, "t0ken\n").unwrap();
     std::os::unix::fs::symlink(&token, dir.join("link")).unwrap();
     assert_eq!(
-      read_value_file(&dir.join("link")).unwrap(),
+      read_value_file(&dir.join("link"), VALUE_FILE_LIMIT).unwrap(),
       "t0ken\n"
     );
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1038,13 +1110,68 @@ mod tests {
         "https://user:hunter2@example.com/reload?token=t0p",
         "header=X-Api-Key: k3y|header=X-From-File: file:/run/key|body=b0dy",
       ),
-      action("https://example.com/reload", "bearer=s3cret"),
+      action(
+        "https://example.com/reload",
+        "bearer=s3cret|body=file:/etc/app/config"
+      ),
     );
     for secret in ["hunter2", "t0p", "s3cret", "k3y", "b0dy"] {
       assert!(!debug.contains(secret), "{secret} in {debug}");
     }
     assert!(debug.contains("x-api-key"), "{debug}");
     assert!(debug.contains("file:/run/key"), "{debug}");
+    assert!(debug.contains("file:/etc/app/config"), "{debug}");
+  }
+
+  /// `body=file:` posts the file as it is when the hook fires,
+  /// placeholders rendered, whitespace kept (a config's); a file
+  /// gone at fire time is a (retryable) failure, and an empty path
+  /// a startup error.
+  #[tokio::test]
+  async fn body_file_is_posted_as_written() {
+    let dir = crate::test_util::temp_root("hook-body-file");
+    let config = dir.join("Caddyfile");
+    std::fs::write(
+      &config,
+      "import /etc/caddy/sites/*\n# {{mounts}}\n",
+    )
+    .unwrap();
+    let (base, mut requests) =
+      serve(vec![(200, ""), (200, "")]).await;
+    let action = action(
+      &format!("{base}/load"),
+      &format!(
+        "content_type=text/caddyfile|header=Cache-Control: must-revalidate|body=file:{}",
+        config.display()
+      ),
+    );
+    action.run(&change()).await.unwrap();
+    let request = requests.recv().await.unwrap();
+    assert_eq!(
+      request.header("content-type"),
+      Some("text/caddyfile")
+    );
+    assert_eq!(
+      request.body,
+      "import /etc/caddy/sites/*\n# app+prod\n"
+    );
+    // The file is read each run.
+    std::fs::write(&config, "respond ok\n").unwrap();
+    action.run(&change()).await.unwrap();
+    assert_eq!(requests.recv().await.unwrap().body, "respond ok\n");
+    std::fs::remove_file(&config).unwrap();
+    assert!(action.run(&change()).await.is_err());
+    let mut params = HookParams::new("body=file:");
+    let ctx = ParseContext {
+      default_mount_root: Path::new("/run/cicada"),
+      docker_host: "unix:///var/run/docker.sock",
+      mountpoints: &[],
+    };
+    let err =
+      HttpAction::parse(&format!("{base}/load"), &mut params, &ctx)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("Empty path"), "{err:#}");
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]

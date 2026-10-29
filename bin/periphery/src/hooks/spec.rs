@@ -763,7 +763,12 @@ mod tests {
       action.bearer,
       Some(ValueSource::File(PathBuf::from("/run/token")))
     );
-    assert_eq!(action.body.as_deref(), Some("{\"at\":\"{{now}}\"}"));
+    assert_eq!(
+      action.body,
+      Some(ValueSource::Literal(String::from(
+        "{\"at\":\"{{now}}\"}"
+      )))
+    );
     assert_eq!(action.timeout, Duration::from_secs(3));
     assert!(action.insecure);
     assert_eq!(

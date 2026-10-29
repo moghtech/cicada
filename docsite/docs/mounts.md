@@ -397,7 +397,7 @@ hooks = [
 | `method=`       | `POST`  | The request method.                                                                                                                           |
 | `header=`       | none    | `header=Name: value`. Can specify multiple times. Accepts `file:<path>` for `value`.                                                          |
 | `bearer=`       | none    | An `Authorization: Bearer` header. Accepts `file:<path>`.                                                                                     |
-| `body=`         | none    | The request body, with placeholders for what changed. See [The request body](#the-request-body).                                              |
+| `body=`         | none    | The request body, with placeholders for what changed. Accepts `file:<path>`. See [The request body](#the-request-body).                       |
 | `content_type=` | none    | The `Content-Type` header.                                                                                                                    |
 | `timeout=`      | `10s`   | A timeout for the request. Accepts a duration: `500ms`, `10s`, `1m`.                                                                          |
 | `insecure=`     | `false` | Skip TLS verification.                                                                                                                        |
@@ -406,7 +406,7 @@ hooks = [
 
 #### The request body
 
-`body=` is sent with these placeholder variables replaced with references to what changed to trigger the sync. The request receiver, such as a notification webhook, can use these values to know what change lead to the hook being triggered. `exec=` commands also get the same placeholder variables through environment variables (`CICADA_HOOK_*`).
+`body=` is sent with these placeholder variables replaced with references to what changed to trigger the sync. The request receiver, such as a notification webhook, can use these values to know what change lead to the hook being triggered. `exec=` commands also get the same placeholder variables through environment variables (`CICADA_HOOK_*`). Using `body=file:<path>` uses the file's contents as the body.
 
 | Placeholder        | Value                                                                                                                                                                                              | Example                                     |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
@@ -442,7 +442,7 @@ Most admin APIs are reached over TCP with a plain `http=` url. `unix=` is for th
 
 #### Webhook urls holding a token
 
-A url or other credential passed inline within a hook spec is logged verbatim. Such a url belongs in a file, given as `file:<path>`. The parameters `header=`, `bearer=`, and `http=` itself all support `file:<path>` syntax.
+A url or other credential passed inline within a hook spec is logged verbatim. Such a url belongs in a file, given as `file:<path>`. The parameters `header=`, `bearer=`, `body=`, and `http=` itself all support `file:<path>` syntax.
 
 You can keep the url or other value in a Cicada environment and mount it as a [secret directory](#secret-directory-mounts):
 

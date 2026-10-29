@@ -533,9 +533,10 @@ resource "cicada_policy" "auditors" {
 
 ### Team leads
 
-A team lead can manage their own team's access. Give the lead a policy naming the team's groups in `managed_groups` along with the [`policy:` capabilities](./roles-and-capabilities.md#policies). A [prefix entry](#group-prefix-entries) hands the lead every group below `payments/`, and a [subtree entry](#environment-subtree-entries) every environment below `payments`. The lead then creates environments, groups, and policies for the team, and adds members, without an admin. The result is a scalable access control model capable of supporting arbitrarily many teams and users through delegation.
+A team lead can manage their own team's access. Give the lead a policy naming the team's groups in `managed_groups` along with the [`policy:` capabilities](./roles-and-capabilities.md#policies). A [group prefix entry](#group-prefix-entries) hands the lead every group below `payments/` to manage, and likewise an [environment subtree entry](#environment-subtree-entries) grants every environment below `payments/`. The lead then creates environments, groups, and policies for the team, and adds members, all without requiring an admin to step in. The result is a scalable access control model capable of supporting arbitrarily many teams and users through delegation.
 
 ```hcl
+# This policy is created by a `manager` or admin and granted to the team lead
 resource "cicada_policy" "payments_lead" {
   name   = "payments-lead"
   groups = ["payments-leads"]
@@ -558,7 +559,7 @@ resource "cicada_policy" "payments_lead" {
   managed_groups = ["payments", "payments/*"]
 }
 
-# The lead's own policies: the whole team reads, the editors write.
+# The below policies are created / managed by the team lead themselves
 resource "cicada_policy" "payments_readers" {
   name   = "payments-readers"
   groups = ["payments"]
@@ -579,16 +580,14 @@ resource "cicada_policy" "payments_editors" {
 }
 ```
 
-- The lead writes policies whose `groups` all fall within `payments` and `payments/*`. A new tier is a new group below `payments/`, such as `payments/editors`. No admin edit is needed. See [Identity scope](#identity-scope).
-- Each policy grants a subset of the lead's own access, by the [subset rule](#delegation). `editor` on `payments` and `payments/*` passes, since the lead holds `writer` there.
-- `environment:create` and `environment:attach` let the lead create environments below `payments`, such as `payments/staging`. The team's subtree entry covers each new one at once.
-- `user:assign` lets the lead add `payments` or `payments/editors` to any user and remove them again, members of other teams included, and list the members of each. Creating users, resetting passwords, and disabling accounts stay with the admins.
-- The lead's own group `payments-leads` sits outside `payments/`, so the lead's policy is out of the lead's reach. So are other teams' policies. The lead cannot edit, disable, or delete them.
-- `policy:read` is scoped like the writes. The lead lists and reads the team's policies alone.
+- Each policy grants a subset of the lead's own access, by the [subset rule](#delegation). Granting `editor` on `payments` and `payments/*` works because the lead holds `writer`, which is a superset of `editor`.
+- `environment:create` and `environment:attach` let the team lead create new environments below `payments`, such as `payments/staging`, and team members gain access through the existing policy.
+- `user:assign` lets the lead add `payments`, `payments/editors`, or any other `payments/*` group to any user. Users can freely be added to multiple team's groups for simple cross-team permissioning, where each of the team leads controls the user's access only on their own team's resources.
+- The team lead's own group `payments-leads` sits outside `payments/`, since this policy is not managed by the team lead but rather by a higher level [`manager`](#the-manager-role) or [admin](#admins).
 
 ### Single writer, many readers
 
-One team writes a filesystem, and many devices read one folder of it. A [path entry](#filesystem-path-entries) grants the folder alone. The devices mount the folder directly.
+One client may write a filesystem while many devices read it. This example has a single writer loading TLS certificates via DNS-01 challenge, which storing both certificates and DNS account credentials in the filesystem. The credentials are only for the writers, so a [path entry](#filesystem-path-entries) is used to grant readers only the certificates under `certs/*`. Proxy devices mount this folder on tmpfs and use [change hooks](../mounts.md#change-hooks) to reload the reverse proxy when certificates change.
 
 ```hcl
 resource "cicada_filesystem" "tls" {
@@ -617,8 +616,9 @@ resource "cicada_onboarding_key" "tls_readers" {
 }
 ```
 
-```toml title="periphery.config.toml"
-filesystems = ["tls|remote=certs|local=certs"] # the certs folder alone, at /run/cicada/tls/certs
+```sh title="Periphery Environment"
+CICADA_FILESYSTEMS="tls|remote=certs|local=certs" # mount the certs at /run/cicada/tls/certs
+CICADA_HOOKS="tls|http=" # trigger graceful caddy reload
 ```
 
 - A device in `tls-readers` sees `certs` and its files. It sees nothing of `creds`, and nothing else at the root.
