@@ -108,9 +108,6 @@ ulid = "3.0.0"
 [patch.crates-io]
 cicada_client = { path = "client/rs" }
 cicada_loader = { path = "lib/loader" }
-mogh_auth_client = { path = "../lib/auth/client/rs" }
-mogh_auth_server = { path = "../lib/auth/server" }
-mogh_supporter = { path = "../lib/supporter/rs" }
 
 [profile.release]
 strip = "debuginfo"
