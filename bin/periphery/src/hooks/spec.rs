@@ -25,8 +25,9 @@ use cicada_client::entities::config::{
 };
 
 use super::{
-  HookChange, MountRef, container::ContainerAction, exec::ExecAction,
-  http::HttpAction, rollout::RolloutAction, signal::KillAction,
+  HookChange, MountRef, RunOutput, container::ContainerAction,
+  exec::ExecAction, http::HttpAction, rollout::RolloutAction,
+  signal::KillAction,
 };
 use crate::options::{
   parse_bool_value, parse_duration, parse_kv_pairs, reads_as_key,
@@ -174,14 +175,23 @@ impl ActionSpec {
   /// One attempt. `Ok` means done, including "warned and gave up"
   /// (a container that does not exist, a webhook answering 404):
   /// nothing a retry would fix. `Err` is worth retrying: a 5xx, a
-  /// connection failure, a timeout, a non-zero exit.
-  pub async fn run(&self, change: &HookChange) -> anyhow::Result<()> {
+  /// connection failure, a timeout, a non-zero exit. What the
+  /// attempt has to show for itself (an exec's output, a response,
+  /// the containers acted on) goes to `output`, shipped to Core
+  /// with the run's report.
+  pub async fn run(
+    &self,
+    change: &HookChange,
+    output: &RunOutput,
+  ) -> anyhow::Result<()> {
     match self {
-      ActionSpec::Container(action) => action.run(change).await,
-      ActionSpec::Http(action) => action.run(change).await,
-      ActionSpec::Exec(action) => action.run(change).await,
-      ActionSpec::Kill(action) => action.run(change).await,
-      ActionSpec::Rollout(action) => action.run(change).await,
+      ActionSpec::Container(action) => {
+        action.run(change, output).await
+      }
+      ActionSpec::Http(action) => action.run(change, output).await,
+      ActionSpec::Exec(action) => action.run(change, output).await,
+      ActionSpec::Kill(action) => action.run(change, output).await,
+      ActionSpec::Rollout(action) => action.run(change, output).await,
       #[cfg(test)]
       ActionSpec::Test(action) => action(change.clone()).await,
     }

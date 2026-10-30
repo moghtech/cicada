@@ -23,7 +23,7 @@ use std::{
 
 use anyhow::{Context as _, anyhow};
 
-use super::{HookChange, spec::HookParams};
+use super::{HookChange, RunOutput, spec::HookParams};
 
 /// The dispatcher's bound on one attempt: a /proc scan and a few
 /// syscalls.
@@ -188,7 +188,11 @@ impl KillAction {
     format!("kill -{} {}", self.signal, self.target)
   }
 
-  pub async fn run(&self, change: &HookChange) -> anyhow::Result<()> {
+  pub async fn run(
+    &self,
+    change: &HookChange,
+    output: &RunOutput,
+  ) -> anyhow::Result<()> {
     let action = self.clone();
     // The users the changed mounts are configured for (`uid=`).
     let mount_users = change
@@ -196,12 +200,19 @@ impl KillAction {
       .iter()
       .filter_map(|mount| mount.uid)
       .collect::<Vec<_>>();
-    tokio::task::spawn_blocking(move || action.send_all(&mount_users))
-      .await
-      .context("kill: the signal task was cancelled")?
+    let output = output.clone();
+    tokio::task::spawn_blocking(move || {
+      action.send_all(&mount_users, &output)
+    })
+    .await
+    .context("kill: the signal task was cancelled")?
   }
 
-  fn send_all(&self, mount_users: &[u32]) -> anyhow::Result<()> {
+  fn send_all(
+    &self,
+    mount_users: &[u32],
+    output: &RunOutput,
+  ) -> anyhow::Result<()> {
     let own = std::process::id() as i32;
     let targets: Vec<(i32, Check)> = match &self.target {
       KillTarget::Pid(pid) => vec![(*pid, Check::None)],
@@ -226,27 +237,48 @@ impl KillAction {
         "[HOOK] kill: no process matches {} | is the application running in this PID namespace?",
         self.target
       );
+      output.push(format!("no process matches {}", self.target));
       return Ok(());
     }
     let mut failed = None;
     for (pid, check) in targets {
       match send(pid, self.signal.number, &check) {
         Ok(Outcome::Sent) => {
-          info!("[HOOK] kill: sent {} to pid {pid}", self.signal)
+          info!("[HOOK] kill: sent {} to pid {pid}", self.signal);
+          output.push(format!("sent {} to pid {pid}", self.signal));
         }
         Ok(Outcome::Gone) => {
-          info!("[HOOK] kill: pid {pid} is gone, nothing to signal")
+          info!("[HOOK] kill: pid {pid} is gone, nothing to signal");
+          output
+            .push(format!("pid {pid} is gone, nothing to signal"));
         }
-        Ok(Outcome::Reused) => warn!(
-          "[HOOK] kill: pid {pid} was recycled since the scan, not signaled"
-        ),
-        Ok(Outcome::Foreign { uid }) => warn!(
-          "[HOOK] kill: not signaling pid {pid} from {}: it runs as uid {uid}, neither the pidfile's owner nor a user its mounts are configured for (uid=) | whoever writes the pidfile only gets to signal their own processes",
-          self.target
-        ),
-        Ok(Outcome::Denied) => warn!(
-          "[HOOK] kill: not permitted to signal pid {pid} | periphery needs the same uid as the process, or CAP_KILL"
-        ),
+        Ok(Outcome::Reused) => {
+          warn!(
+            "[HOOK] kill: pid {pid} was recycled since the scan, not signaled"
+          );
+          output.push(format!(
+            "pid {pid} was recycled since the scan, not signaled"
+          ));
+        }
+        Ok(Outcome::Foreign { uid }) => {
+          warn!(
+            "[HOOK] kill: not signaling pid {pid} from {}: it runs as uid {uid}, neither the pidfile's owner nor a user its mounts are configured for (uid=) | whoever writes the pidfile only gets to signal their own processes",
+            self.target
+          );
+          output.push(format!(
+            "not signaling pid {pid}: it runs as uid {uid}, \
+            neither the pidfile's owner nor a mount's uid="
+          ));
+        }
+        Ok(Outcome::Denied) => {
+          warn!(
+            "[HOOK] kill: not permitted to signal pid {pid} | periphery needs the same uid as the process, or CAP_KILL"
+          );
+          output.push(format!(
+            "not permitted to signal pid {pid}: periphery needs \
+            the same uid as the process, or CAP_KILL"
+          ));
+        }
         Err(e) => {
           error!("[HOOK] kill: failed to signal pid {pid} | {e}");
           failed.get_or_insert(anyhow!(
@@ -766,12 +798,12 @@ mod tests {
       signal: parse_signal("TERM").unwrap(),
       target: KillTarget::PidFile(pidfile.clone()),
     };
-    action.run(&change()).await.unwrap();
+    action.run(&change(), &RunOutput::new()).await.unwrap();
     let status = child.wait().unwrap();
     assert_eq!(status.signal(), Some(libc::SIGTERM));
 
     // Gone now: nothing to do, no error.
-    action.run(&change()).await.unwrap();
+    action.run(&change(), &RunOutput::new()).await.unwrap();
     // A pid target works the same.
     let mut child = std::process::Command::new("sleep")
       .arg("30")
@@ -781,7 +813,7 @@ mod tests {
       signal: parse_signal("TERM").unwrap(),
       target: KillTarget::Pid(child.id() as i32),
     };
-    action.run(&change()).await.unwrap();
+    action.run(&change(), &RunOutput::new()).await.unwrap();
     assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
 
     // An unreadable pidfile is not a failure either.
@@ -790,7 +822,7 @@ mod tests {
       signal: parse_signal("TERM").unwrap(),
       target: KillTarget::PidFile(pidfile),
     }
-    .run(&change())
+    .run(&change(), &RunOutput::new())
     .await
     .unwrap();
     std::fs::remove_dir_all(&dir).unwrap();

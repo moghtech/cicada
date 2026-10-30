@@ -342,8 +342,8 @@ pub enum Capability {
   #[serde(rename = "device:list")]
   #[strum(serialize = "device:list")]
   DeviceList,
-  /// Read full device records, their public keys and recovery keys
-  /// included.
+  /// Read full device records, their public keys, recovery keys and
+  /// hook runs included.
   #[serde(rename = "device:read")]
   #[strum(serialize = "device:read")]
   DeviceRead,

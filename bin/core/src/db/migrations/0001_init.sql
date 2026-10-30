@@ -927,6 +927,60 @@ CREATE TRIGGER signing_keys_registry
   FOR EACH ROW
   EXECUTE FUNCTION register_credential_public_key('SigningKey');
 
+-- The hook run log: one row per change hook run attempt a device
+-- reported (ReportHookRun), listed on its device page
+-- (ListHookRuns, under device:read). The text fields come from the
+-- device as its periphery redacts them for its own log lines (the
+-- hook label and the action never carry credentials), cut to
+-- server-side bounds at record time (db/query/hook_run.rs). Rows
+-- are immutable and die with their device (ephemeral devices
+-- churn); each insert cuts the device's log to the
+-- device_log_retention_cap newest rows, and the audit retention
+-- task backstops that cap and drops rows older than
+-- device_log_retention_days.
+CREATE TABLE hook_runs (
+  id            UUID PRIMARY KEY,
+  device_id     UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  -- The hook, as the device's config spells it with credentials
+  -- redacted (the spec `mounts|action=target|...`).
+  hook          TEXT NOT NULL,
+  -- What the action did, one line, eg. 'container restart app'.
+  action        TEXT NOT NULL,
+  -- What reported the change: a sync pass that wrote different
+  -- bytes (Sync), or a change event Core pushed for a FUSE mount,
+  -- which writes nothing (Event).
+  trigger       TEXT NOT NULL
+    CHECK (trigger IN ('Sync', 'Event')),
+  -- The changed mounts the hook ran for: their names and, in
+  -- parallel, their mountpoints; the environments of those mounts,
+  -- deduped.
+  mounts        TEXT[] NOT NULL,
+  mountpoints   TEXT[] NOT NULL,
+  environments  TEXT[] NOT NULL,
+  -- Which attempt at this change the run was (1-based): a failed
+  -- run is retried with backoff until max_attempts (the hook's
+  -- retries plus the first run).
+  attempt       INTEGER NOT NULL,
+  max_attempts  INTEGER NOT NULL,
+  duration_ms   BIGINT NOT NULL,
+  -- What the run failed with, NULL on success: what the
+  -- ListHookRuns failed filter splits on.
+  error         TEXT,
+  -- What the action reported while it ran (an exec's output, an
+  -- http response's status and body start, the containers acted
+  -- on), NULL when it reported nothing.
+  output        TEXT,
+  created_at    TIMESTAMPTZ NOT NULL,
+  updated_at    TIMESTAMPTZ NOT NULL
+);
+
+-- The device page's listing (a device's runs, newest first) and the
+-- per-device cap prune.
+CREATE INDEX hook_runs_device
+  ON hook_runs (device_id, created_at DESC);
+-- The age prune's walk, oldest first, like logs_created_at.
+CREATE INDEX hook_runs_created_at ON hook_runs (created_at);
+
 -- Filesystems sourced from a provider (a git host, or another
 -- Cicada Core) are populated by materialized sync. Each sourced
 -- filesystem names its own repository (plus ref / subfolder) or

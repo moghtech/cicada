@@ -68,6 +68,9 @@ impl WriteRequest {
       }
       DeleteDevice(_) | BatchDeleteDevices(_) => needs(DeviceDelete),
       SendDeviceCommand(_) => needs(DeviceCommand),
+      // A device reports its own runs: the handler refuses every
+      // other client.
+      ReportHookRun(_) => SelfService,
 
       // ==== ONBOARDING KEY ====
       CreateOnboardingKey(_) => needs(OnboardingKeyCreate),
@@ -464,9 +467,9 @@ impl ReadRequest {
 
       // ==== DEVICE ====
       // The public keys need `device:read`: cleared without it, and
-      // the recovery keys are its own read.
+      // the recovery keys and hook runs are its own reads.
       ListDevices(_) | GetDevice(_) => needs(DeviceList),
-      ListRecoveryKeys(_) => needs(DeviceRead),
+      ListRecoveryKeys(_) | ListHookRuns(_) => needs(DeviceRead),
       GetDevicePublicKeyInfo(_) => SelfService,
 
       // ==== ONBOARDING KEY ====

@@ -415,6 +415,49 @@ fn mounts_hooks_and_rotation() {
     || format!("{hits:?}"),
   );
 
+  // ==== the runs were reported for the device page's hook log ====
+  let list_runs = || {
+    device(&core)
+      .and_then(|d| {
+        core
+          .read_raw("ListHookRuns", json!({ "device": d["id"] }))
+          .ok()
+      })
+      .and_then(|runs| runs.as_array().cloned())
+      .unwrap_or_default()
+  };
+  // Fire and forget off the run: give the reports a moment to land.
+  wait::until(10 * SECS, SECS / 4, || {
+    (list_runs().len() >= 2).then_some(())
+  });
+  let runs = list_runs();
+  checks.check(
+    "the device reported both runs, successful, with their output",
+    runs.len() == 2
+      && runs.iter().all(|run| {
+        run["error"].is_null()
+          && run["trigger"] == "Sync"
+          && run["attempt"] == 1
+      })
+      && runs.iter().any(|run| {
+        run["action"]
+          .as_str()
+          .is_some_and(|action| action.starts_with("exec "))
+          && run["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("exited 0"))
+      })
+      && runs.iter().any(|run| {
+        run["action"]
+          .as_str()
+          .is_some_and(|action| action.starts_with("POST "))
+          && run["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("204"))
+      }),
+    || format!("{runs:?}"),
+  );
+
   // ==== two changes in a burst: one wave ====
   update_secret(&core, &db_password, "pw3");
   update_secret(&core, &db_password, "pw4");

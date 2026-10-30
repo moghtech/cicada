@@ -12,6 +12,7 @@ pub mod environment;
 pub mod filesystem;
 pub mod filesystem_source;
 pub mod group;
+pub mod hook_run;
 pub mod log;
 pub mod login_provider;
 pub mod node;

@@ -132,7 +132,7 @@ The device capabilities reach the [devices](../setup/connect-devices.mdx) in sco
 | Capability          | Scope            | Description                                                                                         |
 | ------------------- | ---------------- | --------------------------------------------------------------------------------------------------- |
 | `device:list`       | `managed_groups` | List devices with their names, status, groups, mounts, and settings, without their keys.            |
-| `device:read`       | `managed_groups` | Read full device records, their public keys and recovery keys included.                             |
+| `device:read`       | `managed_groups` | Read full device records, their public keys, recovery keys and hook runs included.                  |
 | `device:create`     | `managed_groups` | Create devices.                                                                                     |
 | `device:update`     | `managed_groups` | Change a device's name, enabled state, groups, whitelist, key max age, and delete after disconnect. |
 | `device:credential` | `managed_groups` | Set a device's public keys, and create and delete its recovery keys.                                |

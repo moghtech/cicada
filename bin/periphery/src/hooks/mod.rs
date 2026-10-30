@@ -26,7 +26,8 @@ use std::{
 };
 
 use cicada_client::{
-  api::ws::MountKind, device::Shutdown,
+  api::{write::ReportHookRun, ws::MountKind},
+  device::Shutdown,
   entities::filesystem::FilesystemId,
 };
 use futures_util::FutureExt as _;
@@ -149,6 +150,15 @@ impl HookTrigger {
       HookTrigger::Event => "event",
     }
   }
+
+  /// The wire form a run report carries.
+  fn wire(self) -> cicada_client::entities::hook_run::HookTrigger {
+    use cicada_client::entities::hook_run::HookTrigger as Wire;
+    match self {
+      HookTrigger::Sync => Wire::Sync,
+      HookTrigger::Event => Wire::Event,
+    }
+  }
 }
 
 /// One coalesced wave of changes a hook runs for: the mounts that
@@ -180,18 +190,22 @@ impl HookChange {
       .join(",")
   }
 
-  /// Every environment the changed mounts use, in order, deduped,
-  /// comma separated.
-  pub fn environments(&self) -> String {
-    let mut environments = Vec::<&str>::new();
+  /// Every environment the changed mounts use, in order, deduped.
+  pub fn environment_list(&self) -> Vec<String> {
+    let mut environments = Vec::<String>::new();
     for mount in &self.mounts {
       for environment in &mount.environments {
-        if !environments.contains(&environment.as_str()) {
-          environments.push(environment);
+        if !environments.contains(environment) {
+          environments.push(environment.clone());
         }
       }
     }
-    environments.join(",")
+    environments
+  }
+
+  /// [HookChange::environment_list], comma separated.
+  pub fn environments(&self) -> String {
+    self.environment_list().join(",")
   }
 }
 
@@ -205,6 +219,84 @@ impl fmt::Display for HookChange {
     }
     Ok(())
   }
+}
+
+/// What a run reports to Core beside success or failure: bounded
+/// lines the action records as it works (an exec's output, an http
+/// response, the containers acted on) — the same text its log lines
+/// carry, and as redacted as they are. Cloneable: an action may
+/// hand it to a blocking task (the `process=` signals).
+#[derive(Clone, Default)]
+pub struct RunOutput(Arc<Mutex<OutputLines>>);
+
+#[derive(Default)]
+struct OutputLines {
+  lines: Vec<String>,
+  bytes: usize,
+  truncated: bool,
+}
+
+impl RunOutput {
+  /// How much output one run keeps: past it, lines are dropped
+  /// with a marker (Core bounds what it stores once more).
+  const LIMIT: usize = 8 * 1024;
+
+  pub fn new() -> RunOutput {
+    RunOutput::default()
+  }
+
+  /// Records one line, while the budget lasts.
+  pub fn push(&self, line: impl Into<String>) {
+    let line = line.into();
+    let mut output = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    if output.truncated {
+      return;
+    }
+    if output.bytes + line.len() > Self::LIMIT {
+      output.truncated = true;
+      output.lines.push(String::from("… (more output dropped)"));
+      return;
+    }
+    output.bytes += line.len();
+    output.lines.push(line);
+  }
+
+  /// The recorded lines, joined; None when nothing was recorded.
+  pub fn text(&self) -> Option<String> {
+    let output = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    if output.lines.is_empty() {
+      None
+    } else {
+      Some(output.lines.join("\n"))
+    }
+  }
+}
+
+/// How the dispatcher ships a finished run's report:
+/// [report_to_core], a no-op with `disable_hook_reports`, or a
+/// recorder in tests.
+type ReportFn = Arc<dyn Fn(ReportHookRun) + Send + Sync>;
+
+/// Ships one finished run to Core (`ReportHookRun`), for the device
+/// page's hook log: fire and forget on a blocking task (the Api
+/// calls block, and the dispatcher loop must not). A failed report
+/// is logged and dropped — the periphery's own log keeps the full
+/// story, and the next run reports again. An older Core that does
+/// not know the request fails the same, harmless way.
+fn report_to_core(report: ReportHookRun) {
+  tokio::task::spawn_blocking(move || {
+    let api =
+      crate::api::Api::new(crate::options::default_transport());
+    if let Err(e) = api.write_discarding(report) {
+      if crate::api::core_unreachable(&e) {
+        debug!(
+          "[HOOK] Failed to report the hook run to Core: Core is unreachable | {e:#}"
+        );
+      } else {
+        warn!("[HOOK] Failed to report the hook run to Core | {e:#}");
+      }
+    }
+  });
 }
 
 // ==============
@@ -240,6 +332,9 @@ pub struct Dispatcher {
   /// The FUSE mounts some hook selects.
   event_mounts: Vec<EventMount>,
   probe: ProbeFn,
+  /// Ships each finished run to Core for the device page's hook
+  /// log (a no-op with `disable_hook_reports`).
+  report: ReportFn,
   /// Reported changes waiting for the loop, deduped by mountpoint.
   /// Mount threads only ever take this lock for a push, so a
   /// running action never blocks them.
@@ -310,12 +405,21 @@ pub fn init(
     }
   }
   let event_mounts = event_mounts(filesystems.iter().copied());
+  // Each finished run is reported to Core for the device page's
+  // hook log, unless the config opts out.
+  let report: ReportFn =
+    if crate::config::periphery_config().disable_hook_reports {
+      Arc::new(|_| {})
+    } else {
+      Arc::new(report_to_core)
+    };
   let dispatcher = DISPATCHER.get_or_init(|| {
     Arc::new(Dispatcher::new(
       hooks,
       crate::config::hook_debounce(),
       event_mounts,
       Arc::new(served::probe),
+      report,
     ))
   });
   let task = tokio::spawn(dispatcher.clone().run());
@@ -425,6 +529,7 @@ impl Dispatcher {
     debounce: Duration,
     event_mounts: Vec<EventMount>,
     probe: ProbeFn,
+    report: ReportFn,
   ) -> Dispatcher {
     // A FUSE mount no hook selects needs no look at what it serves.
     let event_mounts = event_mounts
@@ -438,6 +543,7 @@ impl Dispatcher {
       debounce,
       event_mounts,
       probe,
+      report,
       inbox: Mutex::new(Vec::new()),
       notify: Notify::new(),
       stop: Shutdown::new(),
@@ -446,15 +552,23 @@ impl Dispatcher {
   }
 
   /// A dispatcher outside the process global, for tests, looking at
-  /// what the FUSE mounts serve through `probe`.
+  /// what the FUSE mounts serve through `probe` and reporting runs
+  /// through `report`.
   #[cfg(test)]
   fn for_test(
     hooks: &'static [Hook],
     debounce: Duration,
     event_mounts: Vec<EventMount>,
     probe: ProbeFn,
+    report: ReportFn,
   ) -> Arc<Dispatcher> {
-    Arc::new(Dispatcher::new(hooks, debounce, event_mounts, probe))
+    Arc::new(Dispatcher::new(
+      hooks,
+      debounce,
+      event_mounts,
+      probe,
+      report,
+    ))
   }
 
   /// See [filesystem_changed]. A mount of the whole filesystem
@@ -609,10 +723,11 @@ impl Dispatcher {
       for launch in scheduler.due(now) {
         let hook = &self.hooks[launch.hook];
         let (index, generation) = (launch.hook, launch.generation);
+        let report = self.report.clone();
         runs.spawn(async move {
           // A completion lost to a panic outside run_once's own
           // catch_unwind would leave the slot running forever.
-          std::panic::AssertUnwindSafe(run_once(hook, launch))
+          std::panic::AssertUnwindSafe(run_once(hook, launch, report))
             .catch_unwind()
             .await
             .unwrap_or_else(|_| {
@@ -700,12 +815,14 @@ impl Dispatcher {
 }
 
 /// One attempt of a hook: the action under its timeout bound, with
-/// a panic contained, spanned and logged. Returns what the loop
-/// needs to book the completion: the hook, the launch generation,
-/// and the failure if any.
+/// a panic contained, spanned and logged, and the finished run
+/// shipped to Core through `report`. Returns what the loop needs to
+/// book the completion: the hook, the launch generation, and the
+/// failure if any.
 async fn run_once(
   hook: &'static Hook,
   launch: Launch,
+  report: ReportFn,
 ) -> (usize, u64, Option<String>) {
   let span = info_span!(
     "HookRun",
@@ -722,10 +839,12 @@ async fn run_once(
       "[HOOK] Running '{}' for {} (attempt {})",
       hook.label, launch.change, launch.attempt
     );
+    let output = RunOutput::new();
     let started = Instant::now();
-    let run =
-      std::panic::AssertUnwindSafe(hook.action.run(&launch.change))
-        .catch_unwind();
+    let run = std::panic::AssertUnwindSafe(
+      hook.action.run(&launch.change, &output),
+    )
+    .catch_unwind();
     let result = match hook.action.timeout_bound() {
       Some(bound) => {
         tokio::time::timeout(bound, run).await.map_err(|_| bound)
@@ -751,6 +870,37 @@ async fn run_once(
         span.record("otel.status_description", e.as_str());
       }
     }
+    // Everything in the report is as redacted as the log lines
+    // carrying the same text: the label (the sanitized spec), the
+    // description, the output the action recorded, and failures
+    // built from them.
+    report(ReportHookRun {
+      hook: hook.label.clone(),
+      action: hook.action.describe(),
+      trigger: launch.change.trigger.wire(),
+      mounts: launch
+        .change
+        .mounts
+        .iter()
+        .map(|mount| mount.name.clone())
+        .collect(),
+      mountpoints: launch
+        .change
+        .mounts
+        .iter()
+        .map(|mount| mount.mountpoint.to_string_lossy().into_owned())
+        .collect(),
+      environments: launch.change.environment_list(),
+      attempt: launch.attempt,
+      max_attempts: hook
+        .retries
+        .unwrap_or(DEFAULT_RETRIES)
+        .saturating_add(1),
+      duration_ms: started.elapsed().as_millis().min(u64::MAX as u128)
+        as u64,
+      error: failed.clone(),
+      output: output.text(),
+    });
     (launch.hook, launch.generation, failed)
   }
   .instrument(span)
@@ -770,6 +920,25 @@ mod tests {
   /// tests that send no FUSE events.
   fn untold() -> ProbeFn {
     Arc::new(|_, _| Ok(None))
+  }
+
+  /// A reporter dropping every run report, for the tests not
+  /// asserting on them.
+  fn no_reports() -> ReportFn {
+    Arc::new(|_| {})
+  }
+
+  /// A reporter keeping every run report, in order.
+  fn recorded_reports() -> (ReportFn, Arc<Mutex<Vec<ReportHookRun>>>)
+  {
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let sink = reports.clone();
+    (
+      Arc::new(move |report| {
+        sink.lock().unwrap().push(report);
+      }),
+      reports,
+    )
   }
 
   fn mount(name: &str) -> MountRef {
@@ -862,11 +1031,13 @@ mod tests {
       Duration::from_millis(10),
       Some(2),
     );
+    let (report, reports) = recorded_reports();
     let dispatcher = Dispatcher::for_test(
       hooks(vec![hook]),
       Duration::from_secs(1),
       Vec::new(),
       untold(),
+      report,
     );
     let task = tokio::spawn(dispatcher.clone().run());
 
@@ -893,6 +1064,30 @@ mod tests {
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(recorder.calls().len(), 2);
 
+    // Every attempt was reported for the device page's hook log:
+    // the failure with its error, the retry as attempt 2 of 3 (two
+    // retries past the first run), both carrying the change.
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0].hook, "test");
+    assert_eq!(reports[0].action, "test");
+    assert_eq!(reports[0].mounts, ["a", "b"]);
+    assert_eq!(
+      reports[0].mountpoints,
+      ["/run/cicada/a/.env", "/run/cicada/b/.env"]
+    );
+    assert_eq!(reports[0].environments, ["a", "b"]);
+    assert_eq!(
+      reports[0].trigger,
+      cicada_client::entities::hook_run::HookTrigger::Sync
+    );
+    assert_eq!((reports[0].attempt, reports[0].max_attempts), (1, 3));
+    assert_eq!(reports[0].error.as_deref(), Some("boom"));
+    assert!(reports[0].output.is_none());
+    assert_eq!(reports[1].attempt, 2);
+    assert!(reports[1].error.is_none());
+    drop(reports);
+
     dispatcher.stop.trigger();
     task.await.unwrap();
   }
@@ -917,6 +1112,7 @@ mod tests {
       Duration::from_millis(100),
       Vec::new(),
       untold(),
+      no_reports(),
     );
     let task = tokio::spawn(dispatcher.clone().run());
 
@@ -958,6 +1154,7 @@ mod tests {
       Duration::from_millis(100),
       Vec::new(),
       untold(),
+      no_reports(),
     );
     let task = tokio::spawn(dispatcher.clone().run());
 
@@ -1043,6 +1240,7 @@ mod tests {
       Duration::from_millis(100),
       routed,
       untold(),
+      no_reports(),
     );
     let inbox = |dispatcher: &Dispatcher| {
       dispatcher
@@ -1155,6 +1353,7 @@ mod tests {
       Duration::from_millis(100),
       event_mounts([&app, &conf].into_iter()),
       scripted(&answers),
+      no_reports(),
     );
     let (app, conf) = (0, 1);
     assert!(dispatcher.event_mounts[conf].path.is_some());
@@ -1208,6 +1407,7 @@ mod tests {
       Duration::from_secs(60),
       event_mounts([&app, &conf].into_iter()),
       scripted(&answers),
+      no_reports(),
     );
     let looks = || answers.lock().unwrap().1;
     let settle = async |looks_now: usize| {

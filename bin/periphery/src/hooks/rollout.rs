@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context as _, anyhow};
 use cicada_client::reqwest::StatusCode;
 
-use super::{HookChange, spec::HookParams};
+use super::{HookChange, RunOutput, spec::HookParams};
 use crate::kubernetes::{
   self, WorkloadKind, excerpt, valid_label, valid_name,
 };
@@ -89,6 +89,7 @@ impl RolloutAction {
   pub async fn run(
     &self,
     _change: &HookChange,
+    output: &RunOutput,
   ) -> anyhow::Result<()> {
     let client = kubernetes::client()?;
     let namespace = match &self.namespace {
@@ -109,7 +110,7 @@ impl RolloutAction {
         self.timeout,
       )
       .await?;
-    judge(&what, status, &body)
+    judge(&what, status, &body, output)
   }
 }
 
@@ -117,15 +118,18 @@ impl RolloutAction {
 /// on a refusal a retry would not change (a workload that does not
 /// exist, a permission the service account lacks, warned about),
 /// `Err` on what may pass next time (a conflict, a rate limit, a
-/// server error).
+/// server error). The answer goes to `output`; a retried failure
+/// carries it in its error instead.
 fn judge(
   what: &str,
   status: StatusCode,
   body: &str,
+  output: &RunOutput,
 ) -> anyhow::Result<()> {
   match status {
     status if status.is_success() => {
       info!("[HOOK] {what}: {status}");
+      output.push(status.to_string());
       Ok(())
     }
     StatusCode::CONFLICT
@@ -138,6 +142,8 @@ fn judge(
         "[HOOK] {what}: {status}, not retrying | {}",
         excerpt(body)
       );
+      output
+        .push(format!("{status}, not retrying | {}", excerpt(body)));
       Ok(())
     }
     status => Err(anyhow!("{what}: {status} | {}", excerpt(body))),
@@ -149,11 +155,22 @@ mod tests {
   use super::*;
 
   /// Done on success and on refusals a retry would not change,
-  /// retried on a conflict, a rate limit and server errors.
+  /// retried on a conflict, a rate limit and server errors. What is
+  /// done records the answer for the run's report; a retried
+  /// failure carries it in its error instead.
   #[test]
   fn answers_are_judged_like_a_webhook() {
     let done = |code: u16| {
-      judge("test", StatusCode::from_u16(code).unwrap(), "{}").is_ok()
+      let output = RunOutput::new();
+      let done = judge(
+        "test",
+        StatusCode::from_u16(code).unwrap(),
+        "{}",
+        &output,
+      )
+      .is_ok();
+      assert_eq!(done, output.text().is_some(), "{code}");
+      done
     };
     for code in [200, 204, 302, 403, 404, 422] {
       assert!(done(code), "{code}");

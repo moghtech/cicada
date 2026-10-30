@@ -8,6 +8,7 @@ use crate::{
   entities::{
     U64,
     device::{DeviceId, DevicePublicKey, DeviceRecord},
+    hook_run::{HookRunRecord, HookTrigger},
   },
 };
 
@@ -373,3 +374,76 @@ pub struct SendDeviceCommandResponse {
   /// to its socket.
   pub delivered: bool,
 }
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/ReportHookRun",
+  description = "Record one change hook run of the calling device",
+  request_body(content = ReportHookRun),
+  responses(
+    (status = 200, description = "The recorded run", body = ReportHookRunResponse),
+    (status = 403, description = "Not a device client", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn report_hook_run() {}
+
+/// Record one finished change hook run of the calling device, which
+/// the device page's hook log lists ([ListHookRuns]). A periphery
+/// reports each attempt right after it finishes (its
+/// `disable_hook_reports` config turns that off). Device clients
+/// only; the run is recorded against the device the request
+/// authenticated as, no id is taken. Over-long fields and lists are
+/// stored cut rather than refused, telemetry never bouncing on its
+/// size. The run is not recorded to the audit trail: the hook run
+/// log is its own record, pruned to the Core config's
+/// `device_log_retention_cap` / `device_log_retention_days`.
+/// Response: [ReportHookRunResponse].
+///
+/// [ListHookRuns]: crate::api::read::ListHookRuns
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(ReportHookRunResponse)]
+#[error(mogh_error::Error)]
+pub struct ReportHookRun {
+  /// The hook, as the device's config spells it with credentials
+  /// redacted (the spec `mounts|action=target|...`).
+  pub hook: String,
+  /// What the action did, one line, eg. `container restart app`.
+  pub action: String,
+  /// What reported the change the hook ran for.
+  pub trigger: HookTrigger,
+  /// The changed mounts' names.
+  #[serde(default)]
+  pub mounts: Vec<String>,
+  /// The changed mounts' mountpoints, parallel to `mounts`.
+  #[serde(default)]
+  pub mountpoints: Vec<String>,
+  /// The environments of the changed mounts, in order, deduped.
+  #[serde(default)]
+  pub environments: Vec<String>,
+  /// Which attempt at this change the run was, counting from 1.
+  pub attempt: u32,
+  /// The most attempts the change gets (the hook's retries plus
+  /// the first run).
+  pub max_attempts: u32,
+  /// How long the run took, in milliseconds.
+  pub duration_ms: U64,
+  /// What the run failed with; unset when it succeeded.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+  /// What the action reported while it ran (an exec's output, an
+  /// http response, the containers acted on), as redacted as the
+  /// periphery's own log lines.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub output: Option<String>,
+}
+
+/// Response for [ReportHookRun].
+#[typeshare]
+pub type ReportHookRunResponse = HookRunRecord;

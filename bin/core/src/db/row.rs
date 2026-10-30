@@ -24,6 +24,7 @@ use cicada_client::entities::{
   filesystem::{
     ArchivedFilesystemListItem, FilesystemId, FilesystemRecord,
   },
+  hook_run::{HookRunId, HookRunRecord},
   log::{
     LogActor, LogEnvironment, LogId, LogRecord, LogTarget,
     actor_id_prefix,
@@ -879,6 +880,27 @@ pub fn checkpoint_record(
       .context("Checkpoint row missing encrypted data")?,
     created_at: item.created_at,
     updated_at: item.updated_at,
+  })
+}
+
+pub fn hook_run_record(
+  r: &PgRow,
+) -> mogh_error::Result<HookRunRecord> {
+  Ok(HookRunRecord {
+    id: get_id::<HookRunId>(r, "id")?,
+    device: get_id::<DeviceId>(r, "device_id")?,
+    hook: r.try_get("hook")?,
+    action: r.try_get("action")?,
+    trigger: get_enum(r, "trigger")?,
+    mounts: r.try_get("mounts")?,
+    mountpoints: r.try_get("mountpoints")?,
+    environments: r.try_get("environments")?,
+    attempt: r.try_get::<i32, _>("attempt")?.max(0) as u32,
+    max_attempts: r.try_get::<i32, _>("max_attempts")?.max(0) as u32,
+    duration_ms: r.try_get::<i64, _>("duration_ms")?.max(0) as u64,
+    error: r.try_get("error")?,
+    output: r.try_get("output")?,
+    created_at: get_ts(r, "created_at")?,
   })
 }
 

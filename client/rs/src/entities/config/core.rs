@@ -490,6 +490,23 @@ pub struct CoreConfig {
   #[serde(default = "default_audit_log_retention_days")]
   pub audit_log_retention_days: u32,
 
+  /// How many hook runs each device's log keeps (the change hook
+  /// runs devices report, shown on the device page). Each report
+  /// cuts the device's log to its newest records under this cap,
+  /// and the retention task that prunes the audit logs backstops
+  /// it, so a lowered cap applies on the task's next pass. Set to
+  /// `0` for no cap.
+  /// Default: `500`.
+  #[serde(default = "default_device_log_retention_cap")]
+  pub device_log_retention_cap: u32,
+
+  /// How many days hook run records are kept, pruned by the same
+  /// task as the audit logs. Set to `0` to keep records for as
+  /// long as `device_log_retention_cap` allows.
+  /// Default: `90`.
+  #[serde(default = "default_device_log_retention_days")]
+  pub device_log_retention_days: u32,
+
   // ===========
   // = Logging =
   // ===========
@@ -710,6 +727,14 @@ fn default_audit_log_retention_days() -> u32 {
   90
 }
 
+fn default_device_log_retention_cap() -> u32 {
+  500
+}
+
+fn default_device_log_retention_days() -> u32 {
+  90
+}
+
 fn default_ssl_key_file() -> String {
   "/config/ssl/key.pem".to_string()
 }
@@ -769,6 +794,8 @@ impl Default for CoreConfig {
       disable_device_implied_group_access: Default::default(),
       audit_read_dedupe_disabled: Default::default(),
       audit_log_retention_days: default_audit_log_retention_days(),
+      device_log_retention_cap: default_device_log_retention_cap(),
+      device_log_retention_days: default_device_log_retention_days(),
       logging: Default::default(),
       pretty_startup_config: Default::default(),
       unsafe_unsanitized_startup_config: Default::default(),
@@ -852,6 +879,8 @@ impl CoreConfig {
         .disable_device_implied_group_access,
       audit_read_dedupe_disabled: config.audit_read_dedupe_disabled,
       audit_log_retention_days: config.audit_log_retention_days,
+      device_log_retention_cap: config.device_log_retention_cap,
+      device_log_retention_days: config.device_log_retention_days,
       ssl_enabled: config.ssl_enabled,
       ssl_key_file: config.ssl_key_file,
       ssl_cert_file: config.ssl_cert_file,

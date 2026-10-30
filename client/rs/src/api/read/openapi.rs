@@ -20,6 +20,7 @@ use crate::api::read;
     read::list_devices,
     read::get_device,
     read::get_device_public_key_info,
+    read::list_hook_runs,
     // ONBOARDING KEY
     read::list_onboarding_keys,
     read::get_onboarding_key,

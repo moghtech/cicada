@@ -399,7 +399,7 @@
     "capability": "device:read",
     "area": "device",
     "scope_kind": "managed_group",
-    "description": "Read full device records, their public keys and recovery keys included."
+    "description": "Read full device records, their public keys, recovery keys and hook runs included."
   },
   {
     "capability": "device:create",

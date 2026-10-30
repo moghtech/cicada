@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context as _, anyhow};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
-use super::{HookChange, spec::HookParams};
+use super::{HookChange, RunOutput, spec::HookParams};
 
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How much of the command's output a log line carries.
@@ -61,7 +61,11 @@ impl ExecAction {
   /// leaves running in the background (`app &`) is not waited for,
   /// and whatever it writes to the inherited stdout / stderr is
   /// drained and dropped (see [OutputReader]).
-  pub async fn run(&self, change: &HookChange) -> anyhow::Result<()> {
+  pub async fn run(
+    &self,
+    change: &HookChange,
+    output: &RunOutput,
+  ) -> anyhow::Result<()> {
     let program = &self.argv[0];
     let mut command = tokio::process::Command::new(program);
     command
@@ -107,12 +111,15 @@ impl ExecAction {
     let (stdout, stderr) = (trimmed(&stdout), trimmed(&stderr));
     if !stdout.is_empty() {
       info!("[HOOK] exec {program}: stdout: {stdout}");
+      output.push(format!("stdout: {stdout}"));
     }
     if !stderr.is_empty() {
       warn!("[HOOK] exec {program}: stderr: {stderr}");
+      output.push(format!("stderr: {stderr}"));
     }
     if status.success() {
       info!("[HOOK] exec {program}: exited 0");
+      output.push("exited 0");
       Ok(())
     } else {
       Err(anyhow!("exec: {program}: {status}"))
@@ -324,7 +331,7 @@ mod tests {
       "",
     );
     assert_eq!(hook.argv.len(), 4);
-    hook.run(&change()).await.unwrap();
+    hook.run(&change(), &RunOutput::new()).await.unwrap();
     assert_eq!(
       std::fs::read_to_string(&out).unwrap(),
       "app+prod,fs1|event|"
@@ -332,7 +339,7 @@ mod tests {
 
     // A failure is reported with the exit status.
     let err = action("sh -c 'echo oops >&2; exit 3'", "")
-      .run(&change())
+      .run(&change(), &RunOutput::new())
       .await
       .unwrap_err()
       .to_string();
@@ -341,7 +348,7 @@ mod tests {
     // A command that does not exist.
     assert!(
       action("/nonexistent/binary", "")
-        .run(&change())
+        .run(&change(), &RunOutput::new())
         .await
         .is_err()
     );
@@ -357,7 +364,7 @@ mod tests {
       ),
       "timeout=1s",
     )
-    .run(&change())
+    .run(&change(), &RunOutput::new())
     .await
     .unwrap_err()
     .to_string();
@@ -400,7 +407,7 @@ mod tests {
       ),
       "timeout=3s",
     )
-    .run(&change())
+    .run(&change(), &RunOutput::new())
     .await
     .unwrap();
     assert!(

@@ -43,6 +43,7 @@ import {
   Plug,
   ShieldCheck,
   RotateCcw,
+  Webhook,
 } from "lucide-react";
 
 export const ICONS = {
@@ -80,6 +81,8 @@ export const ICONS = {
   Secret: SquareAsterisk,
   SecretMapping: Waypoints,
   Log: ScrollText,
+  /** A device's change hook runs. */
+  HookRun: Webhook,
   Notifications: Bell,
   Interpolation: SquareAsterisk,
   Permission: FileLock,

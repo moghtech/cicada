@@ -272,6 +272,7 @@ pub(crate) enum ReadRequest {
   ListDevices(ListDevices),
   GetDevice(GetDevice),
   GetDevicePublicKeyInfo(GetDevicePublicKeyInfo),
+  ListHookRuns(ListHookRuns),
 
   // ==== ONBOARDING KEY ====
   ListOnboardingKeys(ListOnboardingKeys),
@@ -398,6 +399,7 @@ impl ReadRequest {
       | ListDevices(_)
       | GetDevice(_)
       | GetDevicePublicKeyInfo(_)
+      | ListHookRuns(_)
       | ListOnboardingKeys(_)
       | GetOnboardingKey(_)
       | ListRecoveryKeys(_)
@@ -556,6 +558,7 @@ impl ReadRequest {
         check_search_terms(&r.terms)?;
         check_group_filter(&r.groups)
       }
+      ListHookRuns(r) => check_search_terms(&r.terms),
       ListOnboardingKeys(r) => {
         check_search_terms(&r.terms)?;
         check_group_filter(&r.groups)

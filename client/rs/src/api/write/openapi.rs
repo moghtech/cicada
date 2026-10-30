@@ -20,6 +20,7 @@ use crate::api::write;
     write::delete_device,
     write::batch_delete_devices,
     write::send_device_command,
+    write::report_hook_run,
     // ONBOARDING KEY
     write::create_onboarding_key,
     write::update_onboarding_key,

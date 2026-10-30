@@ -142,8 +142,11 @@ fn gate(method: WriteRequestMethod) -> Gate {
         command: DeviceCommand::RotateKey {},
       }))
     }
-    // The device's own session.
-    M::AddDevicePublicKey | M::RetireOtherDevicePublicKeys => Other,
+    // The device's own session (hook_runs_suite covers the
+    // device-only gate of ReportHookRun).
+    M::AddDevicePublicKey
+    | M::RetireOtherDevicePublicKeys
+    | M::ReportHookRun => Other,
 
     // ==== ONBOARDING KEY ====
     M::CreateOnboardingKey => {

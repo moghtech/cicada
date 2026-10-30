@@ -133,6 +133,15 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
         device: device(),
       }))
     }
+    M::ListHookRuns => Gated(R::ListHookRuns(ListHookRuns {
+      device: device(),
+      failed: None,
+      terms: Vec::new(),
+      limit: None,
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    })),
     // ==== POLICY ====
     M::ListPolicies => Gated(R::ListPolicies(ListPolicies {
       terms: Vec::new(),
@@ -454,7 +463,7 @@ pub(super) async fn read_gate_suite() {
   }
   // The walk covered the whole gated surface (update the counts
   // along with [read_gate]).
-  assert_eq!(capability_gated, 21);
+  assert_eq!(capability_gated, 22);
   assert_eq!(root_gated, 2);
   assert_eq!(users_gated, 21);
 

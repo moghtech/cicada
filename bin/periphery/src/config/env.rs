@@ -106,7 +106,7 @@ pub(super) fn loader_env(
 /// and the path, uppercased (`logging.level` is
 /// `CICADA_LOGGING_LEVEL`). Listed rather than derived from the
 /// config type, which doesn't serialize.
-const FIELDS: [&str; 42] = [
+const FIELDS: [&str; 43] = [
   "core_address",
   "core_tls_insecure_skip_verify",
   "core_connect_timeout_secs",
@@ -126,6 +126,7 @@ const FIELDS: [&str; 42] = [
   "filesystems",
   "environments",
   "hooks",
+  "disable_hook_reports",
   "default_sync_interval",
   "default_mount_root",
   "default_mount_root_perm",
@@ -300,6 +301,7 @@ mod tests {
     "CICADA_FILESYSTEMS" = "app1|env=base,prod; app2|allow=1001:rw,1002\napp3;" => |c| c.filesystems == ["app1|env=base,prod", "app2|allow=1001:rw,1002", "app3"];
     "CICADA_ENVIRONMENTS" = "prod|mount=app.env; base,dev|mount=dev.env|uid=1000" => |c| c.environments == ["prod|mount=app.env", "base,dev|mount=dev.env|uid=1000"];
     "CICADA_HOOKS" = "app+prod|container=app|signal=HUP; prometheus|http=http://prometheus:9090/-/reload\n*|exec=true" => |c| c.hooks == ["app+prod|container=app|signal=HUP", "prometheus|http=http://prometheus:9090/-/reload", "*|exec=true"];
+    "CICADA_DISABLE_HOOK_REPORTS" = "true" => |c| c.disable_hook_reports;
     "CICADA_DEFAULT_SYNC_INTERVAL" = "60s" => |c| c.default_sync_interval == "60s";
     "CICADA_DEFAULT_MOUNT_ROOT" = "/env/mounts" => |c| c.default_mount_root == Path::new("/env/mounts");
     "CICADA_DEFAULT_MOUNT_ROOT_PERM" = "0711" => |c| c.default_mount_root_perm == "0711";

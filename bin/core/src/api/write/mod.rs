@@ -388,6 +388,7 @@ pub(crate) enum WriteRequest {
   DeleteDevice(DeleteDevice),
   BatchDeleteDevices(BatchDeleteDevices),
   SendDeviceCommand(SendDeviceCommand),
+  ReportHookRun(ReportHookRun),
 
   // ==== ONBOARDING KEY ====
   CreateOnboardingKey(CreateOnboardingKey),
@@ -537,7 +538,10 @@ impl WriteRequest {
       UpdateDevice(r) => AuditTarget::id(Device, &r.id),
       // The device self-ops name no target: the actor is the
       // device itself, and the record carries the actor.
-      AddDevicePublicKey(_) | RetireOtherDevicePublicKeys(_) => {
+      // ReportHookRun is not recorded at all (see audit_operation).
+      AddDevicePublicKey(_)
+      | RetireOtherDevicePublicKeys(_)
+      | ReportHookRun(_) => {
         return Vec::new();
       }
       DeleteDevice(r) => AuditTarget::id(Device, &r.id),
@@ -789,14 +793,20 @@ impl WriteRequest {
     target.into_iter().collect()
   }
 
-  /// The operation class recorded to the audit trail. Delete
-  /// records on archivable resources are refined to Archive at
-  /// record time when the request archived instead of removed
-  /// (see `crate::audit`). Exhaustive on purpose: new request
-  /// variants must pick a class here.
-  fn audit_operation(&self) -> LogOperation {
+  /// The operation class recorded to the audit trail, or None for
+  /// the one write the trail does not record: a device reporting a
+  /// hook run (ReportHookRun), whose record *is* the hook run log —
+  /// auditing it would mint one trail row per hook attempt beside
+  /// it. Delete records on archivable resources are refined to
+  /// Archive at record time when the request archived instead of
+  /// removed (see `crate::audit`). Exhaustive on purpose: new
+  /// request variants must pick a class (or explicitly none) here.
+  fn audit_operation(&self) -> Option<LogOperation> {
     use WriteRequestMethod::*;
-    match WriteRequestMethod::from(self) {
+    Some(match WriteRequestMethod::from(self) {
+      // Self-telemetry with its own table (hook_runs), see above.
+      ReportHookRun => return None,
+
       // Requests creating a resource (CopyNode creates the copy).
       CreateUser | CreateDevice | CreateOnboardingKey
       | CreateRecoveryKey | CreateFilesystem | CreateNode
@@ -897,7 +907,7 @@ impl WriteRequest {
       | UpdateApiKey
       | UpdateSigningKey
       | RenewApiToken => LogOperation::Update,
-    }
+    })
   }
 }
 
@@ -1049,14 +1059,23 @@ pub(crate) async fn dispatch(
       "WRITE REQUEST {req_id} | METHOD: {method} | {client} | ERROR: {:#}",
       e.error
     );
-    audit::record(operation, method, &client, ip, targets, Some(&e));
+    if let Some(operation) = operation {
+      audit::record(
+        operation,
+        method,
+        &client,
+        ip,
+        targets,
+        Some(&e),
+      );
+    }
     return Err(e);
   }
 
   info!("WRITE REQUEST {req_id} | METHOD: {method} | {client}",);
 
   // The name of a row this request removes has to be taken now.
-  if operation == LogOperation::Delete {
+  if operation == Some(LogOperation::Delete) {
     audit::snapshot_names(&mut targets).await;
   }
   // Computed before the resolve: deletes need the rows still
@@ -1100,7 +1119,7 @@ pub(crate) async fn dispatch(
   // only carries the name — the id exists only in the response.
   // Lift it out so the record targets the created resource by id.
   let res = match res {
-    Ok(res) if operation == LogOperation::Create => {
+    Ok(res) if operation == Some(LogOperation::Create) => {
       let (res, created) = lift_created_id(res).await;
       if let Some(id) = created {
         audit::attach_created_id(&mut targets, id);
@@ -1110,14 +1129,16 @@ pub(crate) async fn dispatch(
     res => res,
   };
 
-  audit::record(
-    operation,
-    method,
-    &client,
-    ip,
-    targets,
-    res.as_ref().err(),
-  );
+  if let Some(operation) = operation {
+    audit::record(
+      operation,
+      method,
+      &client,
+      ip,
+      targets,
+      res.as_ref().err(),
+    );
+  }
 
   res.map(|res| res.0)
 }

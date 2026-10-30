@@ -24,6 +24,7 @@ export type ReadResponses = {
   ListDevices: Types.ListDevicesResponse;
   GetDevice: Types.GetDeviceResponse;
   GetDevicePublicKeyInfo: Types.GetDevicePublicKeyInfoResponse;
+  ListHookRuns: Types.ListHookRunsResponse;
 
   // ==== ONBOARDING KEY ====
   ListOnboardingKeys: Types.ListOnboardingKeysResponse;
@@ -128,6 +129,7 @@ export type WriteResponses = {
   DeleteDevice: Types.DeleteDeviceResponse;
   BatchDeleteDevices: Types.BatchDeleteDevicesResponse;
   SendDeviceCommand: Types.SendDeviceCommandResponse;
+  ReportHookRun: Types.ReportHookRunResponse;
 
   // ==== ONBOARDING KEY ====
   CreateOnboardingKey: Types.CreateOnboardingKeyResponse;

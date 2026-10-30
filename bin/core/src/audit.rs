@@ -77,34 +77,84 @@ const PRUNE_INTERVAL: std::time::Duration =
 /// handful of statements.
 const PRUNE_BATCH: i64 = 10_000;
 
-/// The audit log retention loop: deletes records older than
-/// `retention_days` (the `audit_log_retention_days` core config,
-/// non-zero) in batches of [PRUNE_BATCH], once at startup and then
-/// every [PRUNE_INTERVAL]. Spawned once at Core startup. Failures
-/// are logged and retried on the next pass.
-pub async fn prune_loop(retention_days: u32) {
+/// The retention loop: prunes the audit logs and the devices' hook
+/// run logs, once at startup and then every [PRUNE_INTERVAL].
+/// Audit records older than `audit_days` and hook runs older than
+/// `device_days` go in batches of [PRUNE_BATCH]; each device's hook
+/// run log is then cut to its `device_cap` newest rows — the
+/// backstop behind the insert's own prune, for a cap lowered in the
+/// config. A zero setting skips its prune (kept forever / no cap);
+/// the loop is spawned once at Core startup when any is non-zero.
+/// Failures are logged and retried on the next pass.
+pub async fn prune_loop(
+  audit_days: u32,
+  device_days: u32,
+  device_cap: u32,
+) {
+  use crate::db::query::hook_run::{
+    prune_hook_runs_before, prune_hook_runs_over_cap,
+  };
   loop {
-    let cutoff = chrono::Utc::now()
-      - chrono::TimeDelta::days(i64::from(retention_days));
-    let mut pruned = 0;
-    loop {
-      match prune_logs_before(cutoff, PRUNE_BATCH).await {
-        Ok(0) => break,
-        Ok(count) => pruned += count,
-        Err(e) => {
-          warn!(
-            "Failed to prune audit logs older than {cutoff} | {:#}",
-            e.error
-          );
-          break;
+    if audit_days > 0 {
+      let cutoff = chrono::Utc::now()
+        - chrono::TimeDelta::days(i64::from(audit_days));
+      let mut pruned = 0;
+      loop {
+        match prune_logs_before(cutoff, PRUNE_BATCH).await {
+          Ok(0) => break,
+          Ok(count) => pruned += count,
+          Err(e) => {
+            warn!(
+              "Failed to prune audit logs older than {cutoff} | {:#}",
+              e.error
+            );
+            break;
+          }
         }
       }
+      if pruned > 0 {
+        info!(
+          "Pruned {pruned} audit log record(s) older than {cutoff} \
+          ({audit_days} day retention)"
+        );
+      }
     }
-    if pruned > 0 {
-      info!(
-        "Pruned {pruned} audit log record(s) older than {cutoff} \
-        ({retention_days} day retention)"
-      );
+    if device_days > 0 {
+      let cutoff = chrono::Utc::now()
+        - chrono::TimeDelta::days(i64::from(device_days));
+      let mut pruned = 0;
+      loop {
+        match prune_hook_runs_before(cutoff, PRUNE_BATCH).await {
+          Ok(0) => break,
+          Ok(count) => pruned += count,
+          Err(e) => {
+            warn!(
+              "Failed to prune hook runs older than {cutoff} | {:#}",
+              e.error
+            );
+            break;
+          }
+        }
+      }
+      if pruned > 0 {
+        info!(
+          "Pruned {pruned} hook run record(s) older than {cutoff} \
+          ({device_days} day retention)"
+        );
+      }
+    }
+    if device_cap > 0 {
+      match prune_hook_runs_over_cap(i64::from(device_cap)).await {
+        Ok(0) => {}
+        Ok(pruned) => info!(
+          "Pruned {pruned} hook run record(s) past their device's \
+          {device_cap} newest"
+        ),
+        Err(e) => warn!(
+          "Failed to prune hook runs over the device cap | {:#}",
+          e.error
+        ),
+      }
     }
     tokio::time::sleep(PRUNE_INTERVAL).await;
   }

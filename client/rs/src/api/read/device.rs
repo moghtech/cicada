@@ -7,6 +7,7 @@ use crate::{
   entities::{
     I64, Iso8601Timestamp,
     device::{DeviceId, DeviceRecord, DeviceSortBy},
+    hook_run::{HookRunRecord, HookRunSortBy},
   },
 };
 
@@ -158,3 +159,65 @@ pub struct GetDevicePublicKeyInfoResponse {
   /// is down to a third of `max_age_seconds`.
   pub expires_in_seconds: Option<I64>,
 }
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/ListHookRuns",
+  description = "List the change hook runs a device reported.",
+  request_body(content = ListHookRuns),
+  responses(
+    (status = 200, description = "List of hook runs", body = [HookRunRecord]),
+    (status = 403, description = "Needs device:read on the device", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find device with given id", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn list_hook_runs() {}
+
+/// List the change hook runs a device reported, most recent first:
+/// each attempt with its trigger, the changed mounts, its duration,
+/// what the action reported and what it failed with. Needs
+/// `device:read` on the device (within the caller's managed
+/// groups), like its keys. The log is pruned to the Core config's
+/// `device_log_retention_cap` / `device_log_retention_days`.
+/// Response: [ListHookRunsResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(ListHookRunsResponse)]
+#[error(mogh_error::Error)]
+pub struct ListHookRuns {
+  /// The device id
+  pub device: DeviceId,
+  /// Only list failed runs (`true`) or successful ones (`false`).
+  /// Unset: both.
+  pub failed: Option<bool>,
+  /// Only list runs whose hook, action, mounts, error or output
+  /// contains every term as a case insensitive substring.
+  /// Empty: no term filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `30`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [HookRunSortBy::CreatedAt].
+  #[serde(default)]
+  pub sort_by: HookRunSortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [HookRunSortBy]).
+  pub sort_desc: Option<bool>,
+}
+
+/// Response for [ListHookRuns].
+#[typeshare]
+pub type ListHookRunsResponse = Vec<HookRunRecord>;

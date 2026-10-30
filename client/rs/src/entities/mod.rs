@@ -31,6 +31,8 @@ pub mod external_login;
 pub mod filesystem;
 /// Assign groups to users and devices for access
 pub mod group;
+/// The hook runs devices report, for the device page's hook log.
+pub mod hook_run;
 /// The audit trail of read / write api requests.
 pub mod log;
 /// External login providers (OIDC / Github / Google) stored on

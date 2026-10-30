@@ -689,8 +689,8 @@ export enum Capability {
 	 */
 	DeviceList = "device:list",
 	/**
-	 * Read full device records, their public keys and recovery keys
-	 * included.
+	 * Read full device records, their public keys, recovery keys and
+	 * hook runs included.
 	 */
 	DeviceRead = "device:read",
 	/** Create devices. */
@@ -2628,6 +2628,8 @@ export type GetSecretResponse = SecretEntity;
 /** Response for [GetUser]. */
 export type GetUserResponse = UserEntity;
 
+export type HookRunId = string;
+
 export type I64 = number;
 
 /** Response for [InitializeEncryptionKey]. */
@@ -2855,6 +2857,79 @@ export interface GroupEntity {
 
 /** Response for [ListGroups]. */
 export type ListGroupsResponse = GroupEntity[];
+
+/** What reported the change a hook ran for. */
+export enum HookTrigger {
+	/** A sync pass wrote different bytes to the mount's target. */
+	Sync = "Sync",
+	/**
+	 * Core pushed a change event for a FUSE mount, which serves its
+	 * contents live and writes nothing.
+	 */
+	Event = "Event",
+}
+
+/**
+ * One run of a device's change hook: a periphery reports each
+ * attempt to Core right after it finishes
+ * ([crate::api::write::ReportHookRun]), and the device page lists
+ * them ([crate::api::read::ListHookRuns]). The record carries what
+ * the periphery's own log line says about the run: the hook (its
+ * spec with credentials redacted), the action, the change it ran
+ * for, how long it took, what it reported while it ran, and what
+ * it failed with. Rows are deleted with their device, and pruned
+ * to the Core config's `device_log_retention_cap` /
+ * `device_log_retention_days`.
+ */
+export interface HookRunRecord {
+	/** The unique hook run id */
+	id: HookRunId;
+	/** The device the hook ran on. */
+	device: DeviceId;
+	/**
+	 * The hook, as the device's config spells it with credentials
+	 * redacted (the spec `mounts|action=target|...`).
+	 */
+	hook: string;
+	/** What the action did, one line, eg. `container restart app`. */
+	action: string;
+	/** What reported the change the hook ran for. */
+	trigger: HookTrigger;
+	/** The changed mounts' names. */
+	mounts: string[];
+	/** The changed mounts' mountpoints, parallel to `mounts`. */
+	mountpoints: string[];
+	/** The environments of the changed mounts, in order, deduped. */
+	environments: string[];
+	/**
+	 * Which attempt at this change the run was, counting from 1:
+	 * a failed run is retried with backoff until `max_attempts`.
+	 */
+	attempt: number;
+	/**
+	 * The most attempts the change gets (the hook's retries plus
+	 * the first run).
+	 */
+	max_attempts: number;
+	/** How long the run took, in milliseconds. */
+	duration_ms: U64;
+	/** What the run failed with; null when it succeeded. */
+	error?: string;
+	/**
+	 * What the action reported while it ran (an exec's output, an
+	 * http response, the containers acted on), bounded; null when
+	 * it reported nothing.
+	 */
+	output?: string;
+	/**
+	 * When Core recorded the run (the device reports right after
+	 * the run finishes), as ISO8601 timestamp.
+	 */
+	created_at: Iso8601Timestamp;
+}
+
+/** Response for [ListHookRuns]. */
+export type ListHookRunsResponse = HookRunRecord[];
 
 export type LoginProviderId = string;
 
@@ -3365,6 +3440,9 @@ export type RefreshFilesystemResponse = FilesystemRecord;
 
 /** Response for [RefreshProvider]. */
 export type RefreshProviderResponse = ProviderRecord;
+
+/** Response for [ReportHookRun]. */
+export type ReportHookRunResponse = HookRunRecord;
 
 /** Response for [ResetRole]. */
 export type ResetRoleResponse = RoleEntity;
@@ -7136,6 +7214,64 @@ export interface ListGroups {
 }
 
 /**
+ * The sortable [crate::api::read::ListHookRuns] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum HookRunSortBy {
+	/** Sort by run time, most recent first. Default. */
+	CreatedAt = "CreatedAt",
+	/** Sort by hook label (case insensitive), A to Z. */
+	Hook = "Hook",
+	/** Sort by run duration, longest first. */
+	Duration = "Duration",
+}
+
+/**
+ * List the change hook runs a device reported, most recent first:
+ * each attempt with its trigger, the changed mounts, its duration,
+ * what the action reported and what it failed with. Needs
+ * `device:read` on the device (within the caller's managed
+ * groups), like its keys. The log is pruned to the Core config's
+ * `device_log_retention_cap` / `device_log_retention_days`.
+ * Response: [ListHookRunsResponse].
+ */
+export interface ListHookRuns {
+	/** The device id */
+	device: DeviceId;
+	/**
+	 * Only list failed runs (`true`) or successful ones (`false`).
+	 * Unset: both.
+	 */
+	failed?: boolean;
+	/**
+	 * Only list runs whose hook, action, mounts, error or output
+	 * contains every term as a case insensitive substring.
+	 * Empty: no term filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `30`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [HookRunSortBy::CreatedAt].
+	 */
+	sort_by?: HookRunSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [HookRunSortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
  * List the external login providers stored on the database, in
  * creation order: their identity, status, configuration (client
  * secret blanked) and the encryption key their client secret rests
@@ -7909,6 +8045,56 @@ export interface RenewApiTokenResponse {
 	expires: Iso8601Timestamp;
 	/** Unchanged by renewal. */
 	max_expires: Iso8601Timestamp;
+}
+
+/**
+ * Record one finished change hook run of the calling device, which
+ * the device page's hook log lists ([ListHookRuns]). A periphery
+ * reports each attempt right after it finishes (its
+ * `disable_hook_reports` config turns that off). Device clients
+ * only; the run is recorded against the device the request
+ * authenticated as, no id is taken. Over-long fields and lists are
+ * stored cut rather than refused, telemetry never bouncing on its
+ * size. The run is not recorded to the audit trail: the hook run
+ * log is its own record, pruned to the Core config's
+ * `device_log_retention_cap` / `device_log_retention_days`.
+ * Response: [ReportHookRunResponse].
+ * 
+ * [ListHookRuns]: crate::api::read::ListHookRuns
+ */
+export interface ReportHookRun {
+	/**
+	 * The hook, as the device's config spells it with credentials
+	 * redacted (the spec `mounts|action=target|...`).
+	 */
+	hook: string;
+	/** What the action did, one line, eg. `container restart app`. */
+	action: string;
+	/** What reported the change the hook ran for. */
+	trigger: HookTrigger;
+	/** The changed mounts' names. */
+	mounts?: string[];
+	/** The changed mounts' mountpoints, parallel to `mounts`. */
+	mountpoints?: string[];
+	/** The environments of the changed mounts, in order, deduped. */
+	environments?: string[];
+	/** Which attempt at this change the run was, counting from 1. */
+	attempt: number;
+	/**
+	 * The most attempts the change gets (the hook's retries plus
+	 * the first run).
+	 */
+	max_attempts: number;
+	/** How long the run took, in milliseconds. */
+	duration_ms: U64;
+	/** What the run failed with; unset when it succeeded. */
+	error?: string;
+	/**
+	 * What the action reported while it ran (an exec's output, an
+	 * http response, the containers acted on), as redacted as the
+	 * periphery's own log lines.
+	 */
+	output?: string;
 }
 
 /**
@@ -9986,6 +10172,7 @@ export type ReadRequest =
 	| { type: "ListDevices", params: ListDevices }
 	| { type: "GetDevice", params: GetDevice }
 	| { type: "GetDevicePublicKeyInfo", params: GetDevicePublicKeyInfo }
+	| { type: "ListHookRuns", params: ListHookRuns }
 	| { type: "ListOnboardingKeys", params: ListOnboardingKeys }
 	| { type: "GetOnboardingKey", params: GetOnboardingKey }
 	| { type: "ListRecoveryKeys", params: ListRecoveryKeys }
@@ -10112,6 +10299,7 @@ export type WriteRequest =
 	| { type: "DeleteDevice", params: DeleteDevice }
 	| { type: "BatchDeleteDevices", params: BatchDeleteDevices }
 	| { type: "SendDeviceCommand", params: SendDeviceCommand }
+	| { type: "ReportHookRun", params: ReportHookRun }
 	| { type: "CreateOnboardingKey", params: CreateOnboardingKey }
 	| { type: "UpdateOnboardingKey", params: UpdateOnboardingKey }
 	| { type: "DeleteOnboardingKey", params: DeleteOnboardingKey }

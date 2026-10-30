@@ -8,6 +8,7 @@ import GroupMultiSelector from "@/components/group-multi-selector";
 import DeleteAfterDisconnectSelector from "@/components/delete-after-disconnect-selector";
 import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
+import HookRunsSection from "@/components/hook-runs-table";
 import LogsSection from "@/components/logs-table";
 import CreateRecoveryKey from "@/create/recovery-key";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
@@ -480,6 +481,8 @@ export default function DevicePage() {
             access={access}
             readable={canRead}
           />
+
+          <HookRunsSection device={device} readable={canRead} />
 
           <LogsSection lock={{ involving: device.id }} />
         </EntityPage>

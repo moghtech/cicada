@@ -21,10 +21,7 @@
 //! opens the container list, inspect, create and exec).
 
 use std::{
-  fmt,
-  os::unix::fs::FileTypeExt as _,
-  path::PathBuf,
-  sync::OnceLock,
+  fmt, os::unix::fs::FileTypeExt as _, path::PathBuf, sync::OnceLock,
   time::Duration,
 };
 
@@ -34,7 +31,7 @@ use mogh_logger::redact_url_credentials;
 use serde::Deserialize;
 
 use super::{
-  HookChange, ParseContext,
+  HookChange, ParseContext, RunOutput,
   http::{body_start, excerpt},
   signal::{Signal, parse_signal},
   spec::HookParams,
@@ -365,6 +362,7 @@ impl ContainerAction {
   pub async fn run(
     &self,
     _change: &HookChange,
+    output: &RunOutput,
   ) -> anyhow::Result<()> {
     let containers = self.resolve().await?;
     if containers.is_empty() {
@@ -373,6 +371,11 @@ impl ContainerAction {
         self.target,
         self.verb()
       );
+      output.push(format!(
+        "no container matches {}, nothing to {}",
+        self.target,
+        self.verb()
+      ));
       return Ok(());
     }
     // One after another, a rolling restart of label-matched
@@ -380,7 +383,7 @@ impl ContainerAction {
     // the attempt (the dispatcher sets none for container).
     let mut failed = None;
     for (id, name) in containers {
-      if let Err(e) = self.act(&id, &name).await {
+      if let Err(e) = self.act(&id, &name, output).await {
         failed.get_or_insert(e);
       }
     }
@@ -487,7 +490,12 @@ impl ContainerAction {
     )
   }
 
-  async fn act(&self, id: &str, name: &str) -> anyhow::Result<()> {
+  async fn act(
+    &self,
+    id: &str,
+    name: &str,
+    output: &RunOutput,
+  ) -> anyhow::Result<()> {
     let (request, what) = match &self.signal {
       Some(signal) => (
         self.client.post(format!(
@@ -515,38 +523,49 @@ impl ContainerAction {
     match status.as_u16() {
       204 => {
         info!("[HOOK] container: {what}: done");
+        output.push(format!("{what}: done"));
         Ok(())
       }
       304 => {
         info!("[HOOK] container: {what}: already done");
+        output.push(format!("{what}: already done"));
         Ok(())
       }
       409 => {
+        let message = error_message(response).await;
         info!(
-          "[HOOK] container: container {name} is not running, nothing to {} | {}",
+          "[HOOK] container: container {name} is not running, nothing to {} | {message}",
           self.verb(),
-          error_message(response).await
         );
+        output.push(format!(
+          "container {name} is not running, nothing to {}",
+          self.verb()
+        ));
         Ok(())
       }
       404 => {
         warn!(
           "[HOOK] container: no such container: {name} | check the name / label of the hook"
         );
+        output.push(format!("no such container: {name}"));
         Ok(())
       }
       403 => {
+        let message = error_message(response).await;
         warn!(
-          "[HOOK] container: {what}: denied ({}) | a socket proxy must allow it (tecnativa/docker-socket-proxy: POST=1 ALLOW_RESTARTS=1, and CONTAINERS=1 for label targeting)",
-          error_message(response).await
+          "[HOOK] container: {what}: denied ({message}) | a socket proxy must allow it (tecnativa/docker-socket-proxy: POST=1 ALLOW_RESTARTS=1, and CONTAINERS=1 for label targeting)"
         );
+        output.push(format!("{what}: denied ({message})"));
         Ok(())
       }
       400..=499 => {
+        let message = error_message(response).await;
         warn!(
-          "[HOOK] container: {what}: {status}, not retrying | {}",
-          error_message(response).await
+          "[HOOK] container: {what}: {status}, not retrying | {message}"
         );
+        output.push(format!(
+          "{what}: {status}, not retrying | {message}"
+        ));
         Ok(())
       }
       _ => Err(anyhow!(
@@ -762,25 +781,29 @@ mod tests {
     .await;
 
     let kill = action("app", "signal=HUP", &base);
-    kill.run(&change()).await.unwrap();
+    kill.run(&change(), &RunOutput::new()).await.unwrap();
     let request = requests.recv().await.unwrap();
     assert_eq!(request.method, "POST");
     assert_eq!(request.path, "/containers/app/kill?signal=SIGHUP");
 
     // Not running, missing, denied: done, no retry.
-    kill.run(&change()).await.unwrap();
+    kill.run(&change(), &RunOutput::new()).await.unwrap();
     requests.recv().await.unwrap();
-    kill.run(&change()).await.unwrap();
+    kill.run(&change(), &RunOutput::new()).await.unwrap();
     requests.recv().await.unwrap();
-    kill.run(&change()).await.unwrap();
+    kill.run(&change(), &RunOutput::new()).await.unwrap();
     requests.recv().await.unwrap();
     // A daemon error is retried.
-    let err = kill.run(&change()).await.unwrap_err().to_string();
+    let err = kill
+      .run(&change(), &RunOutput::new())
+      .await
+      .unwrap_err()
+      .to_string();
     assert!(err.contains("500") && err.contains("boom"), "{err}");
     requests.recv().await.unwrap();
 
     let restart = action("app", "timeout=5", &base);
-    restart.run(&change()).await.unwrap();
+    restart.run(&change(), &RunOutput::new()).await.unwrap();
     let request = requests.recv().await.unwrap();
     assert_eq!(request.path, "/containers/app/restart?t=5");
   }
@@ -813,10 +836,11 @@ mod tests {
     let kill = action("app", "signal=HUP", &kill_base);
 
     let change = change();
+    let output = RunOutput::new();
     let (restarted, ceilinged, killed) = tokio::join!(
-      restart.run(&change),
-      ceiling.run(&change),
-      kill.run(&change)
+      restart.run(&change, &output),
+      ceiling.run(&change, &output),
+      kill.run(&change, &output)
     );
     restarted.unwrap();
     ceilinged.unwrap();
@@ -842,7 +866,7 @@ mod tests {
     .await;
 
     let action = action("label:cicada.reload=app", "", &base);
-    action.run(&change()).await.unwrap();
+    action.run(&change(), &RunOutput::new()).await.unwrap();
     let list = requests.recv().await.unwrap();
     assert_eq!(list.method, "GET");
     let (path, query) = list.path.split_once('?').unwrap();
@@ -868,9 +892,9 @@ mod tests {
     );
 
     // No match: nothing posted. Denied: nothing posted either.
-    action.run(&change()).await.unwrap();
+    action.run(&change(), &RunOutput::new()).await.unwrap();
     requests.recv().await.unwrap();
-    action.run(&change()).await.unwrap();
+    action.run(&change(), &RunOutput::new()).await.unwrap();
     requests.recv().await.unwrap();
     assert!(requests.try_recv().is_err());
   }

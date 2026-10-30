@@ -252,14 +252,20 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
       ),
     );
 
-    // Prune audit log records past the retention window, once now
-    // and then hourly. Zero days keeps the trail forever.
-    if config.audit_log_retention_days > 0 {
+    // Prune audit log records and the devices' hook run logs past
+    // their retention settings, once now and then hourly. Zero
+    // keeps forever (or, for the cap, uncapped).
+    if config.audit_log_retention_days > 0
+      || config.device_log_retention_days > 0
+      || config.device_log_retention_cap > 0
+    {
       tokio::spawn(
         crate::audit::prune_loop(
           config.audit_log_retention_days,
+          config.device_log_retention_days,
+          config.device_log_retention_cap,
         )
-        .instrument(info_span!(parent: None, "AuditLogPrune")),
+        .instrument(info_span!(parent: None, "RetentionPrune")),
       );
     }
 

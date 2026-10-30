@@ -497,6 +497,22 @@ audit_read_dedupe_disabled = false
 ## Default: 90
 audit_log_retention_days = 90
 
+## How many hook runs each device's log keeps (the change hook runs
+## devices report, shown on the device page). Each report cuts the
+## device's log to its newest records under this cap, and the
+## retention task backstops it, so a lowered cap applies on the
+## task's next pass. Set to 0 for no cap.
+## Env: CICADA_DEVICE_LOG_RETENTION_CAP
+## Default: 500
+device_log_retention_cap = 500
+
+## How many days hook run records are kept, pruned by the same task
+## as the audit logs. Set to 0 to keep records for as long as
+## device_log_retention_cap allows.
+## Env: CICADA_DEVICE_LOG_RETENTION_DAYS
+## Default: 90
+device_log_retention_days = 90
+
 ############
 # Security #
 ############

@@ -301,6 +301,8 @@ mod tests {
     "CICADA_DISABLE_DEVICE_IMPLIED_GROUP_ACCESS" = "false" => |c| c.disable_device_implied_group_access == Some(false);
     "CICADA_AUDIT_READ_DEDUPE_DISABLED" = "true" => |c| c.audit_read_dedupe_disabled;
     "CICADA_AUDIT_LOG_RETENTION_DAYS" = "30" => |c| c.audit_log_retention_days == 30;
+    "CICADA_DEVICE_LOG_RETENTION_CAP" = "100" => |c| c.device_log_retention_cap == 100;
+    "CICADA_DEVICE_LOG_RETENTION_DAYS" = "14" => |c| c.device_log_retention_days == 14;
     "CICADA_LOGGING_LEVEL" = "debug" => |c| c.logging.level == LogLevel::Debug;
     "CICADA_LOGGING_STDIO" = "json" => |c| c.logging.stdio == StdioLogMode::Json;
     "CICADA_LOGGING_PRETTY" = "true" => |c| c.logging.pretty;

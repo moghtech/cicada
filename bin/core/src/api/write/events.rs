@@ -235,6 +235,8 @@ impl WriteRequest {
       | DeleteDevice(_)
       | BatchDeleteDevices(_)
       | SendDeviceCommand(_)
+      // A device's own telemetry: changes nothing any mount serves.
+      | ReportHookRun(_)
       | CreateOnboardingKey(_)
       | UpdateOnboardingKey(_)
       | DeleteOnboardingKey(_)

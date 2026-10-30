@@ -1,0 +1,104 @@
+use serde::{Deserialize, Serialize};
+use strum::{AsRefStr, Display, EnumString};
+use typeshare::typeshare;
+
+use crate::entities::{Iso8601Timestamp, U64, device::DeviceId};
+
+/// One run of a device's change hook: a periphery reports each
+/// attempt to Core right after it finishes
+/// ([crate::api::write::ReportHookRun]), and the device page lists
+/// them ([crate::api::read::ListHookRuns]). The record carries what
+/// the periphery's own log line says about the run: the hook (its
+/// spec with credentials redacted), the action, the change it ran
+/// for, how long it took, what it reported while it ran, and what
+/// it failed with. Rows are deleted with their device, and pruned
+/// to the Core config's `device_log_retention_cap` /
+/// `device_log_retention_days`.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct HookRunRecord {
+  /// The unique hook run id
+  pub id: HookRunId,
+  /// The device the hook ran on.
+  pub device: DeviceId,
+  /// The hook, as the device's config spells it with credentials
+  /// redacted (the spec `mounts|action=target|...`).
+  pub hook: String,
+  /// What the action did, one line, eg. `container restart app`.
+  pub action: String,
+  /// What reported the change the hook ran for.
+  pub trigger: HookTrigger,
+  /// The changed mounts' names.
+  pub mounts: Vec<String>,
+  /// The changed mounts' mountpoints, parallel to `mounts`.
+  pub mountpoints: Vec<String>,
+  /// The environments of the changed mounts, in order, deduped.
+  pub environments: Vec<String>,
+  /// Which attempt at this change the run was, counting from 1:
+  /// a failed run is retried with backoff until `max_attempts`.
+  pub attempt: u32,
+  /// The most attempts the change gets (the hook's retries plus
+  /// the first run).
+  pub max_attempts: u32,
+  /// How long the run took, in milliseconds.
+  pub duration_ms: U64,
+  /// What the run failed with; null when it succeeded.
+  pub error: Option<String>,
+  /// What the action reported while it ran (an exec's output, an
+  /// http response, the containers acted on), bounded; null when
+  /// it reported nothing.
+  pub output: Option<String>,
+  /// When Core recorded the run (the device reports right after
+  /// the run finishes), as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub created_at: Iso8601Timestamp,
+}
+
+#[typeshare(serialized_as = "string")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct HookRunId(pub String);
+
+crate::resource_id!(HookRunId, "hookrun");
+
+/// What reported the change a hook ran for.
+#[typeshare]
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Hash,
+  Serialize,
+  Deserialize,
+  Display,
+  EnumString,
+  AsRefStr,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum HookTrigger {
+  /// A sync pass wrote different bytes to the mount's target.
+  Sync,
+  /// Core pushed a change event for a FUSE mount, which serves its
+  /// contents live and writes nothing.
+  Event,
+}
+
+/// The sortable [crate::api::read::ListHookRuns] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum HookRunSortBy {
+  /// Sort by run time, most recent first. Default.
+  #[default]
+  CreatedAt,
+  /// Sort by hook label (case insensitive), A to Z.
+  Hook,
+  /// Sort by run duration, longest first.
+  Duration,
+}

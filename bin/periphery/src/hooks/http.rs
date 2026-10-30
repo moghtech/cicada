@@ -17,7 +17,7 @@ use cicada_client::reqwest::{
 use mogh_logger::redact_url_credentials;
 
 use super::{
-  HookChange,
+  HookChange, RunOutput,
   spec::{HookParams, ParseContext},
 };
 
@@ -546,7 +546,11 @@ impl HttpAction {
     description
   }
 
-  pub async fn run(&self, change: &HookChange) -> anyhow::Result<()> {
+  pub async fn run(
+    &self,
+    change: &HookChange,
+    output: &RunOutput,
+  ) -> anyhow::Result<()> {
     let authorization = self.bearer.is_some()
       || self.headers.iter().any(|(name, _)| *name == AUTHORIZATION);
     let url =
@@ -572,20 +576,28 @@ impl HttpAction {
     })?;
     let status = response.status();
     let body = body_start(response).await;
-    classify(status, &what, &body)
+    classify(status, &what, &body, output)
   }
 }
 
 /// What a response means for the hook: done, done but worth a
-/// warning, or worth a retry.
+/// warning, or worth a retry. The answer (and, past 2xx, an excerpt
+/// of its body) goes to `output`; a retried failure carries them in
+/// its error instead.
 fn classify(
   status: StatusCode,
   what: &str,
   body: &str,
+  output: &RunOutput,
 ) -> anyhow::Result<()> {
   match status.as_u16() {
     200..=299 => {
       info!("[HOOK] http: {what}: {status}");
+      output.push(if body.trim().is_empty() {
+        status.to_string()
+      } else {
+        format!("{status} | {}", excerpt(body))
+      });
       Ok(())
     }
     408 | 429 => {
@@ -596,6 +608,8 @@ fn classify(
         "[HOOK] http: {what}: {status}, not retrying | {}",
         excerpt(body)
       );
+      output
+        .push(format!("{status}, not retrying | {}", excerpt(body)));
       Ok(())
     }
     _ => Err(anyhow!("http: {what}: {status} | {}", excerpt(body))),
@@ -864,7 +878,7 @@ mod tests {
       action.describe(),
       format!("PATCH {base}/hook?{}", empty_or_redacted("x"))
     );
-    action.run(&change()).await.unwrap();
+    action.run(&change(), &RunOutput::new()).await.unwrap();
     let request = requests.recv().await.unwrap();
     assert_eq!(request.method, "PATCH");
     assert_eq!(request.path, "/hook?x=1");
@@ -884,7 +898,7 @@ mod tests {
 
     // A token file gone at fire time is a (retryable) failure.
     std::fs::remove_file(&token).unwrap();
-    assert!(action.run(&change()).await.is_err());
+    assert!(action.run(&change(), &RunOutput::new()).await.is_err());
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -950,7 +964,7 @@ mod tests {
       hook.describe(),
       format!("POST file:{}", file.display())
     );
-    hook.run(&change()).await.unwrap();
+    hook.run(&change(), &RunOutput::new()).await.unwrap();
     assert_eq!(
       requests.recv().await.unwrap().path,
       "/services/T0/B0/token-one"
@@ -960,7 +974,10 @@ mod tests {
     // names the file, never the url.
     std::fs::write(&file, format!("{base}/services/T0/B0/token-two"))
       .unwrap();
-    let err = format!("{:#}", hook.run(&change()).await.unwrap_err());
+    let err = format!(
+      "{:#}",
+      hook.run(&change(), &RunOutput::new()).await.unwrap_err()
+    );
     assert!(
       err.contains("500")
         && err.contains(&format!("file:{}", file.display())),
@@ -975,16 +992,25 @@ mod tests {
     // A url file turned bad, emptied or removed fails the run (a
     // retry may find it fixed), the error naming only the file.
     std::fs::write(&file, "ftp://host/token-three").unwrap();
-    let err = format!("{:#}", hook.run(&change()).await.unwrap_err());
+    let err = format!(
+      "{:#}",
+      hook.run(&change(), &RunOutput::new()).await.unwrap_err()
+    );
     assert!(
       err.contains("scheme") && !err.contains("token-"),
       "{err}"
     );
     std::fs::write(&file, "\n").unwrap();
-    let err = format!("{:#}", hook.run(&change()).await.unwrap_err());
+    let err = format!(
+      "{:#}",
+      hook.run(&change(), &RunOutput::new()).await.unwrap_err()
+    );
     assert!(err.contains("holds no url"), "{err}");
     std::fs::remove_file(&file).unwrap();
-    let err = format!("{:#}", hook.run(&change()).await.unwrap_err());
+    let err = format!(
+      "{:#}",
+      hook.run(&change(), &RunOutput::new()).await.unwrap_err()
+    );
     assert!(err.contains("webhook.url"), "{err}");
 
     // Credentials next to bearer= are refused at run time too,
@@ -1000,8 +1026,10 @@ mod tests {
       ),
     )
     .unwrap();
-    let err =
-      format!("{:#}", bearer.run(&change()).await.unwrap_err());
+    let err = format!(
+      "{:#}",
+      bearer.run(&change(), &RunOutput::new()).await.unwrap_err()
+    );
     assert!(
       err.contains("credentials") && !err.contains("token-"),
       "{err}"
@@ -1020,12 +1048,20 @@ mod tests {
     ])
     .await;
     let hook = action(&format!("{base}/reload"), "");
-    hook.run(&change()).await.unwrap();
-    hook.run(&change()).await.unwrap();
-    hook.run(&change()).await.unwrap();
-    let err = hook.run(&change()).await.unwrap_err().to_string();
+    hook.run(&change(), &RunOutput::new()).await.unwrap();
+    hook.run(&change(), &RunOutput::new()).await.unwrap();
+    hook.run(&change(), &RunOutput::new()).await.unwrap();
+    let err = hook
+      .run(&change(), &RunOutput::new())
+      .await
+      .unwrap_err()
+      .to_string();
     assert!(err.contains("429"), "{err}");
-    let err = hook.run(&change()).await.unwrap_err().to_string();
+    let err = hook
+      .run(&change(), &RunOutput::new())
+      .await
+      .unwrap_err()
+      .to_string();
     assert!(err.contains("500") && err.contains("boom"), "{err}");
     for _ in 0..5 {
       assert_eq!(requests.recv().await.unwrap().method, "POST");
@@ -1039,13 +1075,18 @@ mod tests {
       drop(listener);
       format!("http://{addr}/")
     };
-    assert!(action(&refused, "").run(&change()).await.is_err());
+    assert!(
+      action(&refused, "")
+        .run(&change(), &RunOutput::new())
+        .await
+        .is_err()
+    );
 
     // No answer within the timeout: a failure, retried.
     let silent = serve_silent().await;
     let started = std::time::Instant::now();
     let err = action(&format!("{silent}/"), "timeout=1s")
-      .run(&change())
+      .run(&change(), &RunOutput::new())
       .await
       .unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(5), "{err:#}");
@@ -1065,10 +1106,10 @@ mod tests {
       hook.describe(),
       format!("POST /-/reload via {}", socket.display())
     );
-    hook.run(&change()).await.unwrap();
+    hook.run(&change(), &RunOutput::new()).await.unwrap();
     assert_eq!(requests.recv().await.unwrap().path, "/-/reload");
     action("-/reload?from=cicada", &unix)
-      .run(&change())
+      .run(&change(), &RunOutput::new())
       .await
       .unwrap();
     assert_eq!(
@@ -1079,7 +1120,7 @@ mod tests {
     let file = dir.join("hook.path");
     std::fs::write(&file, "/-/reload\n").unwrap();
     action(&format!("file:{}", file.display()), &unix)
-      .run(&change())
+      .run(&change(), &RunOutput::new())
       .await
       .unwrap();
     assert_eq!(requests.recv().await.unwrap().path, "/-/reload");
@@ -1145,7 +1186,7 @@ mod tests {
         config.display()
       ),
     );
-    action.run(&change()).await.unwrap();
+    action.run(&change(), &RunOutput::new()).await.unwrap();
     let request = requests.recv().await.unwrap();
     assert_eq!(
       request.header("content-type"),
@@ -1157,10 +1198,10 @@ mod tests {
     );
     // The file is read each run.
     std::fs::write(&config, "respond ok\n").unwrap();
-    action.run(&change()).await.unwrap();
+    action.run(&change(), &RunOutput::new()).await.unwrap();
     assert_eq!(requests.recv().await.unwrap().body, "respond ok\n");
     std::fs::remove_file(&config).unwrap();
-    assert!(action.run(&change()).await.is_err());
+    assert!(action.run(&change(), &RunOutput::new()).await.is_err());
     let mut params = HookParams::new("body=file:");
     let ctx = ParseContext {
       default_mount_root: Path::new("/run/cicada"),

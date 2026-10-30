@@ -631,3 +631,13 @@ flowchart LR
 - On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents.
 - With the default `clear=true` option, the shutdown cleared every file. The refill on the next start is not considered a change and no hook runs.
 - A Kubernetes Secret is left in place instead, so a restart finds it holding the current values and no hook runs.
+
+### Run history
+
+Periphery reports each hook run to Cicada Core immediately after it finishes. The device page lists the runs in its **Hook Runs** section, including the trigger, the changed mounts, and any outputs or errors. The reported text is redacted like Periphery's own log lines. The output of an `exec=` command is whatever the command printed, so a script that prints secret values shows them to every holder of `device:read`.
+
+:::warning
+The output of an `exec=` command is recorded here, so a script that prints secret values shows them to every holder of `device:read`. Set `disable_hook_reports = true` on Periphery (`CICADA_DISABLE_HOOK_REPORTS`) to turn the reports off.
+:::
+
+Core keeps the newest 500 runs per device and drops runs older than 90 days. The Core config fields `device_log_retention_cap` and `device_log_retention_days` adjust these bounds, and `0` disables pruning by that dimension.

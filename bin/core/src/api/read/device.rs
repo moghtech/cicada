@@ -1,6 +1,6 @@
 use cicada_client::api::read::{
   GetDevice, GetDevicePublicKeyInfo, GetDevicePublicKeyInfoResponse,
-  ListDevices,
+  ListDevices, ListHookRuns,
 };
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _, StatusCode,
@@ -15,7 +15,7 @@ use crate::{
   auth::middleware::Client,
   db::{
     query,
-    sql::{Page, Sort},
+    sql::{Page, Sort, id_uuid},
   },
   permission::Access,
   ws::registry,
@@ -59,6 +59,29 @@ impl Resolve<ReadArgs> for GetDevice {
     registry::overlay_connection(&mut device);
     redact_unreached(&access, std::slice::from_mut(&mut device));
     Ok(device)
+  }
+}
+
+impl Resolve<ReadArgs> for ListHookRuns {
+  async fn resolve(
+    self,
+    ReadArgs { client, .. }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    // The runs are the device record's read, like its public and
+    // recovery keys: `device:read` reaching the device.
+    let access = Access::of(client).await?;
+    access.require(Capability::DeviceRead)?;
+    // 404 on an unknown device, not an empty list.
+    let device = query::device::get_device(&self.device.0).await?;
+    access.ensure_reaches(Capability::DeviceRead, &device.groups)?;
+    query::hook_run::list_hook_runs(
+      id_uuid(&device.id)?,
+      self.failed,
+      &self.terms,
+      Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
+    )
+    .await
   }
 }
 

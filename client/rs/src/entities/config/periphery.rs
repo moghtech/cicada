@@ -490,6 +490,16 @@ pub struct PeripheryConfig {
   #[serde(default, deserialize_with = "spec_list")]
   pub hooks: Vec<String>,
 
+  /// Periphery reports each change hook run to Core right after it
+  /// finishes, for the device page's hook log: the hook, the
+  /// change, the attempt, its duration, what the action reported
+  /// and what it failed with, as redacted as the periphery's own
+  /// log lines. This turns the reports off; the runs then show in
+  /// the periphery's log alone.
+  /// Default: false
+  #[serde(default)]
+  pub disable_hook_reports: bool,
+
   /// Where the container engine's API is for `container=` hooks: the
   /// Docker Engine API, which Docker serves and Podman serves as its
   /// compatibility API (`podman.socket`). In `DOCKER_HOST` /
@@ -755,6 +765,7 @@ impl Default for PeripheryConfig {
       filesystems: Default::default(),
       environments: Default::default(),
       hooks: Default::default(),
+      disable_hook_reports: Default::default(),
       container_host: Default::default(),
       kubernetes_api: Default::default(),
       kubernetes_token_path: default_kubernetes_token_path(),
@@ -811,6 +822,7 @@ impl PeripheryConfig {
         .iter()
         .map(|spec| sanitize_hook_spec(spec))
         .collect(),
+      disable_hook_reports: self.disable_hook_reports,
       container_host: redact_url_credentials(&self.container_host),
       kubernetes_api: redact_url_credentials(&self.kubernetes_api),
       kubernetes_token_path: self.kubernetes_token_path.clone(),

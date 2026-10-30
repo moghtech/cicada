@@ -1,7 +1,8 @@
 use cicada_client::api::write::{
   AddDevicePublicKey, BatchDeleteDevices, CreateDevice, DeleteDevice,
-  RetireOtherDevicePublicKeys, RetireOtherDevicePublicKeysResponse,
-  SendDeviceCommand, SendDeviceCommandResponse, UpdateDevice,
+  ReportHookRun, RetireOtherDevicePublicKeys,
+  RetireOtherDevicePublicKeysResponse, SendDeviceCommand,
+  SendDeviceCommandResponse, UpdateDevice,
 };
 use cicada_client::api::ws::{
   CoreWsFrame, KICK_KEY_REMOVED, WsCommand,
@@ -352,6 +353,45 @@ impl Resolve<WriteArgs> for AddDevicePublicKey {
     // mounts' connection before the new key is even in use.
     query::device::add_device_public_key(&device.id, &self.public_key)
       .await
+  }
+}
+
+impl Resolve<WriteArgs> for ReportHookRun {
+  #[instrument(
+    "ReportHookRun",
+    skip_all,
+    fields(
+      operator = %client,
+      hook = self.hook,
+      attempt = self.attempt,
+      failed = self.error.is_some(),
+    )
+  )]
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    // A device reports its own runs, like the key self-ops: no id
+    // is taken, so nothing can write another device's log.
+    let Client::Device(device) = client else {
+      return Err(
+        anyhow!(
+          "This method is only for device clients: a device \
+          reports its own hook runs"
+        )
+        .status_code(StatusCode::FORBIDDEN),
+      );
+    };
+    // Over-long fields are stored cut (create_hook_run's bounds):
+    // telemetry never bounces on its size. The insert prunes the
+    // device's log to the configured cap; the retention task
+    // backstops it and ages rows out.
+    query::hook_run::create_hook_run(
+      crate::db::sql::id_uuid(&device.id)?,
+      crate::config::core_config().device_log_retention_cap,
+      self,
+    )
+    .await
   }
 }
 
