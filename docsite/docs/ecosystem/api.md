@@ -55,7 +55,7 @@ curl -X POST https://cicada.example.com/write/CreateApiToken \
 
 ## Signing keys
 
-A **signing key** is an Ed25519 key pair used for signature based authentication. Cicada stores only the public key used to verify the key's signatures. The private key is never sent directly. It can be disabled, expire, and be restricted to source IPs.
+A **signing key** is an Ed25519 key pair used for signature based authentication. Cicada stores only the public key used to verify the key's signatures. The private key is never sent directly. It can be disabled, expire, and be restricted to source IPs. See [Managing keys](../access-control/index.md#managing-keys).
 
 ### Signed requests
 
@@ -87,7 +87,7 @@ curl "$address$path" \
   --data "$body"
 ```
 
-With the Rust client:
+With the Rust client, [`cicada_client`](https://crates.io/crates/cicada_client):
 
 ```rust
 use cicada_client::{
@@ -105,90 +105,28 @@ let client = CicadaClient::signing_key("https://cicada.example.com", &private_ke
   .build()?;
 
 let version = client.read(GetVersion {}).await?;
-// The auth API's requests are signed too.
-let me = client.auth_manage(GetUserId {}).await?;
 ```
 
 The Terraform provider accepts the private key as [`signing_key`](./terraform.md#signing-keys) (`CICADA_SIGNING_KEY`).
 
-### Managing signing keys
-
-You manage your own keys with the rules of API keys. The profile page's inline edits (rename, enable, source IPs) are `UpdateSigningKey`, and `DeleteSigningKey` on `/auth/manage` deletes one of your own keys by its public key, with no recent login needed. A client holding [`user:credential`](../access-control/roles-and-capabilities.md#users) also manages the keys of users without admin in its [managed groups](../access-control/index.md#identity-scope), and admins manage every key. Only an admin manages another admin's key. The public key never changes, so replace a key by creating another. See [Managing keys](../access-control/index.md#managing-keys).
-
-## Pagination, search, and sorting
-
-`List*` requests accept `limit`, `page`, and `terms`. `limit` is the items per page, default `30`, and an explicit `0` disables pagination. `page` is zero-indexed. `terms` is a server-side search returning only entries whose name contains every term as a case-insensitive substring. It accepts at most 10 terms of at most 256 characters each, and a `400` otherwise. Responses are bare arrays with no total. A listing without `limit` returns only its first 30 entries, so pass `limit: 0` for everything, or page until a page comes back short.
-
-```bash
-curl https://cicada.example.com/read/ListSecrets \
-  --header "Content-Type: application/json" \
-  --header "X-Api-Key: your_api_key" \
-  --header "X-Api-Secret: your_api_secret" \
-  --data '{ "terms": ["db"], "sort_by": "UpdatedAt", "limit": 50, "page": 0 }'
-```
-
-Most listings also accept `sort_by`, one of the resource's sortable columns, and `sort_desc`. Sorting happens server-side **before** paging, so page 2 really is the next slice of the same ordering. The UI tables' column headers drive these same params. Omitting `sort_by` keeps each listing's default order. Omitting `sort_desc` uses the column's natural direction, and passing it forces descending or ascending. Each listing's columns, its default order, and its filters (by group, by provider) are in the [reference](#openapi-docs).
-
-- `ListLogs` is the exception. It answers at most 1000 entries per request, since the audit trail grows without bound. `limit: 0` and any larger limit page by 1000, so page through the rest.
-- A filter runs in the query, before paging. An empty list means no filter. A group filter accepts at most 100 groups of at most 256 characters each, and a `400` otherwise.
-- The policies applying to a user are those of its groups and of `*`. Filter `ListPolicies` with `[...groups, "*"]`. A device's are those of its groups alone.
-- `ListGroups` and the `ListArchived*` listings accept `terms` / `limit` / `page` but have a fixed order. `ListArchive`, `ListRoles`, and `ListCapabilities` accept no parameters and return every entry.
-
-## Batch requests
-
-Every kind with a multi-select in the UI has a `BatchDelete*` write accepting `ids`. For the kinds with an [archive](../checkpoints.md#archive) (filesystems, files, environments, secrets, providers, and encryption keys) it archives active ids and purges archived ones, paired with a `BatchRestore*`. The other kinds are deleted outright.
-
-- **Restores are all or nothing.** A `BatchRestore*` applies its ids in order, in one transaction. Any failure rolls back the whole batch, such as an id that is not archived, or an item whose encryption key is archived.
-- **Deletes are decided per id.** Active ids are archived, which requires the `:delete` capability on each. Already archived ids are deleted permanently, which requires the `:purge` capability alone. A batch delete is refused with `403` when the caller holds neither anywhere. It then leaves out the ids it lacks the needed one on.
-- **Permissions follow the single requests.** A batch needing a capability the caller holds nowhere is refused with `403`. Otherwise the batch silently drops the ids the caller lacks permission for, rather than failing. Check the response for what happened. The dropped ids include the [delegation](../access-control/index.md#delegation) refusals, such as a policy outside the caller's [policy scope](../access-control/index.md#identity-scope) or a restore the [naming rule](../access-control/index.md#naming) refuses.
-- **Some batches are all or nothing instead.** `BatchDeleteRoles` deletes in one transaction, and a built-in role (`400`) or a role a policy still grants (`409`) refuses the whole batch. `BatchDeleteEncryptionKeys` refuses the whole batch with `403` for the app key without an admin, or for a key holding the `kms` flag without `encryption_key:custody` on it.
-- Each affected resource gets its own [audit log](../audit-logs.md) record.
-
 ## Name rules
 
-Names that end up in a filesystem path or an env file are checked on write. A name that cannot be delivered is refused at the source rather than breaking a mount later. All are trimmed first, so surrounding whitespace is never stored. Each has a length cap counted in bytes after trimming, and a longer name is a `400`.
+Names that end up in a filesystem path or an env file are checked on write. A name that cannot be delivered is refused at the source rather than breaking a mount later. All are trimmed first, so surrounding whitespace is never stored. Each has a length cap counted in bytes after trimming, and a longer name will fail the request.
 
-| Kind                                            | Cap                                                          | Forbidden                                                                               | Why                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ----------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Filesystems**                                 | 255 bytes                                                    | Empty, `.`, `..`, `/`, a NUL byte; and `,`, `\|`, `;`, `?`, a line break                | Periphery mounts at `<default_mount_root>/<name>`, so the name must be a single path component. The separators split [mount specs](../mounts.md), their parameters and hook selectors, and start the query of a `cicada://` path                                                                                                                                                                                        |
-| **Files and folders**                           | 255 bytes                                                    | Empty, `.`, `..`, `/`, `*`, a NUL byte (the separators stay legal)                      | The name becomes a file or directory under the mount. `*` is the trailing "everything below" of a policy's [path entry](../access-control/index.md#filesystem-path-entries), so no node may be one                                                                                                                                                                                                                      |
-| **Environments**                                | 255 bytes                                                    | Empty, `.`, `..`, `/`, a NUL byte; and `+`, `,`, `&`, `\|`, `;`, `?`, `=`, a line break | The name is one segment of the environment's [path](../environments.md#environments). The path addresses it in mount specs (where it becomes a directory), over the [Vault API](./vault-api.md) and in interpolation requests. The separators split the environment lists in mount specs (`env=app/prod+shared`), the specs themselves, `CICADA_ENVIRONMENTS`, and `cicada://…?env=` paths, none of which has an escape |
-| **Devices, onboarding keys, policies, roles**   | 255 bytes                                                    | Empty, a control character (line break, tab, escape)                                    | The name only labels the record in lists, [audit logs](../audit-logs.md) and Core's log lines, so any printable character goes. `web` and `web ` are one name. A control character would forge log lines. This covers the name a Periphery onboards under (`CICADA_DEVICE_NAME`)                                                                                                                                        |
-| **Secret mappings, encryption keys, providers** | 255 bytes for mappings (providers and keys: the index limit) | Empty, a control character (line break, tab, escape)                                    | Labels like the row above. Errors and Core's log lines name these records by them                                                                                                                                                                                                                                                                                                                                       |
-| **Secrets**                                     | 1024 bytes                                                   | Empty, `=`, CR, LF, a leading `#`, `export `, or byte order mark (U+FEFF); and `:`      | The name must be representable in a `.env` file. Every [template](../templates.md#missing-secrets) reference reads `:` as the start of its missing value behaviour (`[[NAME:-default]]`), so such a secret could never be interpolated. The cap leaves room for Vault style paths (`db/password`)                                                                                                                       |
-
-255 bytes is a file name's limit on most filesystems, since each of those names becomes one path component.
-
-- Usernames are not trimmed. They are 1 to 100 ASCII letters, digits, `.`, `_`, `@`, or `-`, the [sign-up rule](../setup/authentication.mdx#local-login). Anything else is a `400`.
-- A filesystem name may hold `=` or a bare `*`, but a [hook](../mounts.md#change-hooks) then selects it by its mountpoint.
-- Git-synced filesystems are unaffected. Their files keep the names they have in the repository.
-- Environment names are unique among siblings, not globally.
-- A custom role cannot take a built-in role's name (`400`), since policies grant built-in roles by name.
-- `/` stays legal in secret names, for Vault-style folded names. A [secret directory mount](../mounts.md#secret-directory-mounts) writes those with the `/` as `_`.
-
-## Permissions
-
-Every request needs a [capability](../access-control/roles-and-capabilities.md#capabilities) on its target. Policies grant capabilities, and admins hold every one. The [reference](#openapi-docs) names each request's requirement. The rules below cut across requests. See [Access Control](../access-control/index.md) for the model.
-
-- **Devices** hold the `secret:` and `file:` capabilities and `filesystem:list` alone. Every other request answers a device with `403`. An onboarding key only creates its device, and a recovery key only recovers its device.
-- **Four reads need no capability**: `GetVersion`, `GetCoreInfo`, `ListCapabilities`, and `GetMyAccess`, which returns every capability the caller holds and where. The [base policy](../access-control/index.md#the-base-policy) grants every user the `base` role for search, the dashboard, and the archive overview.
-- **Admin-only** requests and fields answer everyone else with `403`, whatever their capabilities. These are listed under [Admin-only capabilities](../access-control/index.md#admin-only-capabilities).
-- **A request setting several fields requires the capability of each.** Renames and moves have their own `:rename` and `:move` capabilities, and a name or a parent sent unchanged is no rename or move. See [Naming](../access-control/index.md#naming).
-- **The first delete archives**, with the `:delete` capability. The permanent delete requires the `:purge` capability alone. See [Archive](../checkpoints.md#archive).
-- **Out-of-scope targets are `403`, not `404`.** A client granted specific environments, filesystems, or keys gets `403` for one outside its grants, whether or not it exists, so it cannot probe for names. A client granted every one of them gets the `404` of a missing one.
-
-## Plain endpoints
-
-Core answers two unauthenticated `GET`s. There is no dedicated health route, since `/version` is the cheapest liveness probe. Load balancers speaking Vault can use `/vault/v1/sys/health`.
-
-| Route          | Returns                                                                                                     | As a read                                                |
-| -------------- | ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| `GET /version` | The Core version string                                                                                     | `GetVersion`                                             |
-| `GET /id`      | Core's id, which only tells one Core from another. It is derived from its database, so it survives restarts | `GetCoreInfo`, which also returns the deployment `title` |
+| Kind                                            | Cap                                                          | Forbidden                                                                               |
+| ----------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| **Filesystems**                                 | 255 bytes                                                    | Empty, `.`, `..`, `/`, a NUL byte, a line break; and `,`, `\|`, `;`, `?`                |
+| **Files and folders**                           | 255 bytes                                                    | Empty, `.`, `..`, `/`, `*`, a NUL byte                                                  |
+| **Environments**                                | 255 bytes                                                    | Empty, `.`, `..`, `/`, a NUL byte, a line break; and `+`, `,`, `&`, `\|`, `;`, `?`, `=` |
+| **Devices, onboarding keys, policies, roles**   | 255 bytes                                                    | Empty, any control character (line break, tab, escape)                                  |
+| **Secret mappings, encryption keys, providers** | 255 bytes for mappings (providers and keys: the index limit) | Empty, any control character (line break, tab, escape)                                  |
+| **Secrets**                                     | 1024 bytes                                                   | Empty, `=`, CR, LF, a leading `#`, `export `, or byte order mark (U+FEFF); and `:`      |
 
 ## Client libraries
 
-The **Rust** client is [`cicada_client`](https://crates.io/crates/cicada_client).
+### Rust
+
+The **Rust** client is published as the crate [`cicada_client`](https://crates.io/crates/cicada_client).
 
 ```rust
 use cicada_client::{CicadaClient, ClientType, api::read::GetNode};
@@ -207,16 +145,16 @@ let node = client.read(GetNode {
 }).await?;
 ```
 
-To act as a user, build it with `CicadaClient::signing_key(address, &private_key)` and a [signing key](#signed-requests) instead. Either way the private key is an Ed25519 key. `build()` makes no request to Core, and is synchronous in the async and the blocking client alike.
+The crate contains a sync and async client.
 
-The crate has two clients with the same methods, each behind its own feature. The features are additive, so one build can use both.
+| Feature           | Client                              | Requests       |
+| ----------------- | ----------------------------------- | -------------- |
+| `async` (default) | `cicada_client::CicadaClient`       | `async fn`s    |
+| `sync`            | `cicada_client::sync::CicadaClient` | Blocking `fn`s |
 
-| Feature           | Client                              | Requests                                                                                |
-| ----------------- | ----------------------------------- | --------------------------------------------------------------------------------------- |
-| `async` (default) | `cicada_client::CicadaClient`       | `async fn`s                                                                             |
-| `sync`            | `cicada_client::sync::CicadaClient` | Blocking `fn`s, for code off an async runtime (or inside `tokio::task::spawn_blocking`) |
+### Typescript
 
-The **TypeScript** client is [`cicada_client`](https://www.npmjs.com/package/cicada_client) on NPM, fully typed from the same source. It authenticates with a JWT or an API key pair, and does not sign requests.
+The **TypeScript** client is published as the NPM package [`cicada_client`](https://www.npmjs.com/package/cicada_client). It authenticates with a JWT or an API key pair, and does not sign requests.
 
 ```ts
 import { CicadaClient } from "cicada_client";
