@@ -2,17 +2,6 @@
 
 The full annotated config files live in the repo at [core.config.toml](https://github.com/moghtech/cicada/blob/main/config/core.config.toml) and [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml).
 
-## First encryption key
-
-A new install gets its first [encryption key](../encryption.md#the-first-key) when Core first starts: a Disk key named **Local**, holding the _Default_ and _App Key_ flags, with its key file `Local.ec` generated in the key directory. This file is the only copy of the key's material, so the `keys` volume is part of your [backup](./backup.md).
-
-```toml title="core.config.toml"
-key_directory = "/config/keys"    # CICADA_KEY_DIRECTORY
-skip_first_key_creation = false   # CICADA_SKIP_FIRST_KEY_CREATION
-```
-
-Set `skip_first_key_creation = true` to skip this step and create all keys yourself.
-
 ## Base policy
 
 A new install also gets the [base policy](../access-control/index.md#the-base-policy) when Cicada first starts, with no policy and no user yet. It grants every user the [`base` role](../access-control/roles-and-capabilities.md#roles). Users can then search, and read the dashboard and the archive overview. It is a regular policy afterwards. Once deleted, it stays deleted.
@@ -30,15 +19,15 @@ Set `skip_base_policy_creation = true` to skip it, and write every policy yourse
 
 ## Client IP and trusted proxies
 
-The client IP is used with the rate limiter and the [source IP whitelists](../access-control/index.md#source-ip-whitelists), and is recorded on every [audit log](../audit-logs.md). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
+The client IP is used with the [rate limiter](#rate-limiting) and the [source IP whitelists](../access-control/index.md#source-ip-whitelists), and is recorded on every [audit log](../audit-logs.md). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
 
 `X-Forwarded-For` is read from the right (where the nearest proxy appended its entry) and skips the hops of additional trusted proxies. The first untrusted address is the client. `X-Real-IP` is only read when there is no `X-Forwarded-For`, and walked the same way.
 
 ```toml title="core.config.toml"
-# CIDR ranges / IPs of the proxies in front of Core, or a keyword.
+# CIDR ranges / IPs of the proxies in front of Cicada, or a keyword.
 # "private" (loopback + RFC 1918 / ULA ranges, the default when empty),
 # "none" (never trust the headers), "all" (trust every peer, only
-# when Core is unreachable except through the proxy).
+# when Cicada is unreachable except through the proxy).
 trusted_proxies = ["10.0.5.0/24"]
 ```
 
@@ -51,19 +40,29 @@ proxy_set_header X-Real-IP $remote_addr;
 
 Caddy and Traefik set `X-Forwarded-For` by default.
 
-| Setup                                          | `trusted_proxies`                          |
-| ---------------------------------------------- | ------------------------------------------ |
-| Core is reached directly at the port, no proxy | `["none"]` (`CICADA_TRUSTED_PROXIES=none`) |
-| A proxy within the same private network        | `["private"]`, the default when unset      |
-| A proxy on another netwowrk                    | Its exact address (`["12.34.56.78"]`)      |
+| Setup                                            | `trusted_proxies`                          |
+| ------------------------------------------------ | ------------------------------------------ |
+| Cicada is reached directly at the port, no proxy | `["none"]` (`CICADA_TRUSTED_PROXIES=none`) |
+| A proxy within the same private network          | `["private"]`, the default when unset      |
+| A proxy on another netwowrk                      | Its exact address (`["12.34.56.78"]`)      |
 
 :::warning
 The default trusts every private peer, whether it is a proxy or not. Any client which can bypass the proxy can spoof their IP and bypass IP based rate limiting. Ideally, only the reverse proxy should be able to reach the Core API directly when trusting `private` proxies, otherwise an exact proxy address inside the private network should be configured instead of `private`.
 :::
 
+## Rate limiting
+
+Cicada limits failed authentication attempts per client IP inside of a rolling window. An IP over the limit is refused with `429 Too Many Requests` until its oldest failure leaves the window. A failed request due to rate limiting includes how many attempts remain in the response.
+
+```toml title="core.config.toml"
+auth_rate_limit_max_attempts = 5    # CICADA_AUTH_RATE_LIMIT_MAX_ATTEMPTS
+auth_rate_limit_window_seconds = 15 # CICADA_AUTH_RATE_LIMIT_WINDOW_SECONDS
+# auth_rate_limit_disabled = true   # CICADA_AUTH_RATE_LIMIT_DISABLED
+```
+
 ## HTTPS
 
-Core serves plain HTTP on port `9220` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly, set these options.
+Cicada serves plain HTTP on port `9220` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly, set these options.
 
 ```toml title="core.config.toml"
 ssl_enabled = true
@@ -77,13 +76,13 @@ ssl_cert_file = "/config/ssl/cert.pem"
 header_read_timeout_secs = 30   # 0 waits without a limit
 ```
 
-Core will immediately close connections that send no request, so clients cannot hold them open by sending headers slowly. `header_read_timeout_secs` (`CICADA_HEADER_READ_TIMEOUT_SECS`, default `30`) sets how long it waits.
+Cicada will immediately close connections that send no request, so clients cannot hold them open by sending headers slowly. `header_read_timeout_secs` (`CICADA_HEADER_READ_TIMEOUT_SECS`, default `30`) sets how long it waits.
 
-- `0` turns the timeout off. In this case, Core will not close idle connections, and a client sending headers slowly can hold its connection as long as it likes. Set this only behind a proxy that adds it own connection timeouts.
+- `0` turns the timeout off. In this case, Cicada will not close idle connections, and a client sending headers slowly can hold its connection as long as it likes. Set this only behind a proxy that adds it own connection timeouts.
 
 ### With a reverse proxy
 
-A reverse proxy or load balancer that keeps idle connections should be configured to drop them before Core does. While not critical, it can sometimes cause a race condition causing requests to occasionally fail with a `502`. Either lower the proxy's upstream idle timeout below `header_read_timeout_secs`, or raise `header_read_timeout_secs` above the proxy's keep-alive.
+A reverse proxy or load balancer that keeps idle connections should be configured to drop them before Cicada does. While not critical, it can sometimes cause a race condition causing requests to occasionally fail with a `502`. Either lower the proxy's upstream idle timeout below `header_read_timeout_secs`, or raise `header_read_timeout_secs` above the proxy's keep-alive.
 
 | Proxy   | Setting                                                                                |
 | ------- | -------------------------------------------------------------------------------------- |
@@ -93,16 +92,16 @@ A reverse proxy or load balancer that keeps idle connections should be configure
 
 ## Signed requests
 
-Devices and [signing keys](../ecosystem/api.md#signing-keys) authenticate by signing each request with an Ed25519 private key. Core stores the associated public key, which is matched against request signatures to identify the client. Two things on Core's side influence whether a signed request is accepted:
+Devices and [signing keys](../ecosystem/api.md#signing-keys) authenticate by signing each request with an Ed25519 private key. Cicada stores the associated public key, which is matched against request signatures to identify the client. Two things on Cicada's side influence whether a signed request is accepted:
 
-| Error (`401`)                                                                   | Cause                                                                                               | Fix                                                                                                        |
-| ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `Signed for a host this server is not configured as: '<host>'`                  | The client is configured with a Core address whose host is neither `host` nor one of `extra_hosts`. | Add the address to `extra_hosts`, or point the client at an address Core has.                              |
-| `Signed at a time too far from the clock of this server` (names the difference) | The client's clock differs from Core's by more than `signed_request_timestamp_tolerance_ms`.        | Keep the clocks synchronized with NTP. Raise the tolerance (up to `60000`) for clients whose clocks drift. |
+| Error (`401`)                                                                   | Cause                                                                                                 | Fix                                                                                                        |
+| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `Signed for a host this server is not configured as: '<host>'`                  | The client is configured with a Cicada address whose host is neither `host` nor one of `extra_hosts`. | Add the address to `extra_hosts`, or point the client at an address Cicada has.                            |
+| `Signed at a time too far from the clock of this server` (names the difference) | The client's clock differs from Cicada's by more than `signed_request_timestamp_tolerance_ms`.        | Keep the clocks synchronized with NTP. Raise the tolerance (up to `60000`) for clients whose clocks drift. |
 
 ### Signed request hosts
 
-Clients sign each request specifically for the Cicada address they are trying to reach, so a request which is accepted by one Core could be refused at another, even if both accept that client's signing keys. Core will accept a signed request only when it is signed for the address matching its `host` (`CICADA_HOST`) or of one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`, comma separated). The usual case for `extra_hosts` is devices reaching Core inside a docker network or over an internal IP, while `host` is the public URL. See [trusted proxies](#client-ip-and-trusted-proxies) to prevent IP spoofing behind the reverse proxy.
+Clients sign each request specifically for the Cicada address they are trying to reach, so a request which is accepted by one Cicada could be refused at another, even if both accept that client's signing keys. Cicada will accept a signed request only when it is signed for the address matching its `host` (`CICADA_HOST`) or of one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`, comma separated). The usual case for `extra_hosts` is devices reaching Cicada inside a docker network or over an internal IP, while `host` is the public URL. See [trusted proxies](#client-ip-and-trusted-proxies) to prevent IP spoofing behind the reverse proxy.
 
 ```toml title="core.config.toml"
 host = "https://cicada.example.com"
@@ -110,12 +109,12 @@ extra_hosts = ["http://cicada-core:9220", "http://10.0.0.5:9220"]
 ```
 
 - Entries take the form of `host`, an http(s) address with its scheme.
-- Core checks `host` and every entry at startup, and refuses to start if any are invalid. It logs the hosts it accepts signed requests for as `Signed Request Hosts`, and warns while `host` is still the example value.
+- Cicada checks `host` and every entry at startup, and refuses to start if any are invalid. It logs the hosts it accepts signed requests for as `Signed Request Hosts`, and warns while `host` is still the example value.
 - Requests refused because of invalid host do not count towards the [auth rate limit](../ecosystem/api.md#error-responses).
 
 ### Signed request timestamps
 
-Every signed request carries the time it was signed, and Core refuses one further than `signed_request_timestamp_tolerance_ms` (default `1000`) from its own clock. The tolerance covers the clock difference, plus the time the request headers take to arrive, so keep the clocks of devices synchronized with NTP.
+Every signed request carries the time it was signed, and Cicada refuses one further than `signed_request_timestamp_tolerance_ms` (default `1000`) from its own clock. The tolerance covers the clock difference, plus the time the request headers take to arrive, so keep the clocks of devices synchronized with NTP.
 
 ```toml title="core.config.toml"
 signed_request_timestamp_tolerance_ms = 1000
@@ -123,7 +122,7 @@ signed_request_timestamp_tolerance_ms = 1000
 
 ## Container user
 
-The Core images run Core as the non-root user `65532:65532` (distroless's `nonroot`). The following paths require permissions:
+The Cicada Core images run as the non-root user `65532:65532` (distroless's `nonroot`). The following paths require permissions:
 
 | Path                                                                                                                                          | Description                                                                                                                            |
 | --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
@@ -133,25 +132,25 @@ The Core images run Core as the non-root user `65532:65532` (distroless's `nonro
 
 ## Database
 
-- Core runs at most `max_connections` queries at once (default `10`).
-- Postgres will cancel any statement of Core's that runs longer than `statement_timeout_secs` (default `60`). Setting `0` disables cancellation.
+- Cicada runs at most `max_connections` queries at once (default `10`).
+- Postgres will cancel any statement of Cicada's that runs longer than `statement_timeout_secs` (default `60`). Setting `0` disables cancellation.
 - Migrations are embedded in the binary and run automatically on startup. They use a connection of their own without any timeout, so migrations are never cancelled partway.
-- Cicada requires **PostgreSQL 15 or newer**. The example compose runs 18. If the configured database does not exist (default `cicada`), Core creates it on startup, so the user needs `CREATEDB` or it must be created manually
-- Core's connections report the `application_name` as `cicada-core` in `pg_stat_activity` and the server log, unless the uri sets a different one (`?application_name=...`).
+- Cicada requires **PostgreSQL 15 or newer**. The example compose runs 18. If the configured database does not exist (default `cicada`), Cicada creates it on startup, so the user needs `CREATEDB` or it must be created manually
+- Cicada's connections report the `application_name` as `cicada-core` in `pg_stat_activity` and the server log, unless the uri sets a different one (`?application_name=...`).
 
 ```toml title="core.config.toml"
 database.uri = "postgres://cicada-database:5432/cicada"
 database.username = "cicada"     # overrides credentials in the uri
 database.password = "..."
 database.db_name = "cicada"      # the database, when the uri names none
-database.max_connections = 10    # connections Core keeps open, at least 1
+database.max_connections = 10    # connections Cicada keeps open, minimum of 1
 database.statement_timeout_secs = 60  # cancel longer statements, 0 for none
 ```
 
 #### Create the cicada database manually
 
 ```sql
--- Simplest: make Core's user the owner of its database. The owner holds
+-- Simplest: make Cicada's user the owner of its database. The owner holds
 -- CREATE on the database (installing pg_trgm requires it) and on the public
 -- schema, which the tables go in and which PostgreSQL 15 no longer opens
 -- to every user.
@@ -161,21 +160,21 @@ CREATE DATABASE cicada OWNER cicada;
 GRANT CREATE ON SCHEMA public TO cicada;
 -- ...and either CREATE on the database:
 GRANT CREATE ON DATABASE cicada TO cicada;
--- or the extension installed beforehand by a privileged user (Core then skips it):
+-- or the extension installed beforehand by a privileged user (Cicada then skips it):
 CREATE EXTENSION pg_trgm;
 ```
 
 <details>
 <summary>Troubleshooting</summary>
 
-| Startup error                                                                                                                       | Cause                                                                                                                                                 | Fix                                                                                                                                                                                                                                                                    |
-| ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| An error naming the server version it found                                                                                         | PostgreSQL older than 15. Core checks the version before migrating.                                                                                   | Upgrade to 15 or newer.                                                                                                                                                                                                                                                |
-| `permission denied to create extension "pg_trgm"`                                                                                   | Core's user lacks `CREATE` on the **database**, not only on a schema. A database Core created is owned by its user, which always has this permission. | Make Core's user the owner, grant `CREATE` on the database, or install the extension manually beforehand. Managed services may need it allow-listed first: on Azure Database for PostgreSQL flexible server, add `pg_trgm` to the `azure.extensions` server parameter. |
-| The isolation level is not READ COMMITTED                                                                                           | The pin did not reach Postgres, for example because a pooler dropped it, and the database or role default is another level.                           | Keep the database and role default at READ COMMITTED, the Postgres default.                                                                                                                                                                                            |
-| `unsupported startup parameter: extra_float_digits`, then `unsupported startup parameter in options: default_transaction_isolation` | A stock PgBouncer refuses Core's connection.                                                                                                          | List both in `ignore_startup_parameters` (below).                                                                                                                                                                                                                      |
-| The statement timeout is not the configured one                                                                                     | `statement_timeout_secs` is above `0` (the default is `60`), but a pooler dropped the option Core sets it with.                                       | Set the timeout on Core's role instead (`ALTER ROLE cicada SET statement_timeout = '60s'`), and `statement_timeout_secs` to `0`.                                                                                                                                       |
-| `database.max_connections` or `database.statement_timeout_secs` is invalid                                                          | `max_connections` is `0`, or `statement_timeout_secs` is over `2147483`, the most Postgres accepts.                                                   | Correct the value.                                                                                                                                                                                                                                                     |
+| Startup error                                                                                                                       | Cause                                                                                                                                                     | Fix                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| An error naming the server version it found                                                                                         | PostgreSQL older than 15. Cicada checks the version before migrating.                                                                                     | Upgrade to 15 or newer.                                                                                                                                                                                                                                                  |
+| `permission denied to create extension "pg_trgm"`                                                                                   | Cicada's user lacks `CREATE` on the **database**, not only on a schema. A database Cicada created is owned by its user, which always has this permission. | Make Cicada's user the owner, grant `CREATE` on the database, or install the extension manually beforehand. Managed services may need it allow-listed first: on Azure Database for PostgreSQL flexible server, add `pg_trgm` to the `azure.extensions` server parameter. |
+| The isolation level is not READ COMMITTED                                                                                           | The pin did not reach Postgres, for example because a pooler dropped it, and the database or role default is another level.                               | Keep the database and role default at READ COMMITTED, the Postgres default.                                                                                                                                                                                              |
+| `unsupported startup parameter: extra_float_digits`, then `unsupported startup parameter in options: default_transaction_isolation` | A stock PgBouncer refuses Cicada's connection.                                                                                                            | List both in `ignore_startup_parameters` (below).                                                                                                                                                                                                                        |
+| The statement timeout is not the configured one                                                                                     | `statement_timeout_secs` is above `0` (the default is `60`), but a pooler dropped the option Cicada sets it with.                                         | Set the timeout on Cicada's role instead (`ALTER ROLE cicada SET statement_timeout = '60s'`), and `statement_timeout_secs` to `0`.                                                                                                                                       |
+| `database.max_connections` or `database.statement_timeout_secs` is invalid                                                          | `max_connections` is `0`, or `statement_timeout_secs` is over `2147483`, the most Postgres accepts.                                                       | Correct the value.                                                                                                                                                                                                                                                       |
 
 </details>
 
@@ -194,11 +193,11 @@ logging.opentelemetry_scope_name = "Cicada"
 pretty_startup_config = true  # multi-line startup config log
 ```
 
-Both Core and Periphery log their sanitized resolved config on startup, useful for verifying what actually loaded: secrets are redacted, and so are credentials in an address (`https://user:token@otel.example.com`, the OTLP endpoint included). `unsafe_unsanitized_startup_config = true` logs it unredacted, and should never be left on.
+Both Cicada and Periphery log their sanitized resolved config on startup, useful for verifying what actually loaded: secrets are redacted, and so are credentials in an address (`https://user:token@otel.example.com`, the OTLP endpoint included). `unsafe_unsanitized_startup_config = true` logs it unredacted, and should never be left on.
 
-- `logging.otlp_endpoint` accepts a collector's OTLP/HTTP traces URL. One without a path (`http://otel-collector:4318`) gets the standard `/v1/traces` appended, one with a path is used as given, and port `4317`, the OTLP gRPC port, gets a warning at startup, since the export supports HTTP only (usually on port `4318`). Core and Periphery will export any pending spans before they shut down.
-- When OTLP exporting is enabled on both Core and Periphery, their traces will correlate. Periphery spans each sync pass and connection attempt, sends that span's W3C `traceparent` with the Core requests it makes, and Core then parents its own spans under it as well. One trace then shows a mount syncing end to end.
-- Core accepts a `traceparent` from devices only, so user sessions and API key callers cannot choose which trace its spans join. Core's write API spans carry the operator and addressed resource, and never export any secret material.
+- `logging.otlp_endpoint` accepts a collector's OTLP/HTTP traces URL. One without a path (`http://otel-collector:4318`) gets the standard `/v1/traces` appended, one with a path is used as given, and port `4317`, the OTLP gRPC port, gets a warning at startup, since the export supports HTTP only (usually on port `4318`). Cicada and Periphery will export any pending spans before they shut down.
+- When OTLP exporting is enabled on both Cicada and Periphery, their traces will correlate. Periphery spans each sync pass and connection attempt, sends that span's W3C `traceparent` with the Cicada requests it makes, and Cicada then parents its own spans under it as well. One trace then shows a mount syncing end to end.
+- Cicada accepts a `traceparent` from devices only, so user sessions and API key callers cannot choose which trace its spans join. Cicada's write API spans carry the operator and addressed resource, and never export any secret material.
 - The tracing backend lists the spans under `logging.opentelemetry_service_name`, so give each deployment its own name to tell them apart.
 - Each option has its variable: `CICADA_LOGGING_` and the option's name in capitals (`CICADA_LOGGING_PRETTY`, `CICADA_LOGGING_OPENTELEMETRY_SERVICE_NAME`).
 
