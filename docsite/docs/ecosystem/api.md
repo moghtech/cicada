@@ -154,14 +154,14 @@ The crate contains a sync and async client.
 
 ### Typescript
 
-The **TypeScript** client is published as the NPM package [`cicada_client`](https://www.npmjs.com/package/cicada_client). It authenticates with a JWT or an API key pair, and does not sign requests.
+The **TypeScript** client is published as the NPM package [`cicada_client`](https://www.npmjs.com/package/cicada_client).
 
 ```ts
 import { CicadaClient } from "cicada_client";
 
 const cicada = CicadaClient("https://cicada.example.com", {
-  type: "api-key",
-  params: { key: "your_api_key", secret: "your_api_secret" },
+  type: "signing-key",
+  params: { privateKey: process.env.CICADA_SIGNING_KEY },
 });
 
 // environments by id or path, ancestors included
