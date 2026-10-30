@@ -1,16 +1,8 @@
 # API
 
-Cicada exposes an RPC-like HTTP API for external integrations. Every request is a JSON `POST` to `/read` or `/write`, with the request type in the body or in the URL.
+Cicada exposes an RPC-like HTTP API for external integrations. Every request is a JSON `POST` to `/read` or `/write`.
 
 ```bash
-# Type in the body...
-curl https://cicada.example.com/read \
-  --header "Content-Type: application/json" \
-  --header "X-Api-Key: your_api_key" \
-  --header "X-Api-Secret: your_api_secret" \
-  --data '{ "type": "GetFilesystem", "params": { "id": "app" } }'
-
-# ...or type in the URL
 curl https://cicada.example.com/write/CreateFilesystem \
   --header "Content-Type: application/json" \
   --header "X-Api-Key: your_api_key" \
@@ -63,103 +55,27 @@ curl -X POST https://cicada.example.com/write/CreateApiToken \
 
 ## Signing keys
 
-A **signing key** is an Ed25519 key pair a user authenticates requests with, the way devices do. Core stores only the public key, which verifies the key's signatures and can make none. Each request is signed with the private key, which is never sent. Like an API key, a signing key carries the full permissions of its user. It can be disabled, expire, and be restricted to source IPs.
-
-|                                             | API key                                                                                                                                       | Signing key                                                                                                          |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| What travels                                | The key and its secret, on every request                                                                                                      | A signature over the one request. The private key stays on the client                                                |
-| A captured request                          | Reusable until the key is disabled                                                                                                            | Good for nothing but itself. Core refuses a replay, another host, and an altered body                                |
-| Who can create one                          | Its owner, from a session with a [recent login](../setup/authentication.mdx#sessions)                                                         | The same, and never an API key or signing key (`403`)                                                                |
-| Works on                                    | `/read`, `/write`, `/user`, `/auth/manage` (what a key may do there), and the [Vault API](./vault-api.md) as `key:secret` or an AppRole login | `/read`, `/write`, `/user`, `/auth/manage` (the same requests). Not the Vault API, whose clients send a token        |
-| Mints [API tokens](#short-lived-api-tokens) | Yes                                                                                                                                           | No                                                                                                                   |
-| Clients                                     | `curl`, the TypeScript client (which does not sign requests), the [Terraform provider](./terraform.md)                                        | `curl` + OpenSSL, the Rust client, the Terraform provider, another Core's [Cicada providers](../providers.md#cicada) |
-
-### Creating a signing key
-
-Create one on your profile page (**Signing Keys**), or with the auth API's `CreateSigningKey` from a login session with a [recent login](../setup/authentication.mdx#sessions).
-
-```bash
-curl https://cicada.example.com/auth/manage/CreateSigningKey \
-  --header "Content-Type: application/json" \
-  --header "Authorization: Bearer $CICADA_JWT" \
-  --data '{ "name": "terraform", "expires": 0, "cidr_whitelist": [] }'
-# => { "private_key": "MC4CAQAwBQYDK2VwBCIEI..." }
-```
-
-Without a `public_key`, Core generates the pair and returns the private key (PKCS#8, base64) exactly once. To keep the private key off the network entirely, generate the pair yourself and send only its public key, as PEM or base64 SPKI. The response's `private_key` is then `null`.
-
-```bash
-openssl genpkey -algorithm ed25519 -out cicada.key  # the private key, which stays here
-openssl pkey -in cicada.key -pubout                 # the public key to send
-```
-
-The profile page offers both. Once the key is created, it shows a snippet with the key for the Terraform provider, as environment variables or a provider block.
-
-- Only you create your own keys, from a session with a recent login. An API key or signing key cannot create one (`403`), so a leaked key cannot mint its replacement. Neither can a [workload identity](../setup/authentication.mdx#trusted-issuers) user.
-- `expires` is a unix timestamp in milliseconds, and `0` (the default) never expires. The profile page offers 90 days by default. `cidr_whitelist` restricts the key on top of your own [whitelist](../access-control/index.md#source-ip-whitelists).
-- A new install can create its first signing key from the config, together with the [init admin](../setup/index.mdx#first-login). `CICADA_INIT_ADMIN_SIGNING_KEY` accepts the public key, and the automation holding the private key has a credential before anyone logs in.
-- Creating, updating, and deleting a key are recorded in the [audit logs](../audit-logs.md), targeting the key.
+A **signing key** is an Ed25519 key pair used for signature based authentication. Cicada stores only the public key used to verify the key's signatures. The private key is never sent directly. It can be disabled, expire, and be restricted to source IPs.
 
 ### Signed requests
 
-A request signed with a signing key carries these headers, each given once, in one form. The first five are what the signature rests on.
-
-| Header             | Value                                                                                                                                                                                 | In the signature |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
-| `X-API-PUBLIC-KEY` | The signing key's public key, base64 SPKI DER, as `ListSigningKeys` returns it                                                                                                        | Verifies it      |
-| `X-API-HOST`       | The host the request is signed for, the `{host}` line of the message below                                                                                                            | Signed           |
-| `X-API-TIMESTAMP`  | The time of signing, in unix milliseconds, as plain digits                                                                                                                            | Signed           |
-| `X-API-NONCE`      | A random value, new for every request: 16 to 64 characters of `A-Z`, `a-z`, `0-9`, `-`, and `_`. The Rust client and the Terraform provider send 16 random bytes as 32 hex characters | Signed           |
-| `X-API-SIGNATURE`  | The Ed25519 signature of the message below, made with the private key: 64 bytes, in standard padded base64                                                                            | Is the signature |
-| `X-API-TYPE`       | `User`, or left out                                                                                                                                                                   | No (see below)   |
-
-The signed message binds the signature to one request, at one Core. It is these seven lines, joined by `\n` with no trailing newline.
-
-```text
-mogh-signed-request-v1
-{host}
-{METHOD}
-{path_and_query}
-{timestamp}
-{nonce}
-{sha256(body)}
-```
-
-| Line                     | Value                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `{host}`                 | The host of the Core address the client is configured with (the value of `X-API-HOST`). It is `host[:port]` in lowercase, without the port when it is the scheme's default. `https://Cicada.Example.com/` signs as `cicada.example.com`, `http://10.0.0.5:9220` as `10.0.0.5:9220`. IPv4 is four decimal numbers, IPv6 in brackets and in its shortest form (`[::1]:9220`), and a name outside ASCII in punycode (`xn--`) |
-| `{METHOD}`               | The method as it is sent (`POST`)                                                                                                                                                                                                                                                                                                                                                                                         |
-| `{path_and_query}`       | The path Core receives (`/read/GetVersion`, `/auth/manage/CreateTrustedIssuer`), with its query                                                                                                                                                                                                                                                                                                                           |
-| `{timestamp}`, `{nonce}` | The values of their headers                                                                                                                                                                                                                                                                                                                                                                                               |
-| `{sha256(body)}`         | The lowercase hex SHA-256 of the exact body bytes sent. For a request without a body (a `GET`, the websocket upgrade `GET /ws` included) it is the hash of empty input                                                                                                                                                                                                                                                    |
-
-Core accepts the request only when `{host}` is the host of its `host` or of one of its `extra_hosts`. See [Signed request hosts](../setup/advanced.mdx#signed-request-hosts). It goes by the host the client signed, never by where the request arrived (its `Host` header). The Rust client and the Terraform provider sign the path relative to their configured address. Behind a proxy serving Core under a path prefix, which the proxy must strip, give them the address with the prefix.
-
-Core verifies the signature with the public key the request names, and with nothing else. It then looks that key up among its credentials. A client needs no key of Core's to sign, and no key Core holds can make a signature for a client.
-
-Core checks a signed request in this order.
-
-1. **The headers**, as soon as they arrive, before the body is read. The timestamp must be within the tolerance, the host one Core is configured with, and each header present once in its form. A refusal here is a `401` which says what is refused, and does not count against the [rate limit](#error-responses).
-2. **The body and the signature.** Core reads at most 2 MiB of the body (`413` otherwise), and verifies the signature over it. `401 Invalid client credentials` when it does not verify.
-3. **That the signature is new.** A signature Core has already seen is a `401`. Every request, a retry included, must be signed anew, with a nonce of its own.
-4. **The key.** An unknown, disabled, or expired signing key is a `401`. A request from outside the key's or its user's [source IP whitelist](../access-control/index.md#source-ip-whitelists) is a `403`.
-
-With `curl` and OpenSSL 3, for a key file made as [above](#creating-a-signing-key):
+This example creates a signed request using `curl` and OpenSSL 3. The private key must be available at `key_path`:
 
 ```bash
 address=https://cicada.example.com
 host=cicada.example.com  # the host of the address, as it is signed
 path=/read
 body='{"type":"GetVersion","params":{}}'
+key_path=cicada.key
 
-public_key=$(openssl pkey -in cicada.key -pubout -outform DER | openssl base64 -A)
+public_key=$(openssl pkey -in $key_path -pubout -outform DER | openssl base64 -A)
 body_sha256=$(printf '%s' "$body" | openssl dgst -sha256 -r | cut -d' ' -f1)
 # Sign right before sending: Core only accepts the timestamp for about a second.
 timestamp=$(date +%s%3N)  # unix milliseconds (GNU date)
 nonce=$(openssl rand -hex 16)
 printf 'mogh-signed-request-v1\n%s\nPOST\n%s\n%s\n%s\n%s' \
   "$host" "$path" "$timestamp" "$nonce" "$body_sha256" > message
-signature=$(openssl pkeyutl -sign -rawin -inkey cicada.key -in message | openssl base64 -A)
+signature=$(openssl pkeyutl -sign -rawin -inkey $key_path -in message | openssl base64 -A)
 
 curl "$address$path" \
   --header "Content-Type: application/json" \
@@ -193,7 +109,7 @@ let version = client.read(GetVersion {}).await?;
 let me = client.auth_manage(GetUserId {}).await?;
 ```
 
-The Terraform provider accepts the private key as [`signing_key`](./terraform.md#signing-keys).
+The Terraform provider accepts the private key as [`signing_key`](./terraform.md#signing-keys) (`CICADA_SIGNING_KEY`).
 
 ### Managing signing keys
 
