@@ -284,7 +284,7 @@ fn mounts_hooks_and_rotation() {
     Periphery::start(PeripheryOptions {
       name: DEVICE.to_string(),
       scratch: core.scratch.clone(),
-      core_address: core.address.clone(),
+      address: core.address.clone(),
       config: config.clone(),
       env: Vec::new(),
     })
@@ -663,7 +663,7 @@ fn path_grant_mounts() {
   let periphery = Periphery::start(PeripheryOptions {
     name: "certs-device".to_string(),
     scratch: core.scratch.clone(),
-    core_address: core.address.clone(),
+    address: core.address.clone(),
     config: format!(
       "onboarding_key = {onboarding_key:?}\ndefault_sync_interval = \"60s\"\n\
        filesystems = [\"tls|kind=tmpfs|mount={}\", \"tls|kind=tmpfs|remote=certs|mount={}\"]\n",
@@ -897,7 +897,7 @@ fn resilience_and_transports() {
     Periphery::start(PeripheryOptions {
       name: name.to_string(),
       scratch: scratch.clone(),
-      core_address: address.clone(),
+      address: address.clone(),
       config: format!("onboarding_key = {onboarding_key:?}\nhook_debounce_ms = 500\n{extra}"),
       env: Vec::new(),
     })

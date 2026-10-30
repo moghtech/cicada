@@ -107,10 +107,10 @@ pub(super) fn loader_env(
 /// `CICADA_LOGGING_LEVEL`). Listed rather than derived from the
 /// config type, which doesn't serialize.
 const FIELDS: [&str; 43] = [
-  "core_address",
-  "core_tls_insecure_skip_verify",
-  "core_connect_timeout_secs",
-  "core_request_timeout_secs",
+  "address",
+  "tls_insecure_skip_verify",
+  "connect_timeout_secs",
+  "request_timeout_secs",
   "default_transport",
   "ws_silence_timeout_secs",
   "ws_reconnect_max_backoff_secs",
@@ -155,10 +155,7 @@ const FIELDS: [&str; 43] = [
 /// The other names of variables, still read: `(other, current)`.
 /// With both set, the current one is used and the other ignored
 /// with a warning naming both (unless the current one is blank).
-/// `CICADA_ADDRESS` is the name the compose examples, the clients
-/// and the Terraform provider use for Core's address.
-pub(super) const ALIASES: [(&str, &str); 5] = [
-  ("CICADA_ADDRESS", "CICADA_CORE_ADDRESS"),
+pub(super) const ALIASES: [(&str, &str); 4] = [
   ("CICADA_FILESYSTEM", "CICADA_FILESYSTEMS"),
   ("CICADA_ENVIRONMENT", "CICADA_ENVIRONMENTS"),
   ("CICADA_HOOK", "CICADA_HOOKS"),
@@ -277,15 +274,13 @@ mod tests {
     };
   }
 
-  /// Every variable Periphery reads, by the name it had before the
-  /// environment became a mogh_config source (the fields of the
-  /// `Env` and `LogEnv` structs it was read into): each keeps
-  /// working under that name. Each value differs from the default.
+  /// Every variable Periphery reads, by its current name. Each
+  /// value differs from the default.
   const ROWS: &[Row] = rows! {
-    "CICADA_CORE_ADDRESS" = " https://core.env.example\n" => |c| c.core_address == "https://core.env.example";
-    "CICADA_CORE_TLS_INSECURE_SKIP_VERIFY" = "true" => |c| c.core_tls_insecure_skip_verify;
-    "CICADA_CORE_CONNECT_TIMEOUT_SECS" = "7" => |c| c.core_connect_timeout_secs == 7;
-    "CICADA_CORE_REQUEST_TIMEOUT_SECS" = "20" => |c| c.core_request_timeout_secs == 20;
+    "CICADA_ADDRESS" = " https://cicada.env.example\n" => |c| c.address == "https://cicada.env.example";
+    "CICADA_TLS_INSECURE_SKIP_VERIFY" = "true" => |c| c.tls_insecure_skip_verify;
+    "CICADA_CONNECT_TIMEOUT_SECS" = "7" => |c| c.connect_timeout_secs == 7;
+    "CICADA_REQUEST_TIMEOUT_SECS" = "20" => |c| c.request_timeout_secs == 20;
     "CICADA_DEFAULT_TRANSPORT" = "http" => |c| c.default_transport == "http";
     "CICADA_WS_SILENCE_TIMEOUT_SECS" = "90" => |c| c.ws_silence_timeout_secs == 90;
     "CICADA_WS_RECONNECT_MAX_BACKOFF_SECS" = "60" => |c| c.ws_reconnect_max_backoff_secs == 60;
@@ -329,7 +324,6 @@ mod tests {
 
   /// The other names, still read.
   const OLD_NAME_ROWS: &[Row] = rows! {
-    "CICADA_ADDRESS" = "https://alias.example.com " => |c| c.core_address == "https://alias.example.com";
     "CICADA_FILESYSTEM" = "app1|env=base,prod;app2" => |c| c.filesystems == ["app1|env=base,prod", "app2"];
     "CICADA_ENVIRONMENT" = "base,dev|mount=dev.env" => |c| c.environments == ["base,dev|mount=dev.env"];
     "CICADA_HOOK" = "app|container=app" => |c| c.hooks == ["app|container=app"];
@@ -391,19 +385,16 @@ mod tests {
     let config = load(&[
       ("CICADA_HOOK", "old|container=old"),
       ("CICADA_HOOKS", "new|container=new"),
-      ("CICADA_ADDRESS", "https://alias.example.com"),
-      ("CICADA_CORE_ADDRESS", "https://core.example.com"),
     ])
     .unwrap();
     assert_eq!(config.hooks, ["new|container=new"]);
-    assert_eq!(config.core_address, "https://core.example.com");
     for blank in ["", "  "] {
       let config = load(&[
-        ("CICADA_CORE_ADDRESS", blank),
-        ("CICADA_ADDRESS", "https://alias.example.com"),
+        ("CICADA_HOOKS", blank),
+        ("CICADA_HOOK", "old|container=old"),
       ])
       .unwrap();
-      assert_eq!(config.core_address, "https://alias.example.com");
+      assert_eq!(config.hooks, ["old|container=old"]);
     }
   }
 
@@ -553,11 +544,11 @@ mod tests {
     let dir = TestDir::new("blank");
     dir.write(
       "periphery.config.toml",
-      "core_address = \"https://file.example.com\"\n\
+      "address = \"https://file.example.com\"\n\
        device_name = \"file-device\"\n\
        onboarding_key = \"O_file_O\"\n\
-       core_connect_timeout_secs = 3\n\
-       core_tls_insecure_skip_verify = true\n\
+       connect_timeout_secs = 3\n\
+       tls_insecure_skip_verify = true\n\
        device_cidr_whitelist = [\"10.0.0.0/8\"]\n\
        filesystems = [\"app\"]\n\
        environments = [\"app/prod\"]\n\
@@ -566,27 +557,26 @@ mod tests {
     let empty = dir.write("empty", "\n");
     let config = load(&[
       ("CICADA_CONFIG_PATHS", &dir.path()),
-      ("CICADA_CORE_ADDRESS", ""),
-      ("CICADA_ADDRESS", " "),
+      ("CICADA_ADDRESS", ""),
       ("CICADA_DEVICE_NAME", ""),
       ("CICADA_ONBOARDING_KEY_FILE", &empty),
       ("CICADA_DEVICE_CIDR_WHITELIST", " , "),
       ("CICADA_FILESYSTEMS", " "),
       ("CICADA_ENVIRONMENTS", "\n"),
       ("CICADA_HOOKS", ""),
-      ("CICADA_CORE_CONNECT_TIMEOUT_SECS", ""),
-      ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", " "),
+      ("CICADA_CONNECT_TIMEOUT_SECS", ""),
+      ("CICADA_TLS_INSECURE_SKIP_VERIFY", " "),
     ])
     .unwrap();
-    assert_eq!(config.core_address, "https://file.example.com");
+    assert_eq!(config.address, "https://file.example.com");
     assert_eq!(config.device_name, "file-device");
     assert_eq!(config.onboarding_key.as_deref(), Some("O_file_O"));
     assert_eq!(config.device_cidr_whitelist, ["10.0.0.0/8"]);
     assert_eq!(config.filesystems, ["app"]);
     assert_eq!(config.environments, ["app/prod"]);
     assert_eq!(config.hooks, ["app|container=app"]);
-    assert_eq!(config.core_connect_timeout_secs, 3);
-    assert!(config.core_tls_insecure_skip_verify);
+    assert_eq!(config.connect_timeout_secs, 3);
+    assert!(config.tls_insecure_skip_verify);
     // Separators alone are no blank value but a list of no spec: the
     // way to drop the file's mounts or hooks from the environment.
     let config = load(&[
@@ -608,8 +598,8 @@ mod tests {
   #[test]
   fn errors_name_the_variable_never_the_value() {
     for (var, value) in [
-      ("CICADA_CORE_CONNECT_TIMEOUT_SECS", "hunter2"),
-      ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", "hunter2"),
+      ("CICADA_CONNECT_TIMEOUT_SECS", "hunter2"),
+      ("CICADA_TLS_INSECURE_SKIP_VERIFY", "hunter2"),
       ("CICADA_LOGGING_STDIO", "hunter2"),
       ("CICADA_HOOK_DEBOUNCE_MS", "hunter2"),
     ] {
@@ -627,28 +617,28 @@ mod tests {
     assert!(e.contains(&missing), "{e}");
     let config = load(&[
       ("CICADA_SYNC_DEBOUNCE_MS", " 100 "),
-      ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", "TRUE"),
+      ("CICADA_TLS_INSECURE_SKIP_VERIFY", "TRUE"),
     ])
     .unwrap();
     assert_eq!(config.sync_debounce_ms, 100);
-    assert!(config.core_tls_insecure_skip_verify);
+    assert!(config.tls_insecure_skip_verify);
   }
 
-  /// Kept after the load: Core's address is trimmed, and the
+  /// Kept after the load: Cicada's address is trimmed, and the
   /// whitelist's entries are trimmed with blank ones dropped, the
   /// config file's too: `10.0.0.0/8, ` is one range, not an invalid
   /// entry Core refuses the onboarding for.
   #[test]
-  fn the_core_address_and_whitelist_entries_are_trimmed() {
+  fn the_address_and_whitelist_entries_are_trimmed() {
     let dir = TestDir::new("trimmed");
     dir.write(
       "periphery.config.toml",
-      "core_address = \" https://file.example.com \"\n\
+      "address = \" https://file.example.com \"\n\
        device_cidr_whitelist = [\" 10.0.0.0/8 \", \" \"]\n",
     );
     let config =
       load(&[("CICADA_CONFIG_PATHS", &dir.path())]).unwrap();
-    assert_eq!(config.core_address, "https://file.example.com");
+    assert_eq!(config.address, "https://file.example.com");
     assert_eq!(config.device_cidr_whitelist, ["10.0.0.0/8"]);
   }
 

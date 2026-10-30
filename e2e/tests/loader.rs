@@ -62,7 +62,7 @@ impl Watch {
       std::env::vars().filter(|(k, _)| !k.starts_with("CICADA_")),
     );
     command
-      .env("CICADA_CORE_ADDRESS", &core.address)
+      .env("CICADA_ADDRESS", &core.address)
       .env(
         "CICADA_PRIVATE_KEY",
         format!(

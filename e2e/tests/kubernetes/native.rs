@@ -259,7 +259,7 @@ fn secrets_configmaps_and_rollouts() {
   let periphery = Periphery::start(PeripheryOptions {
     name: String::from("k8s-e2e-periphery"),
     scratch: core.scratch.clone(),
-    core_address: core.address.clone(),
+    address: core.address.clone(),
     config: config("app"),
     env: Vec::new(),
   })
@@ -557,7 +557,7 @@ fn secrets_configmaps_and_rollouts() {
   let foreign = Periphery::start(PeripheryOptions {
     name: String::from("foreign"),
     scratch: core.scratch.clone(),
-    core_address: core.address.clone(),
+    address: core.address.clone(),
     config: config("foreign"),
     env: Vec::new(),
   })
@@ -686,13 +686,13 @@ fn token_onboarding_and_ephemeral_devices() {
       && other.matches('.').count() == 2,
     String::new,
   );
-  let (scratch, core_address) =
+  let (scratch, address) =
     (core.scratch.clone(), core.address.clone());
   let pod = move |name: &str, token_file: &str| {
     Periphery::start(PeripheryOptions {
       name: name.to_string(),
       scratch: scratch.clone(),
-      core_address: core_address.clone(),
+      address: address.clone(),
       config: format!(
         "onboarding_token = {:?}\ndefault_sync_interval = \"60s\"\nenvironments = [\"app/prod|kind=dir\"]\n",
         format!("file:{}", scratch.join(token_file).display())
@@ -928,7 +928,7 @@ spec:
           image: {image}
           imagePullPolicy: Never
           env:
-            - {{ name: CICADA_CORE_ADDRESS, value: "{core_in_cluster}" }}
+            - {{ name: CICADA_ADDRESS, value: "{core_in_cluster}" }}
             - {{ name: CICADA_ONBOARDING_TOKEN, value: "file:/var/run/secrets/cicada/token" }}
             - {{ name: CICADA_DEVICE_NAME, valueFrom: {{ fieldRef: {{ fieldPath: metadata.name }} }} }}
             - {{ name: CICADA_PRIVATE_KEY, value: "file:/tmp/cperiphery.key" }}

@@ -146,7 +146,7 @@ impl Device {
     )
     .context("Invalid onboarding key")?;
     let onboarding_client = CicadaClient::builder(
-      &self.config.core_address,
+      &self.config.address,
       ClientType::OnboardingKey,
       &onboarding_key,
     )
@@ -170,7 +170,7 @@ impl Device {
     request: CreateDevice,
   ) -> anyhow::Result<()> {
     let token = onboarding_token(configured)?;
-    let address = crate::http_address(&self.config.core_address);
+    let address = crate::http_address(&self.config.address);
     let res = self
       .reqwest_client()?
       .post(format!("{address}/write"))

@@ -976,7 +976,7 @@ async fn write_loop(
 }
 
 /// A TLS configuration that skips certificate verification, for
-/// `core_tls_insecure_skip_verify` deployments (self-signed Core
+/// `tls_insecure_skip_verify` deployments (self-signed Core
 /// certificates). Testing only: with verification off Core is
 /// unauthenticated, as the request signature only proves the
 /// device's identity to Core.
@@ -1573,7 +1573,7 @@ mod connection_tests {
     // A Core which echoes what it gets.
     let core =
       tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let core_address = core.local_addr().unwrap();
+    let address = core.local_addr().unwrap();
     tokio::spawn(async move {
       loop {
         let (mut stream, _) = core.accept().await.unwrap();
@@ -1583,7 +1583,7 @@ mod connection_tests {
         });
       }
     });
-    let url = format!("ws://{core_address}/ws");
+    let url = format!("ws://{address}/ws");
     let echoes = |stream: tokio_tungstenite::MaybeTlsStream<
       tokio::net::TcpStream,
     >| async move {
@@ -1599,7 +1599,7 @@ mod connection_tests {
     };
 
     let (proxy_address, head) =
-      proxy(core_address, "HTTP/1.1 200 Connection established")
+      proxy(address, "HTTP/1.1 200 Connection established")
         .await;
     let proxies = Proxies::builder()
       .http(format!("http://user:p%40ss@{proxy_address}"))
@@ -1608,7 +1608,7 @@ mod connection_tests {
     let head = head.await.unwrap();
     assert!(
       head
-        .starts_with(&format!("CONNECT {core_address} HTTP/1.1\r\n")),
+        .starts_with(&format!("CONNECT {address} HTTP/1.1\r\n")),
       "{head}"
     );
     // `user:p@ss`, percent-decoded as the http client sends it.
@@ -1626,7 +1626,7 @@ mod connection_tests {
 
     // A refusal names the answer, not the credentials.
     let (proxy_address, _head) = proxy(
-      core_address,
+      address,
       "HTTP/1.1 407 Proxy Authentication Required",
     )
     .await;
@@ -1806,7 +1806,7 @@ EIGxcQhzx5XaEDl5fLIR9qPpBQ==
 
   /// A certificate the system doesn't trust ends the connection at
   /// the handshake: nothing is signed for whoever presents it, and
-  /// no upgrade is sent. Only `core_tls_insecure_skip_verify`
+  /// no upgrade is sent. Only `tls_insecure_skip_verify`
   /// connects to it.
   #[tokio::test]
   async fn an_untrusted_certificate_is_not_connected_to() {

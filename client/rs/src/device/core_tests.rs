@@ -638,7 +638,7 @@ fn device_with_token(
   generate().private.write_pem_sync(&key).unwrap();
   let device = Device::new(
     DeviceConfig {
-      core_address: address.to_string(),
+      address: address.to_string(),
       private_key: format!("file:{}", key.display()),
       onboarding_token: Some(token.to_string()),
       device_name: "test-device".into(),
@@ -659,7 +659,7 @@ fn start(
 ) -> (Arc<Device>, std::path::PathBuf) {
   let device = Device::new(
     DeviceConfig {
-      core_address: address.to_string(),
+      address: address.to_string(),
       private_key: format!("file:{}", key.display()),
       recovery_key: recovery_key.map(String::from),
       onboarding_key: onboarding_key.map(String::from),
@@ -2788,18 +2788,15 @@ fn a_recovery_nothing_answered_in_time_may_have_gone_through() {
   let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
   let device = Device::new(
     DeviceConfig {
-      core_address: format!(
-        "http://{}",
-        listener.local_addr().unwrap()
-      ),
+      address: format!("http://{}", listener.local_addr().unwrap()),
       private_key: format!(
         "file:{}",
         temp_key_path("core-recover-timeout").display()
       ),
       recovery_key: Some(RECOVERY_KEY.to_string()),
       device_name: "test-device".into(),
-      core_connect_timeout_secs: 1,
-      core_request_timeout_secs: 1,
+      connect_timeout_secs: 1,
+      request_timeout_secs: 1,
       ..DeviceConfig::default()
     },
     Shutdown::new(),

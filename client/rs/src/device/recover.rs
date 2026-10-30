@@ -206,7 +206,7 @@ impl Device {
         return Err(not_presented().into());
       };
       let recovery_client = CicadaClient::builder(
-        &self.config.core_address,
+        &self.config.address,
         ClientType::RecoveryKey,
         &recovery_key,
       )

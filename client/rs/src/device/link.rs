@@ -472,10 +472,8 @@ pub async fn supervisor(
     );
   }
   let options = WsConnectOptions {
-    insecure_skip_verify: config.core_tls_insecure_skip_verify,
-    connect_timeout: Duration::from_secs(
-      config.core_connect_timeout_secs,
-    ),
+    insecure_skip_verify: config.tls_insecure_skip_verify,
+    connect_timeout: Duration::from_secs(config.connect_timeout_secs),
     silence_timeout: Duration::from_secs(silence_timeout_secs),
   };
   let max_backoff =
@@ -1360,9 +1358,9 @@ mod tests {
   }
 
   /// A device with an inline key, built without network.
-  fn test_device(core_address: &str) -> Device {
+  fn test_device(address: &str) -> Device {
     crate::device::testing::device(
-      core_address,
+      address,
       crate::device::testing::generate().private.into_inner(),
       None,
     )

@@ -19,8 +19,8 @@ pub struct PeripheryOptions {
   pub name: String,
   /// The module's scratch directory, see [crate::scratch].
   pub scratch: PathBuf,
-  /// Core's address, as this Periphery reaches it.
-  pub core_address: String,
+  /// Cicada's address, as this Periphery reaches it.
+  pub address: String,
   /// The onboarding credential's config lines (`onboarding_key =
   /// ...` or `onboarding_token = "file:..."`), and the mounts and
   /// hooks: appended to the config the harness writes (the key file,
@@ -53,8 +53,8 @@ impl Periphery {
     let ready = scratch.join("ready");
     let _ = std::fs::remove_file(&ready);
     let config = format!(
-      "core_address = {:?}\ndevice_name = {:?}\nprivate_key = {:?}\ndefault_mount_root = {:?}\nready_marker = {:?}\nlogging.ansi = false\n{}",
-      options.core_address,
+      "address = {:?}\ndevice_name = {:?}\nprivate_key = {:?}\ndefault_mount_root = {:?}\nready_marker = {:?}\nlogging.ansi = false\n{}",
+      options.address,
       options.name,
       format!(
         "file:{}",

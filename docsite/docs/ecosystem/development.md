@@ -50,7 +50,7 @@ cors_allow_credentials = true
 Add `.dev/periphery.config.toml` with these contents.
 
 ```toml title=".dev/periphery.config.toml"
-core_address = "http://localhost:9220"
+address = "http://localhost:9220"
 private_key = "file:.dev/keys/periphery.key"
 device_name = "local"
 # set once an onboarding key exists (see "Starting the services")
@@ -59,7 +59,7 @@ device_name = "local"
 
 Why these values:
 
-- Periphery signs its requests for its `core_address`, which is Cicada's `host` here. Any other address it should reach Cicada at, such as `http://127.0.0.1:9220`, goes in Cicada's `extra_hosts`. See [Signed request hosts](../setup/advanced.mdx#signed-request-hosts).
+- Periphery signs its requests for its `address`, which is Cicada's `host` here. Any other address it should reach Cicada at, such as `http://127.0.0.1:9220`, goes in Cicada's `extra_hosts`. See [Signed request hosts](../setup/advanced.mdx#signed-request-hosts).
 - A `jwt_secret` under 32 bytes is refused. Cicada does not start with it.
 - `key_directory` puts the [first encryption key](../encryption.md#the-first-key)'s file, and every other Disk key file, beside the dev keys. Its default, `/config/keys`, is the container's directory. Outside a container Cicada usually cannot write there, and starts without an encryption key until you create one.
 - The UI dev server (port `3220`) is another origin than Cicada, hence the CORS options. It is the same site (`localhost`), so the login flows' session cookie reaches Cicada without `session_allow_cross_site`. See [Cross-site UI](../setup/authentication.mdx#cross-site-ui).

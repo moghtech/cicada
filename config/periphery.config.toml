@@ -28,33 +28,32 @@
 ##   - YAML: https://it-tools.tech/toml-to-yaml
 ##   - JSON: https://it-tools.tech/toml-to-json
 
-## The address of Cicada Core. Must be reachable from this host.
+## The address of Cicada. Must be reachable from this host.
 ## Requests are signed for the host of this address, so it also has
-## to be one Core is configured with: Core's `host`, or one of its
+## to be one Cicada is configured with: its `host`, or one of its
 ## `extra_hosts`.
-## Env: CICADA_CORE_ADDRESS (alias: CICADA_ADDRESS, as used in the
-## compose examples; with both set, CICADA_CORE_ADDRESS wins).
+## Env: CICADA_ADDRESS
 ## Required.
-core_address = "https://cicada.example.com"
+address = "https://cicada.example.com"
 
-## Skip TLS certificate verification when communicating with Cicada Core.
-## Env: CICADA_CORE_TLS_INSECURE_SKIP_VERIFY
+## Skip TLS certificate verification when communicating with Cicada.
+## Env: CICADA_TLS_INSECURE_SKIP_VERIFY
 ## Default: false
-core_tls_insecure_skip_verify = false
+tls_insecure_skip_verify = false
 
-## Timeout in seconds for establishing connections to Cicada Core.
+## Timeout in seconds for establishing connections to Cicada.
 ## Keep this low, filesystem operations hang for up to this long
-## when Core is unreachable. At least 1 (0 is refused at startup).
-## Env: CICADA_CORE_CONNECT_TIMEOUT_SECS
+## when Cicada is unreachable. At least 1 (0 is refused at startup).
+## Env: CICADA_CONNECT_TIMEOUT_SECS
 ## Default: 5
-# core_connect_timeout_secs = 5
+# connect_timeout_secs = 5
 
-## Timeout in seconds for requests to Cicada Core.
+## Timeout in seconds for requests to Cicada.
 ## Keep this low, filesystem operations hang for up to this long
-## when Core is unresponsive. At least 1 (0 is refused at startup).
-## Env: CICADA_CORE_REQUEST_TIMEOUT_SECS
+## when Cicada is unresponsive. At least 1 (0 is refused at startup).
+## Env: CICADA_REQUEST_TIMEOUT_SECS
 ## Default: 10
-# core_request_timeout_secs = 10
+# request_timeout_secs = 10
 
 ## Which transport mount syncs ride by default: "ws" (realtime
 ## websocket, changes pushed to the device) or "http" (plain

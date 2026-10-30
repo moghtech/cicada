@@ -2,7 +2,7 @@
 //! embedding application would:
 //!
 //! ```sh
-//! CICADA_CORE_ADDRESS=http://localhost:9120 \
+//! CICADA_ADDRESS=http://localhost:9120 \
 //! CICADA_PRIVATE_KEY=file:.dev/keys/loader.key \
 //! CICADA_ONBOARDING_KEY=O_..._O CICADA_DEVICE_NAME=loader-dev \
 //! cargo run -p cicada_loader --example watch -- \

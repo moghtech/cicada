@@ -85,7 +85,7 @@ resource "cicada_onboarding_key" "gw1" {
 Periphery writes the interpolated file to a tmpfs mounted over `/etc/wireguard`. Both Periphery and Wireguard run as root, so no `uid=` is needed. The default `0400` mode on the file satisfies `wg-quick`'s world-readable check. The change hook reloads wireguard without taking the interface down using `wg syncconf`, so already established tunnels stay connected.
 
 ```toml title="/etc/cicada/periphery.config.toml"
-core_address = "https://cicada.example.com"
+address = "https://cicada.example.com"
 onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O"
 device_name = "$(hostname)" # works because Periphery is systemd service
 
@@ -192,7 +192,7 @@ resource "cicada_onboarding_key" "logging_hosts" {
 Vector's own `{{ host }}` templating uses curly brackets, so the filesystem stays on the default `[[Brackets]]` [interpolation mode](./templates.md#interpolation-modes) so the two never collide. The mount is owned by the `vector` user, and the hook sends `HUP` to the `vector` process by name with `process=vector|signal=HUP`. The hook could just as well use `exec=systemctl reload vector`.
 
 ```toml title="/etc/cicada/periphery.config.toml"
-core_address = "https://cicada.example.com"
+address = "https://cicada.example.com"
 onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O"
 device_name = "$(hostname)" # works because Periphery is systemd service
 
@@ -371,7 +371,7 @@ resource "cicada_onboarding_key" "clients" {
 The HCL files use `"..."` and `{ }` but never `[[...]]`, so the default `[[Brackets]]` [interpolation mode](./templates.md#interpolation-modes) is safe. Consul runs as the `consul` user and needs a restart for a new agent token. Nomad runs as root, and a restart of a client leaves its tasks running (they are reattached when the agent comes back online). [Change hooks](./mounts.md#exec-run-a-command) restart the relevent service if the mounted configuration changes.
 
 ```toml title="/etc/cicada/periphery.config.toml (server node)"
-core_address = "https://cicada.example.com"
+address = "https://cicada.example.com"
 onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O" # hashistack-servers
 device_name = "hashi-server-1"
 
@@ -390,7 +390,7 @@ hooks = [
 A client node onboards with the other key, mounts the client folders, and reads the parent environment alone. The hooks are the same.
 
 ```toml title="/etc/cicada/periphery.config.toml (client node)"
-core_address = "https://cicada.example.com"
+address = "https://cicada.example.com"
 onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O" # hashistack-clients
 device_name = "hashi-client-1"
 

@@ -72,7 +72,7 @@ services:
       # /run is already a tmpfs, so no extra privileges are needed
       - /run/cicada:/run/cicada
     environment:
-      CICADA_CORE_ADDRESS: https://cicada.example.com
+      CICADA_ADDRESS: https://cicada.example.com
       # Syncs one file per secret under /run/cicada/grafana,
       # owned by the image's uid 472 and readable by it alone.
       CICADA_ENVIRONMENTS: "grafana|kind=dir|uid=472"
@@ -141,7 +141,7 @@ services:
       # Lets the hook reach the container engine's API
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
-      CICADA_CORE_ADDRESS: https://cicada.example.com
+      CICADA_ADDRESS: https://cicada.example.com
       # Renders prometheus under /run/cicada/prometheus, readable by
       # the image's user (nobody, 65534) alone.
       # The prod host is identical, with 'dev' replaced by 'prod'.
@@ -197,7 +197,7 @@ services:
       # /run is already a tmpfs, so no extra privileges are needed
       - /run/cicada:/run/cicada
     environment:
-      CICADA_CORE_ADDRESS: https://cicada.example.com
+      CICADA_ADDRESS: https://cicada.example.com
       # The DNS token, one file under /run/cicada/lego
       CICADA_ENVIRONMENTS: "lego|kind=dir"
       # Writable, so whatever lego writes lands back in the Cicada filesystem
@@ -249,7 +249,7 @@ services:
     restart: unless-stopped
     environment:
       KOMODO_CONFIG_PATHS: cicada://komodo/core.config.toml?env=komodo
-      CICADA_CORE_ADDRESS: https://cicada.example.com
+      CICADA_ADDRESS: https://cicada.example.com
       # Optional: rotate the device key monthly
       CICADA_KEY_ROTATION_INTERVAL: 30d
       # Optional: restart when the config changes in Cicada.

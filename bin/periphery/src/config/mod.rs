@@ -227,7 +227,7 @@ const INCLUDE_FILE_NAME: &str = ".cicadainclude";
 /// refusal is Periphery's own, the same in every build.
 ///
 /// What the config files and variables can't say is settled here,
-/// after the load: Core's address is trimmed, and the whitelist's
+/// after the load: Cicada's address is trimmed, and the whitelist's
 /// entries are trimmed with blank ones dropped (a list variable's
 /// entries already are, the config file's are not): `10.0.0.0/8, `
 /// is one range, not an invalid entry Core refuses the onboarding
@@ -273,7 +273,7 @@ fn load_periphery_config(
     &env::periphery_env_source().with_vars(vars),
   )
   .context("Failed to load the Cicada Periphery config")?;
-  config.core_address = config.core_address.trim().to_string();
+  config.address = config.address.trim().to_string();
   config.device_cidr_whitelist = config
     .device_cidr_whitelist
     .into_iter()

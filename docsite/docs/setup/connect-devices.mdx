@@ -68,14 +68,14 @@ import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
 ```
 
 :::info
-If Cicada Core is behind a certificate from your own CA, mount the root certificate into the Periphery container at `/usr/local/share/ca-certificates/root_ca.crt`, and the entrypoint runs `update-ca-certificates` on start. For testing only, `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY=true` skips verification.
+If Cicada Core is behind a certificate from your own CA, mount the root certificate into the Periphery container at `/usr/local/share/ca-certificates/root_ca.crt`, and the entrypoint runs `update-ca-certificates` on start. For testing only, `CICADA_TLS_INSECURE_SKIP_VERIFY=true` skips verification.
 :::
 
 Set the environment in the compose file. Every variable here is also a field of the [config file](#run-the-binary-directly).
 
 | Variable                                               | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CICADA_CORE_ADDRESS`, `CICADA_ADDRESS`                | The address of Cicada Core. Must be reachable from the device. `CICADA_ADDRESS` is an accepted alias, matching the [Terraform provider](../ecosystem/terraform.md). When both are set, the long form wins.                                                                                                                                                                                                                         |
+| `CICADA_ADDRESS`                                       | The address of Cicada. Must be reachable from the device. The [Terraform provider](../ecosystem/terraform.md) reads the same variable.                                                                                                                                                                                                                                                                                             |
 | `CICADA_ENVIRONMENTS`                                  | Optional. [Environment mounts](../mounts.md#environment-mounts), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                                     |
 | `CICADA_FILESYSTEMS`                                   | Optional. [Filesystem mounts](../mounts.md), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                                                         |
 | `CICADA_HOOKS`, `CICADA_CONTAINER_HOST`                | Optional. Set [change hooks](../mounts.md#change-hooks) for the containers reading the above mounts. `container=` actions need the container engine's socket (Docker's or Podman's) bound into the container, or `CICADA_CONTAINER_HOST` pointing at a socket proxy. `CICADA_DOCKER_HOST` is accepted as an alias.                                                                                                                 |
@@ -115,7 +115,7 @@ sequenceDiagram
 
 ### Cicada address and signature auth {#core-address}
 
-Periphery signs each request specifically for the Cicada address (`CICADA_CORE_ADDRESS`), while Cicada accepts a request only for valid addresses. Make sure the address matches the Cicada configuration `host` (`CICADA_HOST`), or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`) in order to authenticate. See [signed request hosts](./advanced.mdx#signed-request-hosts) for more information.
+Periphery signs each request specifically for the Cicada address (`CICADA_ADDRESS`), while Cicada accepts a request only for valid addresses. Make sure the address matches the Cicada configuration `host` (`CICADA_HOST`), or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`) in order to authenticate. See [signed request hosts](./advanced.mdx#signed-request-hosts) for more information.
 
 ### Healthcheck
 
@@ -200,7 +200,7 @@ spec:
     - name: cperiphery
       image: ghcr.io/moghtech/cicada-periphery:0
       env:
-        - name: CICADA_CORE_ADDRESS
+        - name: CICADA_ADDRESS
           value: https://cicada.example.com
           # Use CICADA_ONBOARDING_TOKEN for platform tokens (instead of CICADA_ONBOARDING_KEY)
         - name: CICADA_ONBOARDING_TOKEN
@@ -241,7 +241,7 @@ spec:
 Periphery is a single binary, `cperiphery`. Configure it with `CICADA_*` environment variables, or point `CICADA_CONFIG_PATH` at a TOML config file (does not support `cicada://` paths). The annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) lists every option with its env var and default. From here it can be operated through your OS process manager, such as systemd.
 
 ```toml title="/etc/cicada/periphery.config.toml"
-core_address = "https://cicada.example.com"
+address = "https://cicada.example.com"
 private_key = "file:/etc/cicada/keys/cperiphery.key"
 onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O"
 device_name = "app-server-1"

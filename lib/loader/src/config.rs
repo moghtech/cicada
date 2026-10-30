@@ -21,7 +21,7 @@ use tracing::warn;
 /// [crate::cicada]. A variable set but empty (or blank) counts as
 /// unset, whatever its type: a compose `VAR: ${VAR}` with the host
 /// variable unset never fails the parse or overrides a default.
-/// The switch `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY` takes `true` /
+/// The switch `CICADA_TLS_INSECURE_SKIP_VERIFY` takes `true` /
 /// `false`, `1` / `0`, `yes` / `no` or `on` / `off`, in any case.
 /// `CICADA_EXIT_ON_CHANGE` takes `true` / `false` (or `yes` / `no`,
 /// `on` / `off`) or an exit code, so `0` and `1` there are exit
@@ -33,33 +33,26 @@ use tracing::warn;
 #[derive(Deserialize)]
 #[non_exhaustive]
 pub struct Env {
-  /// Address of Cicada Core. Required, either under this name or
-  /// its alias `CICADA_ADDRESS` (see [Env::core_address]). Requests
-  /// are signed for its host, so it has to be an address Core is
-  /// configured with: Core's `host`, or one of its `extra_hosts`.
-  #[serde(default)]
-  pub cicada_core_address: String,
-  /// Alias of `CICADA_CORE_ADDRESS`, the same one periphery
-  /// accepts. Merged by [Env::core_address], not by a serde alias:
-  /// with an alias, envy fails to parse the environment when both
-  /// variables are set.
+  /// Address of Cicada. Required. Requests are signed for its
+  /// host, so it has to be an address Cicada is configured with:
+  /// its `host`, or one of its `extra_hosts`.
   #[serde(default)]
   pub cicada_address: String,
-  /// Allow the loader to connect to Core without validating the
-  /// Core certs. Testing only: Core is then not authenticated at
-  /// all (the device's signature only authenticates the device to
-  /// Core). Default: `false`.
+  /// Allow the loader to connect to Cicada without validating the
+  /// Cicada certs. Testing only: Cicada is then not authenticated
+  /// at all (the device's signature only authenticates the device
+  /// to Cicada). Default: `false`.
   #[serde(default, deserialize_with = "deserialize_flag")]
-  pub cicada_core_tls_insecure_skip_verify: bool,
+  pub cicada_tls_insecure_skip_verify: bool,
   /// Seconds to wait for a connection to Core, at least 1 (0 would
   /// time every connection out at once: the first load refuses it).
   /// Default: `5`.
   #[serde(default = "default_connect_timeout_secs")]
-  pub cicada_core_connect_timeout_secs: u64,
+  pub cicada_connect_timeout_secs: u64,
   /// Seconds to wait for a Core response, at least 1 (as the connect
   /// timeout). Default: `10`.
   #[serde(default = "default_request_timeout_secs")]
-  pub cicada_core_request_timeout_secs: u64,
+  pub cicada_request_timeout_secs: u64,
   /// The device's private key (Ed25519), which signs its requests to Cicada Core.
   ///
   /// Supports openssl generated pem file, `openssl genpkey -algorithm ed25519 -out private.key`.
@@ -416,7 +409,7 @@ impl Env {
   /// Folds `CICADA_SIGNAL_ON_CHANGE` into `CICADA_EXIT_ON_CHANGE`,
   /// the one the loader reads. When both are set and differ, the
   /// canonical one wins and the other is reported, rather than
-  /// failing the load over a duplicate (as for `CICADA_ADDRESS`).
+  /// failing the load over a duplicate.
   fn fold_signal_on_change(&mut self) {
     match (self.cicada_exit_on_change, self.cicada_signal_on_change) {
       (_, ExitOnChange::Off) => {}
@@ -452,29 +445,14 @@ impl Env {
     Ok(())
   }
 
-  /// The configured Core address: `CICADA_CORE_ADDRESS`, or its
-  /// alias `CICADA_ADDRESS`. When both are set the canonical one
-  /// wins and the other is reported, rather than failing the load
-  /// over a duplicate.
-  pub fn core_address(&self) -> anyhow::Result<&str> {
-    match (
-      self.cicada_core_address.trim(),
-      self.cicada_address.trim(),
-    ) {
-      ("", "") => Err(anyhow::anyhow!(
-        "CICADA_CORE_ADDRESS is not set (alias: CICADA_ADDRESS)"
-      )),
-      (canonical, "") => Ok(canonical),
-      ("", alias) => Ok(alias),
-      (canonical, alias) => {
-        warn!(
-          "Both CICADA_CORE_ADDRESS and CICADA_ADDRESS are set | using CICADA_CORE_ADDRESS ({}), ignoring {}",
-          sanitize_address(canonical),
-          sanitize_address(alias)
-        );
-        Ok(canonical)
-      }
+  /// The configured Cicada address, trimmed. Empty (unset) is an
+  /// error naming the variable.
+  pub fn address(&self) -> anyhow::Result<&str> {
+    let address = self.cicada_address.trim();
+    if address.is_empty() {
+      return Err(anyhow!("CICADA_ADDRESS is not set"));
     }
+    Ok(address)
   }
 
   /// Whether the environment needs the background thread from the
@@ -512,13 +490,10 @@ impl Env {
 
   pub(crate) fn device_config(&self) -> anyhow::Result<DeviceConfig> {
     Ok(DeviceConfig {
-      core_address: self.core_address()?.to_string(),
-      core_tls_insecure_skip_verify: self
-        .cicada_core_tls_insecure_skip_verify,
-      core_connect_timeout_secs: self
-        .cicada_core_connect_timeout_secs,
-      core_request_timeout_secs: self
-        .cicada_core_request_timeout_secs,
+      address: self.address()?.to_string(),
+      tls_insecure_skip_verify: self.cicada_tls_insecure_skip_verify,
+      connect_timeout_secs: self.cicada_connect_timeout_secs,
+      request_timeout_secs: self.cicada_request_timeout_secs,
       private_key: self.cicada_private_key.clone(),
       onboarding_key: self.cicada_onboarding_key.clone(),
       onboarding_token: self.cicada_onboarding_token.clone(),
@@ -548,24 +523,20 @@ impl std::fmt::Debug for Env {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("Env")
       .field(
-        "cicada_core_address",
-        &sanitize_address(&self.cicada_core_address),
-      )
-      .field(
         "cicada_address",
         &sanitize_address(&self.cicada_address),
       )
       .field(
-        "cicada_core_tls_insecure_skip_verify",
-        &self.cicada_core_tls_insecure_skip_verify,
+        "cicada_tls_insecure_skip_verify",
+        &self.cicada_tls_insecure_skip_verify,
       )
       .field(
-        "cicada_core_connect_timeout_secs",
-        &self.cicada_core_connect_timeout_secs,
+        "cicada_connect_timeout_secs",
+        &self.cicada_connect_timeout_secs,
       )
       .field(
-        "cicada_core_request_timeout_secs",
-        &self.cicada_core_request_timeout_secs,
+        "cicada_request_timeout_secs",
+        &self.cicada_request_timeout_secs,
       )
       .field(
         "cicada_private_key",
@@ -787,47 +758,24 @@ mod tests {
   }
 
   #[test]
-  fn core_address_accepts_the_alias() {
-    // Canonical alone.
+  fn the_address_is_required() {
     assert_eq!(
-      env(&[(
-        "CICADA_CORE_ADDRESS",
-        "https://canonical.example.com"
-      )])
-      .core_address()
-      .unwrap(),
-      "https://canonical.example.com"
-    );
-    // Alias alone.
-    assert_eq!(
-      env(&[("CICADA_ADDRESS", "https://alias.example.com")])
-        .core_address()
+      env(&[("CICADA_ADDRESS", " https://cicada.example.com ")])
+        .address()
         .unwrap(),
-      "https://alias.example.com"
+      "https://cicada.example.com"
     );
-    // Both: the canonical one wins, and nothing panics (envy used
-    // to fail parsing the whole environment over the duplicate).
-    assert_eq!(
-      env(&[
-        ("CICADA_CORE_ADDRESS", "https://canonical.example.com"),
-        ("CICADA_ADDRESS", "https://alias.example.com"),
-      ])
-      .core_address()
-      .unwrap(),
-      "https://canonical.example.com"
-    );
-    // Neither: a clear error, naming both variables.
-    let err = env(&[]).core_address().unwrap_err().to_string();
-    assert!(err.contains("CICADA_CORE_ADDRESS"), "{err}");
+    // Unset (or blank): a clear error naming the variable.
+    let err = env(&[]).address().unwrap_err().to_string();
     assert!(err.contains("CICADA_ADDRESS"), "{err}");
   }
 
   #[test]
   fn env_defaults_apply() {
     let env =
-      env(&[("CICADA_CORE_ADDRESS", "https://cicada.example.com")]);
-    assert_eq!(env.cicada_core_connect_timeout_secs, 5);
-    assert_eq!(env.cicada_core_request_timeout_secs, 10);
+      env(&[("CICADA_ADDRESS", "https://cicada.example.com")]);
+    assert_eq!(env.cicada_connect_timeout_secs, 5);
+    assert_eq!(env.cicada_request_timeout_secs, 10);
     // Its own file, not Periphery's `cperiphery.key`: an app and a
     // Periphery sharing a keys volume are two devices.
     assert_eq!(
@@ -899,7 +847,7 @@ mod tests {
     assert_eq!(ExitOnChange::Code(3).to_string(), "3");
     assert_eq!(ExitOnChange::Off.to_string(), "false");
 
-    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let core = ("CICADA_ADDRESS", "https://cicada.example.com");
     let on = env(&[core, ("CICADA_EXIT_ON_CHANGE", "true")]);
     assert_eq!(on.cicada_exit_on_change, ExitOnChange::Code(75));
     assert!(on.background_implied());
@@ -923,7 +871,7 @@ mod tests {
 
   #[test]
   fn background_is_implied_by_what_needs_it() {
-    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let core = ("CICADA_ADDRESS", "https://cicada.example.com");
     assert!(
       env(&[core, ("CICADA_EXIT_ON_CHANGE", "true")])
         .background_implied()
@@ -945,7 +893,7 @@ mod tests {
 
   #[test]
   fn empty_variables_are_unset() {
-    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let core = ("CICADA_ADDRESS", "https://cicada.example.com");
     let parsed = env(&[
       core,
       ("CICADA_PRIVATE_KEY_FILE", ""),
@@ -958,11 +906,8 @@ mod tests {
     assert_eq!(parsed.cicada_recovery_key_file, None);
     assert_eq!(parsed.cicada_device_name, None);
     assert!(
-      parse(&[
-        core,
-        ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", "maybe")
-      ])
-      .is_err()
+      parse(&[core, ("CICADA_TLS_INSECURE_SKIP_VERIFY", "maybe")])
+        .is_err()
     );
   }
 
@@ -971,32 +916,32 @@ mod tests {
   #[test]
   fn empty_variables_of_any_type_are_unset() {
     let parsed = env(&[
-      ("CICADA_CORE_ADDRESS", "https://cicada.example.com"),
-      ("CICADA_CORE_CONNECT_TIMEOUT_SECS", ""),
-      ("CICADA_CORE_REQUEST_TIMEOUT_SECS", " "),
+      ("CICADA_ADDRESS", "https://cicada.example.com"),
+      ("CICADA_CONNECT_TIMEOUT_SECS", ""),
+      ("CICADA_REQUEST_TIMEOUT_SECS", " "),
       ("CICADA_WS_SILENCE_TIMEOUT_SECS", ""),
       ("CICADA_WS_RECONNECT_MAX_BACKOFF_SECS", ""),
       ("CICADA_SYNC_DEBOUNCE_MS", ""),
-      ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", ""),
+      ("CICADA_TLS_INSECURE_SKIP_VERIFY", ""),
       ("CICADA_PRIVATE_KEY", ""),
       ("CICADA_EXIT_ON_CHANGE", ""),
     ]);
-    assert_eq!(parsed.cicada_core_connect_timeout_secs, 5);
-    assert_eq!(parsed.cicada_core_request_timeout_secs, 10);
+    assert_eq!(parsed.cicada_connect_timeout_secs, 5);
+    assert_eq!(parsed.cicada_request_timeout_secs, 10);
     assert_eq!(parsed.cicada_ws_silence_timeout_secs, 50);
     assert_eq!(parsed.cicada_ws_reconnect_max_backoff_secs, 300);
     assert_eq!(parsed.cicada_sync_debounce_ms, 500);
-    assert!(!parsed.cicada_core_tls_insecure_skip_verify);
+    assert!(!parsed.cicada_tls_insecure_skip_verify);
     assert_eq!(parsed.cicada_private_key, default_private_key());
     assert_eq!(parsed.cicada_exit_on_change, ExitOnChange::Off);
     // Lowercase names are read too (envy's rule), others ignored.
     let parsed = env(&[
-      ("cicada_core_address", "https://cicada.example.com"),
+      ("cicada_address", "https://cicada.example.com"),
       ("CICADA_SYNC_DEBOUNCE_MS", "250"),
       ("NOT_CICADA", "x"),
     ]);
     assert_eq!(
-      parsed.core_address().unwrap(),
+      parsed.address().unwrap(),
       "https://cicada.example.com"
     );
     assert_eq!(parsed.cicada_sync_debounce_ms, 250);
@@ -1004,7 +949,7 @@ mod tests {
 
   #[test]
   fn switches_take_the_usual_spellings() {
-    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let core = ("CICADA_ADDRESS", "https://cicada.example.com");
     for (raw, expected) in [
       ("true", true),
       ("TRUE", true),
@@ -1017,21 +962,21 @@ mod tests {
       ("off", false),
     ] {
       let parsed =
-        env(&[core, ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", raw)]);
+        env(&[core, ("CICADA_TLS_INSECURE_SKIP_VERIFY", raw)]);
       assert_eq!(
-        parsed.cicada_core_tls_insecure_skip_verify, expected,
+        parsed.cicada_tls_insecure_skip_verify, expected,
         "{raw}"
       );
     }
     assert!(
-      parse(&[core, ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", "2")])
+      parse(&[core, ("CICADA_TLS_INSECURE_SKIP_VERIFY", "2")])
         .is_err()
     );
   }
 
   #[test]
   fn sync_interval_parses_or_errors() {
-    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let core = ("CICADA_ADDRESS", "https://cicada.example.com");
     assert_eq!(
       env(&[core, ("CICADA_SYNC_INTERVAL", "5m")])
         .sync_interval()
@@ -1049,7 +994,7 @@ mod tests {
   /// raised to the floor, as Periphery does.
   #[test]
   fn sync_interval_is_floored() {
-    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let core = ("CICADA_ADDRESS", "https://cicada.example.com");
     for raw in ["0", "0s", "0m"] {
       assert_eq!(
         env(&[core, ("CICADA_SYNC_INTERVAL", raw)])
@@ -1083,7 +1028,7 @@ mod tests {
     std::fs::write(&recovery, "R_from_file_R\n").unwrap();
     // Need not exist: generated on the first load.
     let key = dir.join("device.key");
-    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let core = ("CICADA_ADDRESS", "https://cicada.example.com");
     let (onboarding, recovery, key) = (
       onboarding.display().to_string(),
       recovery.display().to_string(),
@@ -1149,7 +1094,7 @@ mod tests {
     std::fs::create_dir_all(&dir).unwrap();
     let default = dir.join("cicada.key");
     let old = dir.join("cperiphery.key");
-    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let core = ("CICADA_ADDRESS", "https://cicada.example.com");
     let key = |vars: &[(&str, &str)]| {
       let mut env = env(vars);
       env.fall_back_to_the_old_default_key(&default);
@@ -1177,7 +1122,7 @@ mod tests {
 
   #[test]
   fn file_variables_resolve_without_panicking() {
-    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let core = ("CICADA_ADDRESS", "https://cicada.example.com");
     // A missing file is an error naming the variable.
     let mut parsed = env(&[
       core,

@@ -65,21 +65,21 @@ pub struct DeviceConfig {
   /// [crate::http_address]). Required. Requests are signed for its
   /// host, so it has to be an address Core is configured with: its
   /// `host`, or one of its `extra_hosts`.
-  pub core_address: String,
+  pub address: String,
   /// Skip TLS certificate verification of Core (self-signed
   /// certificates). Testing only: Core is then not authenticated
   /// at all. The request signature only authenticates this device
   /// to Core, so a man-in-the-middle can read and forge responses,
   /// pushes and request bodies. For a self-signed or private CA
   /// Core, trust its CA instead. Default: `false`.
-  pub core_tls_insecure_skip_verify: bool,
+  pub tls_insecure_skip_verify: bool,
   /// Seconds to wait for a connection to Core: at least 1 (0 is
   /// refused, it would time every connection out at once), at most
   /// [MAX_DURATION_SECS]. Default: `5`.
-  pub core_connect_timeout_secs: u64,
+  pub connect_timeout_secs: u64,
   /// Seconds to wait for a Core response, within the same bounds.
   /// Default: `10`.
-  pub core_request_timeout_secs: u64,
+  pub request_timeout_secs: u64,
   /// The private key (Ed25519): raw / der / pem, or
   /// `file:/path/to/key`, generated when the file does not exist.
   /// Only a `file:` key can rotate. Default:
@@ -128,10 +128,10 @@ pub struct DeviceConfig {
 impl Default for DeviceConfig {
   fn default() -> Self {
     DeviceConfig {
-      core_address: String::new(),
-      core_tls_insecure_skip_verify: false,
-      core_connect_timeout_secs: 5,
-      core_request_timeout_secs: 10,
+      address: String::new(),
+      tls_insecure_skip_verify: false,
+      connect_timeout_secs: 5,
+      request_timeout_secs: 10,
       private_key: String::from(
         "file:/etc/cicada/keys/cperiphery.key",
       ),
@@ -155,11 +155,10 @@ impl Default for DeviceConfig {
 impl From<&PeripheryConfig> for DeviceConfig {
   fn from(config: &PeripheryConfig) -> Self {
     DeviceConfig {
-      core_address: config.core_address.clone(),
-      core_tls_insecure_skip_verify: config
-        .core_tls_insecure_skip_verify,
-      core_connect_timeout_secs: config.core_connect_timeout_secs,
-      core_request_timeout_secs: config.core_request_timeout_secs,
+      address: config.address.clone(),
+      tls_insecure_skip_verify: config.tls_insecure_skip_verify,
+      connect_timeout_secs: config.connect_timeout_secs,
+      request_timeout_secs: config.request_timeout_secs,
       private_key: config.private_key.clone(),
       onboarding_key: config.onboarding_key.clone(),
       onboarding_token: config.onboarding_token.clone(),
@@ -183,19 +182,13 @@ impl From<&PeripheryConfig> for DeviceConfig {
 impl std::fmt::Debug for DeviceConfig {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("DeviceConfig")
-      .field("core_address", &sanitize_address(&self.core_address))
+      .field("address", &sanitize_address(&self.address))
       .field(
-        "core_tls_insecure_skip_verify",
-        &self.core_tls_insecure_skip_verify,
+        "tls_insecure_skip_verify",
+        &self.tls_insecure_skip_verify,
       )
-      .field(
-        "core_connect_timeout_secs",
-        &self.core_connect_timeout_secs,
-      )
-      .field(
-        "core_request_timeout_secs",
-        &self.core_request_timeout_secs,
-      )
+      .field("connect_timeout_secs", &self.connect_timeout_secs)
+      .field("request_timeout_secs", &self.request_timeout_secs)
       .field("private_key", &redact_unless_file(&self.private_key))
       .field(
         "onboarding_key",
@@ -252,14 +245,14 @@ impl Device {
     config: DeviceConfig,
     shutdown: Shutdown,
   ) -> anyhow::Result<Device> {
-    validate_core_address(&config.core_address)?;
+    validate_address(&config.address)?;
     validate_timeout(
-      "core_connect_timeout_secs (CICADA_CORE_CONNECT_TIMEOUT_SECS)",
-      config.core_connect_timeout_secs,
+      "connect_timeout_secs (CICADA_CONNECT_TIMEOUT_SECS)",
+      config.connect_timeout_secs,
     )?;
     validate_timeout(
-      "core_request_timeout_secs (CICADA_CORE_REQUEST_TIMEOUT_SECS)",
-      config.core_request_timeout_secs,
+      "request_timeout_secs (CICADA_REQUEST_TIMEOUT_SECS)",
+      config.request_timeout_secs,
     )?;
     refuse_path_like_key(
       config.onboarding_key.as_deref(),
@@ -298,9 +291,8 @@ impl Device {
     let new_key = keys.generated();
     let rotation_interval =
       rotation::interval(&config.key_rotation_interval)?;
-    let link = Link::new(Duration::from_secs(
-      config.core_request_timeout_secs,
-    ));
+    let link =
+      Link::new(Duration::from_secs(config.request_timeout_secs));
     let device = Device {
       keys,
       rotation_interval,
@@ -349,7 +341,7 @@ impl Device {
       return Ok(client);
     }
     let cicada = CicadaClient::builder(
-      &self.config.core_address,
+      &self.config.address,
       ClientType::Device,
       &self.keys.load().private,
     )
@@ -397,7 +389,7 @@ impl Device {
   /// websocket uses: onboarding, recovery, rotation, and plain http
   /// reads. Bounded by the
   /// configured timeouts (nothing may hang a supervisor or a
-  /// caller's thread) and honoring `core_tls_insecure_skip_verify`,
+  /// caller's thread) and honoring `tls_insecure_skip_verify`,
   /// so that a self-signed Core can be onboarded against.
   ///
   /// Idle connections are dropped after 20s, before Core closes
@@ -414,13 +406,11 @@ impl Device {
       .redirect(crate::reqwest::redirect::Policy::none())
       .pool_idle_timeout(Duration::from_secs(20))
       .connect_timeout(Duration::from_secs(
-        self.config.core_connect_timeout_secs,
+        self.config.connect_timeout_secs,
       ))
-      .timeout(Duration::from_secs(
-        self.config.core_request_timeout_secs,
-      ))
+      .timeout(Duration::from_secs(self.config.request_timeout_secs))
       .danger_accept_invalid_certs(
-        self.config.core_tls_insecure_skip_verify,
+        self.config.tls_insecure_skip_verify,
       )
       .build()
       .context("Failed to build reqwest client")
@@ -519,28 +509,26 @@ fn validate_timeout(setting: &str, secs: u64) -> anyhow::Result<()> {
   Ok(())
 }
 
-/// Rejects a `core_address` that can never connect (empty,
+/// Rejects an `address` that can never connect (empty,
 /// unsupported scheme, no host), so startup fails with a clear
 /// error instead of the websocket supervisor retrying it forever.
 /// Applies the client's normalization first (the one every request
 /// and the websocket url go through): `ws(s)://` is accepted, a
 /// scheme in any case, and a bare `host[:port]` defaults to
 /// `https://`.
-pub(crate) fn validate_core_address(
-  address: &str,
-) -> anyhow::Result<()> {
+pub(crate) fn validate_address(address: &str) -> anyhow::Result<()> {
   let address = address.trim();
   if address.is_empty() {
     anyhow::bail!(
-      "core_address is not configured (set `core_address` in the config, or CICADA_CORE_ADDRESS / its alias CICADA_ADDRESS)"
+      "address is not configured (set `address` in the config, or CICADA_ADDRESS)"
     );
   }
   let normalized = crate::http_address(address);
   // An address may carry credentials, which no error repeats.
   let shown = if address.contains('@') {
-    String::from("core_address")
+    String::from("address")
   } else {
-    format!("core_address '{address}'")
+    format!("address '{address}'")
   };
   let url = crate::reqwest::Url::parse(&normalized)
     .with_context(|| format!("Invalid {shown}"))?;
@@ -638,13 +626,13 @@ pub(crate) mod testing {
   }
 
   /// A device on `private_key` (a spec: inline, or `file:`)
-  /// reaching `core_address`.
+  /// reaching `address`.
   pub(crate) fn device(
-    core_address: &str,
+    address: &str,
     private_key: String,
     recovery_key: Option<&str>,
   ) -> Device {
-    device_with(core_address, private_key, recovery_key, None)
+    device_with(address, private_key, recovery_key, None)
   }
 
   /// [device], named `test-device`, with an onboarding key.
@@ -653,7 +641,7 @@ pub(crate) mod testing {
   /// a key of its own, where one generated at its start is a key
   /// Core can't know (which a device asks nothing about).
   pub(crate) fn device_with(
-    core_address: &str,
+    address: &str,
     private_key: String,
     recovery_key: Option<&str>,
     onboarding_key: Option<&str>,
@@ -665,15 +653,15 @@ pub(crate) mod testing {
     }
     Device::new(
       DeviceConfig {
-        core_address: core_address.to_string(),
+        address: address.to_string(),
         private_key,
         recovery_key: recovery_key.map(String::from),
         onboarding_key: onboarding_key.map(String::from),
         device_name: String::from("test-device"),
         // Short: the tests wait these out against a Core which is
         // not listening.
-        core_connect_timeout_secs: 2,
-        core_request_timeout_secs: 2,
+        connect_timeout_secs: 2,
+        request_timeout_secs: 2,
         ..DeviceConfig::default()
       },
       Shutdown::new(),
@@ -687,7 +675,7 @@ mod tests {
   use super::*;
 
   #[test]
-  fn core_address_validates() {
+  fn address_validates() {
     for ok in [
       "http://localhost:9120",
       "https://cicada.example.com",
@@ -704,7 +692,7 @@ mod tests {
       "HTTPS://cicada.example.com",
       "WSS://cicada.example.com",
     ] {
-      assert!(validate_core_address(ok).is_ok(), "{ok}");
+      assert!(validate_address(ok).is_ok(), "{ok}");
     }
     for bad in [
       "",
@@ -717,7 +705,7 @@ mod tests {
       "https://cicada.example.com?x=1",
       "https://cicada.example.com/#top",
     ] {
-      assert!(validate_core_address(bad).is_err(), "{bad}");
+      assert!(validate_address(bad).is_err(), "{bad}");
     }
     // Credentials would go out as basic auth, ahead of the
     // signature: refused, and never repeated.
@@ -726,7 +714,7 @@ mod tests {
       "user:hunter2@cicada.example.com",
       "https://user:hunter2@",
     ] {
-      let e = validate_core_address(bad).unwrap_err();
+      let e = validate_address(bad).unwrap_err();
       let e = format!("{e:#}");
       assert!(!e.contains("hunter2"), "{e}");
     }
@@ -742,12 +730,12 @@ mod tests {
     let defaults = DeviceConfig::default();
     assert_eq!(from_periphery.private_key, defaults.private_key);
     assert_eq!(
-      from_periphery.core_connect_timeout_secs,
-      defaults.core_connect_timeout_secs
+      from_periphery.connect_timeout_secs,
+      defaults.connect_timeout_secs
     );
     assert_eq!(
-      from_periphery.core_request_timeout_secs,
-      defaults.core_request_timeout_secs
+      from_periphery.request_timeout_secs,
+      defaults.request_timeout_secs
     );
     assert_eq!(
       from_periphery.ws_silence_timeout_secs,
@@ -758,8 +746,8 @@ mod tests {
       defaults.ws_reconnect_max_backoff_secs
     );
     assert_eq!(
-      from_periphery.core_tls_insecure_skip_verify,
-      defaults.core_tls_insecure_skip_verify
+      from_periphery.tls_insecure_skip_verify,
+      defaults.tls_insecure_skip_verify
     );
     assert_eq!(
       from_periphery.key_rotation_interval,
@@ -772,10 +760,10 @@ mod tests {
   #[test]
   fn every_periphery_setting_reaches_the_device() {
     let periphery = PeripheryConfig {
-      core_address: "https://core.example.com".into(),
-      core_tls_insecure_skip_verify: true,
-      core_connect_timeout_secs: 7,
-      core_request_timeout_secs: 13,
+      address: "https://core.example.com".into(),
+      tls_insecure_skip_verify: true,
+      connect_timeout_secs: 7,
+      request_timeout_secs: 13,
       private_key: "file:/keys/test.key".into(),
       onboarding_key: Some("O_onboard_O".into()),
       onboarding_token: Some(
@@ -790,10 +778,10 @@ mod tests {
       ..PeripheryConfig::default()
     };
     let DeviceConfig {
-      core_address,
-      core_tls_insecure_skip_verify,
-      core_connect_timeout_secs,
-      core_request_timeout_secs,
+      address,
+      tls_insecure_skip_verify,
+      connect_timeout_secs,
+      request_timeout_secs,
       private_key,
       onboarding_key,
       onboarding_token,
@@ -806,10 +794,10 @@ mod tests {
       agent,
       version,
     } = DeviceConfig::from(&periphery);
-    assert_eq!(core_address, "https://core.example.com");
-    assert!(core_tls_insecure_skip_verify);
-    assert_eq!(core_connect_timeout_secs, 7);
-    assert_eq!(core_request_timeout_secs, 13);
+    assert_eq!(address, "https://core.example.com");
+    assert!(tls_insecure_skip_verify);
+    assert_eq!(connect_timeout_secs, 7);
+    assert_eq!(request_timeout_secs, 13);
     assert_eq!(private_key, "file:/keys/test.key");
     assert_eq!(onboarding_key.as_deref(), Some("O_onboard_O"));
     assert_eq!(
@@ -839,7 +827,7 @@ mod tests {
   #[test]
   fn one_onboarding_credential_at_a_time() {
     let ok = DeviceConfig {
-      core_address: "http://localhost:9120".into(),
+      address: "http://localhost:9120".into(),
       private_key: generated_key(),
       onboarding_token: Some(
         "file:/var/run/secrets/cicada/token".into(),
@@ -873,7 +861,7 @@ mod tests {
   #[test]
   fn new_errors_on_a_bad_environment() {
     let ok = DeviceConfig {
-      core_address: "http://localhost:9120".into(),
+      address: "http://localhost:9120".into(),
       private_key: generated_key(),
       ..DeviceConfig::default()
     };
@@ -881,7 +869,7 @@ mod tests {
     // Missing address.
     let err = Device::new(
       DeviceConfig {
-        core_address: String::new(),
+        address: String::new(),
         ..ok.clone()
       },
       Shutdown::new(),
@@ -889,7 +877,7 @@ mod tests {
     .err()
     .unwrap()
     .to_string();
-    assert!(err.contains("core_address"), "{err}");
+    assert!(err.contains("address"), "{err}");
     // Malformed key spec: neither pkcs8 nor exactly 32 raw bytes
     // (mogh_pki 4 refuses a shorter raw value as well).
     let err = Device::new(
@@ -989,15 +977,15 @@ mod tests {
     // A timeout of 0 (every connection or request would time out at
     // once) or past the longest duration, naming the setting.
     for (connect, request, setting) in [
-      (0, 10, "CICADA_CORE_CONNECT_TIMEOUT_SECS"),
-      (5, 0, "CICADA_CORE_REQUEST_TIMEOUT_SECS"),
-      (u64::MAX, 10, "CICADA_CORE_CONNECT_TIMEOUT_SECS"),
-      (5, MAX_DURATION_SECS + 1, "CICADA_CORE_REQUEST_TIMEOUT_SECS"),
+      (0, 10, "CICADA_CONNECT_TIMEOUT_SECS"),
+      (5, 0, "CICADA_REQUEST_TIMEOUT_SECS"),
+      (u64::MAX, 10, "CICADA_CONNECT_TIMEOUT_SECS"),
+      (5, MAX_DURATION_SECS + 1, "CICADA_REQUEST_TIMEOUT_SECS"),
     ] {
       let err = Device::new(
         DeviceConfig {
-          core_connect_timeout_secs: connect,
-          core_request_timeout_secs: request,
+          connect_timeout_secs: connect,
+          request_timeout_secs: request,
           ..ok.clone()
         },
         Shutdown::new(),
@@ -1010,8 +998,8 @@ mod tests {
     assert!(
       Device::new(
         DeviceConfig {
-          core_connect_timeout_secs: 1,
-          core_request_timeout_secs: MAX_DURATION_SECS,
+          connect_timeout_secs: 1,
+          request_timeout_secs: MAX_DURATION_SECS,
           ..ok
         },
         Shutdown::new(),
@@ -1036,7 +1024,7 @@ mod tests {
       keys
     };
     let config = DeviceConfig {
-      core_address: "http://localhost:9120".into(),
+      address: "http://localhost:9120".into(),
       private_key: format!("file:{}", key.display()),
       ..DeviceConfig::default()
     };

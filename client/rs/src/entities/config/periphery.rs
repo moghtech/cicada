@@ -25,40 +25,40 @@ use crate::entities::config::{
 /// Refer to the [example file](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) for a full example.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PeripheryConfig {
-  /// Address of Cicada Core. Requests are signed for its host, so
-  /// it has to be an address Core is configured with: Core's
-  /// `host`, or one of its `extra_hosts`.
+  /// Address of Cicada. Requests are signed for its host, so it has
+  /// to be an address Cicada is configured with: its `host`, or one
+  /// of its `extra_hosts`.
   #[serde(default)]
-  pub core_address: String,
+  pub address: String,
 
-  /// Allow Periphery to connect to Core
-  /// without validating the Core certs
+  /// Allow Periphery to connect to Cicada
+  /// without validating the Cicada certs
   #[serde(default)]
-  pub core_tls_insecure_skip_verify: bool,
+  pub tls_insecure_skip_verify: bool,
 
-  /// Timeout in seconds for establishing connections to Cicada Core.
+  /// Timeout in seconds for establishing connections to Cicada.
   ///
   /// Keep this low. Filesystem requests are served by synchronous calls
-  /// to Core, and a long timeout means every filesystem operation
-  /// hangs that long when Core is unreachable. At least `1`: `0`
+  /// to Cicada, and a long timeout means every filesystem operation
+  /// hangs that long when Cicada is unreachable. At least `1`: `0`
   /// would time every connection out at once, and is refused at
   /// startup.
   ///
   /// Default: `5`
-  #[serde(default = "default_core_connect_timeout_secs")]
-  pub core_connect_timeout_secs: u64,
+  #[serde(default = "default_connect_timeout_secs")]
+  pub connect_timeout_secs: u64,
 
-  /// Timeout in seconds for requests to Cicada Core.
+  /// Timeout in seconds for requests to Cicada.
   ///
   /// Keep this low. Filesystem requests are served by synchronous calls
-  /// to Core, and a long timeout means every filesystem operation
-  /// hangs that long when Core is unresponsive. At least `1`: `0`
+  /// to Cicada, and a long timeout means every filesystem operation
+  /// hangs that long when Cicada is unresponsive. At least `1`: `0`
   /// would time every request out at once, and is refused at
   /// startup.
   ///
   /// Default: `10`
-  #[serde(default = "default_core_request_timeout_secs")]
-  pub core_request_timeout_secs: u64,
+  #[serde(default = "default_request_timeout_secs")]
+  pub request_timeout_secs: u64,
 
   /// Which transport mount syncs ride by default: `"ws"` — the
   /// realtime websocket, with changes pushed to the device — or
@@ -685,11 +685,11 @@ pub struct PeripheryConfig {
   pub unsafe_unsanitized_startup_config: bool,
 }
 
-fn default_core_connect_timeout_secs() -> u64 {
+fn default_connect_timeout_secs() -> u64 {
   5
 }
 
-fn default_core_request_timeout_secs() -> u64 {
+fn default_request_timeout_secs() -> u64 {
   10
 }
 
@@ -738,10 +738,10 @@ fn default_sync_interval() -> String {
 impl Default for PeripheryConfig {
   fn default() -> Self {
     Self {
-      core_address: Default::default(),
-      core_tls_insecure_skip_verify: Default::default(),
-      core_connect_timeout_secs: default_core_connect_timeout_secs(),
-      core_request_timeout_secs: default_core_request_timeout_secs(),
+      address: Default::default(),
+      tls_insecure_skip_verify: Default::default(),
+      connect_timeout_secs: default_connect_timeout_secs(),
+      request_timeout_secs: default_request_timeout_secs(),
       default_transport: default_transport(),
       ws_silence_timeout_secs: default_ws_silence_timeout_secs(),
       ws_reconnect_max_backoff_secs:
@@ -781,11 +781,10 @@ impl Default for PeripheryConfig {
 impl PeripheryConfig {
   pub fn sanitized(&self) -> PeripheryConfig {
     PeripheryConfig {
-      core_address: sanitize_address(&self.core_address),
-      core_tls_insecure_skip_verify: self
-        .core_tls_insecure_skip_verify,
-      core_connect_timeout_secs: self.core_connect_timeout_secs,
-      core_request_timeout_secs: self.core_request_timeout_secs,
+      address: sanitize_address(&self.address),
+      tls_insecure_skip_verify: self.tls_insecure_skip_verify,
+      connect_timeout_secs: self.connect_timeout_secs,
+      request_timeout_secs: self.request_timeout_secs,
       default_transport: self.default_transport.clone(),
       ws_silence_timeout_secs: self.ws_silence_timeout_secs,
       ws_reconnect_max_backoff_secs: self

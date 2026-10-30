@@ -122,11 +122,10 @@ for the process lifetime.
 ## Env
 
 ```sh
-# The address of Cicada Core API. `CICADA_ADDRESS` is an accepted
-# alias; when both are set, `CICADA_CORE_ADDRESS` wins (with a warning).
-# Requests are signed for its host, so it has to be an address Core
+# The address of the Cicada API. Requests are signed for its host,
+# so it has to be an address Cicada
 # is configured with: its `host`, or one of its `extra_hosts`.
-CICADA_CORE_ADDRESS=https://cicada.example.com
+CICADA_ADDRESS=https://cicada.example.com
 # The device key (Ed25519), generated when the file is missing.
 # Mount /config/keys to the app container for auth persistence.
 # Only a `file:` key can rotate. An existing key file is never
@@ -202,15 +201,15 @@ CICADA_SYNC_INTERVAL=
 # Websocket liveness and reconnection, in seconds. Defaults: 50, 300
 CICADA_WS_SILENCE_TIMEOUT_SECS=50
 CICADA_WS_RECONNECT_MAX_BACKOFF_SECS=300
-# Skip TLS certificate validation of Core. Testing only: Core is then
-# not authenticated at all. The switch also takes 1 / 0, yes / no and
-# on / off. Set but empty counts as unset, for every variable here.
+# Skip TLS certificate validation of Cicada. Testing only: Cicada is
+# then not authenticated at all. The switch also takes 1 / 0, yes / no
+# and on / off. Set but empty counts as unset, for every variable here.
 # Default: false
-CICADA_CORE_TLS_INSECURE_SKIP_VERIFY=false
+CICADA_TLS_INSECURE_SKIP_VERIFY=false
 # Request timeouts, in seconds, at least 1 (0 is refused: it would time
 # out every request at once). Defaults: 5 to connect, 10 per request.
-CICADA_CORE_CONNECT_TIMEOUT_SECS=5
-CICADA_CORE_REQUEST_TIMEOUT_SECS=10
+CICADA_CONNECT_TIMEOUT_SECS=5
+CICADA_REQUEST_TIMEOUT_SECS=10
 ```
 
 Loads, and the background's websocket, reach Core through the proxy

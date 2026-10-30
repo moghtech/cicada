@@ -78,7 +78,7 @@ async fn app() -> anyhow::Result<()> {
     ready::clear_marker();
 
     // Init the device + log its public key. Crashes here on an
-    // invalid private key, core_address or
+    // invalid private key, address or
     // key_rotation_interval: a config typo must fail at startup,
     // not panic later on a blocking thread (where it becomes an
     // eternal JoinError retry loop) or feed the supervisor's
@@ -330,7 +330,7 @@ fn flush_traces_blocking() {
 /// overflowing afterwards).
 fn shutdown_budget(config: &PeripheryConfig) -> Duration {
   Duration::from_secs(15).max(
-    Duration::from_secs(config.core_request_timeout_secs)
+    Duration::from_secs(config.request_timeout_secs)
       .saturating_mul(2),
   )
 }
@@ -369,7 +369,7 @@ mod tests {
   fn shutdown_budget_follows_the_request_timeout() {
     let budget = |secs| {
       shutdown_budget(&PeripheryConfig {
-        core_request_timeout_secs: secs,
+        request_timeout_secs: secs,
         ..Default::default()
       })
     };

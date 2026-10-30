@@ -177,7 +177,7 @@ impl std::fmt::Display for Denied {
       }
       Denied::UnknownHost(e) => write!(
         f,
-        "Cicada Core is not configured with the address this device reaches it at (core_address): add the address to Core's extra_hosts (CICADA_EXTRA_HOSTS), or use the address in Core's host | {e:#}"
+        "Cicada Core is not configured with the address this device reaches it at (the device's `address`): add it to Core's extra_hosts (CICADA_EXTRA_HOSTS), or use the address in Core's host | {e:#}"
       ),
       Denied::ClockSkew(e) => write!(
         f,
@@ -1453,12 +1453,12 @@ mod tests {
       assert!(!key.exists());
       Device::new(
         crate::device::DeviceConfig {
-          core_address: unreachable_core(),
+          address: unreachable_core(),
           private_key: format!("file:{}", key.display()),
           onboarding_key: onboarding_key.map(String::from),
           device_name: String::from("test-device"),
-          core_connect_timeout_secs: 2,
-          core_request_timeout_secs: 2,
+          connect_timeout_secs: 2,
+          request_timeout_secs: 2,
           ..Default::default()
         },
         crate::device::Shutdown::new(),

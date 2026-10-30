@@ -265,7 +265,7 @@ spec:
         - name: cperiphery
           image: ghcr.io/moghtech/cicada-periphery:0
           env:
-            - name: CICADA_CORE_ADDRESS
+            - name: CICADA_ADDRESS
               value: https://cicada.example.com
             - name: CICADA_ONBOARDING_TOKEN
               value: file:/var/run/secrets/cicada/token
@@ -357,7 +357,7 @@ spec:
       image: ghcr.io/moghtech/cicada-periphery:0
       restartPolicy: Always # a sidecar: runs for the pod's lifetime, the app waits for it
       env:
-        - name: CICADA_CORE_ADDRESS
+        - name: CICADA_ADDRESS
           value: https://cicada.example.com
         - name: CICADA_ONBOARDING_TOKEN
           value: file:/var/run/secrets/cicada/token
@@ -421,7 +421,7 @@ spec:
             name: KOMODO_CONFIG_PATHS,
             value: cicada://komodo/core.config.toml?env=komodo,
           }
-        - { name: CICADA_CORE_ADDRESS, value: https://cicada.example.com }
+        - { name: CICADA_ADDRESS, value: https://cicada.example.com }
         - {
             # Shut down on a change (Komodo handles SIGTERM) so the container restarts with the new configuration.
             name: CICADA_EXIT_ON_CHANGE,

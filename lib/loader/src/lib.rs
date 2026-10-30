@@ -634,7 +634,7 @@ mod tests {
   #[test]
   fn a_started_device_is_kept_for_the_next_load() {
     let config = |name: &str| DeviceConfig {
-      core_address: String::from("http://127.0.0.1:1"),
+      address: String::from("http://127.0.0.1:1"),
       // Exactly 32 raw bytes: mogh_pki 4 refuses a shorter inline
       // key.
       private_key: String::from("the-32-byte-key-of-loader-tests!"),
@@ -702,7 +702,7 @@ mod tests {
     // An environment no device can be made from is an error, and
     // not kept.
     let invalid = DeviceConfig {
-      core_address: String::new(),
+      address: String::new(),
       ..on_file.clone()
     };
     assert!(started_device(invalid).is_err());

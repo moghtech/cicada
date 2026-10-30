@@ -16,7 +16,7 @@ services:
       # - /var/run/docker.sock:/var/run/docker.sock:ro
       # - /run/podman/podman.sock:/run/podman/podman.sock:ro
     environment:
-      CICADA_CORE_ADDRESS: https://cicada.example.com
+      CICADA_ADDRESS: https://cicada.example.com
       CICADA_ENVIRONMENTS: "my-environment|kind=dir"
       CICADA_FILESYSTEMS: "my-filesystem|env=app/prod|uid=1000"
       ## Onboarding
