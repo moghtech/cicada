@@ -777,7 +777,7 @@ resource "cicada_trusted_issuer" "github_actions" {
 }
 ```
 
-- They send the auth API's own management requests (`/auth/manage/CreateExternalLoginProvider` ... `DeleteTrustedIssuer`), which require an admin's API key or signing key for these alone (see [the API docs](./api.md#other-requests-worth-knowing)).
+- They send the auth API's own management requests (`/auth/manage/CreateExternalLoginProvider` ... `DeleteTrustedIssuer`), which require an admin's API key or signing key for these alone (see [the API docs](./api.md#auth-and-auth-manage)).
 - Neither makes admins. A login provider's `groups_claim` and a rule's `groups` give users groups, and a `cicada_policy` naming a group grants it access ([Policies](#policies)).
 - `client_secret` is never read back. `client_secret_wo` keeps it out of the state, see [Write-only credentials](#write-only-credentials). It is stored under the [app key](../encryption.md#app-secrets), never a fallback key. While no key has `app = true`, a provider with a `client_secret` is refused with `409`. Set `app = true` on a `cicada_encryption_key` and give the provider a `depends_on` on that key. The computed `encryption_key` reports the key it rests under and cannot be set. `slug` and `redirect_uri` are what to register at the provider.
 - An update sends `client_secret` only when it (or `client_secret_wo_version`) changes, or with a new `provider_url`, which needs the secret again. A secret rotated on the provider's page is therefore not reverted by unrelated updates. Removing `client_secret` from the configuration clears the stored secret. A secret Terraform never held is kept, such as an imported provider's, or one entered on the provider's page while the configuration sets none.

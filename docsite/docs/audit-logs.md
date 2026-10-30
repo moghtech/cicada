@@ -30,7 +30,7 @@ Cicada keeps an audit trail of its API in the database. Every request is recorde
 | `method`                   | The request, such as `CreateSecret` or `VaultKvRead`.                                                                                                              |
 | `actor`                    | The client that made the request.                                                                                                                                  |
 | `ip`                       | The IP address the request was made from. To ensure this isn't spoofable, see [Client IP and trusted proxies](./setup/advanced.mdx#client-ip-and-trusted-proxies). |
-| `target`                   | The resource addressed, with its environments where it has any, see [Targets](#targets).                                                                           |
+| `target`                   | The resource addressed.                                                                                                                                            |
 | `error`                    | The error message the caller got, on a failed request. Null on success.                                                                                            |
 | `login_expires_at`         | On a `Login`, when the credential it issued expires.                                                                                                               |
 | `count`                    | The identical requests the record covers, see [Read dedupe](#read-dedupe).                                                                                         |

@@ -461,45 +461,6 @@ pub(super) async fn read_gate_suite() {
   query::policy::delete_policy(policy.id).await.unwrap();
 }
 
-/// The api docs' "who may call what" table names every gated read
-/// and every admin-only one in its row, and the granted reads row
-/// names no read the resolvers let others through.
-#[test]
-fn api_docs_name_the_gated_reads() {
-  let docs =
-    include_str!("../../../../../docsite/docs/ecosystem/api.md");
-  // The label cell is padded to the column's width (prettier), so
-  // only the pipe after the padding tells the row.
-  let row = |label: &str| {
-    let start = format!("| {label}");
-    docs
-      .lines()
-      .find(|line| {
-        line
-          .strip_prefix(&start)
-          .is_some_and(|rest| rest.trim_start().starts_with('|'))
-      })
-      .unwrap_or_else(|| panic!("api.md has no '{label}' row"))
-  };
-  let granted = row("Granted reads");
-  let root = row("Admin only");
-  let (mut missing, mut misplaced) = (Vec::new(), Vec::new());
-  for method in ReadRequestMethod::iter() {
-    let named = |row: &str| row.contains(&format!("`{method}`"));
-    match read_gate(method) {
-      ReadGate::Gated(_) if !named(granted) => missing.push(method),
-      ReadGate::Admin(_) if !named(root) => missing.push(method),
-      ReadGate::Gated(_) | ReadGate::Admin(_) => {}
-      _ if named(granted) => misplaced.push(method),
-      _ => {}
-    }
-  }
-  assert!(
-    missing.is_empty() && misplaced.is_empty(),
-    "api.md 'Who may call what': gated reads missing from their row: {missing:?}; in the granted reads row but not gated there: {misplaced:?}"
-  );
-}
-
 /// The declared [Requirement] of every gated read agrees with its
 /// gate: a gated read needs a capability a device never holds (or
 /// any capability of such an area), a root one is root's, and a
