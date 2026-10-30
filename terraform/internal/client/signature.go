@@ -46,7 +46,7 @@ const (
 	// (mogh_auth_client::signature::SIGNED_REQUEST_VERSION): a
 	// signature made with the same key for anything else never
 	// verifies as a request.
-	signedRequestVersion = "mogh-signed-request-v1"
+	signedRequestVersion = "MOGH1-ED25519"
 
 	// The longest host a request is signed for: a name of 253
 	// characters, a trailing dot and a port.
@@ -61,7 +61,7 @@ var b64 = base64.StdEncoding.Strict()
 // (mogh_auth_client::signature::SignedRequest::message), one line
 // each, joined by `\n` without a trailing one:
 //
-//	mogh-signed-request-v1
+//	MOGH1-ED25519
 //	{host}
 //	{METHOD}
 //	{path_and_query}

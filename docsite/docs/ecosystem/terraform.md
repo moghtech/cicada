@@ -798,7 +798,7 @@ resource "cicada_trusted_issuer" "github_actions" {
 
 ### Supporter badge
 
-`cicada_supporter_key` sets the [Mogh supporter key](https://mogh.tech/supporter) of the Core, which shows the supporter badge in the UI. `cicada_supporter_branding` sets how the badge of an organization's or sponsor's key looks. Cicada holds one of each per Core. Both go over Core's [`/supporter` API](./api.md#supporter), and both always need an admin key.
+`cicada_supporter_key` sets the [Mogh supporter key](https://mogh.tech/supporter), which shows the supporter badge in the UI. `cicada_supporter_branding` sets how the badge of an organization's or sponsor's key looks. Cicada holds one of each per Core. Both go over Core's `/supporter` API, and both always need an admin key.
 
 ```hcl
 resource "cicada_supporter_key" "mogh" {

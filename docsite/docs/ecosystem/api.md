@@ -73,7 +73,7 @@ body_sha256=$(printf '%s' "$body" | openssl dgst -sha256 -r | cut -d' ' -f1)
 # Sign right before sending: Core only accepts the timestamp for about a second.
 timestamp=$(date +%s%3N)  # unix milliseconds (GNU date)
 nonce=$(openssl rand -hex 16)
-printf 'mogh-signed-request-v1\n%s\nPOST\n%s\n%s\n%s\n%s' \
+printf 'MOGH1-ED25519\n%s\nPOST\n%s\n%s\n%s\n%s' \
   "$host" "$path" "$timestamp" "$nonce" "$body_sha256" > message
 signature=$(openssl pkeyutl -sign -rawin -inkey $key_path -in message | openssl base64 -A)
 

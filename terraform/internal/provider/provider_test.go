@@ -467,7 +467,7 @@ func (f *signedCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	signature, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Api-Signature"))
 	sum := sha256.Sum256(body)
 	message := strings.Join([]string{
-		"mogh-signed-request-v1", r.Header.Get("X-Api-Host"), r.Method, r.URL.RequestURI(),
+		"MOGH1-ED25519", r.Header.Get("X-Api-Host"), r.Method, r.URL.RequestURI(),
 		r.Header.Get("X-Api-Timestamp"), r.Header.Get("X-Api-Nonce"), hex.EncodeToString(sum[:]),
 	}, "\n")
 	switch {

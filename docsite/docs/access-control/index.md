@@ -406,7 +406,7 @@ An admin holds every capability on all scopes, as well as the admin-only capabil
 - **Choosing, unsetting, or archiving the [app key](../encryption.md#app-secrets)**.
 - **Managing any part of the [app key](../encryption.md#app-secrets) loading chain**, if the app key is using an [external provider](../encryption.md#external-keys).
 - Any configuration naming [custom paths on the Core host](#paths-on-the-core-host).
-- Managing the [supporter key](../ecosystem/api.md#supporter).
+- Managing the supporter key.
 
 These rules protect admin capabilities:
 

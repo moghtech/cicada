@@ -309,7 +309,7 @@ mod tests {
     const CLIENT_PRIVATE: &str = "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
     const CLIENT_PUBLIC: &str =
       "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
-    const SIGNATURE: &str = "Njr3/bBJ/8KlrrnfSauEu0CQZg8NvcK1WIeNqfC6kXri2ZHm3whO7Z8JINSNeknfgE4kFv9gfJbt4bu9TW1kAw==";
+    const SIGNATURE: &str = "6bjRdFlvAuIZdoF5TkwRxSbdaW4hlMGmr2/b8EA7kJk8kvlXlG/dCfaJv7BdFs25rxNJNvRIrlcl7/S7YuRcAg==";
     let body = br#"{"type":"GetUserId","params":{}}"#;
     let request =
       |path: &'static str, timestamp: i64| SignedRequest {
@@ -322,7 +322,7 @@ mod tests {
       };
     assert_eq!(
       request("/read?x=1", 1_718_000_000_000).message(),
-      "mogh-signed-request-v1\nexample.com\nPOST\n/read?x=1\n1718000000000\n0123456789abcdef0123456789abcdef\n1063e6f54ccbb0c3e238533021c0952c1cd6c646f177a3bd44b396d640d8a0d8"
+      "MOGH1-ED25519\nexample.com\nPOST\n/read?x=1\n1718000000000\n0123456789abcdef0123456789abcdef\n1063e6f54ccbb0c3e238533021c0952c1cd6c646f177a3bd44b396d640d8a0d8"
     );
     let verify = |path: &'static str, timestamp: i64| {
       mogh_pki::signature::verify(

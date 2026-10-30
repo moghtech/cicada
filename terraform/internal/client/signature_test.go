@@ -79,7 +79,7 @@ func addressHost(address string) (string, error) {
 // (which TestSignatureVector pins to the same literal): the host,
 // timestamp and nonce are the values of their headers, as received.
 func coreMessage(host, method, pathAndQuery, timestamp, nonce string, body []byte) []byte {
-	return fmt.Appendf(nil, "mogh-signed-request-v1\n%s\n%s\n%s\n%s\n%s\n%x",
+	return fmt.Appendf(nil, "MOGH1-ED25519\n%s\n%s\n%s\n%s\n%s\n%x",
 		host, method, pathAndQuery, timestamp, nonce, sha256.Sum256(body))
 }
 
@@ -124,7 +124,7 @@ func TestSignatureVector(t *testing.T) {
 		ts    = int64(1718000000000)
 		nonce = "0123456789abcdef0123456789abcdef"
 	)
-	wantMessage := "mogh-signed-request-v1\nexample.com\nPOST\n/read?x=1\n1718000000000\n" +
+	wantMessage := "MOGH1-ED25519\nexample.com\nPOST\n/read?x=1\n1718000000000\n" +
 		"0123456789abcdef0123456789abcdef\n1063e6f54ccbb0c3e238533021c0952c1cd6c646f177a3bd44b396d640d8a0d8"
 	if got := signedMessage(host, "POST", path, ts, nonce, body); got != wantMessage {
 		t.Fatalf("message = %q, want %q", got, wantMessage)
@@ -136,7 +136,7 @@ func TestSignatureVector(t *testing.T) {
 	if public, err := spkiPublicKey(key); err != nil || public != vectorPublic {
 		t.Fatalf("public key = %s (%v), want %s", public, err, vectorPublic)
 	}
-	const want = "Njr3/bBJ/8KlrrnfSauEu0CQZg8NvcK1WIeNqfC6kXri2ZHm3whO7Z8JINSNeknfgE4kFv9gfJbt4bu9TW1kAw=="
+	const want = "6bjRdFlvAuIZdoF5TkwRxSbdaW4hlMGmr2/b8EA7kJk8kvlXlG/dCfaJv7BdFs25rxNJNvRIrlcl7/S7YuRcAg=="
 	got := signRequest(key, host, "POST", path, ts, nonce, body)
 	if got != want {
 		t.Fatalf("signature = %s, want %s", got, want)
@@ -175,12 +175,12 @@ func TestSignatureVector(t *testing.T) {
 func TestSignedMessage(t *testing.T) {
 	const nonce = "0123456789abcdef0123456789abcdef"
 	// No body hashes as empty input.
-	want := "mogh-signed-request-v1\nexample.com\nPOST\n/auth/manage?x=1\n1234\n" + nonce +
+	want := "MOGH1-ED25519\nexample.com\nPOST\n/auth/manage?x=1\n1234\n" + nonce +
 		"\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 	if got := signedMessage("example.com", "POST", "/auth/manage?x=1", 1234, nonce, nil); got != want {
 		t.Errorf("message = %q, want %q", got, want)
 	}
-	want = "mogh-signed-request-v1\nexample.com\nPOST\n/read\n1234\n" + nonce +
+	want = "MOGH1-ED25519\nexample.com\nPOST\n/read\n1234\n" + nonce +
 		"\n44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
 	if got := signedMessage("example.com", "POST", "/read", 1234, nonce, []byte("{}")); got != want {
 		t.Errorf("message = %q, want %q", got, want)
