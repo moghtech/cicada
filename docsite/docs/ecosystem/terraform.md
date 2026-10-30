@@ -1,6 +1,6 @@
 # Terraform Provider
 
-The Cicada Terraform/OpenTofu provider manages Cicada resources as code. It covers filesystems, files, environments and secrets, env files, providers and secret mappings, policies and roles, devices, encryption keys, onboarding keys, users, login providers, trusted issuers, and the supporter badge. It lives in the [`terraform/` directory of the repo](https://github.com/moghtech/cicada/tree/main/terraform).
+The Cicada Terraform/OpenTofu provider is used to manage Cicada resources as code. It covers the majority of Cicada resources, as seen from the examples used throughout the documentation.
 
 ```hcl
 provider "cicada" {
@@ -58,7 +58,7 @@ output "onboarding_key" {
 }
 ```
 
-With that applied, any machine started with the onboarding key comes up in the `app-servers` group. It is granted the `app` filesystem and `prod` secrets by policy, and mounts fully-resolved config.
+## Resources
 
 | Resource                      | Manages                                                                                             | Notes                                                                                                                                                                                                                                                                                                          |
 | ----------------------------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -522,10 +522,10 @@ resource "cicada_encryption_key" "main" {
 }
 ```
 
-| Flag      | Effect                                                                                                                                                                   | Key needed to change it                                                                        |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `default` | The key Cicada picks when a filesystem or environment names none. Removed from any other holder                                                                          | `encryption_key:update`                                                                        |
-| `app`     | Makes it the [app key](../encryption.md#app-secrets). Every app secret (users' TOTP secrets, login provider client secrets) moves onto it. Removed from any other holder | Admin                                                                                          |
+| Flag      | Effect                                                                                                                                                                   | Key needed to change it                                                                                                                                             |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `default` | The key Cicada picks when a filesystem or environment names none. Removed from any other holder                                                                          | `encryption_key:update`                                                                                                                                             |
+| `app`     | Makes it the [app key](../encryption.md#app-secrets). Every app secret (users' TOTP secrets, login provider client secrets) moves onto it. Removed from any other holder | Admin                                                                                                                                                               |
 | `kms`     | Flags the key for the [WrapKey / UnwrapKey API](../encryption.md#cicada-as-a-kms) other Cores' Cicada providers wrap their keys under. Survives archiving                | `encryption_key:custody` on the key, to set and to unset (unsetting cuts the wrapped keys off), and to destroy a flagged key. On every key, to create a flagged key |
 
 - Updates in place: `name`, `default`, `app`, `kms`, `cipher` (`XChaCha20Poly1305` or `Aes256Gcm`, see [Ciphers](../encryption.md#ciphers)), a `Disk` key's `path` (with an admin key, like every file on the Core host) and an `External` key's `provider_id`. `kind`, `key`, `key_id`, and an `External` key's `path` force a replacement.
