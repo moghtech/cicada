@@ -6,7 +6,7 @@ A launching point for setting up a Cicada development environment.
 
 Running Cicada from [source](https://github.com/moghtech/cicada) requires the following.
 
-- Backend (Core / Periphery)
+- Backend (Cicada Core / Periphery)
   - [Rust](https://www.rust-lang.org/) stable via [rustup installer](https://rustup.rs/)
   - [Postgres](https://www.postgresql.org/) 15 or newer available locally.
   - On Debian and Ubuntu, `apt install build-essential pkg-config libssl-dev` is required to build the rust source.
@@ -59,10 +59,10 @@ device_name = "local"
 
 Why these values:
 
-- Periphery signs its requests for its `core_address`, which is Core's `host` here. Any other address it should reach Core at, such as `http://127.0.0.1:9220`, goes in Core's `extra_hosts`. See [Signed request hosts](../setup/advanced.mdx#signed-request-hosts).
-- A `jwt_secret` under 32 bytes is refused. Core does not start with it.
-- `key_directory` puts the [first encryption key](../setup/advanced.mdx#first-encryption-key)'s file, and every other Disk key file, beside the dev keys. Its default, `/config/keys`, is the container's directory. Outside a container Core usually cannot write there, and starts without an encryption key until you create one.
-- The UI dev server (port `3220`) is another origin than Core, hence the CORS options. It is the same site (`localhost`), so the login flows' session cookie reaches Core without `session_allow_cross_site`. See [Cross-site UI](../setup/authentication.mdx#cross-site-ui).
+- Periphery signs its requests for its `core_address`, which is Cicada's `host` here. Any other address it should reach Cicada at, such as `http://127.0.0.1:9220`, goes in Cicada's `extra_hosts`. See [Signed request hosts](../setup/advanced.mdx#signed-request-hosts).
+- A `jwt_secret` under 32 bytes is refused. Cicada does not start with it.
+- `key_directory` puts the [first encryption key](../encryption.md#the-first-key)'s file, and every other Disk key file, beside the dev keys. Its default, `/config/keys`, is the container's directory. Outside a container Cicada usually cannot write there, and starts without an encryption key until you create one.
+- The UI dev server (port `3220`) is another origin than Cicada, hence the CORS options. It is the same site (`localhost`), so the login flows' session cookie reaches Cicada without `session_allow_cross_site`. See [Cross-site UI](../setup/authentication.mdx#cross-site-ui).
 
 Create `ui/.env.development` with the following contents.
 
@@ -70,7 +70,7 @@ Create `ui/.env.development` with the following contents.
 VITE_CICADA_HOST=http://localhost:9220
 ```
 
-Only the UI dev server (`npm run dev`) reads this file. A `npm run build` from the same checkout still calls the Core that serves the UI. So do the Docker images, whose build context leaves `.env*` files out.
+Only the UI dev server (`npm run dev`) reads this file. A `npm run build` from the same checkout still calls the Cicada that serves the UI. So do the Docker images, whose build context leaves `.env*` files out.
 
 Make sure your Rust toolchain is up to date and install the CLI tools.
 
@@ -97,7 +97,7 @@ postgres:18
 Postgres 18+ images keep their data under `/var/lib/postgresql`, not `/var/lib/postgresql/data` like 17 and older. They refuse to start with a volume mounted at the old path. If an earlier run with the old path exited on startup, `docker rm -v cicada-postgres` and run the command again. The volume it left behind is empty and can be reused.
 :::
 
-Core runs migrations automatically on startup. In separate terminals, run Core and the UI.
+Cicada runs migrations automatically on startup. In separate terminals, run Cicada Core and the UI.
 
 ```sh
 run dev-core       # CICADA_CONFIG_PATH=.dev/core.config.toml cargo run -p cicada_core
@@ -129,19 +129,19 @@ run gen-client
 
 There is a suite per part of the project.
 
-| Part                                                                                                                          | Command                                                                                                                                     | Needs                                                                                                                                       |
-| ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Core: unit tests plus the database suite                                                                                      | `DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core`                                                     | A live Postgres                                                                                                                             |
-| Core: some database suites only, comma separated                                                                              | `CICADA_DB_SUITE=logs_suite DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core full_db_suite`            | A live Postgres                                                                                                                             |
-| Periphery: unit tests                                                                                                         | `cargo test -p cicada_periphery`                                                                                                            | No services. A mount test is `#[ignore]`d, since it needs root                                                                              |
-| Client: both clients, the websocket and the device runtime                                                                    | `cargo test -p cicada_client --all-features`                                                                                                | Nothing. They run against in-process fakes of Core                                                                                          |
-| Client: each client alone                                                                                                     | `cargo test -p cicada_client` (async) and `cargo test -p cicada_client --no-default-features --features sync` (blocking)                    | Nothing                                                                                                                                     |
-| Application loader: unit tests and doctests                                                                                   | `cargo test -p cicada_loader --all-targets && cargo test -p cicada_loader --doc`                                                            | Nothing                                                                                                                                     |
-| Web UI: types, formatting, and the vitest suite                                                                               | `cd ui && npm run typecheck && npm run format:check && npx vitest --run`                                                                    | `npm install` in `ui/`                                                                                                                      |
-| Terraform provider                                                                                                            | `cd terraform && go vet ./... && go test ./...`                                                                                             | Go                                                                                                                                          |
-| End to end: Core, Periphery, the Vault API, the Terraform provider, and the Kubernetes integrations against live dependencies | `CICADA_E2E=1 cargo test -p cicada_e2e -- --ignored --test-threads=1` (`run e2e`; one module with `--test kubernetes`, see `e2e/README.md`) | A live Postgres and docker. kubectl and helm for the Kubernetes module, Go for the Terraform module, and internet for the images and charts |
+| Part                                                                                                                                 | Command                                                                                                                                     | Needs                                                                                                                                       |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cicada Core: unit tests plus the database suite                                                                                      | `DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core`                                                     | A live Postgres                                                                                                                             |
+| Cicada Core: some database suites only, comma separated                                                                              | `CICADA_DB_SUITE=logs_suite DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core full_db_suite`            | A live Postgres                                                                                                                             |
+| Periphery: unit tests                                                                                                                | `cargo test -p cicada_periphery`                                                                                                            | No services. A mount test is `#[ignore]`d, since it needs root                                                                              |
+| Client: both clients, the websocket and the device runtime                                                                           | `cargo test -p cicada_client --all-features`                                                                                                | Nothing. They run against in-process fakes of Cicada                                                                                        |
+| Client: each client alone                                                                                                            | `cargo test -p cicada_client` (async) and `cargo test -p cicada_client --no-default-features --features sync` (blocking)                    | Nothing                                                                                                                                     |
+| Application loader: unit tests and doctests                                                                                          | `cargo test -p cicada_loader --all-targets && cargo test -p cicada_loader --doc`                                                            | Nothing                                                                                                                                     |
+| Web UI: types, formatting, and the vitest suite                                                                                      | `cd ui && npm run typecheck && npm run format:check && npx vitest --run`                                                                    | `npm install` in `ui/`                                                                                                                      |
+| Terraform provider                                                                                                                   | `cd terraform && go vet ./... && go test ./...`                                                                                             | Go                                                                                                                                          |
+| End to end: Cicada Core, Periphery, the Vault API, the Terraform provider, and the Kubernetes integrations against live dependencies | `CICADA_E2E=1 cargo test -p cicada_e2e -- --ignored --test-threads=1` (`run e2e`; one module with `--test kubernetes`, see `e2e/README.md`) | A live Postgres and docker. kubectl and helm for the Kubernetes module, Go for the Terraform module, and internet for the images and charts |
 
-Core's database tests are one big `#[sqlx::test]` called `full_db_suite`. It runs its ~115 suites in sequence against a scratch database, so **suite order is a contract**. New coverage appends to the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres. They compete for the connection pool and flake with `PoolTimedOut`.
+Cicada Core's database tests are one big `#[sqlx::test]` called `full_db_suite`. It runs its ~115 suites in sequence against a scratch database, so **suite order is a contract**. New coverage appends to the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres. They compete for the connection pool and flake with `PoolTimedOut`.
 
 - A failing suite does not stop the run. The suites after it still run, and the test fails at the end listing every failed suite with its panic message.
 - `CICADA_DB_SUITE` runs only the named suites, plus the two whose results other suites take (`encryption_keys_suite`, `nodes_suite`). A suite relying on rows an earlier one leaves needs that one named too, eg. `CICADA_DB_SUITE=users_suite,groups_suite`.
@@ -150,7 +150,7 @@ The docs build is worth running before touching [docsite/](#docsite-development)
 
 ## Releasing
 
-Core reads its own configuration through [`mogh_config`](https://crates.io/crates/mogh_config) with its `cicada` feature (the `cicada://` config paths). That feature depends on the **published** `cicada_loader`, which depends on the published `cicada_client`. The workspace's `[patch.crates-io]` points both at their local copies (`lib/loader`, `client/rs`). Cargo applies a patch only while the local version still satisfies `mogh_config`'s requirement. A new version of the client and the loader is released in this order:
+Cicada Core reads its own configuration through [`mogh_config`](https://crates.io/crates/mogh_config) with its `cicada` feature (the `cicada://` config paths). That feature depends on the **published** `cicada_loader`, which depends on the published `cicada_client`. The workspace's `[patch.crates-io]` points both at their local copies (`lib/loader`, `client/rs`). Cargo applies a patch only while the local version still satisfies `mogh_config`'s requirement. A new version of the client and the loader is released in this order:
 
 | Step | Release                                                                                    | Because                                                         |
 | ---- | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
@@ -166,8 +166,8 @@ Core reads its own configuration through [`mogh_config`](https://crates.io/crate
 <details>
 <summary>The workspace before step 4, and Periphery's unified feature</summary>
 
-- Until step 4, a workspace whose `client/rs` and `lib/loader` already carry the new version builds `mogh_config` with the previous **published** loader and client, next to the local client. The `cicada://` config source inside Core then runs the old client code. The only sign is cargo's warning that the patch "was not used in the crate graph".
-- Periphery's manifest leaves the feature out, since its configuration never comes from Cicada. A workspace build still unifies Core's feature into the one `mogh_config` both binaries link, so Periphery refuses a `cicada:` source itself. The release images build each binary on its own, so Periphery's carries no loader.
+- Until step 4, a workspace whose `client/rs` and `lib/loader` already carry the new version builds `mogh_config` with the previous **published** loader and client, next to the local client. The `cicada://` config source inside Cicada then runs the old client code. The only sign is cargo's warning that the patch "was not used in the crate graph".
+- Periphery's manifest leaves the feature out, since its configuration never comes from Cicada. A workspace build still unifies Cicada Core's feature into the one `mogh_config` both binaries link, so Periphery refuses a `cicada:` source itself. The release images build each binary on its own, so Periphery's carries no loader.
 
 </details>
 

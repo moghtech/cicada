@@ -198,7 +198,7 @@ On top of the [common parameters](#common-spec-parameters), filesystem mounts ac
 | `local=`        | `mount=`                    | `$default_mount_root/$name` | The local mountpoint. Given as absolute path, or relative to `$default_mount_root/$name`. When a `remote=` is given, its last component is appended by default, so `netbird\|remote=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`. Refused with `kind=kubernetes`. |
 | `remote=`       | `path=`, `folder=`, `file=` | the filesystem root folder  | Deliver only this path inside the Cicada filesystem. Can specify a folder or a single file. See [Single writer, many readers](./access-control/index.md#single-writer-many-readers).                                                                                                         |
 | `env=`          | `envs=`, `environments=`    | none                        | Environments to interpolate in order, with later ones winning. Separate multiple with `,` or `+`. See [Combining environments](./environments.md#combining-environments)                                                                                                                     |
-| `rw=`           |                             | `false`                     | Make the mount writable. With `kind=tmpfs`, Periphery watches for local changes and syncs them back to Cicada in realtime. With `kind=fuse`, the kernel mount is read-write and writes go straight to the Core API. Only accepts UTF-8 text                                                  |
+| `rw=`           |                             | `false`                     | Make the mount writable. With `kind=tmpfs`, Periphery watches for local changes and syncs them back to Cicada in realtime. With `kind=fuse`, the kernel mount is read-write and writes go straight to the Cicada API. Only accepts UTF-8 text                                                |
 | `interpolated=` |                             | `!rw`                       | Deliver interpolated contents or raw templates                                                                                                                                                                                                                                               |
 | `allow=`        |                             | none                        | `kind=fuse` only. Extra uids granted access, separated with `,` or `+`, and read-only unless suffixed `:rw` (e.g. `allow=1001:rw,1002`).                                                                                                                                                     |
 
@@ -263,7 +263,7 @@ On top of the [filesystem spec parameters](#filesystem-spec-parameters), filesys
 
 ### FUSE mounts
 
-`kind=fuse` routes filesystem operations directly to the Cicada API over [FUSE](https://www.kernel.org/doc/html/next/filesystems/fuse.html). Apart from a short caching period, every read of a file becomes an API request to Cicada Core through the Periphery FUSE driver. With `rw=true`, writes also go straight to Core, with one request per chunk as the kernel hands it to the FUSE driver. FUSE mounts are served by Periphery running as a [binary on the host](./setup/connect-devices.mdx#fuse-mounts), not from the container images.
+`kind=fuse` routes filesystem operations directly to the Cicada API over [FUSE](https://www.kernel.org/doc/html/next/filesystems/fuse.html). Apart from a short caching period, every read of a file becomes an API request to Cicada Core through the Periphery FUSE driver. With `rw=true`, writes also go straight to Cicada, with one request per chunk as the kernel hands it to the FUSE driver. FUSE mounts are served by Periphery running as a [binary on the host](./setup/connect-devices.mdx#fuse-mounts), not from the container images.
 
 :::note
 FUSE mode is not recommended to use with any container mounts due to node stability. For example, Periphery restarts recreate the FUSE filesystem, breaking any active container mounts. The application inside then fails to read anything over the mount paths until its container is also recreated.
@@ -296,11 +296,11 @@ services:
 
 ## Syncing
 
-Periphery holds a realtime websocket to Core to trigger a sync the moment something changes. Changes generally land on any consumers within a second. The `sync` interval is a reconcile safety net on top, running a full sync _at least_ that often to cover anything missed by pushes. A [FUSE mount](#fuse-mounts) is the exception: it reads from Cicada live over the API and so never has to sync.
+Periphery holds a realtime websocket to Cicada to trigger a sync the moment something changes. Changes generally land on any consumers within a second. The `sync` interval is a reconcile safety net on top, running a full sync _at least_ that often to cover anything missed by pushes. A [FUSE mount](#fuse-mounts) is the exception: it reads from Cicada live over the API and so never has to sync.
 
 ```mermaid
 sequenceDiagram
-    participant Core
+    participant Core as Cicada Core
     participant Periphery
     participant Mount as mount
     participant App as application
@@ -312,7 +312,7 @@ sequenceDiagram
     Note over Core,Periphery: reconcile sync runs every sync interval (default 300s)
 ```
 
-- While the Core connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff.
+- While the Cicada connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff.
 - On connection, Periphery always runs a full reconciliatory sync.
 
 ## Change hooks
@@ -640,4 +640,4 @@ Periphery reports each hook run to Cicada Core immediately after it finishes. Th
 The output of an `exec=` command is recorded here, so a script that prints secret values shows them to every holder of `device:read`. Set `disable_hook_reports = true` on Periphery (`CICADA_DISABLE_HOOK_REPORTS`) to turn the reports off.
 :::
 
-Core keeps the newest 500 runs per device and drops runs older than 90 days. The Core config fields `device_log_retention_cap` and `device_log_retention_days` adjust these bounds, and `0` disables pruning by that dimension.
+Cicada keeps the newest 500 runs per device and drops runs older than 90 days. The Cicada config fields `device_log_retention_cap` and `device_log_retention_days` adjust these bounds, and `0` disables pruning by that dimension.

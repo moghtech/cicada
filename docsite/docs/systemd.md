@@ -4,7 +4,7 @@ Systemd services are best served through a Periphery install [running on the hos
 
 ```mermaid
 flowchart LR
-  Core -->|websocket push| P["cperiphery.service"]
+  Core["Cicada Core"] -->|websocket push| P["cperiphery.service"]
   P -->|tmpfs mount| F["/etc/wireguard/wg0.conf"]
   P -->|exec or process hook| S["wg-quick@wg0.service"]
   F --> S

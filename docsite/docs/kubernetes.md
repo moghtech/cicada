@@ -93,11 +93,11 @@ resource "cicada_onboarding_key" "periphery" {
 `sub` is `system:serviceaccount:<namespace>:<name>`. The namespace and the account name are also available as the nested claims `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name`, so one rule can match every service account of a namespace (see [rule matching](./setup/authentication.mdx#rule-matching)).
 :::
 
-## Core with a workload identity
+## Cicada with a workload identity
 
-Core itself can log in to a provider with the pod's service account instead of holding a static credential. A projected token volume gives the pod a file containing the token, which the provider `jwt_path` points at. Vault accepts the token through its Kubernetes or JWT auth method, another Cicada Core through a [trusted issuer](./setup/authentication.mdx#trusted-issuers), and Keystone through its federated login. See [Credentials](./providers.md#credentials).
+Cicada itself can log in to a provider with the pod's service account instead of holding a static credential. A projected token volume gives the pod a file containing the token, which the provider `jwt_path` points at. Vault accepts the token through its Kubernetes or JWT auth method, another Cicada Core through a [trusted issuer](./setup/authentication.mdx#trusted-issuers), and Keystone through its federated login. See [Credentials](./providers.md#credentials).
 
-```yaml title="Core deployment, excerpt"
+```yaml title="Cicada Core deployment, excerpt"
 spec:
   serviceAccountName: cicada-core
   containers:
@@ -137,15 +137,15 @@ On the Vault side a Kubernetes auth role binds the service account to a policy, 
 vault write auth/kubernetes/role/cicada bound_service_account_names=cicada-core bound_service_account_namespaces=cicada audience=vault policies=cicada ttl=1h
 ```
 
-A Cicada provider on another Core works the same way. The remote Core trusts _this_ cluster as an issuer, one of its rules matches `system:serviceaccount:cicada:cicada-core`, and the provider sets `jwt_path` instead of using a credential.
+A Cicada provider on another Cicada works the same way. The remote Cicada trusts _this_ cluster as an issuer, one of its rules matches `system:serviceaccount:cicada:cicada-core`, and the provider sets `jwt_path` instead of using a credential.
 
 ## Periphery writing Secrets and ConfigMaps
 
-One Periphery Deployment holds the websocket to Core and writes each mount into a Secret or ConfigMap. It does so through the cluster's API with its own service account. The pods consume these objects using `envFrom` and volumes, and a `rollout=` hook restarts them when the contents change.
+One Periphery Deployment holds the websocket to Cicada and writes each mount into a Secret or ConfigMap. It does so through the cluster's API with its own service account. The pods consume these objects using `envFrom` and volumes, and a `rollout=` hook restarts them when the contents change.
 
 ```mermaid
 sequenceDiagram
-  participant Core
+  participant Core as Cicada Core
   participant Periphery as Periphery pod
   participant API as Kubernetes API
   participant App as app pods
@@ -339,7 +339,7 @@ kubectl -n apps get configmap app-config -o jsonpath='{.data.config\.yaml}'
 kubectl -n apps rollout history deployment/app                           # one revision per change wave
 ```
 
-- The device shows on Core's **Devices** page under the pod's name, with its mounts, and is deleted fifteen minutes after its pod is gone. A replaced pod onboards as a new device, so the `keys` volume does not need to be persisted. A persistent volume keeps one device identity across restarts instead.
+- The device shows on Cicada's **Devices** page under the pod's name, with its mounts, and is deleted fifteen minutes after its pod is gone. A replaced pod onboards as a new device, so the `keys` volume does not need to be persisted. A persistent volume keeps one device identity across restarts instead.
 - The Secret and the ConfigMap are labeled `app.kubernetes.io/managed-by=cicada-periphery` and left in place when Periphery stops.
 
 See [Kubernetes Secret mounts](./mounts.md#kubernetes-secret-mounts), [Kubernetes mounts](./mounts.md#kubernetes-mounts), and the [`rollout=` hook](./mounts.md#rollout-restart-a-kubernetes-workload) for more information.

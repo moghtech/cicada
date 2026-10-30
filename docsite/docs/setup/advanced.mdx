@@ -47,7 +47,7 @@ Caddy and Traefik set `X-Forwarded-For` by default.
 | A proxy on another netwowrk                      | Its exact address (`["12.34.56.78"]`)      |
 
 :::warning
-The default trusts every private peer, whether it is a proxy or not. Any client which can bypass the proxy can spoof their IP and bypass IP based rate limiting. Ideally, only the reverse proxy should be able to reach the Core API directly when trusting `private` proxies, otherwise an exact proxy address inside the private network should be configured instead of `private`.
+The default trusts every private peer, whether it is a proxy or not. Any client which can bypass the proxy can spoof their IP and bypass IP based rate limiting. Ideally, only the reverse proxy should be able to reach the Cicada API directly when trusting `private` proxies, otherwise an exact proxy address inside the private network should be configured instead of `private`.
 :::
 
 ## Rate limiting
@@ -124,11 +124,11 @@ signed_request_timestamp_tolerance_ms = 1000
 
 The Cicada Core images run as the non-root user `65532:65532` (distroless's `nonroot`). The following paths require permissions:
 
-| Path                                                                                                                                          | Description                                                                                                                            |
-| --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| The `keys` volume or mount, `/config/keys`                                                                                                    | Contains the [first encryption key](#first-encryption-key) and every [Disk key](../encryption.md#disk-keys), reads them on every start |
-| `repo_cache_directory`, `/repo-cache` by default                                                                                              | Caches the repository contents of [git providers](../providers.md#git)                                                                 |
-| Config files, the [HTTPS](#https) key and certificate, the [credential files](../access-control/index.md#paths-on-the-core-host) of providers | Only requires read access                                                                                                              |
+| Path                                                                                                                                            | Description                                                                                                                                     |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| The `keys` volume or mount, `/config/keys`                                                                                                      | Contains the [first encryption key](../encryption.md#the-first-key) and every [Disk key](../encryption.md#disk-keys), reads them on every start |
+| `repo_cache_directory`, `/repo-cache` by default                                                                                                | Caches the repository contents of [git providers](../providers.md#git)                                                                          |
+| Config files, the [HTTPS](#https) key and certificate, the [credential files](../access-control/index.md#paths-on-the-cicada-host) of providers | Only requires read access                                                                                                                       |
 
 ## Database
 

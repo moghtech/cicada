@@ -1,6 +1,6 @@
 # Connect Devices
 
-A **device** is an application or machine loading configuration from Cicada Core. They authenticate with Core by signing requests using an Ed25519 private key.
+A **device** is an application or machine loading configuration from Cicada Core. They authenticate with Cicada by signing requests using an Ed25519 private key.
 
 While integrated applications can [load directly from Cicada](../application-loader.md), others can use the **Cicada Periphery** agent to deliver configuration and secrets to applications. It does so by writing [environments](../environments.md) and [filesystems](../mounts.md) to files on a local tmpfs, with applications loading from the files. For more information, see [Mounting on Devices](../mounts.md).
 
@@ -103,7 +103,7 @@ Onboarding needs a `CICADA_DEVICE_NAME` and one of `CICADA_ONBOARDING_KEY` or `C
 ```mermaid
 sequenceDiagram
     participant P as Periphery
-    participant C as Core
+    participant C as Cicada Core
     P->>P: load the key file, or generate a new pair
     P->>C: request signed with the device key
     C-->>P: 401, unknown device
@@ -113,9 +113,9 @@ sequenceDiagram
     C-->>P: initial full sync, afterwards pushes changes
 ```
 
-### Core address and signature auth {#core-address}
+### Cicada address and signature auth {#core-address}
 
-Periphery signs each request specifically for the Core address (`CICADA_CORE_ADDRESS`), while Core accepts a request only for valid addresses. Make sure the address matches the Core configuration `host` (`CICADA_HOST`), or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`) in order to authenticate. See [signed request hosts](./advanced.mdx#signed-request-hosts) for more information.
+Periphery signs each request specifically for the Cicada address (`CICADA_CORE_ADDRESS`), while Cicada accepts a request only for valid addresses. Make sure the address matches the Cicada configuration `host` (`CICADA_HOST`), or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`) in order to authenticate. See [signed request hosts](./advanced.mdx#signed-request-hosts) for more information.
 
 ### Healthcheck
 
@@ -130,7 +130,7 @@ services:
 ```
 
 - The check tests a ready marker on a container-local path (`CICADA_READY_MARKER=/run/cperiphery/ready`).
-- Core connectivity is not part of the health check. Mounts keep their last-synced contents through temporary connection issues. Device liveness is always visible in the UI.
+- Cicada connectivity is not part of the health check. Mounts keep their last-synced contents through temporary connection issues. Device liveness is always visible in the UI.
 
 :::info
 Services / containers with `read_only: true` need to give the ready marker path a writable tmpfs (`tmpfs: [/run/cperiphery]`) for the healthcheck to work.
@@ -148,13 +148,13 @@ auto_shutdown = "30s"  # CICADA_AUTO_SHUTDOWN
 
 ## Onboard with a platform token
 
-A pod or a CI job may already hold a token signed by its platform. So instead of distributing a Cicada onboarding key directly, you can bind the key to a rule of a [trusted issuer](./authentication.mdx#trusted-issuers) and let the device present that token instead. Core verifies it with the issuer's keys, matches the rule, and the device onboards with the key's groups, source IPs, and key lifetime rules. This pairs well with the **delete devices after disconnect** option, which allows additional / replacement pods to onboard as new devices without causing a buildup of old ones.
+A pod or a CI job may already hold a token signed by its platform. So instead of distributing a Cicada onboarding key directly, you can bind the key to a rule of a [trusted issuer](./authentication.mdx#trusted-issuers) and let the device present that token instead. Cicada verifies it with the issuer's keys, matches the rule, and the device onboards with the key's groups, source IPs, and key lifetime rules. This pairs well with the **delete devices after disconnect** option, which allows additional / replacement pods to onboard as new devices without causing a buildup of old ones.
 
 ```mermaid
 sequenceDiagram
     participant K as Kubernetes
     participant P as Periphery (pod)
-    participant C as Core
+    participant C as Cicada Core
     K-->>P: projected service account token, audience = Cicada's URL
     P->>C: CreateDevice, Authorization: Bearer token, X-API-TYPE: OnboardingKey
     Note over C: matches to issuer rule an onboarding key is bound to
@@ -232,8 +232,8 @@ spec:
   - Periphery retries a refused token with the same backoff as a refused key, reading the key file again each time in case it is rotated.
 - Only one onboarding key is allowed per rule. A disabled or expired key still claims the rule and trying to create another onboarding key with the same rule will be refused.
 - The device is created exactly as when using a regular onboarding key. The key's groups, source IPs, key max age, and delete after disconnect window apply. The [audit log](../audit-logs.md) records `CreateDevice` with the onboarding key as its actor.
-- After onboarding, the device authenticates with its own key. The token is presented again only for re-onboarding when Core no longer recognizes the device (a pod recreated without its key volume, a device deleted). Since the token is all it takes to register a device with the key's groups, keep it short lived (the projected volume's `expirationSeconds`) and make the rule match only the service account meant to onboard: `sub` should be `system:serviceaccount:<namespace>:<name>`. The namespace and the account name can be used to further narrow the claims, which are available as `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name` (see [rule matching](./authentication.mdx#rule-matching)).
-- A static key set has to be updated when the cluster rotates its signing keys. Discovery only works when the cluster's issuer URL is reachable from Core.
+- After onboarding, the device authenticates with its own key. The token is presented again only for re-onboarding when Cicada no longer recognizes the device (a pod recreated without its key volume, a device deleted). Since the token is all it takes to register a device with the key's groups, keep it short lived (the projected volume's `expirationSeconds`) and make the rule match only the service account meant to onboard: `sub` should be `system:serviceaccount:<namespace>:<name>`. The namespace and the account name can be used to further narrow the claims, which are available as `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name` (see [rule matching](./authentication.mdx#rule-matching)).
+- A static key set has to be updated when the cluster rotates its signing keys. Discovery only works when the cluster's issuer URL is reachable from Cicada.
 - Applications using the [direct loader](../application-loader.md) can also leverage platform onboarding with `CICADA_ONBOARDING_TOKEN`.
 
 ## Run the binary directly
@@ -317,15 +317,15 @@ Bind mounting a FUSE mount into a container is fragile: a Periphery restart recr
 
 Devices are managed on the UI's Devices page by clients holding the `device:` [capabilities](../access-control/roles-and-capabilities.md#devices). Disabling one instantly cuts off all file access and closes its live connection. Its groups can be edited to change its [access grants](../access-control/index.md#implied-access). A deleted device must re-onboard before connecting again.
 
-| Core status code         | Meaning                                                                                                                                                                | Periphery behavior                                                                    |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `401`, unknown device    | Deleted, or never registered                                                                                                                                           | Onboards with its onboarding key or platform token                                    |
-| `403`, device disabled   | A device manager disabled it (`device:update`)                                                                                                                         | Logs the reason and retries with backoff, re-enabling it in the UI brings it back     |
-| `403`, key expired       | The key passed its [max age](#key-expiry)                                                                                                                              | Needs a [recovery key](#recovery-keys), or the key max age changed on the device page |
-| `401`, timestamp refused | The device's clock sync is outside of [the request tolerance](./advanced.mdx#signed-request-timestamps) (a second by default) and needs to be synced with Core's clock | Logs that the clocks differ, retries with backoff                                     |
-| `401`, host refused      | Core is not configured with the [address](#core-address) the device uses                                                                                               | Logs it, retries with backoff, never onboards                                         |
+| Cicada status code       | Meaning                                                                                                                                                                  | Periphery behavior                                                                    |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| `401`, unknown device    | Deleted, or never registered                                                                                                                                             | Onboards with its onboarding key or platform token                                    |
+| `403`, device disabled   | A device manager disabled it (`device:update`)                                                                                                                           | Logs the reason and retries with backoff, re-enabling it in the UI brings it back     |
+| `403`, key expired       | The key passed its [max age](#key-expiry)                                                                                                                                | Needs a [recovery key](#recovery-keys), or the key max age changed on the device page |
+| `401`, timestamp refused | The device's clock sync is outside of [the request tolerance](./advanced.mdx#signed-request-timestamps) (a second by default) and needs to be synced with Cicada's clock | Logs that the clocks differ, retries with backoff                                     |
+| `401`, host refused      | Cicada is not configured with the [address](#core-address) the device uses                                                                                               | Logs it, retries with backoff, never onboards                                         |
 
-Core refuses a timestamp or host before it looks at the key, so nothing is registered and no recovery key is used up.
+Cicada refuses a timestamp or host before it looks at the key, so nothing is registered and no recovery key is used up.
 
 :::warning
 Keep the device's clock synchronized (NTP), since every signed request carries a timestamp. Device clocks too far out of sync will fail to authenticate.
@@ -352,14 +352,14 @@ resource "cicada_device" "batch_runner" {
   name        = "batch-runner"
   public_keys = [var.device_public_key]
   groups      = ["batch"]
-  # Once Core deletes the device, the next apply recreates it.
+  # Once Cicada deletes the device, the next apply recreates it.
   delete_after_disconnect_secs = 60 * 60
 }
 ```
 
 ### Device keys
 
-A device is authenticated by its public key, which is transmitted to Core in the request signature. A key belongs to exactly one device.
+A device is authenticated by its public key, which is transmitted to Cicada in the request signature. A key belongs to exactly one device.
 
 - Formatted as PEM or base64 SPKI, and listed in its base64 SPKI form.
 - The list normally holds one key. It may hold two only while the device [rotates](#key-rotation) its key pair, or when a device manager stages a replacement on the device page (requires [`device:credential`](../access-control/roles-and-capabilities.md#devices)) before switching the Periphery's key file.
@@ -390,7 +390,7 @@ A public key already in use is refused with `409`, whether it is another device'
 
 ### Key rotation
 
-A Periphery can rotate its own key pair when its `private_key` is a file (`file:<path>`) in a writable directory. The device stays authenticated at every step, and a rotation interrupted by a crash resumes on the next start. When rotation is complete, Core closes the websocket session the old key opened, and the Periphery reconnects immediately with the new key.
+A Periphery can rotate its own key pair when its `private_key` is a file (`file:<path>`) in a writable directory. The device stays authenticated at every step, and a rotation interrupted by a crash resumes on the next start. When rotation is complete, Cicada closes the websocket session the old key opened, and the Periphery reconnects immediately with the new key.
 
 ```bash
 # Add to cperiphery environment
@@ -400,7 +400,7 @@ CICADA_KEY_ROTATION_INTERVAL="3d"  # key_rotation_interval, at least 60s. "" dis
 ```mermaid
 sequenceDiagram
     participant P as Periphery
-    participant C as Core
+    participant C as Cicada Core
     P->>P: 1. generate a candidate pair beside the key file (.next)
     P->>C: 2. AddDevicePublicKey, signed with the current key
     P->>C: 3. a request signed with the new key
@@ -413,11 +413,11 @@ sequenceDiagram
 
 ### Key expiry
 
-Device keys can be configured to automatically expire if not rotated by setting **Key max age** on the device page. It can also be set on an onboarding key to automatically apply it to the devices it registers. The period starts either from when Core added the key, or from when the key max age was last changed, whichever is more recent. A Periphery that can [rotate](#key-rotation) its device keys will automatically do so once a third of the current key's lifetime is left.
+Device keys can be configured to automatically expire if not rotated by setting **Key max age** on the device page. It can also be set on an onboarding key to automatically apply it to the devices it registers. The period starts either from when Cicada added the key, or from when the key max age was last changed, whichever is more recent. A Periphery that can [rotate](#key-rotation) its device keys will automatically do so once a third of the current key's lifetime is left.
 
 | Setting                                                                  | Effect                                                                                                                                                                                                 |
 | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Key max age** on the device page (`key_max_age_secs`, at least `3600`) | Every key of the device expires that long after Core added it. The device page shows each key's expiry.                                                                                                |
+| **Key max age** on the device page (`key_max_age_secs`, at least `3600`) | Every key of the device expires that long after Cicada added it. The device page shows each key's expiry.                                                                                              |
 | **Device key max age** on an onboarding key (`device_key_max_age_secs`)  | Every device onboarded by the key gets that max age                                                                                                                                                    |
 | `0` (the default)                                                        | Keys never expire                                                                                                                                                                                      |
 | Changing the value                                                       | Restarts the count for the keys already on the device. On a device whose key has expired, it gives that key a fresh lifetime, an alternative to a recovery key when the Periphery still holds the key. |
@@ -425,7 +425,7 @@ Device keys can be configured to automatically expire if not rotated by setting 
 
 #### Additional notes
 
-- Periphery checks key expiry at every start, on every reconnect, and at least six times across the max age while running, so its key only expires if Periphery stays down or cut off from Core through the last third.
+- Periphery checks key expiry at every start, on every reconnect, and at least six times across the max age while running, so its key only expires if Periphery stays down or cut off from Cicada through the last third.
 - If Periphery only runs occasionally, such as one for short lived jobs with `auto_shutdown` set, keep in mind it can only rotate while it runs. Its key may be just short of the two-thirds expiry mark when a run ends, so the max age must be more than three times the longest gap between job runs for the key to still be valid by the time of the next run.
 
 ### Recovery keys
@@ -434,26 +434,26 @@ A **recovery key** restores a device whose own key no longer works because it ex
 
 1. Navigate to the device's page in the UI, and create a key in the **Recovery keys** section (requires [`device:credential`](../access-control/roles-and-capabilities.md#devices)).
 2. Set it as `CICADA_RECOVERY_KEY` in the device environment and redeploy.
-3. On first startup, Periphery generates a new key pair, and sends `RecoverDevice` containing the new public key. This request is signed with the recovery key to authenticate. In one transaction, Core makes the new public key the device's only key, marks the recovery key consumed, and closes any connection still using the old keys.
+3. On first startup, Periphery generates a new key pair, and sends `RecoverDevice` containing the new public key. This request is signed with the recovery key to authenticate. In one transaction, Cicada makes the new public key the device's only key, marks the recovery key consumed, and closes any connection still using the old keys.
 
 #### Additional notes
 
 - The recovery flow needs a `file:` type private key, as rotation does.
 - A recovery key takes over everything the device's groups grant. Creating one therefore needs every one of those groups to grant nothing the creator lacks, see [Delegation](../access-control/index.md#delegation).
 - While the device's existing keys authenticate successfuly, Periphery ignores the recovery key and warns that it can be removed. A used one left in the environment does nothing.
-- Without a recovery key, a Periphery whose key file was lost cannot onboard again under the same name, since Core reports the name taken. Trying to onboard again will log this failure, then retry with backoff until the device is deleted.
+- Without a recovery key, a Periphery whose key file was lost cannot onboard again under the same name, since Cicada reports the name taken. Trying to onboard again will log this failure, then retry with backoff until the device is deleted.
 - The device page lists its recovery keys as active, expired, or consumed, and they are deleted with the device.
 - Devices that are standalone applications (embedding the [loader](../application-loader.md)) can recover the same way.
 
 ## Device connection
 
-Devices like Periphery hold one websocket to Core (`/ws`) which carries its API traffic by default. Core tracks what environments and filesystems they consume, and any changes to these tracked data sources are immediately pushed to the relevant connected devices. A full reconcile sync runs at least every `default_sync_interval` to bound staleness against anything that push cannot detect. See [Syncing](../mounts.md#syncing) for the mount-side behavior.
+Devices like Periphery hold one websocket to Cicada (`/ws`) which carries its API traffic by default. Cicada tracks what environments and filesystems they consume, and any changes to these tracked data sources are immediately pushed to the relevant connected devices. A full reconcile sync runs at least every `default_sync_interval` to bound staleness against anything that push cannot detect. See [Syncing](../mounts.md#syncing) for the mount-side behavior.
 
-| State                   | Mounts                                                                                                                                   | Reconnect                                                                                                                             |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Connected               | Pushed changes land within a second; a full reconcile runs at least every `default_sync_interval` (`300s` by default, `sync=` per mount) | A connection that stayed up starts the backoff over, so the first attempt after a Core restart comes within about a second            |
-| Down (Core unreachable) | Keep serving their last-synced contents; FUSE reads fail fast instead of hanging                                                         | Exponential backoff up to `ws_reconnect_max_backoff_secs` (`300` by default), and a full sync on every reconnect so nothing is missed |
-| Refused (`401` / `403`) | Keep serving their last-synced contents                                                                                                  | Periphery finds out why from that answer or by asking over http, and waits at least 15 seconds before trying again                    |
+| State                     | Mounts                                                                                                                                   | Reconnect                                                                                                                             |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Connected                 | Pushed changes land within a second; a full reconcile runs at least every `default_sync_interval` (`300s` by default, `sync=` per mount) | A connection that stayed up starts the backoff over, so the first attempt after a Cicada restart comes within about a second          |
+| Down (Cicada unreachable) | Keep serving their last-synced contents; FUSE reads fail fast instead of hanging                                                         | Exponential backoff up to `ws_reconnect_max_backoff_secs` (`300` by default), and a full sync on every reconnect so nothing is missed |
+| Refused (`401` / `403`)   | Keep serving their last-synced contents                                                                                                  | Periphery finds out why from that answer or by asking over http, and waits at least 15 seconds before trying again                    |
 
 - Each device's page in the UI shows whether it is **connected**, when it was **last seen**, the agent and **version** it runs (Periphery, or `cicada_loader` for an [application loading its configuration directly](../application-loader.md)), and the **mounts** it declared (`Loader` entries for files and environment stacks an application holds in memory).
 - **Force sync** on a connected device's page pushes an immediate full sync of every mount, bypassing the change-detection gates.
@@ -472,10 +472,10 @@ default_sync_interval = "60s"  # CICADA_DEFAULT_SYNC_INTERVAL: http mounts poll 
 - HTTP mounts poll at their `sync` interval, so consider a shorter `default_sync_interval` (or per-mount `sync=`) than the `300s` default.
 - **Last seen** is tracked either way, so http-only devices still surface liveness where the websocket cannot connect, without the _connected_ badge then. The websocket is still tried in the background, and carries push wakes and the badge when it does connect.
 
-## Upgrading Core and devices
+## Upgrading Cicada and devices
 
-Core and its devices upgrade independently. Devices here means Periphery and applications embedding the [loader](../application-loader.md). Releases keep the request signatures and the websocket protocol stable, so a device keeps working across Core upgrades and can be upgraded at its own pace. The release notes call out any exception.
+Cicada and its devices upgrade independently. Devices here means Periphery and applications embedding the [loader](../application-loader.md). Releases keep the request signatures and the websocket protocol stable, so a device keeps working across Cicada upgrades and can be upgraded at its own pace. The release notes call out any exception.
 
-- **Core**: [back up](./backup.md) the database first. Core runs any required migrations to the database during startup, and migrations only run forward.
-- **While Core restarts**: devices keep serving their last-synced mounts and reconnect with backoff, same as when the [connection](#device-connection) is down. On reconnect they run a full sync, so no data which changed in between is missed.
+- **Cicada**: [back up](./backup.md) the database first. Cicada runs any required migrations to the database during startup, and migrations only run forward.
+- **While Cicada restarts**: devices keep serving their last-synced mounts and reconnect with backoff, same as when the [connection](#device-connection) is down. On reconnect they run a full sync, so no data which changed in between is missed.
 - **Periphery** upgrades by pulling the new image or replacing the binary. Its tmpfs mounts stay in place across the restart (see [Mounts](../mounts.md#tmpfs-mounts)). Applications embedding the loader pick up a new `cicada_loader` (or `mogh_config`) like any other dependency update.

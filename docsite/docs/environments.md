@@ -161,7 +161,7 @@ flowchart LR
   local -->|"hit"| value["Final value, first hit wins"]
   m0 -->|"hit"| value
   m1 -->|"hit"| value
-  m0 -.-|"cached per mapping"| cache["Core memory cache"]
+  m0 -.-|"cached per mapping"| cache["Cicada memory cache"]
 ```
 
 ```hcl
@@ -196,7 +196,7 @@ The exact grants are listed under each provider kind on the [Providers](./provid
 
 ### Cicada secrets
 
-Reads the secrets from an environment on **another Cicada Core** through a [Cicada provider](./providers.md#cicada), so Cores can be effectively chained. A mapping serves the remote environment's **full resolved view**, including its own parents and mappings. The Cicada provider can also source [filesystems](./filesystems.md#cicada-filesystems) from the remote and use it as a [KMS](./encryption.md#cicada-keys).
+Reads the secrets from an environment on **another Cicada Core** through a [Cicada provider](./providers.md#cicada), so Cicadas can be effectively chained. A mapping serves the remote environment's **full resolved view**, including its own parents and mappings. The Cicada provider can also source [filesystems](./filesystems.md#cicada-filesystems) from the remote and use it as a [KMS](./encryption.md#cicada-keys).
 
 #### Settings
 
@@ -222,7 +222,7 @@ resource "cicada_secret_mapping" "upstream_prod" {
 
 #### Chaining Cicadas
 
-Mappings can chain across Cores, for example a Cicada `A` mapping an environment of `B` that maps one of `C`. Each request carries the ids of the Cores it passed through, and a Core finding its own id among them refuses the request with `508 Loop Detected`. Requests past **8 Core hops** are refused the same way. A Vault provider pointed at another Cicada's [Vault compatible API](./ecosystem/vault-api.md) also carries the id and hop count to perform the same checks.
+Mappings can chain across Cicadas, for example a Cicada `A` mapping an environment of `B` that maps one of `C`. Each request carries the ids of the Cicadas it passed through, and a Cicada finding its own id among them refuses the request with `508 Loop Detected`. Requests past **8 Cicada hops** are refused the same way. A Vault provider pointed at another Cicada's [Vault compatible API](./ecosystem/vault-api.md) also carries the id and hop count to perform the same checks.
 
 ### Vault / OpenBao secrets
 

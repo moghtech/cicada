@@ -16,7 +16,7 @@ New user registrations are controlled by these options.
 | `disable_user_registration = true` | No sign-ups at all after the first user, with a password or through any provider. Stored providers can refuse sign-ups individually with `registration_disabled`.                         |
 
 :::info
-The first user created on a Cicada instance always becomes an enabled [admin](../access-control/index.md#user-flags). Core can also create this user from the config, along with a signing key for use with hands-free bootstrapping automations. See [First login](./index.mdx#first-login).
+The first user created on a Cicada instance always becomes an enabled [admin](../access-control/index.md#user-flags). Cicada can also create this user from the config, along with a signing key for use with hands-free bootstrapping automations. See [First login](./index.mdx#first-login).
 :::
 
 ## Local login
@@ -111,7 +111,7 @@ Register the redirect URI when setting up the provider.
 | A stored provider       | `{host}/auth/external/{slug}/callback` |
 
 :::info
-Core builds a provider's redirect URI from `host` (`CICADA_HOST`), so it must match the URL where your users reach Cicada.
+Cicada builds a provider's redirect URI from `host` (`CICADA_HOST`), so it must match the URL where your users reach Cicada.
 :::
 
 ### Usernames
@@ -283,10 +283,10 @@ jobs:
 
 ### Issuer keys
 
-Core validates platform tokens against the trusted issuer's keys, which can be configured in a few different ways. This is done with `keys_source`, with the URL or the key set in `keys`:
+Cicada validates platform tokens against the trusted issuer's keys, which can be configured in a few different ways. This is done with `keys_source`, with the URL or the key set in `keys`:
 
 ```hcl title="main.tf"
-# Discovery: Core fetches the key set the issuer's discovery
+# Discovery: Cicada fetches the key set the issuer's discovery
 # document names (`{issuer}/.well-known/openid-configuration`). Use with
 # GitHub Actions, GitLab, and clusters exposing their discovery publicly.
 # `keys_source` is left out, Discovery being the default.
@@ -301,7 +301,7 @@ resource "cicada_trusted_issuer" "github_actions" {
   }]
 }
 
-# JwksUri: Core fetches the key set (JWKS) from this URL, for an issuer
+# JwksUri: Cicada fetches the key set (JWKS) from this URL, for an issuer
 # whose discovery document it cannot reach but whose keys it can.
 resource "cicada_trusted_issuer" "gitlab" {
   name        = "GitLab"
@@ -317,7 +317,7 @@ resource "cicada_trusted_issuer" "gitlab" {
 }
 
 # Static: the key set (JWKS json) is stored with the issuer, for issuers
-# Core cannot reach or which serve their keys only with authentication,
+# Cicada cannot reach or which serve their keys only with authentication,
 # like most Kubernetes clusters: `kubectl get --raw /openid/v1/jwks`.
 # Update it when the cluster rotates its keys.
 resource "cicada_trusted_issuer" "cluster" {
@@ -412,7 +412,7 @@ resource "cicada_trusted_issuer" "cluster" {
         { claim = "kubernetes.io.namespace", pattern = "external-secrets" },
         { claim = "kubernetes.io.serviceaccount.name", pattern = "external-secrets" },
         # A claim holding a list, like `aud`, matches when one of its values
-        # does. A condition on a claim Core verifies anyway may narrow a rule
+        # does. A condition on a claim Cicada verifies anyway may narrow a rule
         # down next to an identifying claim, but is never enough on its own.
         { claim = "aud", pattern = "https://cicada.example.com" },
       ]
@@ -467,7 +467,7 @@ jwt_secret = "..."   # at least 32 random bytes, empty means a random secret gen
 jwt_ttl = "1-day"
 ```
 
-The `jwt_secret` signs every session token, and whoever knows it can issue a token for any user. Use _at least_ 32 random bytes (recommended: `openssl rand -base64 48`). Core refuses to start with a shorter one. With an empty `jwt_secret`, Core generates a random secret on each start, so all existing sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
+The `jwt_secret` signs every session token, and whoever knows it can issue a token for any user. Use _at least_ 32 random bytes (recommended: `openssl rand -base64 48`). Cicada refuses to start with a shorter one. With an empty `jwt_secret`, Cicada generates a random secret on each start, so all existing sessions are invalidated whenever Cicada restarts. Set a fixed secret to keep users logged in across restarts.
 
 ### Recent login
 
@@ -476,7 +476,7 @@ Changes to login credentials (such updating password or adding a signing key) re
 ### Login errors
 
 - A failed external login sends the browser back to the login page with the reason. Possibilites are that registration could be disabled, the user could not be in an allowed group, or they could be denied at the provider.
-- A failure on Core's side, such as an unreachable provider, sends _Login failed, see the server logs for details_, with the details in Core's log.
+- A failure on Cicada's side, such as an unreachable provider, sends _Login failed, see the server logs for details_, with the details in Cicada's log.
 - The browser does not get sent straight back to an `auto_redirect` provider.
 
 ### Rate limiting
@@ -485,7 +485,7 @@ Login attempts are rate limited per client (`5` failed attempts per `15` seconds
 
 ### Cross-site UI
 
-When the UI is hosted on a different URL than Core, set all three: `session_allow_cross_site` switches the cookie to `SameSite=None` so the login flows work cross-site. Browsers accept a `SameSite=None` cookie only when it is `Secure`, so this needs an `https` `host` (or `localhost`), and Core warns at startup otherwise. Another origin of the same site (`ui.example.com` next to `cicada.example.com`, or another port of `localhost`) needs only the CORS options, since the default `SameSite=Lax` cookie goes along with its requests already.
+When the UI is hosted on a different URL than Cicada, set all three: `session_allow_cross_site` switches the cookie to `SameSite=None` so the login flows work cross-site. Browsers accept a `SameSite=None` cookie only when it is `Secure`, so this needs an `https` `host` (or `localhost`), and Cicada warns at startup otherwise. Another origin of the same site (`ui.example.com` next to `cicada.example.com`, or another port of `localhost`) needs only the CORS options, since the default `SameSite=Lax` cookie goes along with its requests already.
 
 ```toml title="core.config.toml"
 cors_allowed_origins = ["https://ui.example.org"]   # the UI's origin

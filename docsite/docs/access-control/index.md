@@ -296,7 +296,7 @@ Grant the `provider:attach` and `environment:attach` capabilities with care. A p
 
 ### Delegation
 
-[`user:`](./roles-and-capabilities.md#users) and [`policy:`](./roles-and-capabilities.md#users) capabilities let a team lead manage a subset of Cicada for other users. Core keeps that delegation safe by not allowing the team lead to grant more access than they themselves have. For instance, a client trying to assign groups to a user will check what those groups grant, and deny the assignment if that client does not hold the grants themselves. This is called the **subset rule**.
+[`user:`](./roles-and-capabilities.md#users) and [`policy:`](./roles-and-capabilities.md#users) capabilities let a team lead manage a subset of Cicada for other users. Cicada keeps that delegation safe by not allowing the team lead to grant more access than they themselves have. For instance, a client trying to assign groups to a user will check what those groups grant, and deny the assignment if that client does not hold the grants themselves. This is called the **subset rule**.
 
 ### Naming
 
@@ -405,7 +405,7 @@ An admin holds every capability on all scopes, as well as the admin-only capabil
 - **Managing the signing keys and API keys** of other admins. See [Managing keys](#managing-keys).
 - **Choosing, unsetting, or archiving the [app key](../encryption.md#app-secrets)**.
 - **Managing any part of the [app key](../encryption.md#app-secrets) loading chain**, if the app key is using an [external provider](../encryption.md#external-keys).
-- Any configuration naming [custom paths on the Core host](#paths-on-the-core-host).
+- Any configuration naming [custom paths on the Cicada host](#paths-on-the-cicada-host).
 - Managing the supporter key.
 
 These rules protect admin capabilities:
@@ -434,7 +434,7 @@ resource "cicada_policy" "managers" {
 The [identity capabilities](./roles-and-capabilities.md#users) on the `manager` role are scoped by `managed_groups`. With `["*"]` they reach every user without admin, every device and onboarding key, and every policy. See [Identity scope](#identity-scope).
 :::
 
-### Paths on the Core host
+### Paths on the Cicada host
 
 Some fields point Cicada Core to absolute paths on its own disk. Setting or changing one requires an **admin** for both creates and updates. The reason is that whoever sets both the path and the endpoint can make Cicada read any file on the host and send it to a server of their choice. That may include the JWT secret, which is enough to forge an admin's session and break out of the access control system. The admin path rule keeps this power only with admins, who hold every capability anyway. A [Terraform workspace](../ecosystem/terraform.md) managing these sensitive fields requires an admin credential and should be highly protected.
 
@@ -451,12 +451,12 @@ resource "cicada_provider" "vault" {
   name       = "vault"
   kind       = "Vault"
   endpoint   = "https://vault.example.com"
-  token_path = "/var/lib/cicada/vault-token" # Sets absolute path on the Core host. Admin only.
+  token_path = "/var/lib/cicada/vault-token" # Sets absolute path on the Cicada host. Admin only.
 }
 ```
 
 :::note
-Non-admins holding `encryption_key:create` and `encryption_key:update` may set a relative path for `Disk` type encryption keys, which names a file strictly inside Core's key directory.
+Non-admins holding `encryption_key:create` and `encryption_key:update` may set a relative path for `Disk` type encryption keys, which names a file strictly inside Cicada's key directory.
 :::
 
 ## Separating duties

@@ -15,8 +15,8 @@ wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/co
 2. Edit the environment.
    - `CICADA_HOST`: The URL where users will reach Cicada.
    - `CICADA_DATABASE_URI` and `POSTGRES_PASSWORD`: Set a matching database password for both services.
-   - `CICADA_EXTRA_HOSTS`: Any other address where clients will reach Core, such as a service name or an internal IP. Authenticated requests are accepted only for `CICADA_HOST` and the addresses listed here (see [Signed request hosts](./advanced.mdx#signed-request-hosts)).
-   - If you are running **without a reverse proxy**, set `CICADA_TRUSTED_PROXIES: none`. The compose file publishes Core's port itself, and setting this keeps clients from spoofing their own IP through Docker's proxy (see [Client IP and trusted proxies](./advanced.mdx#client-ip-and-trusted-proxies)).
+   - `CICADA_EXTRA_HOSTS`: Any other address where clients will reach Cicada, such as a service name or an internal IP. Authenticated requests are accepted only for `CICADA_HOST` and the addresses listed here (see [Signed request hosts](./advanced.mdx#signed-request-hosts)).
+   - If you are running **without a reverse proxy**, set `CICADA_TRUSTED_PROXIES: none`. The compose file publishes Cicada's port itself, and setting this keeps clients from spoofing their own IP through Docker's proxy (see [Client IP and trusted proxies](./advanced.mdx#client-ip-and-trusted-proxies)).
 
 3. Deploy the stack.
 
@@ -24,9 +24,9 @@ wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/co
 docker compose -p cicada -f cicada/core.compose.yaml up -d
 ```
 
-Core runs database migrations on startup and listens by default on port `9220`. On its first start Core also creates the install's first [encryption key](../encryption.md#the-first-key) (the **Local** key), and the persisted file lands in the `keys` volume (`/config/keys/Local.ec`).
+Cicada runs database migrations on startup and listens by default on port `9220`. On its first start Cicada also creates the install's first [encryption key](../encryption.md#the-first-key) (the **Local** key), and the persisted file lands in the `keys` volume (`/config/keys/Local.ec`).
 
-The image runs Core as the non-root user `65532:65532`, which must be able to write to the `keys` volume.
+The image runs Cicada Core as the non-root user `65532:65532`, which must be able to write to the `keys` volume.
 A new named volume, as in the compose file, will inherit that owner from the image.
 A host folder bound there instead needs `chown -R 65532:65532 <folder>` first.
 See [Container user](./advanced.mdx#container-user) for details.
@@ -71,7 +71,7 @@ spec:
           ports: [{ containerPort: 9220 }]
           env:
             - { name: CICADA_HOST, value: https://cicada.example.com }
-            # In-cluster clients signing their requests reach Core at the Service too.
+            # In-cluster clients signing their requests reach Cicada at the Service too.
             - {
                 name: CICADA_EXTRA_HOSTS,
                 value: http://cicada-core.cicada.svc:9220,
@@ -115,15 +115,15 @@ spec:
 
 ## Configuration
 
-Core and Periphery read configuration from environment variables and config files, with environment variables taking priority. Every config file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`, `database.uri` becomes `CICADA_DATABASE_URI`). Additionally, every environment variable also has a `_FILE` form, which accepts paths: `CICADA_DATABASE_PASSWORD_FILE=/run/secrets/db_password`.
+Cicada and Periphery read configuration from environment variables and config files, with environment variables taking priority. Every config file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`, `database.uri` becomes `CICADA_DATABASE_URI`). Additionally, every environment variable also has a `_FILE` form, which accepts paths: `CICADA_DATABASE_PASSWORD_FILE=/run/secrets/db_password`.
 
-| Variable                      | Meaning                                                                                                                                                                            | Default          |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
-| `CICADA_CONFIG_PATHS`         | The files or folders to load config from. TOML, JSON, and YAML are all supported. Core also supports `cicada://` paths to load [from another Cicada](../application-loader.md)     | `/config` (Core) |
-| `CICADA_CONFIG_KEYWORDS`      | Inside folder paths: only files matching these wildcard patterns load.                                                                                                             | `*config.*`      |
-| `CICADA_MERGE_NESTED_CONFIG`  | How several config files combine: nested tables are merged.                                                                                                                        | `true`           |
-| `CICADA_EXTEND_CONFIG_ARRAYS` | How several config files combine: arrays are extended.                                                                                                                             | `true`           |
-| `CICADA_CONFIG_DEBUG`         | Core only. Prints which config files and variables load, to debug config loading. Does not print values for security. Periphery prints the same with `CICADA_LOGGING_LEVEL=debug`. | `false`          |
+| Variable                      | Meaning                                                                                                                                                                              | Default            |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ |
+| `CICADA_CONFIG_PATHS`         | The files or folders to load config from. TOML, JSON, and YAML are all supported. Cicada also supports `cicada://` paths to load [from another Cicada](../application-loader.md)     | `/config` (Cicada) |
+| `CICADA_CONFIG_KEYWORDS`      | Inside folder paths: only files matching these wildcard patterns load.                                                                                                               | `*config.*`        |
+| `CICADA_MERGE_NESTED_CONFIG`  | How several config files combine: nested tables are merged.                                                                                                                          | `true`             |
+| `CICADA_EXTEND_CONFIG_ARRAYS` | How several config files combine: arrays are extended.                                                                                                                               | `true`             |
+| `CICADA_CONFIG_DEBUG`         | Cicada only. Prints which config files and variables load, to debug config loading. Does not print values for security. Periphery prints the same with `CICADA_LOGGING_LEVEL=debug`. | `false`            |
 
 - An empty environment variable ("") counts as unset. A config file's value will load underneath.
 - List options accept a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`), with each entry trimmed and blank ones dropped. The one exception is Periphery's [mount and hook specs](../mounts.md), which are separated by `;` instead, as the specs themselves may contain commas.
@@ -132,7 +132,7 @@ Core and Periphery read configuration from environment variables and config file
 
 ### General options
 
-Core listens on every interface at port `9220`, and names itself after the `title` in the UI's browser tab.
+Cicada listens on every interface at port `9220`, and names itself after the `title` in the UI's browser tab.
 
 ```toml title="core.config.toml"
 title = "Cicada"
@@ -140,11 +140,11 @@ port = 9220
 bind_ip = "[::]"
 ```
 
-| Option    | Variable         | Default  | Meaning                                                                                                                                                                                             |
-| --------- | ---------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `title`   | `CICADA_TITLE`   | `Cicada` | The deployment's name: the UI's browser page title, also returned by `GetCoreInfo`                                                                                                                  |
-| `port`    | `CICADA_PORT`    | `9220`   | The port Core serves on, plain HTTP or [HTTPS](./advanced.mdx#https). The image's health check (`ccore --health`) probes the configured port, read from the environment.                            |
-| `bind_ip` | `CICADA_BIND_IP` | `[::]`   | The address Core binds to. The default accepts IPv4 and IPv6 connections on every interface. A host with IPv6 disabled needs `0.0.0.0`, and `127.0.0.1` keeps Core reachable only from its own host |
+| Option    | Variable         | Default  | Meaning                                                                                                                                                                                                 |
+| --------- | ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `title`   | `CICADA_TITLE`   | `Cicada` | The deployment's name: the UI's browser page title, also returned by `GetCoreInfo`                                                                                                                      |
+| `port`    | `CICADA_PORT`    | `9220`   | The port Cicada serves on, plain HTTP or [HTTPS](./advanced.mdx#https). The image's health check (`ccore --health`) probes the configured port, read from the environment.                              |
+| `bind_ip` | `CICADA_BIND_IP` | `[::]`   | The address Cicada binds to. The default accepts IPv4 and IPv6 connections on every interface. A host with IPv6 disabled needs `0.0.0.0`, and `127.0.0.1` keeps Cicada reachable only from its own host |
 
 For more configuration options, see [Authentication](./authentication.mdx) and [Advanced Setup](./advanced.mdx).
 
@@ -199,7 +199,7 @@ The init admin signing key is a regular [signing key](../ecosystem/api.md#signin
 
 1. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../environments.md) in the UI. Everything stored is [encrypted at rest](../encryption.md) under a named key. The **Local** key is [created on first startup](../encryption.md#the-first-key).
 2. **Connect a device.** Set up the Periphery agent and mount files, as described in [Connect Devices](./connect-devices.mdx).
-3. **Choose where your keys live.** The Local key sits on the Core host's disk. You can also create a [Memory key](../encryption.md#memory-keys) (re-entered after every restart), or use an [external KMS](../encryption.md#external-keys). You can rotate all data to a new key using a [bulk move](../encryption.md#rotation).
+3. **Choose where your keys live.** The Local key sits on the Cicada host's disk. You can also create a [Memory key](../encryption.md#memory-keys) (re-entered after every restart), or use an [external KMS](../encryption.md#external-keys). You can rotate all data to a new key using a [bulk move](../encryption.md#rotation).
 
 ```mdx-code-block
 import DocCardList from '@theme/DocCardList';

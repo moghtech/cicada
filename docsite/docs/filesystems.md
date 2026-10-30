@@ -1,6 +1,6 @@
 # Filesystems
 
-A **Filesystem** is a named tree of folders and files. The contents are stored [encrypted at rest](./encryption.md) like secrets, so they can hold sensitive information inline. They can also [reference secrets](./templates.md) and Core will interpolate them on delivery. You manage them in the Core UI or using [Terraform](./ecosystem/terraform.md#files-and-folders), and applications load them in memory without raw secrets touching any disk.
+A **Filesystem** is a named tree of folders and files. The contents are stored [encrypted at rest](./encryption.md) like secrets, so they can hold sensitive information inline. They can also [reference secrets](./templates.md) and Cicada will interpolate them on delivery. You manage them in the Cicada UI or using [Terraform](./ecosystem/terraform.md#files-and-folders), and applications load them in memory without raw secrets touching any disk.
 
 Ideally applications load files directly over the Cicada API, but that needs [support in the application](./application-loader.md). Otherwise the Periphery agent delivers the files to applications by syncing them into RAM-backed tmpfs directories. See [Mounting on Devices](./mounts.md).
 
@@ -180,7 +180,7 @@ resource "cicada_filesystem" "web" {
 
 ### Cicada filesystems
 
-A filesystem sourced from a [Cicada provider](./providers.md#cicada) mirrors a filesystem of another Cicada Core, read through that Core's API as one of its users. The same provider can also serve the remote's [secrets](./environments.md#cicada-secrets) and act as a [KMS](./encryption.md#cicada-keys).
+A filesystem sourced from a [Cicada provider](./providers.md#cicada) mirrors a filesystem of another Cicada Core, read through that Cicada's API as one of its users. The same provider can also serve the remote's [secrets](./environments.md#cicada-secrets) and act as a [KMS](./encryption.md#cicada-keys).
 
 #### Settings
 
@@ -217,7 +217,7 @@ resource "cicada_filesystem" "app" {
 
 A Cicada source syncs its files in one of two ways, chosen per filesystem with `source_environments`.
 
-| Mode                  | `source_environments`                                                         | What arrives                                                                                                                                                             |
-| --------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Raw** (the default) | empty                                                                         | The files pre-interpolation as stored on the remote. They interpolate with the environments from the local Cicada.                                                       |
-| **Rendered**          | remote environments, by id or path, applied in order with later ones winning. | The remote Core interpolates the files with those environments before delivery. They arrive with the secrets inline. Every file is stored with interpolation `Disabled`. |
+| Mode                  | `source_environments`                                                         | What arrives                                                                                                                                                               |
+| --------------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Raw** (the default) | empty                                                                         | The files pre-interpolation as stored on the remote. They interpolate with the environments from the local Cicada.                                                         |
+| **Rendered**          | remote environments, by id or path, applied in order with later ones winning. | The remote Cicada interpolates the files with those environments before delivery. They arrive with the secrets inline. Every file is stored with interpolation `Disabled`. |

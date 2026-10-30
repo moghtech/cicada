@@ -4,8 +4,8 @@ All secret values and file contents are stored in the database **encrypted at re
 
 ```mermaid
 flowchart LR
-  Mem["Core memory"] -->|holds| MK
-  Disk["Core host disk"] -->|holds| MK
+  Mem["Cicada memory"] -->|holds| MK
+  Disk["Cicada host disk"] -->|holds| MK
   KMS["External KMS"] -->|holds| MK
   MK["Encryption key"] -->|wraps| DK["Data key"]
   DK -->|encrypts| Items["Secrets / files / checkpoints"]
@@ -26,16 +26,16 @@ A Cicada instance holds only a single key with each of these flags at any given 
 
 The kind determines the source of the encryption key.
 
-| Kind                                                | Stored                                                                                              | On Cicada Core restart                                                                                                                                                      |
-| --------------------------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`Memory`](#memory-keys)                            | Core's process memory only. The key material is returned once at creation.                          | Data is not readable until the key is initialized by a client holding `encryption_key:initialize` on the keys scope.                                                        |
-| [`Disk`](#disk-keys)                                | A file in Core's key directory, `/config/keys` by default, or at an absolute path on the Core host. | The key loads from the local disk and data is readable immediately.                                                                                                         |
-| [`Database`](#database-keys) (**development only**) | The key's own database row                                                                          | The key loads from the database and data is readable immediately                                                                                                            |
-| [`External`](#external-keys)                        | An external KMS or secret store                                                                     | Depends on the [provider](./providers.md) configuration. Most setups initialize automatically. The exception is a provider whose credential is encrypted with a memory key. |
+| Kind                                                | Stored                                                                                                  | On Cicada Core restart                                                                                                                                                      |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`Memory`](#memory-keys)                            | Cicada's process memory only. The key material is returned once at creation.                            | Data is not readable until the key is initialized by a client holding `encryption_key:initialize` on the keys scope.                                                        |
+| [`Disk`](#disk-keys)                                | A file in Cicada's key directory, `/config/keys` by default, or at an absolute path on the Cicada host. | The key loads from the local disk and data is readable immediately.                                                                                                         |
+| [`Database`](#database-keys) (**development only**) | The key's own database row                                                                              | The key loads from the database and data is readable immediately                                                                                                            |
+| [`External`](#external-keys)                        | An external KMS or secret store                                                                         | Depends on the [provider](./providers.md) configuration. Most setups initialize automatically. The exception is a provider whose credential is encrypted with a memory key. |
 
 ## The first key
 
-By default, Core creates a [disk key](#disk-keys) named **Local** on its first start against an empty database. This key is given both the _Default_ and the _App Key_ [flags](#key-flags), with its key file `Local.ec` generated in the key directory. An existing file there is used in place, as it is for any Disk key. The default key directory is `/config/keys` (the `keys` mount). The first key creation can be skipped with `skip_first_key_creation = true`.
+By default, Cicada creates a [disk key](#disk-keys) named **Local** on its first start against an empty database. This key is given both the _Default_ and the _App Key_ [flags](#key-flags), with its key file `Local.ec` generated in the key directory. An existing file there is used in place, as it is for any Disk key. The default key directory is `/config/keys` (the `keys` mount). The first key creation can be skipped with `skip_first_key_creation = true`.
 
 ```toml title="core.config.toml"
 ## The directory holding Disk key files.
@@ -50,7 +50,7 @@ skip_first_key_creation = false # CICADA_SKIP_FIRST_KEY_CREATION
 
 ## Memory keys
 
-Cicada either generates the 32-byte key material or accepts existing material you supply. Core returns the material **once** in the creation response and stores it in its process memory only. Make sure to store it yourself in a password manager, KMS, or hardware token, since **it cannot be retrieved again**. After every Cicada restart, a client holding `encryption_key:initialize` on the key's scope has to **initialize the key** by providing the key material through the UI or an API call.
+Cicada either generates the 32-byte key material or accepts existing material you supply. Cicada returns the material **once** in the creation response and stores it in its process memory only. Make sure to store it yourself in a password manager, KMS, or hardware token, since **it cannot be retrieved again**. After every Cicada restart, a client holding `encryption_key:initialize` on the key's scope has to **initialize the key** by providing the key material through the UI or an API call.
 
 ```hcl
 resource "terraform_data" "prod_key_version" {
@@ -73,7 +73,7 @@ resource "cicada_encryption_key" "prod" {
   }
 }
 
-# Initialize the key with this after every Core restart:
+# Initialize the key with this after every Cicada restart:
 # tofu output -raw prod_key
 output "prod_key" {
   value     = cicada_encryption_key.prod.generated_key
@@ -87,11 +87,11 @@ Terraform keeps the key material in its state, so [protect the state accordingly
 
 - **Before it is initialized**, data bound to it cannot be read or written. Devices reading affected environments or filesystems fail to receive contents.
 - The key material submitted during initialization is verified against an encrypted blob stored during key creation. Invalid key material will fail to initialize.
-- A client holding `encryption_key:uninitialize` can also **uninitialize** a key, which drops it from Core's memory without a restart. Data encrypted with the key is no longer readable after the key is uninitialized.
+- A client holding `encryption_key:uninitialize` can also **uninitialize** a key, which drops it from Cicada's memory without a restart. Data encrypted with the key is no longer readable after the key is uninitialized.
 
 ## Disk keys
 
-Disk keys load from a base64url-encoded key file. The file lives in Core's **key directory** unless an admin names an absolute path on the Core host. An existing file is used as is. Otherwise Cicada generates a key (or accepts one you supply) and writes it there, readable only by the Core process user.
+Disk keys load from a base64url-encoded key file. The file lives in Cicada's **key directory** unless an admin names an absolute path on the Cicada host. An existing file is used as is. Otherwise Cicada generates a key (or accepts one you supply) and writes it there, readable only by the Cicada process user.
 
 ```toml title="core.config.toml"
 ## The directory holding Disk key files.
@@ -141,14 +141,14 @@ Database keys are an **unsafe development convenience, not for production**. The
 
 **External** keys are loaded from **outside Cicada**. Each one lives on a [provider](./providers.md), the connection to an external KMS or secret store, configured once with its endpoint and credential. The key's `provider` names it, and a provider whose kind serves no encryption keys is refused with `400`. One provider may serve any number of encryption keys, next to the secrets and filesystems its kind serves.
 
-The provider's credential is stored encrypted under a **bootstrap key**, read from a file on the Core host, or replaced by a workload identity. The bootstrap key is the default key unless `encryption_key` names another, and its kind sets the posture of every key on the provider. A `Memory` bootstrap key keeps them unloadable after a restart until it is initialized, a `Disk` one loads them automatically, and an `External` one chains providers. See [Credentials](./providers.md#credentials) and [Bootstrap keys and chains](./providers.md#bootstrap-keys-and-chains).
+The provider's credential is stored encrypted under a **bootstrap key**, read from a file on the Cicada host, or replaced by a workload identity. The bootstrap key is the default key unless `encryption_key` names another, and its kind sets the posture of every key on the provider. A `Memory` bootstrap key keeps them unloadable after a restart until it is initialized, a `Disk` one loads them automatically, and an `External` one chains providers. See [Credentials](./providers.md#credentials) and [Bootstrap keys and chains](./providers.md#bootstrap-keys-and-chains).
 
 ### For all keys
 
 - **Save the key creation response as a backup.** The response of `CreateEncryptionKey` carries the raw 32-byte master key, base64url encoded, in its `key` field. This is the only time Cicada hands it out. It is your disaster-recovery backup for the day the provider, or your access to it, goes away. Terraform keeps it in the state as the sensitive `generated_key` when the `cicada_encryption_key` sets `keep_generated_key = true`.
 - **One provider round trip per key**. Keys are loaded into memory at startup. A key that fails to load shows _Uninitialized_ and retries on first use.
-- **Initialize** accepts the backed up key when the provider is unreachable or gone. Core verifies it against the verification blob first.
-- **Uninitialize** drops the cached key, forcing a fresh load and permission check through the provider on the next use. Revoking the credential's access prevents loading after the next restart or uninitialize. A running Core keeps its cached copy until then.
+- **Initialize** accepts the backed up key when the provider is unreachable or gone. Cicada verifies it against the verification blob first.
+- **Uninitialize** drops the cached key, forcing a fresh load and permission check through the provider on the next use. Revoking the credential's access prevents loading after the next restart or uninitialize. A running Cicada keeps its cached copy until then.
 - **Moving a key to another provider** of the same kind requires `encryption_key:custody` on the key, and `provider:attach` on the new provider.
 - **Changing the connection settings** of an external provider which keys are already attached to also requires `encryption_key:custody` on every one of the attached keys. See [Providers with keys on them](#providers-with-keys-on-them).
 
@@ -190,7 +190,7 @@ The remote Cicada's address and credential are set up once as a [Cicada provider
 #### Terraform example
 
 ```hcl
-# On the REMOTE Core: a dedicated key flagged for the WrapKey / UnwrapKey api.
+# On the REMOTE Cicada: a dedicated key flagged for the WrapKey / UnwrapKey api.
 # Never rotated by replacement: what is wrapped under it only unwraps with it.
 resource "cicada_encryption_key" "kek" {
   name = "kek"
@@ -198,7 +198,7 @@ resource "cicada_encryption_key" "kek" {
   kms  = true # Must be set to enable the KMS API
 }
 
-# On LOCAL Core: wrap External keys under the remote key named by key_id,
+# On LOCAL Cicada: wrap External keys under the remote key named by key_id,
 # through a Cicada provider connected as one of the remote's users.
 resource "terraform_data" "wrapped_key_version" {
   input = 1 # bump to rotate the key, see Rotation
@@ -218,12 +218,12 @@ resource "cicada_encryption_key" "wrapped" {
 
 #### Additional notes
 
-- The provider acts on the remote as one of that Core's users, see [the Cicada provider](./providers.md#cicada). That user needs to hold `encryption_key:wrap` on the remote key to use it with the KMS API. The user can attain this grant through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) granting the [`encryption_key:wrap` capability](./access-control/roles-and-capabilities.md#encryption-keys).
+- The provider acts on the remote as one of that Cicada's users, see [the Cicada provider](./providers.md#cicada). That user needs to hold `encryption_key:wrap` on the remote key to use it with the KMS API. The user can attain this grant through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) granting the [`encryption_key:wrap` capability](./access-control/roles-and-capabilities.md#encryption-keys).
 - The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [For all keys](#for-all-keys), in case the remote Cicada is not accessible.
 - Every wrap and unwrap lands in the remote's [audit trail](./audit-logs.md) and names the key.
 
 :::warning
-Deleting the wrapping key on the remote Core, or unsetting its `kms` flag there, makes this key unloadable. Without the backed up create-response key, the data may not be recoverable. Archiving the remote key only pauses wrap and unwrap until it is restored. Archiving or deleting the key here never touches the remote one. Treat the remote key's lifecycle as part of your [backup plan](./setup/backup.md).
+Deleting the wrapping key on the remote Cicada, or unsetting its `kms` flag there, makes this key unloadable. Without the backed up create-response key, the data may not be recoverable. Archiving the remote key only pauses wrap and unwrap until it is restored. Archiving or deleting the key here never touches the remote one. Treat the remote key's lifecycle as part of your [backup plan](./setup/backup.md).
 :::
 
 ### Vault / OpenBao keys
@@ -306,7 +306,7 @@ Deleting the secret in the Key Manager (or losing the OpenStack project holding 
 
 ### OVH KMS keys
 
-External keys on an OvhKms provider combine the automatic loading of Disk keys with the off-host security of Memory keys. They anchor to a service key in an [OVHcloud KMS](https://www.ovhcloud.com/en/identity-security-operations/key-management-service/). At creation, the 32-byte master key is generated inside the KMS and returned both in plaintext and **wrapped** by your service key. The database stores only the wrapped blob. The plaintext key lives in Core's memory alone, loaded at creation and again on first use after each restart, when the blob is unwrapped through the KMS REST API and checked against the verification blob. There is no initialization step, and a stolen database is useless without access to your KMS.
+External keys on an OvhKms provider combine the automatic loading of Disk keys with the off-host security of Memory keys. They anchor to a service key in an [OVHcloud KMS](https://www.ovhcloud.com/en/identity-security-operations/key-management-service/). At creation, the 32-byte master key is generated inside the KMS and returned both in plaintext and **wrapped** by your service key. The database stores only the wrapped blob. The plaintext key lives in Cicada's memory alone, loaded at creation and again on first use after each restart, when the blob is unwrapped through the KMS REST API and checked against the verification blob. There is no initialization step, and a stolen database is useless without access to your KMS.
 
 #### Settings
 
@@ -390,7 +390,7 @@ The `plaintext` is never stored by Cicada, nor revealed in any logs.
 In addition to being limited to keys with `kms = true`, KMS API access is also restricted to users holding `encryption_key:wrap` on the key's scope. The remote user must be granted access through a [policy](./access-control/index.md#policies) naming the capability and the encryption key (see example below). Every KMS API request (including refusals) is recorded in the [audit trail](./audit-logs.md), naming the user and key. The plaintext is never stored in the database or exposed through any logs.
 
 ```hcl
-# The remote user of a consuming Core uses the key through a policy.
+# The remote user of a consuming Cicada uses the key through a policy.
 resource "cicada_policy" "core_b_kms" {
   name            = "core-b-kms"
   groups          = ["kek"]
@@ -435,7 +435,7 @@ A new install's [first key](#the-first-key) holds the _App Key_ flag.
 :::warning
 When using a **Memory** app key, or an External key whose provider chain ends at a Memory key:
 
-If the key is not initialized (such as after a restart), TOTP codes cannot be checked and stored login providers show as disabled. Make sure there is a way for a user holding `encryption_key:initialize` to initialize the key, such as a password login with a passkey, an API or signing key, or a login provider in the Core config file instead of the database.
+If the key is not initialized (such as after a restart), TOTP codes cannot be checked and stored login providers show as disabled. Make sure there is a way for a user holding `encryption_key:initialize` to initialize the key, such as a password login with a passkey, an API or signing key, or a login provider in the Cicada config file instead of the database.
 :::
 
 ## Rotation

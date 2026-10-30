@@ -70,7 +70,7 @@ key_path=cicada.key
 
 public_key=$(openssl pkey -in $key_path -pubout -outform DER | openssl base64 -A)
 body_sha256=$(printf '%s' "$body" | openssl dgst -sha256 -r | cut -d' ' -f1)
-# Sign right before sending: Core only accepts the timestamp for about a second.
+# Sign right before sending: Cicada only accepts the timestamp for about a second.
 timestamp=$(date +%s%3N)  # unix milliseconds (GNU date)
 nonce=$(openssl rand -hex 16)
 printf 'MOGH1-ED25519\n%s\nPOST\n%s\n%s\n%s\n%s' \

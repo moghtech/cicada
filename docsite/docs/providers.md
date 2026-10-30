@@ -26,7 +26,7 @@ Every provider kind accepts these settings. Each provider may accept additional 
 | **Name** (`name`)                        | Unique among active providers. Names label the provider in lists, errors, and log lines.                                                                                                   |
 | **Kind** (`kind`)                        | One of the kinds above. Fixed at creation.                                                                                                                                                 |
 | **Endpoint** (`endpoint`)                | The service's base URL. The rules per kind are under [Endpoints](#endpoints).                                                                                                              |
-| **Cache TTL** (`cache_ttl_secs`)         | Kinds serving secrets. Fetched values are served from Core's memory cache for this many seconds before they are fetched again, per mapping. Default `120`.                                 |
+| **Cache TTL** (`cache_ttl_secs`)         | Kinds serving secrets. Fetched values are served from Cicada's memory cache for this many seconds before they are fetched again, per mapping. Default `120`.                               |
 | **Poll Interval** (`poll_interval_secs`) | Kinds serving filesystems. Seconds between automatic syncs of every filesystem sourced from the provider. Default `300`. `0` turns polling off and leaves **Refresh** as the only trigger. |
 
 ### Endpoints
@@ -49,13 +49,13 @@ Cicada will never send a stored credential to a new endpoint. Otherwise, a clien
 
 ## Credentials
 
-A provider authenticates with the endpoint using its credential, stored encrypted on the database or read from a file on the Core host. A Vault, Barbican, or Cicada provider can also log in with a workload identity, and then holds no credential. Only use the file option with an agent that delivers short lived credentials to Core, otherwise it is the weakest option.
+A provider authenticates with the endpoint using its credential, stored encrypted on the database or read from a file on the Cicada host. A Vault, Barbican, or Cicada provider can also log in with a workload identity, and then holds no credential. Only use the file option with an agent that delivers short lived credentials to Cicada, otherwise it is the weakest option.
 
 | Storage                                      | Who delivers and rotates it                                                                                                                                                                      | What guards it                                                                                                                                                                                           |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Encrypted on the database** (`credential`) | A client holding `provider:connect`, through the API, the UI, or Terraform. Rotating it is an API call.                                                                                          | The `encryption_key`. The host's key file and the database are useless alone, and the credential stays revocable while an attacker works to decrypt it. Use this when services issue static credentials. |
-| **Workload identity** (`jwt_path`)           | The issuing platform, through a token file such as a projected Kubernetes service account token. Used with Vault's JWT login, Keystone's federated login, or the remote Cicada's token exchange. | The token lives an hour and names only this Core.                                                                                                                                                        |
-| **Files on the Core host** (`token_path`)    | An agent outside Cicada, such as Vault Agent or a mounted Kubernetes Secret. Read on every use. The agent rotates it without touching the API.                                                   | Nothing in Cicada. Whoever reads the host disk holds a live credential. Pick it when the agent keeps the file short lived. A static token in a file is the weakest option.                               |
+| **Workload identity** (`jwt_path`)           | The issuing platform, through a token file such as a projected Kubernetes service account token. Used with Vault's JWT login, Keystone's federated login, or the remote Cicada's token exchange. | The token lives an hour and names only this Cicada.                                                                                                                                                      |
+| **Files on the Cicada host** (`token_path`)  | An agent outside Cicada, such as Vault Agent or a mounted Kubernetes Secret. Read on every use. The agent rotates it without touching the API.                                                   | Nothing in Cicada. Whoever reads the host disk holds a live credential. Pick it when the agent keeps the file short lived. A static token in a file is the weakest option.                               |
 
 - Stored credentials are write-only. Reads report only that a credential exists and which encryption key wraps it.
 - Move the stored credential to another encryption key on the provider page in the UI or with Terraform.
@@ -131,14 +131,14 @@ resource "cicada_provider" "upstream_api_key" {
 ```
 
 :::warning
-Over plain `http://`, secret values and file contents cross the network unencrypted, and anyone on the network path can forge responses. In API key mode, the API secret and the tokens travel in cleartext as well. A signing key keeps the credential off the wire, but not the values. **In any case, use https wherever possible**. Core logs a warning for any Cicada provider on `http://`, and the UI shows an alert indicator as well.
+Over plain `http://`, secret values and file contents cross the network unencrypted, and anyone on the network path can forge responses. In API key mode, the API secret and the tokens travel in cleartext as well. A signing key keeps the credential off the wire, but not the values. **In any case, use https wherever possible**. Cicada logs a warning for any Cicada provider on `http://`, and the UI shows an alert indicator as well.
 :::
 
 ### Additional notes
 
 - Use a dedicated remote user and give the credential a [source IP whitelist](./access-control/index.md#source-ip-whitelists). A remote user with admin rights is logged as a warning, since the provider only needs the `reader` role.
 - Cicadas can chain, with the remote sourcing its own secrets, filesystems, or keys from a third Cicada.
-- A `token_path` file has to match the method. Core refuses a file holding a private key in API key mode, so a signing key is never sent as a secret.
+- A `token_path` file has to match the method. Cicada refuses a file holding a private key in API key mode, so a signing key is never sent as a secret.
 
 ## Git
 
@@ -152,7 +152,7 @@ A `Git` provider hosts repositories which can in turn source [filesystems](./fil
 
 ### Authentication methods
 
-A git host accepts an https token, or none for public repositories. Store the token in Cicada, or point at a file an agent renews on the Core host, such as a GitHub App installation token mounted by a sidecar.
+A git host accepts an https token, or none for public repositories. Store the token in Cicada, or point at a file an agent renews on the Cicada host, such as a GitHub App installation token mounted by a sidecar.
 
 | Method          | Attributes                  | Meaning                                                                                                                |
 | --------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -198,13 +198,13 @@ A `Vault` provider connects to a **KV version 2** secrets engine in [HashiCorp V
 
 ### Authentication methods
 
-Three authentication methods fit Vault. A workload identity stores nothing: the pod's projected service account token logs in through the Kubernetes auth method as a role bound to the service account. AppRole stores the role's secret id in Cicada. A token works for a static token stored in Cicada, or for a short lived one that Vault Agent renews in a file on the Core host.
+Three authentication methods fit Vault. A workload identity stores nothing: the pod's projected service account token logs in through the Kubernetes auth method as a role bound to the service account. AppRole stores the role's secret id in Cicada. A token works for a static token stored in Cicada, or for a short lived one that Vault Agent renews in a file on the Cicada host.
 
-| Method                | Attributes                                   | Meaning                                                                                                                                                                                                                                                                                                 |
-| --------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Workload identity** | `jwt_path`, `role`, `auth_mount`             | A token file on the Core host, such as a projected Kubernetes service account token. Cicada logs in with it through the [Kubernetes](https://developer.hashicorp.com/vault/docs/auth/kubernetes) or [JWT](https://developer.hashicorp.com/vault/docs/auth/jwt) auth method using the configured `role`. |
-| **AppRole**           | `credential_id`, `credential` / `token_path` | The [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) role id, with the secret id as the credential.                                                                                                                                                                                   |
-| **Token**             | `credential` / `token_path`                  | A static Vault token stored encrypted in the database, or a short lived one Vault Agent renews in a file on the Core host.                                                                                                                                                                              |
+| Method                | Attributes                                   | Meaning                                                                                                                                                                                                                                                                                                   |
+| --------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Workload identity** | `jwt_path`, `role`, `auth_mount`             | A token file on the Cicada host, such as a projected Kubernetes service account token. Cicada logs in with it through the [Kubernetes](https://developer.hashicorp.com/vault/docs/auth/kubernetes) or [JWT](https://developer.hashicorp.com/vault/docs/auth/jwt) auth method using the configured `role`. |
+| **AppRole**           | `credential_id`, `credential` / `token_path` | The [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) role id, with the secret id as the credential.                                                                                                                                                                                     |
+| **Token**             | `credential` / `token_path`                  | A static Vault token stored encrypted in the database, or a short lived one Vault Agent renews in a file on the Cicada host.                                                                                                                                                                              |
 
 `auth_mount` is optional. Unset it uses `auth/approle` for AppRole and `auth/kubernetes` for a workload identity. Whichever method logs in, its policy must cover what the provider serves, see [Vault policy](#vault-policy).
 
@@ -235,7 +235,7 @@ resource "cicada_provider" "vault_approle" {
   # auth_mount = "auth/team-approle"                  # optional: where AppRole is mounted, default auth/approle
 }
 
-# A token Vault Agent renews in a file on the Core host.
+# A token Vault Agent renews in a file on the Cicada host.
 resource "cicada_provider" "vault_token" {
   name       = "vault-token"
   kind       = "Vault"
@@ -298,10 +298,10 @@ A `Barbican` provider connects to [OpenStack Key Manager](https://docs.openstack
 
 Two authentication methods fit Barbican. An application credential is most common, which is just a static id / secret stored in Cicada. Keystone's federated login can also accept a pod's projected service account token instead, on a cloud whose Keystone trusts the cluster as an identity provider.
 
-| Method                     | Attributes                                                        | Meaning                                                                                                                                                                                                                                                                                                                                     |
-| -------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Application credential** | `credential_id`, `credential` / `token_path`                      | The id (UUID) of a [Keystone application credential](https://docs.openstack.org/keystone/latest/user/application_credentials.html) with access to the Key Manager, and the associated secret as the credential.                                                                                                                             |
-| **Workload identity**      | `jwt_path`, `federation_idp`, `federation_protocol`, `project_id` | A token file on the Core host, such as a projected Kubernetes service account token, presented to Keystone's [federated login](https://docs.openstack.org/keystone/latest/admin/federation/configure_federation.html) under the identity provider and protocol ids, and scoped to `project_id`. `federation_protocol` defaults to `openid`. |
+| Method                     | Attributes                                                        | Meaning                                                                                                                                                                                                                                                                                                                                       |
+| -------------------------- | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Application credential** | `credential_id`, `credential` / `token_path`                      | The id (UUID) of a [Keystone application credential](https://docs.openstack.org/keystone/latest/user/application_credentials.html) with access to the Key Manager, and the associated secret as the credential.                                                                                                                               |
+| **Workload identity**      | `jwt_path`, `federation_idp`, `federation_protocol`, `project_id` | A token file on the Cicada host, such as a projected Kubernetes service account token, presented to Keystone's [federated login](https://docs.openstack.org/keystone/latest/admin/federation/configure_federation.html) under the identity provider and protocol ids, and scoped to `project_id`. `federation_protocol` defaults to `openid`. |
 
 ### Terraform example
 
@@ -351,11 +351,11 @@ An `OvhKms` provider reaches an [OVHcloud KMS](https://www.ovhcloud.com/en/ident
 
 A service account authenticates with its client id / secret, which are stored in Cicada and exchanged for access tokens that last an hour. An access certificate authenticates with mTLS with its PEM stored in Cicada. A bearer token works for a Personal Access Token stored in Cicada, or for a service account token which a agent renews in a file.
 
-| Method                 | Attributes                                                                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                       |
-| ---------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Service account**    | `credential_id`, `credential` / `token_path`, `auth_endpoint`                  | The OAuth2 client id of an [OVHcloud service account](https://docs.ovhcloud.com/en/guides/account-and-service-management/account-information/authenticate-api-with-service-account) and its client secret as the credential. Core exchanges them at `auth_endpoint` for access tokens that last an hour. `auth_endpoint` is optional and defaults to the EU region's `https://www.ovh.com/auth/oauth2/token`. |
-| **Access certificate** | `certificate` / `certificate_path`, `certificate_key` / `certificate_key_path` | A KMS [access certificate](https://docs.ovhcloud.com/en/guides/manage-and-operate/kms/okms-authentication-methods) and its private key, both PEM, for mTLS. One PEM may hold both.                                                                                                                                                                                                                            |
-| **Bearer token**       | `credential` / `token_path`                                                    | A Personal Access Token stored in Cicada, or a service account access token an agent renews in a file on the Core host.                                                                                                                                                                                                                                                                                       |
+| Method                 | Attributes                                                                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Service account**    | `credential_id`, `credential` / `token_path`, `auth_endpoint`                  | The OAuth2 client id of an [OVHcloud service account](https://docs.ovhcloud.com/en/guides/account-and-service-management/account-information/authenticate-api-with-service-account) and its client secret as the credential. Cicada exchanges them at `auth_endpoint` for access tokens that last an hour. `auth_endpoint` is optional and defaults to the EU region's `https://www.ovh.com/auth/oauth2/token`. |
+| **Access certificate** | `certificate` / `certificate_path`, `certificate_key` / `certificate_key_path` | A KMS [access certificate](https://docs.ovhcloud.com/en/guides/manage-and-operate/kms/okms-authentication-methods) and its private key, both PEM, for mTLS. One PEM may hold both.                                                                                                                                                                                                                              |
+| **Bearer token**       | `credential` / `token_path`                                                    | A Personal Access Token stored in Cicada, or a service account access token an agent renews in a file on the Cicada host.                                                                                                                                                                                                                                                                                       |
 
 ### Terraform example
 
@@ -381,12 +381,12 @@ resource "cicada_provider" "ovh_mtls" {
   certificate     = file("kms-access.crt")
   certificate_key = file("kms-access.key")
   encryption_key  = cicada_encryption_key.bootstrap.id
-  # Or files on the Core host, which only admins can set:
+  # Or files on the Cicada host, which only admins can set:
   # certificate_path     = "/run/secrets/kms-access.crt"
   # certificate_key_path = "/run/secrets/kms-access.key"
 }
 
-# Bearer token written to a file on the Core host and renewed by an agent.
+# Bearer token written to a file on the Cicada host and renewed by an agent.
 resource "cicada_provider" "ovh_token" {
   name       = "ovh-kms-token"
   kind       = "OvhKms"

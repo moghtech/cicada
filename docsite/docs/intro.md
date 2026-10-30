@@ -18,16 +18,16 @@ It works well alongside [Komodo](https://komo.do) for container management, but 
 
 ## Architecture
 
-Cicada is composed of two components, **Core** and **Periphery**.
+Cicada is composed of two components, **Cicada Core** and **Periphery**.
 
-| Component     | Role                                                                                       |
-| ------------- | ------------------------------------------------------------------------------------------ |
-| **Core**      | Web server hosting the API and browser UI, with Postgres for storage.                      |
-| **Periphery** | Stateless agent deployed alongside applications. Syncs secrets and configs to local tmpfs. |
+| Component       | Role                                                                                       |
+| --------------- | ------------------------------------------------------------------------------------------ |
+| **Cicada Core** | Web server hosting the API and browser UI, with Postgres for storage.                      |
+| **Periphery**   | Stateless agent deployed alongside applications. Syncs secrets and configs to local tmpfs. |
 
 ```mermaid
 flowchart LR
-  PG[("Postgres")] -->|Encrypted at rest| Core
+  PG[("Postgres")] -->|Encrypted at rest| Core["Cicada Core"]
   Ext["Vault, OpenBao, Barbican, git"] -->|Providers| Core
   Core <-->|HTTPS| Clients["Browser / API clients / Terraform"]
   Core <-->|Secrets and Files| P1["Periphery (1)"]
@@ -38,7 +38,7 @@ flowchart LR
   M2 --> A2["App 2"]
 ```
 
-Periphery and other devices authenticate to Core by signing each request with its own Ed25519 key pair. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#onboard-with-an-onboarding-key).
+Periphery and other devices authenticate to Cicada by signing each request with its own Ed25519 key pair. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#onboard-with-an-onboarding-key).
 
 ## Example 1: Deliver secrets
 
@@ -279,7 +279,7 @@ See [Application Loader](./application-loader.md) for the full reference.
 
 ## API
 
-Everything is available over a typed HTTP API, with interactive OpenAPI docs served by Core at `/docs`. See [API](./ecosystem/api.md). Client libraries are available in Rust and Typescript.
+Everything is available over a typed HTTP API, with interactive OpenAPI docs served by Cicada at `/docs`. See [API](./ecosystem/api.md). Client libraries are available in Rust and Typescript.
 
 - [**Rust crate**](https://crates.io/crates/cicada_client)
 - [**NPM package**](https://www.npmjs.com/package/cicada_client)
