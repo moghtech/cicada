@@ -1,8 +1,9 @@
 # Vault Compatible API
 
-Cicada Core speaks the HashiCorp Vault / OpenBao API under **`/vault/v1`**. Your secrets appear as one **KV version 2** engine mounted at `secret`. Each environment is read as its env file resolves it, [secret mappings](../environments.md#external-secret-providers) included. Existing Vault tooling reads and writes them with nothing but `VAULT_ADDR` pointed at your deployment. That includes the `vault` / `bao` CLIs, official SDKs, [External Secrets Operator](https://external-secrets.io/), and Vault Agent templates.
+Cicada Core serves a Vault / OpenBao compatible API under **`/vault/v1`**. Your Cicada secrets appear as one **KV version 2** engine mounted at `secret`. Existing Vault tooling may use Cicada as a replacement with minimal to no changes besides updating `VAULT_ADDR` to point at your Cicada deployment. Tooling includes the official `vault` / `bao` CLIs and SDKs, [Kubernetes External Secrets Operator](https://external-secrets.io/), and Vault Agent templates.
 
 ```bash
+# Use Cicada's vault endpoint with official CLIs
 export VAULT_ADDR="https://cicada.example.com/vault"   # clients append /v1 themselves
 export VAULT_TOKEN="your_api_key:your_api_secret"
 
@@ -13,7 +14,7 @@ bao kv list secret/prod
 
 ## Path mapping
 
-KV paths map onto [environments and secrets](../environments.md). The longest leading part of the path that is an active environment's **path** is the environment. The rest is the **secret name**, which may itself contain `/`. With environments `app` and `app/prod`, `secret/data/app/prod/DB_PASSWORD` is `DB_PASSWORD` in `app/prod`, and `secret/data/app/db/password` is `db/password` in `app`.
+KV paths map onto [environment and secret](../environments.md) paths. With environments `app` and `app/prod`, `secret/data/app/prod/DB_PASSWORD` is `DB_PASSWORD` in `app/prod`, and `secret/data/app/db/password` is `db/password` in `app`.
 
 | Vault path                             | Cicada meaning                                                                                                                                                                   |
 | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
