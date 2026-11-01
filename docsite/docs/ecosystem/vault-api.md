@@ -57,18 +57,26 @@ Values resolved through [secret mappings](../environments.md#external-secret-pro
 
 ## Authentication
 
-The Cicada Vault API accepts several authentication strategies:
+The Cicada Vault API accepts several authentication strategies. Credentials are either used directly or exchanged for a short lived token, and then sent in the standard `X-Vault-Token` header to authenticate clients.
 
-| Method                     | `X-Vault-Token` value or login endpoint                                                                                                                                                                        | Lifetime                                                                                                                                                                                                                                                  | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Static [API key](./api.md) | `<key>:<secret>`, or the bare `K_.._KS_.._S` concatenation                                                                                                                                                     | No lease                                                                                                                                                                                                                                                  | The verified secret is cached for 60 seconds, so polling clients do not pay the bcrypt verification each request. The key's status and both [source IP whitelists](../access-control/index.md#source-ip-whitelists) are still re-checked every request, so revocation applies immediately                                                                                                                                                              |
-| AppRole login              | `POST /vault/v1/auth/approle/login` with `role_id` = the API key and `secret_id` = its secret. Returns a short-lived `T_.._T` [API token](./api.md#short-lived-api-tokens) in the standard Vault auth envelope | 1 hour, renewable via `POST /vault/v1/auth/token/renew-self` up to its 24 hour hard cap                                                                                                                                                                   | The lease model AppRole-capable clients (Vault Agent, External Secrets Operator) expect. The durable credential travels only to the login endpoint, and everything else presents the expiring token, revocable via `revoke-self` and inspectable via `lookup-self`. Revocation and key or user disabling apply immediately, since tokens are re-checked every request                                                                                  |
-| JWT login                  | `POST /vault/v1/auth/jwt/login` with `{"jwt": "<token>", "role": "<optional>"}`. Returns a Cicada session token as `client_token`                                                                              | The rule's `token_ttl_secs` (or the session ttl). Neither renewable nor revocable, a **batch** token in Vault's terms. `lookup-self` reports it as `type: batch`, so clients that revoke their token after use (External Secrets Operator) leave it alone | Exchanges a token issued by a [trusted issuer](../setup/authentication.mdx#trusted-issuers) (a CI job's or Kubernetes service account's platform token) or by a [login provider with token exchange](../setup/authentication.mdx#oidc-token-exchange) (a user's ID token). This is the way Vault's own JWT auth method works. `vault login -method=jwt`, `hashicorp/vault-action` with `method: jwt`, and Vault Agent's `jwt` auto-auth work unchanged |
-| Kubernetes login           | `POST /vault/v1/auth/kubernetes/login` with `{"jwt": "<service account token>", "role": "<rule>"}`. The JWT login under the path Vault's Kubernetes auth method uses                                           | As the JWT login                                                                                                                                                                                                                                          | A pod's projected service account token, verified against a [trusted issuer](../setup/authentication.mdx#trusted-issuers) built from the cluster's keys rather than through the cluster's TokenReview API. `role` names the issuer's rule. External Secrets Operator's `kubernetes` auth, Vault Agent's and the Vault CSI provider's `kubernetes` auto-auth work unchanged (see [below](#reading-cicada-from-external-secrets-operator))               |
-| Cicada session token       | The token itself, whether from this login, from `POST /auth/token`, or from the UI's login                                                                                                                     | Its ttl, which `lookup-self` reports                                                                                                                                                                                                                      | Checked like on the request APIs, with the user's whitelist and `enabled`                                                                                                                                                                                                                                                                                                                                                                              |
+### Static API key
+
+An [API key](./api.md) formatted as `<key>:<secret>` can be presented directly as in the `X-Vault-Token` header. There is no exchange step and no short lived token. Use it for quick starts, scripts, and clients which only support a fixed Vault token.
 
 ```bash
-# AppRole: the api key logs in once, the short-lived token rides in X-Vault-Token afterwards
+# The api key is sent as X-Vault-Token on every request
+export VAULT_TOKEN="your_api_key:your_api_secret"
+bao kv get secret/app/prod/DB_PASSWORD
+```
+
+### AppRole login
+
+`POST /vault/v1/auth/approle/login` with `{"role_id": "K_..._K", "secret_id": "S_..._S"}` issues short lived tokens using API keys. The call returns a short-lived `T_.._T` [API token](./api.md#short-lived-api-tokens).
+
+The token lives 1 hour, and `POST /vault/v1/auth/token/renew-self` can renew it up to its 24 hour hard cap. It can also be inspected with `lookup-self` and revoked with `revoke-self`. Use it with long-running AppRole-capable clients like Vault Agent and External Secrets Operator, which expect this lease model. The long-lived credential travels only to the login endpoint, and all other calls use the expiring token.
+
+```bash
+# The api key exchanges once for a short lived token, which afterwards is used as X-Vault-Token
 curl -X POST https://cicada.example.com/vault/v1/auth/approle/login \
   -d '{"role_id": "K_..._K", "secret_id": "S_..._S"}'
 # => {"auth": {"client_token": "T_..._T", "lease_duration": 3600, "renewable": true,
@@ -78,12 +86,76 @@ curl -X POST https://cicada.example.com/vault/v1/auth/approle/login \
 curl -H "X-Vault-Token: T_..._T" https://cicada.example.com/vault/v1/secret/data/app/prod/DB_PASSWORD
 ```
 
+### JWT login
+
+`POST /vault/v1/auth/jwt/login` with `{"jwt": "<token>", "role": "<optional>"}` exchanges a token issued by a [trusted issuer](../setup/authentication.mdx#trusted-issuers) or a [login provider with token exchange](../setup/authentication.mdx#oidc-token-exchange). It returns a Cicada session token as `client_token`. The token lives the trusted issuer rule's `token_ttl_secs` (or the session ttl) and is neither renewable nor revocable. It is known as a **batch** token in Vault's terms: `lookup-self` reports it as `type: batch`, so clients that revoke their token after use (External Secrets Operator) will skip this step rather than fail.
+
+Use it for workloads that already hold a platform identity token. This is the way Vault's own JWT auth method works, so `vault login -method=jwt`, `hashicorp/vault-action` with `method: jwt`, and Vault Agent's `jwt` auto-auth work unchanged.
+
+```hcl title="trusted_issuer.tf"
+resource "cicada_trusted_issuer" "github_actions" {
+  name       = "GitHub Actions"
+  issuer_url = "https://token.actions.githubusercontent.com"
+  audiences  = ["https://cicada.example.com"] # the workflow requests its token with this audience
+  # keys_source defaults to Discovery: the keys come from the issuer's public JWKS
+  rules = [{
+    name           = "deploy"
+    claims         = [{ claim = "sub", pattern = "repo:my-org/my-app:ref:refs/heads/main" }]
+    groups         = ["deployers"]
+    token_ttl_secs = 900
+  }]
+}
+```
+
+An actions workflow then logs in and reads its secrets with `hashicorp/vault-action`:
+
+```yaml title=".github/workflows/deploy.yml"
+name: Deploy
+on:
+  push:
+    branches: [main] # the ref the rule's sub pattern accepts
+
+permissions:
+  id-token: write # lets the job request its platform token
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/vault-action@v3
+        with:
+          url: https://cicada.example.com/vault
+          method: jwt
+          role: deploy
+          jwtGithubAudience: https://cicada.example.com # one of the issuer's audiences
+          secrets: |
+            secret/data/app/prod DB_PASSWORD | DB_PASSWORD ;
+            secret/data/app/prod/API_TOKEN value | API_TOKEN
+      - run: ./deploy.sh # DB_PASSWORD and API_TOKEN are now in the env
+```
+
+### Kubernetes login
+
+`POST /vault/v1/auth/kubernetes/login` with `{"jwt": "<service account token>", "role": "<rule>"}` is the JWT login under the path Vault's Kubernetes auth method uses. The service account token is verified against a [trusted issuer](../setup/authentication.mdx#trusted-issuers) built from the cluster's keys rather than through the cluster's TokenReview API. `role` names the issuer's rule, and the returned token behaves like the JWT login's.
+
+Use it for pods that should authenticate with their projected service account token and store no Cicada credential in the cluster. External Secrets Operator's `kubernetes` auth, Vault Agent's and the Vault CSI provider's `kubernetes` auto-auth work unchanged (see [below](#reading-cicada-from-external-secrets-operator)).
+
 ```bash
-# JWT: a GitHub Actions job's platform token, exchanged through the issuer's "deploy" rule
-curl -X POST https://cicada.example.com/vault/v1/auth/jwt/login \
-  -d "{\"jwt\": \"$ACTIONS_ID_TOKEN\", \"role\": \"deploy\"}"
-# => {"auth": {"client_token": "eyJ...", "lease_duration": 900, "renewable": false, "token_type": "batch",
-#              "metadata": {"role": "deploy", "username": "..."}, "policies": ["default"], ...}}
+# A pod's projected service account token, through the cluster issuer's "eso" rule
+curl -X POST https://cicada.example.com/vault/v1/auth/kubernetes/login \
+  -d "{\"jwt\": \"$(cat /var/run/secrets/tokens/cicada)\", \"role\": \"eso\"}"
+```
+
+### Cicada session token
+
+A Cicada session token is accepted directly as the `X-Vault-Token`, whether it came from these logins, from `POST /auth/token`, or from the UI's login. It is checked like on the request APIs, with the user's whitelist and `enabled`. It lives out its ttl, which `lookup-self` reports.
+
+Use it for ad hoc reads with a token you already hold, like a session from the native token exchange.
+
+```bash
+curl -H "X-Vault-Token: $CICADA_TOKEN" https://cicada.example.com/vault/v1/secret/data/app/prod/DB_PASSWORD
 ```
 
 A token that fails authentication gets Vault's `403 permission denied`, and a failed login a `400`, as on Vault. Static API key tokens, AppRole logins, and JWT logins are failure-rate-limited per client IP like every other credential (see [Authentication](../setup/authentication.mdx#sessions)). Once the limit trips, the answer is `429 Too Many Requests`.
