@@ -4,9 +4,8 @@ The Cicada Terraform/OpenTofu provider is used to manage Cicada resources as cod
 
 ```hcl
 provider "cicada" {
-  address    = "https://cicada.example.com"
-  api_key    = var.cicada_api_key    # or CICADA_API_KEY
-  api_secret = var.cicada_api_secret # or CICADA_API_SECRET
+  address     = "https://cicada.example.com"
+  signing_key = var.cicada_signing_key  # or CICADA_SIGNING_KEY
 }
 
 resource "cicada_environment" "app" {
@@ -56,30 +55,6 @@ output "onboarding_key" {
 }
 ```
 
-## Resources
-
-| Resource                                                        | Description                                                                                                                        |
-| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| [`cicada_environment`](#secrets-and-env-files)                  | A node of the environment tree, holding the environment-wide key. Destroy archives, refused while children remain.                 |
-| [`cicada_environment_env_file`](#secrets-and-env-files)         | An environment's own secrets in bulk, from `.env` text. Destroy archives the secrets it names.                                     |
-| [`cicada_secret`](#secrets-and-env-files)                       | One secret in an environment. Destroy archives.                                                                                    |
-| [`cicada_secret_mapping`](#providers)                           | One remote location an environment resolves names from. Destroy deletes permanently.                                               |
-| [`cicada_filesystem`](#files-and-folders)                       | Manage a filesystem. Set interpolation, checkpointing, encryption key, optional git or Cicada source. Destroy archives.            |
-| [`cicada_filesystem_folder`](#files-and-folders)                | A folder's files in bulk, from a map or a local folder. Destroy archives the declared files, never the target folder.              |
-| [`cicada_node`](#files-and-folders)                             | One file or folder. Destroy archives (a folder recursively).                                                                       |
-| [`cicada_encryption_key`](#encryption-keys-and-rotation)        | A `Memory` / `Disk` / `Database` / `External` key. Destroy archives. Always `create_before_destroy`.                               |
-| [`cicada_provider`](#providers)                                 | A connection to a KMS, a secret store, a git host, or another Cicada Core. Destroy archives, refused while active keys live on it. |
-| [`cicada_device`](#devices-and-onboarding-keys)                 | A device with its own key pair. Destroy deletes.                                                                                   |
-| [`cicada_onboarding_key`](#devices-and-onboarding-keys)         | The credential new Periphery devices start with. Destroy deletes. `private_key` is returned once.                                  |
-| [`cicada_user`](#users)                                         | A local user. Destroy deletes. Admin users need an admin key.                                                                      |
-| [`cicada_policy`](#policies)                                    | Grants of roles and capabilities over scopes to groups. Destroy deletes.                                                           |
-| [`cicada_role`](#roles)                                         | A custom role, a set of capabilities policies grant by its id. Destroy deletes, refused while a policy grants it.                  |
-| [`cicada_builtin_role`](#roles)                                 | The capabilities of one built-in role, in place of Cicada's definition. Destroy resets the role to its definition.                 |
-| [`cicada_login_provider`](#login-providers-and-trusted-issuers) | A stored OIDC / GitHub / Google login provider. Needs an admin key. Destroy deletes it and every user's link to it.                |
-| [`cicada_trusted_issuer`](#login-providers-and-trusted-issuers) | A workload identity issuer and its rules. Needs an admin key. Destroy deletes it and all its rules' associated users.              |
-| [`cicada_supporter_key`](#supporter-badge)                      | The Mogh supporter key, which shows the supporter badge in the UI. Needs an admin key. One per Cicada. Destroy removes the key.    |
-| [`cicada_supporter_branding`](#supporter-badge)                 | How the badge of an organization's or sponsor's key is shown. Needs an admin key. One per Cicada. Destroy clears it.               |
-
 ## Provider configuration
 
 Each attribute left unset or empty falls back to its environment variable.
@@ -110,8 +85,29 @@ resource "cicada_policy" "terraform" {
 }
 ```
 
-- The [delegation rules](../access-control/index.md#delegation) apply to Terraform like any client. Its user cannot grant more than it holds, nor reach admin users.
-- A [workload user](../setup/authentication.mdx#workload-users) is never an admin. Terraform running on a trusted issuer token cannot manage admin-only resource.
+## Resources
+
+| Resource                                                        | Description                                                                                                                        |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| [`cicada_environment`](#secrets-and-env-files)                  | A node of the environment tree, holding the environment-wide key. Destroy archives, refused while children remain.                 |
+| [`cicada_environment_env_file`](#secrets-and-env-files)         | An environment's own secrets in bulk, from `.env` text. Destroy archives the secrets it names.                                     |
+| [`cicada_secret`](#secrets-and-env-files)                       | One secret in an environment. Destroy archives.                                                                                    |
+| [`cicada_secret_mapping`](#providers)                           | One remote location an environment resolves names from. Destroy deletes permanently.                                               |
+| [`cicada_filesystem`](#files-and-folders)                       | Manage a filesystem. Set interpolation, checkpointing, encryption key, optional git or Cicada source. Destroy archives.            |
+| [`cicada_filesystem_folder`](#files-and-folders)                | A folder's files in bulk, from a map or a local folder. Destroy archives the declared files, never the target folder.              |
+| [`cicada_node`](#files-and-folders)                             | One file or folder. Destroy archives (a folder recursively).                                                                       |
+| [`cicada_encryption_key`](#encryption-keys-and-rotation)        | A `Memory` / `Disk` / `Database` / `External` key. Destroy archives. Always `create_before_destroy`.                               |
+| [`cicada_provider`](#providers)                                 | A connection to a KMS, a secret store, a git host, or another Cicada Core. Destroy archives, refused while active keys live on it. |
+| [`cicada_device`](#devices-and-onboarding-keys)                 | A device with its own key pair. Destroy deletes.                                                                                   |
+| [`cicada_onboarding_key`](#devices-and-onboarding-keys)         | The credential new Periphery devices start with. Destroy deletes. `private_key` is returned once.                                  |
+| [`cicada_user`](#users)                                         | A local user. Destroy deletes. Admin users need an admin key.                                                                      |
+| [`cicada_policy`](#policies)                                    | Grants of roles and capabilities over scopes to groups. Destroy deletes.                                                           |
+| [`cicada_role`](#roles)                                         | A custom role, a set of capabilities policies grant by its id. Destroy deletes, refused while a policy grants it.                  |
+| [`cicada_builtin_role`](#roles)                                 | The capabilities of one built-in role, in place of Cicada's definition. Destroy resets the role to its definition.                 |
+| [`cicada_login_provider`](#login-providers-and-trusted-issuers) | A stored OIDC / GitHub / Google login provider. Needs an admin key. Destroy deletes it and every user's link to it.                |
+| [`cicada_trusted_issuer`](#login-providers-and-trusted-issuers) | A workload identity issuer and its rules. Needs an admin key. Destroy deletes it and all its rules' associated users.              |
+| [`cicada_supporter_key`](#supporter-badge)                      | The Mogh supporter key, which shows the supporter badge in the UI. Needs an admin key. One per Cicada. Destroy removes the key.    |
+| [`cicada_supporter_branding`](#supporter-badge)                 | How the badge of an organization's or sponsor's key is shown. Needs an admin key. One per Cicada. Destroy clears it.               |
 
 ### Secrets and env files
 
@@ -119,25 +115,37 @@ resource "cicada_policy" "terraform" {
 Secret values end up in Terraform state, so [protect it accordingly](https://developer.hashicorp.com/terraform/language/manage-sensitive-data).
 :::
 
-`cicada_secret` manages one secret, encrypted under its environment's key. `cicada_environment_env_file` manages an environment's secrets in bulk from a gitignored `.env` file.
+`cicada_secret` manages one secret, while `cicada_environment_env_file` manages an environment's secrets in bulk from a gitignored `.env` file.
 
 ```hcl
+resource "cicada_environment" "app1" {
+  name = "app1"
+}
+
+# Manage a single secret with cicada_secret
 resource "cicada_secret" "db_password" {
   name        = "DB_PASSWORD"
-  environment = cicada_environment.prod.id # an env_... id
+  environment = cicada_environment.app1.id # an env_... id
   data        = var.db_password            # sensitive
 }
 
-resource "cicada_environment_env_file" "prod" {
-  environment = cicada_environment.prod.id
-  env_file    = file("${path.module}/.env")
-  # true makes the file authoritative: secrets missing from it are deleted.
-  # Keep false next to cicada_secret resources the file must not touch.
-  delete_unlisted = false
+resource "cicada_environment" "app2" {
+  name = "app2"
+}
+
+# Mirror all secrets in the environment from a
+# gitignored .env file.
+resource "cicada_environment_env_file" "app2" {
+  environment = cicada_environment.app2.id
+  # In the env file, `#` comment lines directly above an entry
+  # are stored as the secret's description.
+  env_file    = file("${path.module}/app2/.env")
+  # 'true' makes it so secrets missing from the file are deleted.
+  # Use 'false' if the environment contains additional secrets
+  # outside of this env file.
+  delete_unlisted = true
 }
 ```
-
-- In the env file, `#` comment lines directly above an entry are stored as the secret's description.
 
 :::warning
 When replacing existing `cicada_secret` resources with an env file, drop them from state first instead of destroying them. Otherwise the destroys may land after the file is written and may end up deleting the secrets it just wrote. The same goes for `cicada_node` resources replaced by a [`cicada_filesystem_folder`](#files-and-folders). Otherwise, a second apply will fix the issue.
@@ -145,18 +153,18 @@ When replacing existing `cicada_secret` resources with an env file, drop them fr
 
 ### Files and folders
 
-`cicada_node` manages a single file or folder. If this is inconvenient, `cicada_filesystem_folder` can manage the contents from a mapped folder via `fileset()`.
+`cicada_node` manages a single file or folder, while `cicada_filesystem_folder` can manage the contents from a mapped folder via `fileset()`.
 
 ```hcl
 resource "cicada_filesystem" "app" {
   name = "app"
 }
 
+# Create individual folders / files with cicada_node
 resource "cicada_node" "config" {
   filesystem = cicada_filesystem.app.id
   name       = "config" # kind defaults to Folder, parent to 1 (the root)
 }
-
 resource "cicada_node" "env" {
   filesystem = cicada_filesystem.app.id
   parent     = cicada_node.config.inode
@@ -166,17 +174,20 @@ resource "cicada_node" "env" {
   data       = "DB_PASSWORD={{DB_PASSWORD}}\n"
 }
 
-# Mirror a local folder: fileset() lists it, file() reads each file.
+# Mirror a local folder using fileset() and file().
 resource "cicada_filesystem_folder" "site" {
   filesystem = cicada_filesystem.app.id
   path       = "site" # created with its ancestors when missing
   files = {
     for f in fileset("${path.module}/site", "**") :
     f => file("${path.module}/site/${f}")
+    # f => sensitive(file("${path.module}/site/${f}")) # Use if contents are sensitive
   }
+  delete_unlisted = true # the local folder is the source of truth for `site`
+
+  # Can set any file-specific options in the option maps
   permissions     = { "deploy.sh" = "0755" }
   interpolation   = { "nginx.conf" = "Disabled" }
-  delete_unlisted = true # the local folder is the source of truth for `site`
 }
 ```
 
@@ -186,28 +197,23 @@ The file `data` is not marked sensitive, so file diffs stay readable. Wrap it in
 
 ### Encryption keys and rotation
 
-`cicada_encryption_key` manages a key of any kind, with `External` implied when `provider_id` is set. Cicada refuses to delete a key still referenced by active data, so always set `create_before_destroy`. A replacement then creates the new key, re-points every reference, and deletes the old one.
+`cicada_encryption_key` manages encryption keys. Encryption key material is immutable after creation, so versioning keys plus `create_before_destroy` is used to handle key rotation via Terraform resource replacement. A replacement will create the new key, re-point every reference, and archive the old one, exactly the same steps as a manual key rotation. These examples use a version number stored in `terraform_data` to make replacement easy to trigger, just increment the version number.
 
 ```hcl
 resource "terraform_data" "main_key_version" {
-  input = 1 # bump to rotate the key: the next plain apply replaces it
-}
-
-resource "random_bytes" "main" {
-  length = 32
-  # New material with each version: the same material under a new key rotates nothing
-  lifecycle {
-    replace_triggered_by = [terraform_data.main_key_version]
-  }
+  input = 1 # Increment to rotate the key. This triggers a replacement.
 }
 
 resource "cicada_encryption_key" "main" {
-  name = "main-v${terraform_data.main_key_version.input}" # names are unique, and both keys briefly coexist
+  name = "main-v${terraform_data.main_key_version.input}" # names must include the version number
   kind = "Memory"
-  # The material, required for a Memory key: base64url, the alphabet Cicada accepts
-  key     = replace(replace(random_bytes.main.base64, "+", "-"), "/", "_")
-  default = true
-  app     = true # the app key; setting or changing it needs an admin key
+
+  # Cicada generates the key material and returns it once on creation.
+  # Afterward, it is kept in the Terraform state as `generated_key` (sensitive).
+  # This value is needed later to initialize the key.
+  keep_generated_key = true
+
+  # The rotation via replacement lifecycle options
   lifecycle {
     create_before_destroy = true
     replace_triggered_by  = [terraform_data.main_key_version]
@@ -215,24 +221,9 @@ resource "cicada_encryption_key" "main" {
 }
 ```
 
-| Flag      | Effect                                                                                                                                                                   | Key needed to change it                                                                                                                                             |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `default` | The key Cicada picks when a filesystem or environment names none. Removed from any other holder                                                                          | `encryption_key:update`                                                                                                                                             |
-| `app`     | Makes it the [app key](../encryption.md#app-secrets). Every app secret (users' TOTP secrets, login provider client secrets) moves onto it. Removed from any other holder | Admin                                                                                                                                                               |
-| `kms`     | Flags the key for the [WrapKey / UnwrapKey API](../encryption.md#cicada-as-a-kms) other Cicadas' Cicada providers wrap their keys under. Survives archiving              | `encryption_key:custody` on the key, to set and to unset (unsetting cuts the wrapped keys off), and to destroy a flagged key. On every key, to create a flagged key |
-
-- Updates in place: `name`, `default`, `app`, `kms`, `cipher` (`XChaCha20Poly1305` or `Aes256Gcm`, see [Ciphers](../encryption.md#ciphers)), a `Disk` key's `path` (with an admin key, like every file on the Cicada host) and an `External` key's `provider_id`. `kind`, `key`, `key_id`, and an `External` key's `path` force a replacement.
-- A `name` change requires `encryption_key:rename`. Another Cicada may name the key in its `WrapKey` / `UnwrapKey` calls.
-- An update sends only the attributes that changed. A rename alone therefore requires `encryption_key:rename` alone, and no `encryption_key:update`. The same holds for a `cicada_filesystem` and `filesystem:rename`.
-- A `cipher` change re-encrypts everything under the key, see [Ciphers](../encryption.md#ciphers). An update sends `cipher` only when it changes, or to finish an unfinished re-encryption. A re-encryption failing part way fails the apply, with the new cipher saved. The computed `unconverted_items` then counts the items left on another cipher, and the next plan sends the cipher again to finish.
-- A [`Memory` key](../encryption.md#memory-keys) is created with its material as `key`, or with `keep_generated_key = true`, which keeps the material Cicada generates in the state as `generated_key`. With neither it is refused at plan time: Cicada would otherwise generate the material and return it only in the create response, which Terraform keeps only when asked, so the next Cicada restart would lose the data. Either way the material stays in the state (sensitive). It is what Initialize needs after every restart (`tofu output` a sensitive output of `key` or `generated_key`). `key` is checked at plan time: 32 bytes, base64url, padded or not.
-- Rotate by bumping the version in `terraform_data.main_key_version`. Its `replace_triggered_by` makes a plain `tofu apply` replace the key, in CI as anywhere (see [Rotation](../encryption.md#rotation)). Terraform creates the new key, updates every `encryption_key` reference (Cicada re-encrypts the data envelopes and checkpoints under it), then deletes the old key last. The name carries the version, since names are unique and both keys briefly coexist. A `Disk` key with an explicit `path` and a `Vault` key carry it in their `path` too, since they load what is already stored there. A `Memory` key's `random_bytes` uses the same trigger, since the same material under a new key rotates nothing. Without a version, `tofu apply -replace=cicada_encryption_key.main` rotates by hand after a name change. A `name` change alone only renames.
-- `app` and `kms` are sent only when they change, so other edits of the key work without an admin key or custody. Set `app` on at most one managed key, since each apply would otherwise remove the flag from the other.
-- A new install already has the **Local** [first key](../encryption.md#the-first-key), holding `default` and `app`, outside your state. Import it (`tofu import cicada_encryption_key.local <id>`) to manage it, leave it alone, or give it another name in the UI before creating a managed key named `Local`. That name is otherwise refused as a duplicate (`409`). A managed key with `default = true` or `app = true` removes the flag from it. To run an install with only managed keys from the start, set `CICADA_SKIP_FIRST_KEY_CREATION=true` on Cicada before its first start.
-
 ### Providers
 
-`cicada_provider` holds a connection, an endpoint plus a credential, that other records point at through their `provider_id`. Its `kind` decides what it serves: `OvhKms` serves `External` encryption keys, `Barbican` and `Vault` serve encryption keys and secret mappings, `Cicada` (another Cicada) serves encryption keys, secret mappings, and sourced filesystems, and `Git` serves sourced filesystems. The computed `serves` lists them. Creating a Vault, Barbican, or Cicada provider verifies the credential against the remote, which must be reachable from Cicada at apply time. Every kind, each with every authentication method, is shown on the [Providers](../providers.md) page.
+`cicada_provider` hold the endpoint and credential of external services integrated with Cicada resources. All provider kinds and authentication methods are detailed on the [Providers](../providers.md) page.
 
 ```hcl
 # One Vault provider, serving both the mappings and the KMS the External key lives on.
@@ -250,7 +241,7 @@ resource "cicada_secret_mapping" "vault_prod" {
   name        = "vault-prod"
   environment = cicada_environment.prod.id
   provider_id = cicada_provider.vault.id
-  mode        = "Map" # the KV secret at `path` holds every name
+  mode        = "Map" # the KV secret at `path` holds everything
   path        = "secret/cicada"
 }
 
@@ -286,138 +277,9 @@ resource "cicada_filesystem" "synced" {
 }
 ```
 
-- A `provider_id` naming a provider whose kind does not serve the resource is refused with `400` by Cicada. `cache_ttl_secs` is taken by the kinds serving secrets, `poll_interval_secs` by the kinds serving filesystems, and each is refused on the others at plan time.
-- An inline `credential` (and `certificate` / `certificate_key` on `OvhKms`) is encrypted under `encryption_key`, the bootstrap key, or under the default key when it is left out, which the state then records. Fields naming a file on the Cicada host need an admin key (`403` otherwise). Cicada reads the file and sends a credential file's contents to the endpoint. These fields are `token_path`, `jwt_path` (a workload identity token file), `certificate_path` / `certificate_key_path` on `OvhKms`, a `Git` `endpoint` that is not an `https://` URL (a local path or `file://`), and a `Disk` key's `path`. They are sent only when they change. A rename or a new poll interval therefore requires `provider:update` alone. Removing a path needs no admin key either, only `provider:connect`. On a provider encryption keys live on it also requires `encryption_key:custody` ([Paths on the Cicada host](../access-control/index.md#paths-on-the-cicada-host)).
-- While encryption keys live on a provider, archived ones included, any change to its connection or credential needs `encryption_key:custody` on every one of them. That includes a `Vault` provider's `namespace` / `kv_mount` / `auth_mount`. A rename does not ([Encryption keys and rotation](#encryption-keys-and-rotation)).
-- Changing `endpoint`, a `Barbican` or `OvhKms` provider's `auth_endpoint`, or a `Cicada` provider's `credential_id` sends the credential from the configuration along in the same update. Cicada never sends a stored credential to a new endpoint and refuses the change with `400` otherwise ([Changing a provider's endpoint](../providers.md#changing-a-providers-endpoint)). The credential is the inline `credential` (with `certificate` / `certificate_key` on `OvhKms`), or the path attributes, which then need an admin key even when unchanged.
-- A `Vault` provider reaches a namespaced Vault with `namespace`, sent as `X-Vault-Namespace` with every request, the AppRole login included. Use `admin` on HCP Vault Dedicated, or a Vault Enterprise namespace. A KV v2 engine mounted at a nested path needs `kv_mount` (eg. `teams/a`). A mapping's or an `External` key's `path` is then the location under it, while unset the path's first segment names the mount. An AppRole auth method mounted elsewhere than `auth/approle` needs `auth_mount`. Each is optional and refused on the other kinds.
-- Changing `namespace` or `kv_mount` rewrites no stored path. Every mapping's `path` is read in the new namespace or with the new mount from then on, and every key living on the provider is relocated, archived ones included. Each is read at its `path` with the new setting, so a key whose secret was not moved there in Vault first fails to load. Keys already loaded stay in memory until Cicada restarts or they are uninitialized. The plan warns about such a change while keys live on the provider, and it needs `encryption_key:custody` on them then ([Vault keys](../encryption.md#vault--openbao-keys)).
-- A `cicada_secret_mapping` is verified against its store when it is created and whenever `provider_id`, `mode`, or `path` changes. The store must be reachable at apply time then, and a failed check (`400`) changes nothing. A rename or a new `environment`, `position`, or `field` never contacts the store.
-- `poll_interval_secs` is `0` (manual refresh only) up to `3153600000` (100 years). Cicada refuses a larger one with `400`. Changing the provider's endpoint or credential syncs every sourced filesystem during the apply. A rename or a new poll interval does not. Destroying archives it, and the sources keep those filesystems locked until it is permanently deleted from the Archive page.
-- `kind = "Cicada"` names [another Cicada Core](../providers.md#cicada) as the source of secrets or filesystems, or as the KMS ([Cicada keys](../encryption.md#cicada-keys)). The provider authenticates as a [user of that Cicada](../providers.md#cicada). Either set `credential_id` to its API key (`K_..._K`) with the key's secret as `credential`, or leave `credential_id` unset and give a signing key's private key as `credential` (or `token_path`), or set `jwt_path` for a workload identity.
-
-<details>
-<summary>Examples of every kind: Barbican, OVH KMS, and Cicada providers with their mappings, keys, and filesystems</summary>
-
-One authentication method per kind here. Every method a kind accepts is shown in its own section on the [Providers](../providers.md) page.
-
-```hcl
-# Barbican: a Keystone application credential; the mapping reads one secret's payload
-resource "cicada_provider" "barbican" {
-  name           = "openstack"
-  kind           = "Barbican"
-  endpoint       = "https://keymanager.example.com:9311" # Key Manager
-  auth_endpoint  = "https://keystone.example.com:5000"   # Keystone
-  credential_id  = var.openstack_app_credential_id       # application credential id
-  credential     = var.openstack_app_credential_secret   # or token_path (a file on the Cicada host)
-  encryption_key = cicada_encryption_key.main.id
-}
-
-resource "cicada_secret_mapping" "barbican_prod" {
-  name        = "barbican-prod"
-  environment = cicada_environment.prod.id
-  provider_id = cicada_provider.barbican.id
-  mode        = "Map"          # the payload of the secret `path` names holds every name
-  path        = "app-prod-env" # in Path mode a name prefix instead ("app/prod/"), each name its own secret
-}
-
-resource "terraform_data" "barbican_key_version" {
-  input = 1 # bump to rotate the key
-}
-
-# Barbican as the KMS: the master key is stored as a Key Manager secret under the key's name
-resource "cicada_encryption_key" "barbican" {
-  name        = "barbican-key-v${terraform_data.barbican_key_version.input}"
-  provider_id = cicada_provider.barbican.id # nothing to name: no `path` or `key_id`; `key` is optional
-  lifecycle {
-    create_before_destroy = true
-    replace_triggered_by  = [terraform_data.barbican_key_version]
-  }
-}
-
-# OVH KMS: the master key is generated inside the KMS and stored wrapped by a service key
-resource "cicada_provider" "ovh" {
-  name           = "ovh-kms"
-  kind           = "OvhKms"
-  endpoint       = "https://eu-west-rbx.okms.ovh.net" # regional KMS REST endpoint
-  kms_id         = var.okms_domain_id                 # okms domain id; fixed at creation
-  credential     = var.okms_token                     # a bearer token, or certificate + certificate_key (mTLS, PEM)
-  encryption_key = cicada_encryption_key.main.id
-}
-
-resource "terraform_data" "ovh_key_version" {
-  input = 1 # bump to rotate the key
-}
-
-resource "cicada_encryption_key" "ovh" {
-  name        = "ovh-key-v${terraform_data.ovh_key_version.input}"
-  provider_id = cicada_provider.ovh.id
-  key_id      = var.okms_service_key_id # the service key wrapping the master key; no `path`, and no `key`
-  lifecycle {
-    create_before_destroy = true
-    replace_triggered_by  = [terraform_data.ovh_key_version]
-  }
-}
-
-# Cicada: another Cicada as the source of secrets and filesystems, and as the KMS, reached as one of its users
-resource "cicada_provider" "upstream" {
-  name           = "upstream"
-  kind           = "Cicada"
-  endpoint       = "https://cicada.upstream.example.com"
-  credential_id  = var.upstream_api_key    # K_..._K; omit for signing key auth
-  credential     = var.upstream_api_secret # S_..._S, or the signing key's private key
-  encryption_key = cicada_encryption_key.main.id
-}
-
-resource "cicada_secret_mapping" "upstream_prod" {
-  name        = "upstream-prod"
-  environment = cicada_environment.prod.id
-  provider_id = cicada_provider.upstream.id
-  mode        = "Map"      # the only mode for Cicada
-  path        = "app/prod" # the remote environment, by id (preferred) or path
-}
-
-resource "cicada_filesystem" "mirror" {
-  name        = "mirror"
-  provider_id = cicada_provider.upstream.id
-  repo        = "fs_01m0..." # the remote filesystem, by id (preferred) or name; no git_ref
-  subpath     = "web"        # optional, defaults to the remote root
-  # source_environments = ["env_01m0..."] # rendered contents: the remote fills the secrets in
-}
-
-resource "terraform_data" "wrapped_key_version" {
-  input = 1 # bump to rotate the key
-}
-
-resource "cicada_encryption_key" "wrapped" {
-  name        = "wrapped-key-v${terraform_data.wrapped_key_version.input}"
-  provider_id = cicada_provider.upstream.id
-  key_id      = "enckey_01m0..." # the remote key holding the kms flag, by id (preferred) or name; no `path`
-  lifecycle {
-    create_before_destroy = true
-    replace_triggered_by  = [terraform_data.wrapped_key_version]
-  }
-}
-```
-
-</details>
-
-<details>
-<summary>Endpoint changes, bootstrap key moves, Vault mount rules, and the Cicada kind</summary>
-
-- On an endpoint change every path attribute is sent, a removed one as a clear, since Cicada wants every stored path covered. A `Git` provider configured without a credential (public repositories) sends `clear_credential` whenever state shows a stored one, as on any other update. Cicada accepts that together with a new endpoint, so the apply moves the provider and drops the stored token rather than failing. Only a token stored outside Terraform that state has not seen yet (`-refresh=false`) still gets the `400`.
-- A new `encryption_key` alone sends no credential. The provider moves the stored one onto the new key with `UpdateProviderEncryptionKey`. That works with `provider:update`, or an admin key on a provider the [app secrets](../encryption.md#app-secrets) load through. It never contacts a `Cicada` remote and syncs no sourced filesystem. With the credential, the endpoint, or `credential_id` changing too, the key travels with the credential in the one update.
-- A `Vault` provider's `namespace`, `kv_mount`, and `auth_mount` are held to Cicada's rule at plan time. They are written without surrounding slashes or whitespace, and every `/`-separated segment is plain (not empty, `.`, or `..`, without `%`, `?`, `#`, `\`, or control characters). The namespace is printable ASCII. The AppRole mount starts with `auth/` (`auth/team-approle`, since a bare `approle` is refused). None may be empty, so leave it out for the default. Each is sent only when it changes, and a removed one clears it.
-- A `Cicada` provider's `endpoint` is the remote Cicada's address, `http://` or `https://`. Prefer https, see the [warning](../providers.md#cicada). `http://` is accepted with a plan warning. `auth_endpoint`, `kms_id`, and the certificate fields do not apply. A Cicada provider always needs a credential or a workload identity. Changing `credential_id` sends the credential along, as an endpoint change does, so with `token_path` it needs an admin key too.
-- A `cicada_secret_mapping` on a Cicada provider accepts `Map` mode (the default) and no `field`, with the remote environment's id (preferred) or path as `path`.
-- A `cicada_filesystem` sourced from one names the remote filesystem's id (preferred) or name as `repo`, and accepts no `git_ref`. It lists remote environments in `source_environments` for [rendered contents](../filesystems.md#raw-or-rendered-contents). Those hold the remote secrets, so anyone granted the filesystem reads them.
-- An `External` `cicada_encryption_key` on a Cicada provider names the remote encryption key as `key_id`. That key must hold the [kms flag](../encryption.md#cicada-as-a-kms) there, and the remote user must hold `encryption_key:wrap` on it (a `cicada_policy` naming the capability and listing the key under `encryption_keys`). The key may bring its own `key` (wrapped as it is), and accepts no `path`.
-
-</details>
-
 ### Policies
 
-`cicada_policy` grants groups [roles](../access-control/index.md#roles) and [capabilities](../access-control/index.md#capabilities) over [scopes](../access-control/index.md#scopes). `secret:read` reveals the secrets' values (secret reads, env file exports, Vault API reads, and interpolation), not just their use in files. A group reads the environment and the filesystem named like it without a `cicada_policy` ([implied access](../access-control/index.md#implied-access)). Policies are for anything named otherwise, for write access, and for managing Cicada itself.
+`cicada_policy` manages a [policy](../access-control/index.md#policies).
 
 ```hcl
 resource "cicada_policy" "app_readers" {
@@ -448,7 +310,7 @@ resource "cicada_policy" "app_team" {
   name   = "app-team"
   groups = ["app-team"]
   roles  = ["writer"]
-  # app and every environment below it, current and future
+  # app and every environment below it
   environments = [cicada_environment.app.id, "${cicada_environment.app.id}/*"]
 }
 
@@ -456,7 +318,7 @@ resource "cicada_policy" "cert_readers" {
   name         = "cert-readers"
   groups       = ["cert-readers"]
   capabilities = ["file:read"]
-  # the certs folder of tls and everything below it, current and future
+  # the certs folder of tls and everything below it
   filesystems = ["${cicada_filesystem.tls.id}/certs/*"]
 }
 
@@ -471,24 +333,26 @@ resource "cicada_filesystem_folder" "certs" {
 }
 ```
 
-- `roles` accepts built-in roles by name and [custom roles](#roles) by id, such as `cicada_role.release_manager.id`. `capabilities` accepts any capability of the catalog, on top of the roles'. [Roles and Capabilities](../access-control/roles-and-capabilities.md) lists both. The provider checks capability names at plan time. Cicada refuses an unknown role, and a built-in role given by its id.
-- `environments` / `filesystems` / `encryption_keys` / `providers` are sets of ids, and `managed_groups` a set of group names. Each accepts `["*"]` alone for every one, current and future. `groups = ["*"]` applies the policy to all clients.
-- `environments` also accepts [subtree entries](../access-control/index.md#environment-subtree-entries), an environment id followed by `/*`. The provider checks the entries at plan time. A subtree entry by path, or one in another scope, is refused.
-- `filesystems` also accepts [path entries](../access-control/index.md#filesystem-path-entries), a filesystem id followed by `/` and a path inside it. `"<id>/<path>"` covers the node at the path, and `"<id>/<path>/*"` everything below the folder at the path, current and future, but not the folder itself. The provider checks the entries at plan time. `"<id>/*"` is refused, write the id. So are a trailing slash, an empty, `.`, `..`, or `*` component, and a path entry in another scope.
-- Each capability applies to the scope of its kind. A capability in `capabilities` without a scope of its kind is refused, unless it is global. One from a role reaches nothing then.
-- `encryption_keys` scopes the [`encryption_key:`](../access-control/roles-and-capabilities.md#encryption-keys) capabilities. `encryption_key:wrap` gives users the WrapKey / UnwrapKey api of keys holding the [kms flag](../encryption.md#cicada-as-a-kms). This Cicada then acts as a KMS for other Cicadas. A device never holds `encryption_key:wrap`.
-- A grant on `app/prod` covers `app/prod` alone. Its merged reads return what it inherits from `app`, while `app` itself stays out of reach. Granting `app` grants nothing below it. See [Environment subtree entries](../access-control/index.md#environment-subtree-entries).
-- A subtree entry applies the policy's grants, writes included, below an environment. `"${cicada_environment.app.id}/*"` covers every environment below `app`, at any depth, current and future. It does not cover `app` itself. The `app_team` policy lists both.
-- A path entry grants a folder or a file alone. `"${cicada_filesystem.tls.id}/certs/*"` covers the files below `certs`, those the `certs` folder resource syncs there later included, and nothing else of `tls`. The `cert_readers` policy reads that folder alone, and its devices mount it with `remote=certs`. See [Single writer, many readers](../access-control/index.md#single-writer-many-readers).
-- The [delegation rules](../access-control/index.md#delegation) apply. The provider's user cannot write a policy granting more than it holds. It writes only the policies whose `groups` all fall within its `managed_groups`.
-- `role_names` and `effective_capabilities` are computed. The data source also exposes `filesystem_names` / `environment_names` / `encryption_key_names` / `provider_names`, resolved on every read so they follow renames. A subtree entry's name is its path followed by `/*`, as in `app/*`. A path entry's name is the filesystem's name followed by the path, as in `tls/certs/*`.
-- A new install has the [base policy](../access-control/index.md#the-base-policy) outside your state. Import it (`tofu import cicada_policy.base <id>`) to manage it, or leave it alone.
-
 ### Roles
 
-`cicada_role` manages a [custom role](../access-control/index.md#custom-roles). Policies grant it by its `id`, next to the built-in roles they grant by name. `cicada_builtin_role` takes over one [built-in role](../access-control/index.md#built-in-roles) instead, and sets its capabilities in code.
+`cicada_role` manages a [custom role](../access-control/index.md#custom-roles). Policies grant it by its `id`, next to the built-in roles they grant by name. `cicada_builtin_role` takes over a [built-in role](../access-control/index.md#built-in-roles) instead.
 
 ```hcl
+# Edit the builtin 'base' role to also list
+# providers and encryption keys by name.
+resource "cicada_builtin_role" "base" {
+  name = "base"
+  capabilities = [
+    "search:read",
+    "count:read",
+    "health:read",
+    "archive:list",
+    "provider:list",
+    "encryption_key:list",
+  ]
+}
+
+# Create a custom role
 resource "cicada_role" "release_manager" {
   name        = "release-manager"
   description = "Refreshes sources, manages checkpoints and syncs devices."
@@ -503,51 +367,30 @@ resource "cicada_role" "release_manager" {
 resource "cicada_policy" "release" {
   name           = "release"
   groups         = ["release-managers"]
-  roles          = ["writer", cicada_role.release_manager.id] # built-in by name, custom by id
+  # built-in roles referenced by name, custom roles by id
+  roles          = ["writer", cicada_role.release_manager.id]
   environments   = [cicada_environment.prod.id]
   filesystems    = [cicada_filesystem.app.id]
   managed_groups = ["prod-servers"] # the devices device:command reaches
 }
-
-# Users also list providers and encryption keys by name.
-resource "cicada_builtin_role" "base" {
-  name = "base"
-  capabilities = [
-    "search:read",
-    "count:read",
-    "health:read",
-    "archive:list",
-    "provider:list",
-    "encryption_key:list",
-  ]
-}
 ```
-
-- A `cicada_role` holds capabilities alone, never other roles. The provider checks their names at plan time. Cicada refuses a built-in role's `name` with `400`.
-- Creating a `cicada_role` requires [`role:create`](../access-control/roles-and-capabilities.md#role-capabilities), and grants nothing until a policy grants it. Updating one requires `role:update`, and `policy:update` reaching every policy granting the role. A capability change also needs what it adds to those policies, on their scopes (see [Subset](../access-control/index.md#delegation)).
-- Destroying a `cicada_role` deletes it. Cicada refuses that with `409` while a policy still grants the role. Terraform changes the `cicada_policy` resources referencing it first.
-- `cicada_builtin_role` names the built-in role in `name`. Its `description` and `capabilities` replace the role's, and an attribute left out keeps the role's current value. It requires `role:update`, under the same rule.
-- While the resource manages the role, its `auto_update` is `false`. Cicada stops resetting the role at startup, so Cicada upgrades leave it as configured.
-- Destroying a `cicada_builtin_role` resets the role to Cicada's definition, which Cicada keeps current again. To keep the override instead, drop the resource from the state (a `removed` block with `destroy = false`).
-- The `cicada_role` data source reads a custom role by `id` or name, and a built-in role by name.
 
 ### Devices and onboarding keys
 
-`cicada_onboarding_key` is the credential new Periphery devices start with. They come up in its `groups`, with what those are [granted](../access-control/index.md#implied-access). `cicada_device` registers a device whose key pair you made yourself.
+`cicada_onboarding_key` and `cicada_device` help manage your fleet.
 
 ```hcl
 resource "cicada_onboarding_key" "app" {
   name                    = "app-onboarding"
   groups                  = ["app-servers"]
-  device_key_max_age_secs = 90 * 24 * 60 * 60 # onboarded devices' keys expire after 90 days
 }
 
 output "onboarding_key" {
-  value     = cicada_onboarding_key.app.private_key # returned once; pass as CICADA_ONBOARDING_KEY
+  value     = cicada_onboarding_key.app.private_key # Use as CICADA_ONBOARDING_KEY
   sensitive = true
 }
 
-# The device's own key pair, generated on the device:
+# Manually onboarded device using a generated key pair:
 #   openssl genpkey -algorithm ed25519 -out device.key
 #   openssl pkey -in device.key -pubout   # the base64 line is the key
 resource "cicada_device" "manual" {
@@ -556,21 +399,16 @@ resource "cicada_device" "manual" {
   groups           = ["app-servers"]
   key_max_age_secs = 30 * 24 * 60 * 60
   lifecycle {
-    ignore_changes = [public_keys] # a Periphery rotating its key changes the list
+    # Periphery can rotate its own keys after creation,
+    # don't let later applies set it back to the starting key.
+    ignore_changes = [public_keys]
   }
 }
 ```
 
-- `public_keys` is the device's full key list (at least one). They are Ed25519 public keys in base64 SPKI, checked at plan time, from the device's own key pair.
-- A Periphery that [rotates its own key](../setup/connect-devices.mdx#key-rotation), on its interval or because of `key_max_age_secs`, changes the list on the server. Give such a device `lifecycle { ignore_changes = [public_keys] }`, or leave rotation off for Terraform-keyed devices.
-- `key_max_age_secs` and `device_key_max_age_secs` set [key expiry](../setup/connect-devices.mdx#key-expiry). They are validated at plan time (`0` for never, otherwise 3600 up to 100 years).
-- `delete_after_disconnect_secs` and `device_delete_after_disconnect_secs` make devices [ephemeral](../setup/connect-devices.mdx#ephemeral-devices). They are validated at plan time too (`0` keeps them, otherwise 600 up to 100 years). A device Cicada deleted is recreated on the next apply.
-- `rule_id` binds an onboarding key to a trusted issuer rule instead of a key pair, so devices [onboard with a platform token](../setup/connect-devices.mdx#onboard-with-a-platform-token). `private_key` and `public_key` stay empty. `issuer_id` is taken from the rule unless given, and one without a `rule_id`, or a `private_key` with them, is refused at plan time. There is one key per rule. Adding or removing the rule replaces the key, while a bound key moves to another rule in place.
-- `private_key` is returned only at creation (empty for a bound key) and kept (sensitive) in state. `expires` cannot be changed after creation. Leave `private_key` out to have Cicada generate the key. A key of your own is PKCS#8 of an Ed25519 key (PEM or base64 DER, eg. from `openssl genpkey -algorithm ed25519`) or exactly 32 raw bytes. [Recovery keys](../setup/connect-devices.mdx#recovery-keys) have no resource. They are single-use credentials that would otherwise sit in state, so create them on the device page.
-
 ### Users
 
-`cicada_user` manages a local user. A key holding the [`user:`](../access-control/roles-and-capabilities.md#users) capabilities manages users without admin within its [managed groups](../access-control/index.md#identity-scope). Elevating one, or managing an admin user at all, requires an admin key.
+`cicada_user` manages a local user.
 
 ```hcl
 resource "cicada_user" "deployer" {
@@ -581,17 +419,12 @@ resource "cicada_user" "deployer" {
 }
 ```
 
-- `password` is only sent at creation. Changing it (or `avatar`) replaces the user. Removing it from the configuration keeps the stored password and the user. That is an in-place update that only drops it from the state, since no request sets or clears another user's password.
-- `password_wo` keeps the password out of the state ([Write-only credentials](#write-only-credentials)). It is only sent at creation too. Changing `password_wo_version` from one version to another replaces the user. Setting a version on an existing user (moving `password` to `password_wo`, or after an import) keeps the user and its stored password, with a plan warning.
-- A user created without `password` cannot log in. No request sets another user's password, and a login through an external provider never adopts an existing user. It signs up a user of its own. Users who log in through a provider are created by their first login, not by Terraform.
-- Creating a user with `admin` set, flipping the flag, and any update or delete of an **admin** need an admin key (`403` otherwise). Users without admin are fine with the `user:` capabilities. The provider sends `admin` only when it changes, so renaming or regrouping a user without admin does not need the admin key.
-- `admin` defaults to `false`. Removing it from the configuration demotes the user, so an imported admin needs it set in its config to stay one.
-- Cicada keeps at least one enabled admin. Demoting, disabling, or destroying the last one is refused with `409`.
-- `cidr_whitelist` (also on `cicada_device` and `cicada_onboarding_key`) is validated at plan time. Each entry is a CIDR range (`10.0.0.0/8`) or a bare ip (`10.0.0.1`), with no surrounding whitespace ([Source IP whitelists](../access-control/index.md#source-ip-whitelists)).
+- `password` is only sent at creation. Changing it replaces the user, while removing it from the configuration keeps the user and its stored password as is.
+- `password_wo` and `password_wo_version` can be used instead ([Write-only credentials](#write-only-credentials)), which doesn't store the password in Terraform state. Incrementing the version will replace the user.
 
 ### Login providers and trusted issuers
 
-`cicada_login_provider` and `cicada_trusted_issuer` manage the [stored login providers](../setup/authentication.mdx#stored-on-the-database) and [trusted issuers](../setup/authentication.mdx#trusted-issuers). They always need an admin key, and so do their data sources and refreshes, since the listings carry the configuration.
+`cicada_login_provider` and `cicada_trusted_issuer` manage the [stored login providers](../setup/authentication.mdx#stored-on-the-database) and [trusted issuers](../setup/authentication.mdx#trusted-issuers). They can only be managed [by an admin](../access-control/index.md#admin-only-capabilities).
 
 ```hcl
 resource "cicada_login_provider" "sso" {
@@ -599,9 +432,10 @@ resource "cicada_login_provider" "sso" {
   kind          = "Oidc"
   provider_url  = "https://sso.example.com/realms/main"
   client_id     = "cicada"
-  client_secret = var.sso_client_secret # write-only, sealed under the app key
+  client_secret = var.sso_client_secret # write-only, encrypted under the app key
   groups_claim  = "groups"
-  # A CLI holding a user's token from this provider swaps it for a Cicada token at POST /auth/token.
+
+  # A CLI holding a user's token from this provider may swap it for a Cicada token at POST /auth/token.
   token_exchange_enabled   = true
   token_exchange_audiences = ["cicada-cli"]
   depends_on               = [cicada_encryption_key.main] # the key with app = true
@@ -623,16 +457,9 @@ resource "cicada_trusted_issuer" "github_actions" {
 }
 ```
 
-- They send the auth API's own management requests (`/auth/manage/CreateExternalLoginProvider` ... `DeleteTrustedIssuer`), which require an admin's API key or signing key for these alone (see [the API docs](./api.md#auth-and-auth-manage)).
-- Neither makes admins. A login provider's `groups_claim` and a rule's `groups` give users groups, and a `cicada_policy` naming a group grants it access ([Policies](#policies)).
-- `client_secret` is never read back. `client_secret_wo` keeps it out of the state, see [Write-only credentials](#write-only-credentials). It is stored under the [app key](../encryption.md#app-secrets), never a fallback key. While no key has `app = true`, a provider with a `client_secret` is refused with `409`. Set `app = true` on a `cicada_encryption_key` and give the provider a `depends_on` on that key. The computed `encryption_key` reports the key it rests under and cannot be set. `slug` and `redirect_uri` are what to register at the provider.
-- An update sends `client_secret` only when it (or `client_secret_wo_version`) changes, or with a new `provider_url`, which needs the secret again. A secret rotated on the provider's page is therefore not reverted by unrelated updates. Removing `client_secret` from the configuration clears the stored secret. A secret Terraform never held is kept, such as an imported provider's, or one entered on the provider's page while the configuration sets none.
-- An issuer's rules keep their identity, and their user, by `name` across updates, so renaming a rule replaces its user. Applying an issuer brings the users of its rules in line, reaching the tokens they already hold. A removed rule's user is deleted, a rule's `groups` apply at once, and disabling a rule (or the whole issuer) disables its user until the rule is enabled again. That is how to switch a workload off.
-- Each rule needs a claim identifying the workload (`sub`, `repository_id`). A rule made only of the claims every accepted token carries (`iss`, `aud`, `exp`, `iat`, `nbf`, `jti`) would accept every token of the issuer. It is refused at plan time, and Cicada answers `400`. The same goes for blank claim names, empty patterns, and patterns of only `*`. A workspace holding such a rule fails every plan until the rule gets such a claim.
-
 ### Supporter badge
 
-`cicada_supporter_key` sets the [Mogh supporter key](https://mogh.tech/supporter), which shows the supporter badge in the UI. `cicada_supporter_branding` sets how the badge of an organization's or sponsor's key looks. Cicada holds one of each per Cicada. Both go over Cicada's `/supporter` API, and both always need an admin key.
+`cicada_supporter_key` sets the [Mogh supporter key](https://mogh.tech/supporter), which shows the supporter badge in the UI. `cicada_supporter_branding` sets how the badge of an organization's or sponsor's key looks. They can only be managed [by an admin](../access-control/index.md#admin-only-capabilities).
 
 ```hcl
 resource "cicada_supporter_key" "mogh" {
@@ -649,57 +476,28 @@ resource "cicada_supporter_branding" "acme" {
 }
 ```
 
-- The key is an [app secret](../encryption.md#app-secrets). It is stored under the app key and never read back, and `key_wo` keeps it out of the state (see [Write-only credentials](#write-only-credentials)). What is read back is the supporter the stored key names (`name`, `tier`, `since`, `covers`, `key_id`, `root_key_id`). `problem` is set when the key stopped verifying under a later Cicada release, which a refresh warns about. Ask Mogh for a key signed by a current root key.
-- Branding is for the keys of organizations and sponsors. Cicada accepts one other than the default only while such a key is in use and verifies (`400` otherwise), so give the branding a `depends_on` on the key. The default (an empty resource block) is taken for any key and clears the branding, as destroying does.
-- `icon` is an `https://` / `http://` image url, a `/path` on the UI, or the image itself as a `data:image/...;base64,` url (png, jpeg, gif, webp, or svg, at most 256 KiB). `icon_width` is 8 to 240 and `icon_height` 8 to 56 pixels. `link` is a web address. `hide_name` needs an `icon`. What Cicada would trim or refuse fails at plan time, so the state matches the configuration. A branding changed on the Supporter page reads as drift.
-
 ### Write-only credentials
 
-Cicada never returns a credential once it is stored, so the provider keeps the value it sent in the state, as its change detector. Sensitive values are hidden from the CLI output only, and sit in plain text in every state file and backend snapshot. With Terraform 1.11 or later, each such attribute has a write-only twin. Terraform hands it to the provider without keeping it in the plan or the state, with a version that is kept in its place.
-
-| Attribute                                                 | Write-only twin                                               |
-| --------------------------------------------------------- | ------------------------------------------------------------- |
-| `credential` on `cicada_provider`                         | `credential_wo` + `credential_wo_version`                     |
-| `certificate` / `certificate_key` on an `OvhKms` provider | `certificate_wo` / `certificate_key_wo` + their `_wo_version` |
-| `client_secret` on `cicada_login_provider`                | `client_secret_wo` + `client_secret_wo_version`               |
-| `key` on `cicada_supporter_key`                           | `key_wo` + `key_wo_version`                                   |
-| `password` on `cicada_user`                               | `password_wo` + `password_wo_version`                         |
+Cicada never returns a credential once it is stored, so the provider keeps the value it sent in Terraform state as its change detector. Sensitive values are hidden from the CLI output only, but still are held in the state. With Terraform 1.11 or later, each such attribute has a write-only twin. Terraform hands it to the provider without keeping it in the plan or the state, and detect changes by comparing the additional `_wo_version` property.
 
 ```hcl
 resource "cicada_provider" "vault" {
   name                  = "vault"
   kind                  = "Vault"
   endpoint              = "https://vault.example.com:8200"
+  encryption_key        = cicada_encryption_key.main.id
+
+  # Use `_wo` properties to keep values out of state entirely.
   credential_wo         = var.vault_token # or an ephemeral value
   credential_wo_version = 2               # change it to send a new token
-  encryption_key        = cicada_encryption_key.main.id
 }
 ```
 
-- The value is never compared, only its version is. Change the version (eg. increment it) whenever the value changes, or the new value is not sent.
-- The plain attributes stay for Terraform before 1.11 and OpenTofu releases without write-only attributes, which refuse the twins at plan time. Moving between the forms is an ordinary update.
-- `key` on `Memory` encryption keys and `private_key` on onboarding keys have no twin. The state is the key's backup, what Initialize needs after a restart, or the onboarding key's output.
+### Importing existing resources
 
-### Import and plan-time checks
-
-All resources support `import` by id. Values Cicada would normalize or refuse are checked at plan time, so a bad configuration fails before anything is applied.
+All resources support `import` by id.
 
 ```bash
 tofu import cicada_filesystem.app fs_01m0...
 tofu import cicada_encryption_key.local <id>   # the Local first key, from its page
 ```
-
-| Check                 | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Normalized attributes | Surrounding whitespace on names (every resource's), groups, issuer rule claims, endpoints, paths and ids, an empty group, and a trailing slash on a provider endpoint, are refused. The applied value would not match the configured one                                                                                                                                                                                                                                                                                                   |
-| Name rules            | Filesystem, node, and environment names are one path component (not `.` or `..`, no `/`). Environment names also refuse `+ , & \| ; ? =`, and filesystem names `, \| ; ?`. Secret names, also each one in an env file, refuse `:` and what env files cannot hold (`=`, line breaks, a leading `#`, or `export `). Secret mapping, encryption key, provider, device, onboarding key, policy, and role names refuse control characters (line breaks, tabs, escapes). Usernames are 1 to 100 of ASCII letters, digits, `.`, `_`, `-`, and `@` |
-| Name length           | At most 255 bytes for `cicada_filesystem`, `cicada_node`, and `cicada_environment` (each name is one path component), `cicada_device`, `cicada_onboarding_key`, `cicada_policy`, `cicada_role`, and `cicada_secret_mapping`, and 1024 bytes for `cicada_secret` ([name rules](./api.md#name-rules)). Characters outside ASCII take 2 to 4 bytes each, so a name can hit the cap with fewer characters                                                                                                                                      |
-| References            | A path where an `env_...` id is expected (`parent`, `environment`, `environments`), or a name where a `cicada_policy` accepts `fs_...` ids (`filesystems`), is refused. So is a subtree entry (`"<id>/*"`) by path, or anywhere but `cicada_policy.environments`. A path entry (`"<filesystem id>/<path>"`) is refused anywhere but `cicada_policy.filesystems`, and there with `"<id>/*"`, a trailing slash, or an empty, `.`, `..`, or `*` component. An id in capitals is refused too. Cicada reads ids back in lowercase               |
-| Everything above      | Passwords, `cidr_whitelist` entries, `public_keys`, key max ages, encryption key material, issuer rule claims, `data` on a folder, a blank or malformed onboarding `private_key` (PKCS#8 or exactly 32 raw bytes), node permissions (at most `7777`), the Vault `namespace` / `kv_mount` / `auth_mount` (Cicada's path rule), and the provider's credential kinds are checked at plan time as described in their sections                                                                                                                  |
-
-- Importing a `cicada_secret` or `cicada_node` never adopts the stored `data`, since the provider only tracks a value it wrote. A config that sets `data` plans one write of that value after the import.
-- Fields the API never returns (and the versions of their write-only twins) show as additions on the first plan after an import. The providers re-send `credential` (and `certificate` / `certificate_key`) in place. `key` on encryption keys, `password` on users, and `private_key` on onboarding keys cannot change after creation, so a config setting them schedules a replacement. Leave them out of an imported resource's config to keep it. `password_wo` with its version does not replace an imported user.
-- A user's `admin` defaults to `false`. Importing an admin user whose config leaves it out plans a demotion (`admin: true → false`). Set it in the config to keep the user an admin.
-- Login providers and trusted issuers import by their auth `id` or their `record_id`. `cicada_filesystem_folder` imports by `<filesystem>` or `<filesystem>:<path>`, `cicada_environment_env_file` by environment id, `cicada_builtin_role` by the role's name or id, and `cicada_supporter_key` / `cicada_supporter_branding` with any id (Cicada holds one of each per Cicada).
-
-A worked example covering every resource and most data sources is in [`terraform/examples/main.tf`](https://github.com/moghtech/cicada/blob/main/terraform/examples/main.tf). The resources verifying a remote store or KMS at creation are commented out there.
