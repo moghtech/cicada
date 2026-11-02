@@ -138,7 +138,7 @@ jobs:
 
 ### Kubernetes login
 
-`POST /vault/v1/auth/kubernetes/login` with `{"jwt": "<service account token>", "role": "<rule>"}` is the JWT login under the path Vault's Kubernetes auth method uses. The service account token is verified against a [trusted issuer](../setup/authentication.mdx#trusted-issuers) built from the cluster's keys rather than through the cluster's TokenReview API. `role` names the issuer's rule, and the returned token behaves like the JWT login's.
+`POST /vault/v1/auth/kubernetes/login` with `{"jwt": "<service account token>", "role": "<rule>"}` is the JWT login under the path Vault's Kubernetes auth method uses. The service account token is verified against a [trusted issuer](../setup/authentication.mdx#trusted-issuers): built from the cluster's keys, or asking the cluster itself through its TokenReview API like Vault's own Kubernetes auth method does (a [TokenReview issuer](../kubernetes.md#token-review), which stores no keys and refuses a deleted pod's token at once). `role` names the issuer's rule, and the returned token behaves like the JWT login's.
 
 Use it for pods that should authenticate with their projected service account token and store no Cicada credential in the cluster. External Secrets Operator's `kubernetes` auth, Vault Agent's and the Vault CSI provider's `kubernetes` auto-auth work unchanged (see [below](#reading-cicada-from-external-secrets-operator)).
 
@@ -204,7 +204,7 @@ spec:
 
 ### With the pod's service account token
 
-With a [trusted issuer](../setup/authentication.mdx#trusted-issuers) built from the cluster's keys, the operator logs in with its service account token through Vault's Kubernetes auth method. No Cicada credential is stored in the cluster. The issuer is the cluster's token issuer, and its keys are the ones most clusters serve to authenticated callers only. The rule names the service account.
+With a [trusted issuer](../setup/authentication.mdx#trusted-issuers) for the cluster, the operator logs in with its service account token through Vault's Kubernetes auth method. No Cicada credential is stored in the cluster. The issuer is the cluster's token issuer; the static key set below is the fallback for clusters which serve their keys to authenticated callers only, and a [TokenReview issuer](../kubernetes.md#token-review) (reviewing with Cicada's own service account when it runs in the cluster, through the Periphery in the cluster, or with a reviewer credential) needs no keys at all. The rule names the service account.
 
 ```hcl title="main.tf"
 resource "cicada_trusted_issuer" "cluster" {
@@ -246,7 +246,7 @@ spec:
 <summary>Audience, revocation, and the cluster's keys</summary>
 
 - The token has to carry one of the issuer's `audiences`. That is the operator's `serviceAccountRef.audiences`, a projected volume's `audience` for Vault Agent's `token_path`, or the CSI provider's `audience` parameter. The cluster's own default audience can be listed instead, though every workload in the cluster can obtain a token for it.
-- The token is verified against the issuer's keys, not through the cluster's TokenReview API. It stays valid until it expires however its pod fares, so keep the projected token's lifetime and the rule's `token_ttl_secs` short.
+- With a key-based issuer the token is verified against the stored keys: it stays valid until it expires however its pod fares, so keep the projected token's lifetime and the rule's `token_ttl_secs` short. A [TokenReview issuer](../kubernetes.md#token-review) asks the cluster instead, which refuses a deleted pod's token at once.
 - `sub` (`system:serviceaccount:<namespace>:<name>`) pins the namespace and the service account. `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name` are the same as nested claims.
 - The issuer is stored with the cluster's current signing keys. A cluster that rotates them needs the issuer updated, as any `Static` key set does.
 

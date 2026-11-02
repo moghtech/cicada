@@ -31,29 +31,134 @@ flowchart LR
 
 ## Trust the cluster
 
-Each flow requires the cluster to be a Cicada [trusted issuer](./setup/authentication.mdx#trusted-issuers). Cluster service accounts can then be matched to rules via their `sub` claim, as shown below. These rules can be Most clusters only serve their signing keys to authenticated callers, so they are stored here as a static key set.
+Each flow requires the cluster to be a Cicada [trusted issuer](./setup/authentication.mdx#trusted-issuers). Cluster service accounts are then matched to rules via their `sub` claim. The `issuer_url` is the `issuer` of the cluster's discovery document:
 
 ```bash
 kubectl get --raw /.well-known/openid-configuration | jq -r .issuer   # Get the issuer_url
-kubectl get --raw /openid/v1/jwks > cluster-jwks.json                 # Get the static key set
 ```
-
-#### Terraform example
 
 :::warning
 Secret values end up in Terraform state, so [protect it accordingly](https://developer.hashicorp.com/terraform/language/manage-sensitive-data).
 :::
 
+The issuer verifies the cluster's tokens one of three ways: [Discovery](#discovery), [Token review](#token-review), or [Static keys](#static-keys). All methods share the same rule definitions, so they are covered once in [Issuer rules and onboarding](#issuer-rules-and-onboarding) below.
+
+### Discovery
+
+Discovery is the simplest option and works when the cluster publishes its issuer, as managed clusters often do. This method does not use any credentials and follows cluster key rotation with no maintenance.
+
 ```hcl title="main.tf"
-# Trusts tokens issued by the cluster.
-# The tokens are validated using the cluster jkws.
+# Discovery is the default when `keys_source` is left out.
+resource "cicada_trusted_issuer" "cluster" {
+  name       = "Kubernetes"
+  issuer_url = "https://oidc.eks.eu-west-1.amazonaws.com/id/EXAMPLE1234567890"
+  audiences  = ["https://cicada.example.com"] # the audience the pods request their tokens for
+  rules      = local.cluster_rules # See Issuer rules below
+}
+```
+
+### Token review
+
+Token review asks the cluster itself whether each presented token is valid (`POST /apis/authentication.k8s.io/v1/tokenreviews`) instead of checking a signature, so no keys are stored. Use it when the cluster keeps its keys private.
+
+Cicada posts the reviews one of three ways: [in cluster](#in-cluster), [direct](#direct), or through a [Periphery](#periphery) deployment in the cluster. All use a service account bound to the [reviewer role below](#the-reviewer-role).
+
+#### In cluster
+
+Cicada Core is deployed in the cluster and reviews with its own mounted service account (`review_in_cluster = true`). The kubelet keeps the mounted credential fresh.
+
+```hcl title="main.tf"
+resource "cicada_trusted_issuer" "cluster" {
+  name              = "Kubernetes"
+  issuer_url        = "https://kubernetes.default.svc.cluster.local"
+  audiences         = ["https://cicada.example.com"]
+  keys_source       = "TokenReview"
+  review_in_cluster = true
+  rules             = local.cluster_rules # See Issuer rules below
+}
+```
+
+#### Direct
+
+Cicada posts the reviews to the api server directly, presenting a service account credential as `review_token`. The credential is stored encrypted under the app key, like a login provider's `client_secret`.
+
+```hcl title="main.tf"
+resource "cicada_trusted_issuer" "cluster" {
+  name         = "Kubernetes"
+  issuer_url   = "https://kubernetes.default.svc.cluster.local"
+  audiences    = ["https://cicada.example.com"]
+  keys_source  = "TokenReview"
+  review_url   = "https://10.0.0.1:6443"
+  review_ca    = file("${path.module}/cluster-ca.pem")
+  review_token = var.reviewer_token
+  rules        = local.cluster_rules # See Issuer rules below
+}
+```
+
+#### Periphery
+
+A Periphery running in the cluster can perform the token reviews with its own service account, named by its device id in `review_device`. This can be used with edge clusters where Cicada Core doesn't have any inbound access.
+
+```hcl title="main.tf"
+resource "cicada_trusted_issuer" "cluster" {
+  name          = "Kubernetes"
+  issuer_url    = "https://kubernetes.default.svc.cluster.local"
+  audiences     = ["https://cicada.example.com"]
+  keys_source   = "TokenReview"
+  review_device = "dev_01j..."
+  rules         = local.cluster_rules # See Issuer rules below
+}
+```
+
+If using a dedicated reviewer Periphery, configure it with `run_without_mounts = true` (`CICADA_RUN_WITHOUT_MOUNTS`) so it stays running to serve the reviews without any configured [mounts](./mounts.md).
+
+#### The reviewer role
+
+Whichever service account posts the reviews needs the `system:auth-delegator` cluster role, which only allows asking the cluster whether a token is valid:
+
+```yaml title="token-reviewer.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cicada-token-reviewer
+subjects:
+  # The account that posts the reviews.
+  - kind: ServiceAccount
+    name: cicada-periphery
+    namespace: apps
+roleRef:
+  kind: ClusterRole
+  name: system:auth-delegator
+  apiGroup: rbac.authorization.k8s.io
+```
+
+### Static keys
+
+Static keys are the fallback: the key set is stored with the issuer, and has to be updated by hand when the cluster rotates its keys.
+
+```bash
+kubectl get --raw /openid/v1/jwks > cluster-jwks.json   # Get the static key set
+```
+
+```hcl title="main.tf"
 resource "cicada_trusted_issuer" "cluster" {
   name        = "Kubernetes"
   issuer_url  = "https://kubernetes.default.svc.cluster.local"
-  audiences   = ["https://cicada.example.com"] # the audience the pods request their tokens for
+  audiences   = ["https://cicada.example.com"]
   keys_source = "Static"
   keys        = file("${path.module}/cluster-jwks.json")
-  rules = [
+  rules       = local.cluster_rules # See Issuer rules below
+}
+```
+
+### Issuer rules and onboarding
+
+The rules are the same however the issuer verifies the tokens.
+
+```hcl title="main.tf"
+locals {
+  # The rules are matched to specific tokens by `sub`.
+  cluster_rules = [
     {
       # External Secrets Operator logs in as this user, through the Vault API.
       name           = "External Secrets"
@@ -90,7 +195,7 @@ resource "cicada_onboarding_key" "periphery" {
 ```
 
 :::info
-`sub` is `system:serviceaccount:<namespace>:<name>`. The namespace and the account name are also available as the nested claims `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name`, so one rule can match every service account of a namespace (see [rule matching](./setup/authentication.mdx#rule-matching)).
+`sub` is `system:serviceaccount:<namespace>:<name>`. The namespace and the account name are also available as the nested claims `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name`, so one rule can match every service account of a namespace. See [Rule matching](./setup/authentication.mdx#rule-matching).
 :::
 
 ## Cicada with a workload identity

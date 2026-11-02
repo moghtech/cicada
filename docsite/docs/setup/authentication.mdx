@@ -212,7 +212,7 @@ sequenceDiagram
   Job->>Platform: request a token, audience = Cicada's URL
   Platform-->>Job: signed platform token
   Job->>Core: POST /auth/token, subject_token = platform token
-  Core->>Platform: signing keys (discovery or JWKS)
+  Core->>Platform: verify
   Note over Core: first enabled rule whose claims all match
   Core-->>Job: short-lived Cicada token (token_ttl_secs)
   Job->>Core: API requests as the rule's user
@@ -241,9 +241,9 @@ resource "cicada_trusted_issuer" "github_actions" {
 - `audiences` should uniquely identify the Cicada instance. Usually the instance URL is the best choice.
 - `max_token_age_secs` adds an additional bound for how long after its issue time (`iat`) a platform token can still be exchanged for a Cicada token. Setting `0` (the default) adds no Cicada-side expiry. The platform-side token expiry (`exp`) is always enforced.
 
-Example: A CI job requests its token for Cicada's audience, exchanges it for a Cicada token, and uses the Cicada token to read a secret.
-
 #### CI Example
+
+A CI job requests its token for Cicada's audience, exchanges it for a Cicada token, and uses the Cicada token to read a secret.
 
 ```yaml title=".github/workflows/deploy.yml"
 permissions:
@@ -283,7 +283,7 @@ jobs:
 
 ### Issuer keys
 
-Cicada validates platform tokens against the trusted issuer's keys, which can be configured in a few different ways. This is done with `keys_source`, with the URL or the key set in `keys`:
+Cicada validates platform tokens against the trusted issuer's keys, which can be configured in a few different ways. This is done with `keys_source`, with the URL or the key set in `keys`. Prefer `Discovery` whenever the issuer serves its keys on a public endpoint.
 
 ```hcl title="main.tf"
 # Discovery: Cicada fetches the key set the issuer's discovery
@@ -316,10 +316,10 @@ resource "cicada_trusted_issuer" "gitlab" {
   }]
 }
 
-# Static: the key set (JWKS json) is stored with the issuer, for issuers
-# Cicada cannot reach or which serve their keys only with authentication,
-# like most Kubernetes clusters: `kubectl get --raw /openid/v1/jwks`.
-# Update it when the cluster rotates its keys.
+# Static: the key set (JWKS json) is stored with the issuer, as a last
+# resort for issuers Cicada cannot reach, or which serve their keys only
+# with authentication. Get it for a cluster with `kubectl get --raw /openid/v1/jwks`.
+# Update it when the cluster rotates its keys, or use TokenReview below (recommended).
 resource "cicada_trusted_issuer" "cluster" {
   name        = "Production cluster"
   issuer_url  = "https://kubernetes.default.svc.cluster.local"
@@ -334,7 +334,9 @@ resource "cicada_trusted_issuer" "cluster" {
 }
 ```
 
-- The `issuer` and a `JwksUri` cannot carry credentials (`https://user:password@host/jwks`): the API refuses such an issuer with `400`. Discovery documents and key sets are public, and nothing about an issuer is encrypted, so if this was done the credential would be stored (and potentially logged) in plain text.
+### Token review
+
+Instead of checking a signature, Cicada can check with the cluster's token review API whether each presented token is valid. See [Trust the cluster](../kubernetes.md#token-review) for configuration and examples.
 
 ### Rule matching
 

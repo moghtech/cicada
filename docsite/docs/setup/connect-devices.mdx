@@ -81,6 +81,7 @@ Set the environment in the compose file. Every variable here is also a field of 
 | `CICADA_HOOKS`, `CICADA_CONTAINER_HOST`                | Optional. Set [change hooks](../mounts.md#change-hooks) for the containers reading the above mounts. `container=` actions need the container engine's socket (Docker's or Podman's) bound into the container, or `CICADA_CONTAINER_HOST` pointing at a socket proxy. `CICADA_DOCKER_HOST` is accepted as an alias.                                                                                                                 |
 | `CICADA_KUBERNETES_API`, `CICADA_KUBERNETES_NAMESPACE` | Optional. The cluster API that [Kubernetes mounts](../kubernetes.md#3-create-the-periphery-deployment) and `rollout=` hooks connect to, and the default namespace of the Secrets, ConfigMaps, and workloads they name without a `namespace=` of their own. Inside a pod, both default to the pod's own cluster and namespace, with the token and CA mounted into it (`CICADA_KUBERNETES_TOKEN_PATH`, `CICADA_KUBERNETES_CA_PATH`). |
 | `CICADA_AUTO_SHUTDOWN`                                 | Optional. Take Periphery down after a fixed period of time, starting when every mount reports ready, see [Auto Shutdown](#auto-shutdown).                                                                                                                                                                                                                                                                                          |
+| `CICADA_RUN_WITHOUT_MOUNTS`                            | Optional. Keep running with no mounts configured instead of exiting with nothing to do. For a dedicated [token review](../kubernetes.md#token-review) Periphery.                                                                                                                                                                                                                                                               |
 | `CICADA_ONBOARDING_KEY`                                | Optional. The [onboarding key](#onboard-with-an-onboarding-key). Accepts `CICADA_ONBOARDING_KEY_FILE` using a path instead. Used only when onboarding                                                                                                                                                                                                                                                                              |
 | `CICADA_ONBOARDING_TOKEN`                              | Optional. A platform token to onboard with instead of an onboarding key, see [Onboard with a platform token](#onboard-with-a-platform-token). Can be the token itself, or read from a file using `file:<path>` (eg. a projected token the kubelet rotates). Also accepts `CICADA_ONBOARDING_KEY_FILE` (just the path _without_ the `file:` prefix). Used only when onboarding                                                      |
 | `CICADA_DEVICE_NAME`                                   | The device's name. Must be unique. Used only when onboarding                                                                                                                                                                                                                                                                                                                                                                       |
@@ -148,7 +149,7 @@ auto_shutdown = "30s"  # CICADA_AUTO_SHUTDOWN
 
 ## Onboard with a platform token
 
-A pod or a CI job may already hold a token signed by its platform. So instead of distributing a Cicada onboarding key directly, you can bind the key to a rule of a [trusted issuer](./authentication.mdx#trusted-issuers) and let the device present that token instead. Cicada verifies it with the issuer's keys, matches the rule, and the device onboards with the key's groups, source IPs, and key lifetime rules. This pairs well with the **delete devices after disconnect** option, which allows additional / replacement pods to onboard as new devices without causing a buildup of old ones.
+A pod or a CI job may already hold a token signed by its platform. So instead of distributing a Cicada onboarding key directly, you can bind the key to a rule of a [trusted issuer](./authentication.mdx#trusted-issuers) and let the device present that token instead. Cicada verifies it against the issuer, matches the rule, and the device onboards with the key's groups, source IPs, and key lifetime rules. This pairs well with the **delete devices after disconnect** option, which allows additional / replacement pods to onboard as new devices without causing a buildup of old ones.
 
 ```mermaid
 sequenceDiagram
@@ -162,18 +163,17 @@ sequenceDiagram
     P->>C: connect to websocket, signed with the device key
 ```
 
-1. Trust the cluster as an issuer, with a rule matching the service account. Most clusters' keys are not reachable from outside, so give them as a static key set. This can be retrieved using `kubectl get --raw /openid/v1/jwks`. The issuer is the `issuer` of `kubectl get --raw /.well-known/openid-configuration`.
+1. Trust the cluster as an issuer, with a rule matching the service account. The issuer is the `issuer` of `kubectl get --raw /.well-known/openid-configuration`. Managed clusters expose the JWKs at the issuer endpoint, which works with the default `Discovery` key source. A cluster which doesn't expose a discovery endpoint can verify with a [Token review issuer](../kubernetes.md#token-review) instead. Use its `review_in_cluster` mode when Cicada Core runs in the cluster. See [Trust the cluster](../kubernetes.md#trust-the-cluster) for all options.
 
 ```hcl title="main.tf"
 # Admins can also manage on the Login page.
+# `keys_source` defaults to "Discovery" when left out.
 resource "cicada_trusted_issuer" "cluster" {
-  name        = "Kubernetes"
-  issuer_url  = "https://kubernetes.default.svc.cluster.local"
-  audiences   = ["https://cicada.example.com"]           # the audience the pods request
-  keys_source = "Static"
-  keys        = file("${path.module}/cluster-jwks.json") # kubectl get --raw /openid/v1/jwks > cluster-jwks.json
+  name       = "Kubernetes"
+  issuer_url = "https://oidc.eks.eu-west-1.amazonaws.com/id/EXAMPLE1234567890"
+  audiences  = ["https://cicada.example.com"] # the audience the pods request
   rules = [{
-    name   = "Periphery pods"                            # what the onboarding key binds to
+    name   = "Periphery pods" # what the onboarding key binds to
     claims = [{ claim = "sub", pattern = "system:serviceaccount:apps:cicada-periphery" }]
   }]
 }
@@ -233,7 +233,6 @@ spec:
 - Only one onboarding key is allowed per rule. A disabled or expired key still claims the rule and trying to create another onboarding key with the same rule will be refused.
 - The device is created exactly as when using a regular onboarding key. The key's groups, source IPs, key max age, and delete after disconnect window apply. The [audit log](../audit-logs.md) records `CreateDevice` with the onboarding key as its actor.
 - After onboarding, the device authenticates with its own key. The token is presented again only for re-onboarding when Cicada no longer recognizes the device (a pod recreated without its key volume, a device deleted). Since the token is all it takes to register a device with the key's groups, keep it short lived (the projected volume's `expirationSeconds`) and make the rule match only the service account meant to onboard: `sub` should be `system:serviceaccount:<namespace>:<name>`. The namespace and the account name can be used to further narrow the claims, which are available as `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name` (see [rule matching](./authentication.mdx#rule-matching)).
-- A static key set has to be updated when the cluster rotates its signing keys. Discovery only works when the cluster's issuer URL is reachable from Cicada.
 - Applications using the [direct loader](../application-loader.md) can also leverage platform onboarding with `CICADA_ONBOARDING_TOKEN`.
 
 ## Run the binary directly
