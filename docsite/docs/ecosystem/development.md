@@ -8,24 +8,25 @@ Running Cicada from [source](https://github.com/moghtech/cicada) requires the fo
 
 - Backend (Cicada Core / Periphery)
   - [Rust](https://www.rust-lang.org/) stable via [rustup installer](https://rustup.rs/)
-  - [Postgres](https://www.postgresql.org/) 15 or newer available locally.
+  - [Postgres](https://www.postgresql.org/) 15 or newer available locally (preferably 18).
   - On Debian and Ubuntu, `apt install build-essential pkg-config libssl-dev` is required to build the rust source.
+  - [typeshare](https://github.com/1password/typeshare) for type generation
 - Web UI
   - [Node](https://nodejs.org/en) >= 18.18 + NPM
-  - [typeshare](https://github.com/1password/typeshare)
-  - [Deno](https://deno.com/) >= 2.0.2
 
 ### runnables-cli
 
-[mbecker20/runnables-cli](https://github.com/mbecker20/runnables-cli) runs the common project tasks in `runfile.toml`. Otherwise, reference the `cmd`s there directly.
+[mbecker20/runnables-cli](https://github.com/mbecker20/runnables-cli) runs the commands in `runfile.toml`. The specific commands can be referenced there directly.
 
 ## Local setup
 
 ### Initial one-time setup
 
-Create the local config directory and keys folder.
+Clone the repository and create the local config directory and keys folder.
 
 ```sh
+git clone https://github.com/moghtech/cicada
+cd cicada
 mkdir -p .dev/keys
 ```
 
@@ -42,6 +43,8 @@ database.username = "cicada"
 database.password = "cicada"
 
 local_auth = true
+init_admin_username = "cicada"
+init_admin_password = "cicada"
 
 cors_allowed_origins = ["http://localhost:3220"]
 cors_allow_credentials = true
@@ -57,20 +60,11 @@ device_name = "local"
 # onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O"
 ```
 
-Why these values:
-
-- Periphery signs its requests for its `address`, which is Cicada's `host` here. Any other address it should reach Cicada at, such as `http://127.0.0.1:9220`, goes in Cicada's `extra_hosts`. See [Signed request hosts](../setup/advanced.mdx#signed-request-hosts).
-- A `jwt_secret` under 32 bytes is refused. Cicada does not start with it.
-- `key_directory` puts the [first encryption key](../encryption.md#the-first-key)'s file, and every other Disk key file, beside the dev keys. Its default, `/config/keys`, is the container's directory. Outside a container Cicada usually cannot write there, and starts without an encryption key until you create one.
-- The UI dev server (port `3220`) is another origin than Cicada, hence the CORS options. It is the same site (`localhost`), so the login flows' session cookie reaches Cicada without `session_allow_cross_site`. See [Cross-site UI](../setup/authentication.mdx#cross-site-ui).
-
 Create `ui/.env.development` with the following contents.
 
 ```ini title="ui/.env.development"
 VITE_CICADA_HOST=http://localhost:9220
 ```
-
-Only the UI dev server (`npm run dev`) reads this file. A `npm run build` from the same checkout still calls the Cicada that serves the UI. So do the Docker images, whose build context leaves `.env*` files out.
 
 Make sure your Rust toolchain is up to date and install the CLI tools.
 
@@ -85,12 +79,12 @@ Start a Postgres instance in Docker.
 
 ```sh
 docker run -d --name cicada-postgres \
--p 5432:5432 \
--v cicada-postgres-data:/var/lib/postgresql \
--e POSTGRES_USER=cicada \
--e POSTGRES_PASSWORD=cicada \
--e POSTGRES_DB=cicada \
-postgres:18
+  -p 5432:5432 \
+  -v cicada-postgres-data:/var/lib/postgresql \
+  -e POSTGRES_USER=cicada \
+  -e POSTGRES_PASSWORD=cicada \
+  -e POSTGRES_DB=cicada \
+  postgres:18
 ```
 
 :::info
@@ -104,22 +98,21 @@ run dev-core       # CICADA_CONFIG_PATH=.dev/core.config.toml cargo run -p cicad
 ```
 
 ```sh
-run npm-install && run dev-ui  # Start the UI in dev (watch) mode
+run gen-client # Install deps, build TS client. Only needed once.
+run dev-ui     # Start the UI in dev (watch) mode
 ```
 
-Once both are running, open `http://localhost:3220` and create a user account. The first user becomes an admin.
+Once both are running, open `http://localhost:3220` and login with the [`init_admin`](../setup/index.mdx#init-admin) credentials from the config file.
 
-Periphery registers itself with an [onboarding key](../setup/connect-devices.mdx#onboard-with-an-onboarding-key). Without one it retries authentication forever. Create one on the Onboarding Keys page (it is shown once), set `onboarding_key` to it in `.dev/periphery.config.toml`, then run Periphery in another terminal.
+Periphery registers itself with an [onboarding key](../setup/connect-devices.mdx#onboard-with-an-onboarding-key). Create one on the Onboarding Keys page, copy the value, and use it with `onboarding_key` in `.dev/periphery.config.toml`. Then run Periphery in another terminal.
 
 ```sh
 run dev-periphery  # CICADA_CONFIG_PATH=.dev/periphery.config.toml cargo run -p cicada_periphery
 ```
 
-Once the device exists, it authenticates with its own key and the onboarding key is no longer needed.
+### Rebuilding the typescript client
 
-### Rebuilding the frontend client
-
-After API changes, regenerate the TypeScript types and rebuild the client.
+After any API changes, regenerate the typescript types / client.
 
 ```bash
 run gen-client
