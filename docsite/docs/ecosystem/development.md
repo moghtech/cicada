@@ -1,6 +1,6 @@
 # Development
 
-A launching point for setting up a Cicada development environment.
+This page is a launching point for setting up a Cicada development environment.
 
 ## Dependencies
 
