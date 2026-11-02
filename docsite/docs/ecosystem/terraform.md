@@ -792,7 +792,8 @@ resource "cicada_trusted_issuer" "github_actions" {
 - Narrowing a rule's `claims` only stops new exchanges. Tokens already issued to workloads it no longer matches keep working until they expire. Disable or remove the rule to cut them off.
 - A failed update still records the issuer as Cicada stored it (when it can read it back), since the auth API stores an update before its last step. That keeps the ids of the rules it added, and with them their users, for the next apply.
 - Changing a login provider's `provider_url` keeps every user's link to it, since users are matched by their subject at the new address. Only repoint it when the same identity provider moved. For another one, create a new `cicada_login_provider`.
-- URLs carrying credentials (`https://user:password@host`) in `issuer_url`, a `JwksUri` issuer's `keys`, `provider_url`, or `redirect_host` are refused with `400`. `keys` therefore only ever holds a URL or a public key set, and is not marked sensitive.
+- URLs carrying credentials (`https://user:password@host`) in `issuer_url`, a `JwksUri` issuer's `keys`, a `TokenReview` issuer's `review_url`, `provider_url`, or `redirect_host` are refused with `400`. `keys` therefore only ever holds a URL or a public key set, and is not marked sensitive.
+- A `TokenReview` issuer's `review_token` works like a login provider's `client_secret`: stored under the [app key](../encryption.md#app-secrets) (`409` while none is set), never read back, sent only when it (or `review_token_wo_version`) changes or with a new `review_url`, which needs the credential again. `review_token_wo` keeps it out of the state ([Write-only credentials](#write-only-credentials)). An issuer reviewing through `review_device` stores no credential at all.
 
 </details>
 

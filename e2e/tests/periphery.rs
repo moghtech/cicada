@@ -1171,6 +1171,42 @@ fn resilience_and_transports() {
     String::new,
   );
 
+  // ==== run_without_mounts: a dedicated reviewer stays up ====
+
+  // Without the flag, a periphery with no mounts exits on its own.
+  let mut idle = start("idle", "");
+  let status = idle.wait_exit(60 * SECS);
+  checks.check(
+    "a periphery with no mounts exits with nothing to do",
+    status.is_some_and(|status| status.success()),
+    || format!("{status:?}\n{}", tail(idle.log())),
+  );
+
+  // With it, it stays connected and serves Core's requests (the
+  // dedicated token reviewer a TokenReview issuer names), reporting
+  // ready at once since no mount is pending.
+  let mut reviewer = start("reviewer", "run_without_mounts = true\n");
+  checks.check(
+    "a run_without_mounts reviewer reports ready with no mounts",
+    reviewer.wait_ready(60 * SECS),
+    || tail(reviewer.log()),
+  );
+  let connected = wait::until(30 * SECS, SECS, || {
+    device_named(&core, "reviewer")
+      .filter(|d| d["connected"] == true)
+  });
+  checks.check(
+    "Core shows the reviewer connected",
+    connected.is_some(),
+    || tail(reviewer.log()),
+  );
+  checks.check(
+    "and it stays up with nothing mounted",
+    reviewer.wait_exit(5 * SECS).is_none(),
+    || tail(reviewer.log()),
+  );
+  reviewer.stop();
+
   let errors = periphery.error_lines(&[]);
   checks.note(format!(
     "{} error lines in the resilient device's log over the refusals: {}",

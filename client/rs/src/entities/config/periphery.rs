@@ -669,6 +669,17 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub auto_shutdown: String,
 
+  /// Keep running with no mounts configured, staying connected to
+  /// Core and serving its requests, instead of exiting with nothing
+  /// to do. For a single purpose Periphery, such as a dedicated
+  /// token reviewer in a cluster (a TokenReview issuer's
+  /// `review_device`). A configured mount that fails still exits as
+  /// usual: this only covers a configuration with no mounts at all.
+  ///
+  /// Default: false
+  #[serde(default)]
+  pub run_without_mounts: bool,
+
   /// Logging configuration
   #[serde(default)]
   pub logging: LogConfig,
@@ -761,6 +772,7 @@ impl Default for PeripheryConfig {
       default_mount_root_group: Default::default(),
       ready_marker: Default::default(),
       auto_shutdown: Default::default(),
+      run_without_mounts: Default::default(),
       default_sync_interval: default_sync_interval(),
       filesystems: Default::default(),
       environments: Default::default(),
@@ -813,6 +825,7 @@ impl PeripheryConfig {
       default_mount_root_group: self.default_mount_root_group.clone(),
       ready_marker: self.ready_marker.clone(),
       auto_shutdown: self.auto_shutdown.clone(),
+      run_without_mounts: self.run_without_mounts,
       default_sync_interval: self.default_sync_interval.clone(),
       filesystems: self.filesystems.clone(),
       environments: self.environments.clone(),

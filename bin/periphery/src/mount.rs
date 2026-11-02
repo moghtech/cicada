@@ -725,10 +725,9 @@ pub async fn mounts() -> anyhow::Result<()> {
   // a spec that failed to parse (or is refused below) means files a
   // consumer expects will never appear, so the ready marker must be
   // withheld.
-  crate::ready::init(
-    crate::config::filesystem_specs().count()
-      + crate::config::environment_specs().count(),
-  );
+  let configured_specs = crate::config::filesystem_specs().count()
+    + crate::config::environment_specs().count();
+  crate::ready::init(configured_specs);
 
   // Mounts refused below are counted with the ones that give up
   // while running. The process must report them the same way.
@@ -858,6 +857,24 @@ pub async fn mounts() -> anyhow::Result<()> {
         backoff = (backoff * 2).min(MAX_BACKOFF);
       }
     }));
+  }
+
+  // A single purpose periphery (such as the token reviewer a
+  // TokenReview issuer names with `review_device`) has nothing to
+  // mount: stay connected and serve Core's requests until shutdown,
+  // instead of exiting with nothing to do. Only with no mount specs
+  // at all — a spec that failed to parse exits as before, with the
+  // ready marker withheld. Zero specs wrote the marker already, so
+  // the container healthcheck passes.
+  if configured_specs == 0
+    && crate::config::periphery_config().run_without_mounts
+  {
+    info!(
+      "No mounts are configured | staying connected for Core requests (run_without_mounts)"
+    );
+    crate::device::SHUTDOWN.triggered().await;
+    info!("Shutdown requested, exiting");
+    return Ok(());
   }
 
   // Poll sync tasks for early exit
