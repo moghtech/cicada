@@ -88,9 +88,7 @@ describe("HookRunsTable", () => {
     expect(screen.getByText("FAILED")).toBeTruthy();
     // A retried attempt says which of how many it was.
     expect(screen.getByText("2/4")).toBeTruthy();
-    expect(
-      screen.getByText("exec: systemctl: exit status: 1"),
-    ).toBeTruthy();
+    expect(screen.getByText("exec: systemctl: exit status: 1")).toBeTruthy();
     expect(screen.getByText("stdout: reloaded")).toBeTruthy();
     expect(screen.getAllByText("1.2 s").length).toBe(2);
     expect(screen.getAllByText("app+prod").length).toBe(2);

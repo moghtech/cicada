@@ -161,11 +161,7 @@ export function HookRunsTable({
           },
           {
             header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Duration"
-                sortDescFirst
-              />
+              <SortableHeader column={column} title="Duration" sortDescFirst />
             ),
             id: Types.HookRunSortBy.Duration,
             accessorKey: "duration_ms",
@@ -232,7 +228,11 @@ export function HookRunsTable({
               row.original.output ? (
                 <Tooltip
                   label={
-                    <Text ff="monospace" fz="xs" style={{ whiteSpace: "pre-wrap" }}>
+                    <Text
+                      ff="monospace"
+                      fz="xs"
+                      style={{ whiteSpace: "pre-wrap" }}
+                    >
                       {row.original.output}
                     </Text>
                   }
@@ -314,10 +314,7 @@ export default function HookRunsSection({
       description="The change hook runs the device reported, newest first."
       {...props}
     >
-      <HookRunsTable
-        device={device.id}
-        mah="max(250px, calc(100vh - 400px))"
-      />
+      <HookRunsTable device={device.id} mah="max(250px, calc(100vh - 400px))" />
     </Section>
   );
 }
