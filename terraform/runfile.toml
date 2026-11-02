@@ -9,3 +9,9 @@ alias = "btpl"
 cmd = """
 go build -o ~/go/bin/terraform-provider-cicada .
 """
+
+[test-terraform-provider-local]
+alias = "ttpl"
+cmd = """
+go vet ./... && go test ./...
+"""

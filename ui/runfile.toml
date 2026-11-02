@@ -9,3 +9,9 @@ cmd = "npm run build"
 [format-ui]
 alias = "fu"
 cmd = "npm run format"
+
+[test-ui]
+alias = "tu"
+cmd = """
+npm run typecheck && npm run format:check && npx vitest --run
+"""

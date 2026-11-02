@@ -18,9 +18,7 @@ Running Cicada from [source](https://github.com/moghtech/cicada) requires the fo
 
 [mbecker20/runnables-cli](https://github.com/mbecker20/runnables-cli) runs the commands in `runfile.toml`. The specific commands can be referenced there directly.
 
-## Local setup
-
-### Initial one-time setup
+## Initial setup
 
 Clone the repository and create the local config directory and keys folder.
 
@@ -73,7 +71,7 @@ rustup update
 cargo install typeshare-cli runnables-cli
 ```
 
-### Starting the services
+## Starting the services
 
 Start a Postgres instance in Docker.
 
@@ -91,26 +89,22 @@ docker run -d --name cicada-postgres \
 Postgres 18+ images keep their data under `/var/lib/postgresql`, not `/var/lib/postgresql/data` like 17 and older. They refuse to start with a volume mounted at the old path. If an earlier run with the old path exited on startup, `docker rm -v cicada-postgres` and run the command again. The volume it left behind is empty and can be reused.
 :::
 
-Cicada runs migrations automatically on startup. In separate terminals, run Cicada Core and the UI.
+### Cicada Core
+
+Cicada runs migrations automatically on startup.
 
 ```sh
 run dev-core       # CICADA_CONFIG_PATH=.dev/core.config.toml cargo run -p cicada_core
 ```
 
+### Cicada UI
+
+The UI depends on the typescript client. It must be generated once before the UI will run.
+
 ```sh
 run gen-client # Install deps, build TS client. Only needed once.
 run dev-ui     # Start the UI in dev (watch) mode
 ```
-
-Once both are running, open `http://localhost:3220` and login with the [`init_admin`](../setup/index.mdx#init-admin) credentials from the config file.
-
-Periphery registers itself with an [onboarding key](../setup/connect-devices.mdx#onboard-with-an-onboarding-key). Create one on the Onboarding Keys page, copy the value, and use it with `onboarding_key` in `.dev/periphery.config.toml`. Then run Periphery in another terminal.
-
-```sh
-run dev-periphery  # CICADA_CONFIG_PATH=.dev/periphery.config.toml cargo run -p cicada_periphery
-```
-
-### Rebuilding the typescript client
 
 After any API changes, regenerate the typescript types / client.
 
@@ -118,29 +112,90 @@ After any API changes, regenerate the typescript types / client.
 run gen-client
 ```
 
-### Running tests
+### Access the UI
+
+Once both are running, open `http://localhost:3220` and login with the `init_admin` credentials from the dev config file (Username: `cicada`, Password: `cicada`).
+
+### Periphery
+
+Periphery registers itself with an [onboarding key](../setup/connect-devices.mdx#onboard-with-an-onboarding-key). Create one on the Onboarding Keys page, copy the value, and use it with `onboarding_key` in `.dev/periphery.config.toml`. Then run Periphery in another terminal.
+
+```sh
+run dev-periphery  # CICADA_CONFIG_PATH=.dev/periphery.config.toml cargo run -p cicada_periphery
+```
+
+### Docsite
+
+Just one command to install any dependencies and start the [Docusaurus](https://docusaurus.io/) documentation site in development mode.
+
+```sh
+run dev-docsite
+```
+
+## Running tests
 
 There is a suite per part of the project.
 
-| Part                                                                                                                                 | Command                                                                                                                                     | Needs                                                                                                                                       |
-| ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Cicada Core: unit tests plus the database suite                                                                                      | `DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core`                                                     | A live Postgres                                                                                                                             |
-| Cicada Core: some database suites only, comma separated                                                                              | `CICADA_DB_SUITE=logs_suite DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core full_db_suite`            | A live Postgres                                                                                                                             |
-| Periphery: unit tests                                                                                                                | `cargo test -p cicada_periphery`                                                                                                            | No services. A mount test is `#[ignore]`d, since it needs root                                                                              |
-| Client: both clients, the websocket and the device runtime                                                                           | `cargo test -p cicada_client --all-features`                                                                                                | Nothing. They run against in-process fakes of Cicada                                                                                        |
-| Client: each client alone                                                                                                            | `cargo test -p cicada_client` (async) and `cargo test -p cicada_client --no-default-features --features sync` (blocking)                    | Nothing                                                                                                                                     |
-| Application loader: unit tests and doctests                                                                                          | `cargo test -p cicada_loader --all-targets && cargo test -p cicada_loader --doc`                                                            | Nothing                                                                                                                                     |
-| Web UI: types, formatting, and the vitest suite                                                                                      | `cd ui && npm run typecheck && npm run format:check && npx vitest --run`                                                                    | `npm install` in `ui/`                                                                                                                      |
-| Terraform provider                                                                                                                   | `cd terraform && go vet ./... && go test ./...`                                                                                             | Go                                                                                                                                          |
-| End to end: Cicada Core, Periphery, the Vault API, the Terraform provider, and the Kubernetes integrations against live dependencies | `CICADA_E2E=1 cargo test -p cicada_e2e -- --ignored --test-threads=1` (`run e2e`; one module with `--test kubernetes`, see `e2e/README.md`) | A live Postgres and docker. kubectl and helm for the Kubernetes module, Go for the Terraform module, and internet for the images and charts |
+### Cicada Core
 
-Cicada Core's database tests are one big `#[sqlx::test]` called `full_db_suite`. It runs its ~115 suites in sequence against a scratch database, so **suite order is a contract**. New coverage appends to the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres. They compete for the connection pool and flake with `PoolTimedOut`.
+This includes unit tests plus the database test suite. The database suite needs a live Postgres.
 
-- A failing suite does not stop the run. The suites after it still run, and the test fails at the end listing every failed suite with its panic message.
-- `CICADA_DB_SUITE` runs only the named suites, plus the two whose results other suites take (`encryption_keys_suite`, `nodes_suite`). A suite relying on rows an earlier one leaves needs that one named too, eg. `CICADA_DB_SUITE=users_suite,groups_suite`.
+```sh
+DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core
+```
 
-The docs build is worth running before touching [docsite/](#docsite-development). `cd docsite && npm run build` fails on broken links, which nothing else catches.
+The database tests are one big `#[sqlx::test]` called `full_db_suite`. It runs its ~115 suites in sequence against a scratch database, so **ordering should be preserved**, with new suites always added onto the end of their section. Never run **two `full_db_suite`s at once** against the same Postgres. They compete for the connection pool and often fail erroneously with `PoolTimedOut`.
 
-## Docsite Development
+`CICADA_DB_SUITE` can be used to trim down which database suites are run in the test.
 
-From `docsite/` (it has its own `runfile.toml`), `run dev-docsite` starts the [Docusaurus](https://docusaurus.io/) site in development mode, reloading on changes.
+```sh
+CICADA_DB_SUITE=logs_suite DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core full_db_suite
+```
+
+### Periphery
+
+Only unit tests.
+
+```sh
+cargo test -p cicada_periphery
+```
+
+### Rust Client
+
+Covers both sync and async rust clients, plus the websocket connection and the device runtime. They don't require any external services and run against in-process fakes of Cicada Core. Real end to end tests are covered in [End to end](#end-to-end)
+
+```sh
+cargo test -p cicada_client --all-features
+```
+
+### Application loader
+
+Unit tests and doctests.
+
+```sh
+cargo test -p cicada_loader --all-targets && cargo test -p cicada_loader --doc
+```
+
+### Web UI
+
+Types, formatting, and the vitest suite. UI dependencies must be installed prior to running.
+
+```sh
+run test-ui
+```
+
+### Terraform provider
+
+The Terraform suite. Requires Go to be installed.
+
+```sh
+run test-terraform-provider-local
+```
+
+### End to end
+
+Tests Cicada Core, Periphery, the Vault API, the Terraform provider, and the Kubernetes integrations all against live dependencies. The run needs a live Postgres, docker, and an internet connection for the images and charts. The Kubernetes module also requires kubectl and helm, and the Terraform module requires Go. See [`e2e/README.md`](https://github.com/moghtech/cicada/blob/main/e2e/README.md) for more information.
+
+```sh
+run test-e2e
+```
