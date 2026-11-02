@@ -150,31 +150,6 @@ pub async fn get_trusted_issuer_record(
     .status_code(StatusCode::NOT_FOUND)
 }
 
-/// The stored trusted issuers in creation order. A row that no
-/// longer maps (a shape the auth server no longer understands) is
-/// logged and left out rather than failing the listing: one bad
-/// row must not stop every other issuer's workloads.
-pub async fn list_trusted_issuers()
--> mogh_error::Result<Vec<TrustedIssuer>> {
-  Ok(
-    sqlx::query(
-      "SELECT * FROM trusted_issuers ORDER BY created_at, id",
-    )
-    .fetch_all(pool())
-    .await
-    .context("Failed to query for TrustedIssuers")?
-    .iter()
-    .filter_map(|row| {
-      trusted_issuer(row)
-        .inspect_err(|e| {
-          warn!("Skipping trusted issuer | {:#}", e.error)
-        })
-        .ok()
-    })
-    .collect(),
-  )
-}
-
 /// The stored issuers as Cicada's records of them, in creation
 /// order: the row id the audit log names an issuer by, next to the
 /// auth id. Rows that no longer map are left out, as in
