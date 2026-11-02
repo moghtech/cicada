@@ -110,8 +110,15 @@ func TestTrustedIssuerValidateConfig(t *testing.T) {
 		{"TokenReview with both targets", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_url": tfString("https://10.0.0.1:6443"), "review_token": tfString("reviewer"), "review_device": tfString("dev_123")}), false},
 		{"TokenReview with keys", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_device": tfString("dev_123"), "keys": tfString("x")}), false},
 		{"a device with a token", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_device": tfString("dev_123"), "review_token": tfString("reviewer")}), false},
+		{"TokenReview in Cicada's own cluster", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_in_cluster": tfBool(true)}), true},
+		{"review_in_cluster false picks no target", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_in_cluster": tfBool(false)}), false},
+		{"in_cluster with a url", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_in_cluster": tfBool(true), "review_url": tfString("https://10.0.0.1:6443"), "review_token": tfString("reviewer")}), false},
+		{"in_cluster with a device", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_in_cluster": tfBool(true), "review_device": tfString("dev_123")}), false},
+		{"in_cluster with a token", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_in_cluster": tfBool(true), "review_token": tfString("reviewer")}), false},
+		{"in_cluster with a ca", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_in_cluster": tfBool(true), "review_ca": tfString("pem")}), false},
 		{"review attributes off TokenReview", merge(base, map[string]tftypes.Value{"review_url": tfString("https://10.0.0.1:6443")}), false},
 		{"review token off TokenReview", merge(base, map[string]tftypes.Value{"review_token": tfString("reviewer")}), false},
+		{"review_in_cluster off TokenReview", merge(base, map[string]tftypes.Value{"review_in_cluster": tfBool(true)}), false},
 	})
 }
 

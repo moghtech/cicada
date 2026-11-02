@@ -1065,6 +1065,10 @@ pub(super) async fn workload_credentials_suite() {
 /// the cluster, carrying the credential and the issuer's audiences,
 /// and maps its answers (authenticated / rejected / unreachable);
 /// the credential follows the app key and its envelope rotates.
+/// An `in_cluster` issuer stores nothing and reviews with Core's
+/// own mounted account, read fresh for every review; an
+/// undecryptable credential refuses only updates which keep one in
+/// use, while a switch to a credential-less source clears it.
 pub(super) async fn token_review_suite() {
   use std::sync::{Arc, Mutex};
 
@@ -1149,6 +1153,7 @@ pub(super) async fn token_review_suite() {
         ca: String::new(),
         token: String::from(token),
         device: String::new(),
+        in_cluster: false,
       }),
       audiences: vec![String::from(AUDIENCE)],
       max_token_age_secs: 0,
@@ -1165,6 +1170,16 @@ pub(super) async fn token_review_suite() {
         token_ttl_secs: 900,
       }],
     }
+  }
+
+  fn in_cluster_issuer(id: &str) -> TrustedIssuer {
+    let mut issuer = review_issuer(id, "", "");
+    issuer.keys =
+      TrustedIssuerKeys::TokenReview(TokenReviewConfig {
+        in_cluster: true,
+        ..Default::default()
+      });
+    issuer
   }
 
   /// A service account JWT the mock cluster vouches for: the
@@ -1462,6 +1477,98 @@ pub(super) async fn token_review_suite() {
     .unwrap();
   assert_eq!(issuer.keys.review_token(), Some("rev-secret-3"));
 
+  // ==== an undecryptable credential ====
+
+  // Corrupt the envelope: the issuer lists disabled, and an update
+  // keeping a stored credential in use is refused (409) until it is
+  // entered again.
+  sqlx::query(
+    "UPDATE trusted_issuers SET credential_data = 'corrupt' \
+    WHERE issuer_id = 'tiRev00000000001'",
+  )
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  ti::invalidate_cache();
+  let listed = ti::list_issuers().await.unwrap();
+  let issuer = listed
+    .iter()
+    .find(|issuer| issuer.id == "tiRev00000000001")
+    .unwrap();
+  assert!(!issuer.enabled, "undecryptable lists disabled");
+  let kept = ti::update_issuer(review_issuer(
+    "tiRev00000000001",
+    &address,
+    "",
+  ))
+  .await
+  .unwrap_err();
+  assert_eq!(kept.status, StatusCode::CONFLICT);
+
+  // An update moving to a source without a stored credential
+  // abandons it instead: switching to in_cluster clears the
+  // envelope.
+  ti::update_issuer(in_cluster_issuer("tiRev00000000001"))
+    .await
+    .unwrap();
+  let (config, envelope, key) = stored_row("tiRev00000000001").await;
+  assert_eq!(config["keys"]["params"]["in_cluster"], true);
+  assert!(envelope.is_none());
+  assert!(key.is_none());
+
+  // ==== in_cluster reviews with Core's own mounted account ====
+
+  let dir = std::env::temp_dir().join(format!(
+    "cicada-in-cluster-{}",
+    uuid::Uuid::new_v4()
+  ));
+  std::fs::create_dir_all(&dir).unwrap();
+  std::fs::write(dir.join("token"), "mounted-reviewer").unwrap();
+  *crate::auth::TEST_IN_CLUSTER_ENV.lock().unwrap() =
+    Some(mogh_auth_server::provider::workload::InClusterEnv {
+      url: address.clone(),
+      token_path: dir.join("token"),
+      ca_path: dir.join("ca.crt"),
+    });
+  ti::invalidate_cache();
+  let verified = verify_workload_token(
+    &crate::auth::CicadaAuthImpl,
+    ip,
+    &pod_jwt(),
+    |_, _| true,
+  )
+  .await
+  .unwrap();
+  assert_eq!(verified.rule.name, "Pods");
+  {
+    let seen = requests.lock().unwrap();
+    let (bearer, body) = seen.last().unwrap();
+    assert_eq!(bearer, "mounted-reviewer");
+    assert_eq!(
+      body["spec"]["audiences"],
+      serde_json::json!([AUDIENCE])
+    );
+  }
+
+  // The mount is read for every review, the way the kubelet rotates
+  // it: a new token is presented at once.
+  std::fs::write(dir.join("token"), "rotated-reviewer").unwrap();
+  verify_workload_token(
+    &crate::auth::CicadaAuthImpl,
+    ip,
+    &pod_jwt(),
+    |_, _| true,
+  )
+  .await
+  .unwrap();
+  {
+    let seen = requests.lock().unwrap();
+    let (bearer, _) = seen.last().unwrap();
+    assert_eq!(bearer, "rotated-reviewer");
+  }
+  *crate::auth::TEST_IN_CLUSTER_ENV.lock().unwrap() = None;
+  std::fs::remove_dir_all(&dir).ok();
+
   // ==== cleanup ====
 
   ti::delete_issuer(String::from("tiRev00000000001"))
@@ -1478,4 +1585,20 @@ pub(super) async fn token_review_suite() {
   ))
   .await
   .unwrap();
+
+  // An in_cluster issuer stores no credential, so unlike the direct
+  // one refused above it needs no app key.
+  ti::create_issuer(in_cluster_issuer("tiRev00000000002"))
+    .await
+    .unwrap();
+  let records = tiq::list_trusted_issuer_records().await.unwrap();
+  let record = records
+    .iter()
+    .find(|record| record.issuer_id == "tiRev00000000002")
+    .unwrap();
+  assert!(!record.secret_set);
+  assert!(record.encryption_key.is_none());
+  ti::delete_issuer(String::from("tiRev00000000002"))
+    .await
+    .unwrap();
 }

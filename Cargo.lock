@@ -708,7 +708,7 @@ dependencies = [
  "futures-util",
  "http",
  "hyper-util",
- "mogh_auth_client 9.1.0",
+ "mogh_auth_client 9.2.0",
  "mogh_auth_server",
  "mogh_error",
  "mogh_logger",
@@ -750,7 +750,7 @@ dependencies = [
  "ipnet",
  "jsonwebtoken",
  "libc",
- "mogh_auth_client 9.1.0",
+ "mogh_auth_client 9.2.0",
  "mogh_auth_server",
  "mogh_cache",
  "mogh_config",
@@ -3791,7 +3791,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "9.1.0"
+version = "9.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eed9c29fcad9ec32a3a5c3361ccf81b0df13c63dd04bb6857b516bc054c2c05"
 dependencies = [
  "anyhow",
  "mogh_error",
@@ -3811,7 +3813,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "9.1.0"
+version = "9.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f13d6148054dd4c42fc570dede788ae34f015d171ba6a822fd4bdd534026320b"
 dependencies = [
  "anyhow",
  "axum",
@@ -3819,7 +3823,7 @@ dependencies = [
  "data-encoding",
  "http-body-util",
  "jsonwebtoken",
- "mogh_auth_client 9.1.0",
+ "mogh_auth_client 9.2.0",
  "mogh_error",
  "mogh_logger",
  "mogh_pki",

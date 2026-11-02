@@ -70,6 +70,7 @@ type trustedIssuerModel struct {
 	ReviewTokenWo        types.String `tfsdk:"review_token_wo"`
 	ReviewTokenWoVersion types.Int64  `tfsdk:"review_token_wo_version"`
 	ReviewDevice         types.String `tfsdk:"review_device"`
+	ReviewInCluster      types.Bool   `tfsdk:"review_in_cluster"`
 	Audiences       types.Set           `tfsdk:"audiences"`
 	MaxTokenAgeSecs types.Int64         `tfsdk:"max_token_age_secs"`
 	Rules           []workloadRuleModel `tfsdk:"rules"`
@@ -128,10 +129,12 @@ func (m *trustedIssuerModel) fromApi(ctx context.Context, r *client.TrustedIssue
 		m.ReviewUrl = nullIfEmpty(review.Url)
 		m.ReviewCa = nullIfEmpty(review.Ca)
 		m.ReviewDevice = nullIfEmpty(review.Device)
+		m.ReviewInCluster = types.BoolValue(review.InCluster)
 	} else {
 		m.ReviewUrl = types.StringNull()
 		m.ReviewCa = types.StringNull()
 		m.ReviewDevice = types.StringNull()
+		m.ReviewInCluster = types.BoolValue(false)
 		if issuer.Keys.Source == "Discovery" {
 			m.Keys = types.StringNull()
 		} else {
@@ -245,7 +248,7 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 			"review_url": schema.StringAttribute{
 				MarkdownDescription: "The cluster api server url a `TokenReview` issuer's reviews go to, eg. " +
 					"`https://10.0.0.1:6443`, with `review_token` presented. Leave unset to review through " +
-					"`review_device` instead (exactly one of the two).",
+					"`review_device` or `review_in_cluster` instead (exactly one of the three).",
 				Optional: true,
 			},
 			"review_ca": schema.StringAttribute{
@@ -273,6 +276,15 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 					"cluster credential and needs no reach to the api server. The periphery's service account " +
 					"needs the `system:auth-delegator` cluster role.",
 				Optional: true,
+			},
+			"review_in_cluster": schema.BoolAttribute{
+				MarkdownDescription: "Review with the cluster Cicada itself runs in: its own mounted service " +
+					"account posts the reviews (it needs the `system:auth-delegator` cluster role), and no " +
+					"credential or CA is stored. For a `TokenReview` issuer deployed alongside Cicada, instead " +
+					"of `review_url` or `review_device`.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
 			},
 			"audiences": schema.SetAttribute{
 				MarkdownDescription: "The audiences (`aud`) the tokens must carry, at least one: use one " +
@@ -398,20 +410,32 @@ func validateTrustedIssuer(m *trustedIssuerModel, diags *diag.Diagnostics) {
 		}
 		url := !m.ReviewUrl.IsUnknown() && !m.ReviewUrl.IsNull() && m.ReviewUrl.ValueString() != ""
 		device := !m.ReviewDevice.IsUnknown() && !m.ReviewDevice.IsNull() && m.ReviewDevice.ValueString() != ""
-		if url == device {
+		inCluster := !m.ReviewInCluster.IsUnknown() && !m.ReviewInCluster.IsNull() && m.ReviewInCluster.ValueBool()
+		targets := 0
+		for _, set := range []bool{url, device, inCluster} {
+			if set {
+				targets++
+			}
+		}
+		if targets != 1 {
 			diags.AddAttributeError(path.Root("review_url"), "One review target",
 				"A `TokenReview` source takes exactly one of `review_url` (Cicada posts the reviews "+
-					"itself) and `review_device` (the periphery in the cluster posts them).")
+					"itself), `review_device` (the periphery in the cluster posts them) and "+
+					"`review_in_cluster` (Cicada's own cluster, with its own service account).")
 		}
-		if device {
+		if device || inCluster {
+			with := "`review_device`"
+			if inCluster {
+				with = "`review_in_cluster`"
+			}
 			if m.reviewTokenInput().set() {
-				diags.AddAttributeError(path.Root("review_token"), "No credential with a device",
-					"A `review_device` reviews with its own service account: `review_token` has no "+
+				diags.AddAttributeError(path.Root("review_token"), "No credential to store",
+					"A "+with+" review presents its own service account: `review_token` has no "+
 						"place beside it.")
 			}
 			if !m.ReviewCa.IsUnknown() && !m.ReviewCa.IsNull() {
-				diags.AddAttributeError(path.Root("review_ca"), "No CA with a device",
-					"A `review_device` reviews with its own cluster CA: `review_ca` has no place "+
+				diags.AddAttributeError(path.Root("review_ca"), "No CA to store",
+					"A "+with+" review uses its own cluster CA: `review_ca` has no place "+
 						"beside it.")
 			}
 		}
@@ -431,6 +455,12 @@ func validateTrustedIssuer(m *trustedIssuerModel, diags *diag.Diagnostics) {
 				diags.AddAttributeError(path.Root(name), "Not a TokenReview issuer",
 					"`"+name+"` only applies to the `TokenReview` source.")
 			}
+		}
+		// The attribute defaults to false, which every plan carries:
+		// only true is a configuration mistake here.
+		if !m.ReviewInCluster.IsUnknown() && m.ReviewInCluster.ValueBool() {
+			diags.AddAttributeError(path.Root("review_in_cluster"), "Not a TokenReview issuer",
+				"`review_in_cluster` only applies to the `TokenReview` source.")
 		}
 		if m.reviewTokenInput().set() {
 			diags.AddAttributeError(path.Root("review_token"), "Not a TokenReview issuer",
@@ -520,6 +550,7 @@ func (r *trustedIssuerResource) ValidateConfig(ctx context.Context, req resource
 	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("review_token_wo"), &config.ReviewTokenWo)...)
 	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("review_token_wo_version"), &config.ReviewTokenWoVersion)...)
 	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("review_device"), &config.ReviewDevice)...)
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("review_in_cluster"), &config.ReviewInCluster)...)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -557,10 +588,11 @@ func issuerBody(ctx context.Context, m *trustedIssuerModel, id string, prior []w
 	var issuerKeys client.TrustedIssuerKeys
 	if m.KeysSource.ValueString() == "TokenReview" {
 		issuerKeys = client.NewTokenReviewKeys(client.TokenReviewConfig{
-			Url:    m.ReviewUrl.ValueString(),
-			Ca:     m.ReviewCa.ValueString(),
-			Token:  reviewToken,
-			Device: m.ReviewDevice.ValueString(),
+			Url:       m.ReviewUrl.ValueString(),
+			Ca:        m.ReviewCa.ValueString(),
+			Token:     reviewToken,
+			Device:    m.ReviewDevice.ValueString(),
+			InCluster: m.ReviewInCluster.ValueBool(),
 		})
 	} else {
 		keys := ""

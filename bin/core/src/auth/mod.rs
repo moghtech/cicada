@@ -684,6 +684,13 @@ pub(crate) mod test_hosts {
 
 pub struct CicadaAuthImpl;
 
+/// The cluster `in_cluster` token reviews resolve in tests, instead
+/// of the real pod environment.
+#[cfg(test)]
+pub(crate) static TEST_IN_CLUSTER_ENV: std::sync::Mutex<
+  Option<mogh_auth_server::provider::workload::InClusterEnv>,
+> = std::sync::Mutex::new(None);
+
 impl AuthImpl for CicadaAuthImpl {
   fn new() -> Self {
     Self
@@ -1353,11 +1360,23 @@ impl AuthImpl for CicadaAuthImpl {
     Box::pin(trusted_issuer::list_issuers())
   }
 
+  /// The Kubernetes cluster this Core runs in, for `in_cluster`
+  /// token reviews. Tests point it at a mock cluster.
+  fn in_cluster_env(
+    &self,
+  ) -> Option<mogh_auth_server::provider::workload::InClusterEnv> {
+    #[cfg(test)]
+    if let Some(env) = TEST_IN_CLUSTER_ENV.lock().unwrap().clone() {
+      return Some(env);
+    }
+    mogh_auth_server::provider::workload::InClusterEnv::detect()
+  }
+
   /// A TokenReview issuer naming a `device` reviews through that
   /// periphery's own service account
   /// ([review_through_device](trusted_issuer::review_through_device));
-  /// one naming a `url` reviews directly, like the auth server's
-  /// default.
+  /// one naming a `url` or `in_cluster` reviews directly, like the
+  /// auth server's default.
   fn review_workload_token(
     &self,
     issuer: TrustedIssuer,
@@ -1367,25 +1386,20 @@ impl AuthImpl for CicadaAuthImpl {
       mogh_auth_server::provider::workload::ReviewedToken,
     >,
   > {
-    Box::pin(async move {
-      use mogh_auth_client::config::TrustedIssuerKeys;
-      let TrustedIssuerKeys::TokenReview(config) = &issuer.keys
-      else {
-        return Err(
-          mogh_error::anyhow::anyhow!(
-            "Trusted issuer '{}' does not verify through token reviews",
-            issuer.name
-          )
-          .into(),
-        );
-      };
-      if config.device.is_empty() {
-        return mogh_auth_server::provider::workload::direct_token_review(
-          &issuer, config, &token,
-        )
-        .await;
+    use mogh_auth_client::config::TrustedIssuerKeys;
+    let device = match &issuer.keys {
+      TrustedIssuerKeys::TokenReview(config)
+        if !config.device.is_empty() =>
+      {
+        config.device.clone()
       }
-      let device = config.device.clone();
+      _ => {
+        return mogh_auth_server::provider::workload::default_review_workload_token(
+          self, issuer, token,
+        );
+      }
+    };
+    Box::pin(async move {
       trusted_issuer::review_through_device(&issuer, &device, &token)
         .await
     })

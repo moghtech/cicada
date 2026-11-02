@@ -529,18 +529,36 @@ pub async fn update_issuer(
     Ok(_) if secret.is_empty() => UpdateSecret::Clear,
     Ok(_) => seal_secret(secret.as_bytes(), &stored.id.0).await?,
     Err(e) if secret.is_empty() => {
-      warn!("Refusing trusted issuer update | {:#}", e.error);
-      return Err(
-        anyhow!(
-          "The reviewer credential of '{}' cannot be decrypted \
-          right now (its encryption key is unavailable), so the \
-          issuer shows as disabled. Enter the credential again to \
-          store it under the app key, or make its encryption key \
-          available",
-          issuer.name
-        )
-        .status_code(StatusCode::CONFLICT),
+      // Only a config which keeps reviewing with a stored
+      // credential (a TokenReview `url`) is refused: an update
+      // moving to a source without one abandons the undecryptable
+      // credential deliberately, and clears it.
+      let keeps_credential = matches!(
+        &issuer.keys,
+        TrustedIssuerKeys::TokenReview(config)
+          if !config.url.is_empty()
       );
+      if !keeps_credential {
+        warn!(
+          "Clearing the undecryptable reviewer credential of '{}': \
+           the update moves it to a source without one | {:#}",
+          issuer.name, e.error
+        );
+        UpdateSecret::Clear
+      } else {
+        warn!("Refusing trusted issuer update | {:#}", e.error);
+        return Err(
+          anyhow!(
+            "The reviewer credential of '{}' cannot be decrypted \
+            right now (its encryption key is unavailable), so the \
+            issuer shows as disabled. Enter the credential again to \
+            store it under the app key, or make its encryption key \
+            available",
+            issuer.name
+          )
+          .status_code(StatusCode::CONFLICT),
+        );
+      }
     }
     Err(_) => seal_secret(secret.as_bytes(), &stored.id.0).await?,
   };

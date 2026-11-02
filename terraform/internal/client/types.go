@@ -566,10 +566,11 @@ func (k TrustedIssuerKeys) Value() string {
 // TokenReview API. The reviewer token is write-only: reads carry it
 // redacted (the auth api) or blanked (the records).
 type TokenReviewConfig struct {
-	Url    string `json:"url"`
-	Ca     string `json:"ca"`
-	Token  string `json:"token"`
-	Device string `json:"device"`
+	Url       string `json:"url"`
+	Ca        string `json:"ca"`
+	Token     string `json:"token"`
+	Device    string `json:"device"`
+	InCluster bool   `json:"in_cluster"`
 }
 
 // NewTokenReviewKeys builds the `TokenReview` keys source.
