@@ -104,7 +104,7 @@ run dev-core       # CICADA_CONFIG_PATH=.dev/core.config.toml cargo run -p cicad
 ```
 
 ```sh
-cd ui && npm install && npm run dev  # Start the UI in dev (watch) mode
+run npm-install && run dev-ui  # Start the UI in dev (watch) mode
 ```
 
 Once both are running, open `http://localhost:3220` and create a user account. The first user becomes an admin.
@@ -147,33 +147,6 @@ Cicada Core's database tests are one big `#[sqlx::test]` called `full_db_suite`.
 - `CICADA_DB_SUITE` runs only the named suites, plus the two whose results other suites take (`encryption_keys_suite`, `nodes_suite`). A suite relying on rows an earlier one leaves needs that one named too, eg. `CICADA_DB_SUITE=users_suite,groups_suite`.
 
 The docs build is worth running before touching [docsite/](#docsite-development). `cd docsite && npm run build` fails on broken links, which nothing else catches.
-
-## Releasing
-
-Cicada Core reads its own configuration through [`mogh_config`](https://crates.io/crates/mogh_config) with its `cicada` feature (the `cicada://` config paths). That feature depends on the **published** `cicada_loader`, which depends on the published `cicada_client`. The workspace's `[patch.crates-io]` points both at their local copies (`lib/loader`, `client/rs`). Cargo applies a patch only while the local version still satisfies `mogh_config`'s requirement. A new version of the client and the loader is released in this order:
-
-| Step | Release                                                                                    | Because                                                         |
-| ---- | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
-| 1    | `cicada_client` (`client/rs`)                                                              | `cicada_loader` depends on it                                   |
-| 2    | `cicada_loader` (`lib/loader`)                                                             | `mogh_config`'s `cicada` feature depends on it                  |
-| 3    | `mogh_config`, requiring the new `cicada_loader`                                           | A loader minor (`0.x`) version is a `mogh_config` major release |
-| 4    | The workspace: the `cicada_client` and `mogh_config` requirements in the root `Cargo.toml` | `mogh_config`'s loader is the local one again                   |
-
-- After step 4, `cargo tree -i cicada_loader` shows the one local copy (`lib/loader`) under `mogh_config`. `Cargo.lock` lists `cicada_client` and `cicada_loader` once each, with no `source =` line.
-- `client/rs`, `lib/loader`, and the TypeScript client (`client/ts`, released to npm) carry one version. `cargo test -p cicada_client --test versions` fails while they differ.
-- The client's features are additive, and each user enables its own. The loader, and with it `mogh_config`'s `cicada` feature, enables only `device`, which brings the blocking client and not the async one. Before releasing the client, test the feature sets its users build: `cargo test -p cicada_client` (the async client), with `--no-default-features --features sync`, with `--features device`, and with `--all-features`.
-
-<details>
-<summary>The workspace before step 4, and Periphery's unified feature</summary>
-
-- Until step 4, a workspace whose `client/rs` and `lib/loader` already carry the new version builds `mogh_config` with the previous **published** loader and client, next to the local client. The `cicada://` config source inside Cicada then runs the old client code. The only sign is cargo's warning that the patch "was not used in the crate graph".
-- Periphery's manifest leaves the feature out, since its configuration never comes from Cicada. A workspace build still unifies Cicada Core's feature into the one `mogh_config` both binaries link, so Periphery refuses a `cicada:` source itself. The release images build each binary on its own, so Periphery's carries no loader.
-
-</details>
-
-### The UI's release date
-
-The supporter badge compares a supporter key's coverage with the date of the release the UI belongs to, never with the clock. That date is the `releaseDate` of `ui/package.json`, a `YYYY-MM-DD` date. A production build of the UI (`npm run build`, as the images' UI stage runs it) fails without one. The dev server and the tests fall back to today. The release commit that bumps the version sets `releaseDate` to the day of the release, in that same commit. The version is the workspace `version` of the root `Cargo.toml`, while `ui/package.json`'s own `version` stays `0.0.0`. A later rebuild of the release (a refreshed base image, a self built image) then keeps the date its supporters' keys were checked against, rather than taking the day it was rebuilt.
 
 ## Docsite Development
 
