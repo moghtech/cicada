@@ -61,7 +61,7 @@ pub(crate) fn get_id<T: ResourceId>(
   Ok(T::from_u128(r.try_get::<Uuid, _>(col)?.as_u128()))
 }
 
-fn get_opt_id<T: ResourceId>(
+pub fn get_opt_id<T: ResourceId>(
   r: &PgRow,
   col: &str,
 ) -> sqlx::Result<Option<T>> {

@@ -606,6 +606,42 @@ impl Kubernetes {
       )
       .await
   }
+
+  /// Asks the cluster whether `token` is valid for one of
+  /// `audiences`, through the TokenReview API, with this
+  /// periphery's own service account (which needs the
+  /// `system:auth-delegator` cluster role): the verification of a
+  /// TokenReview trusted issuer naming this device. Returns the
+  /// TokenReview's `status`: `authenticated` with the username, or
+  /// the cluster's `error`.
+  pub async fn review_token(
+    &self,
+    token: &str,
+    audiences: &[String],
+  ) -> anyhow::Result<serde_json::Value> {
+    let review = json!({
+      "apiVersion": "authentication.k8s.io/v1",
+      "kind": "TokenReview",
+      "spec": { "token": token, "audiences": audiences },
+    });
+    let (status, body) = self
+      .send(
+        Method::POST,
+        "/apis/authentication.k8s.io/v1/tokenreviews",
+        Some(("application/json", review.to_string())),
+        DEFAULT_TIMEOUT,
+        "token review",
+      )
+      .await?;
+    if !status.is_success() {
+      return Err(refusal("token review", status, &body));
+    }
+    let review: serde_json::Value = serde_json::from_str(&body)
+      .map_err(|e| {
+        anyhow!("token review: the answer is not json | {e}")
+      })?;
+    Ok(review["status"].clone())
+  }
 }
 
 /// What a mount writes into.

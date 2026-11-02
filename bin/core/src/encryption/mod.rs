@@ -17,7 +17,10 @@ mod first_key;
 mod keys;
 mod rotation;
 
-pub use app::{seal_app_secret, seal_login_provider_secret};
+pub use app::{
+  seal_app_secret, seal_login_provider_secret,
+  seal_trusted_issuer_secret,
+};
 pub use conversion::convert_key_contents;
 pub use credential::provider_credential;
 pub use entities::decrypt_secret_value;

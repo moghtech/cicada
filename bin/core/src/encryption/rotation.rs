@@ -34,6 +34,7 @@ use crate::db::query::{
   self,
   data_key::{DataKeyRow, DataKeySet, EnvelopeTable},
   supporter_key::SupporterKeyRow,
+  trusted_issuer::StoredTrustedIssuer,
 };
 use crate::db::records::{SecretRecord, UserRecord};
 
@@ -329,6 +330,44 @@ impl RotationRow for LoginProviderRecord {
     expected_key: &str,
   ) -> mogh_error::Result<bool> {
     query::login_provider::update_login_provider_credential_if(
+      &self.id,
+      key,
+      data,
+      expected_key,
+    )
+    .await
+  }
+}
+
+impl RotationRow for StoredTrustedIssuer {
+  const NOUN: &'static str = "trusted issuer reviewer credential";
+  fn name(&self) -> &str {
+    &self.issuer.name
+  }
+  fn associated_data(&self) -> &String {
+    &self.id.0
+  }
+  fn encryption_key(&self) -> Option<&EncryptionKeyId> {
+    self.encryption_key.as_ref()
+  }
+  async fn take_envelope(
+    &mut self,
+  ) -> mogh_error::Result<Option<EncryptedData>> {
+    let (key, data) =
+      query::trusted_issuer::get_trusted_issuer_credential_with_key(
+        &self.id,
+      )
+      .await?;
+    self.encryption_key = key;
+    Ok(data)
+  }
+  async fn write_if(
+    &self,
+    key: &EncryptionKeyId,
+    data: EncryptedData,
+    expected_key: &str,
+  ) -> mogh_error::Result<bool> {
+    query::trusted_issuer::update_trusted_issuer_credential_if(
       &self.id,
       key,
       data,
@@ -713,7 +752,8 @@ async fn rotate_all_onto_key<K: EnvelopeKind>(
 
 /// Move every app secret resting under another key onto `app_key`,
 /// the app key: users' TOTP secrets, login providers' client
-/// secrets and the supporter key. Same failure posture as [rotate_all_onto_key] (target
+/// secrets, trusted issuers' reviewer credentials and the supporter
+/// key. Same failure posture as [rotate_all_onto_key] (target
 /// usable first, per-row compare-and-swap, a failed row keeps its
 /// previous key and does not stop the run, a row written
 /// concurrently is skipped, never failed: its writer sealed it
@@ -734,9 +774,15 @@ pub async fn rotate_app_secrets_onto_key(
       app_key,
     )
     .await?;
+  let issuers =
+    query::trusted_issuer::list_trusted_issuers_with_secret_off_key(
+      app_key,
+    )
+    .await?;
   let supporter_key =
     query::supporter_key::supporter_key_off_key(app_key).await?;
-  move_app_secret_rows(users, providers, supporter_key, app_key).await
+  move_app_secret_rows(users, providers, issuers, supporter_key, app_key)
+    .await
 }
 
 /// The move of [rotate_app_secrets_onto_key] over its listing (the
@@ -748,23 +794,29 @@ pub(crate) async fn move_listed_app_secrets(
   providers: Vec<LoginProviderRecord>,
   app_key: &EncryptionKeyId,
 ) -> mogh_error::Result<u32> {
-  move_app_secret_rows(users, providers, None, app_key).await
+  move_app_secret_rows(users, providers, Vec::new(), None, app_key)
+    .await
 }
 
 async fn move_app_secret_rows(
   users: Vec<UserRecord>,
   providers: Vec<LoginProviderRecord>,
+  issuers: Vec<StoredTrustedIssuer>,
   supporter_key: Option<SupporterKeyRow>,
   app_key: &EncryptionKeyId,
 ) -> mogh_error::Result<u32> {
   let supporter_key = supporter_key.into_iter().collect::<Vec<_>>();
-  let total =
-    (users.len() + providers.len() + supporter_key.len()) as u32;
+  let total = (users.len()
+    + providers.len()
+    + issuers.len()
+    + supporter_key.len()) as u32;
   let mut moved = 0u32;
   let mut first_error: Option<mogh_error::Error> = None;
   move_app_secrets(users, app_key, &mut moved, &mut first_error)
     .await;
   move_app_secrets(providers, app_key, &mut moved, &mut first_error)
+    .await;
+  move_app_secrets(issuers, app_key, &mut moved, &mut first_error)
     .await;
   move_app_secrets(
     supporter_key,
@@ -833,6 +885,7 @@ pub struct KeyContentsMoved {
   pub checkpoints: u32,
   pub providers: u32,
   pub login_providers: u32,
+  pub trusted_issuers: u32,
   pub users: u32,
   /// The supporter key: 0 or 1.
   pub supporter_key: u32,
@@ -1033,6 +1086,26 @@ pub async fn rotate_key_contents(
       to,
       &mut tally,
       &mut moved.login_providers,
+    )
+    .await;
+  }
+  // Reviewer credentials, app secrets like the client secrets:
+  // an admin's to move.
+  let trusted_issuers =
+    query::trusted_issuer::list_trusted_issuers_by_encryption_key(
+      from,
+    )
+    .await?;
+  if !admin && !trusted_issuers.is_empty() {
+    tally
+      .refuse(StoredTrustedIssuer::NOUN, trusted_issuers.len());
+  } else {
+    rotate_set(
+      trusted_issuers,
+      from,
+      to,
+      &mut tally,
+      &mut moved.trusted_issuers,
     )
     .await;
   }

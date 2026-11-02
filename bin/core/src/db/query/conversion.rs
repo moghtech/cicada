@@ -18,6 +18,7 @@ use cicada_client::entities::{
   node::NodeId,
   provider::ProviderId,
   secret::SecretId,
+  trusted_issuer::TrustedIssuerId,
   typeid::ResourceId,
   user::UserId,
 };
@@ -38,18 +39,20 @@ pub enum EnvelopeHolder {
   Checkpoints,
   Providers,
   LoginProviders,
+  TrustedIssuers,
   Users,
   SupporterKey,
 }
 
 impl EnvelopeHolder {
   /// Every holder, in the order a conversion walks them.
-  pub const ALL: [EnvelopeHolder; 7] = [
+  pub const ALL: [EnvelopeHolder; 8] = [
     EnvelopeHolder::Nodes,
     EnvelopeHolder::Secrets,
     EnvelopeHolder::Checkpoints,
     EnvelopeHolder::Providers,
     EnvelopeHolder::LoginProviders,
+    EnvelopeHolder::TrustedIssuers,
     EnvelopeHolder::Users,
     EnvelopeHolder::SupporterKey,
   ];
@@ -61,6 +64,7 @@ impl EnvelopeHolder {
       EnvelopeHolder::Checkpoints => "checkpoints",
       EnvelopeHolder::Providers => "providers",
       EnvelopeHolder::LoginProviders => "login_providers",
+      EnvelopeHolder::TrustedIssuers => "trusted_issuers",
       EnvelopeHolder::Users => "users",
       EnvelopeHolder::SupporterKey => "supporter_key",
     }
@@ -82,9 +86,9 @@ impl EnvelopeHolder {
       | EnvelopeHolder::Secrets
       | EnvelopeHolder::Checkpoints
       | EnvelopeHolder::SupporterKey => "data",
-      EnvelopeHolder::Providers | EnvelopeHolder::LoginProviders => {
-        "credential"
-      }
+      EnvelopeHolder::Providers
+      | EnvelopeHolder::LoginProviders
+      | EnvelopeHolder::TrustedIssuers => "credential",
       EnvelopeHolder::Users => "totp",
     }
   }
@@ -94,6 +98,7 @@ impl EnvelopeHolder {
     match self {
       EnvelopeHolder::Users => "username",
       EnvelopeHolder::SupporterKey => "'supporter key'",
+      EnvelopeHolder::TrustedIssuers => "config->>'name'",
       _ => "name",
     }
   }
@@ -107,6 +112,9 @@ impl EnvelopeHolder {
       EnvelopeHolder::Providers => "provider credential",
       EnvelopeHolder::LoginProviders => {
         "login provider client secret"
+      }
+      EnvelopeHolder::TrustedIssuers => {
+        "trusted issuer reviewer credential"
       }
       EnvelopeHolder::Users => "user TOTP secret",
       EnvelopeHolder::SupporterKey => "supporter key",
@@ -125,6 +133,9 @@ impl EnvelopeHolder {
       EnvelopeHolder::Providers => ProviderId::from_u128(id).0,
       EnvelopeHolder::LoginProviders => {
         LoginProviderId::from_u128(id).0
+      }
+      EnvelopeHolder::TrustedIssuers => {
+        TrustedIssuerId::from_u128(id).0
       }
       EnvelopeHolder::Users => UserId::from_u128(id).0,
       EnvelopeHolder::SupporterKey => {

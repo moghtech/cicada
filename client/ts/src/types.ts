@@ -3368,9 +3368,20 @@ export interface TrustedIssuerRecord {
 	issuer_id: string;
 	/**
 	 * The issuer as the auth api holds it: name, status, url, keys,
-	 * audiences and rules (nothing about an issuer is secret).
+	 * audiences and rules. The reviewer credential of a TokenReview
+	 * issuer is blanked: `secret_set` says whether one is stored.
 	 */
 	issuer: TrustedIssuer;
+	/**
+	 * Whether a reviewer credential is stored (encrypted) for the
+	 * issuer.
+	 */
+	secret_set?: boolean;
+	/**
+	 * The encryption key the stored reviewer credential rests
+	 * under, if one is stored.
+	 */
+	encryption_key?: EncryptionKeyId;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -3482,6 +3493,9 @@ export type RotateProviderEnvelopeKeyResponse = ProviderRecord;
 
 /** Response for [RotateSecretEnvelopeKey]. */
 export type RotateSecretEnvelopeKeyResponse = SecretEntity;
+
+/** Response for [RotateTrustedIssuerEnvelopeKey]. */
+export type RotateTrustedIssuerEnvelopeKeyResponse = TrustedIssuerRecord;
 
 /** Response for [UpdateApiKey]. */
 export type UpdateApiKeyResponse = ApiKeyRecord;
@@ -6178,6 +6192,12 @@ export interface GetEncryptionKeyUsageResponse {
 	 * key.
 	 */
 	login_providers: LoginProviderRecord[];
+	/**
+	 * Trusted issuers whose TokenReview reviewer credential is
+	 * encrypted with this key. The issuers are the admins'
+	 * (ListTrustedIssuers), so the list is empty for anyone else.
+	 */
+	trusted_issuers?: TrustedIssuerRecord[];
 	/** Users whose TOTP secret is encrypted with this key. */
 	users: UserListItem[];
 	/**
@@ -8335,6 +8355,11 @@ export interface RotateEncryptionKeyResponse {
 	 * key.
 	 */
 	login_providers: number;
+	/**
+	 * Number of trusted issuer reviewer credentials moved to the
+	 * target key.
+	 */
+	trusted_issuers?: number;
 	/** Number of users' TOTP secrets moved to the target key. */
 	users: number;
 	/**
@@ -8415,6 +8440,24 @@ export interface RotateProviderEnvelopeKey {
 export interface RotateSecretEnvelopeKey {
 	/** The secret id */
 	id: SecretId;
+}
+
+/**
+ * Re-encrypt a trusted issuer's stored TokenReview reviewer
+ * credential with a freshly generated envelope key, under the key
+ * it rests on. No-op for issuers without a reviewer credential.
+ * Admin only. (Which key a credential rests under is not a per
+ * issuer choice: every reviewer credential follows the app key,
+ * see [UpdateEncryptionKey](crate::api::write::UpdateEncryptionKey).)
+ * 
+ * Compare-and-swap on the credential it read: an update of the
+ * issuer storing a fresh credential in between makes this fail
+ * with 409 rather than reverting it. Just retry in this case.
+ * Response: [RotateTrustedIssuerEnvelopeKeyResponse].
+ */
+export interface RotateTrustedIssuerEnvelopeKey {
+	/** The trusted issuer ID (the stored row's, not the auth api's) */
+	id: TrustedIssuerId;
 }
 
 /**
@@ -10364,6 +10407,7 @@ export type WriteRequest =
 	| { type: "RestoreProvider", params: RestoreProvider }
 	| { type: "BatchRestoreProviders", params: BatchRestoreProviders }
 	| { type: "RotateLoginProviderEnvelopeKey", params: RotateLoginProviderEnvelopeKey }
+	| { type: "RotateTrustedIssuerEnvelopeKey", params: RotateTrustedIssuerEnvelopeKey }
 	| { type: "CreateEncryptionKey", params: CreateEncryptionKey }
 	| { type: "UpdateEncryptionKey", params: UpdateEncryptionKey }
 	| { type: "InitializeEncryptionKey", params: InitializeEncryptionKey }

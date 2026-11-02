@@ -13,6 +13,7 @@ use crate::{
     environment::EnvironmentRecord,
     filesystem::FilesystemRecord,
     login_provider::LoginProviderRecord,
+    trusted_issuer::TrustedIssuerRecord,
     node::NodeListItem,
     provider::{ProviderId, ProviderRecord},
     secret::SecretListItem,
@@ -223,6 +224,11 @@ pub struct GetEncryptionKeyUsageResponse {
   /// Login providers whose client secret is encrypted with this
   /// key.
   pub login_providers: Vec<LoginProviderRecord>,
+  /// Trusted issuers whose TokenReview reviewer credential is
+  /// encrypted with this key. The issuers are the admins'
+  /// (ListTrustedIssuers), so the list is empty for anyone else.
+  #[serde(default)]
+  pub trusted_issuers: Vec<TrustedIssuerRecord>,
   /// Users whose TOTP secret is encrypted with this key.
   pub users: Vec<UserListItem>,
   /// Whether the supporter key set in the UI (`mogh_supporter`) is

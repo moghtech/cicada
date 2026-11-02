@@ -1353,6 +1353,44 @@ impl AuthImpl for CicadaAuthImpl {
     Box::pin(trusted_issuer::list_issuers())
   }
 
+  /// A TokenReview issuer naming a `device` reviews through that
+  /// periphery's own service account
+  /// ([review_through_device](trusted_issuer::review_through_device));
+  /// one naming a `url` reviews directly, like the auth server's
+  /// default.
+  fn review_workload_token(
+    &self,
+    issuer: TrustedIssuer,
+    token: String,
+  ) -> mogh_auth_server::DynFuture<
+    mogh_error::Result<
+      mogh_auth_server::provider::workload::ReviewedToken,
+    >,
+  > {
+    Box::pin(async move {
+      use mogh_auth_client::config::TrustedIssuerKeys;
+      let TrustedIssuerKeys::TokenReview(config) = &issuer.keys
+      else {
+        return Err(
+          mogh_error::anyhow::anyhow!(
+            "Trusted issuer '{}' does not verify through token reviews",
+            issuer.name
+          )
+          .into(),
+        );
+      };
+      if config.device.is_empty() {
+        return mogh_auth_server::provider::workload::direct_token_review(
+          &issuer, config, &token,
+        )
+        .await;
+      }
+      let device = config.device.clone();
+      trusted_issuer::review_through_device(&issuer, &device, &token)
+        .await
+    })
+  }
+
   fn create_trusted_issuer(
     &self,
     issuer: TrustedIssuer,

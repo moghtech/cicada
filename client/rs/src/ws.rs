@@ -74,6 +74,10 @@ pub enum WsPush {
   Events(Vec<ChangeEvent>),
   /// An operator-initiated command.
   Command(DeviceCommand),
+  /// A request of Core's own, to answer with a
+  /// [Response](crate::api::ws::DeviceWsFrame::Response) over this
+  /// connection (see [LinkHooks::on_request][super::device::link::LinkHooks::on_request]).
+  Request(crate::api::ws::WsRequest),
   /// Core is about to close the connection (device disabled,
   /// superseded connection, shutdown).
   Kick(String),
@@ -709,6 +713,57 @@ impl WsConnection {
       body.get().as_bytes(),
     )
   }
+
+  /// A handle to answer one of Core's own requests
+  /// ([CoreWsFrame::Request]) from a task of the owner's: the frame
+  /// goes out over this connection's writer, and is dropped with
+  /// it (Core's wait times out).
+  pub fn responder(&self) -> WsResponder {
+    WsResponder {
+      outbound: self.outbound.clone(),
+    }
+  }
+}
+
+/// See [WsConnection::responder].
+#[derive(Clone)]
+pub struct WsResponder {
+  outbound: mpsc::Sender<String>,
+}
+
+impl WsResponder {
+  /// Answers Core's request `id` with a status and JSON body, like
+  /// an api response.
+  pub async fn respond(
+    &self,
+    id: u64,
+    status: u16,
+    body: serde_json::Value,
+  ) {
+    #[derive(Serialize)]
+    struct ResponseFrame {
+      msg: &'static str,
+      body: crate::api::ws::WsResponse,
+    }
+    let body = match serde_json::value::to_raw_value(&body) {
+      Ok(body) => body,
+      Err(e) => {
+        tracing::warn!("Not answering Core's request | {e:#}");
+        return;
+      }
+    };
+    let frame = match frame_text(&ResponseFrame {
+      msg: "Response",
+      body: crate::api::ws::WsResponse { id, status, body },
+    }) {
+      Ok(frame) => frame,
+      Err(e) => {
+        tracing::warn!("Not answering Core's request | {e:#}");
+        return;
+      }
+    };
+    let _ = self.outbound.send(frame).await;
+  }
 }
 
 /// A frame Core pushed, parsed so that what a newer Core adds (see
@@ -745,6 +800,9 @@ fn pushed_frame(
   Ok(Some(match msg {
     "Welcome" => CoreWsFrame::Welcome(serde_json::from_str(body)?),
     "Response" => CoreWsFrame::Response(serde_json::from_str(body)?),
+    // The request kind inside is parsed by the handler, which
+    // answers a kind it doesn't know with 404.
+    "Request" => CoreWsFrame::Request(serde_json::from_str(body)?),
     "Kick" => CoreWsFrame::Kick(serde_json::from_str(body)?),
     "Event" => {
       let Events { events } = serde_json::from_str(body)?;
@@ -918,6 +976,9 @@ async fn read_loop(
           }
           Ok(Some(CoreWsFrame::Command(command))) => {
             let _ = push.send(WsPush::Command(command.command)).await;
+          }
+          Ok(Some(CoreWsFrame::Request(request))) => {
+            let _ = push.send(WsPush::Request(request)).await;
           }
           Ok(Some(CoreWsFrame::Kick(kick))) => {
             let _ = push.send(WsPush::Kick(kick.reason)).await;

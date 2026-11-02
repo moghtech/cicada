@@ -139,13 +139,14 @@ fn written_one(
   key
 }
 
-/// An admin's (403 for anyone else) when the key guards the login
-/// providers' client secrets: the app key, a key a client secret
-/// rests under, or a key on either's load chain
+/// An admin's (403 for anyone else) when the key guards the auth
+/// secrets (login providers' client secrets, trusted issuers'
+/// reviewer credentials): the app key, a key one rests under, or a
+/// key on either's load chain
 /// ([query::encryption_key::login_secret_guard]). Unloading such a
 /// key, moving what rests under it or changing how it loads decides
-/// whether the stored login providers work, which is an admin's
-/// like managing them. `verb` names the change ("rotate").
+/// whether the stored login providers and issuers work, which is an
+/// admin's like managing them. `verb` names the change ("rotate").
 pub(super) async fn ensure_may_change_login_secret_key(
   client: &crate::auth::middleware::Client,
   key: &EncryptionKeyId,
@@ -160,7 +161,8 @@ pub(super) async fn ensure_may_change_login_secret_key(
       None => return Ok(()),
       Some(LoginSecretGuard::AppKey) => format!("{verb} the app key"),
       Some(LoginSecretGuard::HoldsSecrets) => format!(
-        "{verb} a key holding login providers' client secrets"
+        "{verb} a key holding login providers' client secrets or \
+      trusted issuers' reviewer credentials"
       ),
       Some(LoginSecretGuard::LoadChain(of)) => format!(
         "{verb} a key the app secrets load through (on the load \
@@ -172,14 +174,16 @@ pub(super) async fn ensure_may_change_login_secret_key(
 
 /// Moves every app secret resting under another key onto the app
 /// key `key`, just made (or confirmed) the holder of the flag, and
-/// drops the login provider cache (their client secrets moved). A
-/// partial failure keeps the flag: the remainder shows as the key's
-/// `unrotated_app_secrets`, and setting the flag again moves it.
+/// drops the login provider and trusted issuer caches (their
+/// secrets moved). A partial failure keeps the flag: the remainder
+/// shows as the key's `unrotated_app_secrets`, and setting the flag
+/// again moves it.
 async fn move_app_secrets_onto(
   key: &EncryptionKeyRecord,
 ) -> mogh_error::Result<()> {
   let moved = rotate_app_secrets_onto_key(&key.id).await;
   crate::auth::login_provider::invalidate_cache();
+  crate::auth::trusted_issuer::invalidate_cache();
   let moved = moved?;
   if moved > 0 {
     info!(
@@ -1122,9 +1126,10 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
       encryption_key.name, encryption_key.kind
     );
 
-    // Login providers whose client secret rests under the key
-    // were skipped while it awaited initialization.
+    // Login providers and trusted issuers whose secret rests under
+    // the key were unusable while it awaited initialization.
     crate::auth::login_provider::invalidate_cache();
+    crate::auth::trusted_issuer::invalidate_cache();
 
     Ok(InitializeEncryptionKeyResponse {})
   }
@@ -1174,9 +1179,10 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
       )?;
     }
     let removed = encryption_keys().remove(&self.id.0);
-    // Login providers whose client secret rests under the key are
-    // unusable from here on (until it loads again).
+    // Login providers and trusted issuers whose secret rests under
+    // the key are unusable from here on (until it loads again).
     crate::auth::login_provider::invalidate_cache();
+    crate::auth::trusted_issuer::invalidate_cache();
     Ok(UninitializeEncryptionKeyResponse { removed })
   }
 }
@@ -1311,8 +1317,10 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       admin,
     )
     .await;
-    // Login provider client secrets may have moved.
+    // Login provider client secrets and trusted issuer reviewer
+    // credentials may have moved.
     crate::auth::login_provider::invalidate_cache();
+    crate::auth::trusted_issuer::invalidate_cache();
     let moved = moved?;
 
     // Re-point the rows that reference the key without holding
@@ -1332,10 +1340,12 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       checkpoints: moved.checkpoints,
       providers: moved.providers,
       // Never re-pointed: a login provider only references a key
-      // while its client secret rests under it, a user while its
-      // TOTP secret does (both app secrets, moved with the app
-      // flag when `from` held it).
+      // while its client secret rests under it, a trusted issuer
+      // while its reviewer credential does, a user while its TOTP
+      // secret does (all app secrets, moved with the app flag when
+      // `from` held it).
       login_providers: moved.login_providers,
+      trusted_issuers: moved.trusted_issuers,
       users: moved.users,
       supporter_key: moved.supporter_key,
     })

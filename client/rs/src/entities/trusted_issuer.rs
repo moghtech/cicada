@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::entities::{
-  Iso8601Timestamp, onboarding_key::OnboardingKeyId,
+  Iso8601Timestamp, encryption_key::EncryptionKeyId,
+  onboarding_key::OnboardingKeyId,
 };
 
 /// The id of a token issuer trusted for workload identity, as
@@ -32,8 +33,17 @@ pub struct TrustedIssuerRecord {
   /// the one stored on the users of its rules.
   pub issuer_id: String,
   /// The issuer as the auth api holds it: name, status, url, keys,
-  /// audiences and rules (nothing about an issuer is secret).
+  /// audiences and rules. The reviewer credential of a TokenReview
+  /// issuer is blanked: `secret_set` says whether one is stored.
   pub issuer: TrustedIssuer,
+  /// Whether a reviewer credential is stored (encrypted) for the
+  /// issuer.
+  #[serde(default)]
+  pub secret_set: bool,
+  /// The encryption key the stored reviewer credential rests
+  /// under, if one is stored.
+  #[serde(default)]
+  pub encryption_key: Option<EncryptionKeyId>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,

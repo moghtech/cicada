@@ -552,13 +552,43 @@ func NewTrustedIssuerKeys(source, value string) TrustedIssuerKeys {
 }
 
 // Value is the string param of a `JwksUri` / `Static` source, empty
-// for `Discovery`.
+// for `Discovery` and `TokenReview`.
 func (k TrustedIssuerKeys) Value() string {
 	var value string
 	if len(k.Params) > 0 && json.Unmarshal(k.Params, &value) == nil {
 		return value
 	}
 	return ""
+}
+
+// TokenReviewConfig is the `TokenReview` source's params: the cluster
+// which issues the tokens verifies them itself, through its
+// TokenReview API. The reviewer token is write-only: reads carry it
+// redacted (the auth api) or blanked (the records).
+type TokenReviewConfig struct {
+	Url    string `json:"url"`
+	Ca     string `json:"ca"`
+	Token  string `json:"token"`
+	Device string `json:"device"`
+}
+
+// NewTokenReviewKeys builds the `TokenReview` keys source.
+func NewTokenReviewKeys(config TokenReviewConfig) TrustedIssuerKeys {
+	params, _ := json.Marshal(config)
+	return TrustedIssuerKeys{Source: "TokenReview", Params: params}
+}
+
+// TokenReview decodes a `TokenReview` source's params; false for any
+// other source.
+func (k TrustedIssuerKeys) TokenReview() (TokenReviewConfig, bool) {
+	if k.Source != "TokenReview" {
+		return TokenReviewConfig{}, false
+	}
+	var config TokenReviewConfig
+	if err := json.Unmarshal(k.Params, &config); err != nil {
+		return TokenReviewConfig{}, false
+	}
+	return config, true
 }
 
 // WorkloadRule is a rule as decoded from a record. The auth api's

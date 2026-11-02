@@ -8,8 +8,14 @@
 //!
 //! The issuers live in the `trusted_issuers` table, managed by
 //! admins over the auth api (unlike the login providers, none
-//! come from the Core config). Nothing about an issuer is secret,
-//! so unlike a login provider it is stored as it arrives.
+//! come from the Core config). The one secret an issuer can hold
+//! is the reviewer credential of a TokenReview source (the bearer
+//! token Core presents to the cluster's TokenReview API): like a
+//! login provider's client secret it is blanked out of the stored
+//! config and kept envelope encrypted under the app key
+//! ([seal_trusted_issuer_secret]; never a fallback key, so a new
+//! credential is refused until an admin chooses one). Everything
+//! else about an issuer is stored as it arrives.
 //!
 //! The user of a rule ([get_or_create_workload_user]) is an
 //! ordinary user to the rest of Cicada: its groups grant it access
@@ -22,6 +28,7 @@ use std::time::Duration;
 use cicada_client::entities::{
   log::{LogOperation, LogTargetKind},
   trusted_issuer::TrustedIssuerId,
+  typeid::ResourceId as _,
 };
 use mogh_auth_client::config::{TrustedIssuer, TrustedIssuerKeys};
 use mogh_auth_server::provider::workload::{
@@ -30,8 +37,10 @@ use mogh_auth_server::provider::workload::{
 };
 use mogh_cache::LoadCache;
 use mogh_error::{
-  AddStatusCodeError as _, StatusCode, anyhow::anyhow,
+  AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
 };
+use zeroize::Zeroize as _;
 
 use crate::{
   audit::AuditTarget,
@@ -39,7 +48,8 @@ use crate::{
   clients::ensure_url_no_userinfo,
   db::{
     query::{
-      trusted_issuer as query,
+      login_provider::UpdateSecret,
+      trusted_issuer::{self as query, StoredTrustedIssuer},
       user::{
         WorkloadSync, WorkloadUser, WorkloadUserChange,
         get_or_create_workload_user as get_or_create,
@@ -47,26 +57,125 @@ use crate::{
       },
     },
     records::UserRecord,
+    sql::{id_uuid, new_id},
   },
+  encryption::{decrypt_string, seal_trusted_issuer_secret},
 };
 
 /// The auth server asks for the stored issuers on every
 /// (unauthenticated) token exchange.
-static CACHE: LoadCache<Vec<TrustedIssuer>> =
+static CACHE: LoadCache<DecryptedIssuers> =
   LoadCache::new(Duration::from_secs(30));
 
-/// Drops the cached issuers, for the suites which write the table
-/// behind the api.
-#[cfg(test)]
-pub(crate) fn invalidate_cache() {
+/// The issuers with their reviewer credentials decrypted, zeroized
+/// as the cache drops them.
+struct DecryptedIssuers(Vec<TrustedIssuer>);
+
+impl Drop for DecryptedIssuers {
+  fn drop(&mut self) {
+    for issuer in &mut self.0 {
+      if let Some(token) = issuer.keys.review_token_mut() {
+        token.zeroize();
+      }
+    }
+  }
+}
+
+/// Drops the cached issuers: called by the issuer writes here, and
+/// by the encryption key writes which change what the stored
+/// reviewer credentials decrypt under (choosing an app key,
+/// initializing or rotating one).
+pub fn invalidate_cache() {
   CACHE.invalidate();
 }
 
+/// The stored issuers with their reviewer credentials decrypted.
+///
+/// An issuer whose credential cannot be decrypted right now is
+/// listed disabled rather than not at all (its exchanges refuse,
+/// while admins still see it and can re-enter the credential or
+/// delete it), and one whose row no longer maps is logged and left
+/// out: neither may take the other issuers' workloads down with it.
 pub async fn list_issuers() -> mogh_error::Result<Vec<TrustedIssuer>>
 {
   CACHE
-    .read_or_load(query::list_trusted_issuers, Vec::clone)
+    .read_or_load(load_issuers, |issuers| issuers.0.clone())
     .await
+}
+
+async fn load_issuers() -> mogh_error::Result<DecryptedIssuers> {
+  let mut issuers = Vec::new();
+  for stored in query::list_stored_trusted_issuers().await? {
+    match stored {
+      Ok(stored) => issuers.push(load_issuer(stored).await),
+      Err(e) => warn!("Skipping trusted issuer | {:#}", e.error),
+    }
+  }
+  Ok(DecryptedIssuers(issuers))
+}
+
+/// The auth server's issuer for a stored row: the configuration
+/// with the decrypted reviewer credential put back in.
+async fn load_issuer(stored: StoredTrustedIssuer) -> TrustedIssuer {
+  let StoredTrustedIssuer {
+    id,
+    mut issuer,
+    encryption_key,
+    secret,
+  } = stored;
+  match decrypt_review_token(&id.0, &issuer.name, encryption_key, secret)
+    .await
+  {
+    Ok(Some(token)) => match issuer.keys.review_token_mut() {
+      Some(slot) => *slot = token.as_str().to_string(),
+      // An envelope beside another keys source: a row written
+      // behind the api. The issuer works without it.
+      None => warn!(
+        "Trusted issuer '{}' stores a reviewer credential its \
+        keys source does not use",
+        issuer.name
+      ),
+    },
+    Ok(None) => {}
+    Err(e) => {
+      warn!("Trusted issuer is not usable | {:#}", e.error);
+      issuer.enabled = false;
+    }
+  }
+  issuer
+}
+
+/// The issuer's decrypted reviewer credential, None if it has none.
+async fn decrypt_review_token(
+  row_id: &str,
+  name: &str,
+  encryption_key: Option<
+    cicada_client::entities::encryption_key::EncryptionKeyId,
+  >,
+  secret: Option<cicada_client::entities::EncryptedData>,
+) -> mogh_error::Result<Option<zeroize::Zeroizing<String>>> {
+  let Some(secret) = secret else {
+    return Ok(None);
+  };
+  let context =
+    || format!("Trusted issuer '{name}' ({row_id})");
+  let encryption_key = encryption_key
+    .context(
+      "Reviewer credential is stored without an encryption key",
+    )
+    .with_context(context)?;
+  let secret = decrypt_string(&encryption_key.0, secret, &row_id)
+    .await
+    .map_err(|e| {
+      e.error
+        .context("Failed to decrypt the reviewer credential")
+        .context(context())
+    })?
+    .context(
+      "The reviewer credential's encryption key awaits initialization",
+    )
+    .with_context(context)?;
+  Ok(Some(secret))
 }
 
 /// The trusted issuer rule an onboarding key is bound to, among the
@@ -124,6 +233,91 @@ pub async fn resolve_rule(
   }
 }
 
+/// Reviews a workload token through the periphery of a TokenReview
+/// issuer's `device`: the periphery posts the TokenReview inside
+/// the cluster with its own service account, so Core stores no
+/// cluster credential and needs no reach to the api server
+/// ([CoreRequest::ReviewKubernetesToken]). The cluster's refusal of
+/// the token is a 400 naming its error; everything else (device
+/// offline, an application loader, a periphery too old to serve
+/// reviews, a timeout, the cluster unreachable from the pod) leaves
+/// the issuer unavailable (503, the detail logged), like a cluster
+/// Core cannot reach on a direct issuer.
+///
+/// [CoreRequest::ReviewKubernetesToken]: cicada_client::api::ws::CoreRequest::ReviewKubernetesToken
+pub async fn review_through_device(
+  issuer: &TrustedIssuer,
+  device: &str,
+  token: &str,
+) -> mogh_error::Result<
+  mogh_auth_server::provider::workload::ReviewedToken,
+> {
+  use cicada_client::api::ws::{
+    CoreRequest, ReviewKubernetesToken, ReviewedKubernetesToken,
+  };
+  let unavailable = |context: String| {
+    warn!(
+      issuer_id = issuer.id,
+      issuer = issuer.name,
+      device,
+      "Token review through the device failed | {context}"
+    );
+    anyhow!("Trusted issuer '{}' is not available", issuer.name)
+      .status_code(StatusCode::SERVICE_UNAVAILABLE)
+  };
+  let Some(conn) = crate::ws::registry::get(device) else {
+    return Err(unavailable(String::from(
+      "The device is not connected",
+    )));
+  };
+  if conn.agent.is_some() {
+    return Err(unavailable(String::from(
+      "The device is an application loader, not a periphery",
+    )));
+  }
+  let (status, body) = conn
+    .request(&CoreRequest::ReviewKubernetesToken(
+      ReviewKubernetesToken {
+        token: token.to_string(),
+        audiences: issuer.audiences.clone(),
+      },
+    ))
+    .await
+    .map_err(|e| unavailable(format!("{:#}", e.error)))?;
+  if status == 404 {
+    return Err(unavailable(format!(
+      "The periphery ({}) does not serve token reviews: upgrade it",
+      conn.periphery_version
+    )));
+  }
+  if !(200..300).contains(&status) {
+    let body = body.get().chars().take(300).collect::<String>();
+    return Err(unavailable(format!(
+      "The periphery answered {status}: {body}"
+    )));
+  }
+  let reviewed: ReviewedKubernetesToken =
+    serde_json::from_str(body.get()).map_err(|e| {
+      unavailable(format!("The review answer does not parse: {e}"))
+    })?;
+  if !reviewed.authenticated {
+    let detail = Some(reviewed.error.trim())
+      .filter(|error| !error.is_empty())
+      .map(|error| {
+        format!(": {}", error.chars().take(300).collect::<String>())
+      })
+      .unwrap_or_default();
+    return Err(
+      anyhow!("The cluster did not authenticate the token{detail}")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(mogh_auth_server::provider::workload::ReviewedToken::new(
+    reviewed.username,
+    reviewed.audiences,
+  ))
+}
+
 /// The audit target of a workload's login through the issuer with
 /// the auth id: the issuer by its row's id, or by name when no row
 /// has the id any more (deleted since the token was verified), like
@@ -162,6 +356,36 @@ pub fn ensure_issuer_urls(
   if let TrustedIssuerKeys::JwksUri(url) = &issuer.keys {
     ensure_url_no_userinfo("keys", url)?;
   }
+  if let TrustedIssuerKeys::TokenReview(config) = &issuer.keys
+    && !config.url.is_empty()
+  {
+    ensure_url_no_userinfo("token review url", &config.url)?;
+  }
+  Ok(())
+}
+
+/// Refuses (400) a TokenReview issuer naming a `device` no device
+/// row has: the reviews would only ever fail. The device may still
+/// go away later, which fails its issuer's logins (503) until it
+/// returns or the issuer is changed, like an unreachable cluster.
+async fn ensure_review_device(
+  issuer: &TrustedIssuer,
+) -> mogh_error::Result<()> {
+  let TrustedIssuerKeys::TokenReview(config) = &issuer.keys else {
+    return Ok(());
+  };
+  if config.device.is_empty() {
+    return Ok(());
+  }
+  crate::db::query::device::get_device(&config.device)
+    .await
+    .map_err(|e| {
+      anyhow!(
+        "The TokenReview source names no known device: {:#}",
+        e.error
+      )
+      .status_code(StatusCode::BAD_REQUEST)
+    })?;
   Ok(())
 }
 
@@ -205,15 +429,53 @@ pub fn ensure_rule_groups(
   Ok(())
 }
 
+/// Stores an issuer created over the auth api. The reviewer
+/// credential of a TokenReview source, if any, is sealed under the
+/// app key ([seal_trusted_issuer_secret]: 409 while none is
+/// chosen); an issuer without one holds no envelope and no key.
 pub async fn create_issuer(
   issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
   ensure_issuer_urls(&issuer)?;
   ensure_no_admin_rules(&issuer)?;
   ensure_rule_groups(&issuer)?;
-  let created = query::create_trusted_issuer(&issuer).await;
+  ensure_review_device(&issuer).await?;
+  let (issuer, secret) = split_review_token(issuer);
+  // The row id is generated up front so the credential can be
+  // encrypted (with the id as associated data) and inserted
+  // atomically with the issuer row.
+  let id = new_id();
+  let secret = if secret.is_empty() {
+    None
+  } else {
+    let (encryption_key, encrypted) = seal_trusted_issuer_secret(
+      secret.as_bytes(),
+      &TrustedIssuerId::from_u128(id.as_u128()).0,
+    )
+    .await?;
+    Some((id_uuid(&encryption_key.id)?, encrypted))
+  };
+  let created =
+    query::create_trusted_issuer(id, &issuer, secret).await;
   CACHE.invalidate();
   created
+}
+
+/// The issuer as stored: the config with the reviewer credential
+/// blanked, the credential taken out for the envelope. Issuers
+/// whose keys source holds no credential come back unchanged, with
+/// an empty credential.
+fn split_review_token(
+  mut issuer: TrustedIssuer,
+) -> (TrustedIssuer, zeroize::Zeroizing<String>) {
+  let secret = zeroize::Zeroizing::new(
+    issuer
+      .keys
+      .review_token_mut()
+      .map(std::mem::take)
+      .unwrap_or_default(),
+  );
+  (issuer, secret)
 }
 
 /// Replaces the stored issuer. The write takes the users of its
@@ -224,13 +486,66 @@ pub async fn create_issuer(
 /// ([record_workload_sync]). The auth server then calls
 /// [sync_workload_users] (under the same in-process issuer lock),
 /// which finds them in line already.
+/// The auth server merges before it calls in here, so `issuer`
+/// always carries the final reviewer credential: a new one, or the
+/// existing one carried over. The envelope is only rewritten when
+/// the credential really changed, then sealed under the app key;
+/// an unchanged credential keeps its envelope (no churn, even
+/// while it rests under another key: moving the app secrets onto
+/// the app key is the app flag's job). While the stored credential
+/// cannot be decrypted the issuer was handed out disabled, and an
+/// update not entering the credential again is refused (409), the
+/// way out when the key is lost.
 pub async fn update_issuer(
   issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
   ensure_issuer_urls(&issuer)?;
   ensure_no_admin_rules(&issuer)?;
   ensure_rule_groups(&issuer)?;
-  let updated = query::update_trusted_issuer(&issuer).await;
+  ensure_review_device(&issuer).await?;
+  let stored = query::find_stored_trusted_issuer(&issuer.id)
+    .await?
+    .context("No trusted issuer found with given ID")
+    .map_err(|e| {
+      mogh_error::Error::from(e).status_code(StatusCode::NOT_FOUND)
+    })?;
+  let (issuer, secret) = split_review_token(issuer);
+
+  let secret = match decrypt_review_token(
+    &stored.id.0,
+    &issuer.name,
+    stored.encryption_key,
+    stored.secret,
+  )
+  .await
+  {
+    Ok(existing)
+      if existing.as_ref().map(|secret| secret.as_str())
+        == Some(secret.as_str())
+          .filter(|secret| !secret.is_empty()) =>
+    {
+      UpdateSecret::Keep
+    }
+    Ok(_) if secret.is_empty() => UpdateSecret::Clear,
+    Ok(_) => seal_secret(secret.as_bytes(), &stored.id.0).await?,
+    Err(e) if secret.is_empty() => {
+      warn!("Refusing trusted issuer update | {:#}", e.error);
+      return Err(
+        anyhow!(
+          "The reviewer credential of '{}' cannot be decrypted \
+          right now (its encryption key is unavailable), so the \
+          issuer shows as disabled. Enter the credential again to \
+          store it under the app key, or make its encryption key \
+          available",
+          issuer.name
+        )
+        .status_code(StatusCode::CONFLICT),
+      );
+    }
+    Err(_) => seal_secret(secret.as_bytes(), &stored.id.0).await?,
+  };
+
+  let updated = query::update_trusted_issuer(&issuer, secret).await;
   CACHE.invalidate();
   let (id, sync) = updated?;
   record_workload_sync(&sync);
@@ -239,6 +554,16 @@ pub async fn update_issuer(
     &sync,
   );
   Ok(id)
+}
+
+/// A changed reviewer credential, sealed under the app key.
+async fn seal_secret(
+  secret: &[u8],
+  associated_data: &String,
+) -> mogh_error::Result<UpdateSecret> {
+  let (encryption_key, encrypted) =
+    seal_trusted_issuer_secret(secret, associated_data).await?;
+  Ok(UpdateSecret::Set(encryption_key.id, encrypted))
 }
 
 /// Deletes the stored issuer and the users of its rules, each a

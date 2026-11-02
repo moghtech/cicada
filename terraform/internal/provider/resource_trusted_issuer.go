@@ -35,7 +35,7 @@ var (
 // The `source` tags of mogh_auth_client's `TrustedIssuerKeys`, kept by
 // hand: client/ts/src/types.ts aliases the auth types to the
 // mogh_auth_client package, so TestEnumsMatchTheApiTypes can't see them.
-var trustedIssuerKeySources = []string{"Discovery", "JwksUri", "Static"}
+var trustedIssuerKeySources = []string{"Discovery", "JwksUri", "Static", "TokenReview"}
 
 func newTrustedIssuerResource() resource.Resource { return &trustedIssuerResource{} }
 
@@ -63,11 +63,48 @@ type trustedIssuerModel struct {
 	IssuerUrl       types.String        `tfsdk:"issuer_url"`
 	KeysSource      types.String        `tfsdk:"keys_source"`
 	Keys            types.String        `tfsdk:"keys"`
+	ReviewUrl       types.String        `tfsdk:"review_url"`
+	ReviewCa        types.String        `tfsdk:"review_ca"`
+	ReviewToken     types.String        `tfsdk:"review_token"`
+	// The write-only twin of `review_token` (see secretInput).
+	ReviewTokenWo        types.String `tfsdk:"review_token_wo"`
+	ReviewTokenWoVersion types.Int64  `tfsdk:"review_token_wo_version"`
+	ReviewDevice         types.String `tfsdk:"review_device"`
 	Audiences       types.Set           `tfsdk:"audiences"`
 	MaxTokenAgeSecs types.Int64         `tfsdk:"max_token_age_secs"`
 	Rules           []workloadRuleModel `tfsdk:"rules"`
 	CreatedAt       types.String        `tfsdk:"created_at"`
 	UpdatedAt       types.String        `tfsdk:"updated_at"`
+}
+
+// reviewTokenInput is the reviewer token, in either form.
+func (m *trustedIssuerModel) reviewTokenInput() secretInput {
+	return secretInput{"review_token", m.ReviewToken, m.ReviewTokenWo, m.ReviewTokenWoVersion}
+}
+
+func (m *trustedIssuerModel) writeOnly() map[string]*types.String {
+	return map[string]*types.String{"review_token_wo": &m.ReviewTokenWo}
+}
+
+// The write-only twin of the reviewer token (see writeOnlyTwin).
+var trustedIssuerReviewTokenWo, trustedIssuerReviewTokenWoVersion = writeOnlyTwin("review_token",
+	"Cicada stores it as it stores `review_token`, and an update sends it when the version changes (or on a "+
+		"switch between `review_token` and `review_token_wo`) or with a new `review_url`, and never otherwise")
+
+// reviewTokenToSend is the reviewer token an update sends: the
+// configured one when it differs from state (a new token, a new twin
+// version, a switch between the forms, or the first update after an
+// import) or when `review_url` changes, which the auth api accepts
+// only with the token entered again (so a stored credential never
+// reaches another cluster); otherwise "", which keeps the stored one.
+// Core never returns the token, so one rotated outside Terraform
+// shows no drift.
+func reviewTokenToSend(plan, state *trustedIssuerModel) string {
+	token := plan.reviewTokenInput()
+	if !token.set() || token.equal(state.reviewTokenInput()) && plan.ReviewUrl.Equal(state.ReviewUrl) {
+		return ""
+	}
+	return token.configuredString()
 }
 
 func (m *trustedIssuerModel) fromApi(ctx context.Context, r *client.TrustedIssuerRecord, diags *diag.Diagnostics) {
@@ -78,10 +115,28 @@ func (m *trustedIssuerModel) fromApi(ctx context.Context, r *client.TrustedIssue
 	m.Enabled = types.BoolValue(issuer.Enabled)
 	m.IssuerUrl = types.StringValue(issuer.Issuer)
 	m.KeysSource = types.StringValue(issuer.Keys.Source)
-	if issuer.Keys.Source == "Discovery" {
+	nullIfEmpty := func(value string) types.String {
+		if value == "" {
+			return types.StringNull()
+		}
+		return types.StringValue(value)
+	}
+	if review, ok := issuer.Keys.TokenReview(); ok {
+		// The reviewer token is never returned (reads carry it
+		// blanked or redacted): it stays from config / state.
 		m.Keys = types.StringNull()
+		m.ReviewUrl = nullIfEmpty(review.Url)
+		m.ReviewCa = nullIfEmpty(review.Ca)
+		m.ReviewDevice = nullIfEmpty(review.Device)
 	} else {
-		m.Keys = types.StringValue(issuer.Keys.Value())
+		m.ReviewUrl = types.StringNull()
+		m.ReviewCa = types.StringNull()
+		m.ReviewDevice = types.StringNull()
+		if issuer.Keys.Source == "Discovery" {
+			m.Keys = types.StringNull()
+		} else {
+			m.Keys = types.StringValue(issuer.Keys.Value())
+		}
 	}
 	m.Audiences = stringSetValue(ctx, issuer.Audiences, diags)
 	m.MaxTokenAgeSecs = types.Int64Value(issuer.MaxTokenAgeSecs)
@@ -170,10 +225,13 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators: []validator.String{noSurroundingSpace},
 			},
 			"keys_source": schema.StringAttribute{
-				MarkdownDescription: "Where the issuer's signing keys come from: `Discovery` (the default; " +
+				MarkdownDescription: "How the issuer's tokens are verified: `Discovery` (the default; " +
 					"`{issuer_url}/.well-known/openid-configuration` points to the key set, which GitHub " +
-					"Actions, GitLab and public clusters support), `JwksUri` (`keys` is the JWKS url) or " +
-					"`Static` (`keys` is the JWKS json, for issuers the Cicada Core server cannot reach).",
+					"Actions, GitLab and public clusters support), `JwksUri` (`keys` is the JWKS url), " +
+					"`Static` (`keys` is the JWKS json, for issuers the Cicada Core server cannot reach) or " +
+					"`TokenReview` (a Kubernetes cluster verifies its own tokens through its TokenReview " +
+					"API: no keys are stored, key rotation needs no update, and a token bound to a deleted " +
+					"pod is refused at once; see the `review_*` attributes).",
 				Optional:   true,
 				Computed:   true,
 				Default:    stringdefault.StaticString("Discovery"),
@@ -181,7 +239,39 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"keys": schema.StringAttribute{
 				MarkdownDescription: "The JWKS url (`JwksUri`) or the JWKS json (`Static`). Not set for " +
-					"`Discovery`.",
+					"`Discovery` and `TokenReview`.",
+				Optional: true,
+			},
+			"review_url": schema.StringAttribute{
+				MarkdownDescription: "The cluster api server url a `TokenReview` issuer's reviews go to, eg. " +
+					"`https://10.0.0.1:6443`, with `review_token` presented. Leave unset to review through " +
+					"`review_device` instead (exactly one of the two).",
+				Optional: true,
+			},
+			"review_ca": schema.StringAttribute{
+				MarkdownDescription: "The PEM bundle the api server's certificate is verified against, with " +
+					"`review_url`. Unset: the system roots.",
+				Optional: true,
+			},
+			"review_token": schema.StringAttribute{
+				MarkdownDescription: "The bearer credential of a reviewer service account bound to the " +
+					"`system:auth-delegator` cluster role, required with `review_url`. Stored encrypted under " +
+					"the app key (see `cicada_encryption_key`'s `app`; 409 until one is chosen) and never " +
+					"read back; an update sends it only when it changes (or with a new `review_url`, which " +
+					"requires it entered again). `review_token_wo` keeps it out of the Terraform state too.",
+				Optional:  true,
+				Sensitive: true,
+				Validators: []validator.String{
+					stringvalidator.ConflictsWith(path.MatchRoot("review_token_wo")),
+				},
+			},
+			"review_token_wo":         trustedIssuerReviewTokenWo,
+			"review_token_wo_version": trustedIssuerReviewTokenWoVersion,
+			"review_device": schema.StringAttribute{
+				MarkdownDescription: "The device (periphery) running in the cluster, by id (`dev_...`), whose " +
+					"own service account reviews the tokens of a `TokenReview` issuer: Cicada then stores no " +
+					"cluster credential and needs no reach to the api server. The periphery's service account " +
+					"needs the `system:auth-delegator` cluster role.",
 				Optional: true,
 			},
 			"audiences": schema.SetAttribute{
@@ -294,14 +384,58 @@ func validateTrustedIssuer(m *trustedIssuerModel, diags *diag.Diagnostics) {
 	if !m.KeysSource.IsNull() {
 		source = m.KeysSource.ValueString()
 	}
-	if source == "Discovery" {
+	switch source {
+	case "Discovery":
 		if !m.Keys.IsNull() {
 			diags.AddAttributeError(path.Root("keys"), "Keys are discovered",
 				"`keys` only applies to the `JwksUri` and `Static` sources.")
 		}
-	} else if m.Keys.IsNull() || m.Keys.ValueString() == "" {
-		diags.AddAttributeError(path.Root("keys"), "Missing keys",
-			"The `"+source+"` source requires `keys`.")
+	case "TokenReview":
+		if !m.Keys.IsNull() {
+			diags.AddAttributeError(path.Root("keys"), "Keys are not used",
+				"A `TokenReview` issuer has no keys: the cluster verifies its own tokens. "+
+					"Use the `review_*` attributes.")
+		}
+		url := !m.ReviewUrl.IsUnknown() && !m.ReviewUrl.IsNull() && m.ReviewUrl.ValueString() != ""
+		device := !m.ReviewDevice.IsUnknown() && !m.ReviewDevice.IsNull() && m.ReviewDevice.ValueString() != ""
+		if url == device {
+			diags.AddAttributeError(path.Root("review_url"), "One review target",
+				"A `TokenReview` source takes exactly one of `review_url` (Cicada posts the reviews "+
+					"itself) and `review_device` (the periphery in the cluster posts them).")
+		}
+		if device {
+			if m.reviewTokenInput().set() {
+				diags.AddAttributeError(path.Root("review_token"), "No credential with a device",
+					"A `review_device` reviews with its own service account: `review_token` has no "+
+						"place beside it.")
+			}
+			if !m.ReviewCa.IsUnknown() && !m.ReviewCa.IsNull() {
+				diags.AddAttributeError(path.Root("review_ca"), "No CA with a device",
+					"A `review_device` reviews with its own cluster CA: `review_ca` has no place "+
+						"beside it.")
+			}
+		}
+	default:
+		if m.Keys.IsNull() || m.Keys.ValueString() == "" {
+			diags.AddAttributeError(path.Root("keys"), "Missing keys",
+				"The `"+source+"` source requires `keys`.")
+		}
+	}
+	if source != "TokenReview" {
+		for name, value := range map[string]types.String{
+			"review_url":    m.ReviewUrl,
+			"review_ca":     m.ReviewCa,
+			"review_device": m.ReviewDevice,
+		} {
+			if !value.IsUnknown() && !value.IsNull() {
+				diags.AddAttributeError(path.Root(name), "Not a TokenReview issuer",
+					"`"+name+"` only applies to the `TokenReview` source.")
+			}
+		}
+		if m.reviewTokenInput().set() {
+			diags.AddAttributeError(path.Root("review_token"), "Not a TokenReview issuer",
+				"`review_token` only applies to the `TokenReview` source.")
+		}
 	}
 }
 
@@ -380,6 +514,12 @@ func (r *trustedIssuerResource) ValidateConfig(ctx context.Context, req resource
 	var config trustedIssuerModel
 	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("keys_source"), &config.KeysSource)...)
 	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("keys"), &config.Keys)...)
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("review_url"), &config.ReviewUrl)...)
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("review_ca"), &config.ReviewCa)...)
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("review_token"), &config.ReviewToken)...)
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("review_token_wo"), &config.ReviewTokenWo)...)
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("review_token_wo_version"), &config.ReviewTokenWoVersion)...)
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("review_device"), &config.ReviewDevice)...)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -413,10 +553,21 @@ func ruleIds(planned, prior []workloadRuleModel) []string {
 // goes out false: the request replaces the whole issuer, and a
 // workload user is never an admin (Cicada refuses a rule setting it,
 // 400).
-func issuerBody(ctx context.Context, m *trustedIssuerModel, id string, prior []workloadRuleModel, diags *diag.Diagnostics) map[string]any {
-	keys := ""
-	if !m.Keys.IsNull() {
-		keys = m.Keys.ValueString()
+func issuerBody(ctx context.Context, m *trustedIssuerModel, id string, prior []workloadRuleModel, reviewToken string, diags *diag.Diagnostics) map[string]any {
+	var issuerKeys client.TrustedIssuerKeys
+	if m.KeysSource.ValueString() == "TokenReview" {
+		issuerKeys = client.NewTokenReviewKeys(client.TokenReviewConfig{
+			Url:    m.ReviewUrl.ValueString(),
+			Ca:     m.ReviewCa.ValueString(),
+			Token:  reviewToken,
+			Device: m.ReviewDevice.ValueString(),
+		})
+	} else {
+		keys := ""
+		if !m.Keys.IsNull() {
+			keys = m.Keys.ValueString()
+		}
+		issuerKeys = client.NewTrustedIssuerKeys(m.KeysSource.ValueString(), keys)
 	}
 	ids := ruleIds(m.Rules, prior)
 	rules := make([]map[string]any, 0, len(m.Rules))
@@ -443,7 +594,7 @@ func issuerBody(ctx context.Context, m *trustedIssuerModel, id string, prior []w
 		"name":               m.Name.ValueString(),
 		"enabled":            m.Enabled.ValueBool(),
 		"issuer":             m.IssuerUrl.ValueString(),
-		"keys":               client.NewTrustedIssuerKeys(m.KeysSource.ValueString(), keys),
+		"keys":               issuerKeys,
 		"audiences":          stringSetToSlice(ctx, m.Audiences, diags),
 		"max_token_age_secs": m.MaxTokenAgeSecs.ValueInt64(),
 		"rules":              rules,
@@ -465,6 +616,7 @@ func (r *trustedIssuerResource) settle(ctx context.Context, plan *trustedIssuerM
 func (r *trustedIssuerResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
 	var plan trustedIssuerModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	configuredWriteOnly(ctx, req.Config, plan.writeOnly(), &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -472,7 +624,8 @@ func (r *trustedIssuerResource) Create(ctx context.Context, req resource.CreateR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	body := map[string]any{"issuer": issuerBody(ctx, &plan, "", nil, &res.Diagnostics)}
+	body := map[string]any{"issuer": issuerBody(ctx, &plan, "", nil, plan.reviewTokenInput().configuredString(), &res.Diagnostics)}
+	forgetWriteOnly(plan.writeOnly())
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -525,6 +678,7 @@ func (r *trustedIssuerResource) Update(ctx context.Context, req resource.UpdateR
 	var plan, state trustedIssuerModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	configuredWriteOnly(ctx, req.Config, plan.writeOnly(), &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -532,7 +686,11 @@ func (r *trustedIssuerResource) Update(ctx context.Context, req resource.UpdateR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	body := map[string]any{"issuer": issuerBody(ctx, &plan, state.Id.ValueString(), state.Rules, &res.Diagnostics)}
+	// The reviewer token travels only when it (or its twin's version)
+	// changes, or with a new review_url (reviewTokenToSend); an empty
+	// one keeps the stored credential.
+	body := map[string]any{"issuer": issuerBody(ctx, &plan, state.Id.ValueString(), state.Rules, reviewTokenToSend(&plan, &state), &res.Diagnostics)}
+	forgetWriteOnly(plan.writeOnly())
 	if res.Diagnostics.HasError() {
 		return
 	}

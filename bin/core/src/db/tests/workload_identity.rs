@@ -1056,3 +1056,426 @@ pub(super) async fn workload_credentials_suite() {
   .unwrap();
   query::policy::delete_policy(policy.id).await.unwrap();
 }
+
+/// TokenReview trusted issuers (C2): the reviewer credential is
+/// blanked out of the stored config and envelope encrypted under
+/// the app key (409 while none is chosen); the loader hands the
+/// auth server the decrypted issuer while reads stay blanked; an
+/// update keeps, replaces or clears the envelope; the exchange asks
+/// the cluster, carrying the credential and the issuer's audiences,
+/// and maps its answers (authenticated / rejected / unreachable);
+/// the credential follows the app key and its envelope rotates.
+pub(super) async fn token_review_suite() {
+  use std::sync::{Arc, Mutex};
+
+  use cicada_client::api::write::RotateTrustedIssuerEnvelopeKey;
+  use mogh_auth_client::config::{
+    TokenReviewConfig, TrustedIssuer, TrustedIssuerKeys,
+    WorkloadClaim, WorkloadRule,
+  };
+  use mogh_auth_server::api::token::verify_workload_token;
+  use mogh_error::StatusCode;
+  use mogh_resolver::Resolve as _;
+
+  use crate::{
+    auth::trusted_issuer as ti,
+    db::query::trusted_issuer as tiq,
+  };
+
+  const ISSUER_URL: &str =
+    "https://kubernetes.default.svc.cluster.local";
+  const AUDIENCE: &str = "https://cicada.example.com";
+
+  type Reviews = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+  /// A mock cluster TokenReview endpoint: answers as told, records
+  /// the bearer credential and body of every request.
+  async fn serve_cluster(answer: serde_json::Value) -> (String, Reviews) {
+    use axum::{Json, Router, routing::post};
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address =
+      format!("http://{}", listener.local_addr().unwrap());
+    let requests = Reviews::default();
+    let seen = requests.clone();
+    let router = Router::new().route(
+      "/apis/authentication.k8s.io/v1/tokenreviews",
+      post(
+        move |headers: axum::http::HeaderMap,
+              Json(body): Json<serde_json::Value>| {
+          let seen = seen.clone();
+          let answer = answer.clone();
+          async move {
+            let bearer = headers
+              .get("authorization")
+              .and_then(|value| value.to_str().ok())
+              .and_then(|value| value.strip_prefix("Bearer "))
+              .unwrap_or_default()
+              .to_string();
+            seen.lock().unwrap().push((bearer, body));
+            (axum::http::StatusCode::CREATED, Json(answer))
+          }
+        },
+      ),
+    );
+    tokio::spawn(async move {
+      axum::serve(listener, router).await.unwrap();
+    });
+    (address, requests)
+  }
+
+  fn authenticated(username: &str) -> serde_json::Value {
+    serde_json::json!({
+      "status": {
+        "authenticated": true,
+        "user": { "username": username },
+        "audiences": [AUDIENCE],
+      }
+    })
+  }
+
+  fn review_issuer(
+    id: &str,
+    url: &str,
+    token: &str,
+  ) -> TrustedIssuer {
+    TrustedIssuer {
+      id: String::from(id),
+      name: format!("Cluster {id}"),
+      enabled: true,
+      issuer: String::from(ISSUER_URL),
+      keys: TrustedIssuerKeys::TokenReview(TokenReviewConfig {
+        url: String::from(url),
+        ca: String::new(),
+        token: String::from(token),
+        device: String::new(),
+      }),
+      audiences: vec![String::from(AUDIENCE)],
+      max_token_age_secs: 0,
+      rules: vec![WorkloadRule {
+        id: format!("{id}Rule"),
+        name: String::from("Pods"),
+        enabled: true,
+        claims: vec![WorkloadClaim {
+          claim: String::from("sub"),
+          pattern: String::from("system:serviceaccount:ci:*"),
+        }],
+        groups: vec![String::from("tr-pods")],
+        admin: false,
+        token_ttl_secs: 900,
+      }],
+    }
+  }
+
+  /// A service account JWT the mock cluster vouches for: the
+  /// signature is garbage, the review is the trust.
+  fn pod_jwt() -> String {
+    use data_encoding::BASE64URL_NOPAD;
+    let now = chrono::Utc::now().timestamp();
+    let encode = |value: &serde_json::Value| {
+      BASE64URL_NOPAD.encode(value.to_string().as_bytes())
+    };
+    format!(
+      "{}.{}.c2lnbmF0dXJl",
+      encode(&serde_json::json!({"alg": "RS256", "typ": "JWT"})),
+      encode(&serde_json::json!({
+        "iss": ISSUER_URL,
+        "sub": "system:serviceaccount:ci:runner",
+        "aud": [AUDIENCE],
+        "exp": now + 300,
+        "iat": now - 10,
+      })),
+    )
+  }
+
+  async fn stored_row(
+    issuer_id: &str,
+  ) -> (serde_json::Value, Option<String>, Option<uuid::Uuid>) {
+    sqlx::query_as(
+      "SELECT config, credential_data, encryption_key \
+      FROM trusted_issuers WHERE issuer_id = $1",
+    )
+    .bind(issuer_id)
+    .fetch_one(crate::db::pool())
+    .await
+    .unwrap()
+  }
+
+  let (address, requests) = serve_cluster(authenticated(
+    "system:serviceaccount:ci:runner",
+  ))
+  .await;
+
+  // ==== storage needs the app key ====
+
+  let previous_default =
+    query::encryption_key::default_encryption_key()
+      .await
+      .unwrap();
+  let k1 = seeded_memory_key("token-review-k1", 81).await;
+  let k2 = seeded_memory_key("token-review-k2", 82).await;
+  query::encryption_key::update_encryption_key(set_default_key(
+    &k1.id, true,
+  ))
+  .await
+  .unwrap();
+
+  // No app key chosen: a reviewer credential cannot be stored.
+  let refused =
+    ti::create_issuer(review_issuer("tiRev00000000001", &address, "rev-secret"))
+      .await
+      .unwrap_err();
+  assert_eq!(refused.status, StatusCode::CONFLICT);
+
+  query::encryption_key::update_encryption_key(set_app_key(
+    &k1.id, true,
+  ))
+  .await
+  .unwrap();
+
+  // ==== storage ====
+
+  let row_id = ti::create_issuer(review_issuer(
+    "tiRev00000000001",
+    &address,
+    "rev-secret",
+  ))
+  .await
+  .unwrap();
+
+  // The credential is nowhere on the row in the clear.
+  let (config, envelope, key) =
+    stored_row("tiRev00000000001").await;
+  assert_eq!(config["keys"]["params"]["token"], "");
+  assert_eq!(config["keys"]["source"], "TokenReview");
+  assert!(!config.to_string().contains("rev-secret"));
+  assert!(!envelope.unwrap().contains("rev-secret"));
+  assert!(key.is_some(), "the envelope names its key");
+
+  // The auth server gets it back decrypted; the record stays
+  // blanked and tells a credential is set and where it rests.
+  let listed = ti::list_issuers().await.unwrap();
+  let issuer = listed
+    .iter()
+    .find(|issuer| issuer.id == "tiRev00000000001")
+    .unwrap();
+  assert_eq!(issuer.keys.review_token(), Some("rev-secret"));
+  let records = tiq::list_trusted_issuer_records().await.unwrap();
+  let record = records
+    .iter()
+    .find(|record| record.issuer_id == "tiRev00000000001")
+    .unwrap();
+  assert!(record.secret_set);
+  assert_eq!(
+    record.encryption_key.as_ref().unwrap().0,
+    k1.id.0
+  );
+  assert_eq!(record.issuer.keys.review_token(), Some(""));
+  assert_eq!(record.id.0, row_id.0);
+
+  // ==== the exchange asks the cluster ====
+
+  let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+  let verified = verify_workload_token(
+    &crate::auth::CicadaAuthImpl,
+    ip,
+    &pod_jwt(),
+    |_, _| true,
+  )
+  .await
+  .unwrap();
+  assert_eq!(verified.rule.name, "Pods");
+  assert_eq!(
+    verified.claims["sub"],
+    "system:serviceaccount:ci:runner"
+  );
+  {
+    let seen = requests.lock().unwrap();
+    let (bearer, body) = seen.last().unwrap();
+    assert_eq!(bearer, "rev-secret");
+    assert_eq!(body["spec"]["audiences"], serde_json::json!([AUDIENCE]));
+    assert_eq!(body["spec"]["token"], pod_jwt());
+  }
+
+  // A cluster that rejects the token: 400 naming its error. An
+  // unreachable one: the issuer is unavailable (503).
+  let (rejecting, _) = serve_cluster(serde_json::json!({
+    "status": { "authenticated": false, "error": "token expired" }
+  }))
+  .await;
+  ti::update_issuer(review_issuer(
+    "tiRev00000000001",
+    &rejecting,
+    "rev-secret",
+  ))
+  .await
+  .unwrap();
+  let rejected = verify_workload_token(
+    &crate::auth::CicadaAuthImpl,
+    ip,
+    &pod_jwt(),
+    |_, _| true,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", rejected.error).contains("token expired"),
+    "{:#}",
+    rejected.error
+  );
+  ti::update_issuer(review_issuer(
+    "tiRev00000000001",
+    "http://127.0.0.1:1",
+    "rev-secret",
+  ))
+  .await
+  .unwrap();
+  let unavailable = verify_workload_token(
+    &crate::auth::CicadaAuthImpl,
+    ip,
+    &pod_jwt(),
+    |_, _| true,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+
+  // ==== update semantics ====
+
+  // The same credential (the auth server's merge hands the final
+  // one down) keeps the envelope untouched.
+  let envelope_before = tiq::get_trusted_issuer_credential(&row_id)
+    .await
+    .unwrap()
+    .unwrap();
+  ti::update_issuer(review_issuer(
+    "tiRev00000000001",
+    &address,
+    "rev-secret",
+  ))
+  .await
+  .unwrap();
+  let envelope_kept = tiq::get_trusted_issuer_credential(&row_id)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(envelope_before.key, envelope_kept.key);
+  assert_eq!(envelope_before.data, envelope_kept.data);
+
+  // A new credential replaces it.
+  ti::update_issuer(review_issuer(
+    "tiRev00000000001",
+    &address,
+    "rev-secret-2",
+  ))
+  .await
+  .unwrap();
+  let listed = ti::list_issuers().await.unwrap();
+  let issuer = listed
+    .iter()
+    .find(|issuer| issuer.id == "tiRev00000000001")
+    .unwrap();
+  assert_eq!(issuer.keys.review_token(), Some("rev-secret-2"));
+
+  // Another keys source clears the envelope.
+  let mut discovery =
+    review_issuer("tiRev00000000001", &address, "");
+  discovery.keys = TrustedIssuerKeys::Discovery {};
+  ti::update_issuer(discovery).await.unwrap();
+  let (_, envelope, key) = stored_row("tiRev00000000001").await;
+  assert!(envelope.is_none());
+  assert!(key.is_none());
+  let records = tiq::list_trusted_issuer_records().await.unwrap();
+  let record = records
+    .iter()
+    .find(|record| record.issuer_id == "tiRev00000000001")
+    .unwrap();
+  assert!(!record.secret_set);
+
+  // Back to TokenReview for the rotation below.
+  ti::update_issuer(review_issuer(
+    "tiRev00000000001",
+    &address,
+    "rev-secret-3",
+  ))
+  .await
+  .unwrap();
+
+  // ==== the credential follows the app key ====
+
+  query::encryption_key::update_encryption_key(set_app_key(
+    &k2.id, true,
+  ))
+  .await
+  .unwrap();
+  crate::encryption::rotate_app_secrets_onto_key(&k2.id)
+    .await
+    .unwrap();
+  ti::invalidate_cache();
+  let (moved_key, _) =
+    tiq::get_trusted_issuer_credential_with_key(&row_id)
+      .await
+      .unwrap();
+  assert_eq!(moved_key.unwrap().0, k2.id.0);
+  assert_eq!(
+    query::encryption_key::count_unrotated_app_secrets(&k2.id)
+      .await
+      .unwrap(),
+    0
+  );
+  let listed = ti::list_issuers().await.unwrap();
+  let issuer = listed
+    .iter()
+    .find(|issuer| issuer.id == "tiRev00000000001")
+    .unwrap();
+  assert_eq!(
+    issuer.keys.review_token(),
+    Some("rev-secret-3"),
+    "decrypts under the new app key"
+  );
+
+  // ==== the envelope rotates in place ====
+
+  let admin = write_args(admin_client("token-review-admin").await);
+  let envelope_before = tiq::get_trusted_issuer_credential(&row_id)
+    .await
+    .unwrap()
+    .unwrap();
+  let rotated = RotateTrustedIssuerEnvelopeKey {
+    id: row_id.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert!(rotated.secret_set);
+  let envelope_after = tiq::get_trusted_issuer_credential(&row_id)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_ne!(envelope_before.key, envelope_after.key);
+  ti::invalidate_cache();
+  let listed = ti::list_issuers().await.unwrap();
+  let issuer = listed
+    .iter()
+    .find(|issuer| issuer.id == "tiRev00000000001")
+    .unwrap();
+  assert_eq!(issuer.keys.review_token(), Some("rev-secret-3"));
+
+  // ==== cleanup ====
+
+  ti::delete_issuer(String::from("tiRev00000000001"))
+    .await
+    .unwrap();
+  query::encryption_key::update_encryption_key(set_default_key(
+    &previous_default.id,
+    true,
+  ))
+  .await
+  .unwrap();
+  query::encryption_key::update_encryption_key(set_app_key(
+    &k2.id, false,
+  ))
+  .await
+  .unwrap();
+}

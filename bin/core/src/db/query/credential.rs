@@ -28,11 +28,14 @@ use crate::db::{
 /// and its siblings).
 pub type ProviderMapper<T> = fn(&PgRow) -> mogh_error::Result<T>;
 
-/// A provider table holding an inline credential envelope.
+/// A provider table holding an inline credential envelope. The
+/// trusted issuers hold one too (the TokenReview reviewer
+/// credential), through the same columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderTable {
   Provider,
   Login,
+  TrustedIssuer,
 }
 
 impl ProviderTable {
@@ -40,6 +43,7 @@ impl ProviderTable {
     match self {
       ProviderTable::Provider => "providers",
       ProviderTable::Login => "login_providers",
+      ProviderTable::TrustedIssuer => "trusted_issuers",
     }
   }
 
@@ -49,7 +53,7 @@ impl ProviderTable {
   fn record_cols(self) -> &'static str {
     match self {
       ProviderTable::Provider => crate::db::row::PROVIDER_RECORD_COLS,
-      ProviderTable::Login => "*",
+      ProviderTable::Login | ProviderTable::TrustedIssuer => "*",
     }
   }
 
@@ -58,6 +62,7 @@ impl ProviderTable {
     match self {
       ProviderTable::Provider => "provider",
       ProviderTable::Login => "login provider",
+      ProviderTable::TrustedIssuer => "trusted issuer",
     }
   }
 
@@ -67,6 +72,7 @@ impl ProviderTable {
     match self {
       ProviderTable::Provider => "Provider",
       ProviderTable::Login => "LoginProvider",
+      ProviderTable::TrustedIssuer => "TrustedIssuer",
     }
   }
 

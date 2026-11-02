@@ -22,7 +22,7 @@ use std::{
 };
 
 use cicada_client::{
-  api::ws::{ChangeEvent, DeviceCommand, MountInfo},
+  api::ws::{ChangeEvent, CoreRequest, DeviceCommand, MountInfo},
   device::{Link, LinkHooks},
   ws::WsConnection,
 };
@@ -119,6 +119,76 @@ impl LinkHooks for PeripheryHooks {
     if let DeviceCommand::ForceSync {} = command {
       info!("Core requested a sync of every mount");
       wake_all();
+    }
+  }
+
+  /// Core's own requests: the token review of a TokenReview
+  /// trusted issuer naming this device, served with this
+  /// periphery's Kubernetes api and its own service account.
+  fn on_request(
+    &self,
+    request: CoreRequest,
+  ) -> std::pin::Pin<
+    Box<
+      dyn std::future::Future<Output = (u16, serde_json::Value)>
+        + Send,
+    >,
+  > {
+    Box::pin(async move {
+      match request {
+        CoreRequest::ReviewKubernetesToken(review) => {
+          review_kubernetes_token(review).await
+        }
+      }
+    })
+  }
+}
+
+/// Serves [CoreRequest::ReviewKubernetesToken]: asks the cluster
+/// through the periphery's own Kubernetes api. A periphery without
+/// one (not in a cluster, or misconfigured) answers 503, a failed
+/// review 502, and Core reports the issuer unavailable either way.
+async fn review_kubernetes_token(
+  review: cicada_client::api::ws::ReviewKubernetesToken,
+) -> (u16, serde_json::Value) {
+  let client = match crate::kubernetes::client() {
+    Ok(client) => client,
+    Err(e) => {
+      warn!("Cannot review the token | {e:#}");
+      return (
+        503,
+        serde_json::json!({
+          "error": format!("This periphery has no Kubernetes api: {e:#}")
+        }),
+      );
+    }
+  };
+  match client
+    .review_token(&review.token, &review.audiences)
+    .await
+  {
+    Ok(status) => {
+      // The TokenReview's status, reshaped as the
+      // ReviewedKubernetesToken Core reads.
+      let audiences = status["audiences"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+      (
+        200,
+        serde_json::json!({
+          "authenticated":
+            status["authenticated"].as_bool().unwrap_or(false),
+          "username":
+            status["user"]["username"].as_str().unwrap_or_default(),
+          "audiences": audiences,
+          "error": status["error"].as_str().unwrap_or_default(),
+        }),
+      )
+    }
+    Err(e) => {
+      warn!("Token review failed | {e:#}");
+      (502, serde_json::json!({ "error": format!("{e:#}") }))
     }
   }
 }

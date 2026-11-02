@@ -104,6 +104,14 @@ func TestTrustedIssuerValidateConfig(t *testing.T) {
 		{"JwksUri with keys", merge(base, map[string]tftypes.Value{"keys_source": tfString("JwksUri"), "keys": tfString("https://x/jwks")}), true},
 		{"Static with empty keys", merge(base, map[string]tftypes.Value{"keys_source": tfString("Static"), "keys": tfString("")}), false},
 		{"unknown keys_source", merge(base, map[string]tftypes.Value{"keys_source": tfUnknownString(), "keys": tfString("x")}), true},
+		{"TokenReview direct", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_url": tfString("https://10.0.0.1:6443"), "review_token": tfString("reviewer")}), true},
+		{"TokenReview through a device", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_device": tfString("dev_123")}), true},
+		{"TokenReview with neither target", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview")}), false},
+		{"TokenReview with both targets", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_url": tfString("https://10.0.0.1:6443"), "review_token": tfString("reviewer"), "review_device": tfString("dev_123")}), false},
+		{"TokenReview with keys", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_device": tfString("dev_123"), "keys": tfString("x")}), false},
+		{"a device with a token", merge(base, map[string]tftypes.Value{"keys_source": tfString("TokenReview"), "review_device": tfString("dev_123"), "review_token": tfString("reviewer")}), false},
+		{"review attributes off TokenReview", merge(base, map[string]tftypes.Value{"review_url": tfString("https://10.0.0.1:6443")}), false},
+		{"review token off TokenReview", merge(base, map[string]tftypes.Value{"review_token": tfString("reviewer")}), false},
 	})
 }
 

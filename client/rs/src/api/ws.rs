@@ -109,6 +109,10 @@ pub enum DeviceWsFrame {
   Hello(WsHello),
   Read(WsRequest),
   Write(WsRequest),
+  /// Answers one [CoreWsFrame::Request] by correlation id. Only
+  /// ever sent for a request received, so an older Core (which
+  /// sends none) never sees one.
+  Response(WsResponse),
 }
 
 impl DeviceWsFrame {
@@ -123,6 +127,7 @@ impl DeviceWsFrame {
       Hello,
       Read,
       Write,
+      Response,
     }
     #[derive(Deserialize)]
     struct Frame<'a> {
@@ -136,6 +141,9 @@ impl DeviceWsFrame {
       Msg::Hello => DeviceWsFrame::Hello(serde_json::from_str(body)?),
       Msg::Read => DeviceWsFrame::Read(serde_json::from_str(body)?),
       Msg::Write => DeviceWsFrame::Write(serde_json::from_str(body)?),
+      Msg::Response => {
+        DeviceWsFrame::Response(serde_json::from_str(body)?)
+      }
     })
   }
 }
@@ -155,6 +163,15 @@ pub enum CoreWsFrame {
   Event(WsEvents),
   /// An operator-initiated command, delivered best-effort.
   Command(WsCommand),
+  /// A request of Core's own, answered by a
+  /// [DeviceWsFrame::Response] with the same id: the reverse of the
+  /// device's [Read](DeviceWsFrame::Read) /
+  /// [Write](DeviceWsFrame::Write). The body is a [CoreRequest] as
+  /// `{ type, params }` text. A device which doesn't know the frame
+  /// (older than it) or the request kind answers nothing or `404`,
+  /// and Core's wait times out or fails: send only to devices whose
+  /// version carries the kind.
+  Request(WsRequest),
   /// Courtesy notice that Core is about to close the connection
   /// (device disabled / deleted, superseded by a newer connection,
   /// shutdown), which it then closes with a normal close (code
@@ -510,6 +527,58 @@ pub enum ChangeEvent {
   AllChanged,
 }
 
+/// A request Core tunnels to a connected device
+/// ([CoreWsFrame::Request]), answered like an api request: a
+/// status and a JSON body ([DeviceWsFrame::Response]). The device
+/// answers a kind it doesn't know with `404`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "params")]
+pub enum CoreRequest {
+  /// Review a workload token with the Kubernetes cluster this
+  /// periphery runs in (`POST
+  /// /apis/authentication.k8s.io/v1/tokenreviews`), presenting the
+  /// periphery's own service account token: the verification of a
+  /// [TokenReview trusted issuer](mogh_auth_client::config::TrustedIssuerKeys::TokenReview)
+  /// naming this device. The service account needs the
+  /// `system:auth-delegator` cluster role. Answered with a
+  /// [ReviewedKubernetesToken]; a device without a Kubernetes api
+  /// (or a cicada_loader) answers `404`.
+  ReviewKubernetesToken(ReviewKubernetesToken),
+}
+
+/// See [CoreRequest::ReviewKubernetesToken].
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ReviewKubernetesToken {
+  /// The token to review.
+  pub token: String,
+  /// The audiences the token must be valid for (the trusted
+  /// issuer's), carried in the TokenReview's `spec.audiences`.
+  pub audiences: Vec<String>,
+}
+
+crate::redact::debug_redacting!(ReviewKubernetesToken {
+  token: secret,
+  audiences,
+});
+
+/// The cluster's answer to a [CoreRequest::ReviewKubernetesToken],
+/// from the TokenReview's `status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReviewedKubernetesToken {
+  /// Whether the cluster authenticated the token.
+  pub authenticated: bool,
+  /// The username the cluster reports, eg.
+  /// `system:serviceaccount:<namespace>:<name>`.
+  #[serde(default)]
+  pub username: String,
+  /// The requested audiences the token was valid for.
+  #[serde(default)]
+  pub audiences: Vec<String>,
+  /// The cluster's error for a token it did not authenticate.
+  #[serde(default)]
+  pub error: String,
+}
+
 /// A command an operator sends to a connected device
 /// ([SendDeviceCommand](crate::api::write::SendDeviceCommand)).
 #[typeshare]
@@ -737,5 +806,75 @@ mod tests {
     };
     assert_eq!(parsed.request.get(), body);
     assert_eq!(parsed.traceparent.as_deref(), Some("00-trace"));
+  }
+
+  /// Core's own requests round-trip: the Request frame to the
+  /// device, the tagged [CoreRequest] body, and the device's
+  /// Response frame back ([DeviceWsFrame::from_text] knows it).
+  #[test]
+  fn test_core_request_round_trip() {
+    let request = CoreRequest::ReviewKubernetesToken(
+      ReviewKubernetesToken {
+        token: String::from("the-token"),
+        audiences: vec![String::from("https://cicada.example.com")],
+      },
+    );
+    let body = serde_json::to_string(&request).unwrap();
+    assert!(
+      body.starts_with(r#"{"type":"ReviewKubernetesToken""#),
+      "{body}"
+    );
+    let frame = WsRequest {
+      id: 7,
+      request: serde_json::value::to_raw_value(&request).unwrap(),
+      traceparent: None,
+    };
+    let text =
+      serde_json::to_string(&CoreWsFrame::Request(frame)).unwrap();
+    let CoreWsFrame::Request(parsed) =
+      serde_json::from_str::<CoreWsFrame>(&text).unwrap()
+    else {
+      panic!("not a request: {text}");
+    };
+    let CoreRequest::ReviewKubernetesToken(review) =
+      serde_json::from_str(parsed.request.get()).unwrap();
+    assert_eq!(review.token, "the-token");
+
+    let response = WsResponse {
+      id: 7,
+      status: 200,
+      body: serde_json::value::to_raw_value(&serde_json::json!({
+        "authenticated": true,
+        "username": "system:serviceaccount:ci:runner",
+      }))
+      .unwrap(),
+    };
+    let text =
+      serde_json::to_string(&DeviceWsFrame::Response(response))
+        .unwrap();
+    let DeviceWsFrame::Response(parsed) =
+      DeviceWsFrame::from_text(&text).unwrap()
+    else {
+      panic!("not a response: {text}");
+    };
+    assert_eq!(parsed.id, 7);
+    assert_eq!(parsed.status, 200);
+    let reviewed: ReviewedKubernetesToken =
+      serde_json::from_str(parsed.body.get()).unwrap();
+    assert!(reviewed.authenticated);
+    assert_eq!(
+      reviewed.username,
+      "system:serviceaccount:ci:runner"
+    );
+    // Fields the periphery may leave out take their defaults.
+    assert!(reviewed.audiences.is_empty());
+    assert!(reviewed.error.is_empty());
+
+    // The reviewed token never shows in debug output.
+    let review = ReviewKubernetesToken {
+      token: String::from("secret-token"),
+      audiences: Vec::new(),
+    };
+    assert!(!format!("{review:?}").contains("secret-token"));
   }
 }

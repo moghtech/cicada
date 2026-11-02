@@ -261,6 +261,7 @@ impl WriteRequest {
       | TestSecretMapping(_)
       | TestProvider(_)
       | RotateLoginProviderEnvelopeKey(_)
+      | RotateTrustedIssuerEnvelopeKey(_)
       | CreateEncryptionKey(_)
       | UpdateEncryptionKey(_)
       | InitializeEncryptionKey(_)

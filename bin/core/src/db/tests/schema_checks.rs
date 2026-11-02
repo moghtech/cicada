@@ -1105,7 +1105,7 @@ async fn archived_key_guard_coverage() {
   .fetch_all(crate::db::pool())
   .await
   .unwrap();
-  assert_eq!(references.len(), 9, "{references:?}");
+  assert_eq!(references.len(), 10, "{references:?}");
   let guarded: Vec<(String, String)> = sqlx::query_as(
     "SELECT t.tgrelid::regclass::text, a.attname::text
      FROM pg_trigger t

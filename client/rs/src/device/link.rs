@@ -94,6 +94,32 @@ pub trait LinkHooks: Send + Sync + 'static {
   /// itself (the rotation is requested) before this is called;
   /// `ForceSync` is the owner's to act on.
   fn on_command(&self, _command: &DeviceCommand) {}
+  /// A request of Core's own
+  /// ([CoreRequest](crate::api::ws::CoreRequest)), answered with a
+  /// status and JSON body like an api request. Called inline like
+  /// every hook: return the future, do the work inside it (the
+  /// link runs it in a task of its own and sends the response over
+  /// the connection). The default answers 404; owners which serve
+  /// requests (the periphery) override it.
+  fn on_request(
+    &self,
+    request: crate::api::ws::CoreRequest,
+  ) -> std::pin::Pin<
+    Box<
+      dyn std::future::Future<Output = (u16, serde_json::Value)>
+        + Send,
+    >,
+  > {
+    let _ = request;
+    Box::pin(async {
+      (
+        404,
+        serde_json::json!({
+          "error": "This device does not serve the request"
+        }),
+      )
+    })
+  }
   /// Core applied a repeat Hello declaring these mounts: the
   /// connection gets their change events from here. Core says so
   /// (it acknowledges each Hello it applies); a Core which doesn't
@@ -917,6 +943,10 @@ async fn run_connection(
               hooks.on_hello(&sent.1);
             }
           }
+          // Core's own requests answer over this connection.
+          Some(WsPush::Request(request)) => {
+            handle_core_request(hooks, conn, request);
+          }
           Some(push) => {
             if let Some(reason) =
               handle_push(device, hooks.as_ref(), push)
@@ -1013,7 +1043,49 @@ fn handle_push(
     // Only the live connection's acknowledgments mean anything (see
     // run_connection).
     WsPush::HelloApplied(_) => None,
+    // A request queued on a connection that closed: nothing can
+    // answer over it any more, Core's wait times out.
+    WsPush::Request(_) => None,
   }
+}
+
+/// Routes one of Core's own requests ([CoreWsFrame::Request]): the
+/// hook's future answers it in a task of its own, so the push loop
+/// never waits on it, and the response goes back over this
+/// connection. A request kind this device doesn't know is answered
+/// 404 (whoever pointed Core at this device learns so from the
+/// error, not a timeout).
+///
+/// [CoreWsFrame::Request]: crate::api::ws::CoreWsFrame::Request
+fn handle_core_request(
+  hooks: &Arc<dyn LinkHooks>,
+  conn: &WsConnection,
+  request: crate::api::ws::WsRequest,
+) {
+  use crate::api::ws::CoreRequest;
+  let id = request.id;
+  let answer = match serde_json::from_str::<CoreRequest>(
+    request.request.get(),
+  ) {
+    Ok(request) => Ok(hooks.on_request(request)),
+    Err(_) => {
+      warn!("Core sent a request this device does not know");
+      Err((
+        404,
+        serde_json::json!({
+          "error": "This device does not know the request type"
+        }),
+      ))
+    }
+  };
+  let responder = conn.responder();
+  tokio::spawn(async move {
+    let (status, body) = match answer {
+      Ok(future) => future.await,
+      Err(answer) => answer,
+    };
+    responder.respond(id, status, body).await;
+  });
 }
 
 /// Handles every push still queued on a connection that closed,

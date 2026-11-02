@@ -859,6 +859,7 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, vault_capability_suite());
   suite!(suites, vault_auth_suite());
   suite!(suites, workload_identity_suite());
+  suite!(suites, token_review_suite());
   suite!(suites, auth_audit_suite());
   suite!(suites, auth_audit_foreign_session_suite());
   suite!(suites, unreadable_passkey_suite());

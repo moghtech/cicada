@@ -355,6 +355,19 @@ pub(super) async fn init_admin_suite() {
   assert_eq!(key.public_key, pair.public.as_str());
   assert_eq!(key.expires_at, None);
   assert!(key.cidr_whitelist.is_empty());
+  // This creation records on a spawned task like the others: wait
+  // for its rows before sweeping them, or a straggler lands after
+  // the delete and the logs suite counts it.
+  rows(
+    LogTargetKind::User,
+    crate::db::sql::id_uuid(&created.user.id).unwrap(),
+  )
+  .await;
+  rows(
+    LogTargetKind::SigningKey,
+    crate::db::sql::id_uuid(&key.id).unwrap(),
+  )
+  .await;
 
   // Leave the tables as found (the logs suite counts every row).
   sqlx::query("DELETE FROM users")

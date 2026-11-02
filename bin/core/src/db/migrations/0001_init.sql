@@ -665,17 +665,51 @@ CREATE INDEX login_providers_encryption_key
 -- the issuer's rules decide which tokens are accepted, and each
 -- rule acts as its own user (users.workload_issuer / workload_rule).
 -- The auth server owns the shape, so the whole TrustedIssuer is
--- stored as it arrives. It holds nothing secret: issuer url,
--- audiences, claim patterns and (public) verification keys.
+-- stored as it arrives (config json) with one exception: the
+-- reviewer credential of a TokenReview issuer (the bearer token
+-- Core presents to the cluster's TokenReview API) is blanked out
+-- of the json and stored envelope encrypted, an app secret: under
+-- the app key (see encryption_keys.is_app; it follows the flag,
+-- there is no per issuer key choice), like a login provider's
+-- client secret. Everything else about an issuer is public:
+-- issuer url, audiences, claim patterns and verification keys.
+-- An issuer without a reviewer credential (every other keys
+-- source, and TokenReview through a device) holds no envelope
+-- and no key.
 CREATE TABLE trusted_issuers (
-  id          UUID PRIMARY KEY,
+  id                     UUID PRIMARY KEY,
   -- The id the auth server generated for the issuer, stored on the
   -- users of its rules. Never reused.
-  issuer_id   TEXT NOT NULL UNIQUE,
-  config      JSONB NOT NULL,
-  created_at  TIMESTAMPTZ NOT NULL,
-  updated_at  TIMESTAMPTZ NOT NULL
+  issuer_id              TEXT NOT NULL UNIQUE,
+  config                 JSONB NOT NULL,
+  encryption_key         UUID
+    REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  credential_key         TEXT,
+  credential_key_nonce   TEXT,
+  credential_data        TEXT,
+  credential_data_nonce  TEXT,
+  CONSTRAINT trusted_issuers_credential_envelope CHECK (
+    (
+      encryption_key IS NULL
+      AND credential_key IS NULL
+      AND credential_key_nonce IS NULL
+      AND credential_data IS NULL
+      AND credential_data_nonce IS NULL
+    ) OR (
+      encryption_key IS NOT NULL
+      AND credential_key IS NOT NULL
+      AND credential_key_nonce IS NOT NULL
+      AND credential_data IS NOT NULL
+      AND credential_data_nonce IS NOT NULL
+    )
+  ),
+  created_at             TIMESTAMPTZ NOT NULL,
+  updated_at             TIMESTAMPTZ NOT NULL
 );
+
+CREATE INDEX trusted_issuers_encryption_key
+  ON trusted_issuers(encryption_key)
+  WHERE encryption_key IS NOT NULL;
 
 CREATE TABLE api_keys (
   id          UUID PRIMARY KEY,
@@ -2253,6 +2287,10 @@ CREATE TRIGGER users_active_encryption_key
   EXECUTE FUNCTION refuse_archived_encryption_key();
 CREATE TRIGGER login_providers_active_encryption_key
   BEFORE INSERT OR UPDATE OF encryption_key ON login_providers
+  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER trusted_issuers_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON trusted_issuers
   FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
   EXECUTE FUNCTION refuse_archived_encryption_key();
 CREATE TRIGGER filesystems_active_encryption_key

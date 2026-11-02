@@ -184,6 +184,17 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
         })
         .collect()
     };
+    // The issuers are the admins' too (ListTrustedIssuers), and
+    // their record is the configuration: for anyone else only
+    // `in_use` tells.
+    let trusted_issuers = if client.is_admin_user() {
+      query::trusted_issuer::list_trusted_issuer_records_by_encryption_key(
+        &self.id,
+      )
+      .await?
+    } else {
+      Vec::new()
+    };
     let mut filesystems = filesystems
       .into_iter()
       .filter(|filesystem| {
@@ -273,6 +284,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       checkpoints,
       providers,
       login_providers,
+      trusted_issuers,
       users,
       supporter_key: supporter_key.is_some(),
       in_use,

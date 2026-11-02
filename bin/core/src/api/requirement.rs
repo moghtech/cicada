@@ -187,6 +187,9 @@ impl WriteRequest {
       // ==== LOGIN PROVIDER ====
       RotateLoginProviderEnvelopeKey(_) => Admin,
 
+      // ==== TRUSTED ISSUER ====
+      RotateTrustedIssuerEnvelopeKey(_) => Admin,
+
       // ==== ENCRYPTION KEY ====
       CreateEncryptionKey(_) => needs(EncryptionKeyCreate),
       UpdateEncryptionKey(request) => needs(key_update(request)[0]),

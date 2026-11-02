@@ -188,6 +188,8 @@ const ENCRYPTION_KEY_IN_USE: &str = "SELECT
     WHERE encryption_key = $1 AND archived IS NULL)
   OR EXISTS(SELECT 1 FROM login_providers
     WHERE encryption_key = $1)
+  OR EXISTS(SELECT 1 FROM trusted_issuers
+    WHERE encryption_key = $1)
   OR EXISTS(SELECT 1 FROM users
     WHERE totp_encryption_key = $1)
   OR EXISTS(SELECT 1 FROM supporter_key
@@ -485,14 +487,17 @@ pub enum LoginSecretGuard {
 macro_rules! guarding_key {
   () => {
     "(g.is_app OR EXISTS (SELECT 1 FROM login_providers lp \
-    WHERE lp.encryption_key = g.id))"
+    WHERE lp.encryption_key = g.id) \
+    OR EXISTS (SELECT 1 FROM trusted_issuers ti \
+    WHERE ti.encryption_key = g.id))"
   };
 }
 
-/// Whether (and why) the key guards the login providers' client
-/// secrets: the app key, a key holding one, or a key on the load
-/// chain (`encryption_key_chain`) of either. None for any other,
-/// unknown or malformed key.
+/// Whether (and why) the key guards the auth secrets (login
+/// providers' client secrets and trusted issuers' reviewer
+/// credentials): the app key, a key holding one, or a key on the
+/// load chain (`encryption_key_chain`) of either. None for any
+/// other, unknown or malformed key.
 ///
 /// A read outside any lock: the keys it names only change by an
 /// admin's write (the app flag, a rotation off a guarding key), so
@@ -552,9 +557,10 @@ pub async fn provider_login_secret_guard(
 }
 
 /// The app secrets resting under another key than `key`: users'
-/// TOTP secrets, login providers' client secrets and the supporter
-/// key. The app key's health (`unrotated_app_secrets`): nonzero
-/// after a move onto it that did not finish.
+/// TOTP secrets, login providers' client secrets, trusted issuers'
+/// reviewer credentials and the supporter key. The app key's health
+/// (`unrotated_app_secrets`): nonzero after a move onto it that did
+/// not finish.
 pub async fn count_unrotated_app_secrets(
   key: &EncryptionKeyId,
 ) -> mogh_error::Result<u32> {
@@ -564,6 +570,8 @@ pub async fn count_unrotated_app_secrets(
         WHERE totp_encryption_key IS NOT NULL \
           AND totp_encryption_key <> $1) \
       + (SELECT COUNT(*) FROM login_providers \
+        WHERE encryption_key IS NOT NULL AND encryption_key <> $1) \
+      + (SELECT COUNT(*) FROM trusted_issuers \
         WHERE encryption_key IS NOT NULL AND encryption_key <> $1) \
       + (SELECT COUNT(*) FROM supporter_key \
         WHERE encryption_key <> $1)",

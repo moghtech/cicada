@@ -491,6 +491,10 @@ pub struct RotateEncryptionKeyResponse {
   /// Number of login provider client secrets moved to the target
   /// key.
   pub login_providers: u32,
+  /// Number of trusted issuer reviewer credentials moved to the
+  /// target key.
+  #[serde(default)]
+  pub trusted_issuers: u32,
   /// Number of users' TOTP secrets moved to the target key.
   pub users: u32,
   /// Whether the supporter key set in the UI moved to the target

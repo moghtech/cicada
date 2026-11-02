@@ -41,6 +41,7 @@ mod events;
 pub mod filesystem;
 mod folder_sync;
 pub mod login_provider;
+pub mod trusted_issuer;
 pub mod node;
 pub mod onboarding_key;
 mod owned_credential;
@@ -474,6 +475,9 @@ pub(crate) enum WriteRequest {
   // ==== LOGIN PROVIDER ====
   RotateLoginProviderEnvelopeKey(RotateLoginProviderEnvelopeKey),
 
+  // ==== TRUSTED ISSUER ====
+  RotateTrustedIssuerEnvelopeKey(RotateTrustedIssuerEnvelopeKey),
+
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey(CreateEncryptionKey),
   UpdateEncryptionKey(UpdateEncryptionKey),
@@ -717,6 +721,11 @@ impl WriteRequest {
         AuditTarget::id(LoginProvider, &r.id)
       }
 
+      // ==== TRUSTED ISSUER ====
+      RotateTrustedIssuerEnvelopeKey(r) => {
+        AuditTarget::id(TrustedIssuer, &r.id)
+      }
+
       // ==== ENCRYPTION KEY ====
       CreateEncryptionKey(r) => {
         AuditTarget::name(EncryptionKey, &r.name)
@@ -895,6 +904,7 @@ impl WriteRequest {
       | RestoreProvider
       | BatchRestoreProviders
       | RotateLoginProviderEnvelopeKey
+      | RotateTrustedIssuerEnvelopeKey
       | UpdateEncryptionKey
       | InitializeEncryptionKey
       | UninitializeEncryptionKey

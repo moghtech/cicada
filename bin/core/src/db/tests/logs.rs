@@ -102,7 +102,15 @@ pub(super) async fn logs_suite() {
   )
   .await
   .unwrap();
-  assert_eq!(all.len(), 4);
+  assert_eq!(
+    all.len(),
+    4,
+    "the logs table holds rows this suite did not write: {:?}",
+    all
+      .iter()
+      .map(|log| (log.method.as_str(), log.actor.name.as_str()))
+      .collect::<Vec<_>>()
+  );
   assert!(all.windows(2).all(|w| w[0].created_at >= w[1].created_at));
   let delete = &all[0];
   assert_eq!(delete.method, "DeleteSecret");
@@ -2727,7 +2735,16 @@ pub(super) async fn logs_retention_suite() {
   let new_read = log(LogOperation::Read, "RetentionNewRead", true)
     .await
     .unwrap();
-  assert_eq!(all().await.unwrap().len(), 5);
+  let rows = all().await.unwrap();
+  assert_eq!(
+    rows.len(),
+    5,
+    "the logs table holds rows this suite did not write: {:?}",
+    rows
+      .iter()
+      .map(|log| (log.method.as_str(), log.actor.name.as_str()))
+      .collect::<Vec<_>>()
+  );
 
   // Backdate the old rows 100 days by a direct UPDATE (created_at
   // is set on insert). The deduped read keeps a fresh updated_at

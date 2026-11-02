@@ -260,6 +260,8 @@ async fn connection(
   reader(&mut stream, &conn, &device).await;
 
   conn.cancel(None);
+  // Nothing answers Core's in-flight requests any more.
+  conn.drain_requests();
   close(writer, &mut stream).await;
   registry::remove(&conn);
   registry::persist_last_seen(&conn).await;
@@ -474,6 +476,11 @@ async fn reader(
                   conn, &semaphore, device, Channel::Write, request,
                 )
                 .await;
+              }
+              // The device answered one of Core's own requests
+              // ([CoreWsFrame::Request]).
+              Ok(DeviceWsFrame::Response(response)) => {
+                conn.answer_request(response);
               }
               // A repeat Hello refreshes the mount declaration:
               // devices connect before their mount options are

@@ -3,23 +3,28 @@
 //! interest, and in-memory liveness.
 
 use std::{
-  collections::HashSet,
+  collections::{HashMap, HashSet},
   net::{IpAddr, SocketAddr},
   sync::{
     Arc, LazyLock, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
   },
 };
 
 use chrono::{DateTime, Utc};
 use cicada_client::{
   api::ws::{
-    ChangeEvent, CoreWsFrame, KICK_SUPERSEDED, MountInfo, WsKick,
+    ChangeEvent, CoreRequest, CoreWsFrame, KICK_SUPERSEDED,
+    MountInfo, WsKick, WsRequest, WsResponse,
   },
   entities::device::{DeviceId, DeviceRecord},
 };
 use dashmap::DashMap;
-use tokio::sync::{Notify, mpsc};
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 /// Connected devices by device id.
 static REGISTRY: LazyLock<DashMap<String, Arc<DeviceConnection>>> =
@@ -231,9 +236,25 @@ pub struct DeviceConnection {
   pub pending_events: Mutex<PendingEvents>,
   /// Wakes the writer to drain [Self::pending_events].
   pub event_notify: Notify,
+  /// Core's own requests in flight on this connection
+  /// ([CoreWsFrame::Request]) by correlation id, answered by the
+  /// device's Response frame, failed wholesale when the connection
+  /// goes ([Self::drain_requests]). Capped ([MAX_CORE_REQUESTS]).
+  requests: Mutex<HashMap<u64, oneshot::Sender<WsResponse>>>,
+  next_request_id: AtomicU64,
   cancelled: AtomicBool,
   cancel_notify: Notify,
 }
+
+/// How long Core waits for a device to answer one of its own
+/// requests. Longer than the periphery's own Kubernetes timeout
+/// (10s), so the cluster's answer, not this wait, decides.
+pub const CORE_REQUEST_TIMEOUT: std::time::Duration =
+  std::time::Duration::from_secs(15);
+
+/// Core requests in flight per connection: a backstop like the
+/// other direction's MAX_CONCURRENT_REQUESTS.
+const MAX_CORE_REQUESTS: usize = 32;
 
 impl DeviceConnection {
   #[allow(clippy::too_many_arguments)]
@@ -262,9 +283,89 @@ impl DeviceConnection {
       outbound,
       pending_events: Default::default(),
       event_notify: Notify::new(),
+      requests: Default::default(),
+      next_request_id: AtomicU64::new(1),
       cancelled: AtomicBool::new(false),
       cancel_notify: Notify::new(),
     })
+  }
+
+  /// Sends one of Core's own requests over the connection and waits
+  /// for the device's answer ([CORE_REQUEST_TIMEOUT]): the status
+  /// and JSON body, like an api response. Fails (503-shaped) when
+  /// the connection is gone or saturated, or nothing answers in
+  /// time (a periphery older than the request kind answers
+  /// nothing).
+  pub async fn request(
+    &self,
+    request: &CoreRequest,
+  ) -> mogh_error::Result<(
+    u16,
+    Box<serde_json::value::RawValue>,
+  )> {
+    let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+    let request = WsRequest {
+      id,
+      request: serde_json::value::to_raw_value(request)
+        .context("Failed to serialize the request")?,
+      traceparent: None,
+    };
+    let (tx, rx) = oneshot::channel();
+    {
+      let mut requests = lock(&self.requests);
+      if requests.len() >= MAX_CORE_REQUESTS {
+        return Err(
+          anyhow!("Too many requests in flight to the device")
+            .status_code(StatusCode::SERVICE_UNAVAILABLE),
+        );
+      }
+      requests.insert(id, tx);
+    }
+    let closed = self
+      .outbound
+      .try_send(CoreWsFrame::Request(request))
+      .is_err()
+      || self.is_cancelled();
+    if closed {
+      lock(&self.requests).remove(&id);
+      return Err(
+        anyhow!("The device connection is closed or busy")
+          .status_code(StatusCode::SERVICE_UNAVAILABLE),
+      );
+    }
+    match tokio::time::timeout(CORE_REQUEST_TIMEOUT, rx).await {
+      Ok(Ok(response)) => Ok((response.status, response.body)),
+      Ok(Err(_)) => Err(
+        anyhow!("The device disconnected before answering")
+          .status_code(StatusCode::SERVICE_UNAVAILABLE),
+      ),
+      Err(_) => {
+        lock(&self.requests).remove(&id);
+        Err(
+          anyhow!(
+            "The device did not answer within {}s (a periphery \
+            older than the request answers nothing)",
+            CORE_REQUEST_TIMEOUT.as_secs()
+          )
+          .status_code(StatusCode::SERVICE_UNAVAILABLE),
+        )
+      }
+    }
+  }
+
+  /// The device answered Core's request with this id.
+  pub(crate) fn answer_request(&self, response: WsResponse) {
+    let tx = lock(&self.requests).remove(&response.id);
+    if let Some(tx) = tx {
+      // The waiter may have timed out meanwhile.
+      let _ = tx.send(response);
+    }
+  }
+
+  /// Fails every request of Core's still in flight: the connection
+  /// is going away, nothing will answer them.
+  pub(crate) fn drain_requests(&self) {
+    lock(&self.requests).clear();
   }
 
   pub fn bump_last_seen(&self) {
@@ -541,6 +642,87 @@ mod tests {
   };
 
   use super::*;
+
+  fn test_connection(
+    outbound: mpsc::Sender<CoreWsFrame>,
+  ) -> Arc<DeviceConnection> {
+    use cicada_client::entities::typeid::ResourceId as _;
+    let device: DeviceRecord = serde_json::from_value(
+      serde_json::json!({
+        "id": DeviceId::from_u128(1),
+        "name": "test-device",
+        "enabled": true,
+        "groups": [],
+        "public_keys": [],
+        "cidr_whitelist": [],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+      }),
+    )
+    .unwrap();
+    DeviceConnection::new(
+      device,
+      String::from("test-key"),
+      None,
+      "127.0.0.1".parse().unwrap(),
+      String::from("0.26.0"),
+      None,
+      Vec::new(),
+      Interest::default(),
+      outbound,
+    )
+  }
+
+  /// Core's own requests: answered by id, failed by the drain, and
+  /// refused once the connection is cancelled.
+  #[tokio::test]
+  async fn core_requests_round_trip() {
+    use cicada_client::api::ws::ReviewKubernetesToken;
+    let (outbound, mut rx) = mpsc::channel(8);
+    let conn = test_connection(outbound);
+    let request = CoreRequest::ReviewKubernetesToken(
+      ReviewKubernetesToken {
+        token: String::from("the-token"),
+        audiences: vec![String::from("aud")],
+      },
+    );
+
+    // The answering device: reads the frame, answers by id.
+    let answering = conn.clone();
+    let wait = tokio::spawn(async move {
+      let Some(CoreWsFrame::Request(sent)) = rx.recv().await else {
+        panic!("no request frame");
+      };
+      answering.answer_request(WsResponse {
+        id: sent.id,
+        status: 200,
+        body: serde_json::value::to_raw_value(
+          &serde_json::json!({ "authenticated": true }),
+        )
+        .unwrap(),
+      });
+    });
+    let (status, body) = conn.request(&request).await.unwrap();
+    wait.await.unwrap();
+    assert_eq!(status, 200);
+    assert!(body.get().contains("authenticated"));
+
+    // A drained request fails as unavailable rather than hanging.
+    let draining = conn.clone();
+    let drain = tokio::spawn(async move {
+      tokio::time::sleep(std::time::Duration::from_millis(50))
+        .await;
+      draining.drain_requests();
+    });
+    let failed = conn.request(&request).await.unwrap_err();
+    drain.await.unwrap();
+    assert_eq!(failed.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // A cancelled connection refuses new requests outright.
+    conn.cancel(None);
+    let refused = conn.request(&request).await.unwrap_err();
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+  }
 
   fn interest(
     filesystems: &[&str],

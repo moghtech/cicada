@@ -72,6 +72,28 @@ pub async fn seal_login_provider_secret<A: AssociatedData>(
   seal_under(encryption_key, plaintext, associated_data).await
 }
 
+/// [seal_app_secret] for a trusted issuer's reviewer credential
+/// (the bearer token presented to a cluster's TokenReview API),
+/// which rests only under an explicitly chosen app key, like a
+/// login provider's client secret ([seal_login_provider_secret]).
+/// 409 while no app key is chosen, with the other refusals of
+/// [seal_app_secret].
+pub async fn seal_trusted_issuer_secret<A: AssociatedData>(
+  plaintext: &[u8],
+  associated_data: &A,
+) -> mogh_error::Result<(EncryptionKeyRecord, EncryptedData)> {
+  let encryption_key = query::encryption_key::app_encryption_key()
+    .await?
+    .filter(|key| key.app)
+    .context(
+      "No app key is chosen: choose an app key first. A trusted \
+      issuer's reviewer credential rests only under the app key \
+      (choosing it takes an admin), never under a fallback key",
+    )
+    .status_code(StatusCode::CONFLICT)?;
+  seal_under(encryption_key, plaintext, associated_data).await
+}
+
 /// Loads the picked key (see [seal_app_secret] for the refusals)
 /// and seals the secret under it.
 async fn seal_under<A: AssociatedData>(
