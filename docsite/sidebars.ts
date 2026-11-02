@@ -19,14 +19,24 @@ const sidebars: SidebarsConfig = {
     },
     "environments",
     "filesystems",
+    "templates",
     "encryption",
     "providers",
-    "templates",
-    "mounts",
-    "systemd",
-    "kubernetes",
-    "application-loader",
     "checkpoints",
+    {
+      type: "category",
+      label: "Delivery",
+      link: {
+        type: "doc",
+        id: "delivery/index",
+      },
+      items: [
+        "delivery/mounts",
+        "delivery/application-loader",
+        "delivery/systemd",
+        "delivery/kubernetes",
+      ],
+    },
     {
       type: "category",
       label: "Access Control",
@@ -34,23 +44,25 @@ const sidebars: SidebarsConfig = {
         type: "doc",
         id: "access-control/index",
       },
-      items: ["access-control/roles-and-capabilities"],
-    },
-    "audit-logs",
-    {
-      type: "category",
-      label: "Ecosystem",
-      link: {
-        type: "doc",
-        id: "ecosystem/index",
-      },
       items: [
-        "ecosystem/api",
-        "ecosystem/vault-api",
-        "ecosystem/terraform",
-        "ecosystem/development",
+        "access-control/roles-and-capabilities",
+        "access-control/audit-logs",
       ],
     },
+    {
+      type: "category",
+      label: "Integrations",
+      link: {
+        type: "doc",
+        id: "integrations/index",
+      },
+      items: [
+        "integrations/api",
+        "integrations/vault-api",
+        "integrations/terraform",
+      ],
+    },
+    "development",
   ],
 };
 

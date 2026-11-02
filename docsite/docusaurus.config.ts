@@ -47,6 +47,7 @@ const config: Config = {
       {
         docs: {
           sidebarPath: "./sidebars.ts",
+          sidebarCollapsible: true,
           editUrl: "https://github.com/moghtech/cicada/tree/main/docsite",
         },
         blog: false,
@@ -71,11 +72,6 @@ const config: Config = {
 
   themeConfig: {
     image: "img/mogh-512x512.png",
-    docs: {
-      sidebar: {
-        autoCollapseCategories: true,
-      },
-    },
     navbar: {
       title: "CICADA",
       hideOnScroll: true,

@@ -37,7 +37,7 @@ const FeatureList: FeatureItem[] = [
     ),
   },
   {
-    title: "Central Filesystems",
+    title: "Files and Filesystems",
     icon: FolderTree,
     to: "/docs/filesystems",
     description: (
@@ -86,7 +86,7 @@ const FeatureList: FeatureItem[] = [
     ),
   },
   {
-    title: "Manage Encryption",
+    title: "Encrypted at Rest",
     icon: Lock,
     to: "/docs/encryption",
     description: (
@@ -121,7 +121,7 @@ const FeatureList: FeatureItem[] = [
     ),
   },
   {
-    title: "OpenAPI and Terraform",
+    title: "API and Terraform",
     icon: Code,
     to: "/docs/ecosystem/api",
     description: (
