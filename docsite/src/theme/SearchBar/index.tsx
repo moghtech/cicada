@@ -6,10 +6,10 @@ const quickLinks = [
   { label: "Getting Started", to: "/docs/intro" },
   { label: "Setup Cicada Core", to: "/docs/setup" },
   { label: "Connect Devices", to: "/docs/setup/connect-devices" },
-  { label: "Filesystems", to: "/docs/filesystems" },
   { label: "Secrets and Environments", to: "/docs/environments" },
+  { label: "Filesystems", to: "/docs/filesystems" },
   { label: "Templates", to: "/docs/templates" },
-  { label: "Mounting on Devices", to: "/docs/mounts" },
+  { label: "Mounting on Devices", to: "/docs/delivery/mounts" },
   { label: "Access Control", to: "/docs/access-control" },
   { label: "Encryption Keys", to: "/docs/encryption" },
 ];

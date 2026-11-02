@@ -118,7 +118,7 @@ Once both are running, open `http://localhost:3220` and login with the `init_adm
 
 ### Periphery
 
-Periphery registers itself with an [onboarding key](../setup/connect-devices.mdx#onboard-with-an-onboarding-key). Create one on the Onboarding Keys page, copy the value, and use it with `onboarding_key` in `.dev/periphery.config.toml`. Then run Periphery in another terminal.
+Periphery registers itself with an [onboarding key](./setup/connect-devices.mdx#onboard-with-an-onboarding-key). Create one on the Onboarding Keys page, copy the value, and use it with `onboarding_key` in `.dev/periphery.config.toml`. Then run Periphery in another terminal.
 
 ```sh
 run dev-periphery  # CICADA_CONFIG_PATH=.dev/periphery.config.toml cargo run -p cicada_periphery

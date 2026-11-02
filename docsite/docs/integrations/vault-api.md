@@ -140,7 +140,7 @@ jobs:
 
 ## Reading Cicada from External Secrets Operator
 
-With the Kubernetes cluster [trusted as an issuer](../kubernetes.md#trust-the-cluster), the operator's `SecretStore` can log in with its service account token.
+With the Kubernetes cluster [trusted as an issuer](../delivery/kubernetes.md#trust-the-cluster), the operator's `SecretStore` can log in with its service account token.
 
 ```yaml
 apiVersion: external-secrets.io/v1

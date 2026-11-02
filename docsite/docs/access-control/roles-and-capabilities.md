@@ -190,7 +190,7 @@ The role capabilities are global. They allow users to manage both the [built-in 
 
 ### Audit log
 
-`log:read` is global. It allows clients to read the [audit logs](../audit-logs.md) only within the scope of what the client is granted by other policies, see [Viewing the audit trail](../audit-logs.md#viewing-the-audit-trail). It cannot be granted to devices.
+`log:read` is global. It allows clients to read the [audit logs](./audit-logs.md) only within the scope of what the client is granted by other policies, see [Viewing the audit trail](./audit-logs.md#viewing-the-audit-trail). It cannot be granted to devices.
 
 | Capability | Scope | Description                                       |
 | ---------- | ----- | ------------------------------------------------- |

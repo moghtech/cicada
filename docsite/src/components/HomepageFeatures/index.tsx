@@ -63,7 +63,7 @@ const FeatureList: FeatureItem[] = [
   {
     title: "In-Memory Delivery",
     icon: MemoryStick,
-    to: "/docs/mounts",
+    to: "/docs/delivery/mounts",
     description: (
       <>
         Files and Secrets are delivered to applications directly via API or
@@ -123,7 +123,7 @@ const FeatureList: FeatureItem[] = [
   {
     title: "API and Terraform",
     icon: Code,
-    to: "/docs/ecosystem/api",
+    to: "/docs/integrations/api",
     description: (
       <>
         OpenAPI spec, Vault-compatible API, Rust + TypeScript clients and

@@ -118,9 +118,9 @@ const config: Config = {
         {
           title: "Ecosystem",
           items: [
-            { label: "API", to: "/docs/ecosystem/api" },
-            { label: "Terraform", to: "/docs/ecosystem/terraform" },
-            { label: "Development", to: "/docs/ecosystem/development" },
+            { label: "API", to: "/docs/integrations/api" },
+            { label: "Terraform", to: "/docs/integrations/terraform" },
+            { label: "Development", to: "/docs/development" },
           ],
         },
         {

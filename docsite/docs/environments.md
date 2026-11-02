@@ -70,7 +70,7 @@ An environment's `name` is one path segment, and its **path** is the ancestor na
 | At most 255 bytes                                                             | A file name's limit on most filesystems                                                     |
 | None of `+`, `,`, `&`, `\|`, `;`, `?`, `=`, or a line break                   | These characters may be used in mount specs (`env=app/prod+shared`)                         |
 
-**Secret names** are unique _within_ an environment, so the same name can exist in different environments. A secret name can be up to 1024 bytes long, and may use `/` for Vault style paths. See [name rules](./ecosystem/api.md#name-rules) for more details.
+**Secret names** are unique _within_ an environment, so the same name can exist in different environments. A secret name can be up to 1024 bytes long, and may use `/` for Vault style paths. See [name rules](./integrations/api.md#name-rules) for more details.
 
 ## Environment files
 
@@ -125,7 +125,7 @@ resource "cicada_environment_env_file" "prod" {
 
 ### Change detection
 
-Devices consume environments directly using [environment mounts](./mounts.md#environment-mounts) and need to know when any values are updated. To this end, they use `GetEnvironmentsFingerprint` for a cheap opaque hash over an environment set's secret material. Mounts compare that instead of the values themselves to drive change detection. When a change is detected, it arrives on the downstream tmpfs in realtime, and triggers any configured [change hooks](./mounts.md#change-hooks).
+Devices consume environments directly using [environment mounts](./delivery/mounts.md#environment-mounts) and need to know when any values are updated. To this end, they use `GetEnvironmentsFingerprint` for a cheap opaque hash over an environment set's secret material. Mounts compare that instead of the values themselves to drive change detection. When a change is detected, it arrives on the downstream tmpfs in realtime, and triggers any configured [change hooks](./delivery/mounts.md#change-hooks).
 
 :::info
 Some external mappings cannot provide a fingerprint, so those secrets only update at the reconcile interval rather than realtime. This can be because the external credential is missing the required permissions, see [Credential permissions](#credential-permissions).
@@ -222,7 +222,7 @@ resource "cicada_secret_mapping" "upstream_prod" {
 
 #### Chaining Cicadas
 
-Mappings can chain across Cicadas, for example a Cicada `A` mapping an environment of `B` that maps one of `C`. Each request carries the ids of the Cicadas it passed through, and a Cicada finding its own id among them refuses the request with `508 Loop Detected`. Requests past **8 Cicada hops** are refused the same way. A Vault provider pointed at another Cicada's [Vault compatible API](./ecosystem/vault-api.md) also carries the id and hop count to perform the same checks.
+Mappings can chain across Cicadas, for example a Cicada `A` mapping an environment of `B` that maps one of `C`. Each request carries the ids of the Cicadas it passed through, and a Cicada finding its own id among them refuses the request with `508 Loop Detected`. Requests past **8 Cicada hops** are refused the same way. A Vault provider pointed at another Cicada's [Vault compatible API](./integrations/vault-api.md) also carries the id and hop count to perform the same checks.
 
 ### Vault / OpenBao secrets
 

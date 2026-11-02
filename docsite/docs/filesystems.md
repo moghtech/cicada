@@ -1,8 +1,8 @@
 # Filesystems
 
-A **Filesystem** is a named tree of folders and files. The contents are stored [encrypted at rest](./encryption.md) like secrets, so they can hold sensitive information inline. They can also [reference secrets](./templates.md) and Cicada will interpolate them on delivery. You manage them in the Cicada UI or using [Terraform](./ecosystem/terraform.md#files-and-folders), and applications load them in memory without raw secrets touching any disk.
+A **Filesystem** is a named tree of folders and files. The contents are stored [encrypted at rest](./encryption.md) like secrets, so they can hold sensitive information inline. They can also [reference secrets](./templates.md) and Cicada will interpolate them on delivery. You manage them in the Cicada UI or using [Terraform](./integrations/terraform.md#files-and-folders), and applications load them in memory without raw secrets touching any disk.
 
-Ideally applications load files directly over the Cicada API, but that needs [support in the application](./application-loader.md). Otherwise the Periphery agent delivers the files to applications by syncing them into RAM-backed tmpfs directories. See [Mounting on Devices](./mounts.md).
+Ideally applications load files directly over the Cicada API, but that needs [support in the application](./delivery/application-loader.md). Otherwise the Periphery agent delivers the files to applications by syncing them into RAM-backed tmpfs directories. See [Mounting on Devices](./delivery/mounts.md).
 
 ## Configuration
 
@@ -12,12 +12,12 @@ Each folder or file carries can carry own settings, while the filesystem holds t
 | ---------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
 | **Checkpointing mode** | `Enabled` (filesystem), `Inherit` (nodes)                                          | Whether edits to the file automatically record version history, see [Checkpoints](./checkpoints.md).                                                                                                       | filesystem, folder, file |
 | **Interpolation mode** | `Enabled` (filesystem), `Inherit` (nodes)                                          | The secret reference format, ie. `[[SECRET_NAME]]` vs `{{SECRET_NAME}}` vs `${SECRET_NAME}`. See [Templates](./templates.md). `Brackets`, `CurlyBrackets`, `EnvVar`, `Disabled`, or `Inherit` (node only). | filesystem, folder, file |
-| **Permission**         | **Read-only**: `0500` (folders) / `0400` (files)<br/>**Writable**: `0700` / `0600` | The permission mode applied to files on delivery. The owner is set by the mount's `uid` / `gid`, see [Local file permissions](./mounts.md#local-file-permissions).                                         | file, folder             |
+| **Permission**         | **Read-only**: `0500` (folders) / `0400` (files)<br/>**Writable**: `0700` / `0600` | The permission mode applied to files on delivery. The owner is set by the mount's `uid` / `gid`, see [Local file permissions](./delivery/mounts.md#local-file-permissions).                                         | file, folder             |
 
 A node set to `Inherit` (the default) gets it's value from the containing filesystem. A filesystem has nothing to inherit from, so `Inherit` there is refused with `400`.
 
 :::info
-A filesystem's name is its mount directory on devices, so it is a single path component of at most 255 bytes. It cannot contain `,`, `|`, `;`, `?`, or a line break. See the [name rules](./ecosystem/api.md#name-rules) for the full list.
+A filesystem's name is its mount directory on devices, so it is a single path component of at most 255 bytes. It cannot contain `,`, `|`, `;`, `?`, or a line break. See the [name rules](./integrations/api.md#name-rules) for the full list.
 :::
 
 :::warning
@@ -26,7 +26,7 @@ Renaming a filesystem changes its mount on every device, as well as the group wh
 
 ## Interpolation and Environment Layering
 
-Files can interpolate `[[PLACEHOLDERS]]` with secret environments, governed by the file's interpolation mode. The environments are chosen per [device mount](./mounts.md), with the `env=` parameter.
+Files can interpolate `[[PLACEHOLDERS]]` with secret environments, governed by the file's interpolation mode. The environments are chosen per [device mount](./delivery/mounts.md), with the `env=` parameter.
 
 #### Periphery example
 
@@ -38,7 +38,7 @@ filesystems = ["app|env=app/staging"]
 filesystems = ["app|env=shared+app/prod"]
 ```
 
-#### Komodo example (see [Application loader](./application-loader.md))
+#### Komodo example (see [Application loader](./delivery/application-loader.md))
 
 ```bash
 KOMODO_CONFIG_PATHS="cicada://komodo/core.config.toml?env=shared+komodo/prod"
@@ -65,7 +65,7 @@ The [encryption key](./encryption.md) protecting file contents is **filesystem-w
 
 ## Terraform
 
-Filesystems and their files can be managed as code with the [terraform provider](./ecosystem/terraform.md). Keep each file as a real file on disk next to the terraform config (`.gitignore` if needed), and read it with the `file()` function. This way you keep editor support and syntax highlighting.
+Filesystems and their files can be managed as code with the [terraform provider](./integrations/terraform.md). Keep each file as a real file on disk next to the terraform config (`.gitignore` if needed), and read it with the `file()` function. This way you keep editor support and syntax highlighting.
 
 :::warning
 The file contents end up in the Terraform state, so [protect it accordingly](https://developer.hashicorp.com/terraform/language/manage-sensitive-data).

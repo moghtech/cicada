@@ -220,7 +220,7 @@ resource "cicada_encryption_key" "wrapped" {
 
 - The provider acts on the remote as one of that Cicada's users, see [the Cicada provider](./providers.md#cicada). That user needs to hold `encryption_key:wrap` on the remote key to use it with the KMS API. The user can attain this grant through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) granting the [`encryption_key:wrap` capability](./access-control/roles-and-capabilities.md#encryption-keys).
 - The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [For all keys](#for-all-keys), in case the remote Cicada is not accessible.
-- Every wrap and unwrap lands in the remote's [audit trail](./audit-logs.md) and names the key.
+- Every wrap and unwrap lands in the remote's [audit trail](./access-control/audit-logs.md) and names the key.
 
 :::warning
 Deleting the wrapping key on the remote Cicada, or unsetting its `kms` flag there, makes this key unloadable. Without the backed up create-response key, the data may not be recoverable. Archiving the remote key only pauses wrap and unwrap until it is restored. Archiving or deleting the key here never touches the remote one. Treat the remote key's lifecycle as part of your [backup plan](./setup/backup.md).
@@ -387,7 +387,7 @@ The `plaintext` is never stored by Cicada, nor revealed in any logs.
 
 ### Access control
 
-In addition to being limited to keys with `kms = true`, KMS API access is also restricted to users holding `encryption_key:wrap` on the key's scope. The remote user must be granted access through a [policy](./access-control/index.md#policies) naming the capability and the encryption key (see example below). Every KMS API request (including refusals) is recorded in the [audit trail](./audit-logs.md), naming the user and key. The plaintext is never stored in the database or exposed through any logs.
+In addition to being limited to keys with `kms = true`, KMS API access is also restricted to users holding `encryption_key:wrap` on the key's scope. The remote user must be granted access through a [policy](./access-control/index.md#policies) naming the capability and the encryption key (see example below). Every KMS API request (including refusals) is recorded in the [audit trail](./access-control/audit-logs.md), naming the user and key. The plaintext is never stored in the database or exposed through any logs.
 
 ```hcl
 # The remote user of a consuming Cicada uses the key through a policy.
@@ -457,7 +457,7 @@ curl -X POST https://cicada.example.com/write/RotateEncryptionKey \
 
 ### Terraform example
 
-In [Terraform](./ecosystem/terraform.md), `lifecycle { create_before_destroy = true }` on every `cicada_encryption_key` makes a replacement create the new key, re-point every `encryption_key` reference, and delete the old key last.
+In [Terraform](./integrations/terraform.md), `lifecycle { create_before_destroy = true }` on every `cicada_encryption_key` makes a replacement create the new key, re-point every `encryption_key` reference, and delete the old key last.
 
 A version number in the configuration can trigger that replacement. The built-in `terraform_data` resource holds the version, and the key's `replace_triggered_by` replaces the key when it changes. The key's `name` (and in some cases `path`) must carry the version too, since both keys exist while the rotation is happening, and key names have to be unique.
 
@@ -556,7 +556,7 @@ From then on, bumping the version rotates the key as above. The first rotation c
 
 ## Ciphers
 
-Keys can be configured to encrypt with one of two AEAD ciphers. The cipher can be changed at any time with `UpdateEncryptionKey`, on the key page, or with [Terraform](./ecosystem/terraform.md#encryption-keys-and-rotation). A change re-encrypts everything under the key with the new cipher. Both ciphers use the same 32-byte master key, so the key material (ie. used for initialization) stays the same.
+Keys can be configured to encrypt with one of two AEAD ciphers. The cipher can be changed at any time with `UpdateEncryptionKey`, on the key page, or with [Terraform](./integrations/terraform.md#encryption-keys-and-rotation). A change re-encrypts everything under the key with the new cipher. Both ciphers use the same 32-byte master key, so the key material (ie. used for initialization) stays the same.
 
 | `cipher`                      | Notes                                                                                                                                                                                                                                                                                                                   |
 | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

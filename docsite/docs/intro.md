@@ -10,11 +10,11 @@ Cicada is an application for managing encrypted secrets and configuration files,
 - [**Files and Templates**](./filesystems.md): Manage virtual folders and files locally, or [sync](./filesystems.md#external-filesystem-providers) them from git. Reference secrets inline (`[[SECRET_NAME]]`) and Cicada interpolates them into the delivered files.
 - [**Checkpoint and roll back**](./checkpoints.md): Version history for secrets and files via checkpoints. Data is always archived before destroyed.
 - [**Encrypted at rest**](./encryption.md): Control how data is encrypted with named encryption keys. Manage encryption keys held in memory, on disk, or anchored to an [external KMS](./encryption.md#external-keys).
-- [**Deliver in memory**](./mounts.md): Files are delivered to applications through RAM-backed tmpfs (or live over FUSE), so raw secrets are never written to any disk.
-- [**Manage access centrally**](./access-control/index.md): Granular control for client access and capabilities. All sensitive reads and writes are [recorded for auditing](./audit-logs.md).
+- [**Deliver in memory**](./delivery/mounts.md): Files are delivered to applications through RAM-backed tmpfs (or live over FUSE), so raw secrets are never written to any disk.
+- [**Manage access centrally**](./access-control/index.md): Granular control for client access and capabilities. All sensitive reads and writes are [recorded for auditing](./access-control/audit-logs.md).
 - [**SSO and workload authentication**](./setup/authentication.mdx): User sign-on supports **username/password**, **2FA**, **OIDC w/ group mapping**, and **platform login**.
 
-It works well alongside [Komodo](https://komo.do) for container management, but can be used with a wide range of tooling, including first-class support for [systemd services](./systemd.md) and [Kubernetes](./kubernetes.md).
+It works well alongside [Komodo](https://komo.do) for container management, but can be used with a wide range of tooling, including first-class support for [systemd services](./delivery/systemd.md) and [Kubernetes](./delivery/kubernetes.md).
 
 ## Architecture
 
@@ -89,7 +89,7 @@ In this example, Grafana reads both variables from the files using the environme
 ### Additional notes
 
 - `depends_on` with `condition: service_healthy` prevents Grafana from starting until every mount finished its first sync using the Periphery image's built-in healthcheck.
-- Using `uid=` gives ownership to the grafana user, important so grafana can read them. See [secret directory mounts](./mounts.md#secret-directory-mounts) for more information on the available options.
+- Using `uid=` gives ownership to the grafana user, important so grafana can read them. See [secret directory mounts](./delivery/mounts.md#secret-directory-mounts) for more information on the available options.
 
 ## Example 2: Deliver config files
 
@@ -113,7 +113,7 @@ Two prometheus environments hold values for dev and prod:
 | `prometheus/dev`  | `app.dev.internal:8080`  | `dev-scrape-password`  |
 | `prometheus/prod` | `app.prod.internal:8080` | `prod-scrape-password` |
 
-In the example below, Periphery will render the file to tmpfs under `/run/cicada/prometheus`, and from there the file is passed to Prometheus through a bind mount. A Periphery [change hook](./mounts.md#change-hooks) (`CICADA_HOOKS`) triggers a restart whenever the rendered file changes. The `env=` parameter is the only difference between dev and prod deployments.
+In the example below, Periphery will render the file to tmpfs under `/run/cicada/prometheus`, and from there the file is passed to Prometheus through a bind mount. A Periphery [change hook](./delivery/mounts.md#change-hooks) (`CICADA_HOOKS`) triggers a restart whenever the rendered file changes. The `env=` parameter is the only difference between dev and prod deployments.
 
 ```yaml
 services:
@@ -158,7 +158,7 @@ volumes:
 
 - Editing the config or a secret re-renders within a second, and the change hook restarts Prometheus automatically.
 - The hook fires only when the bytes on disk actually changed, so a Periphery restart or upgrade doesn't affect the Prometheus container.
-- Prometheus can also reload with an API call instead of a container restart. Replace `container=prometheus` with `http=http://prometheus:9090/-/reload` and remove the socket mount. Note that Prometheus needs `--web.enable-lifecycle` for this capability. See [change hooks](./mounts.md#change-hooks) for more information.
+- Prometheus can also reload with an API call instead of a container restart. Replace `container=prometheus` with `http=http://prometheus:9090/-/reload` and remove the socket mount. Note that Prometheus needs `--web.enable-lifecycle` for this capability. See [change hooks](./delivery/mounts.md#change-hooks) for more information.
 - The tmpfs lifecycle is independent of Periphery. Mounts to containers survive agent restarts without breaking, and contents clear on shutdown by default.
 
 ## Example 3: Short-lived jobs
@@ -168,7 +168,7 @@ A job needs credentials for a minute, not for the life of a service. One example
 The ACME client [lego](https://go-acme.github.io/lego/) is used here to renew TLS certificates using a DNS-01 challenge.
 This example loads a DNS provider token from a Cicada environment and writes the certificates back to a Cicada filesystem.
 Your reverse proxies can then load the certificates using Cicada Periphery on any host,
-and restart automatically using [change hooks](./mounts.md#change-hooks), closing the certificate renewal loop.
+and restart automatically using [change hooks](./delivery/mounts.md#change-hooks), closing the certificate renewal loop.
 
 ```yaml
 services:
@@ -263,24 +263,24 @@ services:
       - keys:/config/keys
 ```
 
-Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The path component names the filesystem and file subpath, and `?env=` picks the environments to interpolate. [See the full path spec here.](./application-loader#paths)
+Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The path component names the filesystem and file subpath, and `?env=` picks the environments to interpolate. [See the full path spec here.](./delivery/application-loader.md#paths)
 
 Komodo (or whatever application) connects to Cicada as a **device**, just like Periphery.
 
 - Authenticates with an Ed25519 key pair generated on first use, and supports the onboarding key flow.
 - Granted access with the `komodo` group. Devices in this group can read the `komodo` filesystem and environment with no policy ([implied access](./access-control/index.md#implied-access)).
-- Listed in the UI with its mounts, can be cut off by disabling it, and all activity is recorded in the [audit log](./audit-logs.md) next to other devices.
+- Listed in the UI with its mounts, can be cut off by disabling it, and all activity is recorded in the [audit log](./access-control/audit-logs.md) next to other devices.
 - Rotates its key on the interval or from the device page, and recovers with a [recovery key](./setup/connect-devices.mdx#recovery-keys).
 - With the background thread enabled (by using `CICADA_EXIT_ON_CHANGE`), Komodo gets notified when the configuration changes.
 
-Anything built on the same `mogh_config` library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./application-loader.md) directly.
+Anything built on the same `mogh_config` library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./delivery/application-loader.md) directly.
 
-See [Application Loader](./application-loader.md) for the full reference.
+See [Application Loader](./delivery/application-loader.md) for the full reference.
 
 ## API
 
-Everything is available over a typed HTTP API, with interactive OpenAPI docs served by Cicada at `/docs`. See [API](./ecosystem/api.md). Client libraries are available in Rust and Typescript.
+Everything is available over a typed HTTP API, with interactive OpenAPI docs served by Cicada at `/docs`. See [API](./integrations/api.md). Client libraries are available in Rust and Typescript.
 
 - [**Rust crate**](https://crates.io/crates/cicada_client)
 - [**NPM package**](https://www.npmjs.com/package/cicada_client)
-- [**Terraform provider**](./ecosystem/terraform.md)
+- [**Terraform provider**](./integrations/terraform.md)

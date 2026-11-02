@@ -1,6 +1,6 @@
 # Providers
 
-A **provider** is a connection to an external service. It holds the service's endpoint and authentication method, and "provides" them for any number of other resources to use the service. Clients holding the `provider:` [capabilities](./access-control/roles-and-capabilities.md#providers) may manage providers in the UI, over the [API](./ecosystem/api.md), or with [Terraform](./ecosystem/terraform.md).
+A **provider** is a connection to an external service. It holds the service's endpoint and authentication method, and "provides" them for any number of other resources to use the service. Clients holding the `provider:` [capabilities](./access-control/roles-and-capabilities.md#providers) may manage providers in the UI, over the [API](./integrations/api.md), or with [Terraform](./integrations/terraform.md).
 
 ```mermaid
 flowchart LR
@@ -45,7 +45,7 @@ Endpoints are plain base URLs without a trailing slash.
 Cicada will never send a stored credential to a new endpoint. Otherwise, a client could change the endpoint to a server of their own to exfiltrate the credential. Therefore, any update changing the `endpoint` of a provider must also supply the credential in the same update, or the update is refused. The same goes for a Barbican or OVH KMS provider's `auth_endpoint`, and for a Cicada provider's `credential_id`.
 
 - A provider holding no credential, inline or on files, changes its endpoint freely. One example is a git provider for public repositories. Creating a provider is unaffected.
-- The provider pages in the UI ask for the credential again when the endpoint changes. The [Terraform provider](./ecosystem/terraform.md) will send the configured one along in the update request.
+- The provider pages in the UI ask for the credential again when the endpoint changes. The [Terraform provider](./integrations/terraform.md) will send the configured one along in the update request.
 
 ## Credentials
 
@@ -93,8 +93,8 @@ The provider authenticates as a dedicated non-admin user of the remote, granted 
 | Method                | Attributes                                   | Meaning                                                                                                                                                                                                                                                                                          |
 | --------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Workload identity** | `jwt_path`                                   | A token file the platform issues and rotates, such as a projected Kubernetes service account token. It is exchanged at the remote's `/auth/token` for a short-lived Cicada token, and a [trusted issuer](./setup/authentication.mdx#trusted-issuers) rule on the remote names the workload user. |
-| **Signing key**       | `credential` / `token_path`                  | The private key of one of the remote user's [signing keys](./ecosystem/api.md#signing-keys), with `credential_id` empty. Each request is signed for the host of the remote Cicada's address, and the private key never leaves this Cicada.                                                       |
-| **API key**           | `credential_id`, `credential` / `token_path` | The API key (`K_…_K`) of the remote user, with its secret (`S_…_S`) as the credential. The secret is sent only to the remote's `CreateApiToken` endpoint, which returns a one hour [API token](./ecosystem/api.md#short-lived-api-tokens) used for subsequent requests.                          |
+| **Signing key**       | `credential` / `token_path`                  | The private key of one of the remote user's [signing keys](./integrations/api.md#signing-keys), with `credential_id` empty. Each request is signed for the host of the remote Cicada's address, and the private key never leaves this Cicada.                                                       |
+| **API key**           | `credential_id`, `credential` / `token_path` | The API key (`K_…_K`) of the remote user, with its secret (`S_…_S`) as the credential. The secret is sent only to the remote's `CreateApiToken` endpoint, which returns a one hour [API token](./integrations/api.md#short-lived-api-tokens) used for subsequent requests.                          |
 
 `auth_endpoint` does not apply. The remote user creates its keys on its **Profile** page, one per provider, so each can be rotated or revoked on its own.
 

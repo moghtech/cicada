@@ -1,6 +1,6 @@
 # Templates
 
-Files in [filesystems](./filesystems.md) can reference [secrets](./environments.md) by name. On delivery, the references are **interpolated** with the environments selected on the [mount](./mounts.md).
+Files in [filesystems](./filesystems.md) can reference [secrets](./environments.md) by name. On delivery, the references are **interpolated** with the environments selected on the [mount](./delivery/mounts.md).
 
 ```yaml
 database:
@@ -33,7 +33,7 @@ The reference syntax is set per filesystem and overridden per file. Pick differe
 
 ## Select environments
 
-[Filesystem mounts](./mounts.md#filesystem-mounts) select the secret environments to interpolate with `env=`. Each is first expanded to its ancestors (a child [inherits](./environments.md#environments) its parents), then they apply in order, with environments later in the list winning on name collisions. see [Combining environments](./environments.md#combining-environments).
+[Filesystem mounts](./delivery/mounts.md#filesystem-mounts) select the secret environments to interpolate with `env=`. Each is first expanded to its ancestors (a child [inherits](./environments.md#environments) its parents), then they apply in order, with environments later in the list winning on name collisions. see [Combining environments](./environments.md#combining-environments).
 
 ```toml
 filesystems = ["app|env=app/prod"]

@@ -1,11 +1,11 @@
 # Kubernetes
 
-Cicada supports multiple ways to distribute configuration and secrets to Kubernetes pods. Cicada Core can be run [inside](./setup/index.mdx#deploy-on-a-kubernetes-cluster) or outside the cluster, and nothing Cicada-specific has to run in the pods.
+Cicada supports multiple ways to distribute configuration and secrets to Kubernetes pods. Cicada Core can be run [inside](../setup/index.mdx#deploy-on-a-kubernetes-cluster) or outside the cluster, and nothing Cicada-specific has to run in the pods.
 
 - [A Periphery Deployment](#periphery-writing-secrets-and-configmaps) can keep Kubernetes **Secrets and ConfigMaps** in sync with Cicada and performs a **rolling restart** on the workloads when there are changes.
 - [Periphery can run as a sidecar](#periphery-as-a-sidecar) and deliver files through tmpfs, and restart or signal the workloads when there are changes.
 - [Applications can embed the loader](#application-loader) to load directly from the Cicada API.
-- Existing cluster tooling such as the [**Secrets Store CSI driver**](#secrets-store-csi-driver) and [**External Secrets Operator**](#external-secrets-operator) read Cicada through its [Vault Compatible API](./ecosystem/vault-api.md).
+- Existing cluster tooling such as the [**Secrets Store CSI driver**](#secrets-store-csi-driver) and [**External Secrets Operator**](#external-secrets-operator) read Cicada through its [Vault Compatible API](../integrations/vault-api.md).
 
 Every flow authenticates to Cicada with its own **service account token**. No long-lived Cicada credentials are required.
 
@@ -31,7 +31,7 @@ flowchart LR
 
 ## Trust the cluster
 
-Each flow requires the cluster to be a Cicada [trusted issuer](./setup/authentication.mdx#trusted-issuers). Cluster service accounts are then matched to rules via their `sub` claim. The `issuer_url` is the `issuer` of the cluster's discovery document:
+Each flow requires the cluster to be a Cicada [trusted issuer](../setup/authentication.mdx#trusted-issuers). Cluster service accounts are then matched to rules via their `sub` claim. The `issuer_url` is the `issuer` of the cluster's discovery document:
 
 ```bash
 kubectl get --raw /.well-known/openid-configuration | jq -r .issuer   # Get the issuer_url
@@ -195,12 +195,12 @@ resource "cicada_onboarding_key" "periphery" {
 ```
 
 :::info
-`sub` is `system:serviceaccount:<namespace>:<name>`. The namespace and the account name are also available as the nested claims `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name`, so one rule can match every service account of a namespace. See [Rule matching](./setup/authentication.mdx#rule-matching).
+`sub` is `system:serviceaccount:<namespace>:<name>`. The namespace and the account name are also available as the nested claims `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name`, so one rule can match every service account of a namespace. See [Rule matching](../setup/authentication.mdx#rule-matching).
 :::
 
 ## Cicada with a workload identity
 
-Cicada itself can log in to a provider with the pod's service account instead of holding a static credential. A projected token volume gives the pod a file containing the token, which the provider `jwt_path` points at. Vault accepts the token through its Kubernetes or JWT auth method, another Cicada Core through a [trusted issuer](./setup/authentication.mdx#trusted-issuers), and Keystone through its federated login. See [Credentials](./providers.md#credentials).
+Cicada itself can log in to a provider with the pod's service account instead of holding a static credential. A projected token volume gives the pod a file containing the token, which the provider `jwt_path` points at. Vault accepts the token through its Kubernetes or JWT auth method, another Cicada Core through a [trusted issuer](../setup/authentication.mdx#trusted-issuers), and Keystone through its federated login. See [Credentials](../providers.md#credentials).
 
 ```yaml title="Cicada Core deployment, excerpt"
 spec:
@@ -302,7 +302,7 @@ roleRef:
 
 ### 2. Create the onboarding key and grants
 
-The onboarding key binds to the Periphery [trusted issuer rule](#trust-the-cluster), so a pod onboards with its service account token. The onboarding key's [groups](./access-control/index.md) must give access to the required environments and filesystem. The **delete after disconnect** window automatically deletes the device of a pod that is replaced, since every pod onboards as a new device.
+The onboarding key binds to the Periphery [trusted issuer rule](#trust-the-cluster), so a pod onboards with its service account token. The onboarding key's [groups](../access-control/index.md) must give access to the required environments and filesystem. The **delete after disconnect** window automatically deletes the device of a pod that is replaced, since every pod onboards as a new device.
 
 ```hcl title="main.tf"
 resource "cicada_onboarding_key" "periphery" {
@@ -349,7 +349,7 @@ resource "cicada_policy" "apps" {
 
 ### 3. Create the Periphery Deployment
 
-The Periphery pod gets a projected token for Cicada's audience, which Periphery uses [to onboard](./setup/connect-devices.mdx#onboard-with-a-platform-token) as a device. The mounts name the Secret and the ConfigMap to write, and the hook the Deployment to roll. When running Periphery inside a pod, the cluster's API, the namespace, and the service account's token require no additonal configuration.
+The Periphery pod gets a projected token for Cicada's audience, which Periphery uses [to onboard](../setup/connect-devices.mdx#onboard-with-a-platform-token) as a device. The mounts name the Secret and the ConfigMap to write, and the hook the Deployment to roll. When running Periphery inside a pod, the cluster's API, the namespace, and the service account's token require no additonal configuration.
 
 ```yaml title="periphery.yaml"
 apiVersion: apps/v1
@@ -511,7 +511,7 @@ spec:
 
 ## Application loader
 
-An application that reads its configuration through the [loader](./application-loader.md) needs nothing else in the pod. It onboards with the same projected token and loads its configuration straight from Cicada into memory. Applications built on `mogh_config` do this with no code by taking `cicada://` paths wherever they accept configuration files, so the pod below runs [Komodo](https://komo.do/) from the same `core.config.toml` as the [Komodo example](./intro.md#loading-komodo-configuration-from-cicada). It will exit on a change for the kubelet to restart with the new configuration.
+An application that reads its configuration through the [loader](./application-loader.md) needs nothing else in the pod. It onboards with the same projected token and loads its configuration straight from Cicada into memory. Applications built on `mogh_config` do this with no code by taking `cicada://` paths wherever they accept configuration files, so the pod below runs [Komodo](https://komo.do/) from the same `core.config.toml` as the [Komodo example](../intro.md#loading-komodo-configuration-from-cicada). It will exit on a change for the kubelet to restart with the new configuration.
 
 ```yaml title="komodo.yaml"
 spec:
@@ -568,7 +568,7 @@ spec:
 
 ## Secrets Store CSI driver
 
-The [Secrets Store CSI driver](https://secrets-store-csi-driver.sigs.k8s.io/) with HashiCorp's Vault provider mounts secrets as files into a pod. The contents are fetched when the pod starts and refreshed by the driver's rotation poll. The provider logs in with the **pod's own** service account token, so each service account still gets a trusted issuer rule of its own (or a single rule matching the namespace), with each given [groups](./access-control/index.md) to read the required environments.
+The [Secrets Store CSI driver](https://secrets-store-csi-driver.sigs.k8s.io/) with HashiCorp's Vault provider mounts secrets as files into a pod. The contents are fetched when the pod starts and refreshed by the driver's rotation poll. The provider logs in with the **pod's own** service account token, so each service account still gets a trusted issuer rule of its own (or a single rule matching the namespace), with each given [groups](../access-control/index.md) to read the required environments.
 
 ```bash
 helm upgrade --install csi-secrets-store secrets-store-csi-driver \
@@ -621,12 +621,12 @@ spec:
 #### Additional notes
 
 - The pod starts once the provider has logged in and written the files, at which point `/mnt/secrets/db-password` holds the value. A change in Cicada reaches the file on the next rotation poll.
-- The provider logs in once per pod and keeps the token until it expires, so a pod's login is recorded again in the [audit log](./audit-logs.md) every `token_ttl_secs` of its rule.
+- The provider logs in once per pod and keeps the token until it expires, so a pod's login is recorded again in the [audit log](../access-control/audit-logs.md) every `token_ttl_secs` of its rule.
 - The Vault chart runs only the CSI provider here (`server.enabled=false`). The agent cache is off, since Cicada's tokens are not renewable leases.
 
 ## External Secrets Operator
 
-An [External Secrets Operator](https://external-secrets.io/) `SecretStore` logs in with the operator's service account token through the Cicada vault apis's Kubernetes auth path, naming the [trusted issuer rule](#trust-the-cluster) as its role. Each `ExternalSecret` reads secrets by their environment path into a Kubernetes Secret that the operator refreshes every `refreshInterval`. The trusted issuer rule must be given [groups](./access-control/index.md) to read the required environments.
+An [External Secrets Operator](https://external-secrets.io/) `SecretStore` logs in with the operator's service account token through the Cicada vault apis's Kubernetes auth path, naming the [trusted issuer rule](#trust-the-cluster) as its role. Each `ExternalSecret` reads secrets by their environment path into a Kubernetes Secret that the operator refreshes every `refreshInterval`. The trusted issuer rule must be given [groups](../access-control/index.md) to read the required environments.
 
 ```hcl title="main.tf"
 resource "cicada_policy" "external_secrets" {
@@ -684,6 +684,6 @@ spec:
 #### Additional notes
 
 - The operator requests the token for its `serviceAccountRef` in the store's namespace, so the service account lives there and match the `sub` claim in the trusted issuer rule. A `ClusterSecretStore` names the namespace in the ref instead.
-- Cicada issues the operator a batch token for the rule's `token_ttl_secs`, which the operator renews by logging in again. All logins are recorded in the [audit log](./audit-logs.md).
+- Cicada issues the operator a batch token for the rule's `token_ttl_secs`, which the operator renews by logging in again. All logins are recorded in the [audit log](../access-control/audit-logs.md).
 - `PushSecret` is not supported, since Cicada secrets carry no custom metadata.
-- More details at [Reading Cicada from External Secrets Operator](./ecosystem/vault-api.md#reading-cicada-from-external-secrets-operator).
+- More details at [Reading Cicada from External Secrets Operator](../integrations/vault-api.md#reading-cicada-from-external-secrets-operator).

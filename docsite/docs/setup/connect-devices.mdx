@@ -2,7 +2,7 @@
 
 A **device** is an application or machine loading configuration from Cicada Core. They authenticate with Cicada by signing requests using an Ed25519 private key.
 
-While integrated applications can [load directly from Cicada](../application-loader.md), others can use the **Cicada Periphery** agent to deliver configuration and secrets to applications. It does so by writing [environments](../environments.md) and [filesystems](../mounts.md) to files on a local tmpfs, with applications loading from the files. For more information, see [Mounting on Devices](../mounts.md).
+While integrated applications can [load directly from Cicada](../delivery/application-loader.md), others can use the **Cicada Periphery** agent to deliver configuration and secrets to applications. It does so by writing [environments](../environments.md) and [filesystems](../delivery/mounts.md) to files on a local tmpfs, with applications loading from the files. For more information, see [Mounting on Devices](../delivery/mounts.md).
 
 Devices are registered with Cicada through the onboarding flow.
 
@@ -29,7 +29,7 @@ CICADA_DEVICE_NAME="my-device"
 - A key can be bound to a **trusted issuer rule** instead of a key pair. Devices then onboard with a platform token, for example one issued by a Kubernetes cluster. See [Onboard with a platform token](#onboard-with-a-platform-token).
 - Onboarding can only create a _new_ device. If an existing device's key expires, use a [recovery key](#recovery-keys) to re-authenticate or delete the device to re-onboard.
 
-The same key in [Terraform](../ecosystem/terraform.md):
+The same key in [Terraform](../integrations/terraform.md):
 
 ```hcl title="main.tf"
 resource "cicada_onboarding_key" "app" {
@@ -50,7 +50,7 @@ output "onboarding_key" {
 
 ## Run Periphery with Docker Compose
 
-The default setup uses tmpfs mounts under `/run/cicada`, which needs no special privileges since `/run` is usually a RAM-backed tmpfs. The Periphery images only work with `tmpfs` mode, while [FUSE mounts](../mounts.md#fuse-mounts) are supported by running the [binary on the host](#run-the-binary-directly).
+The default setup uses tmpfs mounts under `/run/cicada`, which needs no special privileges since `/run` is usually a RAM-backed tmpfs. The Periphery images only work with `tmpfs` mode, while [FUSE mounts](../delivery/mounts.md#fuse-mounts) are supported by running the [binary on the host](#run-the-binary-directly).
 
 ```bash
 wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/periphery.compose.yaml
@@ -75,13 +75,13 @@ Set the environment in the compose file. Every variable here is also a field of 
 
 | Variable                                               | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CICADA_ADDRESS`                                       | The address of Cicada. Must be reachable from the device. The [Terraform provider](../ecosystem/terraform.md) reads the same variable.                                                                                                                                                                                                                                                                                             |
-| `CICADA_ENVIRONMENTS`                                  | Optional. [Environment mounts](../mounts.md#environment-mounts), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                                     |
-| `CICADA_FILESYSTEMS`                                   | Optional. [Filesystem mounts](../mounts.md), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                                                         |
-| `CICADA_HOOKS`, `CICADA_CONTAINER_HOST`                | Optional. Set [change hooks](../mounts.md#change-hooks) for the containers reading the above mounts. `container=` actions need the container engine's socket (Docker's or Podman's) bound into the container, or `CICADA_CONTAINER_HOST` pointing at a socket proxy. `CICADA_DOCKER_HOST` is accepted as an alias.                                                                                                                 |
-| `CICADA_KUBERNETES_API`, `CICADA_KUBERNETES_NAMESPACE` | Optional. The cluster API that [Kubernetes mounts](../kubernetes.md#3-create-the-periphery-deployment) and `rollout=` hooks connect to, and the default namespace of the Secrets, ConfigMaps, and workloads they name without a `namespace=` of their own. Inside a pod, both default to the pod's own cluster and namespace, with the token and CA mounted into it (`CICADA_KUBERNETES_TOKEN_PATH`, `CICADA_KUBERNETES_CA_PATH`). |
+| `CICADA_ADDRESS`                                       | The address of Cicada. Must be reachable from the device. The [Terraform provider](../integrations/terraform.md) reads the same variable.                                                                                                                                                                                                                                                                                             |
+| `CICADA_ENVIRONMENTS`                                  | Optional. [Environment mounts](../delivery/mounts.md#environment-mounts), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                                     |
+| `CICADA_FILESYSTEMS`                                   | Optional. [Filesystem mounts](../delivery/mounts.md), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                                                         |
+| `CICADA_HOOKS`, `CICADA_CONTAINER_HOST`                | Optional. Set [change hooks](../delivery/mounts.md#change-hooks) for the containers reading the above mounts. `container=` actions need the container engine's socket (Docker's or Podman's) bound into the container, or `CICADA_CONTAINER_HOST` pointing at a socket proxy. `CICADA_DOCKER_HOST` is accepted as an alias.                                                                                                                 |
+| `CICADA_KUBERNETES_API`, `CICADA_KUBERNETES_NAMESPACE` | Optional. The cluster API that [Kubernetes mounts](../delivery/kubernetes.md#3-create-the-periphery-deployment) and `rollout=` hooks connect to, and the default namespace of the Secrets, ConfigMaps, and workloads they name without a `namespace=` of their own. Inside a pod, both default to the pod's own cluster and namespace, with the token and CA mounted into it (`CICADA_KUBERNETES_TOKEN_PATH`, `CICADA_KUBERNETES_CA_PATH`). |
 | `CICADA_AUTO_SHUTDOWN`                                 | Optional. Take Periphery down after a fixed period of time, starting when every mount reports ready, see [Auto Shutdown](#auto-shutdown).                                                                                                                                                                                                                                                                                          |
-| `CICADA_RUN_WITHOUT_MOUNTS`                            | Optional. Keep running with no mounts configured instead of exiting with nothing to do. For a dedicated [token review](../kubernetes.md#token-review) Periphery.                                                                                                                                                                                                                                                               |
+| `CICADA_RUN_WITHOUT_MOUNTS`                            | Optional. Keep running with no mounts configured instead of exiting with nothing to do. For a dedicated [token review](../delivery/kubernetes.md#token-review) Periphery.                                                                                                                                                                                                                                                               |
 | `CICADA_ONBOARDING_KEY`                                | Optional. The [onboarding key](#onboard-with-an-onboarding-key). Accepts `CICADA_ONBOARDING_KEY_FILE` using a path instead. Used only when onboarding                                                                                                                                                                                                                                                                              |
 | `CICADA_ONBOARDING_TOKEN`                              | Optional. A platform token to onboard with instead of an onboarding key, see [Onboard with a platform token](#onboard-with-a-platform-token). Can be the token itself, or read from a file using `file:<path>` (eg. a projected token the kubelet rotates). Also accepts `CICADA_ONBOARDING_KEY_FILE` (just the path _without_ the `file:` prefix). Used only when onboarding                                                      |
 | `CICADA_DEVICE_NAME`                                   | The device's name. Must be unique. Used only when onboarding                                                                                                                                                                                                                                                                                                                                                                       |
@@ -93,7 +93,7 @@ Every variable also has a `_FILE` form, the path of a file holding its value (a 
 
 ### Onboarding first start
 
-On first start, Periphery generates its private key (persisted in the `keys` volume), registers with the onboarding key, and opens its websocket. Once the device is registered, the onboarding key is no longer needed. The same flow also applies for applications using the [direct loader](../application-loader.md).
+On first start, Periphery generates its private key (persisted in the `keys` volume), registers with the onboarding key, and opens its websocket. Once the device is registered, the onboarding key is no longer needed. The same flow also applies for applications using the [direct loader](../delivery/application-loader.md).
 
 :::note
 Onboarding needs a `CICADA_DEVICE_NAME` and one of `CICADA_ONBOARDING_KEY` or `CICADA_ONBOARDING_TOKEN` set (both set is a startup error). Without them, Periphery logs that it cannot authenticate and retries. None are required or used again after onboarding.
@@ -163,7 +163,7 @@ sequenceDiagram
     P->>C: connect to websocket, signed with the device key
 ```
 
-1. Trust the cluster as an issuer, with a rule matching the service account. The issuer is the `issuer` of `kubectl get --raw /.well-known/openid-configuration`. Managed clusters expose the JWKs at the issuer endpoint, which works with the default `Discovery` key source. A cluster which doesn't expose a discovery endpoint can verify with a [Token review issuer](../kubernetes.md#token-review) instead. Use its `review_in_cluster` mode when Cicada Core runs in the cluster. See [Trust the cluster](../kubernetes.md#trust-the-cluster) for all options.
+1. Trust the cluster as an issuer, with a rule matching the service account. The issuer is the `issuer` of `kubectl get --raw /.well-known/openid-configuration`. Managed clusters expose the JWKs at the issuer endpoint, which works with the default `Discovery` key source. A cluster which doesn't expose a discovery endpoint can verify with a [Token review issuer](../delivery/kubernetes.md#token-review) instead. Use its `review_in_cluster` mode when Cicada Core runs in the cluster. See [Trust the cluster](../delivery/kubernetes.md#trust-the-cluster) for all options.
 
 ```hcl title="main.tf"
 # Admins can also manage on the Login page.
@@ -231,9 +231,9 @@ spec:
   - A request from outside the key's source IP ranges is refused with `403`
   - Periphery retries a refused token with the same backoff as a refused key, reading the key file again each time in case it is rotated.
 - Only one onboarding key is allowed per rule. A disabled or expired key still claims the rule and trying to create another onboarding key with the same rule will be refused.
-- The device is created exactly as when using a regular onboarding key. The key's groups, source IPs, key max age, and delete after disconnect window apply. The [audit log](../audit-logs.md) records `CreateDevice` with the onboarding key as its actor.
+- The device is created exactly as when using a regular onboarding key. The key's groups, source IPs, key max age, and delete after disconnect window apply. The [audit log](../access-control/audit-logs.md) records `CreateDevice` with the onboarding key as its actor.
 - After onboarding, the device authenticates with its own key. The token is presented again only for re-onboarding when Cicada no longer recognizes the device (a pod recreated without its key volume, a device deleted). Since the token is all it takes to register a device with the key's groups, keep it short lived (the projected volume's `expirationSeconds`) and make the rule match only the service account meant to onboard: `sub` should be `system:serviceaccount:<namespace>:<name>`. The namespace and the account name can be used to further narrow the claims, which are available as `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name` (see [rule matching](./authentication.mdx#rule-matching)).
-- Applications using the [direct loader](../application-loader.md) can also leverage platform onboarding with `CICADA_ONBOARDING_TOKEN`.
+- Applications using the [direct loader](../delivery/application-loader.md) can also leverage platform onboarding with `CICADA_ONBOARDING_TOKEN`.
 
 ## Run the binary directly
 
@@ -283,7 +283,7 @@ WantedBy=multi-user.target
 
 #### Use the mounts
 
-Apart from running outside of a container, Periphery in systemd behaves the same as the containerized version. It also allows for the usage of [`exec=` type change hooks](../mounts.md#exec-run-a-command) to restart any systemd services dependent on the mounts. See [Systemd services](../systemd.md) for example usage.
+Apart from running outside of a container, Periphery in systemd behaves the same as the containerized version. It also allows for the usage of [`exec=` type change hooks](../delivery/mounts.md#exec-run-a-command) to restart any systemd services dependent on the mounts. See [Systemd services](../delivery/systemd.md) for example usage.
 
 #### Additional notes
 
@@ -297,7 +297,7 @@ Apart from running outside of a container, Periphery in systemd behaves the same
 
 ### FUSE mounts
 
-While the container images serve tmpfs mounts only, running on the host enables the usage of [FUSE mounts](../mounts.md#fuse-mounts). Beyond the config above, a FUSE mount needs two things on the host.
+While the container images serve tmpfs mounts only, running on the host enables the usage of [FUSE mounts](../delivery/mounts.md#fuse-mounts). Beyond the config above, a FUSE mount needs two things on the host.
 
 - The `fuse3` package. Periphery unmounts through its `fusermount3`, and mounts through it too when not running as root.
 - `user_allow_other` in `/etc/fuse.conf` when Periphery runs as a non-root user. The mount is made with `allow_other`, so the `uid=` user and any `allow=` uids can reach it, and Periphery decides itself who may read or write. Root needs no such line.
@@ -309,7 +309,7 @@ filesystems = [
 ```
 
 :::warning
-Bind mounting a FUSE mount into a container is fragile: a Periphery restart recreates the filesystem underneath the container, see the note under [FUSE mounts](../mounts.md#fuse-mounts). FUSE mounts are intended only for non-containerized workloads.
+Bind mounting a FUSE mount into a container is fragile: a Periphery restart recreates the filesystem underneath the container, see the note under [FUSE mounts](../delivery/mounts.md#fuse-mounts). FUSE mounts are intended only for non-containerized workloads.
 :::
 
 ## Managing devices
@@ -332,12 +332,12 @@ Keep the device's clock synchronized (NTP), since every signed request carries a
 
 ### Ephemeral devices
 
-[Kubernetes Pods](../kubernetes.md) come and go, and each onboards as a new device. Once a pod is gone, that device will never connect again. In this case, set a **delete after disconnect** window to delete the device once it has been inactive for the specified window. The window must be at least ten minutes, which is longer than a healthy device's longest reconnect gap (`ws_reconnect_max_backoff_secs`).
+[Kubernetes Pods](../delivery/kubernetes.md) come and go, and each onboards as a new device. Once a pod is gone, that device will never connect again. In this case, set a **delete after disconnect** window to delete the device once it has been inactive for the specified window. The window must be at least ten minutes, which is longer than a healthy device's longest reconnect gap (`ws_reconnect_max_backoff_secs`).
 
-- Cicada checks every minute to prune disconnected devices. Each deletion is a `Delete` record by the actor `Core` in the [audit log](../audit-logs.md) (`DeleteEphemeralDevice`).
+- Cicada checks every minute to prune disconnected devices. Each deletion is a `Delete` record by the actor `Core` in the [audit log](../access-control/audit-logs.md) (`DeleteEphemeralDevice`).
 - A **disabled** device is never deleted, no matter the window, since the deletion would let its pod onboard again as a fresh, enabled device. If this situation arises, disable (or delete) the associated onboarding key, or narrow the trusted issuer rule. Afterwards the device can be safely deleted without allowing reconnection.
 
-In [Terraform](../ecosystem/terraform.md), the window is set on the onboarding key for the devices it onboards, or on a device directly:
+In [Terraform](../integrations/terraform.md), the window is set on the onboarding key for the devices it onboards, or on a device directly:
 
 ```hcl title="main.tf"
 resource "cicada_onboarding_key" "pods" {
@@ -364,7 +364,7 @@ A device is authenticated by its public key, which is transmitted to Cicada in t
 - The list normally holds one key. It may hold two only while the device [rotates](#key-rotation) its key pair, or when a device manager stages a replacement on the device page (requires [`device:credential`](../access-control/roles-and-capabilities.md#devices)) before switching the Periphery's key file.
 - A device always keeps at least one key. If a device manager removes an extra key which a live connection was signed with, that connection is closed.
 
-Devices can be registered outside of the onboarding flow as well. This example creates the device in [Terraform](../ecosystem/terraform.md), with a key pair generated on the device itself:
+Devices can be registered outside of the onboarding flow as well. This example creates the device in [Terraform](../integrations/terraform.md), with a key pair generated on the device itself:
 
 ```hcl title="main.tf"
 # On the device run:
@@ -384,7 +384,7 @@ resource "cicada_device" "app_server" {
 ```
 
 :::info
-A public key already in use is refused with `409`, whether it is another device's, an onboarding key's, or a user's [signing key](../ecosystem/api.md#signing-keys). Invalid public keys (not Ed25519) are refused with `400`.
+A public key already in use is refused with `409`, whether it is another device's, an onboarding key's, or a user's [signing key](../integrations/api.md#signing-keys). Invalid public keys (not Ed25519) are refused with `400`.
 :::
 
 ### Key rotation
@@ -442,11 +442,11 @@ A **recovery key** restores a device whose own key no longer works because it ex
 - While the device's existing keys authenticate successfuly, Periphery ignores the recovery key and warns that it can be removed. A used one left in the environment does nothing.
 - Without a recovery key, a Periphery whose key file was lost cannot onboard again under the same name, since Cicada reports the name taken. Trying to onboard again will log this failure, then retry with backoff until the device is deleted.
 - The device page lists its recovery keys as active, expired, or consumed, and they are deleted with the device.
-- Devices that are standalone applications (embedding the [loader](../application-loader.md)) can recover the same way.
+- Devices that are standalone applications (embedding the [loader](../delivery/application-loader.md)) can recover the same way.
 
 ## Device connection
 
-Devices like Periphery hold one websocket to Cicada (`/ws`) which carries its API traffic by default. Cicada tracks what environments and filesystems they consume, and any changes to these tracked data sources are immediately pushed to the relevant connected devices. A full reconcile sync runs at least every `default_sync_interval` to bound staleness against anything that push cannot detect. See [Syncing](../mounts.md#syncing) for the mount-side behavior.
+Devices like Periphery hold one websocket to Cicada (`/ws`) which carries its API traffic by default. Cicada tracks what environments and filesystems they consume, and any changes to these tracked data sources are immediately pushed to the relevant connected devices. A full reconcile sync runs at least every `default_sync_interval` to bound staleness against anything that push cannot detect. See [Syncing](../delivery/mounts.md#syncing) for the mount-side behavior.
 
 | State                     | Mounts                                                                                                                                   | Reconnect                                                                                                                             |
 | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -454,14 +454,14 @@ Devices like Periphery hold one websocket to Cicada (`/ws`) which carries its AP
 | Down (Cicada unreachable) | Keep serving their last-synced contents; FUSE reads fail fast instead of hanging                                                         | Exponential backoff up to `ws_reconnect_max_backoff_secs` (`300` by default), and a full sync on every reconnect so nothing is missed |
 | Refused (`401` / `403`)   | Keep serving their last-synced contents                                                                                                  | Periphery finds out why from that answer or by asking over http, and waits at least 15 seconds before trying again                    |
 
-- Each device's page in the UI shows whether it is **connected**, when it was **last seen**, the agent and **version** it runs (Periphery, or `cicada_loader` for an [application loading its configuration directly](../application-loader.md)), and the **mounts** it declared (`Loader` entries for files and environment stacks an application holds in memory).
+- Each device's page in the UI shows whether it is **connected**, when it was **last seen**, the agent and **version** it runs (Periphery, or `cicada_loader` for an [application loading its configuration directly](../delivery/application-loader.md)), and the **mounts** it declared (`Loader` entries for files and environment stacks an application holds in memory).
 - **Force sync** on a connected device's page pushes an immediate full sync of every mount, bypassing the change-detection gates.
 
 See the annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) for full details.
 
 ### HTTP transport fallback
 
-If websockets cannot be carried reliably, set `default_transport = "http"` and mount syncs ride plain signed HTTP requests instead. Individual mounts can also pick their own with the `transport=ws|http` [spec parameter](../mounts.md#common-spec-parameters). Onboarding / recovery work the same either way.
+If websockets cannot be carried reliably, set `default_transport = "http"` and mount syncs ride plain signed HTTP requests instead. Individual mounts can also pick their own with the `transport=ws|http` [spec parameter](../delivery/mounts.md#common-spec-parameters). Onboarding / recovery work the same either way.
 
 ```toml
 default_transport = "http"     # CICADA_DEFAULT_TRANSPORT, default "ws"
@@ -473,8 +473,8 @@ default_sync_interval = "60s"  # CICADA_DEFAULT_SYNC_INTERVAL: http mounts poll 
 
 ## Upgrading Cicada and devices
 
-Cicada and its devices upgrade independently. Devices here means Periphery and applications embedding the [loader](../application-loader.md). Releases keep the request signatures and the websocket protocol stable, so a device keeps working across Cicada upgrades and can be upgraded at its own pace. The release notes call out any exception.
+Cicada and its devices upgrade independently. Devices here means Periphery and applications embedding the [loader](../delivery/application-loader.md). Releases keep the request signatures and the websocket protocol stable, so a device keeps working across Cicada upgrades and can be upgraded at its own pace. The release notes call out any exception.
 
 - **Cicada**: [back up](./backup.md) the database first. Cicada runs any required migrations to the database during startup, and migrations only run forward.
 - **While Cicada restarts**: devices keep serving their last-synced mounts and reconnect with backoff, same as when the [connection](#device-connection) is down. On reconnect they run a full sync, so no data which changed in between is missed.
-- **Periphery** upgrades by pulling the new image or replacing the binary. Its tmpfs mounts stay in place across the restart (see [Mounts](../mounts.md#tmpfs-mounts)). Applications embedding the loader pick up a new `cicada_loader` (or `mogh_config`) like any other dependency update.
+- **Periphery** upgrades by pulling the new image or replacing the binary. Its tmpfs mounts stay in place across the restart (see [Mounts](../delivery/mounts.md#tmpfs-mounts)). Applications embedding the loader pick up a new `cicada_loader` (or `mogh_config`) like any other dependency update.

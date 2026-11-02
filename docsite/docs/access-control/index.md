@@ -138,7 +138,7 @@ A role is a named set of capabilities. Cicada ships built-in roles such as `read
 
 #### Built-in roles
 
-Policies grant a built-in role by its name, as in `roles = ["writer"]`. Built-in roles may be customized, but can also be kept locked at its upstream [definition](./roles-and-capabilities.md#roles) by keeping `auto_update` enabled. This option resets the role to the built-in definition at every start. With `auto_update` enabled, the built-in roles will be kept up to date with future version of Cicada. The Terraform provider's [`cicada_builtin_role`](../ecosystem/terraform.md#roles) allows for easy customization of the built-in roles. Destroying the resource resets the role with `auto_update` enabled.
+Policies grant a built-in role by its name, as in `roles = ["writer"]`. Built-in roles may be customized, but can also be kept locked at its upstream [definition](./roles-and-capabilities.md#roles) by keeping `auto_update` enabled. This option resets the role to the built-in definition at every start. With `auto_update` enabled, the built-in roles will be kept up to date with future version of Cicada. The Terraform provider's [`cicada_builtin_role`](../integrations/terraform.md#roles) allows for easy customization of the built-in roles. Destroying the resource resets the role with `auto_update` enabled.
 
 #### Custom roles
 
@@ -346,7 +346,7 @@ The first user to sign up becomes an enabled admin. Cicada can also [create that
 
 ### Signing keys and API keys
 
-Signing keys and API keys let tools and scripts act as a user. Both carry the full permissions of their user. A [signing key](../ecosystem/api.md#signing-keys) signs each request with a private key to authenticate, while the private key itself is never directly transmitted or exposed. An [API key](../ecosystem/api.md#authentication) sends its secret with every request, but can also mint [short-lived API tokens](../ecosystem/api.md#short-lived-api-tokens) to limit direct secret exposure. The [API docs](../ecosystem/api.md#signing-keys) compare the two.
+Signing keys and API keys let tools and scripts act as a user. Both carry the full permissions of their user. A [signing key](../integrations/api.md#signing-keys) signs each request with a private key to authenticate, while the private key itself is never directly transmitted or exposed. An [API key](../integrations/api.md#authentication) sends its secret with every request, but can also mint [short-lived API tokens](../integrations/api.md#short-lived-api-tokens) to limit direct secret exposure. The [API docs](../integrations/api.md#signing-keys) compare the two.
 
 - A user may only create their own keys from the profile page. Creating one requires a recent login.
 - A key can be disabled, given an expiry, and restricted by [source IP whitelist](#source-ip-whitelists).
@@ -436,7 +436,7 @@ The [identity capabilities](./roles-and-capabilities.md#users) on the `manager` 
 
 ### Paths on the Cicada host
 
-Some fields point Cicada Core to absolute paths on its own disk. Setting or changing one requires an **admin** for both creates and updates. The reason is that whoever sets both the path and the endpoint can make Cicada read any file on the host and send it to a server of their choice. That may include the JWT secret, which is enough to forge an admin's session and break out of the access control system. The admin path rule keeps this power only with admins, who hold every capability anyway. A [Terraform workspace](../ecosystem/terraform.md) managing these sensitive fields requires an admin credential and should be highly protected.
+Some fields point Cicada Core to absolute paths on its own disk. Setting or changing one requires an **admin** for both creates and updates. The reason is that whoever sets both the path and the endpoint can make Cicada read any file on the host and send it to a server of their choice. That may include the JWT secret, which is enough to forge an admin's session and break out of the access control system. The admin path rule keeps this power only with admins, who hold every capability anyway. A [Terraform workspace](../integrations/terraform.md) managing these sensitive fields requires an admin credential and should be highly protected.
 
 | Field                                                                    | Resource                                                             |
 | ------------------------------------------------------------------------ | -------------------------------------------------------------------- |
@@ -589,7 +589,7 @@ resource "cicada_policy" "payments_editors" {
 
 ### Single writer, many readers
 
-One client may write a filesystem while many devices read it. This example has a single writer loading TLS certificates via DNS-01 challenge, which storing both certificates and DNS account credentials in the filesystem. The credentials are only for the writers, so a [path entry](#filesystem-path-entries) is used to grant readers only the certificates under `certs/*`. Proxy devices mount this folder on tmpfs and use [change hooks](../mounts.md#container-restart-or-signal-containers) to reload the reverse proxy when certificates change.
+One client may write a filesystem while many devices read it. This example has a single writer loading TLS certificates via DNS-01 challenge, which storing both certificates and DNS account credentials in the filesystem. The credentials are only for the writers, so a [path entry](#filesystem-path-entries) is used to grant readers only the certificates under `certs/*`. Proxy devices mount this folder on tmpfs and use [change hooks](../delivery/mounts.md#container-restart-or-signal-containers) to reload the reverse proxy when certificates change.
 
 ```hcl
 resource "cicada_filesystem" "tls" {

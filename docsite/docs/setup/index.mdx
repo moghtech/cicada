@@ -119,14 +119,14 @@ Cicada and Periphery read configuration from environment variables and config fi
 
 | Variable                      | Meaning                                                                                                                                                                              | Default            |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ |
-| `CICADA_CONFIG_PATHS`         | The files or folders to load config from. TOML, JSON, and YAML are all supported. Cicada also supports `cicada://` paths to load [from another Cicada](../application-loader.md)     | `/config` (Cicada) |
+| `CICADA_CONFIG_PATHS`         | The files or folders to load config from. TOML, JSON, and YAML are all supported. Cicada also supports `cicada://` paths to load [from another Cicada](../delivery/application-loader.md)     | `/config` (Cicada) |
 | `CICADA_CONFIG_KEYWORDS`      | Inside folder paths: only files matching these wildcard patterns load.                                                                                                               | `*config.*`        |
 | `CICADA_MERGE_NESTED_CONFIG`  | How several config files combine: nested tables are merged.                                                                                                                          | `true`             |
 | `CICADA_EXTEND_CONFIG_ARRAYS` | How several config files combine: arrays are extended.                                                                                                                               | `true`             |
 | `CICADA_CONFIG_DEBUG`         | Cicada only. Prints which config files and variables load, to debug config loading. Does not print values for security. Periphery prints the same with `CICADA_LOGGING_LEVEL=debug`. | `false`            |
 
 - An empty environment variable ("") counts as unset. A config file's value will load underneath.
-- List options accept a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`), with each entry trimmed and blank ones dropped. The one exception is Periphery's [mount and hook specs](../mounts.md), which are separated by `;` instead, as the specs themselves may contain commas.
+- List options accept a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`), with each entry trimmed and blank ones dropped. The one exception is Periphery's [mount and hook specs](../delivery/mounts.md), which are separated by `;` instead, as the specs themselves may contain commas.
 - Some variables also have a second name (`CICADA_CONFIG_PATH` for `CICADA_CONFIG_PATHS`, `CICADA_GITHUB_OAUTH_ID` for `CICADA_GITHUB_OAUTH_CLIENT_ID`).
 - A `.env` file in the working directory is also loaded.
 
@@ -170,7 +170,7 @@ The init admin user is only created on a startup with no users in the database. 
 
 ### Init admin signing key
 
-The init admin can also be configured with a [signing public key](../ecosystem/api.md#signing-keys) usable from the first start. An bootstrap automation such as the [Terraform provider](../ecosystem/terraform.md) can then be given the associated private key for a hands-free setup.
+The init admin can also be configured with a [signing public key](../integrations/api.md#signing-keys) usable from the first start. An bootstrap automation such as the [Terraform provider](../integrations/terraform.md) can then be given the associated private key for a hands-free setup.
 
 ```bash
 openssl genpkey -algorithm ed25519 -out cicada.key  # the private key, give to Terraform.
@@ -186,7 +186,7 @@ environment:
 ```
 
 :::info
-The init admin signing key is a regular [signing key](../ecosystem/api.md#signing-keys) after the init user creation process on first start. Afterwards the admin can disable or delete it, and it won't be recreated on later restarts even when left on the environment.
+The init admin signing key is a regular [signing key](../integrations/api.md#signing-keys) after the init user creation process on first start. Afterwards the admin can disable or delete it, and it won't be recreated on later restarts even when left on the environment.
 :::
 
 ## Additional notes

@@ -1,6 +1,6 @@
 # Mounting on Devices
 
-The Periphery agent delivers [environments](./environments.md) and [filesystems](./filesystems.md) to a device as **mounts**. An [environment mount](#environment-mounts) writes the secrets of one or more environments to either a `.env` file, a directory of secret files, or as a Kubernetes Secret. A [filesystem mount](#filesystem-mounts) delivers a filesystem's files to either a tmpfs, a FUSE mount, or a Kubernetes Secret / ConfigMap. Mounts are declared in the Periphery config through [mount specs](#common-spec-parameters).
+The Periphery agent delivers [environments](../environments.md) and [filesystems](../filesystems.md) to a device as **mounts**. An [environment mount](#environment-mounts) writes the secrets of one or more environments to either a `.env` file, a directory of secret files, or as a Kubernetes Secret. A [filesystem mount](#filesystem-mounts) delivers a filesystem's files to either a tmpfs, a FUSE mount, or a Kubernetes Secret / ConfigMap. Mounts are declared in the Periphery config through [mount specs](#common-spec-parameters).
 
 ```toml title="periphery.config.toml"
 default_mount_root = "/run/cicada"
@@ -27,7 +27,7 @@ If the application reading the files runs as a non-root user, make sure to set a
 
 ## Common spec parameters
 
-A mount spec begins with **the source to mount**. For filesystems, this is just the filesystem name. For environments, multiple can be [combined](./environments.md#combining-environments) with `+` (eg. `shared+app/prod`). The source is then followed by `|`-separated `key=value` parameters in any order. Parameters with fixed choices (eg. `kind=tmpfs`, `transport=HTTP`) match case-insensitively.
+A mount spec begins with **the source to mount**. For filesystems, this is just the filesystem name. For environments, multiple can be [combined](../environments.md#combining-environments) with `+` (eg. `shared+app/prod`). The source is then followed by `|`-separated `key=value` parameters in any order. Parameters with fixed choices (eg. `kind=tmpfs`, `transport=HTTP`) match case-insensitively.
 
 The following parameters are the same on an environment and a filesystem mount. Each variant also has additional parameters, listed under [Environment mounts](#environment-mounts) and [Filesystem mounts](#filesystem-mounts).
 
@@ -36,7 +36,7 @@ The following parameters are the same on an environment and a filesystem mount. 
 | `uid=`       |             | periphery user                   | Owner uid of the delivered files. By default no user besides the owner (and root) can read them (see [Local file permissions](#local-file-permissions)).                  |
 | `gid=`       |             | same as `uid`                    | Owner gid of the delivered files.                                                                                                                                         |
 | `sync=`      | `interval=` | `default_sync_interval` (`300s`) | Configures the backup reconcile interval. Changes normally arrive in realtime, pushed over the websocket, so this is a maximum staleness bound (see [Syncing](#syncing)). |
-| `transport=` |             | `default_transport` (`ws`)       | `ws` or `http`. See [Device connection](./setup/connect-devices.mdx#device-connection).                                                                                   |
+| `transport=` |             | `default_transport` (`ws`)       | `ws` or `http`. See [Device connection](../setup/connect-devices.mdx#device-connection).                                                                                   |
 | `clear=`     |             | `true`                           | Clear the delivered file contents on Periphery shutdown. The contents are cleared by truncation. `clear=false` keeps the contents available across restarts.              |
 
 :::warning
@@ -45,7 +45,7 @@ When running Periphery inside a container, mounts can only reach the host (and o
 
 ## Environment mounts
 
-An environment mount syncs the secrets of one or more [environments](./environments.md). They can be written in multiple ways, as required by the consuming application:
+An environment mount syncs the secrets of one or more [environments](../environments.md). They can be written in multiple ways, as required by the consuming application:
 
 | Kind                 | Written as                                                       |
 | -------------------- | ---------------------------------------------------------------- |
@@ -76,8 +76,8 @@ On top of the [common parameters](#common-spec-parameters), environment mounts a
 
 #### Additional notes
 
-- Entries resolved through [secret mappings](./environments.md#external-secret-providers) are included.
-- The device must have [read access](./access-control/index.md) to every listed environment.
+- Entries resolved through [secret mappings](../environments.md#external-secret-providers) are included.
+- The device must have [read access](../access-control/index.md) to every listed environment.
 - An integrated application can load typesafe environments directly through the [loader](./application-loader.md).
 - Changes are pushed over the websocket and new values generally land within a second, triggering any configured [change hooks](#change-hooks).
 - Make sure to keep the mount under a tmpfs. Periphery warns when it isn't, since the secrets would land on persistent storage.
@@ -134,7 +134,7 @@ Since the directory is emptied of anything that is not a current secret, an abso
 A single Periphery Deployment can serve the entire cluster. Example manifests are available on the [Kubernetes page](./kubernetes.md#periphery-writing-secrets-and-configmaps).
 
 1. [**Create a service account**](./kubernetes.md#1-create-the-service-account-and-role) for Periphery, with a Role allowing it to manage the Secrets of one namespace, or a ClusterRole for every namespace.
-2. [**Create an onboarding key**](./kubernetes.md#2-create-the-onboarding-key-and-grants) bound to the cluster's [trusted issuer](./setup/authentication.mdx#trusted-issuers). This allows the pod to onboard with its service account token. Periphery must have a read grant on all the mounted environments, so make sure to add the necessary groups to the onboarding key.
+2. [**Create an onboarding key**](./kubernetes.md#2-create-the-onboarding-key-and-grants) bound to the cluster's [trusted issuer](../setup/authentication.mdx#trusted-issuers). This allows the pod to onboard with its service account token. Periphery must have a read grant on all the mounted environments, so make sure to add the necessary groups to the onboarding key.
 3. [**Create the Periphery Deployment**](./kubernetes.md#3-create-the-periphery-deployment), with mount specs naming the environments to write, and [`rollout=` hooks](#rollout-restart-a-kubernetes-workload) naming which workload(s) to restart for each mount.
 
 From then on, changes arrive over the websocket and land in the Secret within a second, and the hook restarts the relevant pods.
@@ -168,7 +168,7 @@ On top of the [environment spec parameters](#environment-spec-parameters), envir
 
 ## Filesystem mounts
 
-A filesystem mount syncs the files of a [filesystem](./filesystems.md), with their templates interpolated with the environments named by `env=` (see [Templates](./templates.md)). They are delivered as required by the consuming application:
+A filesystem mount syncs the files of a [filesystem](../filesystems.md), with their templates interpolated with the environments named by `env=` (see [Templates](../templates.md)). They are delivered as required by the consuming application:
 
 | Kind                   | Written as                                                                          |
 | ---------------------- | ----------------------------------------------------------------------------------- |
@@ -196,8 +196,8 @@ On top of the [common parameters](#common-spec-parameters), filesystem mounts ac
 | --------------- | --------------------------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `kind=`         | `type=`                     | `tmpfs`                     | How the files are delivered. `tmpfs`, `fuse`, or `kubernetes` for a [Kubernetes Secret or ConfigMap](#kubernetes-mounts).                                                                                                                                                                    |
 | `local=`        | `mount=`                    | `$default_mount_root/$name` | The local mountpoint. Given as absolute path, or relative to `$default_mount_root/$name`. When a `remote=` is given, its last component is appended by default, so `netbird\|remote=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`. Refused with `kind=kubernetes`. |
-| `remote=`       | `path=`, `folder=`, `file=` | the filesystem root folder  | Deliver only this path inside the Cicada filesystem. Can specify a folder or a single file. See [Single writer, many readers](./access-control/index.md#single-writer-many-readers).                                                                                                         |
-| `env=`          | `envs=`, `environments=`    | none                        | Environments to interpolate in order, with later ones winning. Separate multiple with `,` or `+`. See [Combining environments](./environments.md#combining-environments)                                                                                                                     |
+| `remote=`       | `path=`, `folder=`, `file=` | the filesystem root folder  | Deliver only this path inside the Cicada filesystem. Can specify a folder or a single file. See [Single writer, many readers](../access-control/index.md#single-writer-many-readers).                                                                                                         |
+| `env=`          | `envs=`, `environments=`    | none                        | Environments to interpolate in order, with later ones winning. Separate multiple with `,` or `+`. See [Combining environments](../environments.md#combining-environments)                                                                                                                     |
 | `rw=`           |                             | `false`                     | Make the mount writable. With `kind=tmpfs`, Periphery watches for local changes and syncs them back to Cicada in realtime. With `kind=fuse`, the kernel mount is read-write and writes go straight to the Cicada API. Only accepts UTF-8 text                                                |
 | `interpolated=` |                             | `!rw`                       | Deliver interpolated contents or raw templates                                                                                                                                                                                                                                               |
 | `allow=`        |                             | none                        | `kind=fuse` only. Extra uids granted access, separated with `,` or `+`, and read-only unless suffixed `:rw` (e.g. `allow=1001:rw,1002`).                                                                                                                                                     |
@@ -263,7 +263,7 @@ On top of the [filesystem spec parameters](#filesystem-spec-parameters), filesys
 
 ### FUSE mounts
 
-`kind=fuse` routes filesystem operations directly to the Cicada API over [FUSE](https://www.kernel.org/doc/html/next/filesystems/fuse.html). Apart from a short caching period, every read of a file becomes an API request to Cicada Core through the Periphery FUSE driver. With `rw=true`, writes also go straight to Cicada, with one request per chunk as the kernel hands it to the FUSE driver. FUSE mounts are served by Periphery running as a [binary on the host](./setup/connect-devices.mdx#fuse-mounts), not from the container images.
+`kind=fuse` routes filesystem operations directly to the Cicada API over [FUSE](https://www.kernel.org/doc/html/next/filesystems/fuse.html). Apart from a short caching period, every read of a file becomes an API request to Cicada Core through the Periphery FUSE driver. With `rw=true`, writes also go straight to Cicada, with one request per chunk as the kernel hands it to the FUSE driver. FUSE mounts are served by Periphery running as a [binary on the host](../setup/connect-devices.mdx#fuse-mounts), not from the container images.
 
 :::note
 FUSE mode is not recommended to use with any container mounts due to node stability. For example, Periphery restarts recreate the FUSE filesystem, breaking any active container mounts. The application inside then fails to read anything over the mount paths until its container is also recreated.
@@ -372,7 +372,7 @@ The mounts are then followed by `|`-separated `key=value` parameters in any orde
 | [`container=`](#container-restart-or-signal-containers)           | Restart container(s) named or matched by label through the container engine's API (Docker, Podman), or signal them with `signal=`.                            |
 | [`rollout=`](#rollout-restart-a-kubernetes-workload)              | Roll a Kubernetes Deployment, StatefulSet, or DaemonSet, akin to `kubectl rollout restart`.                                                                   |
 | [`process=`](#process-signal-a-process-in-a-shared-pid-namespace) | Signal a process in a PID namespace Periphery shares, by command name, pid, or pidfile.                                                                       |
-| [`exec=`](#exec-run-a-command)                                    | Execute a shell command. Only for Periphery installs that [run on the directly host](./setup/connect-devices.mdx#run-the-binary-directly), with no container. |
+| [`exec=`](#exec-run-a-command)                                    | Execute a shell command. Only for Periphery installs that [run on the directly host](../setup/connect-devices.mdx#run-the-binary-directly), with no container. |
 
 #### Common parameters
 
@@ -556,7 +556,7 @@ podman run -d --name cicada-periphery \
 
 - Compose's `env_file:` is only read when the container is _created_. A container restart never picks up a changed env file. Instead, bind mount files into the container and have the application read them directly (a `.env` loader, `*_FILE` variables with a [secret directory](#secret-directory-mounts)).
 - A signal reaches the container's PID 1. Applications running as PID 1 must intentionally listen for and handle the signal, which applications may not handle natively. With `init: true` on the container, [`tini`](https://github.com/krallin/tini) is given PID 1 instead of the application, which handles the signals using default signal handling behavior. `HUP` then terminates an application without a handler, and the restart policy on the container brings it back.
-- containerd (`nerdctl`) and CRI-O serve no such API. Under Kubernetes, use [`rollout=`](#rollout-restart-a-kubernetes-workload). On a [binary periphery install](./setup/connect-devices.mdx#run-the-binary-directly), can use [`exec=`](#exec-run-a-command) to invoke the engine's CLI: `exec=nerdctl restart app`.
+- containerd (`nerdctl`) and CRI-O serve no such API. Under Kubernetes, use [`rollout=`](#rollout-restart-a-kubernetes-workload). On a [binary periphery install](../setup/connect-devices.mdx#run-the-binary-directly), can use [`exec=`](#exec-run-a-command) to invoke the engine's CLI: `exec=nerdctl restart app`.
 
 ### `rollout=`: Restart a Kubernetes workload
 
@@ -576,7 +576,7 @@ hooks = [
 
 ### `process=`: Signal a process in a shared PID namespace
 
-`process=<target>|signal=<signal>` sends a signal (`HUP`, `USR1`, `TERM`, or a number) to a process Periphery shares a PID namespace with. This is possible for Periphery setups using a Kubernetes pod with `shareProcessNamespace: true`, or with a [containerless install](./setup/connect-devices.mdx#run-the-binary-directly). Compose setups generally don't work with this method. The target is named one of three ways:
+`process=<target>|signal=<signal>` sends a signal (`HUP`, `USR1`, `TERM`, or a number) to a process Periphery shares a PID namespace with. This is possible for Periphery setups using a Kubernetes pod with `shareProcessNamespace: true`, or with a [containerless install](../setup/connect-devices.mdx#run-the-binary-directly). Compose setups generally don't work with this method. The target is named one of three ways:
 
 | Target           | Description                                                                                                                                                                                                                                         |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -591,7 +591,7 @@ hooks = [
 ### `exec=`: Run a command
 
 :::info
-`exec=` is only for Periphery installs that [run directly on the host](./setup/connect-devices.mdx#run-the-binary-directly), with no container. Container installs should use the other hook types instead. The exception is a custom image carrying the tools a command needs, which also requires `init: true` on the container.
+`exec=` is only for Periphery installs that [run directly on the host](../setup/connect-devices.mdx#run-the-binary-directly), with no container. Container installs should use the other hook types instead. The exception is a custom image carrying the tools a command needs, which also requires `init: true` on the container.
 :::
 
 `exec=<command line>` runs a command of your choosing, such as `systemctl reload nginx` or `nginx -s reload`. The command line is split like a shell would (quotes and escapes honored), but no shell runs it, so variables are not expanded. When it has not exited after `timeout=` (default `60s`), its whole process group is killed, a shell's children included.

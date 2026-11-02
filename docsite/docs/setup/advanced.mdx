@@ -19,7 +19,7 @@ Set `skip_base_policy_creation = true` to skip it, and write every policy yourse
 
 ## Client IP and trusted proxies
 
-The client IP is used with the [rate limiter](#rate-limiting) and the [source IP whitelists](../access-control/index.md#source-ip-whitelists), and is recorded on every [audit log](../audit-logs.md). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
+The client IP is used with the [rate limiter](#rate-limiting) and the [source IP whitelists](../access-control/index.md#source-ip-whitelists), and is recorded on every [audit log](../access-control/audit-logs.md). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
 
 `X-Forwarded-For` is read from the right (where the nearest proxy appended its entry) and skips the hops of additional trusted proxies. The first untrusted address is the client. `X-Real-IP` is only read when there is no `X-Forwarded-For`, and walked the same way.
 
@@ -92,7 +92,7 @@ A reverse proxy or load balancer that keeps idle connections should be configure
 
 ## Signed requests
 
-Devices and [signing keys](../ecosystem/api.md#signing-keys) authenticate by signing each request with an Ed25519 private key. Cicada stores the associated public key, which is matched against request signatures to identify the client. Two things on Cicada's side influence whether a signed request is accepted:
+Devices and [signing keys](../integrations/api.md#signing-keys) authenticate by signing each request with an Ed25519 private key. Cicada stores the associated public key, which is matched against request signatures to identify the client. Two things on Cicada's side influence whether a signed request is accepted:
 
 | Error (`401`)                                                                   | Cause                                                                                                 | Fix                                                                                                        |
 | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -110,7 +110,7 @@ extra_hosts = ["http://cicada-core:9220", "http://10.0.0.5:9220"]
 
 - Entries take the form of `host`, an http(s) address with its scheme.
 - Cicada checks `host` and every entry at startup, and refuses to start if any are invalid. It logs the hosts it accepts signed requests for as `Signed Request Hosts`, and warns while `host` is still the example value.
-- Requests refused because of invalid host do not count towards the [auth rate limit](../ecosystem/api.md#error-responses).
+- Requests refused because of invalid host do not count towards the [auth rate limit](../integrations/api.md#error-responses).
 
 ### Signed request timestamps
 
@@ -213,7 +213,7 @@ disable_implied_group_access = false          # CICADA_DISABLE_IMPLIED_GROUP_ACC
 
 ## Audit logs
 
-Cicada's [audit trail](../audit-logs.md) has two configurable options:
+Cicada's [audit trail](../access-control/audit-logs.md) has two configurable options:
 
 ```toml title="core.config.toml"
 # Automatically prune the logs when they reach this age.

@@ -29,7 +29,7 @@ Cicada keeps an audit trail of its API in the database. Every request is recorde
 | `operation`                | `Read`, `Create`, `Update`, `Archive`, `Delete`, or `Login`.                                                                                                       |
 | `method`                   | The request, such as `CreateSecret` or `VaultKvRead`.                                                                                                              |
 | `actor`                    | The client that made the request.                                                                                                                                  |
-| `ip`                       | The IP address the request was made from. To ensure this isn't spoofable, see [Client IP and trusted proxies](./setup/advanced.mdx#client-ip-and-trusted-proxies). |
+| `ip`                       | The IP address the request was made from. To ensure this isn't spoofable, see [Client IP and trusted proxies](../setup/advanced.mdx#client-ip-and-trusted-proxies). |
 | `target`                   | The resource addressed.                                                                                                                                            |
 | `error`                    | The error message the caller got, on a failed request. Null on success.                                                                                            |
 | `login_expires_at`         | On a `Login`, when the credential it issued expires.                                                                                                               |
@@ -37,12 +37,12 @@ Cicada keeps an audit trail of its API in the database. Every request is recorde
 | `created_at`, `updated_at` | The first and the latest request the record covers.                                                                                                                |
 
 :::tip
-**A log names the resources, but does not include any changed values.** Use [checkpoints](./checkpoints.md#checkpoints) to audit value change history.
+**A log names the resources, but does not include any changed values.** Use [checkpoints](../checkpoints.md#checkpoints) to audit value change history.
 :::
 
 ## Log retention
 
-By default, logs older than 90 days are deleted on an hourly interval to prevent unbounded growth. Configure the retention period with [`audit_log_retention_days`](./setup/advanced.mdx#audit-logs) with a minimum of 1 day. Pruning can be disabled (so logs are never deleted) by setting `audit_log_retention_days = 0`.
+By default, logs older than 90 days are deleted on an hourly interval to prevent unbounded growth. Configure the retention period with [`audit_log_retention_days`](../setup/advanced.mdx#audit-logs) with a minimum of 1 day. Pruning can be disabled (so logs are never deleted) by setting `audit_log_retention_days = 0`.
 
 ## Read dedupe
 
@@ -55,7 +55,7 @@ audit_read_dedupe_disabled = true
 
 ## Viewing the audit trail
 
-Access to audit logs requires the global [`log:read` capability](./access-control/roles-and-capabilities.md#audit-log). When granted to a user, they may see read the logs only for resources which they have been granted through [implied access](./access-control/index.md#implied-access) and [policies](./access-control/index.md#policies). `log:read` also grants access to the dashboard ranking chart, which shows the busiest clients, methods, filesystems, and environments (`GetActivity`).
+Access to audit logs requires the global [`log:read` capability](./roles-and-capabilities.md#audit-log). When granted to a user, they may see read the logs only for resources which they have been granted through [implied access](./index.md#implied-access) and [policies](./index.md#policies). `log:read` also grants access to the dashboard ranking chart, which shows the busiest clients, methods, filesystems, and environments (`GetActivity`).
 
 :::info
 **A client can only see logs pertaining to resources they can list.** An admin sees every record.
