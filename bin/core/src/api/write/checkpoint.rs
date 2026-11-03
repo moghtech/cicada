@@ -22,10 +22,14 @@ use crate::{
 
 /// The checkpoint writes' gate: `capability` (`checkpoint:update`,
 /// `checkpoint:delete`) on the checkpoint's target: the file's path
-/// in its filesystem, or the secret's environment (403). Returns
+/// in its filesystem, or the secret's environment (403). An
+/// archived target's checkpoints are the archive's, like its reads:
+/// a non-admin gets the reads' 404, and an admin's write is refused
+/// like one on the target itself (400, restore it first). Returns
 /// whether the client reads the target's contents there
 /// (`file:read` / `secret:read`): the answer carries them only then.
 async fn ensure_on_container(
+  client: &crate::auth::middleware::Client,
   access: &Access,
   target: &CheckpointTarget,
   capability: Capability,
@@ -38,6 +42,19 @@ async fn ensure_on_container(
       let path =
         query::node::node_path(&node.filesystem, node.inode).await?;
       access.ensure_path(capability, &node.filesystem, &path)?;
+      crate::permission::hide_archived_node(
+        client,
+        node.archived.is_some(),
+        &node.filesystem,
+        "No checkpoint found with given ID",
+      )
+      .await?;
+      query::node::ensure_writable(
+        &node.name,
+        node.archived.is_some(),
+        &node.filesystem,
+      )
+      .await?;
       Ok(access.allows_path(
         Capability::FileRead,
         &node.filesystem,
@@ -47,6 +64,19 @@ async fn ensure_on_container(
     CheckpointTarget::Secret(id) => {
       let secret = query::secret::get_secret_list_item(&id.0).await?;
       access.ensure(capability, &secret.environment)?;
+      crate::permission::hide_archived_in_environment(
+        client,
+        secret.archived.is_some(),
+        &secret.environment,
+        "No checkpoint found with given ID",
+      )
+      .await?;
+      query::secret::ensure_writable(
+        &secret.name,
+        secret.archived.is_some(),
+        &secret.environment,
+      )
+      .await?;
       Ok(access.allows(Capability::SecretRead, &secret.environment))
     }
   }
@@ -86,6 +116,7 @@ impl Resolve<WriteArgs> for UpdateCheckpoint {
     let target =
       query::checkpoint::get_checkpoint(&self.id.0).await?.target;
     let reads = ensure_on_container(
+      client,
       &access,
       &target,
       Capability::CheckpointUpdate,
@@ -120,6 +151,7 @@ impl Resolve<WriteArgs> for UpdateCheckpointEncryptionKey {
     let checkpoint =
       query::checkpoint::get_checkpoint(&self.id.0).await?;
     let reads = ensure_on_container(
+      client,
       &access,
       &checkpoint.target,
       Capability::CheckpointUpdate,
@@ -173,6 +205,7 @@ impl Resolve<WriteArgs> for RotateCheckpointEnvelopeKey {
     let checkpoint =
       query::checkpoint::get_checkpoint(&self.id.0).await?;
     let reads = ensure_on_container(
+      client,
       &access,
       &checkpoint.target,
       Capability::CheckpointUpdate,
@@ -220,6 +253,7 @@ impl Resolve<WriteArgs> for DeleteCheckpoint {
     let target =
       query::checkpoint::get_checkpoint(&self.id.0).await?.target;
     let reads = ensure_on_container(
+      client,
       &access,
       &target,
       Capability::CheckpointDelete,
@@ -250,32 +284,31 @@ impl Resolve<WriteArgs> for BatchDeleteCheckpoints {
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
     access.require(Capability::CheckpointDelete)?;
-    // The checkpoints on the containers the client deletes them in:
-    // the others are left out (the batch rule), and so are ids
-    // matching no checkpoint, which the delete would pass over. The
-    // containers come in one statement.
-    let containers =
-      query::checkpoint::checkpoint_containers(&self.ids).await?;
+    // Per row, exactly the single delete's gate (path entries and
+    // the archived rules included): what it refuses is left out
+    // (the batch rule), and so are ids matching no checkpoint,
+    // which the delete would pass over. The targets come in one
+    // statement.
+    let targets =
+      query::checkpoint::checkpoint_targets(&self.ids).await?;
     let mut ids = Vec::with_capacity(self.ids.len());
     let mut reads = std::collections::HashMap::new();
     for id in self.ids {
-      use query::checkpoint::CheckpointContainer::*;
       let canonical = CheckpointId::from_u128(
         crate::db::sql::id_uuid(&id)?.as_u128(),
       );
-      let delete = Capability::CheckpointDelete;
-      let read = match containers.get(&canonical.0) {
-        Some(Filesystem(filesystem))
-          if access.allows(delete, filesystem) =>
-        {
-          access.allows(Capability::FileRead, filesystem)
-        }
-        Some(Environment(environment))
-          if access.allows(delete, environment) =>
-        {
-          access.allows(Capability::SecretRead, environment)
-        }
-        _ => continue,
+      let Some(target) = targets.get(&canonical.0) else {
+        continue;
+      };
+      let Ok(read) = ensure_on_container(
+        client,
+        &access,
+        target,
+        Capability::CheckpointDelete,
+      )
+      .await
+      else {
+        continue;
       };
       reads.insert(id.0.clone(), read);
       ids.push(id);

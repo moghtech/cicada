@@ -722,26 +722,48 @@ export interface LogsSectionProps extends SectionProps {
   lock: LogsLock;
 }
 
+/** How `ListLogs` narrows the trail for a non-admin, in one
+ * sentence (the docs carry the consequences): an empty section can
+ * mean rows out of their visibility, not "nobody touched this". */
+export const NARROWED_TRAIL =
+  "You see the records of what your capabilities list, and your own.";
+
 /**
  * The logs of one resource, as a section of its page. The listing
  * takes `log:read` (`ListLogs`), so the section renders nothing for
  * the other clients rather than an erroring table.
  */
-export default function LogsSection({ lock, ...props }: LogsSectionProps) {
+export default function LogsSection({
+  lock,
+  description,
+  ...props
+}: LogsSectionProps) {
   const access = useMyAccess();
   if (!holds(access, "log:read")) return null;
   const byActor = "actor" in lock;
   const byOperation = "operation" in lock;
+  const base =
+    description ??
+    (byActor
+      ? "Every request this client made, newest first."
+      : byOperation
+        ? `Every ${lock.operation.toLowerCase()} request, newest first.`
+        : "Every request that read or changed this resource, newest first.");
+  // A non-admin's trail is narrowed (ListLogs): say so under every
+  // log section.
+  const narrowed = access.loaded && !access.admin;
   return (
     <Section
       title="Logs"
       icon={<ICONS.Log size="1.2rem" />}
       description={
-        byActor
-          ? "Every request this client made, newest first."
-          : byOperation
-            ? `Every ${lock.operation.toLowerCase()} request, newest first.`
-            : "Every request that read or changed this resource, newest first."
+        narrowed ? (
+          <>
+            {base} {NARROWED_TRAIL}
+          </>
+        ) : (
+          base
+        )
       }
       {...props}
     >

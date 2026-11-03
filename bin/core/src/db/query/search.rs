@@ -54,15 +54,18 @@ fn searchable_keyword(keyword: &str) -> Option<String> {
 #[derive(Debug, Default)]
 pub struct SearchScope {
   /// The filesystems of the filesystem results: those the client
-  /// lists files in, whole or through a path entry.
+  /// lists (`filesystem:list`), like ListFilesystems.
   pub filesystems: Option<Vec<FilesystemId>>,
   /// The filesystems of the node results, held whole, and the nodes
   /// a path entry covers elsewhere.
   pub node_filesystems: Option<Vec<FilesystemId>>,
   pub nodes: Vec<Uuid>,
-  /// The environments of the environment / secret / secret mapping
-  /// results.
+  /// The environments of the environment results.
   pub environments: Option<Vec<EnvironmentId>>,
+  /// The environments of the secret results.
+  pub secret_environments: Option<Vec<EnvironmentId>>,
+  /// The environments of the secret mapping results.
+  pub mapping_environments: Option<Vec<EnvironmentId>>,
   pub encryption_keys: Option<Vec<EncryptionKeyId>>,
   pub providers: Option<Vec<ProviderId>>,
   /// The policies searched: those whose groups all fall within the
@@ -125,6 +128,16 @@ pub async fn search_in(
     .transpose()?;
   let environment_ids =
     scope.environments.as_deref().map(ids_uuid).transpose()?;
+  let secret_environment_ids = scope
+    .secret_environments
+    .as_deref()
+    .map(ids_uuid)
+    .transpose()?;
+  let mapping_environment_ids = scope
+    .mapping_environments
+    .as_deref()
+    .map(ids_uuid)
+    .transpose()?;
   let encryption_key_ids =
     scope.encryption_keys.as_deref().map(ids_uuid).transpose()?;
   let provider_ids =
@@ -188,7 +201,7 @@ pub async fn search_in(
       ))
       .bind(pattern.clone())
       .bind(keyword.clone())
-      .bind(environment_ids.clone())
+      .bind(mapping_environment_ids)
       .fetch_all(pool()),
       query_dyn(format!(
         "SELECT {SECRET_LIST_COLS}, {} FROM secrets
@@ -204,7 +217,7 @@ pub async fn search_in(
       ))
       .bind(pattern.clone())
       .bind(keyword.clone())
-      .bind(environment_ids.clone())
+      .bind(secret_environment_ids)
       .fetch_all(pool()),
       query_dyn(format!(
         "SELECT {} FROM filesystems
@@ -390,6 +403,8 @@ pub async fn search(
       node_filesystems: filesystems.clone(),
       nodes: Vec::new(),
       filesystems,
+      secret_environments: environments.clone(),
+      mapping_environments: environments.clone(),
       environments,
       encryption_keys: None,
       providers: None,

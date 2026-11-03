@@ -13,9 +13,10 @@ type Filesystem struct {
 	// Nodes still encrypted under a key other than EncryptionKey:
 	// nonzero marks an unfinished / failed key rotation.
 	UnrotatedNodes int64 `json:"unrotated_nodes"`
-	// Whether the caller can write to the filesystem (its grants, or
-	// admin). Derived per caller: exposed on the data source only.
-	Write bool `json:"write"`
+	// The capabilities the caller holds on the filesystem (its
+	// grants, or admin), in catalog order, eg. `file:write`.
+	// Derived per caller: exposed on the data source only.
+	Capabilities []string `json:"capabilities"`
 	// The source: `Provider` (a `Git` or `Cicada` kind provider) +
 	// `Repo` are set together; nil `Provider` means a local
 	// (hand-managed) filesystem. Repo is the git repository path, or
@@ -424,8 +425,10 @@ type Environment struct {
 	// Secrets still encrypted under a key other than EncryptionKey:
 	// nonzero marks an unfinished / failed key rotation.
 	UnrotatedSecrets int64 `json:"unrotated_secrets"`
-	Read             bool  `json:"read"`
-	Write            bool  `json:"write"`
+	// The capabilities the caller holds on the environment (its
+	// grants, or admin), in catalog order, eg. `secret:read`.
+	// Derived per caller: exposed on the data sources only.
+	Capabilities []string `json:"capabilities"`
 	// Archive timestamp: non-nil marks a soft-deleted record. Only
 	// seen on write read-backs: GetEnvironment 404s archived records.
 	Archived  *string `json:"archived"`
@@ -515,11 +518,16 @@ type ExternalLoginProviderListItem struct {
 // (ListTrustedIssuers): the record id the audit log names it by,
 // the auth id, and the issuer as the auth api holds it.
 type TrustedIssuerRecord struct {
-	Id        string        `json:"id"`
-	IssuerId  string        `json:"issuer_id"`
-	Issuer    TrustedIssuer `json:"issuer"`
-	CreatedAt string        `json:"created_at"`
-	UpdatedAt string        `json:"updated_at"`
+	Id       string        `json:"id"`
+	IssuerId string        `json:"issuer_id"`
+	Issuer   TrustedIssuer `json:"issuer"`
+	// Whether a reviewer credential (a TokenReview issuer's token)
+	// is stored, sealed under EncryptionKey. The token itself is
+	// write-only.
+	SecretSet     bool    `json:"secret_set"`
+	EncryptionKey *string `json:"encryption_key"`
+	CreatedAt     string  `json:"created_at"`
+	UpdatedAt     string  `json:"updated_at"`
 }
 
 type TrustedIssuer struct {

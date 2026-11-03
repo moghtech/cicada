@@ -186,7 +186,7 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:    true,
 				Computed:    true,
 				Default:     setdefault.StaticValue(emptyStringSet()),
-				Validators:  groupsValidators(),
+				Validators:  principalGroupsValidators(),
 			},
 			"cidr_whitelist": schema.SetAttribute{
 				MarkdownDescription: "Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips from which " +

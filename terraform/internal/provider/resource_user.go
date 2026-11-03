@@ -186,7 +186,7 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Optional:    true,
 				Computed:    true,
 				Default:     setdefault.StaticValue(emptyStringSet()),
-				Validators:  groupsValidators(),
+				Validators:  principalGroupsValidators(),
 			},
 			"admin": schema.BoolAttribute{
 				MarkdownDescription: "Whether the user is an admin, holding every capability on everything " +

@@ -980,6 +980,30 @@ func TestNormalizedAttributesAreGuarded(t *testing.T) {
 	if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
 		t.Errorf("policy managed_groups: not guarded by %q", want.Description(ctx))
 	}
+	// Principal groups refuse the policy scope spellings (`*`,
+	// `<prefix>/*`), a policy's groups the prefix entries, and
+	// managed_groups the bare `/*`.
+	want = setvalidator.ValueStringsAre(principalGroupName{})
+	for _, r := range []resource.Resource{&userResource{}, &deviceResource{}, &onboardingKeyResource{}} {
+		attr := resourceSchemaOf(t, r).Attributes["groups"]
+		sa, ok := attr.(interface{ SetValidators() []validator.Set })
+		if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
+			t.Errorf("%T.groups: not guarded by %q", r, want.Description(ctx))
+		}
+	}
+	want = setvalidator.ValueStringsAre(plainGroupEntry{})
+	attr = resourceSchemaOf(t, &policyResource{}).Attributes["groups"]
+	sa, ok = attr.(interface{ SetValidators() []validator.Set })
+	if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
+		t.Errorf("policy groups: not guarded by %q", want.Description(ctx))
+	}
+	want = setvalidator.ValueStringsAre(namedPrefixEntry{})
+	attr = resourceSchemaOf(t, &policyResource{}).Attributes["managed_groups"]
+	sa, ok = attr.(interface{ SetValidators() []validator.Set })
+	if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
+		t.Errorf("policy managed_groups: not guarded by %q", want.Description(ctx))
+	}
+	want = setvalidator.ValueStringsAre(space)
 	// And a policy's roles, which Core trims before resolving them.
 	attr = resourceSchemaOf(t, &policyResource{}).Attributes["roles"]
 	sa, ok = attr.(interface{ SetValidators() []validator.Set })

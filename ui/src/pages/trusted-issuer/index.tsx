@@ -1,9 +1,18 @@
-import { TrustedIssuerPage, useTrustedIssuers } from "mogh_ui";
+import {
+  InfoRow,
+  Section,
+  TrustedIssuerPage,
+  useTrustedIssuers,
+} from "mogh_ui";
 import { Types } from "cicada_client";
 import { useParams } from "react-router-dom";
+import { notifications } from "@mantine/notifications";
 import LogsSection from "@/components/logs-table";
 import NotFound from "@/components/not-found";
-import { useRead, useSetTitle } from "@/lib/hooks";
+import ResourceLink from "@/components/resource-link";
+import RotateEnvelopeButton from "@/components/rotate-envelope";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import AdminOnly from "@/pages/access/admin-only";
 
 /** One trusted issuer (workload identity), managed over the auth
@@ -54,8 +63,51 @@ function IssuerPage({ id }: { id: string }) {
       groupOptions={groups?.map((group) => group.name) ?? []}
       ruleAdmin={false}
     >
+      {record && <StoredReviewerCredential record={record} />}
       <IssuerLogs recordId={record?.id} name={name} />
     </TrustedIssuerPage>
+  );
+}
+
+/** The stored TokenReview reviewer credential: the encryption key
+ * it rests under (the app key), and its envelope rotation, like the
+ * file and secret pages offer. Admin only, like the page. */
+function StoredReviewerCredential({
+  record,
+}: {
+  record: Types.TrustedIssuerRecord;
+}) {
+  const inv = useInvalidate();
+  const { mutate: rotateEnvelope, isPending } = useWrite(
+    "RotateTrustedIssuerEnvelopeKey",
+    {
+      onSuccess: () => {
+        inv(["ListTrustedIssuers"]);
+        notifications.show({
+          message: "Rotated the reviewer credential's envelope.",
+          color: "green",
+        });
+      },
+    },
+  );
+  if (!record.secret_set) return null;
+  return (
+    <Section
+      title="Reviewer Credential"
+      icon={<ICONS.EncryptionKey size="1.2rem" />}
+      description="The stored reviewer credential and the encryption key it rests under."
+    >
+      <InfoRow label="Encryption Key" align="center">
+        {record.encryption_key && (
+          <ResourceLink type="EncryptionKey" id={record.encryption_key} />
+        )}
+        <RotateEnvelopeButton
+          target="reviewer credential"
+          onRotate={() => rotateEnvelope({ id: record.id })}
+          loading={isPending}
+        />
+      </InfoRow>
+    </Section>
   );
 }
 

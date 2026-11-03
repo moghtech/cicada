@@ -214,6 +214,9 @@ export type WriteResponses = {
   // ==== LOGIN PROVIDER ====
   RotateLoginProviderEnvelopeKey: Types.RotateLoginProviderEnvelopeKeyResponse;
 
+  // ==== TRUSTED ISSUER ====
+  RotateTrustedIssuerEnvelopeKey: Types.RotateTrustedIssuerEnvelopeKeyResponse;
+
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey: Types.CreateEncryptionKeyResponse;
   UpdateEncryptionKey: Types.UpdateEncryptionKeyResponse;
@@ -248,4 +251,14 @@ export type WriteResponses = {
   CreateApiToken: Types.CreateApiTokenResponse;
   RenewApiToken: Types.RenewApiTokenResponse;
   RevokeApiToken: Types.RevokeApiTokenResponse;
+};
+
+// Compile-time completeness: every request variant must have an
+// entry above. A missing key fails these mapped types right here
+// (instead of deep in the `read` / `write` generics of lib.ts).
+type _EveryReadMapped = {
+  [T in Types.ReadRequest["type"]]: ReadResponses[T];
+};
+type _EveryWriteMapped = {
+  [T in Types.WriteRequest["type"]]: WriteResponses[T];
 };

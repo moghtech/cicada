@@ -1,9 +1,18 @@
-import { LoginProviderPage, useExternalLoginProviders } from "mogh_ui";
+import {
+  InfoRow,
+  LoginProviderPage,
+  Section,
+  useExternalLoginProviders,
+} from "mogh_ui";
 import { Types } from "cicada_client";
 import { useParams } from "react-router-dom";
+import { notifications } from "@mantine/notifications";
 import LogsSection from "@/components/logs-table";
 import NotFound from "@/components/not-found";
-import { useRead, useSetTitle } from "@/lib/hooks";
+import ResourceLink from "@/components/resource-link";
+import RotateEnvelopeButton from "@/components/rotate-envelope";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import AdminOnly from "@/pages/access/admin-only";
 
 /** One external login provider, managed over the auth api. The
@@ -47,8 +56,47 @@ function ProviderPage({ id }: { id: string }) {
       backTo="/logins"
       adminGroups={false}
     >
+      {record && <StoredClientSecret record={record} />}
       <ProviderLogs recordId={record?.id} name={name} />
     </LoginProviderPage>
+  );
+}
+
+/** The stored client secret: the encryption key it rests under (the
+ * app key), and its envelope rotation, like the file and secret
+ * pages offer. Admin only, like the page. */
+function StoredClientSecret({ record }: { record: Types.LoginProviderRecord }) {
+  const inv = useInvalidate();
+  const { mutate: rotateEnvelope, isPending } = useWrite(
+    "RotateLoginProviderEnvelopeKey",
+    {
+      onSuccess: () => {
+        inv(["ListLoginProviders"]);
+        notifications.show({
+          message: "Rotated the client secret's envelope.",
+          color: "green",
+        });
+      },
+    },
+  );
+  if (!record.secret_set) return null;
+  return (
+    <Section
+      title="Client Secret"
+      icon={<ICONS.EncryptionKey size="1.2rem" />}
+      description="The stored client secret and the encryption key it rests under."
+    >
+      <InfoRow label="Encryption Key" align="center">
+        {record.encryption_key && (
+          <ResourceLink type="EncryptionKey" id={record.encryption_key} />
+        )}
+        <RotateEnvelopeButton
+          target="client secret"
+          onRotate={() => rotateEnvelope({ id: record.id })}
+          loading={isPending}
+        />
+      </InfoRow>
+    </Section>
   );
 }
 

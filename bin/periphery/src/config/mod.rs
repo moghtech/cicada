@@ -82,11 +82,7 @@ fn resolve_filesystem_mount_options() -> Vec<FilesystemMountOptions> {
   if filesystem_specs().next().is_none() {
     return Vec::new();
   }
-  let transport = if crate::options::any_ws_transport() {
-    crate::options::default_transport()
-  } else {
-    crate::options::Transport::Http
-  };
+  let transport = crate::options::unbound_transport();
   let filesystems = loop {
     // limit 0 = the full list: mount resolution needs every
     // filesystem, never a default-sized page.

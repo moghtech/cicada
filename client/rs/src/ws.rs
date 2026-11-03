@@ -1660,16 +1660,14 @@ mod connection_tests {
     };
 
     let (proxy_address, head) =
-      proxy(address, "HTTP/1.1 200 Connection established")
-        .await;
+      proxy(address, "HTTP/1.1 200 Connection established").await;
     let proxies = Proxies::builder()
       .http(format!("http://user:p%40ss@{proxy_address}"))
       .build();
     echoes(connect(&url, false, &proxies).await.unwrap()).await;
     let head = head.await.unwrap();
     assert!(
-      head
-        .starts_with(&format!("CONNECT {address} HTTP/1.1\r\n")),
+      head.starts_with(&format!("CONNECT {address} HTTP/1.1\r\n")),
       "{head}"
     );
     // `user:p@ss`, percent-decoded as the http client sends it.
@@ -1686,11 +1684,9 @@ mod connection_tests {
     echoes(connect(&url, false, &direct).await.unwrap()).await;
 
     // A refusal names the answer, not the credentials.
-    let (proxy_address, _head) = proxy(
-      address,
-      "HTTP/1.1 407 Proxy Authentication Required",
-    )
-    .await;
+    let (proxy_address, _head) =
+      proxy(address, "HTTP/1.1 407 Proxy Authentication Required")
+        .await;
     let refusing = Proxies::builder()
       .http(format!("http://user:hunter2@{proxy_address}"))
       .build();

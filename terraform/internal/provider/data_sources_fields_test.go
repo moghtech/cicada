@@ -51,7 +51,8 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 			"workload": map[string]any{"issuer_id": "aaaa", "rule_id": "rule_1", "last_subject": "repo:org/app:ref:refs/heads/main"},
 		}),
 		"/read/GetFilesystem": respond(map[string]any{
-			"id": "fs_1", "name": "mirror", "checkpointing": "Enabled", "interpolation": "Disabled", "subpath": "", "write": true,
+			"id": "fs_1", "name": "mirror", "checkpointing": "Enabled", "interpolation": "Disabled", "subpath": "",
+			"capabilities":        []string{"file:read", "file:write"},
 			"source_environments": []string{}, "synced_commit": "abc123", "last_sync": testTime, "last_error": "clone failed",
 			"created_at": testTime, "updated_at": testTime,
 		}),
@@ -140,10 +141,12 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 		stringAt(t, state, "last_error").ValueString() != "clone failed" {
 		t.Errorf("sync status %v %v %v", stringAt(t, state, "synced_commit"), stringAt(t, state, "last_sync"), stringAt(t, state, "last_error"))
 	}
-	var write types.Bool
-	attributeAt(t, state, "write", &write)
-	if !write.ValueBool() {
-		t.Errorf("write %v", write)
+	var capabilities types.List
+	attributeAt(t, state, "capabilities", &capabilities)
+	var capabilityNames []string
+	if diags := capabilities.ElementsAs(ctx, &capabilityNames, false); diags.HasError() ||
+		len(capabilityNames) != 2 || capabilityNames[1] != "file:write" {
+		t.Errorf("capabilities %v", capabilities)
 	}
 
 	state, diags = runDataSource(t, &trustedIssuerDataSource{baseDataSource{client: c}}, map[string]tftypes.Value{"id": tfString("aaaa")})

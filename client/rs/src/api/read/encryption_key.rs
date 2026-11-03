@@ -13,10 +13,10 @@ use crate::{
     environment::EnvironmentRecord,
     filesystem::FilesystemRecord,
     login_provider::LoginProviderRecord,
-    trusted_issuer::TrustedIssuerRecord,
     node::NodeListItem,
     provider::{ProviderId, ProviderRecord},
     secret::SecretListItem,
+    trusted_issuer::TrustedIssuerRecord,
     user::UserListItem,
   },
 };

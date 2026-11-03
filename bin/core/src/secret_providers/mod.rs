@@ -207,13 +207,15 @@ pub fn provider_cache() -> &'static ProviderCache {
 }
 
 /// Drop the cached values of every mapping on the provider, and
-/// its reused AppRole / Cicada api tokens (provider-level config /
-/// credential changes, archive, purge).
+/// its reused AppRole / Cicada api / OVH service-account tokens
+/// (provider-level config / credential changes, archive, purge,
+/// restore).
 pub async fn invalidate_provider_mappings(
   provider: &cicada_client::entities::provider::ProviderId,
 ) {
   vault::forget_token(&provider.0);
   cicada::forget_tokens(&provider.0);
+  crate::clients::okms::forget_tokens(&provider.0);
   match crate::db::query::secret_mapping::mapping_ids_for_provider(
     provider,
   )

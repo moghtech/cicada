@@ -80,3 +80,5 @@ jsonwebtoken.workspace = true
 # The shutdown tests raise signals, and close a device websocket.
 libc.workspace = true
 tokio-tungstenite.workspace = true
+# The core-request timeout test elapses the wait with paused time.
+tokio = { workspace = true, features = ["test-util"] }

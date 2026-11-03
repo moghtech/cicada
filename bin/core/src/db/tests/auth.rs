@@ -1553,6 +1553,79 @@ pub(super) async fn metadata_read_suite() {
       .any(|g| g.name == "meta-readers")
   );
 
+  // ==== Search categories take exactly their own `:list` ====
+
+  // A content list (`secret:list`, `file:list`) shows its rows and
+  // never the container's record or the mappings next to them:
+  // every category narrows by its own capability, like the direct
+  // listings (which refuse this client).
+  let narrow = user_client(
+    "meta-narrow",
+    false,
+    vec![String::from("meta-narrow-readers")],
+  )
+  .await;
+  let narrow_policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("meta-narrow-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("meta-narrow-readers")]),
+    roles: None,
+    capabilities: Some(vec![
+      Capability::SecretList,
+      Capability::FileList,
+    ]),
+    environments: scope(Some(vec![env_granted.clone()])),
+    filesystems: scope(Some(vec![fs_granted.id.clone()])),
+    encryption_keys: None,
+    providers: Default::default(),
+    managed_groups: Default::default(),
+  })
+  .await
+  .unwrap();
+  query::node::create_node(query::node::CreateNodeQuery {
+    filesystem: fs_granted.id.clone(),
+    parent: 1,
+    name: String::from("meta-node-file"),
+    kind: cicada_client::entities::node::NodeKind::File,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+  let results = cicada_client::api::read::Search {
+    keyword: String::from("meta-"),
+  }
+  .resolve(&args(&narrow))
+  .await
+  .unwrap();
+  assert!(
+    results
+      .secrets
+      .iter()
+      .any(|s| s.id.0 == secret_granted.id.0),
+    "secret:list shows the environment's secrets"
+  );
+  assert!(
+    results.nodes.iter().any(|n| n.name == "meta-node-file"),
+    "file:list shows the filesystem's nodes"
+  );
+  assert!(
+    results.secret_mappings.is_empty(),
+    "mapping records take mapping:list"
+  );
+  assert!(
+    results.environments.is_empty(),
+    "environment records take environment:list"
+  );
+  assert!(
+    results.filesystems.is_empty(),
+    "filesystem records take filesystem:list"
+  );
+  query::policy::delete_policy(narrow_policy.id)
+    .await
+    .unwrap();
+
   // ==== admins: everything, unredacted ====
 
   let fetched = GetProvider { id: sp.id.clone() }

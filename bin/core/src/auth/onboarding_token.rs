@@ -62,7 +62,13 @@ pub async fn authenticate(
   .await
   .map_err(|mut e| {
     e.error = e.error.context("Onboarding token refused");
-    e
+    // Counted once: the exchange limiter inside
+    // `verify_workload_token` took this refusal already (same
+    // limiter, same ip by default), and the authentication
+    // middleware around this function counts every non-uncounted
+    // 4xx again — which would burn 2 of the budget's attempts per
+    // try and under-report the "attempts remaining" note.
+    e.uncounted()
   })?;
   // Bound when listed above: gone or rebound since is a refusal.
   let key = query::onboarding_key::find_onboarding_key_for_rule(

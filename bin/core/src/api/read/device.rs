@@ -36,7 +36,7 @@ impl Resolve<ReadArgs> for ListDevices {
       &registry::connected_ids(),
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
-      access.ids(Capability::DeviceList),
+      access.group_entries(Capability::DeviceList),
     )
     .await?;
     for device in &mut devices {

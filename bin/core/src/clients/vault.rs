@@ -710,8 +710,18 @@ impl Vault {
     ))
     .context("Invalid Vault endpoint url")?;
     let response = self.send(reqwest::Method::GET, url, None).await?;
-    ensure_success(response, "Vault probe failed").await?;
-    Ok(())
+    match ensure_success(response, "Vault probe failed").await {
+      // A 508 is a Cicada Core's loop guard answering: the
+      // endpoint is reachable and speaks the dialect. The loop
+      // itself is a runtime property, guarded on every read — two
+      // Cores can close one no create could see, so the probe does
+      // not refuse the one case (an endpoint looping straight back
+      // here) it could. The Cicada kind refuses this Core as an
+      // endpoint outright; the Vault kind serves the e2e-pinned
+      // self-mapping setup, whose reads answer the 508.
+      Err(e) if cicada::is_hop_limit(&e) => Ok(()),
+      result => result.map(drop),
+    }
   }
 
   /// Read the data of a Path mode name's KV v2 secret, or of the

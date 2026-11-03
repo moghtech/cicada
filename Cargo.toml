@@ -22,7 +22,7 @@ mogh_logger = { version = "2.0.0", default-features = false }
 mogh_server = { version = "3.0.0", features = ["openapi"] }
 async_timing_util = "1.1.0"
 mogh_auth_client = "9.2.0"
-mogh_auth_server = "9.2.0"
+mogh_auth_server = "9.2.1"
 mogh_secret_file = "2.0.0"
 mogh_encryption = "3.0.0"
 mogh_env_parser = "1.0.1"

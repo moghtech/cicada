@@ -405,12 +405,16 @@ pub async fn get_client_from_auth(
             .and_then(|key| key.expires_at)
             .is_some_and(|expires| expires <= chrono::Utc::now());
           if device.enabled && expired {
+            // The signature verified: an aged-out key is no guess
+            // (uncounted), and a fleet of them behind one egress
+            // ip must not burn the ip's budget.
             return Err(
               anyhow!(
                 "{DEVICE_KEY_EXPIRED}: create a recovery key for the \
                 device"
               )
-              .status_code(StatusCode::FORBIDDEN),
+              .status_code(StatusCode::FORBIDDEN)
+              .uncounted(),
             );
           }
           if device.enabled {
@@ -423,10 +427,13 @@ pub async fn get_client_from_auth(
             // FORBIDDEN, distinct from the 401 above: the device
             // is known, so onboarding (CreateDevice) cannot help —
             // periphery waits instead of looping a doomed
-            // re-registration.
+            // re-registration. Uncounted, like a disabled user: the
+            // signature verified, and disabled devices behind one
+            // egress ip must not lock the healthy ones out.
             Err(
               anyhow!(DEVICE_DISABLED)
-                .status_code(StatusCode::FORBIDDEN),
+                .status_code(StatusCode::FORBIDDEN)
+                .uncounted(),
             )
           }
         }
@@ -447,7 +454,10 @@ pub async fn get_client_from_auth(
         ClientType::RecoveryKey => {
           // UNAUTHORIZED for every unusable key (unknown, consumed,
           // expired), like the onboarding keys: the state is not
-          // disclosed to whoever presents one.
+          // disclosed to whoever presents one. Only the unknown key
+          // counts as a guess: past the lookup the signature
+          // verified for the stored key, and an authentic one
+          // consumed or aged out is no guess (uncounted).
           let invalid = || {
             anyhow!("Invalid client credentials")
               .status_code(StatusCode::UNAUTHORIZED)
@@ -463,17 +473,18 @@ pub async fn get_client_from_auth(
               .expires_at
               .is_some_and(|expires| expires <= chrono::Utc::now())
           {
-            return Err(invalid());
+            return Err(invalid().uncounted());
           }
           let device = query::device::find_device(&key.device)
             .await?
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid().uncounted())?;
           // The request acts as the device: its whitelist applies.
           check_cidr_whitelist(ip, &device.cidr_whitelist)?;
           if !device.enabled {
             return Err(
               anyhow!("Device is disabled")
-                .status_code(StatusCode::FORBIDDEN),
+                .status_code(StatusCode::FORBIDDEN)
+                .uncounted(),
             );
           }
           Ok(Authenticated::client(Client::RecoveryKey(
@@ -516,7 +527,9 @@ fn client_type_header(
 /// Refuses (401) an onboarding key which is disabled or expired, as
 /// an unknown one is refused: the state is not disclosed to whoever
 /// presents it. Expired at the instant itself, like every
-/// credential.
+/// credential. Uncounted: the caller runs it only once the key
+/// authenticated (its signature verified, or its token matched a
+/// bound rule), and an authentic credential is no guess.
 pub fn ensure_onboarding_key_usable(
   onboarding_key: &OnboardingKeyRecord,
 ) -> mogh_error::Result<()> {
@@ -526,7 +539,8 @@ pub fn ensure_onboarding_key_usable(
   if !onboarding_key.enabled || expired {
     return Err(
       anyhow!("Invalid client credentials")
-        .status_code(StatusCode::UNAUTHORIZED),
+        .status_code(StatusCode::UNAUTHORIZED)
+        .uncounted(),
     );
   }
   Ok(())

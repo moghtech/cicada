@@ -1529,8 +1529,10 @@ CREATE TABLE policies (
 
 CREATE INDEX policies_name_trgm
   ON policies USING GIN (name gin_trgm_ops);
--- Every non-admin request resolves its policies by group overlap
--- (groups && $1).
+-- Group overlap (groups && $1) in the policy listings' filters.
+-- The per-request grants query cannot use it: its everyone-rule
+-- (a CASE around the overlap) defeats the GIN planner, and the
+-- planner prefers the seq scan on a table this small anyway.
 CREATE INDEX policies_groups
   ON policies USING GIN (groups);
 
@@ -1941,9 +1943,10 @@ BEGIN
 END;
 $$;
 
--- The provider tables holding a credential envelope (key, login and
--- secret providers; filesystem providers in their own function
--- below) bump updated_at on every UPDATE but a rewrap of the
+-- The tables holding a credential envelope (login providers and
+-- trusted issuers; the providers table folds the same rule into
+-- providers_bump_updated_at below, which also skips its sync
+-- stamp) bump updated_at on every UPDATE but a rewrap of the
 -- credential, like the envelope tables (envelope_bump_updated_at
 -- below): a key rotation moves its wrapped data key onto another
 -- master key over the same ciphertext (its nonce unchanged) and
@@ -2009,7 +2012,7 @@ CREATE TRIGGER login_providers_updated_at
   FOR EACH ROW EXECUTE FUNCTION credential_bump_updated_at();
 CREATE TRIGGER trusted_issuers_updated_at
   BEFORE UPDATE ON trusted_issuers
-  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+  FOR EACH ROW EXECUTE FUNCTION credential_bump_updated_at();
 CREATE TRIGGER api_keys_updated_at
   BEFORE UPDATE ON api_keys
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
@@ -2018,6 +2021,15 @@ CREATE TRIGGER api_tokens_updated_at
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER signing_keys_updated_at
   BEFORE UPDATE ON signing_keys
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER roles_updated_at
+  BEFORE UPDATE ON roles
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+-- Insert-only today (reports and the prunes), but the stamp
+-- column is there and the rule is uniform: every table with
+-- updated_at carries the trigger (schema_checks enforces it).
+CREATE TRIGGER hook_runs_updated_at
+  BEFORE UPDATE ON hook_runs
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 -- devices.last_seen_at is liveness telemetry, not a config change.
 -- Writes touching only it must not bump updated_at (which the UI

@@ -781,8 +781,14 @@ pub async fn rotate_app_secrets_onto_key(
     .await?;
   let supporter_key =
     query::supporter_key::supporter_key_off_key(app_key).await?;
-  move_app_secret_rows(users, providers, issuers, supporter_key, app_key)
-    .await
+  move_app_secret_rows(
+    users,
+    providers,
+    issuers,
+    supporter_key,
+    app_key,
+  )
+  .await
 }
 
 /// The move of [rotate_app_secrets_onto_key] over its listing (the
@@ -1097,8 +1103,7 @@ pub async fn rotate_key_contents(
     )
     .await?;
   if !admin && !trusted_issuers.is_empty() {
-    tally
-      .refuse(StoredTrustedIssuer::NOUN, trusted_issuers.len());
+    tally.refuse(StoredTrustedIssuer::NOUN, trusted_issuers.len());
   } else {
     rotate_set(
       trusted_issuers,

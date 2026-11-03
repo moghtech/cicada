@@ -526,27 +526,49 @@ pub async fn move_node(
     for (node, inode) in layer.iter().zip(&inodes) {
       rehomed.insert(node.inode, *inode);
     }
-    let rows = sqlx::query(
-      "UPDATE nodes n
-       SET filesystem = $1, parent = t.parent, inode = t.inode
-       FROM unnest($2::uuid[], $3::bigint[], $4::bigint[])
-         AS t(id, parent, inode)
-       WHERE n.id = t.id
-       RETURNING n.*, (SELECT k.name FROM encryption_keys k
-         WHERE k.id = n.encryption_key) AS encryption_key_name",
-    )
-    .bind(filesystem)
-    .bind(ids)
-    .bind(parents)
-    .bind(inodes)
-    .fetch_all(&mut *tx)
-    .await
-    .context("Failed to move nodes")?;
-    if rows.len() != layer.len() {
-      return Err(anyhow!("Move walk lost a node").into());
-    }
+    // Only layer 0 (the moved node itself) is read back: its
+    // record is the response. The deeper layers return a count —
+    // RETURNING their rows would ship every file's whole
+    // ciphertext out of the database for a three-column rewrite.
     if depth == 0 {
+      let rows = sqlx::query(
+        "UPDATE nodes n
+         SET filesystem = $1, parent = t.parent, inode = t.inode
+         FROM unnest($2::uuid[], $3::bigint[], $4::bigint[])
+           AS t(id, parent, inode)
+         WHERE n.id = t.id
+         RETURNING n.*, (SELECT k.name FROM encryption_keys k
+           WHERE k.id = n.encryption_key) AS encryption_key_name",
+      )
+      .bind(filesystem)
+      .bind(ids)
+      .bind(parents)
+      .bind(inodes)
+      .fetch_all(&mut *tx)
+      .await
+      .context("Failed to move nodes")?;
+      if rows.len() != layer.len() {
+        return Err(anyhow!("Move walk lost a node").into());
+      }
       moved = rows.first().map(node_record).transpose()?;
+    } else {
+      let result = sqlx::query(
+        "UPDATE nodes n
+         SET filesystem = $1, parent = t.parent, inode = t.inode
+         FROM unnest($2::uuid[], $3::bigint[], $4::bigint[])
+           AS t(id, parent, inode)
+         WHERE n.id = t.id",
+      )
+      .bind(filesystem)
+      .bind(ids)
+      .bind(parents)
+      .bind(inodes)
+      .execute(&mut *tx)
+      .await
+      .context("Failed to move nodes")?;
+      if result.rows_affected() != layer.len() as u64 {
+        return Err(anyhow!("Move walk lost a node").into());
+      }
     }
   }
 

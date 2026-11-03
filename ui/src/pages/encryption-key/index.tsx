@@ -136,6 +136,7 @@ function EncryptionKeyPage() {
         ["GetEncryptionKey"],
         ["GetEncryptionKeyUsage"],
         ["ListLoginProviders"],
+        ["ListTrustedIssuers"],
       );
     },
   });
@@ -187,10 +188,11 @@ function EncryptionKeyPage() {
   // Uninitializing the app key takes an admin: it leaves TOTP
   // (recovery codes aside) and every stored login provider unusable
   // for everyone until it loads again. So does a key a login
-  // provider's client secret still rests under (and a key either
-  // loads through, which only the server knows: it answers 403),
-  // and a key holding the kms flag (the Cores wrapped under it
-  // cannot load their keys meanwhile).
+  // provider's client secret still rests under (a trusted issuer's
+  // reviewer credential too, which only admins see in the usage,
+  // and a key either loads through, which only the server knows:
+  // it answers 403), and a key holding the kms flag (the Cores
+  // wrapped under it cannot load their keys meanwhile).
   const holdsClientSecrets = (usage?.login_providers.length ?? 0) > 0;
   const uninitLocked = (!!encryptionKey?.app || holdsClientSecrets) && !admin;
   const kmsLocked = !!encryptionKey?.kms && !canCustody;
@@ -385,6 +387,7 @@ function EncryptionKeyPage() {
               inUse={total > 0}
               totpUsers={usage.users.length}
               loginProviders={usage.login_providers.length}
+              trustedIssuers={usage.trusted_issuers?.length ?? 0}
               supporterKey={usage.supporter_key}
               admin={admin}
               canMoveOut={canRotate}
@@ -635,6 +638,7 @@ function reencryptedVolume(
       usage.checkpoints.length +
       usage.providers.length +
       usage.login_providers.length +
+      (usage.trusted_issuers?.length ?? 0) +
       usage.users.length +
       (usage.supporter_key ? 1 : 0),
     bytes: Number(usage.stored_bytes ?? 0),
@@ -663,6 +667,7 @@ function usageTotal(usage: Types.GetEncryptionKeyUsageResponse) {
     usage.checkpoints.length +
     usage.providers.length +
     usage.login_providers.length +
+    (usage.trusted_issuers?.length ?? 0) +
     usage.users.length +
     (usage.supporter_key ? 1 : 0)
   );
@@ -794,6 +799,21 @@ function EncryptionKeyUsage({
       />
 
       <UsageTable
+        title="Trusted Issuer Reviewer Credentials"
+        tableKey="enckey-usage-trusted-issuers-v1"
+        // The issuers are the admins' (ListTrustedIssuers): anyone
+        // else gets the list empty, and only the counts tell.
+        data={(usage.trusted_issuers ?? []).map((issuer) => ({
+          ...issuer,
+          name: issuer.issuer.name,
+        }))}
+        link={(issuer) => ({
+          to: `/trusted-issuers/${issuer.issuer_id}`,
+          icon: <ICONS.TrustedIssuer size="1rem" />,
+        })}
+      />
+
+      <UsageTable
         title="User TOTP Secrets"
         tableKey="enckey-usage-users-v1"
         data={usage.users.map((user) => ({ ...user, name: user.username }))}
@@ -843,6 +863,7 @@ function UnfinishedAppMove({
         ["GetEncryptionKey"],
         ["GetEncryptionKeyUsage"],
         ["ListLoginProviders"],
+        ["ListTrustedIssuers"],
       );
     },
   });
@@ -851,8 +872,8 @@ function UnfinishedAppMove({
       <Group justify="space-between">
         <Text size="sm">
           {unrotated === 1
-            ? "1 app secret (a user TOTP secret, a login provider client secret or the supporter key) is still under its previous key"
-            : `${unrotated} app secrets (user TOTP secrets, login provider client secrets, the supporter key) are still under their previous keys`}
+            ? "1 app secret (a user TOTP secret, a login provider client secret, a trusted issuer reviewer credential, or the supporter key) is still under its previous key"
+            : `${unrotated} app secrets (user TOTP secrets, login provider client secrets, trusted issuer reviewer credentials, the supporter key) are still under their previous keys`}
           : the last move onto the app key failed part way. Fix the cause, then
           finish the move
           {admin ? "." : " (setting the app key again takes an admin)."}
@@ -931,6 +952,7 @@ function UnfinishedConversion({
 function appSecretsText(
   users: number,
   loginProviders: number,
+  trustedIssuers: number,
   supporterKey: boolean,
 ) {
   const parts = [];
@@ -940,6 +962,11 @@ function appSecretsText(
   if (loginProviders > 0) {
     parts.push(
       `${loginProviders} login provider client secret${loginProviders === 1 ? "" : "s"}`,
+    );
+  }
+  if (trustedIssuers > 0) {
+    parts.push(
+      `${trustedIssuers} trusted issuer reviewer credential${trustedIssuers === 1 ? "" : "s"}`,
     );
   }
   if (supporterKey) parts.push("the supporter key");
@@ -1025,7 +1052,7 @@ function MoveNote({
               ? `${secrets.charAt(0).toUpperCase()}${secrets.slice(1)} will move too. `
               : flag
                 ? ""
-                : "Any app secrets on the source key (user TOTP secrets, login provider client secrets, the supporter key) move too. "}
+                : "Any app secrets on the source key (user TOTP secrets, login provider client secrets, trusted issuer reviewer credentials, the supporter key) move too. "}
             {`${target.charAt(0).toUpperCase()}${target.slice(1)} ${NOT_SELF_LOADING}. `}
             {restartConsequence(target, targetMemory)}
           </Text>
@@ -1040,6 +1067,7 @@ function BulkMove({
   inUse,
   totpUsers,
   loginProviders,
+  trustedIssuers,
   supporterKey,
   admin,
   canMoveOut,
@@ -1055,6 +1083,9 @@ function BulkMove({
   totpUsers: number;
   /** Login providers whose client secret rests under this key. */
   loginProviders: number;
+  /** Trusted issuers whose reviewer credential rests under this
+   * key (the admins' data: zero for anyone else). */
+  trustedIssuers: number;
   /** Whether the supporter key rests under this key. */
   supporterKey: boolean;
   admin: boolean;
@@ -1077,7 +1108,12 @@ function BulkMove({
     { enabled: !!source },
   );
   const isApp = !!encryptionKey.app;
-  const secrets = appSecretsText(totpUsers, loginProviders, supporterKey);
+  const secrets = appSecretsText(
+    totpUsers,
+    loginProviders,
+    trustedIssuers,
+    supporterKey,
+  );
   const targetLoaded = !!target && targetKey?.id === target;
   const targetNotSelfLoading = targetLoaded && !loadsByItself(targetKey);
   const targetMemory =
@@ -1086,8 +1122,9 @@ function BulkMove({
   const thisNotSelfLoading = !loadsByItself(encryptionKey);
   const thisMemory = encryptionKey.kind === Types.EncryptionKeyKind.Memory;
   // Moving the app key, or a login provider's client secret, away
-  // takes an admin. A source's login provider secrets are unknown
-  // here: the server refuses those.
+  // takes an admin (a trusted issuer's reviewer credential too, but
+  // only admins see those in the usage). A source's login provider
+  // secrets are unknown here: the server refuses those.
   const outLocked = !admin && (isApp || loginProviders > 0);
   const inLocked = !admin && sourceApp;
   // The source of a move onto this key is rotated: it takes
@@ -1100,7 +1137,8 @@ function BulkMove({
         message:
           `Moved ${moved.filesystems} filesystems, ${moved.environments} environments, ${moved.nodes} files, ` +
           `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
-          `${moved.providers} provider credentials, ${moved.login_providers} login provider client secrets ` +
+          `${moved.providers} provider credentials, ${moved.login_providers} login provider client secrets, ` +
+          `${moved.trusted_issuers ?? 0} trusted issuer reviewer credentials ` +
           `and ${moved.users} user TOTP secrets.` +
           (moved.supporter_key ? " The supporter key moved too." : ""),
         color: "green",
@@ -1116,6 +1154,7 @@ function BulkMove({
         ["ListProviders"],
         ["GetProvider"],
         ["ListLoginProviders"],
+        ["ListTrustedIssuers"],
         ["ListEncryptionKeys"],
         ["GetEncryptionKey"],
       );

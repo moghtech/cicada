@@ -353,9 +353,11 @@ pub fn update_provider() {}
 /// key, or the auth mode: setting it on a provider in signing key
 /// mode, clearing it with `""` on one in api key mode) needs the
 /// credential again in the same way, else 400: the stored one
-/// belongs to the old key or mode. A Cicada provider whose
-/// endpoint or credential changes is verified against the remote
-/// before the update is stored, like at create.
+/// belongs to the old key or mode.
+///
+/// Connection changes store unverified, so a provider stays
+/// repairable while its remote is down: run [TestProvider] after
+/// one to prove the stored connection.
 /// Response: [UpdateProviderResponse].
 #[typeshare]
 #[derive(Clone, Serialize, Deserialize, Resolve)]

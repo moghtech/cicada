@@ -126,7 +126,7 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Optional:            true,
 				Computed:            true,
 				Default:             setdefault.StaticValue(emptyStringSet()),
-				Validators:          append(groupsValidators(), scopeAllAlone{every: "everyone", others: "groups"}),
+				Validators:          append(groupsValidators(), setvalidator.ValueStringsAre(plainGroupEntry{}), scopeAllAlone{every: "everyone", others: "groups"}),
 			},
 			"roles": schema.SetAttribute{
 				MarkdownDescription: "The roles to grant: a built-in role by its name, a custom role " +
@@ -251,7 +251,7 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Optional:    true,
 				Computed:    true,
 				Default:     setdefault.StaticValue(emptyStringSet()),
-				Validators:  append(groupsValidators(), scopeAllAlone{every: "every group", others: "groups"}),
+				Validators:  append(groupsValidators(), setvalidator.ValueStringsAre(namedPrefixEntry{}), scopeAllAlone{every: "every group", others: "groups"}),
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),

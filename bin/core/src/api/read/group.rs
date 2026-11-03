@@ -1,11 +1,11 @@
 use cicada_client::api::read::ListGroups;
-use cicada_client::entities::capability::Capability;
+use mogh_error::AddStatusCodeError as _;
 use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
   db::{query, sql::Page},
-  permission::{Access, denied},
+  permission::Access,
 };
 
 impl Resolve<ReadArgs> for ListGroups {
@@ -19,7 +19,14 @@ impl Resolve<ReadArgs> for ListGroups {
     // its group pickers offer (every group to one held on `*`).
     let access = Access::of(client).await?;
     let Some(within) = access.managed_groups() else {
-      return Err(denied(Capability::PolicyRead));
+      return Err(
+        mogh_error::anyhow::anyhow!(
+          "Permission denied: listing groups takes a capability \
+          scoped by managed groups ('user:read', 'policy:read', \
+          'device:update', ...)"
+        )
+        .status_code(mogh_error::StatusCode::FORBIDDEN),
+      );
     };
     query::group::list_groups_within(
       &self.terms,

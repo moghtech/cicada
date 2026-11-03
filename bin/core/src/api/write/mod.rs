@@ -41,7 +41,6 @@ mod events;
 pub mod filesystem;
 mod folder_sync;
 pub mod login_provider;
-pub mod trusted_issuer;
 pub mod node;
 pub mod onboarding_key;
 mod owned_credential;
@@ -53,6 +52,7 @@ pub mod role;
 pub mod secret;
 pub mod secret_mapping;
 pub mod signing_key;
+pub mod trusted_issuer;
 pub mod user;
 
 pub struct WriteArgs {

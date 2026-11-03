@@ -177,6 +177,43 @@ pub async fn checkpoint_containers(
   Ok(containers)
 }
 
+/// The targets of `ids`' checkpoints, in one statement, by
+/// checkpoint id: the node or secret each belongs to. Ids of no
+/// checkpoint (or of a destroyed version's tombstone) are left out.
+pub async fn checkpoint_targets(
+  ids: &[CheckpointId],
+) -> mogh_error::Result<HashMap<String, CheckpointTarget>> {
+  use cicada_client::entities::{node::NodeId, secret::SecretId};
+  let rows = sqlx::query(
+    "SELECT id, node_id, secret_id FROM checkpoints
+     WHERE id = ANY($1) AND destroyed_at IS NULL",
+  )
+  .bind(ids_uuid(ids)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the targets of checkpoints")?;
+  let mut targets = HashMap::with_capacity(rows.len());
+  for row in rows {
+    let id = CheckpointId::from_u128(
+      row.try_get::<Uuid, _>("id")?.as_u128(),
+    );
+    let target = match (
+      row.try_get::<Option<Uuid>, _>("node_id")?,
+      row.try_get::<Option<Uuid>, _>("secret_id")?,
+    ) {
+      (Some(node), _) => {
+        CheckpointTarget::Node(NodeId::from_u128(node.as_u128()))
+      }
+      (None, Some(secret)) => CheckpointTarget::Secret(
+        SecretId::from_u128(secret.as_u128()),
+      ),
+      (None, None) => continue,
+    };
+    targets.insert(id.0, target);
+  }
+  Ok(targets)
+}
+
 pub async fn get_checkpoint_list_item(
   checkpoint_id: &str,
 ) -> mogh_error::Result<CheckpointListItem> {

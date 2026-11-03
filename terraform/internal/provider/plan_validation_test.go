@@ -151,6 +151,19 @@ func TestPlanTimeChecks(t *testing.T) {
 		{"env file not known yet", "cicada_environment_env_file", &environmentEnvFileResource{}, envFile(tfUnknownString()), true},
 		{"issuer claim", "cicada_trusted_issuer", &trustedIssuerResource{}, merge(issuer, map[string]tftypes.Value{"rules": rulesOf(t, claim("repository"))}), true},
 		{"issuer claim padded", "cicada_trusted_issuer", &trustedIssuerResource{}, merge(issuer, map[string]tftypes.Value{"rules": rulesOf(t, claim(" repository"))}), false},
+		// The policy scope spellings are no group names: Core 400s
+		// them on principals (and `<prefix>/*` outside
+		// managed_groups), so they fail at plan time.
+		{"user plain group", "cicada_user", &userResource{}, map[string]tftypes.Value{"username": tfString("u"), "groups": tfStringSet("ops")}, true},
+		{"user group star", "cicada_user", &userResource{}, map[string]tftypes.Value{"username": tfString("u"), "groups": tfStringSet("*")}, false},
+		{"user group prefix entry", "cicada_user", &userResource{}, map[string]tftypes.Value{"username": tfString("u"), "groups": tfStringSet("ops/*")}, false},
+		{"device group prefix entry", "cicada_device", &deviceResource{}, map[string]tftypes.Value{"name": tfString("d"), "groups": tfStringSet("ops/*")}, false},
+		{"onboarding key group star", "cicada_onboarding_key", &onboardingKeyResource{}, map[string]tftypes.Value{"name": tfString("k"), "groups": tfStringSet("*")}, false},
+		{"issuer rule group prefix entry", "cicada_trusted_issuer", &trustedIssuerResource{}, merge(issuer, map[string]tftypes.Value{"rules": rulesOf(t, map[string]tftypes.Value{"name": tfString("r"), "groups": tfStringSet("ops/*")})}), false},
+		{"policy groups everyone", "cicada_policy", &policyResource{}, map[string]tftypes.Value{"name": tfString("p"), "groups": tfStringSet("*")}, true},
+		{"policy groups prefix entry", "cicada_policy", &policyResource{}, map[string]tftypes.Value{"name": tfString("p"), "groups": tfStringSet("team/*")}, false},
+		{"managed groups prefix entry", "cicada_policy", &policyResource{}, map[string]tftypes.Value{"name": tfString("p"), "managed_groups": tfStringSet("team/*")}, true},
+		{"managed groups bare prefix", "cicada_policy", &policyResource{}, map[string]tftypes.Value{"name": tfString("p"), "managed_groups": tfStringSet("/*")}, false},
 	}
 	for _, c := range cases {
 		errs := validateConfig(t, c.typeName, c.r, c.set)

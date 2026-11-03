@@ -9,6 +9,7 @@ import {
 import { has } from "@/lib/capabilities";
 import {
   fileAccess,
+  holds,
   NODE_LANDING_RULE,
   useMyAccess,
   useNodePath,
@@ -239,9 +240,18 @@ export default function FilePage({
   const providerKind = useRead(
     "GetProvider",
     { id: filesystem?.provider ?? "" },
-    { enabled: managed },
+    // A client holding nothing on providers reads none: the source
+    // provider's kind stays unknown to it.
+    { enabled: managed && holds(access, "provider:list") },
   ).data?.kind;
   const remoteModes = providerKind === Types.ProviderKind.Cicada;
+  // Whether the source's kind stays hidden (no provider:list): the
+  // mode is locked rather than offered where a Cicada source would
+  // refuse the save.
+  const kindHidden =
+    managed && access.loaded && !holds(access, "provider:list");
+  // Locked while the kind is unknown too (hidden, or still loading).
+  const modesLocked = managed && providerKind === undefined;
   const rendered = remoteModes && !!filesystem?.source_environments?.length;
 
   // The in-use encryption key is filesystem-wide; a node still on
@@ -554,14 +564,16 @@ export default function FilePage({
                           ? "Rendered remotely: interpolation stays Disabled."
                           : remoteModes
                             ? "Set by the remote Core."
-                            : "The secret interpolation syntax."
+                            : kindHidden
+                              ? "Locked: the source provider's kind is hidden without provider:list."
+                              : "The secret interpolation syntax."
                       }
                     >
                       <InterpolationModeSelector
                         value={interpolation}
                         onChange={(interpolation) => set({ interpolation })}
                         inherit={filesystem?.interpolation}
-                        disabled={remoteModes || !canUpdate}
+                        disabled={remoteModes || modesLocked || !canUpdate}
                         w={{ base: "100%", sm: "400" }}
                       />
                     </ConfigItem>

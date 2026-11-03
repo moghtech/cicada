@@ -400,9 +400,8 @@ pub async fn update_trusted_issuer(
       WHERE issuer_id = $1 RETURNING id"
     }
   };
-  let mut query = sqlx::query(sql)
-    .bind(&issuer.id)
-    .bind(issuer_json(issuer)?);
+  let mut query =
+    sqlx::query(sql).bind(&issuer.id).bind(issuer_json(issuer)?);
   if let UpdateSecret::Set(encryption_key, credential) = secret {
     query = query
       .bind(id_uuid(&encryption_key)?)

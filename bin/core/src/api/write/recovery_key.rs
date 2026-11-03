@@ -86,7 +86,7 @@ impl Resolve<WriteArgs> for DeleteRecoveryKey {
     access.require(Capability::DeviceCredential)?;
     query::recovery_key::delete_recovery_key(
       &self.id,
-      access.ids(Capability::DeviceCredential),
+      access.group_entries(Capability::DeviceCredential),
     )
     .await
   }
@@ -107,7 +107,7 @@ impl Resolve<WriteArgs> for BatchDeleteRecoveryKeys {
     let mut deleted =
       query::recovery_key::batch_delete_recovery_keys(
         &self.ids,
-        access.ids(Capability::DeviceCredential),
+        access.group_entries(Capability::DeviceCredential),
       )
       .await?;
     in_request_order(&mut deleted, &self.ids, |key| &key.id);

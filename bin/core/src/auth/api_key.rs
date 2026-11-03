@@ -90,7 +90,11 @@ pub async fn find_verify_api_key(
   .await?;
   match key {
     Some(key) if key.record.enabled => Ok(key.record),
-    _ => Err(invalid()),
+    // Found, secret verified, refused because disabled: an
+    // authentic credential is no guess (uncounted), like a
+    // disabled user's.
+    Some(_) => Err(invalid().uncounted()),
+    None => Err(invalid()),
   }
 }
 

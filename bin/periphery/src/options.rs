@@ -117,6 +117,19 @@ pub fn any_ws_transport() -> bool {
   )
 }
 
+/// The transport for a request tied to no particular mount (the
+/// startup filesystem listing, hook run reports): the default,
+/// except that in an all-http configuration the websocket may
+/// never connect — such a request rides http with the mounts
+/// instead.
+pub fn unbound_transport() -> Transport {
+  if any_ws_transport() {
+    default_transport()
+  } else {
+    Transport::Http
+  }
+}
+
 fn specs_need_ws<'a>(
   specs: impl Iterator<Item = &'a str>,
   default: Transport,
@@ -1059,7 +1072,7 @@ pub struct EnvironmentMountOptions {
   pub local_mountpoint: PathBuf,
   pub uid: Option<u32>,
   pub gid: Option<u32>,
-  /// The mode of the written file(s), default `0600`.
+  /// The mode of the written file(s), default `0400`.
   pub file_mode: u32,
   /// How often the file is re-fetched from Core.
   pub sync_interval: Duration,

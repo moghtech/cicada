@@ -123,8 +123,13 @@ async fn load_issuer(stored: StoredTrustedIssuer) -> TrustedIssuer {
     encryption_key,
     secret,
   } = stored;
-  match decrypt_review_token(&id.0, &issuer.name, encryption_key, secret)
-    .await
+  match decrypt_review_token(
+    &id.0,
+    &issuer.name,
+    encryption_key,
+    secret,
+  )
+  .await
   {
     Ok(Some(token)) => match issuer.keys.review_token_mut() {
       Some(slot) => *slot = token.as_str().to_string(),
@@ -157,8 +162,7 @@ async fn decrypt_review_token(
   let Some(secret) = secret else {
     return Ok(None);
   };
-  let context =
-    || format!("Trusted issuer '{name}' ({row_id})");
+  let context = || format!("Trusted issuer '{name}' ({row_id})");
   let encryption_key = encryption_key
     .context(
       "Reviewer credential is stored without an encryption key",
@@ -291,7 +295,16 @@ pub async fn review_through_device(
     )));
   }
   if !(200..300).contains(&status) {
-    let body = body.get().chars().take(300).collect::<String>();
+    // Escaped: the body is the periphery's (or, passed through, the
+    // cluster's) to choose, and a line break in a log line would
+    // forge log lines (see the middleware's name escaping).
+    let body = body
+      .get()
+      .chars()
+      .take(300)
+      .collect::<String>()
+      .escape_debug()
+      .to_string();
     return Err(unavailable(format!(
       "The periphery answered {status}: {body}"
     )));
@@ -301,10 +314,14 @@ pub async fn review_through_device(
       unavailable(format!("The review answer does not parse: {e}"))
     })?;
   if !reviewed.authenticated {
+    // Escaped like the raw body above.
     let detail = Some(reviewed.error.trim())
       .filter(|error| !error.is_empty())
       .map(|error| {
-        format!(": {}", error.chars().take(300).collect::<String>())
+        format!(
+          ": {}",
+          error.chars().take(300).collect::<String>().escape_debug()
+        )
       })
       .unwrap_or_default();
     return Err(
@@ -360,6 +377,52 @@ pub fn ensure_issuer_urls(
     && !config.url.is_empty()
   {
     ensure_url_no_userinfo("token review url", &config.url)?;
+  }
+  Ok(())
+}
+
+/// Refuses (409) an enabled TokenReview issuer whose `issuer` url
+/// another enabled TokenReview issuer already uses. The exchange
+/// tries every enabled issuer matching a token's `iss`, and trying
+/// a TokenReview candidate posts the whole bearer token to that
+/// candidate's cluster (or reviewer device): with two clusters on
+/// the shared Kubernetes default issuer, each cluster's live
+/// tokens would reach the other's verifier, and a compromise of
+/// one cluster would extend to the other's workload identities.
+/// Keys-based issuers verify locally and may share an issuer url
+/// (that is the Kubernetes default's point).
+pub async fn ensure_distinct_review_issuer(
+  issuer: &TrustedIssuer,
+) -> mogh_error::Result<()> {
+  if !issuer.enabled
+    || !matches!(issuer.keys, TrustedIssuerKeys::TokenReview(_))
+  {
+    return Ok(());
+  }
+  for stored in query::list_stored_trusted_issuers().await? {
+    let Ok(stored) = stored else {
+      continue;
+    };
+    let other = stored.issuer;
+    if other.id != issuer.id
+      && other.enabled
+      && matches!(other.keys, TrustedIssuerKeys::TokenReview(_))
+      && other.issuer == issuer.issuer
+    {
+      return Err(
+        anyhow!(
+          "The TokenReview issuer '{}' already uses the issuer url \
+          '{}': a token with this issuer would be sent to both \
+          clusters for review, handing each cluster the other's \
+          live tokens. Give each cluster its own issuer url \
+          (kube-apiserver --service-account-issuer), or verify one \
+          of them by its keys",
+          other.name,
+          issuer.issuer,
+        )
+        .status_code(StatusCode::CONFLICT),
+      );
+    }
   }
   Ok(())
 }
@@ -437,6 +500,7 @@ pub async fn create_issuer(
   issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
   ensure_issuer_urls(&issuer)?;
+  ensure_distinct_review_issuer(&issuer).await?;
   ensure_no_admin_rules(&issuer)?;
   ensure_rule_groups(&issuer)?;
   ensure_review_device(&issuer).await?;
@@ -500,6 +564,7 @@ pub async fn update_issuer(
   issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
   ensure_issuer_urls(&issuer)?;
+  ensure_distinct_review_issuer(&issuer).await?;
   ensure_no_admin_rules(&issuer)?;
   ensure_rule_groups(&issuer)?;
   ensure_review_device(&issuer).await?;

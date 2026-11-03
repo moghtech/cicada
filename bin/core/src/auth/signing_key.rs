@@ -41,6 +41,10 @@ pub async fn find_verify_signing_key(
   verify_signing_key(key.as_ref().map(stored))?;
   match key {
     Some(key) if key.enabled => Ok(key),
-    _ => Err(invalid()),
+    // Found, the signature verified, refused because disabled: an
+    // authentic credential is no guess (uncounted), like a
+    // disabled user's.
+    Some(_) => Err(invalid().uncounted()),
+    None => Err(invalid()),
   }
 }

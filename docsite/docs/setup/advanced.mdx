@@ -44,7 +44,7 @@ Caddy and Traefik set `X-Forwarded-For` by default.
 | ------------------------------------------------ | ------------------------------------------ |
 | Cicada is reached directly at the port, no proxy | `["none"]` (`CICADA_TRUSTED_PROXIES=none`) |
 | A proxy within the same private network          | `["private"]`, the default when unset      |
-| A proxy on another netwowrk                      | Its exact address (`["12.34.56.78"]`)      |
+| A proxy on another network                       | Its exact address (`["12.34.56.78"]`)      |
 
 :::warning
 The default trusts every private peer, whether it is a proxy or not. Any client which can bypass the proxy can spoof their IP and bypass IP based rate limiting. Ideally, only the reverse proxy should be able to reach the Cicada API directly when trusting `private` proxies, otherwise an exact proxy address inside the private network should be configured instead of `private`.

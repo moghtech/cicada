@@ -27,7 +27,7 @@ A `cicada://` path can specify either a [combination of environments](../environ
 
 ## Rust example
 
-Enable the `cicada` feature of `mogh_config` and list `cicada://` paths next to local files. The `ConfigLoader` is be initialized from the environment variable `CONFIG_PATHS`, with each app deployment deciding what configuration to load through this variable.
+Enable the `cicada` feature of `mogh_config` and list `cicada://` paths next to local files. The `ConfigLoader` is initialized from the environment variable `CONFIG_PATHS`, with each app deployment deciding what configuration to load through this variable.
 
 ```toml
 # Cargo.toml

@@ -27,7 +27,9 @@ fn user_scope(
 ) -> Option<Option<std::collections::HashSet<String>>> {
   match access {
     Access::Admin => None,
-    Access::Granted(_) => Some(access.ids(Capability::UserRead)),
+    Access::Granted(_) => {
+      Some(access.group_entries(Capability::UserRead))
+    }
   }
 }
 
@@ -56,8 +58,25 @@ impl Resolve<ReadArgs> for GetUser {
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
     access.require(Capability::UserRead)?;
-    let user = find_user_entity(self.id).await?;
-    if user_scope(&access).is_some()
+    let scoped = user_scope(&access).is_some();
+    // Limited to named groups, as opposed to `*` (whose holder
+    // sees every non-admin anyway and gets the real 404, like the
+    // other permitted_* lookups).
+    let limited = matches!(user_scope(&access), Some(Some(_)));
+    let user = match find_user_entity(self.id).await {
+      // A reader of limited scope cannot probe which usernames
+      // exist outside its managed groups: a missing name (or id)
+      // answers the out-of-scope 403, like [permitted_environment]
+      // and the other name lookups.
+      Err(e) if limited && e.status == StatusCode::NOT_FOUND => {
+        return Err(
+          anyhow!("Permission denied: outside your managed groups")
+            .status_code(StatusCode::FORBIDDEN),
+        );
+      }
+      user => user?,
+    };
+    if scoped
       && (user.admin
         || !access.reaches(Capability::UserRead, &user.groups))
     {
@@ -94,7 +113,7 @@ impl Resolve<ReadArgs> for ListGroupMembers {
     list_group_members(
       &group,
       access
-        .ids(Capability::UserAssign)
+        .group_entries(Capability::UserAssign)
         .map(|managed| managed.into_iter().collect()),
     )
     .await

@@ -5,14 +5,7 @@ import CreateDraftPopover, {
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { groupsRequired, managedGroups, useMyAccess } from "@/lib/access";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import {
-  Button,
-  Group,
-  PasswordInput,
-  Stack,
-  Text,
-  TextInput,
-} from "@mantine/core";
+import { Button, Group, PasswordInput, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
@@ -167,11 +160,11 @@ function CreateUserForm({
         key={form.key("cidr_whitelist")}
       />
       {callerAdmin && (
-        <Group justify="space-between">
-          <Text>Admin</Text>
+        <Group>
           <EnableSwitch
             {...form.getInputProps("admin", { type: "checkbox" })}
             key={form.key("admin")}
+            label="Admin"
             aria-label="Admin"
             toggleOnEnter
           />

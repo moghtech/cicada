@@ -20,22 +20,24 @@ impl Resolve<ReadArgs> for Search {
     // One resolution of the client's grants narrows every category
     // to what its listings show (in SQL, before the per category
     // limit, so permitted matches are never crowded out), and fills
-    // the per-client capabilities below. The contents' lists are
-    // the narrower: the containers listed through them alone.
+    // the per-client capabilities below. Every category takes
+    // exactly its own `:list`: a content list (`secret:list`,
+    // `file:list`) does not imply its container's.
     let access = Access::of(client).await?;
     access.require(Capability::SearchRead)?;
-    // The filesystems the client lists files in (whole, or through
-    // a path entry), and for the node results the filesystems held
-    // whole plus the nodes the path entries cover.
+    // For the node results: the filesystems the client lists files
+    // in held whole, plus the nodes its path entries cover.
     let files = access.file_scope(Capability::FileList);
     let nodes = files.covered_nodes().await?;
     let mut response = query::search::search_in(
       self.keyword,
       SearchScope {
-        filesystems: files.touched(),
+        filesystems: access.granted(Capability::FilesystemList),
         node_filesystems: files.filesystems.clone(),
         nodes,
-        environments: access.granted(Capability::SecretList),
+        environments: access.granted(Capability::EnvironmentList),
+        secret_environments: access.granted(Capability::SecretList),
+        mapping_environments: access.granted(Capability::MappingList),
         encryption_keys: access
           .granted(Capability::EncryptionKeyList),
         providers: access.granted(Capability::ProviderList),

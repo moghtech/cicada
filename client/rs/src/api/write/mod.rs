@@ -11,7 +11,6 @@ mod encryption_key;
 mod environment;
 mod filesystem;
 mod login_provider;
-mod trusted_issuer;
 mod node;
 mod onboarding_key;
 mod policy;
@@ -21,6 +20,7 @@ mod role;
 mod secret;
 mod secret_mapping;
 mod signing_key;
+mod trusted_issuer;
 mod user;
 
 pub use api_key::*;
@@ -31,7 +31,6 @@ pub use encryption_key::*;
 pub use environment::*;
 pub use filesystem::*;
 pub use login_provider::*;
-pub use trusted_issuer::*;
 pub use node::*;
 pub use onboarding_key::*;
 pub use policy::*;
@@ -41,6 +40,7 @@ pub use role::*;
 pub use secret::*;
 pub use secret_mapping::*;
 pub use signing_key::*;
+pub use trusted_issuer::*;
 pub use user::*;
 
 //

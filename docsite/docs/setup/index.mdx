@@ -170,7 +170,7 @@ The init admin user is only created on a startup with no users in the database. 
 
 ### Init admin signing key
 
-The init admin can also be configured with a [signing public key](../integrations/api.md#signing-keys) usable from the first start. An bootstrap automation such as the [Terraform provider](../integrations/terraform.md) can then be given the associated private key for a hands-free setup.
+The init admin can also be configured with a [signing public key](../integrations/api.md#signing-keys) usable from the first start. A bootstrap automation such as the [Terraform provider](../integrations/terraform.md) can then be given the associated private key for a hands-free setup.
 
 ```bash
 openssl genpkey -algorithm ed25519 -out cicada.key  # the private key, give to Terraform.

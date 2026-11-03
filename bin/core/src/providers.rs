@@ -218,8 +218,10 @@ pub async fn require_credential(
 }
 
 /// Verify the provider's connection: the endpoint and credential
-/// authenticate against the remote. Used at provider create, on
-/// updates moving the endpoint or credential, and by TestProvider.
+/// authenticate against the remote. Used at provider create and by
+/// TestProvider. Updates store connection changes unverified on
+/// purpose, every kind's — a provider is repairable while its
+/// remote is down — so TestProvider is the check to run after one.
 /// `credential_override` carries the plaintext credential of a
 /// candidate provider not yet stored (empty id), or of a stored
 /// provider being re-entered; None resolves the provider's stored

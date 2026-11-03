@@ -56,26 +56,26 @@ type workloadRuleModel struct {
 }
 
 type trustedIssuerModel struct {
-	Id              types.String        `tfsdk:"id"`
-	RecordId        types.String        `tfsdk:"record_id"`
-	Name            types.String        `tfsdk:"name"`
-	Enabled         types.Bool          `tfsdk:"enabled"`
-	IssuerUrl       types.String        `tfsdk:"issuer_url"`
-	KeysSource      types.String        `tfsdk:"keys_source"`
-	Keys            types.String        `tfsdk:"keys"`
-	ReviewUrl       types.String        `tfsdk:"review_url"`
-	ReviewCa        types.String        `tfsdk:"review_ca"`
-	ReviewToken     types.String        `tfsdk:"review_token"`
+	Id          types.String `tfsdk:"id"`
+	RecordId    types.String `tfsdk:"record_id"`
+	Name        types.String `tfsdk:"name"`
+	Enabled     types.Bool   `tfsdk:"enabled"`
+	IssuerUrl   types.String `tfsdk:"issuer_url"`
+	KeysSource  types.String `tfsdk:"keys_source"`
+	Keys        types.String `tfsdk:"keys"`
+	ReviewUrl   types.String `tfsdk:"review_url"`
+	ReviewCa    types.String `tfsdk:"review_ca"`
+	ReviewToken types.String `tfsdk:"review_token"`
 	// The write-only twin of `review_token` (see secretInput).
-	ReviewTokenWo        types.String `tfsdk:"review_token_wo"`
-	ReviewTokenWoVersion types.Int64  `tfsdk:"review_token_wo_version"`
-	ReviewDevice         types.String `tfsdk:"review_device"`
-	ReviewInCluster      types.Bool   `tfsdk:"review_in_cluster"`
-	Audiences       types.Set           `tfsdk:"audiences"`
-	MaxTokenAgeSecs types.Int64         `tfsdk:"max_token_age_secs"`
-	Rules           []workloadRuleModel `tfsdk:"rules"`
-	CreatedAt       types.String        `tfsdk:"created_at"`
-	UpdatedAt       types.String        `tfsdk:"updated_at"`
+	ReviewTokenWo        types.String        `tfsdk:"review_token_wo"`
+	ReviewTokenWoVersion types.Int64         `tfsdk:"review_token_wo_version"`
+	ReviewDevice         types.String        `tfsdk:"review_device"`
+	ReviewInCluster      types.Bool          `tfsdk:"review_in_cluster"`
+	Audiences            types.Set           `tfsdk:"audiences"`
+	MaxTokenAgeSecs      types.Int64         `tfsdk:"max_token_age_secs"`
+	Rules                []workloadRuleModel `tfsdk:"rules"`
+	CreatedAt            types.String        `tfsdk:"created_at"`
+	UpdatedAt            types.String        `tfsdk:"updated_at"`
 }
 
 // reviewTokenInput is the reviewer token, in either form.
@@ -363,7 +363,7 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 							Optional:    true,
 							Computed:    true,
 							Default:     setdefault.StaticValue(emptyStringSet()),
-							Validators:  []validator.Set{setvalidator.ValueStringsAre(noSurroundingSpace)},
+							Validators:  principalGroupsValidators(),
 						},
 						"token_ttl_secs": schema.Int64Attribute{
 							MarkdownDescription: "The lifetime of the Cicada tokens issued to the rule's " +

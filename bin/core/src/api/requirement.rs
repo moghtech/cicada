@@ -33,6 +33,7 @@ impl std::fmt::Display for Requirement {
       CheckpointList => f.write_str("file:list | secret:list"),
       CheckpointRead => f.write_str("file:read | secret:read"),
       OwnOr(capability) => write!(f, "own | {capability}"),
+      ManagedGroups => f.write_str("any managed-group capability"),
       Admin => f.write_str("admin"),
       SelfService => f.write_str("self-service"),
       Open => f.write_str("open"),
@@ -460,9 +461,7 @@ impl ReadRequest {
       ListArchive(_) => needs(ArchiveList),
 
       // ==== GROUP ====
-      // Or any other capability scoped by managed groups: the
-      // client lists the groups it manages.
-      ListGroups(_) => needs(PolicyRead),
+      ListGroups(_) => ManagedGroups,
 
       // ==== USER ====
       ListUsers(_) | GetUser(_) => needs(UserRead),

@@ -50,7 +50,12 @@ struct Pending {
 
 impl Pending {
   fn add(&mut self, mount: MountRef, trigger: HookTrigger) {
-    if !self.mounts.iter().any(|m| m.mountpoint == mount.mountpoint) {
+    // Mountpoint AND kind: a Kubernetes Secret and ConfigMap of
+    // the same `<namespace>/<name>` share a mountpoint but are
+    // distinct mounts (see `collide`).
+    if !self.mounts.iter().any(|m| {
+      m.mountpoint == mount.mountpoint && m.kind == mount.kind
+    }) {
       self.mounts.push(mount);
     }
     if trigger == HookTrigger::Sync {

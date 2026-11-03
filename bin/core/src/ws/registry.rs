@@ -299,10 +299,7 @@ impl DeviceConnection {
   pub async fn request(
     &self,
     request: &CoreRequest,
-  ) -> mogh_error::Result<(
-    u16,
-    Box<serde_json::value::RawValue>,
-  )> {
+  ) -> mogh_error::Result<(u16, Box<serde_json::value::RawValue>)> {
     let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
     let request = WsRequest {
       id,
@@ -647,8 +644,8 @@ mod tests {
     outbound: mpsc::Sender<CoreWsFrame>,
   ) -> Arc<DeviceConnection> {
     use cicada_client::entities::typeid::ResourceId as _;
-    let device: DeviceRecord = serde_json::from_value(
-      serde_json::json!({
+    let device: DeviceRecord =
+      serde_json::from_value(serde_json::json!({
         "id": DeviceId::from_u128(1),
         "name": "test-device",
         "enabled": true,
@@ -657,9 +654,8 @@ mod tests {
         "cidr_whitelist": [],
         "created_at": "2026-01-01T00:00:00Z",
         "updated_at": "2026-01-01T00:00:00Z",
-      }),
-    )
-    .unwrap();
+      }))
+      .unwrap();
     DeviceConnection::new(
       device,
       String::from("test-key"),
@@ -680,12 +676,11 @@ mod tests {
     use cicada_client::api::ws::ReviewKubernetesToken;
     let (outbound, mut rx) = mpsc::channel(8);
     let conn = test_connection(outbound);
-    let request = CoreRequest::ReviewKubernetesToken(
-      ReviewKubernetesToken {
+    let request =
+      CoreRequest::ReviewKubernetesToken(ReviewKubernetesToken {
         token: String::from("the-token"),
         audiences: vec![String::from("aud")],
-      },
-    );
+      });
 
     // The answering device: reads the frame, answers by id.
     let answering = conn.clone();
@@ -710,8 +705,7 @@ mod tests {
     // A drained request fails as unavailable rather than hanging.
     let draining = conn.clone();
     let drain = tokio::spawn(async move {
-      tokio::time::sleep(std::time::Duration::from_millis(50))
-        .await;
+      tokio::time::sleep(std::time::Duration::from_millis(50)).await;
       draining.drain_requests();
     });
     let failed = conn.request(&request).await.unwrap_err();
@@ -722,6 +716,32 @@ mod tests {
     conn.cancel(None);
     let refused = conn.request(&request).await.unwrap_err();
     assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+  }
+
+  /// A device that never answers (a periphery older than the request
+  /// kind answers nothing): the request fails as unavailable once
+  /// [CORE_REQUEST_TIMEOUT] elapses, instead of hanging. Paused time
+  /// elapses the timeout without the wait.
+  #[tokio::test(start_paused = true)]
+  async fn core_requests_time_out() {
+    use cicada_client::api::ws::ReviewKubernetesToken;
+    let (outbound, _rx) = mpsc::channel(8);
+    let conn = test_connection(outbound);
+    let timed_out = conn
+      .request(&CoreRequest::ReviewKubernetesToken(
+        ReviewKubernetesToken {
+          token: String::from("the-token"),
+          audiences: vec![String::from("aud")],
+        },
+      ))
+      .await
+      .unwrap_err();
+    assert_eq!(timed_out.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+      format!("{:#}", timed_out.error).contains("did not answer"),
+      "{:#}",
+      timed_out.error
+    );
   }
 
   fn interest(

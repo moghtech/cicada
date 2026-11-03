@@ -227,27 +227,6 @@ fn ensure_credential_id_unchanged(
   }
 }
 
-/// The race check of a Cicada provider update that probed the
-/// remote: the locked row must still hold the endpoint the probe
-/// verified (a concurrent update moving it would otherwise have the
-/// new credential stored against an endpoint it was never probed
-/// with), else 409.
-fn ensure_probed_endpoint_unchanged(
-  probed: Option<&str>,
-  request: Option<&str>,
-  stored: &str,
-) -> mogh_error::Result<()> {
-  match probed {
-    Some(probed) if request.unwrap_or(stored) != probed => Err(
-      mogh_error::anyhow::anyhow!(
-        "The provider's endpoint changed concurrently; retry"
-      )
-      .status_code(StatusCode::CONFLICT),
-    ),
-    _ => Ok(()),
-  }
-}
-
 /// What a Cicada provider update decided on its early read, which
 /// [ensure_cicada_identity_unchanged] checks again on the locked
 /// row.
@@ -260,23 +239,16 @@ struct CicadaIdentityUpdate<'a> {
   /// admin's credential file path).
   pub reentered: bool,
   /// The merged credential id the entered credential was parsed
-  /// (and probed) under, when the request entered one.
+  /// under, when the request entered one.
   pub validated_credential_id: Option<Option<&'a str>>,
-  /// The endpoint the update probed the remote at, if it did.
-  pub probed_endpoint: Option<&'a str>,
-  /// The request's `endpoint` (normalized, None = left out).
-  pub endpoint: Option<&'a str>,
 }
 
 /// The Cicada credential id rules of a provider update, again on
 /// the locked row (`stored_*`): a changed
-/// id still needs the credential in this request, the id the
-/// credential was parsed (and probed) under must still be the
-/// merged result, and the endpoint the probe verified must still be
-/// the row's.
+/// id still needs the credential in this request, and the id the
+/// credential was parsed under must still be the merged result.
 fn ensure_cicada_identity_unchanged(
   stored_credential_id: Option<&str>,
-  stored_endpoint: &str,
   update: &CicadaIdentityUpdate<'_>,
 ) -> mogh_error::Result<()> {
   ensure_credential_id_reentered(
@@ -294,23 +266,19 @@ fn ensure_cicada_identity_unchanged(
       update.credential_id,
       update.clear_credential_id,
     ),
-  )?;
-  ensure_probed_endpoint_unchanged(
-    update.probed_endpoint,
-    update.endpoint,
-    stored_endpoint,
   )
 }
 
 /// The Cicada credential rules of a Cicada provider update, as one
 /// sequence: the merged `credential_id`, the
 /// re-entry rule for a changed one, the canonical parse of an entered
-/// credential against it, whether the update is probed against the
-/// remote (and where), and the race checks of all of it on the row
-/// the update locks. Planned on the handler's early read
+/// credential against it, and the race checks of all of it on the
+/// row the update locks. Planned on the handler's early read
 /// ([CicadaCredentialPlan::new]), checked again on the locked row
 /// ([CicadaCredentialPlan::ensure_unchanged]); for the other kinds
-/// every step is a no-op, the credential kept as given.
+/// every step is a no-op, the credential kept as given. The
+/// connection itself stores unverified, like every kind's
+/// (TestProvider proves it): the parse is local.
 pub(super) struct CicadaCredentialPlan {
   /// The provider is of the Cicada kind.
   cicada: bool,
@@ -321,14 +289,10 @@ pub(super) struct CicadaCredentialPlan {
   /// The request enters the credential again (inline, or an
   /// admin's credential file path).
   reentered: bool,
-  /// The request's `endpoint` (normalized, None = left out).
-  endpoint: Option<String>,
   /// The `credential_id` after the update, as of the early read.
   merged_id: Option<String>,
   /// The update changes `credential_id` (Cicada kind only).
   id_changed: bool,
-  /// The endpoint the update probed the remote at, if it did.
-  probed_endpoint: Option<String>,
 }
 
 impl CicadaCredentialPlan {
@@ -342,7 +306,6 @@ impl CicadaCredentialPlan {
     request_id: Option<&str>,
     clear_id: bool,
     reentered: bool,
-    endpoint: Option<&str>,
   ) -> mogh_error::Result<CicadaCredentialPlan> {
     let id_changed =
       cicada && credential_id_moved(stored_id, request_id, clear_id);
@@ -352,13 +315,11 @@ impl CicadaCredentialPlan {
       request_id: request_id.map(str::to_string),
       clear_id,
       reentered,
-      endpoint: endpoint.map(str::to_string),
       merged_id: merged_credential_id(
         stored_id, request_id, clear_id,
       )
       .map(str::to_string),
       id_changed,
-      probed_endpoint: None,
     })
   }
 
@@ -389,47 +350,17 @@ impl CicadaCredentialPlan {
       .map(|canonical| canonical.to_string())
   }
 
-  /// The endpoint a Cicada provider update is verified at before
-  /// anything is stored (another Core, and the credential
-  /// authenticates there), when it moves the endpoint, enters the
-  /// credential again or changes `credential_id`; None when no probe
-  /// is due. Whenever one is, the rules guarantee the request carries
-  /// the credential: a stored credential is never probed against a
-  /// new endpoint. The endpoint is kept for the locked row's check.
-  pub(super) fn probe_endpoint(
-    &mut self,
-    stored_endpoint: &str,
-  ) -> Option<String> {
-    if !self.cicada
-      || !(endpoint_moved(
-        self.endpoint.as_deref(),
-        Some(stored_endpoint),
-      ) || self.reentered
-        || self.id_changed)
-    {
-      return None;
-    }
-    let endpoint = self
-      .endpoint
-      .clone()
-      .unwrap_or_else(|| stored_endpoint.to_string());
-    self.probed_endpoint = Some(endpoint.clone());
-    Some(endpoint)
-  }
-
   /// The decisive check, on the row the update's transaction locks
   /// (`stored_*`): see [ensure_cicada_identity_unchanged].
   pub(super) fn ensure_unchanged(
     &self,
     stored_id: Option<&str>,
-    stored_endpoint: &str,
   ) -> mogh_error::Result<()> {
     if !self.cicada {
       return Ok(());
     }
     ensure_cicada_identity_unchanged(
       stored_id,
-      stored_endpoint,
       &CicadaIdentityUpdate {
         credential_id: self.request_id.as_deref(),
         clear_credential_id: self.clear_id,
@@ -437,8 +368,6 @@ impl CicadaCredentialPlan {
         validated_credential_id: self
           .reentered
           .then_some(self.merged_id.as_deref()),
-        probed_endpoint: self.probed_endpoint.as_deref(),
-        endpoint: self.endpoint.as_deref(),
       },
     )
   }
@@ -824,7 +753,6 @@ mod tests {
   use super::*;
 
   const STORED_ID: Option<&str> = Some("K_stored_K");
-  const STORED_ENDPOINT: &str = "https://core-a.invalid";
 
   fn status<T>(res: mogh_error::Result<T>) -> StatusCode {
     match res {
@@ -843,7 +771,7 @@ mod tests {
     let plan =
       |request: Option<&str>, clear: bool, reentered: bool| {
         CicadaCredentialPlan::new(
-          true, STORED_ID, request, clear, reentered, None,
+          true, STORED_ID, request, clear, reentered,
         )
       };
     // Changed without the credential: 400, either way.
@@ -857,14 +785,13 @@ mod tests {
     );
     // Re-sending the stored id, or leaving it out, is no change.
     for request in [STORED_ID, None] {
-      let mut plan = plan(request, false, false).unwrap();
+      let plan = plan(request, false, false).unwrap();
       assert!(!plan.id_changed());
       assert_eq!(plan.merged_id(), STORED_ID);
-      assert_eq!(plan.probe_endpoint(STORED_ENDPOINT), None);
     }
-    // Changed with the credential: merged, and probed where the
-    // provider stays.
-    let mut changed = plan(Some("K_other_K"), false, true).unwrap();
+    // Changed with the credential: merged, the credential parsed
+    // against the merged mode.
+    let changed = plan(Some("K_other_K"), false, true).unwrap();
     assert!(changed.id_changed());
     assert_eq!(changed.merged_id(), Some("K_other_K"));
     assert_eq!(
@@ -879,78 +806,40 @@ mod tests {
       .unwrap_err();
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert!(!format!("{:#}", err.error).contains("S_secret_S"));
-    assert_eq!(
-      changed.probe_endpoint(STORED_ENDPOINT).as_deref(),
-      Some(STORED_ENDPOINT)
-    );
-    // A moved endpoint is probed there.
-    let mut moved = CicadaCredentialPlan::new(
-      true,
-      STORED_ID,
-      None,
-      false,
-      true,
-      Some("https://core-b.invalid"),
-    )
-    .unwrap();
-    assert_eq!(
-      moved.probe_endpoint(STORED_ENDPOINT).as_deref(),
-      Some("https://core-b.invalid")
-    );
   }
 
   /// The decisive checks on the locked row: a concurrent update
   /// changing the stored id makes the request's id a change it did
   /// not re-enter the credential for (400), or moves the id the
-  /// credential was parsed under (409); one moving the endpoint
-  /// leaves the probe's endpoint behind (409).
+  /// credential was parsed under (409). (A concurrently moved
+  /// endpoint is the handler's generic check: a credential enters
+  /// only onto the endpoints its author saw.)
   #[test]
   fn cicada_plans_check_the_locked_row() {
     // Leaves the id alone, enters nothing: the locked row's id
     // changed since is no concern, but an update re-sending the id
     // the early read saw now changes it back.
-    let rename = CicadaCredentialPlan::new(
-      true, STORED_ID, None, false, false, None,
-    )
-    .unwrap();
-    assert!(
-      rename.ensure_unchanged(STORED_ID, STORED_ENDPOINT).is_ok()
-    );
-    assert!(
-      rename
-        .ensure_unchanged(Some("K_new_K"), STORED_ENDPOINT)
-        .is_ok()
-    );
+    let rename =
+      CicadaCredentialPlan::new(true, STORED_ID, None, false, false)
+        .unwrap();
+    assert!(rename.ensure_unchanged(STORED_ID).is_ok());
+    assert!(rename.ensure_unchanged(Some("K_new_K")).is_ok());
     let resend = CicadaCredentialPlan::new(
-      true, STORED_ID, STORED_ID, false, false, None,
+      true, STORED_ID, STORED_ID, false, false,
     )
     .unwrap();
     assert_eq!(
-      status(
-        resend.ensure_unchanged(Some("K_new_K"), STORED_ENDPOINT)
-      ),
+      status(resend.ensure_unchanged(Some("K_new_K"))),
       StatusCode::BAD_REQUEST
     );
-    // Entered and probed: the stored id and endpoint must still be
-    // what it was parsed and probed under.
-    let mut entered = CicadaCredentialPlan::new(
-      true, STORED_ID, None, false, true, None,
-    )
-    .unwrap();
-    entered.probe_endpoint(STORED_ENDPOINT).unwrap();
-    assert!(
-      entered.ensure_unchanged(STORED_ID, STORED_ENDPOINT).is_ok()
-    );
+    // Entered: the stored id must still be what it was parsed
+    // under.
+    let entered =
+      CicadaCredentialPlan::new(true, STORED_ID, None, false, true)
+        .unwrap();
+    assert!(entered.ensure_unchanged(STORED_ID).is_ok());
     assert_eq!(
-      status(
-        entered.ensure_unchanged(Some("K_new_K"), STORED_ENDPOINT)
-      ),
-      StatusCode::CONFLICT
-    );
-    assert_eq!(
-      status(
-        entered.ensure_unchanged(STORED_ID, "https://moved.invalid")
-      ),
+      status(entered.ensure_unchanged(Some("K_new_K"))),
       StatusCode::CONFLICT
     );
   }
@@ -959,13 +848,12 @@ mod tests {
   /// nothing, refuses nothing, keeps its credential as given.
   #[test]
   fn other_kinds_plan_nothing() {
-    let mut plan = CicadaCredentialPlan::new(
+    let plan = CicadaCredentialPlan::new(
       false,
       Some("app-credential"),
       Some("other-credential"),
       false,
       false,
-      Some("https://moved.invalid"),
     )
     .unwrap();
     assert!(!plan.id_changed());
@@ -974,7 +862,6 @@ mod tests {
       plan.stored_credential(String::from(" token ")).unwrap(),
       " token "
     );
-    assert_eq!(plan.probe_endpoint(STORED_ENDPOINT), None);
-    assert!(plan.ensure_unchanged(None, "https://x.invalid").is_ok());
+    assert!(plan.ensure_unchanged(None).is_ok());
   }
 }

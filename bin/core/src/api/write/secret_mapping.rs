@@ -141,18 +141,30 @@ async fn active_provider(
 
 /// Proves the mapping against the remote store (Map mode reads the
 /// map; Path mode verifies auth), at create and whenever an update
-/// changes what the remote serves: any failure is a 400.
+/// changes what the remote serves: any failure is a 400 — except
+/// the hop guard's 508. That answer proves a reachable Cicada
+/// surface; the loop itself is a runtime property every read
+/// refuses (two Cores can close one no write could see, so the
+/// write does not refuse the one case it could — the e2e pins the
+/// self-mapping setup, [crate::clients::vault::Vault::probe] says
+/// the same for providers).
 async fn verify_mapping(
   mapping: &SecretMappingRecord,
   provider: &ProviderRecord,
 ) -> mogh_error::Result<()> {
-  test_mapping(mapping, provider)
-    .await
-    .map_err(|e| {
-      e.error.context("Secret mapping verification failed")
-    })
-    .status_code(StatusCode::BAD_REQUEST)?;
-  Ok(())
+  match test_mapping(mapping, provider).await {
+    Err(e) if crate::clients::cicada::is_hop_limit(&e.error) => {
+      Ok(())
+    }
+    result => {
+      result
+        .map_err(|e| {
+          e.error.context("Secret mapping verification failed")
+        })
+        .status_code(StatusCode::BAD_REQUEST)?;
+      Ok(())
+    }
+  }
 }
 
 impl Resolve<WriteArgs> for CreateSecretMapping {

@@ -783,3 +783,169 @@ func TestTrustedIssuerRulesAreNeverAdmin(t *testing.T) {
 		t.Errorf("update sent rules %v", rules)
 	}
 }
+
+// reviewIssuerRecord is the tests' stored TokenReview trusted issuer:
+// the reviewer token blanked (reads never carry it), where a stored
+// one is told by secret_set and the app key.
+func reviewIssuerRecord(config client.TokenReviewConfig, secretSet bool) client.TrustedIssuerRecord {
+	config.Token = ""
+	record := client.TrustedIssuerRecord{
+		Id: "issuer_1", IssuerId: "abc",
+		Issuer: client.TrustedIssuer{
+			Id: "abc", Name: "Cluster", Enabled: true, Issuer: "https://kubernetes.default.svc",
+			Keys: client.NewTokenReviewKeys(config), Audiences: []string{"cicada"},
+		},
+		SecretSet: secretSet, CreatedAt: testTime, UpdatedAt: testTime,
+	}
+	if secretSet {
+		record.EncryptionKey = ptr("enckey_app")
+	}
+	return record
+}
+
+// TestTrustedIssuerReviewRoundTrip checks the TokenReview branch of
+// fromApi: each review target reads back into its attribute
+// (review_url with review_ca, review_device, review_in_cluster),
+// `keys` stays null, and the reviewer token is never read back — it
+// stays the config's (and the twin's version stays), so a stored
+// record diffs no plan.
+func TestTrustedIssuerReviewRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	var diags diag.Diagnostics
+
+	var m trustedIssuerModel
+	m.ReviewToken = types.StringValue("reviewer")
+	m.ReviewTokenWoVersion = types.Int64Value(3)
+	direct := reviewIssuerRecord(client.TokenReviewConfig{Url: "https://10.0.0.1:6443", Ca: "PEM", Token: "never-listed"}, true)
+	m.fromApi(ctx, &direct, &diags)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if m.KeysSource.ValueString() != "TokenReview" || !m.Keys.IsNull() {
+		t.Fatalf("url record: source=%v keys=%v", m.KeysSource, m.Keys)
+	}
+	if m.ReviewUrl.ValueString() != "https://10.0.0.1:6443" || m.ReviewCa.ValueString() != "PEM" ||
+		!m.ReviewDevice.IsNull() || m.ReviewInCluster.ValueBool() {
+		t.Fatalf("url record: url=%v ca=%v device=%v in_cluster=%v", m.ReviewUrl, m.ReviewCa, m.ReviewDevice, m.ReviewInCluster)
+	}
+	if m.ReviewToken.ValueString() != "reviewer" || m.ReviewTokenWoVersion.ValueInt64() != 3 {
+		t.Fatalf("the token must stay the config's: %v, version %v", m.ReviewToken, m.ReviewTokenWoVersion)
+	}
+
+	m = trustedIssuerModel{}
+	device := reviewIssuerRecord(client.TokenReviewConfig{Device: "dev_reviewer"}, false)
+	m.fromApi(ctx, &device, &diags)
+	if m.ReviewDevice.ValueString() != "dev_reviewer" || !m.ReviewUrl.IsNull() || !m.ReviewCa.IsNull() ||
+		m.ReviewInCluster.ValueBool() || !m.Keys.IsNull() {
+		t.Fatalf("device record: url=%v ca=%v device=%v in_cluster=%v keys=%v",
+			m.ReviewUrl, m.ReviewCa, m.ReviewDevice, m.ReviewInCluster, m.Keys)
+	}
+
+	m = trustedIssuerModel{}
+	inCluster := reviewIssuerRecord(client.TokenReviewConfig{InCluster: true}, false)
+	m.fromApi(ctx, &inCluster, &diags)
+	if !m.ReviewInCluster.ValueBool() || !m.ReviewUrl.IsNull() || !m.ReviewDevice.IsNull() || !m.ReviewToken.IsNull() {
+		t.Fatalf("in_cluster record: url=%v device=%v in_cluster=%v token=%v",
+			m.ReviewUrl, m.ReviewDevice, m.ReviewInCluster, m.ReviewToken)
+	}
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+}
+
+// TestTrustedIssuerReviewTokenSentOnlyWhenChanged checks the reviewer
+// token of a TokenReview issuer travels like a login provider's
+// client secret: a create sends the configured form (the write-only
+// twin included, which only the configuration holds), an update sends
+// it only when it differs from state (a new token, a new twin
+// version, a switch between the forms) or with a new `review_url`
+// (which the auth api accepts only with the token entered again), and
+// otherwise sends "", which keeps the stored credential: one rotated
+// outside Terraform is not reverted by an unrelated update.
+func TestTrustedIssuerReviewTokenSentOnlyWhenChanged(t *testing.T) {
+	ctx := context.Background()
+	item := client.TrustedIssuerListItem{Issuer: client.TrustedIssuer{Id: "abc"}}
+	record := reviewIssuerRecord(client.TokenReviewConfig{Url: "https://10.0.0.1:6443"}, true)
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/auth/manage/CreateTrustedIssuer": respond(item),
+		"/auth/manage/UpdateTrustedIssuer": respond(item),
+		"/read/ListTrustedIssuers":         respond([]client.TrustedIssuerRecord{record}),
+	})
+	r := &trustedIssuerResource{baseResource{client: c}}
+	sentToken := func(path string) any {
+		t.Helper()
+		keys := fake.sent(path)["issuer"].(map[string]any)["keys"].(map[string]any)
+		return keys["params"].(map[string]any)["token"]
+	}
+
+	var diags diag.Diagnostics
+	var stored trustedIssuerModel
+	stored.fromApi(ctx, &record, &diags)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+
+	// The create sends the twin, and the state keeps its version only.
+	planned := stored
+	planned.Id, planned.RecordId = types.StringUnknown(), types.StringUnknown()
+	planned.CreatedAt, planned.UpdatedAt = types.StringUnknown(), types.StringUnknown()
+	planned.ReviewTokenWo = types.StringValue("wo-reviewer")
+	planned.ReviewTokenWoVersion = types.Int64Value(1)
+	out, created, diags := runCreate(t, r, planned)
+	if diags.HasError() || !created {
+		t.Fatalf("create: %v", diags)
+	}
+	if token := sentToken("/auth/manage/CreateTrustedIssuer"); token != "wo-reviewer" {
+		t.Errorf("create sent review token %v", token)
+	}
+	if !out.ReviewTokenWo.IsNull() || out.ReviewTokenWoVersion.ValueInt64() != 1 {
+		t.Errorf("state after the create: wo %v, version %v", out.ReviewTokenWo, out.ReviewTokenWoVersion)
+	}
+
+	twinState := out
+	plainState := out
+	plainState.ReviewToken = types.StringValue("reviewer")
+	plainState.ReviewTokenWoVersion = types.Int64Null()
+	with := func(m trustedIssuerModel, change func(*trustedIssuerModel)) trustedIssuerModel {
+		change(&m)
+		m.UpdatedAt = types.StringUnknown()
+		return m
+	}
+	for _, c := range []struct {
+		name           string
+		prior, planned trustedIssuerModel
+		token          string
+	}{
+		{"rename keeps the twin", twinState, with(twinState, func(m *trustedIssuerModel) {
+			m.Name = types.StringValue("Cluster 2")
+			m.ReviewTokenWo = types.StringValue("wo-reviewer")
+		}), ""},
+		{"a twin version bump sends it", twinState, with(twinState, func(m *trustedIssuerModel) {
+			m.ReviewTokenWo = types.StringValue("wo-rotated")
+			m.ReviewTokenWoVersion = types.Int64Value(2)
+		}), "wo-rotated"},
+		{"rename keeps the plain token", plainState, with(plainState, func(m *trustedIssuerModel) {
+			m.Name = types.StringValue("Cluster 2")
+		}), ""},
+		{"a new plain token sends it", plainState, with(plainState, func(m *trustedIssuerModel) {
+			m.ReviewToken = types.StringValue("rotated")
+		}), "rotated"},
+		{"a new review_url sends the unchanged token", plainState, with(plainState, func(m *trustedIssuerModel) {
+			m.ReviewUrl = types.StringValue("https://10.0.0.2:6443")
+		}), "reviewer"},
+		{"a switch between the forms sends it", plainState, with(plainState, func(m *trustedIssuerModel) {
+			m.ReviewToken = types.StringNull()
+			m.ReviewTokenWo = types.StringValue("reviewer")
+			m.ReviewTokenWoVersion = types.Int64Value(1)
+		}), "reviewer"},
+	} {
+		fake.reset()
+		if _, diags := runUpdate(t, r, c.prior, c.planned); diags.HasError() {
+			t.Errorf("%s: %v", c.name, diags)
+			continue
+		}
+		if token := sentToken("/auth/manage/UpdateTrustedIssuer"); token != c.token {
+			t.Errorf("%s: sent review token %v, want %q", c.name, token, c.token)
+		}
+	}
+}

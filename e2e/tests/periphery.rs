@@ -1192,8 +1192,7 @@ fn resilience_and_transports() {
     || tail(reviewer.log()),
   );
   let connected = wait::until(30 * SECS, SECS, || {
-    device_named(&core, "reviewer")
-      .filter(|d| d["connected"] == true)
+    device_named(&core, "reviewer").filter(|d| d["connected"] == true)
   });
   checks.check(
     "Core shows the reviewer connected",

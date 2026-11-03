@@ -560,6 +560,17 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       );
     }
 
+    // Two concurrent creates naming the same file must not both
+    // pass the uniqueness check in the Disk arm (an admin adopts
+    // an existing file, so the second would alias the first's
+    // key): the check, the file create / adopt and the row insert
+    // run one at a time, the guard held through the insert below.
+    // In-process is enough — a key file is this host's, and this
+    // Core is the one writing it.
+    let _key_file_guard = match self.kind {
+      EncryptionKeyKind::Disk => Some(key_file_lock().lock().await),
+      _ => None,
+    };
     // Fix the stored data
     match self.kind {
       EncryptionKeyKind::Memory => {}
@@ -760,6 +771,17 @@ async fn ensure_key_file_unused(
   Ok(())
 }
 
+/// Serializes the Disk sections of the key create and the path
+/// update: the file-uniqueness check ([ensure_key_file_unused])
+/// with the write depending on it, which a pool read alone cannot
+/// (two concurrent writes both pass it, and two active keys end on
+/// one file). In-process: a key file is this host's.
+fn key_file_lock() -> &'static tokio::sync::Mutex<()> {
+  static LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+  &LOCK
+}
+
 /// Whether the Disk key file at `path` holds the key's material.
 /// It must parse, and the record's verification blob must decrypt
 /// with it. The check [CreateEncryptionKey] runs against an
@@ -891,6 +913,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       );
     }
     self.path = trimmed(self.path);
+    let mut _key_file_guard = None;
     if let Some(path) = self.path.take() {
       if !matches!(encryption_key.kind, EncryptionKeyKind::Disk) {
         return Err(
@@ -907,6 +930,8 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         Some(path),
         encryption_key.path.as_deref(),
       )?;
+      // Held through the write below: see [key_file_lock].
+      _key_file_guard = Some(key_file_lock().lock().await);
       ensure_key_file_unused(&path, Some(&encryption_key.id)).await?;
       // The loaded key keeps serving from memory, so a typo here
       // would only surface at the next restart (or
@@ -957,20 +982,43 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         )
         .map(|(current, target)| (Some(current), Some(target)))?
       };
-      if let (Some(current), Some(target)) = (current, target)
-        && target.kind != current.kind
-      {
-        return Err(
-          anyhow!(
-            "Provider '{}' has kind '{}'; the key lives on the '{}' kind provider '{}' and can only move to another '{}' provider",
-            target.name,
-            target.kind,
-            current.kind,
-            current.name,
-            current.kind
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
+      if let (Some(current), Some(target)) = (current, target) {
+        if target.kind != current.kind {
+          return Err(
+            anyhow!(
+              "Provider '{}' has kind '{}'; the key lives on the '{}' kind provider '{}' and can only move to another '{}' provider",
+              target.name,
+              target.kind,
+              current.kind,
+              current.name,
+              current.kind
+            )
+            .status_code(StatusCode::BAD_REQUEST),
+          );
+        }
+        // The stored location (`key` / `key_id`) must actually
+        // load through the target. The loaded key keeps serving
+        // from memory, so a wrong store here would only surface
+        // at the next restart (or UninitializeEncryptionKey), as
+        // 503s on everything under the key. Verify the move the
+        // way a `path` move verifies the new file above.
+        let mut probe = encryption_key.clone();
+        probe.provider = Some(target.id.clone());
+        if let Err(e) =
+          crate::encryption::verify_key_loads(&probe).await
+        {
+          let status = crate::encryption::load_error_status(&e);
+          return Err(
+            e.error
+              .context(format!(
+                "The key does not load through provider '{}', so \
+                the move is refused: the stored location stays on \
+                provider '{}'",
+                target.name, current.name
+              ))
+              .status_code(status),
+          );
+        }
       }
     }
     // A cipher re-encrypts everything under the key when it changes

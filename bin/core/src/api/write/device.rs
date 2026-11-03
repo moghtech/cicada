@@ -270,7 +270,7 @@ impl Resolve<WriteArgs> for BatchDeleteDevices {
     // The devices outside the caller's managed groups are left out.
     let mut devices = query::device::batch_delete_devices(
       self.ids.clone(),
-      access.ids(Capability::DeviceDelete),
+      access.group_entries(Capability::DeviceDelete),
     )
     .await?;
     for device in &devices {

@@ -27,7 +27,7 @@ impl Resolve<ReadArgs> for ListOnboardingKeys {
       &self.groups,
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
-      access.ids(Capability::OnboardingKeyList),
+      access.group_entries(Capability::OnboardingKeyList),
     )
     .await?;
     redact_unreached(&access, &mut keys);

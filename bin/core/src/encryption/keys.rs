@@ -644,6 +644,17 @@ async fn load_material(
   Ok(key)
 }
 
+/// Whether the key's stored location loads and verifies through
+/// the record's provider. Run by a provider move against a copy of
+/// the record re-pointed at the target (the External counterpart
+/// of a Disk move's `verify_key_file`); the loaded material is
+/// dropped, never cached.
+pub async fn verify_key_loads(
+  encryption_key: &EncryptionKeyRecord,
+) -> mogh_error::Result<()> {
+  load_material(encryption_key).await.map(drop)
+}
+
 pub fn encryption_keys() -> &'static EncryptionKeys {
   static ENCRYPTION_KEYS: OnceLock<EncryptionKeys> = OnceLock::new();
   ENCRYPTION_KEYS.get_or_init(Default::default)

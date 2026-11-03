@@ -1319,6 +1319,88 @@ func groupsValidators() []validator.Set {
 	return []validator.Set{setvalidator.ValueStringsAre(noSurroundingSpace)}
 }
 
+// principalGroupsValidators checks the groups of a user, a device,
+// an onboarding key or a trusted issuer rule, refusing the policy
+// scope spellings Core 400s mid-apply: `*` stands for every user on
+// a policy, and a name ending in `/*` is a managed_groups prefix
+// entry, so neither names a group.
+func principalGroupsValidators() []validator.Set {
+	return append(groupsValidators(), setvalidator.ValueStringsAre(principalGroupName{}))
+}
+
+type principalGroupName struct{}
+
+func (principalGroupName) Description(context.Context) string {
+	return "must be a group name: not `*` (a policy's everyone) or a `<prefix>/*` entry (a policy's managed_groups)"
+}
+
+func (v principalGroupName) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (principalGroupName) ValidateString(_ context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	switch entry := strings.TrimSpace(req.ConfigValue.ValueString()); {
+	case entry == scopeAll:
+		res.Diagnostics.AddAttributeError(req.Path, "\"*\" is no group name",
+			"On a policy `\"*\"` stands for every user; no principal is named it (Core refuses the entry).")
+	case strings.HasSuffix(entry, subtreeSuffix):
+		res.Diagnostics.AddAttributeError(req.Path, fmt.Sprintf("%q is no group name", entry),
+			"A `<prefix>/*` entry stands for every group below the prefix, in a policy's `managed_groups` "+
+				"only (Core refuses it here).")
+	}
+}
+
+// plainGroupEntry refuses `<prefix>/*` entries in a policy's
+// `groups`, where only plain names (or `\"*\"` alone) are legal:
+// prefix entries belong in `managed_groups`.
+type plainGroupEntry struct{}
+
+func (plainGroupEntry) Description(context.Context) string {
+	return "must be a group name or `*`: a `<prefix>/*` entry goes in `managed_groups`"
+}
+
+func (v plainGroupEntry) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (plainGroupEntry) ValidateString(_ context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	entry := strings.TrimSpace(req.ConfigValue.ValueString())
+	if entry != scopeAll && strings.HasSuffix(entry, subtreeSuffix) {
+		res.Diagnostics.AddAttributeError(req.Path, fmt.Sprintf("%q is no group name", entry),
+			"A `<prefix>/*` entry stands for every group below the prefix, in `managed_groups` only "+
+				"(Core refuses it in `groups`).")
+	}
+}
+
+// namedPrefixEntry refuses the bare `/*` in `managed_groups`: a
+// prefix entry needs a prefix (`\"*\"` covers every group).
+type namedPrefixEntry struct{}
+
+func (namedPrefixEntry) Description(context.Context) string {
+	return "a prefix entry is `<prefix>/*`: the bare `/*` names no prefix (`*` covers every group)"
+}
+
+func (v namedPrefixEntry) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (namedPrefixEntry) ValidateString(_ context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if strings.TrimSpace(req.ConfigValue.ValueString()) == subtreeSuffix {
+		res.Diagnostics.AddAttributeError(req.Path, "\"/*\" names no prefix",
+			"A prefix entry is `<prefix>/*`, every group below the prefix; use `\"*\"` for every group "+
+				"(Core refuses the bare `/*`).")
+	}
+}
+
 // cidrOrIp checks a source ip whitelist entry: CIDR notation
 // (`10.0.0.0/8`, `fd00::/8`) or a bare ip address (`10.0.0.1`, `::1`),
 // which matches only that address — the two forms Cicada parses.

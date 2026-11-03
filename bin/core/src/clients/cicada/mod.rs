@@ -1681,7 +1681,12 @@ async fn remote_message(response: reqwest::Response) -> String {
     message.push_str(" | ");
     message.push_str(&trace);
   }
-  truncate(message, MAX_REMOTE_MESSAGE_BYTES)
+  // Escaped like the raw bodies (`escape_control`): the Serror
+  // strings are the remote's to choose too.
+  crate::clients::escape_control(truncate(
+    message,
+    MAX_REMOTE_MESSAGE_BYTES,
+  ))
 }
 
 /// The remote is not configured with the host of the endpoint,

@@ -2234,10 +2234,14 @@ pub(super) async fn key_provider_gate_suite() {
   }
   let root = seeded_memory_key("kpg-root", 141).await;
   let root_2 = seeded_memory_key("kpg-root-2", 142).await;
+  // A live mock: moving a key between providers loads it through
+  // the target, so the locations must actually serve.
+  let vault = super::vault_mock::MockVault::start().await;
   // A Vault provider whose inline credential really is sealed
   // under `root` (the stored credential move rewraps it).
   let provider = |name: &'static str| {
     let root = root.id.clone();
+    let endpoint = vault.endpoint();
     async move {
       let id = new_id();
       let credential = crate::encryption::encrypt_data(
@@ -2253,7 +2257,7 @@ pub(super) async fn key_provider_gate_suite() {
         id,
         name: String::from(name),
         kind: ProviderKind::Vault,
-        endpoint: String::from("http://127.0.0.1:8200"),
+        endpoint,
         auth_endpoint: None,
         kms_id: None,
         credential_id: None,
@@ -2278,12 +2282,33 @@ pub(super) async fn key_provider_gate_suite() {
   async fn external_key(
     name: &str,
     provider: &ProviderRecord,
+    vault: &super::vault_mock::MockVault,
   ) -> EncryptionKeyRecord {
+    // Real material in the mock, verifiable against the row: a
+    // provider move loads the key through the target before
+    // re-pointing it.
+    let material = mogh_encryption::Key::generate();
+    let location = format!("secret/cicada/{name}");
+    vault.put(
+      &location,
+      serde_json::json!({
+        "key": material.to_base64url().as_str()
+      }),
+    );
+    let (verification, encrypted) =
+      crate::encryption::new_verification(
+        &material,
+        Default::default(),
+      )
+      .unwrap();
     ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
       kind: EncryptionKeyKind::External,
       path: None,
-      key: Some(format!("secret/cicada/{name}")),
+      key: Some(location),
       provider: Some(id_uuid(&provider.id).unwrap()),
+      verification,
+      verification_encrypted: encrypted.data,
+      verification_nonce: encrypted.nonce,
       ..disk_key_query(name)
     })
     .await
@@ -2339,9 +2364,9 @@ pub(super) async fn key_provider_gate_suite() {
   let archived_only = provider("kpg-archived-only").await;
   let spare = provider("kpg-spare").await;
   let unused = provider("kpg-unused").await;
-  let key = external_key("kpg-key", &used).await;
+  let key = external_key("kpg-key", &used, &vault).await;
   let archived_key =
-    external_key("kpg-archived-key", &archived_only).await;
+    external_key("kpg-archived-key", &archived_only, &vault).await;
   ek::delete_encryption_key(archived_key.id.0.clone())
     .await
     .unwrap();
@@ -2551,7 +2576,7 @@ pub(super) async fn key_provider_gate_suite() {
       );
     }
     let stored = kp::get_provider(&provider.id.0).await.unwrap();
-    assert_eq!(stored.endpoint, "http://127.0.0.1:8200", "{what}");
+    assert_eq!(stored.endpoint, vault.endpoint(), "{what}");
     assert_eq!(stored.credential_id, None, "{what}");
     assert_eq!(
       credential_of(provider.id.clone()).await,
@@ -2563,7 +2588,7 @@ pub(super) async fn key_provider_gate_suite() {
   // (as Terraform sends `endpoint` on every update) included.
   let renamed = UpdateProvider {
     name: Some(String::from("kpg-used-renamed")),
-    endpoint: Some(String::from(" http://127.0.0.1:8200 ")),
+    endpoint: Some(format!(" {} ", vault.endpoint())),
     credential_id: Some(String::new()),
     ..update_provider(&used.id)
   }
@@ -2571,7 +2596,7 @@ pub(super) async fn key_provider_gate_suite() {
   .await
   .unwrap();
   assert_eq!(renamed.name, "kpg-used-renamed");
-  assert_eq!(renamed.endpoint, "http://127.0.0.1:8200");
+  assert_eq!(renamed.endpoint, vault.endpoint());
   // So does moving its stored credential to another bootstrap key.
   let moved = UpdateProviderEncryptionKey {
     id: used.id.clone(),
@@ -2642,7 +2667,7 @@ pub(super) async fn key_provider_gate_suite() {
     );
     assert_eq!(
       endpoint_of(unused.id.clone()).await,
-      "http://127.0.0.1:8200"
+      vault.endpoint()
     );
   }
 

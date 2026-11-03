@@ -286,7 +286,7 @@ type ReportFn = Arc<dyn Fn(ReportHookRun) + Send + Sync>;
 fn report_to_core(report: ReportHookRun) {
   tokio::task::spawn_blocking(move || {
     let api =
-      crate::api::Api::new(crate::options::default_transport());
+      crate::api::Api::new(crate::options::unbound_transport());
     if let Err(e) = api.write_discarding(report) {
       if crate::api::core_unreachable(&e) {
         debug!(
@@ -403,6 +403,22 @@ pub fn init(
         );
       }
     }
+  }
+  // Exec actions may leave processes running in the background
+  // (a supported pattern); with periphery as the container's PID 1
+  // nothing reaps them once their parent exits, and each stays a
+  // zombie. An init as PID 1 (compose `init: true`, `docker run
+  // --init`) reaps them. Reaping in-process is off the table: a
+  // blanket waitpid(-1) would steal the exit statuses the hook
+  // runner itself waits on.
+  if std::process::id() == 1
+    && hooks
+      .iter()
+      .any(|hook| matches!(hook.action, spec::ActionSpec::Exec(_)))
+  {
+    warn!(
+      "[HOOK] exec= hooks with Periphery as PID 1: background processes their commands leave behind are never reaped and stay zombies | run the container under an init (compose `init: true`, `docker run --init`)"
+    );
   }
   let event_mounts = event_mounts(filesystems.iter().copied());
   // Each finished run is reported to Core for the device page's
@@ -668,14 +684,18 @@ impl Dispatcher {
 
   /// Queues a changed mount for the loop. A mount already queued
   /// is not queued twice; a sync report outranks an event one.
+  /// Keyed on mountpoint AND kind: the one pair of mounts allowed
+  /// to share a mountpoint is a Kubernetes Secret and ConfigMap of
+  /// the same `<namespace>/<name>` (see `collide`), and they are
+  /// distinct mounts to the hooks.
   fn push(&self, mount: MountRef, trigger: HookTrigger) {
     {
       let mut inbox =
         self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-      match inbox
-        .iter_mut()
-        .find(|(queued, _)| queued.mountpoint == mount.mountpoint)
-      {
+      match inbox.iter_mut().find(|(queued, _)| {
+        queued.mountpoint == mount.mountpoint
+          && queued.kind == mount.kind
+      }) {
         Some((_, queued_trigger)) => {
           if trigger == HookTrigger::Sync {
             *queued_trigger = HookTrigger::Sync;
@@ -1067,26 +1087,93 @@ mod tests {
     // Every attempt was reported for the device page's hook log:
     // the failure with its error, the retry as attempt 2 of 3 (two
     // retries past the first run), both carrying the change.
-    let reports = reports.lock().unwrap();
-    assert_eq!(reports.len(), 2);
-    assert_eq!(reports[0].hook, "test");
-    assert_eq!(reports[0].action, "test");
-    assert_eq!(reports[0].mounts, ["a", "b"]);
-    assert_eq!(
-      reports[0].mountpoints,
-      ["/run/cicada/a/.env", "/run/cicada/b/.env"]
+    // Scoped: the lint doesn't credit an explicit `drop` before
+    // the await below.
+    {
+      let reports = reports.lock().unwrap();
+      assert_eq!(reports.len(), 2);
+      assert_eq!(reports[0].hook, "test");
+      assert_eq!(reports[0].action, "test");
+      assert_eq!(reports[0].mounts, ["a", "b"]);
+      assert_eq!(
+        reports[0].mountpoints,
+        ["/run/cicada/a/.env", "/run/cicada/b/.env"]
+      );
+      assert_eq!(reports[0].environments, ["a", "b"]);
+      assert_eq!(
+        reports[0].trigger,
+        cicada_client::entities::hook_run::HookTrigger::Sync
+      );
+      assert_eq!(
+        (reports[0].attempt, reports[0].max_attempts),
+        (1, 3)
+      );
+      assert_eq!(reports[0].error.as_deref(), Some("boom"));
+      assert!(reports[0].output.is_none());
+      assert_eq!(reports[1].attempt, 2);
+      assert!(reports[1].error.is_none());
+    }
+
+    dispatcher.stop.trigger();
+    task.await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn secret_and_configmap_of_one_name_are_distinct_mounts() {
+    // The one mountpoint collision `collide` allows: a Kubernetes
+    // Secret and ConfigMap of the same `<namespace>/<name>`. A
+    // wave touching both must reach a hook selecting either.
+    let kube = |kind: MountKind, name: &str| MountRef {
+      kind,
+      name: name.to_string(),
+      mountpoint: PathBuf::from("apps/app"),
+      filesystem: None,
+      environments: vec![name.to_string()],
+      rw: false,
+      uid: None,
+    };
+    let named = |name: &str| MountSelector::Named {
+      name: name.to_string(),
+      path: PathBuf::from(name),
+    };
+    let (sec_hook, sec_recorder) = Recorder::hook(
+      vec![named("sec")],
+      0,
+      Duration::from_millis(10),
+      None,
     );
-    assert_eq!(reports[0].environments, ["a", "b"]);
-    assert_eq!(
-      reports[0].trigger,
-      cicada_client::entities::hook_run::HookTrigger::Sync
+    let (cm_hook, cm_recorder) = Recorder::hook(
+      vec![named("cm")],
+      0,
+      Duration::from_millis(10),
+      None,
     );
-    assert_eq!((reports[0].attempt, reports[0].max_attempts), (1, 3));
-    assert_eq!(reports[0].error.as_deref(), Some("boom"));
-    assert!(reports[0].output.is_none());
-    assert_eq!(reports[1].attempt, 2);
-    assert!(reports[1].error.is_none());
-    drop(reports);
+    let (report, _reports) = recorded_reports();
+    let dispatcher = Dispatcher::for_test(
+      hooks(vec![sec_hook, cm_hook]),
+      Duration::from_secs(1),
+      Vec::new(),
+      untold(),
+      report,
+    );
+    let task = tokio::spawn(dispatcher.clone().run());
+
+    dispatcher.push(
+      kube(MountKind::KubernetesSecret, "sec"),
+      HookTrigger::Sync,
+    );
+    dispatcher.push(
+      kube(MountKind::KubernetesConfigMap, "cm"),
+      HookTrigger::Sync,
+    );
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+
+    let sec_calls = sec_recorder.calls();
+    assert_eq!(sec_calls.len(), 1);
+    assert_eq!(sec_calls[0].mount_names(), "sec");
+    let cm_calls = cm_recorder.calls();
+    assert_eq!(cm_calls.len(), 1, "the configmap mount was dropped");
+    assert_eq!(cm_calls[0].mount_names(), "cm");
 
     dispatcher.stop.trigger();
     task.await.unwrap();

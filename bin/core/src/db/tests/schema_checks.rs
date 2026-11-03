@@ -860,6 +860,7 @@ pub(super) async fn schema_checks_suite() {
 
   cicada_checks().await;
   archived_key_guard_coverage().await;
+  bump_trigger_coverage().await;
   log_target_kinds_and_node_perms().await;
 
   // A NUL in a text value (Postgres text cannot hold U+0000; only
@@ -1121,6 +1122,43 @@ async fn archived_key_guard_coverage() {
   .await
   .unwrap();
   assert_eq!(guarded, references);
+}
+
+/// Every table with an `updated_at` column carries a BEFORE UPDATE
+/// row trigger on one of the `*bump_updated_at` functions (the
+/// migrations README's rule), so no UPDATE can forget the stamp —
+/// and the stamp never moves on the exempted writes (rewraps,
+/// telemetry) the per-table variants carve out. A table added
+/// without its trigger fails here.
+async fn bump_trigger_coverage() {
+  let stamped: Vec<String> = sqlx::query_scalar(
+    "SELECT a.attrelid::regclass::text
+     FROM pg_attribute a
+     JOIN pg_class c ON c.oid = a.attrelid
+     JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE a.attname = 'updated_at' AND NOT a.attisdropped
+       AND c.relkind = 'r' AND n.nspname = 'public'
+       AND c.relname NOT LIKE E'\\_sqlx%'
+     ORDER BY 1",
+  )
+  .fetch_all(crate::db::pool())
+  .await
+  .unwrap();
+  assert!(!stamped.is_empty());
+  let triggered: Vec<String> = sqlx::query_scalar(
+    "SELECT DISTINCT t.tgrelid::regclass::text
+     FROM pg_trigger t
+     JOIN pg_proc p ON p.oid = t.tgfoid
+     WHERE p.proname LIKE '%bump_updated_at'
+       AND NOT t.tgisinternal
+       -- BEFORE (2) ROW (1), on UPDATE (16).
+       AND t.tgtype & (1 | 2 | 16) = (1 | 2 | 16)
+     ORDER BY 1",
+  )
+  .fetch_all(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(triggered, stamped);
 }
 
 /// The flag writes on a key archived after the handler's check:

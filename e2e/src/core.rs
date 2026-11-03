@@ -108,8 +108,12 @@ impl Core {
   pub fn start(options: CoreOptions) -> anyhow::Result<Core> {
     crate::ensure_built();
     // A run starts from nothing: the logs the processes append to
-    // must not carry a previous run's lines.
+    // must not carry a previous run's lines. A killed run leaves
+    // mount directories behind at their restrictive modes (0500
+    // secret dirs), which remove_dir_all cannot descend into:
+    // reopen them first.
     let scratch = crate::scratch(&options.module);
+    make_removable(&scratch);
     std::fs::remove_dir_all(&scratch)
       .or_else(|e| {
         (e.kind() == std::io::ErrorKind::NotFound)
@@ -426,4 +430,33 @@ fn database_admin(statements: &[&str]) -> anyhow::Result<()> {
     }
     Ok(())
   })
+}
+
+/// Walks `root` making every directory traversable and writable by
+/// the owner (`u+rwx`) and every file writable, so remove_dir_all
+/// can take what a killed run left at restrictive modes. Errors are
+/// ignored: whatever stays unopenable fails the removal with its
+/// own, clearer error.
+fn make_removable(root: &std::path::Path) {
+  use std::os::unix::fs::PermissionsExt as _;
+  let Ok(metadata) = std::fs::symlink_metadata(root) else {
+    return;
+  };
+  if !metadata.is_dir() {
+    return;
+  }
+  let mut mode = metadata.permissions().mode();
+  if mode & 0o700 != 0o700 {
+    mode |= 0o700;
+    let _ = std::fs::set_permissions(
+      root,
+      std::fs::Permissions::from_mode(mode),
+    );
+  }
+  let Ok(entries) = std::fs::read_dir(root) else {
+    return;
+  };
+  for entry in entries.flatten() {
+    make_removable(&entry.path());
+  }
 }

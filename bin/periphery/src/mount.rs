@@ -731,7 +731,11 @@ pub async fn mounts() -> anyhow::Result<()> {
 
   // Mounts refused below are counted with the ones that give up
   // while running. The process must report them the same way.
-  let mut given_up = 0;
+  // A spec that failed to parse (a misspelled filesystem name, a
+  // bad option) starts the count: its files will never appear
+  // either, and exiting 0 for it would keep `restart: on-failure`
+  // from ever retrying. The parse step already logged which spec.
+  let mut given_up = configured_specs.saturating_sub(mounts.len());
   let mut accepted = Vec::new();
   for (i, mount) in mounts.iter().enumerate() {
     if let Some((_, other)) =

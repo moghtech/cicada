@@ -6,7 +6,7 @@ Ideally applications load files directly over the Cicada API, but that needs [su
 
 ## Configuration
 
-Each folder or file carries can carry own settings, while the filesystem holds the defaults used when unset.
+Each folder or file can carry its own settings, while the filesystem holds the defaults used when unset.
 
 | Setting                | Default                                                                            | Meaning                                                                                                                                                                                                    | Set on                   |
 | ---------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |

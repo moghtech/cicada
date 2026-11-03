@@ -197,7 +197,7 @@ async fn onboarding_key_issues(
     return Ok(Vec::new());
   }
   let groups = access
-    .ids(Capability::OnboardingKeyList)
+    .group_entries(Capability::OnboardingKeyList)
     .map(|groups| groups.into_iter().collect());
   Ok(
     query::dashboard::expiring_onboarding_keys(

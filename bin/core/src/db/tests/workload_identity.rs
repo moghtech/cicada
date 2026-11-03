@@ -1069,10 +1069,23 @@ pub(super) async fn workload_credentials_suite() {
 /// own mounted account, read fresh for every review; an
 /// undecryptable credential refuses only updates which keep one in
 /// use, while a switch to a credential-less source clears it.
+/// A `device` issuer may only name a device row that exists (by id,
+/// 400 otherwise) and reviews through that periphery's live
+/// connection, carrying the token and the issuer's audiences: the
+/// cluster's refusal is a 400 naming its (escaped) error, and
+/// everything else — the device offline or dead, an application
+/// loader, a periphery answering 404 (too old), a failed review, an
+/// answer that does not parse — leaves the issuer unavailable (503).
 pub(super) async fn token_review_suite() {
   use std::sync::{Arc, Mutex};
 
-  use cicada_client::api::write::RotateTrustedIssuerEnvelopeKey;
+  use cicada_client::{
+    api::{
+      write::{CreateDevice, RotateTrustedIssuerEnvelopeKey},
+      ws::{CoreWsFrame, WsResponse},
+    },
+    entities::{device::DeviceId, typeid::ResourceId as _},
+  };
   use mogh_auth_client::config::{
     TokenReviewConfig, TrustedIssuer, TrustedIssuerKeys,
     WorkloadClaim, WorkloadRule,
@@ -1082,8 +1095,7 @@ pub(super) async fn token_review_suite() {
   use mogh_resolver::Resolve as _;
 
   use crate::{
-    auth::trusted_issuer as ti,
-    db::query::trusted_issuer as tiq,
+    auth::trusted_issuer as ti, db::query::trusted_issuer as tiq,
   };
 
   const ISSUER_URL: &str =
@@ -1094,7 +1106,9 @@ pub(super) async fn token_review_suite() {
 
   /// A mock cluster TokenReview endpoint: answers as told, records
   /// the bearer credential and body of every request.
-  async fn serve_cluster(answer: serde_json::Value) -> (String, Reviews) {
+  async fn serve_cluster(
+    answer: serde_json::Value,
+  ) -> (String, Reviews) {
     use axum::{Json, Router, routing::post};
     let listener =
       tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1174,11 +1188,10 @@ pub(super) async fn token_review_suite() {
 
   fn in_cluster_issuer(id: &str) -> TrustedIssuer {
     let mut issuer = review_issuer(id, "", "");
-    issuer.keys =
-      TrustedIssuerKeys::TokenReview(TokenReviewConfig {
-        in_cluster: true,
-        ..Default::default()
-      });
+    issuer.keys = TrustedIssuerKeys::TokenReview(TokenReviewConfig {
+      in_cluster: true,
+      ..Default::default()
+    });
     issuer
   }
 
@@ -1216,10 +1229,9 @@ pub(super) async fn token_review_suite() {
     .unwrap()
   }
 
-  let (address, requests) = serve_cluster(authenticated(
-    "system:serviceaccount:ci:runner",
-  ))
-  .await;
+  let (address, requests) =
+    serve_cluster(authenticated("system:serviceaccount:ci:runner"))
+      .await;
 
   // ==== storage needs the app key ====
 
@@ -1236,10 +1248,13 @@ pub(super) async fn token_review_suite() {
   .unwrap();
 
   // No app key chosen: a reviewer credential cannot be stored.
-  let refused =
-    ti::create_issuer(review_issuer("tiRev00000000001", &address, "rev-secret"))
-      .await
-      .unwrap_err();
+  let refused = ti::create_issuer(review_issuer(
+    "tiRev00000000001",
+    &address,
+    "rev-secret",
+  ))
+  .await
+  .unwrap_err();
   assert_eq!(refused.status, StatusCode::CONFLICT);
 
   query::encryption_key::update_encryption_key(set_app_key(
@@ -1259,13 +1274,49 @@ pub(super) async fn token_review_suite() {
   .unwrap();
 
   // The credential is nowhere on the row in the clear.
-  let (config, envelope, key) =
-    stored_row("tiRev00000000001").await;
+  let (config, envelope, key) = stored_row("tiRev00000000001").await;
   assert_eq!(config["keys"]["params"]["token"], "");
   assert_eq!(config["keys"]["source"], "TokenReview");
   assert!(!config.to_string().contains("rev-secret"));
   assert!(!envelope.unwrap().contains("rev-secret"));
   assert!(key.is_some(), "the envelope names its key");
+
+  // ==== one enabled TokenReview issuer per issuer url ====
+
+  // A second enabled one on the same url is refused (409): the
+  // exchange would post each cluster's live tokens to the other
+  // cluster's verifier. Disabled it stores (and is refused the
+  // same way when enabled again); verified by its keys it may
+  // share the url (the Kubernetes default's point).
+  let err = ti::create_issuer(review_issuer(
+    "tiRev00000000002",
+    &address,
+    "rev-secret-2",
+  ))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
+  assert!(
+    format!("{:#}", err.error).contains("already uses the issuer"),
+    "{:#}",
+    err.error
+  );
+  let mut disabled =
+    review_issuer("tiRev00000000002", &address, "rev-secret-2");
+  disabled.enabled = false;
+  ti::create_issuer(disabled.clone()).await.unwrap();
+  disabled.enabled = true;
+  let err = ti::update_issuer(disabled).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
+  let mut by_keys = review_issuer("tiRev00000000003", &address, "");
+  by_keys.keys = TrustedIssuerKeys::Static(String::from("{}"));
+  ti::create_issuer(by_keys).await.unwrap();
+  for gone in ["tiRev00000000002", "tiRev00000000003"] {
+    query::trusted_issuer::delete_trusted_issuer(gone)
+      .await
+      .unwrap();
+  }
+  crate::auth::trusted_issuer::invalidate_cache();
 
   // The auth server gets it back decrypted; the record stays
   // blanked and tells a credential is set and where it rests.
@@ -1281,10 +1332,7 @@ pub(super) async fn token_review_suite() {
     .find(|record| record.issuer_id == "tiRev00000000001")
     .unwrap();
   assert!(record.secret_set);
-  assert_eq!(
-    record.encryption_key.as_ref().unwrap().0,
-    k1.id.0
-  );
+  assert_eq!(record.encryption_key.as_ref().unwrap().0, k1.id.0);
   assert_eq!(record.issuer.keys.review_token(), Some(""));
   assert_eq!(record.id.0, row_id.0);
 
@@ -1308,7 +1356,10 @@ pub(super) async fn token_review_suite() {
     let seen = requests.lock().unwrap();
     let (bearer, body) = seen.last().unwrap();
     assert_eq!(bearer, "rev-secret");
-    assert_eq!(body["spec"]["audiences"], serde_json::json!([AUDIENCE]));
+    assert_eq!(
+      body["spec"]["audiences"],
+      serde_json::json!([AUDIENCE])
+    );
     assert_eq!(body["spec"]["token"], pod_jwt());
   }
 
@@ -1394,8 +1445,7 @@ pub(super) async fn token_review_suite() {
   assert_eq!(issuer.keys.review_token(), Some("rev-secret-2"));
 
   // Another keys source clears the envelope.
-  let mut discovery =
-    review_issuer("tiRev00000000001", &address, "");
+  let mut discovery = review_issuer("tiRev00000000001", &address, "");
   discovery.keys = TrustedIssuerKeys::Discovery {};
   ti::update_issuer(discovery).await.unwrap();
   let (_, envelope, key) = stored_row("tiRev00000000001").await;
@@ -1457,12 +1507,10 @@ pub(super) async fn token_review_suite() {
     .await
     .unwrap()
     .unwrap();
-  let rotated = RotateTrustedIssuerEnvelopeKey {
-    id: row_id.clone(),
-  }
-  .resolve(&admin)
-  .await
-  .unwrap();
+  let rotated = RotateTrustedIssuerEnvelopeKey { id: row_id.clone() }
+    .resolve(&admin)
+    .await
+    .unwrap();
   assert!(rotated.secret_set);
   let envelope_after = tiq::get_trusted_issuer_credential(&row_id)
     .await
@@ -1518,10 +1566,8 @@ pub(super) async fn token_review_suite() {
 
   // ==== in_cluster reviews with Core's own mounted account ====
 
-  let dir = std::env::temp_dir().join(format!(
-    "cicada-in-cluster-{}",
-    uuid::Uuid::new_v4()
-  ));
+  let dir = std::env::temp_dir()
+    .join(format!("cicada-in-cluster-{}", uuid::Uuid::new_v4()));
   std::fs::create_dir_all(&dir).unwrap();
   std::fs::write(dir.join("token"), "mounted-reviewer").unwrap();
   *crate::auth::TEST_IN_CLUSTER_ENV.lock().unwrap() =
@@ -1599,6 +1645,252 @@ pub(super) async fn token_review_suite() {
   assert!(!record.secret_set);
   assert!(record.encryption_key.is_none());
   ti::delete_issuer(String::from("tiRev00000000002"))
+    .await
+    .unwrap();
+
+  // ==== reviews through a device ====
+
+  fn device_issuer(id: &str, device: &str) -> TrustedIssuer {
+    let mut issuer = review_issuer(id, "", "");
+    issuer.keys = TrustedIssuerKeys::TokenReview(TokenReviewConfig {
+      device: String::from(device),
+      ..Default::default()
+    });
+    issuer
+  }
+
+  /// Registers a fake device connection for `record` in the ws
+  /// registry: a spawned "periphery" (or application loader, with
+  /// `agent`) records every request Core sends it and answers each
+  /// with the next scripted status and JSON body.
+  fn connect_fake_device(
+    record: cicada_client::entities::device::DeviceRecord,
+    agent: Option<&str>,
+    answers: Vec<(u16, String)>,
+  ) -> (
+    Arc<crate::ws::registry::DeviceConnection>,
+    Arc<Mutex<Vec<serde_json::Value>>>,
+  ) {
+    let (outbound, mut rx) = tokio::sync::mpsc::channel(8);
+    let conn = crate::ws::registry::DeviceConnection::new(
+      record,
+      String::from("token-review-reviewer-pk"),
+      None,
+      TEST_IP,
+      String::from("0.26.0"),
+      agent.map(String::from),
+      Vec::new(),
+      crate::ws::registry::Interest::default(),
+      outbound,
+    );
+    let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let requests = seen.clone();
+    let answering = conn.clone();
+    tokio::spawn(async move {
+      let mut answers = answers.into_iter();
+      while let Some(frame) = rx.recv().await {
+        let CoreWsFrame::Request(sent) = frame else {
+          continue;
+        };
+        requests
+          .lock()
+          .unwrap()
+          .push(serde_json::from_str(sent.request.get()).unwrap());
+        let Some((status, body)) = answers.next() else {
+          break;
+        };
+        answering.answer_request(WsResponse {
+          id: sent.id,
+          status,
+          body: serde_json::value::RawValue::from_string(body)
+            .unwrap(),
+        });
+      }
+    });
+    crate::ws::registry::insert(conn.clone());
+    (conn, seen)
+  }
+
+  // Failures count against the per-ip exchange rate limit, so each
+  // attempt below is its own caller.
+  let verify_from = |last: u8| {
+    let token = pod_jwt();
+    let ip =
+      std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, last));
+    async move {
+      verify_workload_token(
+        &crate::auth::CicadaAuthImpl,
+        ip,
+        &token,
+        |_, _| true,
+      )
+      .await
+    }
+  };
+
+  // An issuer may only name a device row that exists, and by id (a
+  // name never resolves): create and update are refused (400),
+  // naming the problem.
+  let reviewer = query::device::create_device(CreateDevice {
+    name: String::from("token-review-reviewer"),
+    public_keys: vec![test_public_key("token-review-reviewer")],
+    enabled: true,
+    groups: Vec::new(),
+    cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
+  })
+  .await
+  .unwrap();
+  let no_such_device = DeviceId::from_u128(4242).0;
+  for unknown in ["token-review-reviewer", no_such_device.as_str()] {
+    let refused =
+      ti::create_issuer(device_issuer("tiRevDev00000001", unknown))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{unknown}");
+    assert!(
+      format!("{:#}", refused.error)
+        .contains("names no known device"),
+      "{:#}",
+      refused.error
+    );
+  }
+  ti::create_issuer(device_issuer(
+    "tiRevDev00000001",
+    &reviewer.id.0,
+  ))
+  .await
+  .unwrap();
+  let refused = ti::update_issuer(device_issuer(
+    "tiRevDev00000001",
+    &no_such_device,
+  ))
+  .await
+  .unwrap_err();
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+
+  // The device exists but is not connected: the issuer is
+  // unavailable (503), like an unreachable cluster, until the
+  // periphery returns.
+  let offline = verify_from(1).await.unwrap_err();
+  assert_eq!(offline.status, StatusCode::SERVICE_UNAVAILABLE);
+
+  /// A periphery's answer to a review, as
+  /// [ReviewedKubernetesToken](cicada_client::api::ws::ReviewedKubernetesToken)
+  /// serializes it.
+  fn reviewed(authenticated: bool, error: &str) -> String {
+    serde_json::json!({
+      "authenticated": authenticated,
+      "username": "system:serviceaccount:ci:runner",
+      "audiences": [AUDIENCE],
+      "error": error,
+    })
+    .to_string()
+  }
+
+  // An application loader on the device is no reviewer: refused
+  // without asking it (503), even with an authenticated answer
+  // scripted.
+  let (_, loader_seen) = connect_fake_device(
+    reviewer.clone(),
+    Some("cicada_loader"),
+    vec![(200, reviewed(true, ""))],
+  );
+  let refused = verify_from(2).await.unwrap_err();
+  assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+  assert!(loader_seen.lock().unwrap().is_empty(), "never asked");
+
+  // A connected periphery reviews: Core sends the token and the
+  // issuer's audiences, and an authenticated answer completes the
+  // exchange like a direct cluster's.
+  let (_, seen) = connect_fake_device(
+    reviewer.clone(),
+    None,
+    vec![
+      (200, reviewed(true, "")),
+      (200, reviewed(false, "token expired\nby the cluster")),
+      (404, String::from("{}")),
+      (
+        502,
+        serde_json::json!({ "error": "no cluster" }).to_string(),
+      ),
+      (200, String::from(r#"{"unrelated":true}"#)),
+    ],
+  );
+  let verified = verify_from(3).await.unwrap();
+  assert_eq!(verified.rule.name, "Pods");
+  assert_eq!(
+    verified.claims["sub"],
+    "system:serviceaccount:ci:runner"
+  );
+  {
+    let seen = seen.lock().unwrap();
+    let request = seen.first().unwrap();
+    assert_eq!(request["type"], "ReviewKubernetesToken");
+    assert_eq!(
+      request["params"]["audiences"],
+      serde_json::json!([AUDIENCE])
+    );
+    assert!(
+      request["params"]["token"]
+        .as_str()
+        .unwrap()
+        .ends_with(".c2lnbmF0dXJl"),
+      "the reviewed token travels whole"
+    );
+  }
+
+  // The cluster not authenticating the token is the token's fault
+  // (400), carrying the cluster's error escaped, so it cannot forge
+  // log lines.
+  let rejected = verify_from(4).await.unwrap_err();
+  assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", rejected.error)
+      .contains("token expired\\nby the cluster"),
+    "{:#}",
+    rejected.error
+  );
+
+  // A periphery too old to serve reviews (404), a failed review
+  // (the periphery's 502) and an answer that does not parse all
+  // leave the issuer unavailable, never a refusal of the token.
+  for (case, last) in
+    [("too old", 5), ("failed review", 6), ("unparsable", 7)]
+  {
+    let unavailable = verify_from(last).await.unwrap_err();
+    assert_eq!(
+      unavailable.status,
+      StatusCode::SERVICE_UNAVAILABLE,
+      "{case}"
+    );
+  }
+
+  // A registered connection that can take no request (its channel
+  // gone) is unavailable at once, not after the answer timeout.
+  let (outbound, rx) = tokio::sync::mpsc::channel(8);
+  drop(rx);
+  let dead = crate::ws::registry::DeviceConnection::new(
+    reviewer.clone(),
+    String::from("token-review-reviewer-pk"),
+    None,
+    TEST_IP,
+    String::from("0.26.0"),
+    None,
+    Vec::new(),
+    crate::ws::registry::Interest::default(),
+    outbound,
+  );
+  crate::ws::registry::insert(dead.clone());
+  let unavailable = verify_from(8).await.unwrap_err();
+  assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+
+  crate::ws::registry::remove(&dead);
+  ti::delete_issuer(String::from("tiRevDev00000001"))
+    .await
+    .unwrap();
+  query::device::delete_device(reviewer.id.0.clone())
     .await
     .unwrap();
 }

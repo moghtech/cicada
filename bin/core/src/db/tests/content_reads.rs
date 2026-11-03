@@ -1288,6 +1288,8 @@ pub(super) async fn archived_read_suite() {
         Capability::FileList,
         Capability::FileRead,
         Capability::FilesystemList,
+        Capability::CheckpointUpdate,
+        Capability::CheckpointDelete,
       ]),
       environments: scope(Some(vec![env.clone(), env_x.clone()])),
       filesystems: scope(Some(vec![fs.id.clone(), fs_x.id.clone()])),
@@ -1310,6 +1312,8 @@ pub(super) async fn archived_read_suite() {
         Capability::FileList,
         Capability::FileRead,
         Capability::FilesystemList,
+        Capability::CheckpointUpdate,
+        Capability::CheckpointDelete,
       ]),
       environments: scope_all(),
       filesystems: scope_all(),
@@ -1497,6 +1501,71 @@ pub(super) async fn archived_read_suite() {
       StatusCode::FORBIDDEN,
       "outsider {method}"
     );
+  }
+
+  // ==== the checkpoint writes follow the same archived rules ====
+
+  // An archived target's checkpoints take no writes: a granted
+  // non-admin gets the reads' 404, an admin the 400 a write on the
+  // target itself gets (restore first), and the batch delete
+  // leaves them out. An active neighbour's keep taking writes.
+  {
+    use cicada_client::api::write::{
+      BatchDeleteCheckpoints, UpdateCheckpoint,
+    };
+    let rename = |id: &CheckpointId| UpdateCheckpoint {
+      id: id.clone(),
+      name: None,
+      description: None,
+    };
+    for target in [
+      CheckpointTarget::Node(f_arch.id.clone()),
+      CheckpointTarget::Node(f_carried.id.clone()),
+      CheckpointTarget::Secret(s_arch.id.clone()),
+      CheckpointTarget::Secret(s_carried.id.clone()),
+    ] {
+      let id = checkpoint(target).await;
+      let err = rename(&id)
+        .resolve(&write_args(admin.clone()))
+        .await
+        .unwrap_err();
+      assert_eq!(
+        err.status,
+        StatusCode::BAD_REQUEST,
+        "admin update: {:#}",
+        err.error
+      );
+      for (label, client) in
+        [("member", &member), ("unscoped", &unscoped)]
+      {
+        let err = rename(&id)
+          .resolve(&write_args(client.clone()))
+          .await
+          .unwrap_err();
+        assert_eq!(
+          err.status,
+          StatusCode::NOT_FOUND,
+          "{label} update: {:#}",
+          err.error
+        );
+      }
+      let deleted = BatchDeleteCheckpoints {
+        ids: vec![id.clone()],
+      }
+      .resolve(&write_args(admin.clone()))
+      .await
+      .unwrap();
+      assert!(
+        deleted.is_empty(),
+        "the batch delete must leave the archived target's out"
+      );
+    }
+    let live =
+      checkpoint(CheckpointTarget::Secret(s_live.id.clone())).await;
+    rename(&live)
+      .resolve(&write_args(member.clone()))
+      .await
+      .unwrap();
   }
 
   // The listings follow the by-id reads: the mapping of the

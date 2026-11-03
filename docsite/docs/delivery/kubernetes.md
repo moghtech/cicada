@@ -349,7 +349,7 @@ resource "cicada_policy" "apps" {
 
 ### 3. Create the Periphery Deployment
 
-The Periphery pod gets a projected token for Cicada's audience, which Periphery uses [to onboard](../setup/connect-devices.mdx#onboard-with-a-platform-token) as a device. The mounts name the Secret and the ConfigMap to write, and the hook the Deployment to roll. When running Periphery inside a pod, the cluster's API, the namespace, and the service account's token require no additonal configuration.
+The Periphery pod gets a projected token for Cicada's audience, which Periphery uses [to onboard](../setup/connect-devices.mdx#onboard-with-a-platform-token) as a device. The mounts name the Secret and the ConfigMap to write, and the hook the Deployment to roll. When running Periphery inside a pod, the cluster's API, the namespace, and the service account's token require no additional configuration.
 
 ```yaml title="periphery.yaml"
 apiVersion: apps/v1

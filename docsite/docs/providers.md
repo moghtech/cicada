@@ -42,10 +42,9 @@ Endpoints are plain base URLs without a trailing slash.
 
 #### Changing a provider's endpoint
 
-Cicada will never send a stored credential to a new endpoint. Otherwise, a client could change the endpoint to a server of their own to exfiltrate the credential. Therefore, any update changing the `endpoint` of a provider must also supply the credential in the same update, or the update is refused. The same goes for a Barbican or OVH KMS provider's `auth_endpoint`, and for a Cicada provider's `credential_id`.
+Cicada will never send a stored credential to a new endpoint. Otherwise, a client could change the endpoint to a server of their own to exfiltrate the credential. Therefore, any update changing the `endpoint` of a provider must also supply the credential in the same update, or the update is refused. The same goes for a Barbican or OVH KMS provider's `auth_endpoint`, and for a Cicada provider's `credential_id`. The provider pages in the UI ask for the credential again when the endpoint changes, and the [Terraform provider](./integrations/terraform.md) will send the configured one along in the update request.
 
-- A provider holding no credential, inline or on files, changes its endpoint freely. One example is a git provider for public repositories. Creating a provider is unaffected.
-- The provider pages in the UI ask for the credential again when the endpoint changes. The [Terraform provider](./integrations/terraform.md) will send the configured one along in the update request.
+Creating a Vault, Barbican, or Cicada provider verifies the connection against the service. An OVH KMS provider is verified through its keys: creating the first key exercises the KMS. An update stores a connection change unverified, so a provider can be repaired while its service is down. Run **Test** on the provider page (`TestProvider`) after an update to prove the stored endpoint and credential.
 
 ## Credentials
 
@@ -78,7 +77,7 @@ A bootstrap key counts as in use when it encrypts provider credentials. It canno
 
 ## Cicada
 
-A `Cicada` provider reaches **another Cicada Core**, read through that Cicada's API as one of its users. It serves [encryption keys](./encryption.md#cicada-keys) through the remote's [WrapKey / UnwrapKey API](./encryption.md#cicada-as-a-kms), can map [secrets](./environments.md#cicada-secrets) from the remote's environments, and can syncs the remote's [filesystems](./filesystems.md#cicada-filesystems) as a local mirror.
+A `Cicada` provider connects with **another Cicada Core** as one of its users. It serves [encryption keys](./encryption.md#cicada-keys) through the remote's [WrapKey / UnwrapKey API](./encryption.md#cicada-as-a-kms), can map [secrets](./environments.md#cicada-secrets) from the remote's environments, and can sync the remote's [filesystems](./filesystems.md#cicada-filesystems) as a local mirror.
 
 ### Settings
 
@@ -93,8 +92,8 @@ The provider authenticates as a dedicated non-admin user of the remote, granted 
 | Method                | Attributes                                   | Meaning                                                                                                                                                                                                                                                                                          |
 | --------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Workload identity** | `jwt_path`                                   | A token file the platform issues and rotates, such as a projected Kubernetes service account token. It is exchanged at the remote's `/auth/token` for a short-lived Cicada token, and a [trusted issuer](./setup/authentication.mdx#trusted-issuers) rule on the remote names the workload user. |
-| **Signing key**       | `credential` / `token_path`                  | The private key of one of the remote user's [signing keys](./integrations/api.md#signing-keys), with `credential_id` empty. Each request is signed for the host of the remote Cicada's address, and the private key never leaves this Cicada.                                                       |
-| **API key**           | `credential_id`, `credential` / `token_path` | The API key (`K_…_K`) of the remote user, with its secret (`S_…_S`) as the credential. The secret is sent only to the remote's `CreateApiToken` endpoint, which returns a one hour [API token](./integrations/api.md#short-lived-api-tokens) used for subsequent requests.                          |
+| **Signing key**       | `credential` / `token_path`                  | The private key of one of the remote user's [signing keys](./integrations/api.md#signing-keys), with `credential_id` empty. Each request is signed for the host of the remote Cicada's address, and the private key never leaves this Cicada.                                                    |
+| **API key**           | `credential_id`, `credential` / `token_path` | The API key (`K_…_K`) of the remote user, with its secret (`S_…_S`) as the credential. The secret is sent only to the remote's `CreateApiToken` endpoint, which returns a one hour [API token](./integrations/api.md#short-lived-api-tokens) used for subsequent requests.                       |
 
 `auth_endpoint` does not apply. The remote user creates its keys on its **Profile** page, one per provider, so each can be rotated or revoked on its own.
 
@@ -279,7 +278,7 @@ vault write auth/approle/role/cicada token_policies=cicada
 vault token create -policy=cicada -period=24h
 ```
 
-info:::
+:::info
 In Path mode, the secret name inside a `[[placeholder]]` (case sensitive) becomes part of the Vault request path: `[[db/password]]` reads `{path}/db/password`. The `*` grants covers these nested secrets too.
 :::
 
@@ -349,7 +348,7 @@ An `OvhKms` provider reaches an [OVHcloud KMS](https://www.ovhcloud.com/en/ident
 
 ### Authentication methods
 
-A service account authenticates with its client id / secret, which are stored in Cicada and exchanged for access tokens that last an hour. An access certificate authenticates with mTLS with its PEM stored in Cicada. A bearer token works for a Personal Access Token stored in Cicada, or for a service account token which a agent renews in a file.
+A service account authenticates with its client id / secret, which are stored in Cicada and exchanged for access tokens that last an hour. An access certificate authenticates with mTLS with its PEM stored in Cicada. A bearer token works for a Personal Access Token stored in Cicada, or for a service account token which an agent renews in a file.
 
 | Method                 | Attributes                                                                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                         |
 | ---------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

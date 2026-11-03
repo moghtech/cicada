@@ -376,12 +376,8 @@ pub(super) async fn host_path_gate_suite() {
     .unwrap_err(),
     "token_path",
   );
-  // Local endpoints: a file:// url, a bare path, another transport.
-  for endpoint in [
-    "file:///srv/fu-repos",
-    "/srv/fu-repos",
-    "ssh://git.fu.invalid/repos",
-  ] {
+  // Local endpoints: a file:// url, a bare path.
+  for endpoint in ["file:///srv/fu-repos", "/srv/fu-repos"] {
     forbidden(
       create_fp("fu-fp-local", endpoint, None)
         .resolve(&manager)
@@ -390,12 +386,28 @@ pub(super) async fn host_path_gate_suite() {
       "endpoint",
     );
   }
-  // Cleartext http stays a 400 for everyone.
-  let err = create_fp("fu-fp-http", "http://git.fu.invalid", None)
-    .resolve(&manager)
-    .await
-    .unwrap_err();
-  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  // Cleartext http stays a 400 for everyone, and so does ssh
+  // (unsupported transport, admin or not) — including the
+  // `ssh://git@host` form, refused before the userinfo rule can
+  // steer at credential fields that do not apply to ssh.
+  for (endpoint, needle) in [
+    ("http://git.fu.invalid", "http"),
+    ("ssh://git.fu.invalid/repos", "ssh"),
+    ("ssh://git@git.fu.invalid/repos", "ssh"),
+  ] {
+    for client in [&manager, &admin] {
+      let err = create_fp("fu-fp-refused", endpoint, None)
+        .resolve(client)
+        .await
+        .unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{endpoint}");
+      assert!(
+        format!("{:#}", err.error).contains(needle),
+        "{endpoint}: {:#}",
+        err.error
+      );
+    }
+  }
   // https without a file is a manager's.
   let remote =
     create_fp("fu-fp-remote", "https://git.fu.invalid", None)

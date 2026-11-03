@@ -923,6 +923,23 @@ impl Access {
     }
   }
 
+  /// [Access::ids] for a capability scoped by managed groups:
+  /// every entry as written. A group may legally be named like a
+  /// resource id or an id-prefixed path, and a `<prefix>/*` entry
+  /// goes to SQL's `within_groups` as it is — the subtree / path
+  /// spellings dropped by [Scope::resource_ids] are resource-scope
+  /// syntax, not the group scopes'.
+  pub fn group_entries(
+    &self,
+    capability: Capability,
+  ) -> Option<HashSet<String>> {
+    match self.scope(capability) {
+      Some(Scope::All) => None,
+      Some(scope) => Some(scope.explicit_ids().into_iter().collect()),
+      None => Some(HashSet::new()),
+    }
+  }
+
   /// [Access::ids] as typed ids, for the listings' SQL filters.
   pub fn granted<Id: ResourceId>(
     &self,
@@ -1113,6 +1130,10 @@ pub enum Requirement {
   /// Nothing on the client's own user (its sessions, its keys), the
   /// capability on another user's.
   OwnOr(Capability),
+  /// Any capability scoped by managed groups (`user:*`, `device:*`,
+  /// `onboarding_key:*`, `policy:*`, `user:assign`, ...): the
+  /// client lists the groups it manages through any of them.
+  ManagedGroups,
   /// An admin alone.
   Admin,
   /// No capability: the client's own session and credentials (a

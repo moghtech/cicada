@@ -107,11 +107,11 @@ fn validate_kind_config(
 }
 
 /// The endpoint rule of a provider kind: a git host refuses
-/// cleartext http (the token would go out as plaintext basic auth),
-/// and an endpoint that is not an https url (a local path or a
-/// `file://` url, which git clones straight off the Core host;
-/// `ssh://`, which authenticates with the Core host's own keys)
-/// takes an admin, like the credential file paths
+/// cleartext http (the token would go out as plaintext basic auth)
+/// and `ssh://` (the git transport does not do ssh), and an
+/// endpoint that is not an https url (a local path or a `file://`
+/// url, which git clones straight off the Core host) takes an
+/// admin, like the credential file paths
 /// ([ensure_host_path_allowed]). The other kinds allow http (an
 /// in-cluster OpenBao, say), warned on. `current`: the stored
 /// endpoint, which anyone may send back unchanged as no change.
@@ -121,6 +121,21 @@ fn ensure_kind_endpoint(
   endpoint: &str,
   current: Option<&str>,
 ) -> mogh_error::Result<()> {
+  if matches!(kind, ProviderKind::Git)
+    && endpoint.to_ascii_lowercase().starts_with("ssh://")
+  {
+    // Before the userinfo rule: `ssh://git@host` would otherwise
+    // be refused as a credential in the url, steering at fields
+    // that do not apply to ssh.
+    return Err(
+      anyhow!(
+        "'ssh://' endpoints are not supported on Git providers: \
+        syncs use the https transport. Use an https url (or, as \
+        an admin, a path on the Core host)."
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
   ensure_endpoint_no_userinfo(endpoint)?;
   if !matches!(kind, ProviderKind::Git) {
     return Ok(());
@@ -1479,13 +1494,12 @@ impl Resolve<WriteArgs> for UpdateProvider {
     // The Cicada credential id rules (the remote api key, or the
     // auth mode), planned on this read and checked again on the
     // locked row.
-    let mut plan = CicadaCredentialPlan::new(
+    let plan = CicadaCredentialPlan::new(
       cicada_kind,
       provider.credential_id.as_deref(),
       self.credential_id.as_deref(),
       clears.credential_id,
       reentry.inline || reentry.files || reentry.jwt,
-      self.endpoint.as_deref(),
     )?;
     let token_path = merged(
       clears.token_path || clear_credential,
@@ -1625,8 +1639,7 @@ impl Resolve<WriteArgs> for UpdateProvider {
       self.endpoint.as_deref(),
       self.auth_endpoint.as_deref(),
     );
-    // The Cicada kind warns with its probe, below.
-    if repoint && !cicada_kind {
+    if repoint {
       warn_http(
         kind,
         &provider.name,
@@ -1635,7 +1648,7 @@ impl Resolve<WriteArgs> for UpdateProvider {
           .auth_endpoint
           .as_deref()
           .or(provider.auth_endpoint.as_deref()),
-        None,
+        plan.merged_id(),
       );
     }
     let ovh = matches!(kind, ProviderKind::OvhKms);
@@ -1773,49 +1786,6 @@ impl Resolve<WriteArgs> for UpdateProvider {
       )?;
     }
 
-    // A Cicada provider moving to another endpoint or credential
-    // is verified like at create (another Core, and the credential
-    // authenticates there), before anything is stored.
-    if let Some(endpoint) = plan.probe_endpoint(&provider.endpoint) {
-      cicada::warn_http(
-        &format!("Cicada provider '{}'", provider.name),
-        &endpoint,
-        plan.merged_id(),
-        "secret values, file contents and key material",
-      );
-      // A re-sent token file (or workload identity) replaces the
-      // stored inline credential.
-      let candidate = ProviderRecord {
-        id: ProviderId(String::new()),
-        endpoint,
-        credential_id: plan.merged_id().map(str::to_string),
-        credential_set: false,
-        token_path: if jwt_field {
-          None
-        } else {
-          token_path.map(str::to_string)
-        },
-        jwt_path: jwt_path.map(str::to_string),
-        ..provider.clone()
-      };
-      // The inline credential the request carries (merged parts
-      // included), or the stored one when only the endpoint moved
-      // under an admin's re-sent paths / identity.
-      let probe_credential = match &inline {
-        Some(inline) => Some(inline.clone()),
-        None
-          if provider.credential_set && !file_field && !jwt_field =>
-        {
-          Some(stored_credential(&provider).await?.0)
-        }
-        None => None,
-      };
-      probe_provider(&candidate, probe_credential)
-        .await
-        .map_err(|e| e.error.context("Provider verification failed"))
-        .status_code(StatusCode::BAD_REQUEST)?;
-    }
-
     let bootstrap_id = self.encryption_key.take();
     let credential = if let Some(inline) = inline {
       // The requested key, else the provider's current bootstrap
@@ -1868,6 +1838,14 @@ impl Resolve<WriteArgs> for UpdateProvider {
     // the early read saw no endpoint move.
     let merged =
       matches!(credential, UpdateCredential::Inline(_, _, Some(_)));
+    // The endpoints of the early read, pinning a credential this
+    // request enters to the endpoints its author saw (the Cicada
+    // plan pins its probed endpoint through `ensure_unchanged` the
+    // same way).
+    let early_endpoints =
+      (provider.endpoint.clone(), provider.auth_endpoint.clone());
+    let enters_credential =
+      merged || reentry.inline || reentry.files || reentry.jwt;
     // Anything that changes how the sourced filesystems' repositories
     // are reached warrants an immediate sync of them, and nothing
     // else does: a rename (or an update resending the current
@@ -1948,24 +1926,20 @@ impl Resolve<WriteArgs> for UpdateProvider {
           auth_endpoint.as_deref(),
           reentry,
         )?;
-        if merged
-          && repointed(
-            stored,
-            endpoint.as_deref(),
-            auth_endpoint.as_deref(),
-          )
+        if enters_credential
+          && (stored.endpoint != early_endpoints.0
+            || stored.auth_endpoint != early_endpoints.1)
         {
-          // The endpoint moved since the early read: the stored
-          // parts merged in would reach the new one.
+          // The endpoint moved since the early read: a credential
+          // this request enters (fresh, read from entered paths,
+          // or keeping stored parts) would reach an endpoint its
+          // author never saw.
           return Err(
             anyhow!("Provider endpoint changed concurrently, retry")
               .status_code(StatusCode::CONFLICT),
           );
         }
-        plan.ensure_unchanged(
-          stored.credential_id.as_deref(),
-          &stored.endpoint,
-        )
+        plan.ensure_unchanged(stored.credential_id.as_deref())
       },
       validate_updated_provider,
     )

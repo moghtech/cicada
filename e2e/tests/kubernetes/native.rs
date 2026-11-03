@@ -137,7 +137,7 @@ fn fixtures(core: &Core, with_filesystem: bool) -> Fixtures {
   secret("SHARED", &app["id"], "parent");
   let db_password = secret("DB_PASSWORD", &prod["id"], "pw1");
   let api_key = secret("API_KEY", &prod["id"], "k1");
-  secret("nested/name", &prod["id"], "skipped");
+  secret("nested/name", &prod["id"], "folded");
   let mut filesystems = Vec::new();
   let mut config_yaml = String::new();
   if with_filesystem {
@@ -284,11 +284,18 @@ fn secrets_configmaps_and_rollouts() {
   });
   let (object, data) = found.unwrap_or_default();
   checks.check(
-    "the Secret holds the merged environment, one key per secret, nested name skipped",
-    data == [("DB_PASSWORD", "pw1"), ("API_KEY", "k1"), ("SHARED", "parent")]
-      .into_iter()
-      .map(|(k, v)| (k.to_string(), v.to_string()))
-      .collect(),
+    "the Secret holds the merged environment, one key per secret, nested name folded",
+    data == [
+      ("DB_PASSWORD", "pw1"),
+      ("API_KEY", "k1"),
+      ("SHARED", "parent"),
+      // `nested/name` folds to a valid key, as in a secret
+      // directory (`secret_key_name`).
+      ("nested_name", "folded"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect(),
     || format!("{data:?}"),
   );
   let metadata = &object["metadata"];

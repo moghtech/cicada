@@ -2,8 +2,6 @@
 
 Cicada has a granular access control model enabling client access to be limited only to the intended resources and capabilities. Under this model, administrative powers may safely be granted to non-admin users on a limited scope, allowing for secure management at scale through [delegation](#delegation) and [separation of duties](#separating-duties).
 
-The main idea is that **groups** grant access when given to **users** and **devices**. For basic permissioning, a environment or filesystem name can be used directly as a group for read access. This is called [**implied access**](#implied-access). More complex cases are covered with [**Policies**](#policies), which grant groups [capabilities](#capabilities), such as `secret:read` or `device:update`, over [scopes](#scopes). Scopes name [environments](../environments.md), [filesystems](../filesystems.md), [encryption keys](../encryption.md), [providers](../providers.md), and the [other groups a policy manages (`managed_groups`)](#identity-scope). [Roles](#roles) bundle common sets of capabilities, making policies less repetitive and easier to write.
-
 ```mermaid
 flowchart LR
   U[Users] -->|group member| G[Groups]
@@ -16,6 +14,8 @@ flowchart LR
   G -.->|"same name, read only"| F
   G -.->|"same name, read only"| E
 ```
+
+**Groups** grant access when given to **users** and **devices**. For basic permissioning, a environment or filesystem name can be used directly as a group for read access. This is called [**implied access**](#implied-access). More complex cases are covered with [**policies**](#policies), which grant groups [capabilities](#capabilities), such as `secret:read` or `device:update`, over [scopes](#scopes). Scopes name [environments](../environments.md), [filesystems](../filesystems.md), [encryption keys](../encryption.md), [providers](../providers.md), and the [other groups a policy manages (`managed_groups`)](#identity-scope). [Roles](#roles) bundle common sets of capabilities, making policies less repetitive and easier to write.
 
 ### Terraform example
 
@@ -307,7 +307,7 @@ While [implied access](#implied-access) is on, a name can grant access. Any name
 - Restoring an environment or a filesystem follows the same rule. A group could have taken the name while the resource was archived.
 
 :::warning
-A client with `:create` or `:rename` can name an environment or filesystem after a group that does not exist yet. Whoever holds that group later on may read the contents, which can lead to unintented access. Take these steps to prevent this from happening:
+A client with `:create` or `:rename` can name an environment or filesystem after a group that does not exist yet. Whoever holds that group later on may read the contents, which can lead to unintended access. Take these steps to prevent this from happening:
 
 - Keep the names of groups and resources apart by convention, such as a prefix per team.
 - Grant `:create` and `:rename` only to trusted clients.

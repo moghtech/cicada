@@ -216,9 +216,73 @@ mod tests {
   };
 
   use super::{
-    super::load_periphery_config, ALIASES, loader_env,
+    super::load_periphery_config, ALIASES, FIELDS, loader_env,
     loader_env_source, periphery_env_source,
   };
+
+  /// Every `PeripheryConfig` field has its row in [FIELDS] (itself,
+  /// or its `<name>.` flattened keys for a nested config), so its
+  /// `CICADA_*` (and `_FILE`) variable exists. The table is kept by
+  /// hand — the struct does not serialize — and this destructure
+  /// breaks the build when a field is added without a row here.
+  #[test]
+  fn fields_cover_the_config() {
+    macro_rules! field_names {
+      ($($field:ident),* $(,)?) => {{
+        let PeripheryConfig { $($field: _,)* } =
+          PeripheryConfig::default();
+        [$(stringify!($field)),*]
+      }};
+    }
+    let fields = field_names!(
+      address,
+      tls_insecure_skip_verify,
+      connect_timeout_secs,
+      request_timeout_secs,
+      default_transport,
+      ws_silence_timeout_secs,
+      ws_reconnect_max_backoff_secs,
+      sync_debounce_ms,
+      hook_debounce_ms,
+      private_key,
+      onboarding_key,
+      onboarding_token,
+      recovery_key,
+      device_name,
+      device_cidr_whitelist,
+      key_rotation_interval,
+      environments,
+      filesystems,
+      hooks,
+      disable_hook_reports,
+      container_host,
+      kubernetes_api,
+      kubernetes_token_path,
+      kubernetes_ca_path,
+      kubernetes_namespace,
+      default_sync_interval,
+      default_mount_root,
+      default_mount_root_perm,
+      default_mount_root_user,
+      default_mount_root_group,
+      ready_marker,
+      auto_shutdown,
+      run_without_mounts,
+      logging,
+      pretty_startup_config,
+      unsafe_unsanitized_startup_config,
+    );
+    for field in fields {
+      assert!(
+        FIELDS.contains(&field)
+          || FIELDS
+            .iter()
+            .any(|row| row.starts_with(&format!("{field}."))),
+        "PeripheryConfig.{field} has no FIELDS row: its CICADA_* \
+        variable does not exist"
+      );
+    }
+  }
 
   /// A temporary directory, removed on drop.
   struct TestDir(PathBuf);

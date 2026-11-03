@@ -394,7 +394,7 @@ impl Resolve<WriteArgs> for AssignUserGroups {
 /// A user at the membership tier of `user:assign`: its groups among
 /// the caller's managed ones, nothing else of the record.
 fn membership(access: &Access, user: UserRecord) -> UserMembership {
-  let managed = access.ids(Capability::UserAssign);
+  let managed = access.group_entries(Capability::UserAssign);
   UserMembership {
     groups: user
       .groups
@@ -481,7 +481,7 @@ impl Resolve<WriteArgs> for BatchDeleteUsers {
     let users = query::user::batch_delete_users(
       ids.clone(),
       !client.is_admin_user(),
-      access.ids(Capability::UserDelete),
+      access.group_entries(Capability::UserDelete),
     )
     .await?;
     let mut users = users

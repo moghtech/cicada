@@ -485,6 +485,8 @@ fn requirements_match_the_gates() {
           !capability.applies_to_devices(),
           "{method} needs {capability}"
         ),
+        // Any managed-group capability: all of them are users'.
+        Requirement::ManagedGroups => {}
         other => {
           panic!("{method} is capability gated, requires {other}")
         }

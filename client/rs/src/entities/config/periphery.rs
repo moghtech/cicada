@@ -221,7 +221,9 @@ pub struct PeripheryConfig {
   ///   verbatim (no trailing newline, descriptions dropped): the
   ///   layout of docker secrets and Kubernetes secret volumes.
   ///   Secrets whose name is not a plain file name (contains `/`,
-  ///   is `.` or `..`) are skipped with a warning. `kubernetes`
+  ///   is `.` or `..`) are folded with `_` (`app/db` lands at
+  ///   `app_db`); a folded name colliding with another secret's is
+  ///   skipped with a warning. `kubernetes`
   ///   writes the secrets into a Kubernetes `Secret` object through
   ///   the cluster's API (the `kubernetes_*` fields), one key per
   ///   secret: `secret=` names it (default: the environments,
@@ -232,7 +234,8 @@ pub struct PeripheryConfig {
   ///   in place on shutdown. A Secret that exists without the label
   ///   `app.kubernetes.io/managed-by=cicada-periphery` is never
   ///   rewritten, and secrets whose name is not a Secret key
-  ///   (alphanumerics, `-`, `_` and `.`) are skipped with a
+  ///   (alphanumerics, `-`, `_` and `.`) are folded with `_` the
+  ///   same way, a collision with another secret's skipped with a
   ///   warning.
   /// - `mount` (or `local`): the file to write, or with `kind=dir`
   ///   the directory. Relative paths are relative to

@@ -27,16 +27,16 @@ Local login is disabled by default and turned on with `local_auth = true`. The e
 local_auth = true
 ```
 
-- Passwords must be between 8 and 100 characters, with a max of 72 bytes.
-- Usernames must be ASCII letters and digits, so `.`, `_`, `@`, and `-` are valid.
+- Passwords must be between 8 and 72 characters and at most 72 bytes. The limit comes from bcrypt, which only uses the first 72 bytes.
+- Usernames must be ASCII letters and digits, plus `.`, `_`, `@`, and `-`.
 
 ## External login
 
 External login providers can be configured in the config file / environment, or setup in the UI / Terraform and stored on the database.
 
-| Source                    | Providers                                                | Managed                                                                                         |
-| ------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Config file / environment | One of each kind: `oidc`, `github_oauth`, `google_oauth` | In the config. Listed as read-only everywhere else                                              |
+| Source                    | Providers                                                | Managed                                                                                            |
+| ------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Config file / environment | One of each kind: `oidc`, `github_oauth`, `google_oauth` | In the config. Listed as read-only everywhere else                                                 |
 | Database                  | Any number of each kind                                  | Admins manage on the **Login** page or with the [Terraform provider](../integrations/terraform.md) |
 
 ### From the config file
@@ -337,6 +337,8 @@ resource "cicada_trusted_issuer" "cluster" {
 ### Token review
 
 Instead of checking a signature, Cicada can check with the cluster's token review API whether each presented token is valid. See [Trust the cluster](../delivery/kubernetes.md#token-review) for configuration and examples.
+
+Two clusters verified by token review cannot share an issuer URL. A cluster mints its service account tokens with the issuer URL set by the `kube-apiserver` flag `--service-account-issuer`, and without the flag every cluster uses the same default issuer `https://kubernetes.default.svc.cluster.local`. Cicada finds the trusted issuer for a presented token by the token's `iss` claim and sends the token to the matching cluster for review, so two clusters on one URL would receive each other's live tokens. Cicada refuses the second token review issuer with the same URL. Set a distinct `--service-account-issuer` on each cluster, or verify one of the clusters by its keys instead. The URL only identifies the cluster and does not need to be reachable.
 
 ### Rule matching
 

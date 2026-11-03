@@ -958,6 +958,45 @@ pub(super) async fn endpoint_reentry_suite() {
     (s("er-ovh-token-4"), None)
   );
 
+  // An endpoint moved while an update entering a FRESH full
+  // credential (nothing merged in) waits for the row: the
+  // credential would reach an endpoint its author never saw
+  // (409, nothing stored).
+  let mut holder = pool().begin().await.unwrap();
+  sqlx::query("SELECT id FROM providers WHERE id = $1 FOR UPDATE")
+    .bind(ovh_uuid)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+  sqlx::query("UPDATE providers SET endpoint = $2 WHERE id = $1")
+    .bind(ovh_uuid)
+    .bind("https://ovh-inline-6.er.invalid")
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+  let task = {
+    let args = write_args(admin_user.clone());
+    let update = UpdateProvider {
+      credential: s("er-ovh-token-6"),
+      certificate: s("er-ovh-cert-6"),
+      ..update_kp(&ovh.id)
+    };
+    tokio::spawn(async move { update.resolve(&args).await })
+  };
+  assert_blocked(&task, "the fresh credential update").await;
+  holder.commit().await.unwrap();
+  let err = task.await.unwrap().unwrap_err();
+  let message = format!("{:#}", err.error);
+  assert_eq!(err.status, StatusCode::CONFLICT, "{message}");
+  assert!(
+    message.contains("endpoint changed concurrently"),
+    "{message}"
+  );
+  assert_eq!(
+    stored_parts(&ovh.id).await,
+    (s("er-ovh-token-4"), None)
+  );
+
   cicada_reentry(&admin, &root, &key.id).await;
 
   // ==== CLEANUP ====
@@ -988,11 +1027,10 @@ fn credential_file(name: &str, contents: &str) -> String {
 /// remote api key follow `credential_id`: changing it (set,
 /// changed, or cleared with "") needs the credential again in the
 /// same request, as the endpoint does, and the credential must fit
-/// the resulting mode. Past the rules, a changed connection is
-/// verified against the remote before anything is stored: a
-/// scripted remote Core here ([MockCore]; the in-process remote of
-/// the Cicada remote suite is this Core, which the verification
-/// refuses).
+/// the resulting mode (a local parse). Past the rules, a changed
+/// connection stores unverified like every kind's, and TestProvider
+/// proves it against the remote: a scripted remote Core here
+/// ([MockCore]).
 async fn cicada_reentry(
   admin: &crate::api::write::WriteArgs,
   root: &crate::api::write::WriteArgs,
@@ -1115,28 +1153,36 @@ async fn cicada_reentry(
   assert!(message.contains("Invalid Cicada credential"), "{message}");
   assert!(!message.contains(signing.private.as_str()), "{message}");
   let mints = mock.seen_at("/write/CreateApiToken").len();
-  // Re-entered: verified against the remote first, which refuses a
-  // wrong secret (nothing stored)...
+  // Re-entered: stored without asking the remote (the remote may be
+  // down; the update is how it is repaired), a wrong secret
+  // included...
+  let wrong = UpdateProvider {
+    credential_id: s("K_er_b_K"),
+    credential: s("S_er_wrong_S"),
+    encryption_key: Some(key.clone()),
+    ..update_sp(&cicada.id)
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  assert_eq!(wrong.credential_id.as_deref(), Some("K_er_b_K"));
+  assert_eq!(
+    mock.seen_at("/write/CreateApiToken").len(),
+    mints,
+    "stored without asking the remote"
+  );
+  // ...which Test surfaces (the remote refuses the mint)...
   failed_past_the_rules(
-    UpdateProvider {
-      credential_id: s("K_er_b_K"),
-      credential: s("S_er_wrong_S"),
-      encryption_key: Some(key.clone()),
-      ..update_sp(&cicada.id)
+    TestProvider {
+      id: cicada.id.clone(),
     }
     .resolve(admin)
     .await,
-    "another api key with a wrong secret",
+    "testing the wrong secret",
     "refused the api key",
   );
   assert_eq!(mock.seen_at("/write/CreateApiToken").len(), mints + 1);
-  let unchanged = stored().await;
-  assert_eq!(unchanged.credential_id.as_deref(), Some(MOCK_API_KEY));
-  assert_eq!(
-    unchanged.token_path.as_deref(),
-    Some(secret_file.as_str())
-  );
-  // ...and accepts the right one.
+  // ...and the right one repairs it.
   let rotated = UpdateProvider {
     credential_id: s("K_er_b_K"),
     credential: s(" S_er_b_S "),
@@ -1150,6 +1196,13 @@ async fn cicada_reentry(
   assert!(rotated.credential_set);
   assert!(rotated.token_path.is_none());
   assert_eq!(stored_credential(&cicada.id).await, "S_er_b_S");
+  // Test now passes, minting with the stored pair.
+  TestProvider {
+    id: cicada.id.clone(),
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
   let mint = mock.seen_at("/write/CreateApiToken").pop().unwrap();
   assert_eq!(mint.header("x-api-key"), Some("K_er_b_K"));
   assert_eq!(mint.header("x-api-secret"), Some("S_er_b_S"));
@@ -1168,6 +1221,13 @@ async fn cicada_reentry(
     Some(signing_file.as_str())
   );
   assert!(!switched.credential_set);
+  // Test proves the stored connection with the key file's key.
+  TestProvider {
+    id: cicada.id.clone(),
+  }
+  .resolve(root)
+  .await
+  .unwrap();
   assert_eq!(
     mock
       .seen_at("/read/GetCoreInfo")
@@ -1203,23 +1263,44 @@ async fn cicada_reentry(
     stored_credential(&cicada.id).await,
     signing.private.as_str()
   );
-  // A connection that is this Core itself is refused on update too.
+  // An endpoint that is this Core itself stores like any other
+  // (create still refuses it; at runtime the identity check and
+  // the hop guard own loops, as they own the Vault kind's), and
+  // Test says what is wrong.
   let this_core = MockCore::start().await;
   this_core.set_id(crate::config::core_id());
+  UpdateProvider {
+    endpoint: Some(this_core.endpoint()),
+    credential: Some(signing.private.as_str().to_string()),
+    encryption_key: Some(key.clone()),
+    ..update_sp(&cicada.id)
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  assert_eq!(stored().await.endpoint, this_core.endpoint());
   failed_past_the_rules(
-    UpdateProvider {
-      endpoint: Some(this_core.endpoint()),
-      credential: Some(signing.private.as_str().to_string()),
-      encryption_key: Some(key.clone()),
-      ..update_sp(&cicada.id)
+    TestProvider {
+      id: cicada.id.clone(),
     }
     .resolve(admin)
     .await,
-    "an endpoint that is this Core",
+    "testing an endpoint that is this Core",
     "this Cicada Core itself",
   );
+  // Repaired back to the remote (the endpoint rule: the credential
+  // travels with the move), and Test verifies the stored
+  // connection.
+  UpdateProvider {
+    endpoint: Some(mock.endpoint()),
+    credential: Some(signing.private.as_str().to_string()),
+    encryption_key: Some(key.clone()),
+    ..update_sp(&cicada.id)
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
   assert_eq!(stored().await.endpoint, mock.endpoint());
-  // Test verifies the stored connection.
   TestProvider {
     id: cicada.id.clone(),
   }
@@ -1371,16 +1452,24 @@ async fn cicada_reentry(
     format!("{:#}", refusal.error)
       .contains("always hold a credential")
   );
-  let refusal = UpdateProvider {
+  // http passes the rules (like for Cicada secret providers) and
+  // stores unverified, the unreachable remote included: Test is the
+  // verification, and fails at the connection.
+  let moved = UpdateProvider {
     endpoint: s("http://127.0.0.1:1"),
     token_path: Some(signing_file.clone()),
     ..update_fp(&cicada_fp.id)
   }
   .resolve(root)
   .await
+  .unwrap();
+  assert_eq!(moved.endpoint, "http://127.0.0.1:1");
+  let refusal = TestProvider {
+    id: cicada_fp.id.clone(),
+  }
+  .resolve(root)
+  .await
   .expect_err("the http remote is unreachable");
-  // http passes the rules (like for Cicada secret providers), the
-  // verification fails at the connection.
   assert!(
     format!("{:#}", refusal.error).contains("verification failed")
   );
@@ -1412,21 +1501,28 @@ async fn cicada_reentry(
     .await,
     "cicada filesystem provider endpoint",
   );
+  // Api key mode with the secret: stored unverified like the
+  // endpoint move above, Test failing at the unreachable remote.
+  let switched = UpdateProvider {
+    credential_id: s("K_er_fp_K"),
+    credential: s("S_er_fp_S"),
+    encryption_key: Some(key.clone()),
+    ..update_fp(&cicada_fp.id)
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  assert_eq!(switched.credential_id.as_deref(), Some("K_er_fp_K"));
+  assert!(switched.credential_set);
   failed_past_the_rules(
-    UpdateProvider {
-      credential_id: s("K_er_fp_K"),
-      credential: s("S_er_fp_S"),
-      encryption_key: Some(key.clone()),
-      ..update_fp(&cicada_fp.id)
+    TestProvider {
+      id: cicada_fp.id.clone(),
     }
     .resolve(admin)
     .await,
-    "api key mode with the secret",
-    "Provider verification failed",
+    "testing the unreachable api key mode",
+    "verification failed",
   );
-  let unchanged = fp::get_provider(&cicada_fp.id.0).await.unwrap();
-  assert!(unchanged.credential_id.is_none());
-  assert!(!unchanged.credential_set);
   // Git carries no credential id: setting one is refused, clearing
   // it is a no-op.
   let git = fp::create_provider(fp::CreateProviderQuery {

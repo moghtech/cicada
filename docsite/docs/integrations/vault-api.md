@@ -14,7 +14,7 @@ bao kv list secret/prod
 
 ## Scope
 
-The surface is currently limited to Vault as a **KV v2 secret store engine**. Reads, writes, versions, deletes, and `LIST` behave as they do on a real KV v2 mount, so tooling that consumes Vault secrets works unchanged. Vault's other engines are out of scope. Dynamic secrets (`database`, `aws`, `pki`, `ssh`), `transit` encryption, response wrapping, and `auth/token/create` have no equivalent in Cicada. The [logins section](#authentication) cover API keys, AppRole, JWT, and Kubernetes service accounts. AWS IAM auth has no equivalent, since it signs requests instead of presenting a verifiable token.
+The surface is currently limited to Vault as a **KV v2 secret store engine**. Reads, writes, versions, deletes, and `LIST` behave as they do on a real KV v2 mount, so tooling that consumes Vault secrets works unchanged. Vault's other engines are out of scope. Dynamic secrets (`database`, `aws`, `pki`, `ssh`), `transit` encryption, response wrapping, and `auth/token/create` have no equivalent in Cicada. The [logins section](#authentication) covers API keys, AppRole, JWT, and Kubernetes service accounts. AWS IAM auth has no equivalent, since it signs requests instead of presenting a verifiable token.
 
 A Vault secret often holds several fields under one path. A Cicada secret holds one value, and an [environment](../environments.md) plays the role of the multi-field path. Reading `secret/data/<environment>` serves every field as one `name → value` map, so External Secrets Operator `property` selectors and Vault Agent `.Data.data.<field>` templates work unchanged. Writes stay per secret, so each field is written at its own path. However, a multi-field `kv put` is refused.
 

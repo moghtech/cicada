@@ -691,9 +691,15 @@ pub(super) async fn provider_identity_suite() {
   assert_eq!(back.jwt_path.as_deref(), Some(jwt_file.as_str()));
   assert_eq!(
     mock.seen_at("/auth/token").len(),
-    2,
-    "the switch probed"
+    1,
+    "the switch stored unverified"
   );
+  // Test proves the stored identity against the remote.
+  TestProvider { id: fs.id.clone() }
+    .resolve(&admin)
+    .await
+    .unwrap();
+  assert_eq!(mock.seen_at("/auth/token").len(), 2, "Test exchanged");
   refused(
     UpdateProvider {
       jwt_path: s(""),

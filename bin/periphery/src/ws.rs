@@ -151,7 +151,16 @@ impl LinkHooks for PeripheryHooks {
 async fn review_kubernetes_token(
   review: cicada_client::api::ws::ReviewKubernetesToken,
 ) -> (u16, serde_json::Value) {
-  let client = match crate::kubernetes::client() {
+  review_with(crate::kubernetes::client(), review).await
+}
+
+/// [review_kubernetes_token] with the client (or its configuration
+/// error) in hand: the seam the tests drive against a mock cluster.
+async fn review_with(
+  client: anyhow::Result<&crate::kubernetes::Kubernetes>,
+  review: cicada_client::api::ws::ReviewKubernetesToken,
+) -> (u16, serde_json::Value) {
+  let client = match client {
     Ok(client) => client,
     Err(e) => {
       warn!("Cannot review the token | {e:#}");
@@ -163,17 +172,12 @@ async fn review_kubernetes_token(
       );
     }
   };
-  match client
-    .review_token(&review.token, &review.audiences)
-    .await
-  {
+  match client.review_token(&review.token, &review.audiences).await {
     Ok(status) => {
       // The TokenReview's status, reshaped as the
       // ReviewedKubernetesToken Core reads.
-      let audiences = status["audiences"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+      let audiences =
+        status["audiences"].as_array().cloned().unwrap_or_default();
       (
         200,
         serde_json::json!({
@@ -461,5 +465,96 @@ mod tests {
       .filter(|t| t.strong_count() > 0)
       .count();
     assert_eq!(live, 0);
+  }
+
+  /// Core's token review request, served against a mock cluster: the
+  /// TokenReview goes out with the periphery's own service account
+  /// token, the cluster's status passes through as a 200 whether it
+  /// authenticated the token or not, a refused request or an answer
+  /// that is not json is the 502 error shape Core reads, and a
+  /// periphery without a Kubernetes api answers 503 — with the
+  /// reviewed token in none of the errors (Core logs them).
+  #[tokio::test]
+  async fn reviews_tokens_for_core() {
+    use cicada_client::api::ws::ReviewKubernetesToken;
+
+    use crate::{hooks::testing::serve, kubernetes::Kubernetes};
+
+    let review = || ReviewKubernetesToken {
+      token: String::from("the-pod-token"),
+      audiences: vec![String::from("https://cicada.example.com")],
+    };
+    let authenticated = r#"{"status":{"authenticated":true,"user":{"username":"system:serviceaccount:ci:runner"},"audiences":["https://cicada.example.com"]}}"#;
+    let denied =
+      r#"{"status":{"authenticated":false,"error":"token expired"}}"#;
+    let (api, mut seen) = serve(vec![
+      (201, authenticated),
+      (201, denied),
+      (401, r#"{"kind":"Status","code":401}"#),
+      (200, "not json"),
+    ])
+    .await;
+    let dir = crate::test_util::temp_root("ws-review");
+    let token_path = dir.join("token");
+    std::fs::write(&token_path, "sa-token\n").unwrap();
+    let kubernetes =
+      Kubernetes::new(&api, token_path, None, None).unwrap();
+
+    // Authenticated: the status passes through, reshaped for Core.
+    let (status, body) = review_with(Ok(&kubernetes), review()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["authenticated"], true);
+    assert_eq!(body["username"], "system:serviceaccount:ci:runner");
+    assert_eq!(
+      body["audiences"],
+      serde_json::json!(["https://cicada.example.com"])
+    );
+    assert_eq!(body["error"], "");
+    let posted = seen.recv().await.unwrap();
+    assert_eq!(posted.method, "POST");
+    assert_eq!(
+      posted.path,
+      "/apis/authentication.k8s.io/v1/tokenreviews"
+    );
+    assert_eq!(
+      posted.header("authorization"),
+      Some("Bearer sa-token")
+    );
+    let sent: serde_json::Value =
+      serde_json::from_str(&posted.body).unwrap();
+    assert_eq!(sent["spec"]["token"], "the-pod-token");
+    assert_eq!(
+      sent["spec"]["audiences"],
+      serde_json::json!(["https://cicada.example.com"])
+    );
+
+    // Not authenticated is still the cluster's answer, not a failure.
+    let (status, body) = review_with(Ok(&kubernetes), review()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["authenticated"], false);
+    assert_eq!(body["error"], "token expired");
+
+    // A refused request (the service account lacking
+    // system:auth-delegator) and an answer that is not json fail the
+    // review: Core reads the error, so the token must not be in it.
+    for want in ["401", "not json"] {
+      let (status, body) =
+        review_with(Ok(&kubernetes), review()).await;
+      assert_eq!(status, 502, "{want}");
+      let error = body["error"].as_str().unwrap();
+      assert!(error.contains(want), "{error}");
+      assert!(!error.contains("the-pod-token"), "{error}");
+    }
+
+    // No Kubernetes api to ask.
+    let (status, body) = review_with(
+      Err(anyhow::anyhow!("no api server configured")),
+      review(),
+    )
+    .await;
+    assert_eq!(status, 503);
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("no Kubernetes api"), "{error}");
+    assert!(!error.contains("the-pod-token"), "{error}");
   }
 }

@@ -81,7 +81,7 @@ func (d *filesystemDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			"interpolation":       computedString("Default interpolation mode."),
 			"encryption_key":      computedString("Default encryption key id."),
 			"unrotated_nodes":     computedInt64("The number of nodes (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
-			"write":               computedBool("Whether the caller can write to the filesystem: create, edit, move and delete its files and change its modes. A sourced filesystem still refuses file writes."),
+			"capabilities":        computedStringList("The capabilities the caller holds on the filesystem (`file:write`, `checkpoint:read`, ...), in catalog order. A sourced filesystem still refuses file writes."),
 			"provider_id":         computedString("The provider (`prov_...`: a git host, or another Cicada Core) this filesystem sources its content from, or null for a hand-managed one."),
 			"repo":                computedString("The source on the provider (a git repository path, appended to its endpoint to form the clone URL, or the remote filesystem of a `Cicada` provider, by id or name), or null."),
 			"link":                computedString("The full URL of the source repository (the provider's endpoint joined with `repo`), or the remote filesystem's page on the remote Core (`Cicada`), or null for a hand-managed filesystem."),
@@ -99,11 +99,11 @@ func (d *filesystemDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 
 // filesystemDataSourceModel extends the resource's fields with the
 // sync status of a sourced filesystem (live state, which changes
-// outside Terraform's control) and the caller's write access,
-// exposed on the data source only.
+// outside Terraform's control) and the caller's capabilities on
+// it, exposed on the data source only.
 type filesystemDataSourceModel struct {
 	filesystemModel
-	Write        types.Bool   `tfsdk:"write"`
+	Capabilities types.List   `tfsdk:"capabilities"`
 	SyncedCommit types.String `tfsdk:"synced_commit"`
 	LastSync     types.String `tfsdk:"last_sync"`
 	LastError    types.String `tfsdk:"last_error"`
@@ -129,7 +129,7 @@ func (d *filesystemDataSource) Read(ctx context.Context, req datasource.ReadRequ
 		return
 	}
 	m.fromApi(ctx, &fs, &res.Diagnostics)
-	m.Write = types.BoolValue(fs.Write)
+	m.Capabilities = stringListValue(ctx, fs.Capabilities, &res.Diagnostics)
 	m.SyncedCommit = types.StringPointerValue(fs.SyncedCommit)
 	m.LastSync = types.StringPointerValue(fs.LastSync)
 	m.LastError = types.StringPointerValue(fs.LastError)
@@ -268,6 +268,15 @@ func (d *nodeDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		archivedError("Node", node.Id, &res.Diagnostics)
 		return
 	}
+	// A file served with null data is an uninitialized encryption
+	// key, not an empty file: an actionable error beats a silent
+	// null (the resource Read raises the same).
+	if node.Kind == "File" && node.Data == nil && node.EncryptionKey != nil {
+		res.Diagnostics.AddError("Node data is unreadable",
+			"The encryption key "+*node.EncryptionKey+" for node "+node.Id+
+				" is not initialized, so its contents cannot be read. Initialize the key and try again.")
+		return
+	}
 	m.Id = types.StringValue(node.Id)
 	m.Filesystem = types.StringValue(node.Filesystem)
 	m.Parent = types.Int64Value(int64(node.Parent))
@@ -345,6 +354,15 @@ func (d *secretDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	// which must not read as live.
 	if secret.Archived != nil {
 		archivedError("Secret", secret.Id, &res.Diagnostics)
+		return
+	}
+	// A secret served with null data is an uninitialized encryption
+	// key: an actionable error beats a silent null value (the
+	// resource Read raises the same).
+	if secret.Data == nil && secret.EncryptionKey != nil {
+		res.Diagnostics.AddError("Secret data is unreadable",
+			"The encryption key "+*secret.EncryptionKey+" for secret "+secret.Id+
+				" is not initialized, so its value cannot be read. Initialize the key and try again.")
 		return
 	}
 	m.fromApi(&secret)
@@ -1264,8 +1282,7 @@ type environmentDataSourceModel struct {
 	Description      types.String `tfsdk:"description"`
 	EncryptionKey    types.String `tfsdk:"encryption_key"`
 	UnrotatedSecrets types.Int64  `tfsdk:"unrotated_secrets"`
-	Read             types.Bool   `tfsdk:"read"`
-	Write            types.Bool   `tfsdk:"write"`
+	Capabilities     types.List   `tfsdk:"capabilities"`
 	CreatedAt        types.String `tfsdk:"created_at"`
 	UpdatedAt        types.String `tfsdk:"updated_at"`
 }
@@ -1290,8 +1307,7 @@ func (d *environmentDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"description":       computedString("The environment description."),
 			"encryption_key":    computedString("The environment-wide encryption key id, or null."),
 			"unrotated_secrets": computedInt64("The number of secrets (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
-			"read":              computedBool("Whether the caller can read secrets in the environment."),
-			"write":             computedBool("Whether the caller can write secrets in the environment."),
+			"capabilities":      computedStringList("The capabilities the caller holds on the environment (`secret:read`, `secret:write`, ...), in catalog order."),
 			"created_at":        computedString("Creation time (ISO 8601)."),
 			"updated_at":        computedString("Last update time (ISO 8601)."),
 		},
@@ -1341,8 +1357,8 @@ func (d *environmentDataSource) Read(ctx context.Context, req datasource.ReadReq
 	m.Description = types.StringValue(env.Description)
 	m.EncryptionKey = types.StringPointerValue(env.EncryptionKey)
 	m.UnrotatedSecrets = types.Int64Value(env.UnrotatedSecrets)
-	m.Read = types.BoolValue(env.Read)
-	m.Write = types.BoolValue(env.Write)
+	m.Capabilities =
+		stringListValue(ctx, env.Capabilities, &res.Diagnostics)
 	m.CreatedAt = types.StringValue(env.CreatedAt)
 	m.UpdatedAt = types.StringValue(env.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
@@ -1363,8 +1379,7 @@ type environmentModel struct {
 	Description      types.String `tfsdk:"description"`
 	EncryptionKey    types.String `tfsdk:"encryption_key"`
 	UnrotatedSecrets types.Int64  `tfsdk:"unrotated_secrets"`
-	Read             types.Bool   `tfsdk:"read"`
-	Write            types.Bool   `tfsdk:"write"`
+	Capabilities     types.List   `tfsdk:"capabilities"`
 }
 
 type environmentsDataSourceModel struct {
@@ -1392,8 +1407,7 @@ func (d *environmentsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 						"description":       computedString("The environment description."),
 						"encryption_key":    computedString("The environment-wide encryption key id, or null."),
 						"unrotated_secrets": computedInt64("The number of secrets (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
-						"read":              computedBool("Whether the caller can read secrets in the environment."),
-						"write":             computedBool("Whether the caller can write secrets in the environment."),
+						"capabilities":      computedStringList("The capabilities the caller holds on the environment (`secret:read`, `secret:write`, ...), in catalog order."),
 					},
 				},
 			},
@@ -1419,8 +1433,9 @@ func (d *environmentsDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 			Description:      types.StringValue(e.Description),
 			EncryptionKey:    types.StringPointerValue(e.EncryptionKey),
 			UnrotatedSecrets: types.Int64Value(e.UnrotatedSecrets),
-			Read:             types.BoolValue(e.Read),
-			Write:            types.BoolValue(e.Write),
+			Capabilities: stringListValue(
+				ctx, e.Capabilities, &res.Diagnostics,
+			),
 		})
 	}
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)

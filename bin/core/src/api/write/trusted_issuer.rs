@@ -22,10 +22,8 @@ impl Resolve<WriteArgs> for RotateTrustedIssuerEnvelopeKey {
     let stored =
       query::trusted_issuer::get_stored_trusted_issuer(&self.id.0)
         .await?;
-    crate::encryption::move_provider_credential(stored, None)
-      .await?;
+    crate::encryption::move_provider_credential(stored, None).await?;
     crate::auth::trusted_issuer::invalidate_cache();
-    query::trusted_issuer::get_trusted_issuer_record(&self.id.0)
-      .await
+    query::trusted_issuer::get_trusted_issuer_record(&self.id.0).await
   }
 }

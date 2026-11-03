@@ -813,12 +813,11 @@ mod tests {
   /// Response frame back ([DeviceWsFrame::from_text] knows it).
   #[test]
   fn test_core_request_round_trip() {
-    let request = CoreRequest::ReviewKubernetesToken(
-      ReviewKubernetesToken {
+    let request =
+      CoreRequest::ReviewKubernetesToken(ReviewKubernetesToken {
         token: String::from("the-token"),
         audiences: vec![String::from("https://cicada.example.com")],
-      },
-    );
+      });
     let body = serde_json::to_string(&request).unwrap();
     assert!(
       body.starts_with(r#"{"type":"ReviewKubernetesToken""#),
@@ -862,10 +861,7 @@ mod tests {
     let reviewed: ReviewedKubernetesToken =
       serde_json::from_str(parsed.body.get()).unwrap();
     assert!(reviewed.authenticated);
-    assert_eq!(
-      reviewed.username,
-      "system:serviceaccount:ci:runner"
-    );
+    assert_eq!(reviewed.username, "system:serviceaccount:ci:runner");
     // Fields the periphery may leave out take their defaults.
     assert!(reviewed.audiences.is_empty());
     assert!(reviewed.error.is_empty());

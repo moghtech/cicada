@@ -664,10 +664,29 @@ async fn error_body(mut response: reqwest::Response) -> String {
   // A few bytes past the cap: enough for truncate to see the body
   // was longer, whatever character the cut falls in.
   body.truncate(MAX_ERROR_BODY_BYTES + 4);
-  truncate(
+  escape_control(truncate(
     String::from_utf8_lossy(&body).into_owned(),
     MAX_ERROR_BODY_BYTES,
-  )
+  ))
+}
+
+/// The text with control characters escaped (`\n`, `\u{1b}`, ...):
+/// an error body is the remote's to choose, these errors are
+/// logged (every poll sync failure is), and a raw line break in a
+/// log line would forge log lines.
+pub(crate) fn escape_control(text: String) -> String {
+  if !text.chars().any(char::is_control) {
+    return text;
+  }
+  let mut escaped = String::with_capacity(text.len() + 8);
+  for c in text.chars() {
+    if c.is_control() {
+      escaped.extend(c.escape_debug());
+    } else {
+      escaped.push(c);
+    }
+  }
+  escaped
 }
 
 /// Provider endpoints never

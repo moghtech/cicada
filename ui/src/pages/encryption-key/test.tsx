@@ -1088,3 +1088,101 @@ describe("EncryptionKeyPage supporter key", () => {
     ).toBeInTheDocument();
   });
 });
+
+describe("EncryptionKeyPage trusted issuers", () => {
+  /** Usage holding only a trusted issuer's reviewer credential (an
+   * app secret, served to admins alone). */
+  const issuerUsage = () =>
+    ({
+      ...emptyUsage(),
+      trusted_issuers: [
+        {
+          id: "ti-1",
+          issuer_id: "iss-1",
+          issuer: { id: "iss-1", name: "k8s-prod" },
+          secret_set: true,
+          encryption_key: "k1",
+          created_at: "2026-09-23T10:00:00Z",
+          updated_at: "2026-09-23T10:00:00Z",
+        },
+      ],
+      in_use: true,
+    }) as unknown as Types.GetEncryptionKeyUsageResponse;
+
+  it("lists the issuer among what the key encrypts", async () => {
+    serve(KEY, issuerUsage());
+    renderKey();
+    expect(
+      await screen.findByText("Trusted Issuer Reviewer Credentials"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /k8s-prod/ })).toHaveAttribute(
+      "href",
+      "/trusted-issuers/iss-1",
+    );
+    // Counted toward the usage: the section lists, rather than
+    // "Nothing uses this key yet." beside a blocked archive.
+    expect(await usageListed()).toBeInTheDocument();
+  });
+
+  it("keeps archiving blocked while an issuer credential rests under the key", async () => {
+    serve(KEY, issuerUsage());
+    renderKey();
+    const button = await deleteButton();
+    expect(await usageListed()).toBeInTheDocument();
+    expect(button).toBeDisabled();
+  });
+
+  it("enables the bulk move off a key only issuer credentials use, and counts them", async () => {
+    serve(KEY, issuerUsage());
+    mocks.write.mockResolvedValue({
+      filesystems: 0,
+      environments: 0,
+      nodes: 0,
+      secrets: 0,
+      checkpoints: 0,
+      providers: 0,
+      login_providers: 0,
+      trusted_issuers: 1,
+      users: 0,
+      supporter_key: 0,
+    });
+    renderKey();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select target key" }),
+    );
+    const move = screen.getAllByRole("button", { name: "Move" })[0];
+    await waitFor(() => expect(move).toBeEnabled());
+    fireEvent.click(move);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: expect.stringMatching(
+            /1 trusted issuer reviewer credentials/,
+          ),
+        }),
+      ),
+    );
+  });
+
+  it("counts the credential into what a cipher change re-encrypts", async () => {
+    serve(KEY, {
+      ...issuerUsage(),
+      stored_bytes: 512,
+    } as Types.GetEncryptionKeyUsageResponse);
+    renderKey();
+    expect(
+      await screen.findByText(/This key holds 1 item \(/),
+    ).toBeInTheDocument();
+  });
+
+  it("names issuer credentials in an unfinished app secret move", async () => {
+    serve({ ...KEY, app: true, unrotated_app_secrets: 2 }, emptyUsage());
+    renderKey();
+    expect(
+      await screen.findByText(
+        /trusted issuer reviewer credentials, the supporter key\) are still under their previous keys/,
+      ),
+    ).toBeInTheDocument();
+  });
+});

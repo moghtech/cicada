@@ -24,7 +24,7 @@ Secret values end up in Terraform state, so [protect it accordingly](https://dev
 
 ### WireGuard
 
-A WireGuard configuration configuration includes the interface's private key and the peers' preshared keys in `wg0.conf`. The example keeps the preshared keys in a parent environment so they end up on all hosts, plus per-gateway child environments containing the private keys.
+A WireGuard configuration includes the interface's private key and the peers' preshared keys in `wg0.conf`. The example keeps the preshared keys in a parent environment so they end up on all hosts, plus per-gateway child environments containing the private keys.
 
 ```hcl title="main.tf"
 resource "cicada_environment" "wireguard" {
@@ -368,7 +368,7 @@ resource "cicada_onboarding_key" "clients" {
 }
 ```
 
-The HCL files use `"..."` and `{ }` but never `[[...]]`, so the default `[[Brackets]]` [interpolation mode](../templates.md#interpolation-modes) is safe. Consul runs as the `consul` user and needs a restart for a new agent token. Nomad runs as root, and a restart of a client leaves its tasks running (they are reattached when the agent comes back online). [Change hooks](./mounts.md#exec-run-a-command) restart the relevent service if the mounted configuration changes.
+The HCL files use `"..."` and `{ }` but never `[[...]]`, so the default `[[Brackets]]` [interpolation mode](../templates.md#interpolation-modes) is safe. Consul runs as the `consul` user and needs a restart for a new agent token. Nomad runs as root, and a restart of a client leaves its tasks running (they are reattached when the agent comes back online). [Change hooks](./mounts.md#exec-run-a-command) restart the relevant service if the mounted configuration changes.
 
 ```toml title="/etc/cicada/periphery.config.toml (server node)"
 address = "https://cicada.example.com"

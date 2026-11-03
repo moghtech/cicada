@@ -802,6 +802,78 @@ pub(super) async fn vault_settings_suite() {
   assert_eq!(moved.kv_mount.as_deref(), Some("teams/b"));
   move_mount("teams/a").resolve(&admin).await.unwrap();
 
+  // A key moves to another provider only when its stored location
+  // loads through the target: a same-kind provider whose store
+  // does not hold it is refused with nothing re-pointed, the way
+  // a Disk key's `path` move verifies the new file.
+  let key_provider_at = |name: &str, kv_mount: &str| CreateProvider {
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
+    name: String::from(name),
+    kind: ProviderKind::Vault,
+    endpoint: vault.endpoint(),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    namespace: Some(String::from("admin/team-a")),
+    kv_mount: Some(String::from(kv_mount)),
+    auth_mount: None,
+    credential: None,
+    certificate: None,
+    certificate_key: None,
+    encryption_key: None,
+    token_path: Some(token.clone()),
+    certificate_path: None,
+    certificate_key_path: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  };
+  let move_key =
+    |target: &cicada_client::entities::provider::ProviderId| {
+      UpdateEncryptionKey {
+        kms: None,
+        cipher: None,
+        id: key.id.clone(),
+        name: None,
+        path: None,
+        provider: Some(target.clone()),
+        default: None,
+        app: None,
+      }
+    };
+  let wrong_mount = key_provider_at("vs-keys-2", "teams/b")
+    .resolve(&admin)
+    .await
+    .unwrap();
+  let err = move_key(&wrong_mount.id)
+    .resolve(&admin)
+    .await
+    .expect_err("moved the key onto a store not holding it");
+  let message = format!("{:#}", err.error);
+  assert!(
+    message.contains("does not load through provider"),
+    "{message}"
+  );
+  // Still on its provider, still loading.
+  crate::encryption::encryption_keys().remove(&key.id.0);
+  crate::encryption::usable_encryption_key(&key.id.0)
+    .await
+    .unwrap();
+  // A target holding the location takes the move.
+  let right_mount = key_provider_at("vs-keys-3", "teams/a")
+    .resolve(&admin)
+    .await
+    .unwrap();
+  let moved_key =
+    move_key(&right_mount.id).resolve(&admin).await.unwrap();
+  assert_eq!(
+    moved_key.provider.as_ref().unwrap().0,
+    right_mount.id.0
+  );
+
   // Cleanup.
   query::secret_mapping::delete_secret_mapping(mapping.id.0.clone())
     .await
@@ -814,6 +886,12 @@ pub(super) async fn vault_settings_suite() {
   purge_key(&key.id).await;
   for _ in 0..2 {
     query::provider::delete_provider(key_provider.id.0.clone())
+      .await
+      .unwrap();
+    query::provider::delete_provider(wrong_mount.id.0.clone())
+      .await
+      .unwrap();
+    query::provider::delete_provider(right_mount.id.0.clone())
       .await
       .unwrap();
   }

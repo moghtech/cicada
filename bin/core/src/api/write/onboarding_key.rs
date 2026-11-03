@@ -389,7 +389,7 @@ impl Resolve<WriteArgs> for BatchDeleteOnboardingKeys {
     let mut deleted =
       query::onboarding_key::batch_delete_onboarding_keys(
         self.ids.clone(),
-        access.ids(Capability::OnboardingKeyDelete),
+        access.group_entries(Capability::OnboardingKeyDelete),
       )
       .await?;
     in_request_order(&mut deleted, &self.ids, |key| &key.id);
