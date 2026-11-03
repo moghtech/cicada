@@ -1,10 +1,10 @@
 # Environments and Secrets
 
-A **Secret** is a named value stored encrypted, such as a database password, API token, or private key.
+A **Secret** is a key-value pair with the value stored encrypted, such as a database password, API token, or private key.
 
 ## Environments
 
-Every secret belongs to an **environment** like `app` or `app/prod`. Secrets can be stored locally, encrypted, or sourced externally through [secret mappings](#external-secret-providers) on the environment. Environments can be stacked (represented by `/`), with children environments inheriting their parents' secrets.
+Every secret belongs to an **environment** like `app` or `app/prod`. Secrets can be stored locally or sourced externally through [secret mappings](#external-secret-providers) on the environment. Environments can be stacked (represented by `/`), with children environments inheriting their parents' secrets.
 
 ```mermaid
 flowchart TB
