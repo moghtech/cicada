@@ -1,6 +1,7 @@
 //! The capability catalog against the files mirroring it: the
-//! JSON the Terraform provider embeds to check capability names at
-//! plan time, and the docs' roles and capabilities page.
+//! JSON the TypeScript client package ships (the UI's test fixture),
+//! the copy of it the Terraform provider embeds to check capability
+//! names at plan time, and the docs' roles and capabilities page.
 
 // An integration test links every dependency of the crate.
 #![allow(unused_crate_dependencies)]
@@ -10,28 +11,42 @@ use cicada_client::entities::capability::{
 };
 use strum::IntoEnumIterator as _;
 
-const PATH: &str = concat!(
+/// The catalog as the client package ships it: the file the UI's
+/// test fixture reads.
+const PATH: &str =
+  concat!(env!("CARGO_MANIFEST_DIR"), "/../ts/src/capabilities.json");
+
+/// The provider's copy of the catalog, embedded in its binary.
+/// Written with [PATH] while the provider lives in this repository.
+const PROVIDER_PATH: &str = concat!(
   env!("CARGO_MANIFEST_DIR"),
   "/../../terraform/internal/provider/capabilities.json"
 );
 
-/// The catalog file matches the code. Rewrite it with
+/// The catalog JSON of the code.
+fn catalog_json() -> String {
+  let catalog = Capability::iter()
+    .map(CapabilityEntity::from)
+    .collect::<Vec<_>>();
+  serde_json::to_string_pretty(&catalog).unwrap() + "\n"
+}
+
+/// The catalog files match the code. Rewrite them with
 /// `CICADA_WRITE_CATALOG=1 cargo test -p cicada_client --test
 /// catalog`.
 #[test]
 fn catalog_json_is_current() {
-  let catalog = Capability::iter()
-    .map(CapabilityEntity::from)
-    .collect::<Vec<_>>();
-  let json = serde_json::to_string_pretty(&catalog).unwrap() + "\n";
+  let json = catalog_json();
   if std::env::var_os("CICADA_WRITE_CATALOG").is_some() {
     write_catalog();
   }
-  let stored = std::fs::read_to_string(PATH).unwrap_or_default();
-  assert!(
-    stored == json,
-    "{PATH} is stale: rerun with CICADA_WRITE_CATALOG=1"
-  );
+  for path in [PATH, PROVIDER_PATH] {
+    let stored = std::fs::read_to_string(path).unwrap_or_default();
+    assert!(
+      stored == json,
+      "{path} is stale: rerun with CICADA_WRITE_CATALOG=1"
+    );
+  }
 }
 
 const ROLES_AND_CAPABILITIES: &str = concat!(
@@ -254,7 +269,7 @@ fn drifted_rows(
 }
 
 /// `CICADA_WRITE_CATALOG=1`: rewrites the drifted docs rows, then
-/// the catalog JSON. A drifted cell that still opens with the
+/// the catalog files. A drifted cell that still opens with the
 /// description the JSON held loses exactly that and gets the new
 /// one, so a description growing or shrinking keeps the docs-only
 /// sentences after it. A cell opening with something else loses its
@@ -324,11 +339,10 @@ fn write_catalog() {
       }
       std::fs::write(ROLES_AND_CAPABILITIES, text).unwrap();
     }
-    let catalog = Capability::iter()
-      .map(CapabilityEntity::from)
-      .collect::<Vec<_>>();
-    let json = serde_json::to_string_pretty(&catalog).unwrap() + "\n";
-    std::fs::write(PATH, json).unwrap();
+    let json = catalog_json();
+    for path in [PATH, PROVIDER_PATH] {
+      std::fs::write(path, &json).unwrap();
+    }
   });
 }
 

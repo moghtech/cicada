@@ -1,11 +1,11 @@
 import { Types } from "cicada_client";
-import catalog from "../../../terraform/internal/provider/capabilities.json";
+import catalog from "cicada_client/src/capabilities.json";
 
 /**
  * The capability catalog as `ListCapabilities` serves it, in catalog
  * order: the file the Rust catalog test writes from the `Capability`
- * enum (`terraform/internal/provider/capabilities.json`), so the
- * fixture follows the code.
+ * enum into the client package (`client/ts/src/capabilities.json`),
+ * so the fixture follows the code.
  */
 export const CAPABILITIES = catalog as Types.CapabilityEntity[];
 

@@ -381,9 +381,10 @@ func (r *policyResource) Delete(ctx context.Context, req resource.DeleteRequest,
 // ---------------------------------------------------------------------------
 // Capabilities and scopes
 
-// capabilityCatalogJson is Cicada's capability catalog, which the Rust
-// code writes (`CICADA_WRITE_CATALOG=1 cargo test -p cicada_client
-// --test catalog`, never edited by hand).
+// capabilityCatalogJson is Cicada's capability catalog: a copy of the
+// client package's `client/ts/src/capabilities.json`, which the Rust
+// code writes together with this one (`CICADA_WRITE_CATALOG=1 cargo
+// test -p cicada_client --test catalog`, never edited by hand).
 //
 //go:embed capabilities.json
 var capabilityCatalogJson []byte

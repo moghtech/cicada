@@ -1,0 +1,590 @@
+[
+  {
+    "capability": "secret:list",
+    "area": "secret",
+    "scope_kind": "environment",
+    "description": "List the names and metadata of secrets and their checkpoints. Does not include access to values."
+  },
+  {
+    "capability": "secret:read",
+    "area": "secret",
+    "scope_kind": "environment",
+    "description": "Read secret values."
+  },
+  {
+    "capability": "secret:create",
+    "area": "secret",
+    "scope_kind": "environment",
+    "description": "Create secrets."
+  },
+  {
+    "capability": "secret:update",
+    "area": "secret",
+    "scope_kind": "environment",
+    "description": "Change a secret's value and description, re-apply a checkpoint, and rotate its envelope key."
+  },
+  {
+    "capability": "secret:rename",
+    "area": "secret",
+    "scope_kind": "environment",
+    "description": "Rename secrets."
+  },
+  {
+    "capability": "secret:move",
+    "area": "secret",
+    "scope_kind": "environment",
+    "description": "Move secrets out to another environment."
+  },
+  {
+    "capability": "secret:delete",
+    "area": "secret",
+    "scope_kind": "environment",
+    "description": "Archive secrets."
+  },
+  {
+    "capability": "secret:restore",
+    "area": "secret",
+    "scope_kind": "environment",
+    "description": "Restore archived secrets."
+  },
+  {
+    "capability": "secret:purge",
+    "area": "secret",
+    "scope_kind": "environment",
+    "description": "Permanently delete archived secrets."
+  },
+  {
+    "capability": "file:list",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "description": "List the names and metadata of files, folders, and their checkpoints. Does not include access to contents."
+  },
+  {
+    "capability": "file:read",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "description": "Read file contents."
+  },
+  {
+    "capability": "file:create",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "description": "Create files and folders, and copy nodes."
+  },
+  {
+    "capability": "file:update",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "description": "Change a file's contents, mode, checkpointing and interpolation settings, re-apply a checkpoint, and rotate its envelope key."
+  },
+  {
+    "capability": "file:rename",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "description": "Rename files and folders."
+  },
+  {
+    "capability": "file:move",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "description": "Move files and folders to another folder or filesystem."
+  },
+  {
+    "capability": "file:delete",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "description": "Archive files and folders, a folder with everything below it."
+  },
+  {
+    "capability": "file:restore",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "description": "Restore archived files and folders."
+  },
+  {
+    "capability": "file:purge",
+    "area": "file",
+    "scope_kind": "filesystem",
+    "description": "Permanently delete archived files and folders."
+  },
+  {
+    "capability": "environment:list",
+    "area": "environment",
+    "scope_kind": "environment",
+    "description": "List environments with their paths, parents, descriptions, and keys."
+  },
+  {
+    "capability": "environment:create",
+    "area": "environment",
+    "scope_kind": "global",
+    "description": "Create environments."
+  },
+  {
+    "capability": "environment:update",
+    "area": "environment",
+    "scope_kind": "environment",
+    "description": "Change an environment's description and key."
+  },
+  {
+    "capability": "environment:rename",
+    "area": "environment",
+    "scope_kind": "environment",
+    "description": "Rename environments."
+  },
+  {
+    "capability": "environment:move",
+    "area": "environment",
+    "scope_kind": "environment",
+    "description": "Move environments under another parent or to the root."
+  },
+  {
+    "capability": "environment:attach",
+    "area": "environment",
+    "scope_kind": "environment",
+    "description": "Nest environments under this one, by creating a child under it or moving one under it."
+  },
+  {
+    "capability": "environment:delete",
+    "area": "environment",
+    "scope_kind": "environment",
+    "description": "Archive environments."
+  },
+  {
+    "capability": "environment:restore",
+    "area": "environment",
+    "scope_kind": "environment",
+    "description": "Restore archived environments."
+  },
+  {
+    "capability": "environment:purge",
+    "area": "environment",
+    "scope_kind": "environment",
+    "description": "Permanently delete archived environments."
+  },
+  {
+    "capability": "mapping:list",
+    "area": "mapping",
+    "scope_kind": "environment",
+    "description": "List secret mappings."
+  },
+  {
+    "capability": "mapping:create",
+    "area": "mapping",
+    "scope_kind": "environment",
+    "description": "Create secret mappings."
+  },
+  {
+    "capability": "mapping:update",
+    "area": "mapping",
+    "scope_kind": "environment",
+    "description": "Update, rename, and test secret mappings."
+  },
+  {
+    "capability": "mapping:move",
+    "area": "mapping",
+    "scope_kind": "environment",
+    "description": "Move secret mappings out to another environment."
+  },
+  {
+    "capability": "mapping:delete",
+    "area": "mapping",
+    "scope_kind": "environment",
+    "description": "Delete secret mappings."
+  },
+  {
+    "capability": "filesystem:list",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "description": "List filesystems with their names, sources, settings, and keys."
+  },
+  {
+    "capability": "filesystem:create",
+    "area": "filesystem",
+    "scope_kind": "global",
+    "description": "Create filesystems."
+  },
+  {
+    "capability": "filesystem:update",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "description": "Change a filesystem's default checkpointing and interpolation, and its key."
+  },
+  {
+    "capability": "filesystem:rename",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "description": "Rename filesystems."
+  },
+  {
+    "capability": "filesystem:source",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "description": "Set, change, or clear an existing filesystem's Git or Cicada source, and refresh it."
+  },
+  {
+    "capability": "filesystem:delete",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "description": "Archive filesystems."
+  },
+  {
+    "capability": "filesystem:restore",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "description": "Restore archived filesystems."
+  },
+  {
+    "capability": "filesystem:purge",
+    "area": "filesystem",
+    "scope_kind": "filesystem",
+    "description": "Permanently delete archived filesystems."
+  },
+  {
+    "capability": "checkpoint:update",
+    "area": "checkpoint",
+    "scope_kind": "container",
+    "description": "Rename checkpoints, change their descriptions, move them to another key, and rotate their envelope keys."
+  },
+  {
+    "capability": "checkpoint:delete",
+    "area": "checkpoint",
+    "scope_kind": "container",
+    "description": "Permanently delete checkpoints."
+  },
+  {
+    "capability": "encryption_key:list",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "List encryption keys with their names and status."
+  },
+  {
+    "capability": "encryption_key:read",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Read full encryption key records and their usage."
+  },
+  {
+    "capability": "encryption_key:create",
+    "area": "encryption_key",
+    "scope_kind": "global",
+    "description": "Create encryption keys."
+  },
+  {
+    "capability": "encryption_key:update",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Change a key's default flag, cipher, and relative Disk path."
+  },
+  {
+    "capability": "encryption_key:rename",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Rename encryption keys."
+  },
+  {
+    "capability": "encryption_key:initialize",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Load the key material."
+  },
+  {
+    "capability": "encryption_key:uninitialize",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Unload the key material."
+  },
+  {
+    "capability": "encryption_key:rotate",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Rotate everything under the key onto another key."
+  },
+  {
+    "capability": "encryption_key:attach",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Reference the key from an environment, a filesystem, a checkpoint, a provider credential, or a rotation."
+  },
+  {
+    "capability": "encryption_key:custody",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Take custody of the key, which covers moving it to another provider, changing the connection of the provider it lives on, and its kms flag."
+  },
+  {
+    "capability": "encryption_key:wrap",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Use the key through `WrapKey` / `UnwrapKey`, while it holds the `kms` flag."
+  },
+  {
+    "capability": "encryption_key:delete",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Archive encryption keys."
+  },
+  {
+    "capability": "encryption_key:restore",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Restore archived encryption keys."
+  },
+  {
+    "capability": "encryption_key:purge",
+    "area": "encryption_key",
+    "scope_kind": "encryption_key",
+    "description": "Permanently delete archived encryption keys."
+  },
+  {
+    "capability": "provider:list",
+    "area": "provider",
+    "scope_kind": "provider",
+    "description": "List providers by name and kind, with the connection redacted."
+  },
+  {
+    "capability": "provider:read",
+    "area": "provider",
+    "scope_kind": "provider",
+    "description": "Read full provider records, connection config included."
+  },
+  {
+    "capability": "provider:create",
+    "area": "provider",
+    "scope_kind": "global",
+    "description": "Create providers."
+  },
+  {
+    "capability": "provider:update",
+    "area": "provider",
+    "scope_kind": "provider",
+    "description": "Change a provider's name, cache and poll interval, test and refresh it, and move or rotate its credential's key."
+  },
+  {
+    "capability": "provider:connect",
+    "area": "provider",
+    "scope_kind": "provider",
+    "description": "Change a provider's connection, which covers its endpoints, credential, certificate, Vault namespace and mounts, role, federation, and project."
+  },
+  {
+    "capability": "provider:attach",
+    "area": "provider",
+    "scope_kind": "provider",
+    "description": "Reference the provider from a secret mapping, a filesystem source, or an External encryption key living on it."
+  },
+  {
+    "capability": "provider:delete",
+    "area": "provider",
+    "scope_kind": "provider",
+    "description": "Archive providers."
+  },
+  {
+    "capability": "provider:restore",
+    "area": "provider",
+    "scope_kind": "provider",
+    "description": "Restore archived providers."
+  },
+  {
+    "capability": "provider:purge",
+    "area": "provider",
+    "scope_kind": "provider",
+    "description": "Permanently delete archived providers."
+  },
+  {
+    "capability": "device:list",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "description": "List devices with their names, status, groups, mounts, and settings, without their keys."
+  },
+  {
+    "capability": "device:read",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "description": "Read full device records, their public keys, recovery keys and hook runs included."
+  },
+  {
+    "capability": "device:create",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "description": "Create devices."
+  },
+  {
+    "capability": "device:update",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "description": "Change a device's name, enabled state, groups, whitelist, key max age, and delete after disconnect."
+  },
+  {
+    "capability": "device:credential",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "description": "Set a device's public keys, and create and delete its recovery keys."
+  },
+  {
+    "capability": "device:command",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "description": "Send devices the `ForceSync` and `RotateKey` commands."
+  },
+  {
+    "capability": "device:delete",
+    "area": "device",
+    "scope_kind": "managed_group",
+    "description": "Delete devices."
+  },
+  {
+    "capability": "onboarding_key:list",
+    "area": "onboarding_key",
+    "scope_kind": "managed_group",
+    "description": "List onboarding keys and the trusted issuer rules they bind to, without the keys' public key."
+  },
+  {
+    "capability": "onboarding_key:read",
+    "area": "onboarding_key",
+    "scope_kind": "managed_group",
+    "description": "Read full onboarding key records, their public key included."
+  },
+  {
+    "capability": "onboarding_key:create",
+    "area": "onboarding_key",
+    "scope_kind": "managed_group",
+    "description": "Create onboarding keys."
+  },
+  {
+    "capability": "onboarding_key:update",
+    "area": "onboarding_key",
+    "scope_kind": "managed_group",
+    "description": "Update onboarding keys."
+  },
+  {
+    "capability": "onboarding_key:delete",
+    "area": "onboarding_key",
+    "scope_kind": "managed_group",
+    "description": "Delete onboarding keys."
+  },
+  {
+    "capability": "user:list",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "description": "List other users' names and avatars."
+  },
+  {
+    "capability": "user:read",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "description": "Read the full records of users without admin."
+  },
+  {
+    "capability": "user:create",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "description": "Create users without admin, their password included."
+  },
+  {
+    "capability": "user:update",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "description": "Change a user's username, enabled state, groups, and whitelist."
+  },
+  {
+    "capability": "user:assign",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "description": "Add or remove the managed groups on any user, and list the members of those groups."
+  },
+  {
+    "capability": "user:session",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "description": "End another user's sessions."
+  },
+  {
+    "capability": "user:credential",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "description": "Manage another user's API keys and signing keys."
+  },
+  {
+    "capability": "user:delete",
+    "area": "user",
+    "scope_kind": "managed_group",
+    "description": "Delete users."
+  },
+  {
+    "capability": "policy:read",
+    "area": "policy",
+    "scope_kind": "managed_group",
+    "description": "List and read the policies of the managed groups and the groups they name, and inspect the access of the users and devices the caller reads."
+  },
+  {
+    "capability": "policy:create",
+    "area": "policy",
+    "scope_kind": "managed_group",
+    "description": "Create policies for the managed groups, granting no more than the caller holds."
+  },
+  {
+    "capability": "policy:update",
+    "area": "policy",
+    "scope_kind": "managed_group",
+    "description": "Update the policies of the managed groups, granting no more than the caller holds."
+  },
+  {
+    "capability": "policy:delete",
+    "area": "policy",
+    "scope_kind": "managed_group",
+    "description": "Delete the policies of the managed groups."
+  },
+  {
+    "capability": "role:read",
+    "area": "role",
+    "scope_kind": "global",
+    "description": "List and read roles and the capabilities they hold."
+  },
+  {
+    "capability": "role:create",
+    "area": "role",
+    "scope_kind": "global",
+    "description": "Create custom roles."
+  },
+  {
+    "capability": "role:update",
+    "area": "role",
+    "scope_kind": "global",
+    "description": "Edit roles and reset built-in roles."
+  },
+  {
+    "capability": "role:delete",
+    "area": "role",
+    "scope_kind": "global",
+    "description": "Delete custom roles."
+  },
+  {
+    "capability": "log:read",
+    "area": "log",
+    "scope_kind": "global",
+    "description": "Read the audit log and dashboard activity charts."
+  },
+  {
+    "capability": "search:read",
+    "area": "search",
+    "scope_kind": "global",
+    "description": "Search names across every kind of entity."
+  },
+  {
+    "capability": "count:read",
+    "area": "count",
+    "scope_kind": "global",
+    "description": "Count entities for the dashboard."
+  },
+  {
+    "capability": "health:read",
+    "area": "health",
+    "scope_kind": "global",
+    "description": "Read what needs attention on the dashboard."
+  },
+  {
+    "capability": "archive:list",
+    "area": "archive",
+    "scope_kind": "global",
+    "description": "List archived resources in the archive overview."
+  }
+]
