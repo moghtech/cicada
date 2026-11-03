@@ -6,15 +6,27 @@
 
 /* You can override the default Infima variables here. */
 :root {
-  --ifm-color-primary: #2e8555;
-  --ifm-color-primary-dark: #29784c;
-  --ifm-color-primary-darker: #277148;
-  --ifm-color-primary-darkest: #205d3b;
-  --ifm-color-primary-light: #33925d;
-  --ifm-color-primary-lighter: #359962;
-  --ifm-color-primary-lightest: #3cad6e;
+  --ifm-color-primary: #ac5802;
+  --ifm-color-primary-dark: #9c4f02;
+  --ifm-color-primary-darker: #934a01;
+  --ifm-color-primary-darkest: #7a3c01;
+  --ifm-color-primary-light: #bd6101;
+  --ifm-color-primary-lighter: #c66600;
+  --ifm-color-primary-lightest: #df7300;
   --ifm-code-font-size: 95%;
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.1);
+}
+
+/* Dark mode: lighter orange ramp */
+[data-theme='dark'] {
+  --ifm-color-primary: #ed7e16;
+  --ifm-color-primary-dark: #d37017;
+  --ifm-color-primary-darker: #c86912;
+  --ifm-color-primary-darkest: #a45713;
+  --ifm-color-primary-light: #f98b32;
+  --ifm-color-primary-lighter: #fd9544;
+  --ifm-color-primary-lightest: #ffa667;
+  --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
 }
 
 /* Navbar title styling */
@@ -91,8 +103,20 @@
   opacity: 1;
 }
 
+/* :root {
+  --ifm-color-primary: #2e8555;
+  --ifm-color-primary-dark: #29784c;
+  --ifm-color-primary-darker: #277148;
+  --ifm-color-primary-darkest: #205d3b;
+  --ifm-color-primary-light: #33925d;
+  --ifm-color-primary-lighter: #359962;
+  --ifm-color-primary-lightest: #3cad6e;
+  --ifm-code-font-size: 95%;
+  --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.1);
+} */
+
 /* Dark mode: lighter green ramp consistent with the logo's forest green */
-[data-theme='dark'] {
+/* [data-theme='dark'] {
   --ifm-color-primary: #4db87a;
   --ifm-color-primary-dark: #44a46e;
   --ifm-color-primary-darker: #3f9b67;
@@ -101,4 +125,4 @@
   --ifm-color-primary-lighter: #6aca90;
   --ifm-color-primary-lightest: #82d3a1;
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
-}
+} */
