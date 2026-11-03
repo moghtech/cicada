@@ -1,7 +1,17 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { draftStorageKey } from "@/lib/drafts";
-import { fireEvent, screen } from "@testing-library/react";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import * as MoghAuth from "mogh_auth_client";
+import type { fakeLoginTokens } from "@/test/login-tokens";
 import UserDropdown from "./user-dropdown";
 
 const mocks = vi.hoisted(() => ({
@@ -29,9 +39,14 @@ vi.mock("cicada_client", async (importOriginal) => {
   };
 });
 
+/** The fake store of the `mogh_auth_client` mock. */
+const tokens = () =>
+  MoghAuth.LOGIN_TOKENS as unknown as ReturnType<typeof fakeLoginTokens>;
+
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
+  tokens().setOthers([]);
 });
 
 describe("UserDropdown", () => {
@@ -69,5 +84,69 @@ describe("UserDropdown sign out", () => {
     );
     fireEvent.click(await screen.findByRole("button", { name: "Log Out All" }));
     expect(Object.keys(localStorage)).toEqual(["data-table-users-table-v2"]);
+  });
+});
+
+describe("UserDropdown other accounts", () => {
+  const other = { user_id: "other-user", jwt: "other-jwt" };
+  beforeEach(() => {
+    // Signed in again: the sign out test above signed the shared
+    // fake store out.
+    tokens().set("test-jwt");
+    tokens().setOthers([other]);
+  });
+  /** GetUsername: this tab's user is named, the other account's token
+   * is refused with `refusal`. */
+  const naming = (refusal: unknown) =>
+    mocks.read.mockImplementation(async (type, params) => {
+      if (type !== "GetUsername") return undefined;
+      if ((params as { user_id: string }).user_id === other.user_id) {
+        throw refusal;
+      }
+      return { username: "ada" };
+    });
+  const openMenu = async () => {
+    renderApp(<UserDropdown />);
+    fireEvent.click(await screen.findByRole("button", { name: /ada/ }));
+    await screen.findByText("Switch accounts");
+  };
+  const accountIds = () =>
+    tokens()
+      .accounts()
+      .map((account) => account.user_id);
+
+  it("signs an account out of the store when Core refuses its token", async () => {
+    // Core's own 401: a session which is over, in every tab.
+    naming({
+      status: 401,
+      result: { error: "Invalid client credentials", trace: [] },
+      server: true,
+    });
+    await openMenu();
+    await waitFor(() => expect(accountIds()).toEqual(["test-user"]));
+    expect(mocks.read).toHaveBeenCalledWith("GetUsername", {
+      user_id: other.user_id,
+    });
+    // This tab's own session is untouched.
+    expect(tokens().sendableJwt()).toBe("test-jwt");
+  });
+
+  it("keeps an account a proxy refused, shown by its id", async () => {
+    // A 401 which isn't Core's answer says nothing about the token.
+    naming({ status: 401, result: { error: "Unauthorized", trace: [] } });
+    await openMenu();
+    expect(await screen.findByText(other.user_id)).toBeInTheDocument();
+    expect(accountIds()).toEqual(["test-user", other.user_id]);
+  });
+
+  it("shows the stored id while Core is rate limited", async () => {
+    naming({
+      status: 429,
+      result: { error: "Too many attempts | Try again in 6s", trace: [] },
+      server: true,
+    });
+    await openMenu();
+    expect(await screen.findByText(other.user_id)).toBeInTheDocument();
+    expect(accountIds()).toEqual(["test-user", other.user_id]);
   });
 });

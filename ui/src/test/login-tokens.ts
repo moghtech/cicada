@@ -1,4 +1,4 @@
-import type { LoginTokensStore } from "mogh_auth_client";
+import type { LoginToken, LoginTokensStore } from "mogh_auth_client";
 
 /**
  * A login tokens store for the tests' `mogh_auth_client` mocks (the
@@ -7,12 +7,16 @@ import type { LoginTokensStore } from "mogh_auth_client";
  * token the way a login, or a sign out in another tab, does: the
  * store's listeners are called.
  *
+ * `setOthers(accounts)` signs other accounts in beside it, as the
+ * account menu lists them; `remove(user_id)` signs one of them out.
+ *
  * In a `vi.mock` factory, which is hoisted above the imports:
  * `LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens()`.
  */
 export function fakeLoginTokens(jwt = "test-jwt") {
   let current = jwt;
   let user = "test-user";
+  let others: LoginToken[] = [];
   const listeners = new Set<() => void>();
   const refusalListeners = new Set<() => void>();
   // The tokens Core refused, as the real store keeps them (its
@@ -32,12 +36,28 @@ export function fakeLoginTokens(jwt = "test-jwt") {
       set.delete(listener);
     };
   };
+  const setOthers = (accounts: LoginToken[]) => {
+    others = accounts;
+    notify(listeners);
+  };
   const store: LoginTokensStore = {
     jwt: () => current,
-    accounts: () => (current ? [{ user_id: user, jwt: current }] : []),
+    accounts: () => [
+      ...(current ? [{ user_id: user, jwt: current }] : []),
+      ...others,
+    ],
     add_and_change: (jwt) => set(jwt),
-    remove: () => set(""),
-    remove_all: () => set(""),
+    remove: (user_id) => {
+      if (user_id === user) {
+        set("");
+      } else {
+        setOthers(others.filter((other) => other.user_id !== user_id));
+      }
+    },
+    remove_all: () => {
+      others = [];
+      set("");
+    },
     change: () => {},
     subscribe: subscribeTo(listeners),
     refuse: (jwt) => {
@@ -50,5 +70,5 @@ export function fakeLoginTokens(jwt = "test-jwt") {
     sendableJwt: () => (current && !refused.has(current) ? current : ""),
     subscribeRefusals: subscribeTo(refusalListeners),
   };
-  return { ...store, set };
+  return { ...store, set, setOthers };
 }
