@@ -29,6 +29,17 @@
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
 }
 
+/* Home hero: deeper, muted orange so the banner does not glare; white text in both themes */
+.hero--primary {
+  --ifm-hero-background-color: #ed7e16d1;
+  --ifm-hero-text-color: #000;
+}
+
+[data-theme='dark'] .hero--primary {
+  --ifm-hero-background-color: #ed7e1674;
+  --ifm-hero-text-color: #fff;
+}
+
 /* Navbar title styling */
 .navbar__brand {
   padding-left: 1.3rem;
