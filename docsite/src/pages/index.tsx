@@ -12,7 +12,7 @@ function HomepageHeader() {
     <header className={clsx("hero hero--primary", styles.heroBanner)}>
       <div className="container">
         <div style={{ display: "flex", gap: "1rem", justifyContent: "center" }}>
-          <div style={{ position: "relative" }}>
+          <div style={{ position: "relative", marginTop: "2rem" }}>
             <img
               style={{
                 width: "600px",
@@ -27,7 +27,7 @@ function HomepageHeader() {
               style={{
                 margin: 0,
                 position: "absolute",
-                top: "32%",
+                top: "37%",
                 left: "50%",
                 transform: "translate(-50%, -50%)",
                 color: "white",
@@ -39,7 +39,7 @@ function HomepageHeader() {
             </h1>
           </div>
         </div>
-        <p className="hero__subtitle" style={{ marginTop: "0rem" }}>
+        <p className="hero__subtitle" style={{ marginTop: "1rem" }}>
           {siteConfig.tagline}
         </p>
         <div className={styles.buttons}>
