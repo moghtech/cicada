@@ -18,6 +18,7 @@ function HomepageHeader() {
                 width: "600px",
                 height: "auto",
                 mixBlendMode: "multiply",
+                opacity: 0.85
               }}
               src="img/cicada-silhouette.svg"
               alt="cicada-silhouette"
