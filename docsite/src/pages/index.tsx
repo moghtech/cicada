@@ -40,7 +40,10 @@ function HomepageHeader() {
         </p>
         <div className={styles.buttons}>
           <Link
-            className="button button--secondary button--lg"
+            className={
+              "button button--secondary button--lg " +
+              styles["mobile-full-grid"]
+            }
             to="/docs/intro"
           >
             Docs
