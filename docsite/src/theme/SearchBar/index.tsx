@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
+import Link from "@docusaurus/Link";
 import OriginalSearchBar from "@easyops-cn/docusaurus-search-local/dist/client/client/theme/SearchBar";
 import styles from "./styles.module.css";
 
@@ -71,14 +72,24 @@ export default function SearchBarWrapper(props: any) {
   }, []);
 
   useEffect(() => {
+    // The search plugin blurs and refocuses the input once its index has
+    // loaded, so a pending hide must not outlive a later focus.
+    let hideTimer: ReturnType<typeof setTimeout> | undefined;
+    const show = () => {
+      clearTimeout(hideTimer);
+      updatePosition();
+      setShowQuickLinks(true);
+    };
+    const hideSoon = () => {
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => setShowQuickLinks(false), 150);
+    };
+
     const onFocusIn = (e: FocusEvent) => {
       const target = e.target as HTMLElement;
       if (target?.classList?.contains("navbar__search-input")) {
         const input = target as HTMLInputElement;
-        if (input.value === "") {
-          updatePosition();
-          setShowQuickLinks(true);
-        }
+        if (input.value === "") show();
       }
     };
 
@@ -88,8 +99,7 @@ export default function SearchBarWrapper(props: any) {
         if (target.value !== "") {
           setShowQuickLinks(false);
         } else {
-          updatePosition();
-          setShowQuickLinks(true);
+          show();
         }
       }
     };
@@ -97,7 +107,7 @@ export default function SearchBarWrapper(props: any) {
     const onFocusOut = (e: FocusEvent) => {
       const target = e.target as HTMLElement;
       if (target?.classList?.contains("navbar__search-input")) {
-        setTimeout(() => setShowQuickLinks(false), 150);
+        hideSoon();
       }
     };
 
@@ -124,6 +134,7 @@ export default function SearchBarWrapper(props: any) {
     document.addEventListener("keydown", onKeyDown);
 
     return () => {
+      clearTimeout(hideTimer);
       document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("input", onInput);
       document.removeEventListener("focusout", onFocusOut);
@@ -141,14 +152,14 @@ export default function SearchBarWrapper(props: any) {
         >
           {/* <div className={styles.quickLinksHeader}>Common</div> */}
           {quickLinks.map(({ label, to }) => (
-            <a
+            <Link
               key={to}
-              href={to}
+              to={to}
               className={styles.quickLink}
               onClick={() => setShowQuickLinks(false)}
             >
               {label}
-            </a>
+            </Link>
           ))}
         </div>
       )}
