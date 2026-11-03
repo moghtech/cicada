@@ -3,7 +3,7 @@ import { syncFailing } from "@/lib/filesystem";
 import { holds, useMyAccess } from "@/lib/access";
 import { useKeyInitialized, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Group, Tooltip } from "@mantine/core";
+import { Group, Text, Tooltip } from "@mantine/core";
 import { Types } from "cicada_client";
 import { type ColorIntention, hexColorByIntention } from "mogh_ui";
 import { Link } from "react-router-dom";
@@ -282,7 +282,7 @@ export default function ResourceLink({
   return (
     <Group
       renderRoot={(props) => <Link to={link(type, id)} {...props} />}
-      gap="0.35rem"
+      gap="xs"
       wrap="nowrap"
       w="fit-content"
       className="hover-underline"
@@ -290,7 +290,7 @@ export default function ResourceLink({
       tt="none"
     >
       <Icon size="1rem" color={hexColorByIntention(intention)} />
-      {text ?? "Unknown"}
+      <Text span>{text ?? "Unknown"}</Text>
     </Group>
   );
 }
