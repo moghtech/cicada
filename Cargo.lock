@@ -657,37 +657,6 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19e9e414e0455e016d8a2ef6fc1ee6c5f06f5011ec734c47825b0f84d377ae45"
-dependencies = [
- "async_timing_util",
- "chrono",
- "data-encoding",
- "futures-util",
- "http",
- "hyper-util",
- "mogh_auth_client",
- "mogh_error",
- "mogh_logger",
- "mogh_pki",
- "mogh_resolver",
- "rand 0.10.3",
- "reqwest 0.13.5",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "strum",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite 0.30.0",
- "tracing",
- "typeshare",
-]
-
-[[package]]
-name = "cicada_client"
 version = "0.27.0"
 dependencies = [
  "async_timing_util",
@@ -728,7 +697,7 @@ dependencies = [
  "axum",
  "bcrypt",
  "chrono",
- "cicada_client 0.27.0",
+ "cicada_client",
  "colored",
  "dashmap",
  "data-encoding",
@@ -779,7 +748,7 @@ dependencies = [
 name = "cicada_e2e"
 version = "0.0.0"
 dependencies = [
- "cicada_client 0.27.0",
+ "cicada_client",
  "libc",
  "mogh_error",
  "mogh_resolver",
@@ -791,30 +760,10 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65b1599cd28b05cb80c20a1bc96c65a316a4683409e2682f33a86e803d8c23e1"
-dependencies = [
- "anyhow",
- "cicada_client 0.26.0",
- "envy",
- "libc",
- "mogh_env_parser",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "tokio",
- "toml",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "cicada_loader"
 version = "0.27.0"
 dependencies = [
  "anyhow",
- "cicada_client 0.27.0",
+ "cicada_client",
  "envy",
  "libc",
  "mogh_env_parser",
@@ -834,7 +783,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
- "cicada_client 0.27.0",
+ "cicada_client",
  "colored",
  "data-encoding",
  "dotenvy",
@@ -2354,7 +2303,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7518b930f6aeb75e871d32ce873c2ae46e35cef19b5a0b039d4337f651d897cd"
 dependencies = [
  "bstr",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -3830,11 +3779,11 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "4.4.0"
+version = "4.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c6ab299aef3863bf4ecb54c49284cf16878a8dda957c6c35ff596240beb206f"
+checksum = "19051712a44fc173128d9704c7970006fdf1227d6448dfa5187f4139e8634e87"
 dependencies = [
- "cicada_loader 0.26.0",
+ "cicada_loader",
  "colored",
  "indexmap 2.14.2",
  "mogh_env_parser",
@@ -6270,9 +6219,9 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "1.1.8+spec-1.1.0"
+version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20489e00e4d8741d6be680764cc12e270655e375a20d1011e844a9c3379e678d"
+checksum = "c5ffcdf8f50436dbbfd675c1fe1b8e0854f42b7defea8584bdebe1aee900e561"
 dependencies = [
  "indexmap 2.14.2",
  "serde_core",
@@ -6315,9 +6264,9 @@ dependencies = [
 
 [[package]]
 name = "toml_writer"
-version = "1.1.3+spec-1.1.0"
+version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "totp-rs"

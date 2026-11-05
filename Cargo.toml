@@ -29,7 +29,7 @@ mogh_env_parser = "1.0.1"
 mogh_rate_limit = "3.0.0"
 mogh_supporter = "3.0.0"
 mogh_resolver = "2.0.0"
-mogh_config = "4.4.0"
+mogh_config = "4.4.1"
 mogh_cache = "2.0.0"
 mogh_error = "2.0.0"
 mogh_pki = "4.0.0"
@@ -58,7 +58,7 @@ serde_json = { version = "1.0.154", features = ["raw_value"] }
 # The config formats the loader's typed loads read (mogh_config's
 # versions, so the tree holds one copy of each).
 serde_yaml_ng = "0.10.0"
-toml = "1.1.8"
+toml = "1.2.0"
 sha2 = "0.11.1"
 # the keyed markers of rendered filesystem sources.
 hkdf = "0.13.0"
