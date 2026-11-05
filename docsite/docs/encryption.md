@@ -381,7 +381,7 @@ resource "cicada_encryption_key" "prod" {
 
 - **A split key accepts 2 to 8 distinct parts** of any kind, including other split keys. A part cannot load through its own split key, with such a loops rejected with `400`.
 - **A split key creation response holds no key material.**
-- **A `key` provided at creation** is accepted. Whoever provided it then holds the whole key. Leave it out so that the only .
+- **A `key` provided at creation** is accepted, but whoever provided it could save it elsewhere in its entirety. Leave it out so no single party holds the whole key material at rest.
 - **Creating a split key** requires `encryption_key:create`. The client must also hold `encryption_key:attach` on each part. Every part must be loaded.
 - **The split key is initialized** only when every parent key is initialized.
 - **Uninitializing any key** also uninitializes every key that loads through it. These include the split keys it is a part of and the External keys behind a provider it bootstraps. The response lists them as `dependents`.
