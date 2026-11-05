@@ -27,6 +27,7 @@ pub struct EncryptionKeyEntity {
   /// - Disk
   /// - Database
   /// - External
+  /// - Split
   pub kind: EncryptionKeyKind,
   /// For Disk keys:
   /// Path to the key file on the Core host's local disk: relative
@@ -41,15 +42,26 @@ pub struct EncryptionKeyEntity {
   /// following renames.
   #[serde(default)]
   pub provider_name: Option<String>,
+  /// For Split keys:
+  /// The parts, in order: the encryption keys each holding one
+  /// share of the key's master key. The key loads only when every
+  /// part does. Empty for every other kind.
+  #[serde(default)]
+  pub parts: Vec<EncryptionKeyId>,
+  /// The names of `parts`, in the same order. Derived, read-only,
+  /// following renames.
+  #[serde(default)]
+  pub part_names: Vec<String>,
   /// For External keys on an OvhKms provider:
   /// The remote service key id (UUID) used to wrap the master key.
   /// For External keys on a Cicada provider:
   /// The remote encryption key (id or name) whose WrapKey wrapped
   /// the master key.
   pub key_id: Option<String>,
-  /// For Memory and External keys:
+  /// For Memory, External and Split keys:
   /// Whether the key is currently loaded in Core memory.
-  /// External keys load themselves on first use.
+  /// External and Split keys load themselves on first use, a Split
+  /// key once every part loads.
   pub initialized: Option<bool>,
   /// Whether this key is the explicit default for newly encrypted
   /// data when no key is picked. At most one key can be the
@@ -98,10 +110,11 @@ pub struct EncryptionKeyEntity {
   #[serde(default)]
   pub unconverted_items: U64,
   /// Whether the key loads by itself after a Core restart: false
-  /// for a Memory key, and for an External key whose provider
-  /// chain ends at a Memory key (or runs through an archived
-  /// one), which all wait for an InitializeEncryptionKey. The
-  /// app key fallback only picks keys which do.
+  /// for a Memory key, for an External key whose provider chain
+  /// ends at a Memory key (or runs through an archived one), and
+  /// for a Split key with such a part, which all wait for an
+  /// InitializeEncryptionKey. The app key fallback only picks keys
+  /// which do.
   #[serde(default)]
   pub self_loading: bool,
   /// When the encryption key was archived (moved to the archive
@@ -121,9 +134,9 @@ pub struct EncryptionKeyEntity {
 impl EncryptionKeyEntity {
   /// Strip the connection config for readers without
   /// `encryption_key:read` on the key, keeping identity and status
-  /// (id, name, kind, provider linkage, initialized / default / app /
-  /// archived): everything the UI needs to resolve references and
-  /// render selectors. Full records need `encryption_key:read`. New
+  /// (id, name, kind, provider and part linkage, initialized /
+  /// default / app / archived): everything the UI needs to resolve
+  /// references and render selectors. Full records need `encryption_key:read`. New
   /// fields must be classified here deliberately.
   pub fn redact_config(&mut self) {
     self.path = None;
@@ -152,6 +165,7 @@ pub struct EncryptionKeyRecord {
   /// - Disk
   /// - Database
   /// - External
+  /// - Split
   pub kind: EncryptionKeyKind,
   /// For Disk keys:
   /// Path to the key file on the Core host's local disk: relative
@@ -159,6 +173,8 @@ pub struct EncryptionKeyRecord {
   pub path: Option<String>,
   /// For Database keys (unsafe),
   /// store the base64url encoded key.
+  /// Never set for Split keys, whose shares rest under their parts
+  /// (and whose create response hands out no key material).
   /// For External keys, the key's location on the provider's KMS
   /// (never key material, except the OvhKms / Cicada wrapped
   /// blobs, which are only usable through their KMS): the
@@ -175,6 +191,14 @@ pub struct EncryptionKeyRecord {
   /// following renames.
   #[serde(default)]
   pub provider_name: Option<String>,
+  /// For Split keys:
+  /// The parts, in order (see the entity's `parts`).
+  #[serde(default)]
+  pub parts: Vec<EncryptionKeyId>,
+  /// The names of `parts`, in the same order. Derived, read-only,
+  /// following renames.
+  #[serde(default)]
+  pub part_names: Vec<String>,
   /// For External keys on an OvhKms provider:
   /// The remote service key id (UUID) used to wrap the master key.
   /// For External keys on a Cicada provider:
@@ -233,6 +257,8 @@ crate::redact::debug_redacting!(EncryptionKeyRecord {
   key: secret,
   provider,
   provider_name,
+  parts,
+  part_names,
   key_id,
   verification,
   verification_encrypted,
@@ -322,6 +348,13 @@ pub enum EncryptionKeyKind {
   /// after each startup, so database access alone cannot decrypt
   /// and no key material has to be re-entered on restart.
   External,
+  /// The master key is split into shares, one per part: another
+  /// encryption key of any kind (`parts`, two to eight). Each share
+  /// rests on the database, envelope encrypted under its part, and
+  /// the key loads by combining them, so only every part together
+  /// (with the database) can decrypt. It loads by itself when every
+  /// part does; no key material is handed out at creation.
+  Split,
 
   /// UNSAFE DEVELOPMENT OPTION, DO NOT USE IN PRODUCTION.
   /// Store the base64 encoded key on the database row itself,
@@ -333,11 +366,18 @@ impl EncryptionKeyKind {
   /// Whether `initialized` tracks the key's presence in Core
   /// memory, with Initialize / Uninitialize supported. True for
   /// Memory keys (whose material must be submitted after every
-  /// startup) and External keys (which load themselves, with
+  /// startup), External keys (which load themselves, with
   /// Initialize as a manual override using the backed up key when
-  /// the KMS is unreachable).
+  /// the KMS is unreachable) and Split keys (which load from their
+  /// parts, with Initialize accepting the combined key).
   pub fn tracks_initialization(&self) -> bool {
-    matches!(self, Self::Memory | Self::External)
+    matches!(self, Self::Memory | Self::External | Self::Split)
+  }
+
+  /// Whether the key is assembled from shares held under other
+  /// encryption keys (its `parts`).
+  pub fn is_split(&self) -> bool {
+    matches!(self, Self::Split)
   }
 
   /// Whether the key lives in an external KMS reached through a
@@ -360,7 +400,7 @@ pub enum EncryptionKeySortBy {
   CreatedAt,
   /// Sort by name (case insensitive), A to Z.
   Name,
-  /// Sort by kind (Memory / Disk / Database / External).
+  /// Sort by kind (Memory / Disk / Database / External / Split).
   Kind,
   /// Sort by last update time, most recent first.
   UpdatedAt,

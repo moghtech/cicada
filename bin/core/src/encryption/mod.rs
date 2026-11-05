@@ -3,7 +3,8 @@
 //! ([entities]), the providers' inline credentials ([credential]),
 //! the key rotations ([rotation]), the cipher conversions
 //! ([conversion]), the sealing of app secrets under the app key
-//! ([app]) and the first key of a new install ([first_key]). The
+//! ([app]), the shares of Split keys ([split]) and the first key of
+//! a new install ([first_key]). The
 //! public surface is re-exported here explicitly, so callers use
 //! `crate::encryption::<item>` paths; add to the lists below when a
 //! new item needs to be reachable from outside the module.
@@ -16,6 +17,7 @@ mod envelope;
 mod first_key;
 mod keys;
 mod rotation;
+mod split;
 
 pub use app::{
   seal_app_secret, seal_login_provider_secret,
@@ -49,11 +51,14 @@ pub use keys::{
 };
 pub(crate) use rotation::move_provider_credential;
 #[cfg(test)]
+pub(crate) use rotation::rotate_key_contents;
+#[cfg(test)]
 pub(crate) use rotation::{
   move_listed_app_secrets, set_test_page_size, store_moved_credential,
 };
 pub use rotation::{
   rotate_app_secrets_onto_key, rotate_environment_encryption_key,
-  rotate_filesystem_encryption_key, rotate_key_contents,
+  rotate_filesystem_encryption_key, rotate_key_contents_checked,
   rotate_secret_onto_key, rotate_subtree_onto_key,
 };
+pub use split::{MAX_PARTS, MIN_PARTS, seal as seal_split_key};

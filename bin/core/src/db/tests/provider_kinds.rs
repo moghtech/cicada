@@ -211,6 +211,7 @@ pub(super) async fn provider_kinds_suite() {
       default: false,
       app: false,
       cipher: None,
+      parts: Vec::new(),
     }
     .resolve(&admin)
     .await,

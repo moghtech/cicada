@@ -1,4 +1,7 @@
-use std::path::{Component, Path};
+use std::{
+  collections::HashSet,
+  path::{Component, Path},
+};
 
 use axum::http::StatusCode;
 use cicada_client::{
@@ -28,11 +31,13 @@ use crate::{
   },
   db::query::{self, encryption_key::CreateEncryptionKeyQuery},
   encryption::{
-    adopt_existing_key, convert_encryption_key, convert_key_contents,
+    LoadedKey, MAX_PARTS, MIN_PARTS, adopt_existing_key,
+    convert_encryption_key, convert_key_contents,
     encryption_key_entities, encryption_key_entity, encryption_keys,
     into_plain, is_not_initialized, new_verification, read_key_file,
     read_or_create_key_file, resolve_key_path,
-    rotate_app_secrets_onto_key, usable_encryption_key,
+    rotate_app_secrets_onto_key, seal_split_key,
+    usable_encryption_key,
   },
   names::validate_plain_name,
   permission::{Access, delete_mode},
@@ -117,6 +122,187 @@ fn ensure_custody(
     )
     .status_code(StatusCode::FORBIDDEN),
   )
+}
+
+/// `encryption_key:custody` on the Split key (403 otherwise):
+/// splitting it across other parts. The parts decide who can load
+/// the key, so whoever re-splits it onto keys they hold could
+/// capture it. Admins hold it like every capability. Checked on the
+/// early read, and again on the locked row
+/// ([query::encryption_key::update_encryption_key_guarded]).
+fn ensure_split_custody(
+  access: &Access,
+  key: &EncryptionKeyId,
+) -> mogh_error::Result<()> {
+  if access.allows(Capability::EncryptionKeyCustody, key) {
+    return Ok(());
+  }
+  Err(
+    anyhow!(
+      "Permission denied: changing a Split key's parts needs \
+      'encryption_key:custody' on it. The parts decide who can load \
+      the key, so they decide who can capture it"
+    )
+    .status_code(StatusCode::FORBIDDEN),
+  )
+}
+
+/// The shape of a Split key's `parts`: two to eight (400), all
+/// distinct (400).
+fn validate_part_list(
+  parts: &[EncryptionKeyId],
+) -> mogh_error::Result<()> {
+  if !(MIN_PARTS..=MAX_PARTS).contains(&parts.len()) {
+    return Err(
+      anyhow!(
+        "A Split key takes {MIN_PARTS} to {MAX_PARTS} parts, not {}",
+        parts.len()
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  let mut seen = HashSet::new();
+  for part in parts {
+    let id = crate::db::sql::id_uuid(part)?;
+    if !seen.insert(id) {
+      return Err(
+        anyhow!(
+          "Part '{}' is named twice: a Split key's parts must be \
+          distinct, or one key would hold two shares",
+          part.0
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+  }
+  Ok(())
+}
+
+/// Whether `parts` names exactly the key's current parts, in any
+/// order: no change.
+fn same_parts(
+  parts: &[EncryptionKeyId],
+  current: &[EncryptionKeyId],
+) -> mogh_error::Result<bool> {
+  let parts = crate::db::sql::ids_uuid(parts)?
+    .into_iter()
+    .collect::<HashSet<_>>();
+  let current = crate::db::sql::ids_uuid(current)?
+    .into_iter()
+    .collect::<HashSet<_>>();
+  Ok(parts == current)
+}
+
+/// The parts of a Split key being created or re-split, each loaded
+/// (the shares are sealed under them), in the order given: every
+/// part must exist (400 for an unknown id), be active (400) and load
+/// (409 while it awaits initialization, 503 while it fails). Re-
+/// splitting `split_key`, no part may be the key itself or load
+/// through it (400: the key would load through itself); a new key
+/// has nothing loading through it yet. The list's shape and the
+/// attach rule are the caller's, checked before anything loads. The
+/// records are vetted first, then the parts load concurrently (a
+/// remote KMS round trip each, at most).
+async fn vet_parts(
+  parts: &[EncryptionKeyId],
+  split_key: Option<&EncryptionKeyRecord>,
+) -> mogh_error::Result<Vec<(EncryptionKeyId, LoadedKey)>> {
+  let mut records = Vec::with_capacity(parts.len());
+  for part in parts {
+    let record = query::encryption_key::get_encryption_key(&part.0)
+      .await
+      .map_err(|e| {
+        let status = match e.status {
+          StatusCode::NOT_FOUND => StatusCode::BAD_REQUEST,
+          status => status,
+        };
+        e.error
+          .context(format!(
+            "Part '{}' is not an encryption key",
+            part.0
+          ))
+          .status_code(status)
+      })?;
+    if record.archived.is_some() {
+      return Err(
+        anyhow!(
+          "Part '{}' is archived. Restore it before use.",
+          record.name
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    if let Some(split_key) = split_key {
+      let split_id = crate::db::sql::id_uuid(&split_key.id)?;
+      if let Some(through) =
+        query::encryption_key_part::key_chain_reaches_key(
+          &record.id,
+          &[split_id],
+        )
+        .await?
+      {
+        return Err(
+          anyhow!(
+            "Part '{}' loads through Split key '{through}', so it \
+            can't be one of its parts: the key would load through \
+            itself",
+            record.name
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+    }
+    records.push(record);
+  }
+  futures_util::future::try_join_all(records.into_iter().map(
+    |record| async move {
+      let key =
+        usable_encryption_key(&record.id.0).await.map_err(|e| {
+          e.error
+            .context(format!(
+              "Part '{}' must be loaded to seal its share",
+              record.name
+            ))
+            .status_code(e.status)
+        })?;
+      Ok((record.id, key))
+    },
+  ))
+  .await
+}
+
+/// Loads the keys that load through `key` (Split keys it is a part
+/// of, External keys behind a provider it bootstraps, and so on up),
+/// best effort and in the background: once `key` is initialized they
+/// can load, and do so here rather than on their first use, so they
+/// read as initialized right away. A failure only means the key
+/// loads on first use (or awaits another part).
+fn load_dependents(key: EncryptionKeyId) {
+  tokio::spawn(async move {
+    let dependents =
+      match query::encryption_key_part::dependent_keys(&key).await {
+        Ok(dependents) => dependents,
+        Err(e) => {
+          warn!(
+            "Failed to list the keys loading through encryption key \
+            '{}' | {:#}",
+            key.0, e.error
+          );
+          return;
+        }
+      };
+    for dependent in dependents {
+      if let Err(e) =
+        encryption_keys().get_or_insert(&dependent.id.0).await
+      {
+        debug!(
+          "Encryption key '{}' did not load after '{}' was \
+          initialized | {:#}",
+          dependent.name, key.0, e.error
+        );
+      }
+    }
+  });
 }
 
 /// The key entities a write answers with, on the tier of the reads
@@ -462,6 +648,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       path = self.path,
       provider = super::span::id(&self.provider),
       key_id = self.key_id,
+      parts = super::span::ids(&self.parts),
       is_default = self.default,
       is_app = self.app,
       is_kms = self.kms,
@@ -547,9 +734,9 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         provider.as_ref().map(|provider| provider.kind),
         Some(ProviderKind::Vault)
       ),
-      EncryptionKeyKind::Memory | EncryptionKeyKind::Database => {
-        false
-      }
+      EncryptionKeyKind::Memory
+      | EncryptionKeyKind::Database
+      | EncryptionKeyKind::Split => false,
     };
     if path.is_some() && !path_applies {
       return Err(
@@ -559,6 +746,25 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
+
+    // A Split key's parts, each attached (the attach rule: its share
+    // rests under the part) and loaded before anything is written:
+    // the shares are sealed under them.
+    let parts = std::mem::take(&mut self.parts);
+    let split_parts = if self.kind.is_split() {
+      validate_part_list(&parts)?;
+      for part in &parts {
+        access.ensure(Capability::EncryptionKeyAttach, part)?;
+      }
+      Some(vet_parts(&parts, None).await?)
+    } else if !parts.is_empty() {
+      return Err(
+        anyhow!("'parts' only applies to Split kind keys")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    } else {
+      None
+    };
 
     // Two concurrent creates naming the same file must not both
     // pass the uniqueness check in the Disk arm (an admin adopts
@@ -572,8 +778,15 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       _ => None,
     };
     // Fix the stored data
+    let mut shares = Vec::new();
     match self.kind {
       EncryptionKeyKind::Memory => {}
+
+      // Nothing on the row: the shares rest under the parts.
+      EncryptionKeyKind::Split => {
+        let parts = split_parts.as_deref().context("unreachable")?;
+        shares = seal_split_key(&key, parts)?;
+      }
 
       EncryptionKeyKind::Database => {
         self.key = Some(encoded_key.to_string());
@@ -619,7 +832,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       },
     ) = new_verification(&key, cipher)?;
     let mut encryption_key =
-      query::encryption_key::create_encryption_key(
+      query::encryption_key::create_encryption_key_with_shares(
         CreateEncryptionKeyQuery {
           name: self.name,
           kind: self.kind,
@@ -638,6 +851,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           app: self.app,
           kms: self.kms,
         },
+        &shares,
       )
       .await?;
     // Insert the key into the in memory map for immediate usage.
@@ -661,9 +875,15 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         encryption_key.name, e.error
       );
     }
-    // This response always includes the encoded key,
-    // if in memory key then this is only time it is made available to user.
-    encryption_key.key = Some(into_plain(encoded_key));
+    // This response includes the encoded key, if in memory key then
+    // this is only time it is made available to user. Never a Split
+    // key's: no one is to hold it whole (a key provided at create is
+    // the client's own already).
+    encryption_key.key = if encryption_key.kind.is_split() {
+      None
+    } else {
+      Some(into_plain(encoded_key))
+    };
     Ok(encryption_key)
   }
 }
@@ -818,6 +1038,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       name = self.name,
       path = self.path,
       provider = super::span::id(&self.provider),
+      parts = self.parts.as_deref().map(super::span::ids),
       is_default = self.default,
       is_app = self.app,
       is_kms = self.kms,
@@ -829,9 +1050,9 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     // A rename takes `encryption_key:rename`, a move to another
-    // provider `encryption_key:custody` (checked below), the other
-    // settings `encryption_key:update`: the request opens with one
-    // (see key_update) and takes each part it sets.
+    // provider or new parts `encryption_key:custody` (checked below),
+    // the other settings `encryption_key:update`: the request opens
+    // with one (see key_update) and takes each part it sets.
     let access = Access::of(client).await?;
     access.ensure_any(&key_update(&self), &self.id)?;
     if self.path.is_some()
@@ -1021,6 +1242,69 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         }
       }
     }
+    // A Split key split across other parts: every part gets a fresh
+    // share of the same master key, sealed here (the key and every
+    // new part loaded) and swapped in by the update below, on the
+    // locked row. The same parts in any order are no change, and need
+    // nothing.
+    let mut shares = None;
+    if let Some(parts) = &self.parts {
+      if !encryption_key.kind.is_split() {
+        return Err(
+          anyhow!("'parts' can only be updated on Split kind keys")
+            .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      validate_part_list(parts)?;
+      if !same_parts(parts, &encryption_key.parts)? {
+        // The parts decide who can load the key: custody, checked
+        // again on the locked row below, and an admin's for a key the
+        // app secrets load through. Each added part is attached.
+        ensure_split_custody(&access, &encryption_key.id)?;
+        ensure_may_change_login_secret_key(
+          client,
+          &encryption_key.id,
+          "change the parts of",
+        )
+        .await?;
+        if encryption_key.archived.is_some() {
+          return Err(
+            anyhow!(
+              "Encryption key '{}' is archived. Restore it before \
+              changing its parts.",
+              encryption_key.name
+            )
+            .status_code(StatusCode::BAD_REQUEST),
+          );
+        }
+        let current =
+          crate::db::sql::ids_uuid(&encryption_key.parts)?
+            .into_iter()
+            .collect::<HashSet<_>>();
+        for part in parts {
+          if !current.contains(&crate::db::sql::id_uuid(part)?) {
+            access.ensure(Capability::EncryptionKeyAttach, part)?;
+          }
+        }
+        let master = usable_encryption_key(&encryption_key.id.0)
+          .await
+          .map_err(|e| {
+            if is_not_initialized(&e) {
+              e.error
+                .context(format!(
+                  "Split key '{}' awaits initialization: initialize \
+                    its parts first, then change them",
+                  encryption_key.name
+                ))
+                .status_code(StatusCode::CONFLICT)
+            } else {
+              e
+            }
+          })?;
+        let parts = vet_parts(parts, Some(&encryption_key)).await?;
+        shares = Some(seal_split_key(&master.key, &parts)?);
+      }
+    }
     // A cipher re-encrypts everything under the key when it changes
     // the key's cipher, or when it is the key's own sent again while
     // a re-encryption is unfinished (which finishes it). Otherwise it
@@ -1072,6 +1356,8 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     let key = query::encryption_key::update_encryption_key_guarded(
       self,
       || ensure_custody(&access, &id),
+      shares.as_deref(),
+      || ensure_split_custody(&access, &id),
     )
     .await?;
     // A loaded key follows the change at once: new data under it
@@ -1164,7 +1450,7 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
 
     // After verified, insert the key for active use.
     encryption_keys().insert(
-      encryption_key.id.0,
+      encryption_key.id.0.clone(),
       key,
       encryption_key.cipher,
     );
@@ -1173,6 +1459,9 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
       "Encryption key '{}' (kind: {}) has been initialized",
       encryption_key.name, encryption_key.kind
     );
+
+    // The keys loading through this one can load now.
+    load_dependents(encryption_key.id);
 
     // Login providers and trusted issuers whose secret rests under
     // the key were unusable while it awaited initialization.
@@ -1226,12 +1515,49 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
         "uninitialize a key holding the kms flag",
       )?;
     }
+    // The keys loading through this one (Split keys it is a part of,
+    // External keys behind a provider it bootstraps, and so on up)
+    // are unloaded with it: none of them may outlive the key it loads
+    // through, or unloading a part would not seal its Split key. So a
+    // key holding the kms flag among them takes custody of it, as
+    // unloading it directly does. (The app key among them already
+    // took an admin above: this key is on its load chain.)
+    let dependents =
+      query::encryption_key_part::dependent_keys(&self.id).await?;
+    for dependent in
+      dependents.iter().filter(|dependent| dependent.kms)
+    {
+      // Named only to a client listing it.
+      let flagged = if access
+        .allows(Capability::EncryptionKeyList, &dependent.id)
+      {
+        format!("the kms flagged key '{}'", dependent.name)
+      } else {
+        String::from("a kms flagged key")
+      };
+      ensure_kms_custody(
+        &access,
+        &dependent.id,
+        &format!("uninitialize a key {flagged} loads through"),
+      )?;
+    }
     let removed = encryption_keys().remove(&self.id.0);
+    // Every dependent is unloaded; the answer names those the client
+    // lists.
+    let dependents = dependents
+      .into_iter()
+      .filter(|dependent| encryption_keys().remove(&dependent.id.0))
+      .map(|dependent| dependent.id)
+      .filter(|id| access.allows(Capability::EncryptionKeyList, id))
+      .collect::<Vec<_>>();
     // Login providers and trusted issuers whose secret rests under
     // the key are unusable from here on (until it loads again).
     crate::auth::login_provider::invalidate_cache();
     crate::auth::trusted_issuer::invalidate_cache();
-    Ok(UninitializeEncryptionKeyResponse { removed })
+    Ok(UninitializeEncryptionKeyResponse {
+      removed,
+      dependents,
+    })
   }
 }
 
@@ -1276,9 +1602,20 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     // again at the write: anyone else's never moves a client
     // secret, nor a TOTP secret off what became the app key
     // meanwhile ([crate::encryption::rotate_key_contents]).
-    query::encryption_key::get_encryption_key(&self.from.0).await?;
+    let from_key =
+      query::encryption_key::get_encryption_key(&self.from.0).await?;
     ensure_may_change_login_secret_key(client, &self.from, "rotate")
       .await?;
+    // The share of every Split key `from` is a part of moves onto
+    // `to`, which then is its part: the parts decide who can load the
+    // key, so the move takes custody of each, as a change of its
+    // parts does. A fast 403 before anything moves, checked again for
+    // each share at the write.
+    for split_key in
+      query::encryption_key_part::split_keys_using(&self.from).await?
+    {
+      ensure_split_custody(&access, &split_key.id)?;
+    }
     let admin = client.is_admin_user();
     // Nothing may move onto an archived key (its archive needs it
     // unused), and the key map cannot tell: a key archived on
@@ -1326,6 +1663,40 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       )?;
     }
 
+    // The shares of the Split keys `from` is a part of move onto `to`,
+    // which then is their part: `to` must be none of their other
+    // parts (it would hold two shares of one key) and must not load
+    // through one of them (a loop). Checked before any rows move, as
+    // above.
+    if let Some(conflict) =
+      query::encryption_key_part::share_move_conflict(
+        &self.from, &self.to,
+      )
+      .await?
+    {
+      use query::encryption_key_part::ShareMoveConflict;
+      return Err(
+        match conflict {
+          ShareMoveConflict::SharedPart(split_key) => anyhow!(
+            "Key '{}' is already a part of Split key '{split_key}', \
+            which '{}' is a part of too: moving its share onto '{}' \
+            would leave one key holding two of its shares",
+            to_key.name,
+            from_key.name,
+            to_key.name
+          ),
+          ShareMoveConflict::Loop(split_key) => anyhow!(
+            "Key '{}' loads through Split key '{split_key}', which \
+            '{}' is a part of: its share would rest under a key \
+            loading through it",
+            to_key.name,
+            from_key.name
+          ),
+        }
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+
     // Every app secret follows the app key: rotating off it moves
     // the flag onto `to` before any row moves, so app secrets
     // written during the rotation already land there. The default
@@ -1358,11 +1729,14 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     // Envelope-rotate every row holding data under the old key
     // (the domain driver continues past per-row failures and
     // errors with the remainder — re-running moves the rest).
-    let moved = crate::encryption::rotate_key_contents(
+    let moved = crate::encryption::rotate_key_contents_checked(
       &self.from,
       &self.to,
       dependent_providers,
       admin,
+      |split_key| {
+        access.allows(Capability::EncryptionKeyCustody, split_key)
+      },
     )
     .await;
     // Login provider client secrets and trusted issuer reviewer
@@ -1396,6 +1770,7 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       trusted_issuers: moved.trusted_issuers,
       users: moved.users,
       supporter_key: moved.supporter_key,
+      split_keys: moved.split_keys,
     })
   }
 }
@@ -1632,14 +2007,25 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
     access.require(Capability::EncryptionKeyRestore)?;
     let ids =
       access.permitted(Capability::EncryptionKeyRestore, self.ids)?;
+    // A Split key's restore needs its parts active: the batch's other
+    // keys restore first, so a Split key comes back with its parts.
+    let split_keys =
+      query::encryption_key_part::split_keys_among(&ids).await?;
+    let (later, first): (Vec<_>, Vec<_>) = ids
+      .iter()
+      .cloned()
+      .partition(|id| split_keys.contains(&id.0));
     // Only the transaction's connection: a pool query here would
     // hold it while waiting on a second one. The restore checks the
     // provider itself, locked ([RestoreEncryptionKey]'s rule).
-    let restored = restore_all_in_tx(ids.clone(), |tx, id| {
-      Box::pin(query::encryption_key::restore_encryption_key_on(
-        tx, id,
-      ))
-    })
+    let restored = restore_all_in_tx(
+      first.into_iter().chain(later).collect(),
+      |tx, id| {
+        Box::pin(query::encryption_key::restore_encryption_key_on(
+          tx, id,
+        ))
+      },
+    )
     .await?;
     // Initialization only once the batch committed: a key
     // initialized for a restore that then rolls back would sit

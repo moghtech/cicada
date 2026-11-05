@@ -42,11 +42,13 @@ pub enum EnvelopeHolder {
   TrustedIssuers,
   Users,
   SupporterKey,
+  /// The shares of Split keys, each under one of its parts.
+  KeyParts,
 }
 
 impl EnvelopeHolder {
   /// Every holder, in the order a conversion walks them.
-  pub const ALL: [EnvelopeHolder; 8] = [
+  pub const ALL: [EnvelopeHolder; 9] = [
     EnvelopeHolder::Nodes,
     EnvelopeHolder::Secrets,
     EnvelopeHolder::Checkpoints,
@@ -55,6 +57,7 @@ impl EnvelopeHolder {
     EnvelopeHolder::TrustedIssuers,
     EnvelopeHolder::Users,
     EnvelopeHolder::SupporterKey,
+    EnvelopeHolder::KeyParts,
   ];
 
   fn table(self) -> &'static str {
@@ -67,6 +70,7 @@ impl EnvelopeHolder {
       EnvelopeHolder::TrustedIssuers => "trusted_issuers",
       EnvelopeHolder::Users => "users",
       EnvelopeHolder::SupporterKey => "supporter_key",
+      EnvelopeHolder::KeyParts => "encryption_key_parts",
     }
   }
 
@@ -90,16 +94,24 @@ impl EnvelopeHolder {
       | EnvelopeHolder::LoginProviders
       | EnvelopeHolder::TrustedIssuers => "credential",
       EnvelopeHolder::Users => "totp",
+      EnvelopeHolder::KeyParts => "share",
     }
   }
 
-  /// The column naming the row in messages.
-  fn name_column(self) -> &'static str {
+  /// The SQL expression naming the row (as `alias`) in messages.
+  fn name_expr(self, alias: &str) -> String {
     match self {
-      EnvelopeHolder::Users => "username",
-      EnvelopeHolder::SupporterKey => "'supporter key'",
-      EnvelopeHolder::TrustedIssuers => "config->>'name'",
-      _ => "name",
+      EnvelopeHolder::Users => format!("{alias}.username"),
+      EnvelopeHolder::SupporterKey => String::from("'supporter key'"),
+      EnvelopeHolder::TrustedIssuers => {
+        format!("{alias}.config->>'name'")
+      }
+      // A share by its Split key.
+      EnvelopeHolder::KeyParts => format!(
+        "(SELECT s.name FROM encryption_keys s \
+        WHERE s.id = {alias}.split_key)"
+      ),
+      _ => format!("{alias}.name"),
     }
   }
 
@@ -118,12 +130,14 @@ impl EnvelopeHolder {
       }
       EnvelopeHolder::Users => "user TOTP secret",
       EnvelopeHolder::SupporterKey => "supporter key",
+      EnvelopeHolder::KeyParts => "Split key share",
     }
   }
 
   /// The associated data the row's envelope was encrypted with: the
-  /// row's own id (a checkpoint's too, not its target's), and the
-  /// supporter key's purpose for its single row.
+  /// row's own id (a checkpoint's too, not its target's; a share's
+  /// behind its domain prefix), and the supporter key's purpose for
+  /// its single row.
   fn associated_data(self, id: Uuid) -> String {
     let id = id.as_u128();
     match self {
@@ -140,6 +154,11 @@ impl EnvelopeHolder {
       EnvelopeHolder::Users => UserId::from_u128(id).0,
       EnvelopeHolder::SupporterKey => {
         String::from(super::supporter_key::ASSOCIATED_DATA)
+      }
+      EnvelopeHolder::KeyParts => {
+        super::encryption_key_part::share_associated_data(
+          Uuid::from_u128(id),
+        )
       }
     }
   }
@@ -207,7 +226,7 @@ pub async fn list_unconverted(
 ) -> mogh_error::Result<Vec<UnconvertedRow>> {
   let (table, key_column) = (holder.table(), holder.key_column());
   let unconverted = holder.unconverted("t", "$2");
-  let name = holder.name_column();
+  let name = holder.name_expr("t");
   let query = if holder == EnvelopeHolder::SupporterKey {
     if after.is_some() {
       return Ok(Vec::new());
@@ -220,7 +239,7 @@ pub async fn list_unconverted(
     .bind(cipher.as_ref().to_string())
   } else {
     query_dyn(format!(
-      "SELECT t.id, t.{name} AS name FROM {table} t \
+      "SELECT t.id, {name} AS name FROM {table} t \
       WHERE t.{key_column} = $1 AND {unconverted} \
       AND t.id > $3 ORDER BY t.id LIMIT $4"
     ))

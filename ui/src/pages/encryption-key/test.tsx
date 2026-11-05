@@ -58,8 +58,11 @@ vi.mock("@/components/resource-selector", () => ({
     placeholder?: string;
   }) => <button onClick={() => onSelect("k2")}>{placeholder}</button>,
 }));
+// An Initialize is a button naming the key it initializes.
 vi.mock("@/components/initialize-encryption-key", () => ({
-  default: () => null,
+  default: ({ key_id }: { key_id: string }) => (
+    <button>Initialize {key_id}</button>
+  ),
 }));
 vi.mock("@mantine/notifications", () => ({
   notifications: { show: vi.fn() },
@@ -164,12 +167,14 @@ function serve(
   key: Types.EncryptionKeyEntity,
   usage: Types.GetEncryptionKeyUsageResponse,
   other: Types.EncryptionKeyEntity = OTHER_KEY,
+  /** More keys listed (eg. a Split key's parts). */
+  more: Types.EncryptionKeyEntity[] = [],
 ) {
   mocks.read.mockImplementation(async (type, params) => {
     const id = (params as { id?: string }).id;
     switch (type) {
       case "GetEncryptionKey": {
-        const found = [key, other].find((k) => k.id === id);
+        const found = [key, other, ...more].find((k) => k.id === id);
         if (!found) throw new Error(`unexpected key ${id}`);
         return found;
       }
@@ -178,7 +183,7 @@ function serve(
       case "GetProvider":
         return PROVIDER;
       case "ListEncryptionKeys":
-        return [key, other];
+        return [key, other, ...more];
       case "ListProviders":
         return [PROVIDER];
       case "GetMyAccess":
@@ -1184,5 +1189,276 @@ describe("EncryptionKeyPage trusted issuers", () => {
         /trusted issuer reviewer credentials, the supporter key\) are still under their previous keys/,
       ),
     ).toBeInTheDocument();
+  });
+});
+
+describe("EncryptionKeyPage Split keys", () => {
+  /** A Memory key awaiting initialization. */
+  const MEMORY_PART: Types.EncryptionKeyEntity = {
+    ...MEMORY_KEY,
+    id: "k3",
+    name: "key-three",
+    initialized: false,
+  };
+  /** A key nothing involves yet. */
+  const SPARE_KEY: Types.EncryptionKeyEntity = {
+    ...KEY,
+    id: "k4",
+    name: "key-four",
+  };
+  /** Split across OTHER_KEY (loaded) and MEMORY_PART (awaiting). */
+  const SPLIT_KEY: Types.EncryptionKeyEntity = {
+    ...KEY,
+    kind: Types.EncryptionKeyKind.Split,
+    parts: ["k2", "k3"],
+    part_names: ["key-two", "key-three"],
+    self_loading: false,
+  };
+  /** Another Split key, using SPLIT_KEY as a part: it loads through
+   * it. */
+  const OUTER_KEY: Types.EncryptionKeyEntity = {
+    ...KEY,
+    id: "k5",
+    name: "key-five",
+    kind: Types.EncryptionKeyKind.Split,
+    parts: ["k1", "k4"],
+    part_names: ["key-one", "key-four"],
+  };
+
+  /** The Parts table's row of the part `name`. */
+  async function partRow(name: string) {
+    let row: HTMLElement | null = null;
+    await waitFor(() => {
+      row =
+        screen
+          .getAllByRole("link", { name })
+          .map((link) => link.closest("tr"))
+          .find((row) => !!row) ?? null;
+      expect(row).not.toBeNull();
+    });
+    return row as unknown as HTMLElement;
+  }
+
+  /** Opens the parts editor, once the client's access is in. */
+  async function editParts() {
+    const edit = await screen.findByRole("button", { name: "Edit parts" });
+    await waitFor(() => expect(edit).toBeEnabled());
+    fireEvent.click(edit);
+    const dialog = within(await screen.findByRole("dialog", { name: "Parts" }));
+    fireEvent.click(dialog.getByRole("combobox", { name: "Parts" }));
+    return dialog;
+  }
+
+  it("lists the parts in order, offering the Initialize of a part awaiting it", async () => {
+    serve(SPLIT_KEY, emptyUsage(), OTHER_KEY, [MEMORY_PART]);
+    renderKey();
+    const loaded = await partRow("key-two");
+    const awaiting = await partRow("key-three");
+    expect(
+      within(loaded).getByRole("link", { name: "key-two" }),
+    ).toHaveAttribute("href", "/encryption-keys/k2");
+    expect(
+      loaded.compareDocumentPosition(awaiting) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    await waitFor(() =>
+      expect(
+        within(awaiting).getByRole("button", { name: "Initialize k3" }),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Initialize k2" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("offers a part's Initialize only with encryption_key:initialize on it", async () => {
+    member(
+      [
+        "encryption_key:list",
+        "encryption_key:read",
+        "encryption_key:initialize",
+      ],
+      ["k1", "k2"],
+    );
+    serve(SPLIT_KEY, emptyUsage(), OTHER_KEY, [MEMORY_PART]);
+    renderKey();
+    await partRow("key-three");
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Initialize k3" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("names a part the client does not list, without reading it", async () => {
+    serve(SPLIT_KEY, emptyUsage());
+    renderKey();
+    expect(await partRow("key-three")).toBeInTheDocument();
+    expect(mocks.read).not.toHaveBeenCalledWith("GetEncryptionKey", {
+      id: "k3",
+    });
+  });
+
+  it("re-splits the key onto other parts", async () => {
+    mocks.write.mockResolvedValue(SPLIT_KEY);
+    serve(SPLIT_KEY, emptyUsage(), OTHER_KEY, [MEMORY_PART, SPARE_KEY]);
+    renderKey();
+    const dialog = await editParts();
+    fireEvent.click(await dialog.findByRole("option", { name: "key-three" }));
+    fireEvent.click(dialog.getByRole("option", { name: "key-four" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Done" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+    const confirm = await screen.findByRole("dialog");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateEncryptionKey", {
+        id: "k1",
+        parts: ["k2", "k4"],
+      }),
+    );
+  });
+
+  it("takes the same parts in another order as no change", async () => {
+    serve(SPLIT_KEY, emptyUsage(), OTHER_KEY, [MEMORY_PART]);
+    renderKey();
+    const dialog = await editParts();
+    // key-two off and back on: last now.
+    fireEvent.click(await dialog.findByRole("option", { name: "key-two" }));
+    expect(
+      (await screen.findAllByRole("button", { name: "Save" })).length,
+    ).toBeGreaterThan(0);
+    fireEvent.click(dialog.getByRole("option", { name: "key-two" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Save" })).toBeNull(),
+    );
+  });
+
+  it("refuses fewer than two parts before sending", async () => {
+    serve(SPLIT_KEY, emptyUsage(), OTHER_KEY, [MEMORY_PART]);
+    renderKey();
+    const dialog = await editParts();
+    fireEvent.click(await dialog.findByRole("option", { name: "key-three" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Done" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+    const confirm = await screen.findByRole("dialog");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ color: "red" }),
+      ),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("never offers the key itself, nor a key loading through it", async () => {
+    serve(SPLIT_KEY, emptyUsage(), OTHER_KEY, [
+      MEMORY_PART,
+      SPARE_KEY,
+      OUTER_KEY,
+    ]);
+    renderKey();
+    const dialog = await editParts();
+    await dialog.findByRole("option", { name: "key-four" });
+    expect(
+      dialog.getAllByRole("option").map((option) => option.textContent),
+    ).toEqual(["key-two", "key-three", "key-four"]);
+  });
+
+  /** Re-splitting decides who can load the key: custody of it. */
+  it("leaves the parts to encryption_key:custody", async () => {
+    keyManagerWithoutCustody();
+    serve(SPLIT_KEY, emptyUsage(), OTHER_KEY, [MEMORY_PART]);
+    renderKey();
+    await deleteButton();
+    expect(
+      await screen.findByRole("button", { name: "Edit parts" }),
+    ).toBeDisabled();
+  });
+
+  it("names the keys unloaded with it on uninitialize", async () => {
+    mocks.write.mockResolvedValue({ removed: true, dependents: ["k5", "k6"] });
+    serve(MEMORY_KEY, emptyUsage());
+    renderKey();
+    const uninitialize = await screen.findByRole("button", {
+      name: "Uninitialize",
+    });
+    await waitFor(() => expect(uninitialize).toBeEnabled());
+    fireEvent.click(uninitialize);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ message: expect.stringMatching(/\b2\b/) }),
+      ),
+    );
+  });
+});
+
+describe("EncryptionKeyPage as a Split key's part", () => {
+  /** Usage holding only a Split key's share. */
+  const partUsage = () =>
+    ({
+      ...emptyUsage(),
+      split_keys: [
+        {
+          ...KEY,
+          id: "k5",
+          name: "key-five",
+          kind: Types.EncryptionKeyKind.Split,
+        },
+      ],
+      in_use: true,
+    }) as Types.GetEncryptionKeyUsageResponse;
+
+  it("lists the Split keys using it, and keeps archiving it blocked", async () => {
+    serve(KEY, partUsage());
+    renderKey();
+    const button = await deleteButton();
+    expect(await usageListed()).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "key-five" })).toHaveAttribute(
+      "href",
+      "/encryption-keys/k5",
+    );
+    expect(button).toBeDisabled();
+  });
+
+  it("moves its shares in a bulk move", async () => {
+    serve(KEY, partUsage());
+    mocks.write.mockResolvedValue({
+      filesystems: 0,
+      environments: 0,
+      nodes: 0,
+      secrets: 0,
+      checkpoints: 0,
+      providers: 0,
+      login_providers: 0,
+      users: 0,
+      supporter_key: 0,
+      split_keys: 1,
+    });
+    renderKey();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select target key" }),
+    );
+    const move = screen.getAllByRole("button", { name: "Move" })[0];
+    await waitFor(() => expect(move).toBeEnabled());
+    fireEvent.click(move);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("RotateEncryptionKey", {
+        from: "k1",
+        to: "k2",
+      }),
+    );
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: expect.stringMatching(/1 split key shares/),
+        }),
+      ),
+    );
   });
 });

@@ -339,6 +339,15 @@ export enum EncryptionKeyKind {
 	 */
 	External = "External",
 	/**
+	 * The master key is split into shares, one per part: another
+	 * encryption key of any kind (`parts`, two to eight). Each share
+	 * rests on the database, envelope encrypted under its part, and
+	 * the key loads by combining them, so only every part together
+	 * (with the database) can decrypt. It loads by itself when every
+	 * part does; no key material is handed out at creation.
+	 */
+	Split = "Split",
+	/**
 	 * UNSAFE DEVELOPMENT OPTION, DO NOT USE IN PRODUCTION.
 	 * Store the base64 encoded key on the database row itself,
 	 * colocated with the data it encrypts.
@@ -373,6 +382,7 @@ export interface EncryptionKeyEntity {
 	 * - Disk
 	 * - Database
 	 * - External
+	 * - Split
 	 */
 	kind: EncryptionKeyKind;
 	/**
@@ -394,6 +404,18 @@ export interface EncryptionKeyEntity {
 	 */
 	provider_name?: string;
 	/**
+	 * For Split keys:
+	 * The parts, in order: the encryption keys each holding one
+	 * share of the key's master key. The key loads only when every
+	 * part does. Empty for every other kind.
+	 */
+	parts?: EncryptionKeyId[];
+	/**
+	 * The names of `parts`, in the same order. Derived, read-only,
+	 * following renames.
+	 */
+	part_names?: string[];
+	/**
 	 * For External keys on an OvhKms provider:
 	 * The remote service key id (UUID) used to wrap the master key.
 	 * For External keys on a Cicada provider:
@@ -402,9 +424,10 @@ export interface EncryptionKeyEntity {
 	 */
 	key_id?: string;
 	/**
-	 * For Memory and External keys:
+	 * For Memory, External and Split keys:
 	 * Whether the key is currently loaded in Core memory.
-	 * External keys load themselves on first use.
+	 * External and Split keys load themselves on first use, a Split
+	 * key once every part loads.
 	 */
 	initialized?: boolean;
 	/**
@@ -460,10 +483,11 @@ export interface EncryptionKeyEntity {
 	unconverted_items?: U64;
 	/**
 	 * Whether the key loads by itself after a Core restart: false
-	 * for a Memory key, and for an External key whose provider
-	 * chain ends at a Memory key (or runs through an archived
-	 * one), which all wait for an InitializeEncryptionKey. The
-	 * app key fallback only picks keys which do.
+	 * for a Memory key, for an External key whose provider chain
+	 * ends at a Memory key (or runs through an archived one), and
+	 * for a Split key with such a part, which all wait for an
+	 * InitializeEncryptionKey. The app key fallback only picks keys
+	 * which do.
 	 */
 	self_loading?: boolean;
 	/**
@@ -635,13 +659,13 @@ export enum Capability {
 	EncryptionKeyRotate = "encryption_key:rotate",
 	/**
 	 * Reference the key from an environment, a filesystem, a
-	 * checkpoint, a provider credential, or a rotation.
+	 * checkpoint, a provider credential, a split key, or a rotation.
 	 */
 	EncryptionKeyAttach = "encryption_key:attach",
 	/**
 	 * Take custody of the key, which covers moving it to another
 	 * provider, changing the connection of the provider it lives on,
-	 * and its kms flag.
+	 * changing its parts, and its kms flag.
 	 */
 	EncryptionKeyCustody = "encryption_key:custody",
 	/**
@@ -2139,6 +2163,7 @@ export interface EncryptionKeyRecord {
 	 * - Disk
 	 * - Database
 	 * - External
+	 * - Split
 	 */
 	kind: EncryptionKeyKind;
 	/**
@@ -2150,6 +2175,8 @@ export interface EncryptionKeyRecord {
 	/**
 	 * For Database keys (unsafe),
 	 * store the base64url encoded key.
+	 * Never set for Split keys, whose shares rest under their parts
+	 * (and whose create response hands out no key material).
 	 * For External keys, the key's location on the provider's KMS
 	 * (never key material, except the OvhKms / Cicada wrapped
 	 * blobs, which are only usable through their KMS): the
@@ -2170,6 +2197,16 @@ export interface EncryptionKeyRecord {
 	 * following renames.
 	 */
 	provider_name?: string;
+	/**
+	 * For Split keys:
+	 * The parts, in order (see the entity's `parts`).
+	 */
+	parts?: EncryptionKeyId[];
+	/**
+	 * The names of `parts`, in the same order. Derived, read-only,
+	 * following renames.
+	 */
+	part_names?: string[];
 	/**
 	 * For External keys on an OvhKms provider:
 	 * The remote service key id (UUID) used to wrap the master key.
@@ -4259,8 +4296,9 @@ export interface CreateDevice {
  * Create an encryption key. External keys are created on a key
  * provider, which holds the KMS connection and credential and
  * whose kind (OvhKms / Barbican / Vault / Cicada) decides where
- * the key lives. Needs `encryption_key:create`, and
- * `provider:attach` on an External key's provider. An absolute
+ * the key lives. Split keys are split across `parts`. Needs
+ * `encryption_key:create`, `provider:attach` on an External key's
+ * provider, and `encryption_key:attach` on each part. An absolute
  * Disk `path`, adopting a key that already exists, and the `app`
  * flag take an admin, the `kms` flag `encryption_key:custody` on
  * every key (see `path`, `app`, `kms`).
@@ -4272,12 +4310,15 @@ export interface CreateEncryptionKey {
 	/**
 	 * The kind of encryption key. For External keys the
 	 * `provider`'s kind decides which KMS holds the key, and what
-	 * `key`, `path` and `key_id` mean.
+	 * `key`, `path` and `key_id` mean. Split keys take `parts`.
 	 */
 	kind: EncryptionKeyKind;
 	/**
 	 * Optional pre-existing base64url encoded key.
 	 * If not provided, one will be generated.
+	 * For Split kind, whoever provides the key holds the whole key:
+	 * leave it out so that no one does (the response never returns a
+	 * Split key's material).
 	 * For Disk kind, written to `path` when no file exists there
 	 * yet; an existing file must hold this same key (400
 	 * otherwise). For External keys on a Vault provider likewise:
@@ -4339,6 +4380,16 @@ export interface CreateEncryptionKey {
 	 * on the remote could silently retarget it.
 	 */
 	key_id?: string;
+	/**
+	 * Split kind only (required): the parts, two to eight distinct
+	 * active encryption keys of any kind, each loaded (409 while one
+	 * awaits initialization, 503 while one fails to load). The master
+	 * key is split into one share per part, each stored envelope
+	 * encrypted under its part, so the key loads only when every part
+	 * does. A part loading through the new key is refused (400).
+	 * Needs `encryption_key:attach` on each part (403 otherwise).
+	 */
+	parts?: EncryptionKeyId[];
 	/**
 	 * Create the key with the `kms` flag: this Core then wraps and
 	 * unwraps other Cicada Cores' master keys under it through the
@@ -5246,8 +5297,9 @@ export interface DeleteDevice {
  * needs `encryption_key:purge` on it (403 otherwise).
  * 
  * An active key can only be archived while no active item
- * references it (400 otherwise); move them off of it
- * ([RotateEncryptionKey]) first. Archived items keep referencing
+ * references it (400 otherwise), an active Split key using it as a
+ * part included; move them off of it ([RotateEncryptionKey])
+ * first. Archived items keep referencing
  * it: they cannot be restored until the key is (409), and they
  * block its permanent deletion (400) until purged. Archived keys
  * are hidden from listings and not loaded until restored.
@@ -6156,10 +6208,10 @@ export interface GetEncryptionKey {
  * caller's own listings show it: the filesystems and environments
  * it lists, the nodes and secrets (and their checkpoints) of the
  * ones whose files and secrets it lists, the providers it lists
- * (redacted without `provider:read`), and the users its `user:read`
- * reaches. The login providers come without their configuration to
- * anyone but an admin. `in_use` and `stored_bytes` count
- * everything.
+ * (redacted without `provider:read`), the Split keys it lists, and
+ * the users its `user:read` reaches. The login providers come
+ * without their configuration to anyone but an admin. `in_use` and
+ * `stored_bytes` count everything.
  * Response: [GetEncryptionKeyUsageResponse].
  */
 export interface GetEncryptionKeyUsage {
@@ -6205,6 +6257,11 @@ export interface GetEncryptionKeyUsageResponse {
 	 * encrypted with this key.
 	 */
 	supporter_key: boolean;
+	/**
+	 * Split keys using this key as a part: their share of the master
+	 * key is encrypted with this key.
+	 */
+	split_keys?: EncryptionKeyEntity[];
 	/**
 	 * Whether any active item references the key. The lists above
 	 * include archived items, which do not count: an active key can
@@ -6614,7 +6671,13 @@ export interface GetVersionResponse {
  * For Memory keys, required after every Core startup.
  * For remote KMS keys, a manual override: submit the backed up
  * key from the create response when the KMS is unreachable or
- * gone. Needs `encryption_key:initialize` on the key.
+ * gone. For Split keys, a manual override too: the combined key,
+ * which only exists outside Cicada when it was provided at
+ * create; a Split key otherwise loads once each of its parts
+ * does. Once initialized, the keys that load through this one
+ * (Split keys it is a part of, External keys behind a provider it
+ * bootstraps) are loaded too, best effort.
+ * Needs `encryption_key:initialize` on the key.
  * Response: [InitializeEncryptionKeyResponse].
  */
 export interface InitializeEncryptionKey {
@@ -7037,7 +7100,7 @@ export enum EncryptionKeySortBy {
 	CreatedAt = "CreatedAt",
 	/** Sort by name (case insensitive), A to Z. */
 	Name = "Name",
-	/** Sort by kind (Memory / Disk / Database / External). */
+	/** Sort by kind (Memory / Disk / Database / External / Split). */
 	Kind = "Kind",
 	/** Sort by last update time, most recent first. */
 	UpdatedAt = "UpdatedAt",
@@ -8138,7 +8201,8 @@ export interface ResetRole {
  * If an active key took the name in the meantime, the restored key
  * is renamed with a ` (restored)` suffix.
  * 
- * A remote key's provider must be active (restore it first).
+ * A remote key's provider must be active (restore it first), and
+ * so must a Split key's parts (409 naming the archived ones).
  * Self-loading kinds (everything except Memory) are initialized
  * as part of the restore. If that fails (eg. unreachable KMS),
  * the restore still succeeds (check `initialized` on the
@@ -8296,8 +8360,10 @@ export interface RotateCheckpointEnvelopeKey {
 /**
  * Move everything encrypted with the `from` key onto the `to` key:
  * nodes, secrets, checkpoints, the credentials of providers bootstrapped
- * by `from`, login provider client secrets, users' TOTP secrets
- * and the supporter key have their envelope keys re-encrypted
+ * by `from`, the shares of the Split keys `from` is a part of
+ * (`to` takes its place as the part), login provider client
+ * secrets, users' TOTP secrets and the supporter key have their
+ * envelope keys re-encrypted
  * under the new master (the data itself is not re-encrypted, so
  * this is cheap, and it keeps the cipher it was written with),
  * and
@@ -8311,7 +8377,15 @@ export interface RotateCheckpointEnvelopeKey {
  * through any of those providers (an External `to` on one of
  * them, or on a provider chained behind one, would load through
  * itself), otherwise the rotation is refused (400) before
- * anything moves. Archived items are included, so nothing is left
+ * anything moves. Moving shares likewise requires `to` not to be
+ * another part of one of those Split keys (one key would hold two
+ * of its shares), nor to load through one of them (a loop),
+ * otherwise the rotation is refused (400) before anything moves.
+ * It changes their parts, so it needs `encryption_key:custody` on
+ * each of those Split keys too (403 before anything moves; a share
+ * of a Split key `from` became a part of since stays, and fails the
+ * rotation with 403 once everything else moved).
+ * Archived items are included, so nothing is left
  * pinning the old key. The default flag stays on `from`; the app
  * flag moves to `to` with the app secrets (every app secret
  * follows the app key).
@@ -8367,6 +8441,11 @@ export interface RotateEncryptionKeyResponse {
 	 * key (0 or 1).
 	 */
 	supporter_key: number;
+	/**
+	 * Number of Split key shares moved to the target key (one per
+	 * Split key the source key was a part of).
+	 */
+	split_keys?: number;
 }
 
 /**
@@ -8778,16 +8857,21 @@ export interface TestSecretMappingResponse {
 
 /**
  * Uninitialize an encryption key: drop its material from Core's
- * memory. A Memory key then awaits initialization again; any
- * other kind loads again on next use (from its file, row or KMS).
+ * memory, along with every loaded key that loads through it (its
+ * `dependents`: Split keys it is a part of, External keys behind a
+ * provider it bootstraps, and so on down the chain). A Memory key
+ * then awaits initialization again; any other kind loads again on
+ * next use (from its file, row, KMS or parts), and so do the
+ * dependents, which can only load once it does.
  * Needs `encryption_key:uninitialize` on the key. The app key
  * takes an admin, as unloading it takes every app secret with it
  * (TOTP logins, stored login providers) until it is initialized
  * again. So does a key a login provider's client secret still
  * rests under, and any key on the load chain of either (a
- * bootstrap key of a provider they load through): their providers
- * show as disabled until it loads again. A key holding the `kms`
- * flag takes `encryption_key:custody` on it: the Cores wrapped
+ * bootstrap key of a provider they load through, a part): their
+ * providers show as disabled until it loads again. A key holding
+ * the `kms` flag, or one such a key loads through, takes
+ * `encryption_key:custody` on the flagged key: the Cores wrapped
  * under it cannot load their keys until it loads again.
  * Response: [UninitializeEncryptionKeyResponse].
  */
@@ -8806,6 +8890,13 @@ export interface UninitializeEncryptionKeyResponse {
 	 * - There is no encryption key at id.
 	 */
 	removed: boolean;
+	/**
+	 * The other keys unloaded with it: the loaded keys that load
+	 * through it (Split keys it is a part of, External keys behind a
+	 * provider it bootstraps, and so on down the chain), those the
+	 * client lists.
+	 */
+	dependents?: EncryptionKeyId[];
 }
 
 /**
@@ -8964,14 +9055,14 @@ export interface UpdateDevice {
  * Update an encryption key. An archived key cannot be made the
  * default or the app key (400), and a `default` / `app` flag
  * change racing the key's archive fails with 409: the archive
- * won, and an archived key holds neither flag. Each part needs its
+ * won, and an archived key holds neither flag. Each field needs its
  * capability on the key: the settings (`path`, `default`, `app`,
  * `kms`, `cipher`) `encryption_key:update`, a move to another
- * provider `encryption_key:custody`, a new name
- * `encryption_key:rename`. The request needs one of its parts'
- * capabilities (403 otherwise); a name or provider sent unchanged
- * needs nothing more. Some fields need more (see `name`, `path`,
- * `provider`, `app`, `kms`).
+ * provider and new parts `encryption_key:custody`, a new name
+ * `encryption_key:rename`. The request needs one of its fields'
+ * capabilities (403 otherwise); a name, provider or set of parts
+ * sent unchanged needs nothing more. Some fields need more (see
+ * `name`, `path`, `provider`, `parts`, `app`, `kms`).
  * Response: [UpdateEncryptionKeyResponse].
  */
 export interface UpdateEncryptionKey {
@@ -9018,6 +9109,23 @@ export interface UpdateEncryptionKey {
 	 * opens with custody).
 	 */
 	provider?: ProviderId;
+	/**
+	 * Split kind only. Split the key across these parts instead: two
+	 * to eight distinct active encryption keys of any kind, as at
+	 * create. Every part gets a fresh share of the same master key,
+	 * so nothing encrypted under the key changes. The key must be
+	 * loaded (409 while it awaits initialization, 503 while it fails
+	 * to load), and so must each new part; an archived key is
+	 * refused (400), and so is a part loading through the key (400).
+	 * 
+	 * Needs `encryption_key:custody` on the key, and
+	 * `encryption_key:attach` on each added part (403 otherwise):
+	 * the parts decide who can load the key. An admin's for a key
+	 * the app secrets load through. The same parts in any order are
+	 * no change, and need neither along with another field (sent
+	 * alone, the request opens with custody).
+	 */
+	parts?: EncryptionKeyId[];
 	/**
 	 * `true` makes this key the explicit default for newly
 	 * encrypted data when no key is picked, taking the flag off any

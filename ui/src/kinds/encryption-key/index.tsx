@@ -6,10 +6,23 @@ import { Cicada } from "./cicada";
 import { OvhKms } from "./ovh";
 import { Vault } from "./vault";
 
-/** All create form values are strings, except the selected kind. */
-export type CreateEncryptionKeyValues = Record<string, string> & {
+/** The create form's values: strings, except the selected kind and
+ * cipher and a Split key's parts. The provider kind modules' fields
+ * ([kindInitialValues]) are among them. */
+export type CreateEncryptionKeyValues = {
   name: string;
   kind: Types.EncryptionKeyKind;
+  cipher: Types.EncryptionKeyCipher;
+  /** A pre-existing key, never kept in the draft. */
+  key: string;
+  /** A Disk key's file, or a Vault key's KV location. */
+  path: string;
+  /** An External key's provider. */
+  provider: string;
+  /** The remote key of a key on an OvhKms or Cicada provider. */
+  key_id?: string;
+  /** A Split key's parts, in order. */
+  parts: string[];
 };
 
 /** What a module's validators know of the selected provider beyond
@@ -127,15 +140,54 @@ const BUILT_IN_DESCRIPTIONS: Record<Types.EncryptionKeyKind, string> = {
   // known.
   [Types.EncryptionKeyKind.External]:
     "Held in an external KMS, reached through a provider.",
+  [Types.EncryptionKeyKind.Split]:
+    "Split across other keys: loads when every part does.",
 };
 
 /** Whether the kind supports Initialize / Uninitialize: Memory
- * keys, plus External keys (for which Initialize is a manual
- * override using the backed up key). */
+ * keys, plus External and Split keys (for which Initialize is a
+ * manual override: the backed up key, a Split key's combined key). */
 export function kindInitializable(kind: Types.EncryptionKeyKind): boolean {
   return (
     kind === Types.EncryptionKeyKind.Memory ||
-    kind === Types.EncryptionKeyKind.External
+    kind === Types.EncryptionKeyKind.External ||
+    kind === Types.EncryptionKeyKind.Split
+  );
+}
+
+/** How many parts a Split key takes, as Core bounds them. */
+export const MIN_PARTS = 2;
+export const MAX_PARTS = 8;
+
+/** Why a Split key's `parts` cannot be sent, as Core would refuse
+ * them; `null` when they can. */
+export function partsError(parts: string[]): string | null {
+  return parts.length < MIN_PARTS || parts.length > MAX_PARTS
+    ? `Pick ${MIN_PARTS} to ${MAX_PARTS} parts.`
+    : null;
+}
+
+/** Said of Split key parts sharing a custodian ([partsShareCustodian]). */
+export const SHARED_CUSTODIAN =
+  "Some parts share a custodian, so they add less protection.";
+
+/** Whether some of a Split key's parts share a custodian, so whoever
+ * holds one holds the other too: two parts on one provider, two Disk
+ * parts (one host's files), or a Database part (the database holds
+ * it beside the shares). */
+export function partsShareCustodian(
+  parts: Pick<Types.EncryptionKeyEntity, "kind" | "provider">[],
+): boolean {
+  const providers = parts.flatMap((part) =>
+    part.provider ? [part.provider] : [],
+  );
+  const disk = parts.filter(
+    (part) => part.kind === Types.EncryptionKeyKind.Disk,
+  ).length;
+  return (
+    new Set(providers).size < providers.length ||
+    disk > 1 ||
+    parts.some((part) => part.kind === Types.EncryptionKeyKind.Database)
   );
 }
 

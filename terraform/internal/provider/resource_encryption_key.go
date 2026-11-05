@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -16,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -43,6 +46,7 @@ type encryptionKeyModel struct {
 	GeneratedKey        types.String `tfsdk:"generated_key"`
 	ProviderId          types.String `tfsdk:"provider_id"`
 	KeyId               types.String `tfsdk:"key_id"`
+	Parts               types.Set    `tfsdk:"parts"`
 	Default             types.Bool   `tfsdk:"default"`
 	App                 types.Bool   `tfsdk:"app"`
 	Kms                 types.Bool   `tfsdk:"kms"`
@@ -68,6 +72,7 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	}
 	m.ProviderId = types.StringPointerValue(k.Provider)
 	m.KeyId = types.StringPointerValue(k.KeyId)
+	m.Parts = partsValue(k.Parts)
 	m.Default = types.BoolValue(k.Default)
 	m.App = types.BoolValue(k.App)
 	m.Kms = types.BoolValue(k.Kms)
@@ -78,14 +83,36 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	m.UpdatedAt = types.StringValue(k.UpdatedAt)
 }
 
-// initializedValue maps the API's `initialized`: reported for
-// Memory and External kinds, and always true for the local
-// self-loading kinds (which do not track initialization).
+// partsValue maps the API's `parts`: the part ids of a `Split` key as
+// a set, and null for every other kind, which has none (the API
+// answers an empty list) and whose configuration leaves `parts` out.
+func partsValue(parts []string) types.Set {
+	if len(parts) == 0 {
+		return types.SetNull(types.StringType)
+	}
+	elements := make([]attr.Value, len(parts))
+	for i, id := range parts {
+		elements[i] = types.StringValue(id)
+	}
+	return types.SetValueMust(types.StringType, elements)
+}
+
+// initializedValue maps the API's `initialized`: reported for the
+// kinds tracking initialization, and always true for the local
+// self-loading kinds (which do not track it).
 func initializedValue(k *client.EncryptionKey) types.Bool {
 	if k.Initialized != nil {
 		return types.BoolValue(*k.Initialized)
 	}
-	return types.BoolValue(k.Kind != "Memory" && !isExternalKeyKind(k.Kind))
+	return types.BoolValue(!tracksInitialization(k.Kind))
+}
+
+// tracksInitialization reports a kind whose `initialized` tracks the
+// key's presence in Core memory (Core's tracks_initialization):
+// `Memory` keys wait for their material, `External` keys load from
+// their KMS and `Split` keys from their parts.
+func tracksInitialization(kind string) bool {
+	return kind == "Memory" || isExternalKeyKind(kind) || isSplitKeyKind(kind)
 }
 
 // isExternalKeyKind reports a key living in the KMS of a
@@ -96,56 +123,109 @@ func isExternalKeyKind(kind string) bool {
 	return kind == "External"
 }
 
-// inferExternalKind lets `kind` be omitted when `provider_id` is
-// set: a key on a provider can only be `External`. It only infers at
-// creation; an existing key keeps the kind in state, its kind being
-// fixed (planned here: on any change the framework plans the omitted
-// computed `kind` as unknown, which RequiresReplace would take for a
-// new kind), so `provider_id` appearing on a non-External key is
-// refused here at plan time — without the explicit `kind = "External"`
-// (a replacement) the update could not apply it. A `Default` cannot
-// do this: it does not see the rest of the config.
-type inferExternalKind struct{}
-
-func (inferExternalKind) Description(context.Context) string {
-	return "Defaults kind to External when provider_id is set."
+// isSplitKeyKind reports a key whose master key is split across
+// `parts`, one share stored under each.
+func isSplitKeyKind(kind string) bool {
+	return kind == "Split"
 }
 
-func (inferExternalKind) MarkdownDescription(context.Context) string {
-	return "Defaults `kind` to `External` when `provider_id` is set."
+// inferKind lets `kind` be omitted when `provider_id` or `parts` is
+// set: a key on a provider can only be `External`, a key split across
+// parts only `Split` (inferredKind). It only infers at creation; an
+// existing key keeps the kind in state, its kind being fixed (planned
+// here: on any change the framework plans the omitted computed `kind`
+// as unknown, which RequiresReplace would take for a new kind), so
+// `provider_id` or `parts` appearing on a key of another kind is
+// refused here at plan time — without the explicit `kind` (a
+// replacement) the update could not apply it. A `Default` cannot do
+// this: it does not see the rest of the config.
+type inferKind struct{}
+
+func (inferKind) Description(context.Context) string {
+	return "Defaults kind to External when provider_id is set, and to Split when parts is set."
 }
 
-func (inferExternalKind) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
+func (inferKind) MarkdownDescription(context.Context) string {
+	return "Defaults `kind` to `External` when `provider_id` is set, and to `Split` when `parts` is set."
+}
+
+func (inferKind) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
 	if !req.ConfigValue.IsNull() {
 		// Configured, possibly as a not-yet-known value: nothing to
 		// infer.
 		return
 	}
 	var providerId types.String
+	var parts types.Set
 	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("provider_id"), &providerId)...)
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("parts"), &parts)...)
 	if res.Diagnostics.HasError() {
 		return
 	}
-	// Unknown counts as set: `provider_id` is usually a reference to
-	// a `cicada_provider` not created yet, and the inferred kind
-	// only depends on its presence.
-	providerIdSet := !providerId.IsNull()
+	// Unknown counts as set, as for inferredKind.
 	if !req.StateValue.IsNull() {
-		if providerIdSet && !isExternalKeyKind(req.StateValue.ValueString()) {
+		kind := req.StateValue.ValueString()
+		if !providerId.IsNull() && !isExternalKeyKind(kind) {
 			res.Diagnostics.AddAttributeError(path.Root("provider_id"), "Provider is only valid for External encryption keys",
 				fmt.Sprintf("The key is a `%s` key, and a key's kind is fixed: set `kind = \"External\"` explicitly to replace it with an `External` key on this provider.",
-					req.StateValue.ValueString()))
+					kind))
+			return
+		}
+		if !parts.IsNull() && !isSplitKeyKind(kind) {
+			res.Diagnostics.AddAttributeError(path.Root("parts"), splitPartsOnlySummary,
+				fmt.Sprintf("The key is a `%s` key, and a key's kind is fixed: set `kind = \"Split\"` explicitly to replace it with a `Split` key over these parts.",
+					kind))
 			return
 		}
 		res.PlanValue = req.StateValue
 		return
 	}
-	if !providerIdSet {
-		res.Diagnostics.AddAttributeError(path.Root("kind"), "Kind is required without a provider",
-			"`kind` can only be omitted when `provider_id` is set, making the key `External`.")
+	if kind := inferredKind(providerId, parts); !kind.IsNull() {
+		res.PlanValue = kind
 		return
 	}
-	res.PlanValue = types.StringValue("External")
+	if !providerId.IsNull() {
+		res.Diagnostics.AddAttributeError(path.Root("kind"), "Kind is required with both a provider and parts",
+			"A key on a provider is `External` and a key split across parts is `Split`, and no key is both: set "+
+				"`kind`, and drop the attribute that kind does not take.")
+		return
+	}
+	res.Diagnostics.AddAttributeError(path.Root("kind"), "Kind is required without a provider or parts",
+		"`kind` can only be omitted when `provider_id` is set, making the key `External`, or `parts`, making it `Split`.")
+}
+
+// inferredKind is the kind inferKind gives a key created with `kind`
+// left out: `External` on a provider, `Split` across parts, and null
+// with neither or both. Unknown counts as set: `provider_id` is
+// usually a reference to a `cicada_provider` not created yet, `parts`
+// to keys not created yet, and the inferred kind only depends on
+// their presence.
+func inferredKind(providerId types.String, parts types.Set) types.String {
+	switch onProvider, split := !providerId.IsNull(), !parts.IsNull(); {
+	case onProvider && !split:
+		return types.StringValue("External")
+	case split && !onProvider:
+		return types.StringValue("Split")
+	}
+	return types.StringNull()
+}
+
+// configuredKind is the kind a key's configuration gives it: `kind`,
+// or the inferred one when `kind` is left out (inferredKind). Another
+// attribute's plan modifier reads it from the configuration: the
+// planned kind of a key being created stays unknown until inferKind's
+// plan is in.
+func configuredKind(ctx context.Context, config tfsdk.Config) (types.String, diag.Diagnostics) {
+	var kind, providerId types.String
+	var parts types.Set
+	var diags diag.Diagnostics
+	diags.Append(config.GetAttribute(ctx, path.Root("kind"), &kind)...)
+	diags.Append(config.GetAttribute(ctx, path.Root("provider_id"), &providerId)...)
+	diags.Append(config.GetAttribute(ctx, path.Root("parts"), &parts)...)
+	if diags.HasError() || !kind.IsNull() {
+		return kind, diags
+	}
+	return inferredKind(providerId, parts), diags
 }
 
 func (r *encryptionKeyResource) Metadata(_ context.Context, req resource.MetadataRequest, res *resource.MetadataResponse) {
@@ -181,10 +261,16 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"remote encryption key `key_id` (id or name; it must hold the `kms` flag on the remote), " +
 			"keeping only the wrapped blob on the database row, and unwrapped through UnwrapKey on first " +
 			"use after each Cicada Core startup (no initialization step, and database access alone cannot " +
-			"decrypt). A pre-existing `key` is allowed (it is wrapped as is).\n\n" +
-			"Only `name`, `path` (on `Disk` keys), `provider_id` (to a provider of the same kind), `cipher`, " +
-			"`default`, `app` and `kms` can be changed in place; changing `kind`, `key` or `key_id` (or `path` on an " +
-			"`External` key, whose remote location is fixed at creation) replaces the key.\n\n" +
+			"decrypt). A pre-existing `key` is allowed (it is wrapped as is).\n" +
+			"- `Split` keys build their master key from shares, one per part (`parts`: two to eight other " +
+			"encryption keys of any kind; setting it is what makes a key `Split`, so `kind` may be omitted). Each " +
+			"share rests on the database encrypted under its part, so the key loads only when every part does, and " +
+			"the database with only some of the parts cannot decrypt. Core hands no `Split` key's material out " +
+			"(`keep_generated_key` is refused), and losing any part loses everything under the key: back every " +
+			"part up.\n\n" +
+			"Only `name`, `path` (on `Disk` keys), `provider_id` (to a provider of the same kind), `parts` (on " +
+			"`Split` keys), `cipher`, `default`, `app` and `kms` can be changed in place; changing `kind`, `key` or " +
+			"`key_id` (or `path` on an `External` key, whose remote location is fixed at creation) replaces the key.\n\n" +
 			"~> Always set `lifecycle { create_before_destroy = true }` on this resource. Cicada refuses to " +
 			"delete a key that active records still reference, so a rotation must create the new key and re-point every " +
 			"filesystem / node / secret before the old key is destroyed; `create_before_destroy` gives " +
@@ -217,15 +303,16 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators: []validator.String{noSurroundingSpace, noControlCharacters{}},
 			},
 			"kind": schema.StringAttribute{
-				MarkdownDescription: "`Memory`, `Disk`, `Database` or `External` (a key living in the KMS of a " +
-					"`cicada_provider`). May be omitted when `provider_id` is set, which makes the key " +
-					"`External`; required for the other kinds, which nothing else tells apart.",
+				MarkdownDescription: "`Memory`, `Disk`, `Database`, `External` (a key living in the KMS of a " +
+					"`cicada_provider`) or `Split` (a key split across `parts`). May be omitted when `provider_id` " +
+					"is set, which makes the key `External`, or `parts`, which makes it `Split`; required for the " +
+					"other kinds, which nothing else tells apart.",
 				Optional: true,
 				Computed: true,
 				PlanModifiers: []planmodifier.String{
 					// The inference first: RequiresReplace compares the
 					// inferred value against state.
-					inferExternalKind{},
+					inferKind{},
 					stringplanmodifier.RequiresReplace(),
 				},
 				Validators: []validator.String{stringvalidator.OneOf(encryptionKeyKinds...)},
@@ -256,7 +343,9 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"in the state as `generated_key`. " +
 					"If omitted on the other kinds, one is generated. For `Disk` keys, and `External` keys on a `Vault` " +
 					"provider, it is only used when the key file / KV secret does not exist yet; on a " +
-					"`Barbican` or `Cicada` provider it is stored / wrapped as is. " +
+					"`Barbican` or `Cicada` provider it is stored / wrapped as is. On a `Split` key it is split across " +
+					"`parts` as is, and whoever holds it holds the whole key: leave it out so that no one does (Core " +
+					"then generates the key and never hands it out). " +
 					"Refused for `External` keys on an `OvhKms` provider (the key is generated inside the KMS; " +
 					"migrate existing data with key rotation instead). The key is never read back from the API. " +
 					"The copy of a generated key Core returns once at creation (an `External` key's " +
@@ -273,12 +362,14 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"material when `key` is left out, which Initialize takes after every Core restart. Off by default, so key " +
 					"material only reaches the state when asked; protect the state when you turn it on. Read at " +
 					"creation only (setting it on an existing key keeps nothing: Core never returns the key " +
-					"again), and nothing is generated when `key` is configured.",
+					"again), and nothing is generated when `key` is configured. Refused on a `Split` key at plan time: " +
+					"Core never hands its material out.",
 				Optional: true,
 			},
 			"generated_key": schema.StringAttribute{
 				MarkdownDescription: "The master key Core generated at creation (base64url), kept when " +
-					"`keep_generated_key` is set and `key` is not. Null otherwise, and on imported keys.",
+					"`keep_generated_key` is set and `key` is not. Null otherwise, on imported keys, and on `Split` " +
+					"keys (Core never hands their material out).",
 				Computed:      true,
 				Sensitive:     true,
 				PlanModifiers: []planmodifier.String{generatedKey{}},
@@ -293,8 +384,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"that key's material), otherwise the key is written to it. No two keys share a file, " +
 					"archived keys included (409). The provider only sends it when it changes, so other updates " +
 					"of the key need no admin key, and removed from the configuration the stored path is " +
-					"kept. Refused at plan time on `Memory` and " +
-					"`Database` keys. `External` kind: the key's location in the KMS of " +
+					"kept. Refused at plan time on `Memory`, " +
+					"`Database` and `Split` keys. `External` kind: the key's location in the KMS of " +
 					"its `provider_id`, required on a `Vault` provider and refused on " +
 					"`OvhKms` / `Barbican` / `Cicada` (which have no location to name). `Vault` provider: the KV v2 location " +
 					"(`mount/sub/path`, or the location under the provider's `kv_mount` when it has one) to hold the key. " +
@@ -349,6 +440,28 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:    []validator.String{noSurroundingSpace},
+			},
+			"parts": schema.SetAttribute{
+				MarkdownDescription: "`Split` kind (required there, refused on the other kinds at plan time): the " +
+					"encryption keys (`enckey_...`) the master key is split across, two to eight distinct keys of any " +
+					"kind. Each part holds one share of the master key, stored encrypted under it on the database, so " +
+					"the key loads only when every part does (a `Memory` part awaiting initialization keeps it " +
+					"unloaded), and the database with only some of the parts cannot decrypt. Losing any part loses " +
+					"everything under the key: back every part up. Setting it is what makes a key `Split`, so `kind` may " +
+					"be omitted. Each part needs `encryption_key:attach` (403 otherwise), and a part loading through " +
+					"the key itself is refused (400). Can be changed in place: Core splits the same master key across " +
+					"the new parts, so nothing encrypted under the key changes. The key and each new part must be " +
+					"loaded then (409 while one awaits initialization), and the change needs `encryption_key:custody` " +
+					"on the key and `encryption_key:attach` on each added part (403 otherwise; an **admin** key for a " +
+					"key the app secrets load through), since the parts decide who can load the key. An update sends " +
+					"`parts` only when the set changes. Removing it from a `Split` key is refused at plan time: a key " +
+					"is never taken off its parts.",
+				ElementType: types.StringType,
+				Optional:    true,
+				Validators: []validator.Set{
+					setvalidator.SizeBetween(minSplitParts, maxSplitParts),
+					setvalidator.ValueStringsAre(encryptionKeyId),
+				},
 			},
 			"default": schema.BoolAttribute{
 				MarkdownDescription: "Make this key the explicit default for newly encrypted data when no key " +
@@ -427,8 +540,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"initialized": schema.BoolAttribute{
 				MarkdownDescription: "Whether the key is currently loaded in Core memory (`Memory` keys need " +
-					"initialization after restart; `External` keys load themselves from the KMS on first use). " +
-					"Always true for `Disk` / `Database` keys.",
+					"initialization after restart; `External` keys load themselves from the KMS on first use, and " +
+					"`Split` keys from their parts once every part loads). Always true for `Disk` / `Database` keys.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
@@ -517,14 +630,14 @@ func memoryKeyWithoutMaterial(kind, key types.String, keep types.Bool) bool {
 // key created without a path plans null, never "known after apply":
 // Core returns none for the first two, and an `External` key's location
 // is never read back. The kind is read from the configuration, since
-// the inferred `kind` of an `External` key may not be planned yet; an
-// unknown kind leaves the path unknown.
+// the inferred `kind` of an `External` or `Split` key may not be
+// planned yet; an unknown kind leaves the path unknown.
 // generatedKey plans `generated_key`: unknown on a create that asks
-// for the copy of a key Core generates, null on every other create,
-// and the state's value (null included) on every update, since Core
-// never returns the key again. UseStateForUnknown would leave a null
-// state value unknown on every update, a perpetual "known after
-// apply".
+// for the copy of a key Core generates, null on every other create (a
+// `Split` key's always: Core hands no `Split` key's material out), and
+// the state's value (null included) on every update, since Core never
+// returns the key again. UseStateForUnknown would leave a null state
+// value unknown on every update, a perpetual "known after apply".
 type generatedKey struct{}
 
 func (generatedKey) Description(context.Context) string {
@@ -544,7 +657,13 @@ func (generatedKey) PlanModifyString(ctx context.Context, req planmodifier.Strin
 	var key types.String
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("keep_generated_key"), &keep)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("key"), &key)...)
+	kind, diags := configuredKind(ctx, req.Config)
+	res.Diagnostics.Append(diags...)
 	if res.Diagnostics.HasError() {
+		return
+	}
+	if isSplitKeyKind(kind.ValueString()) {
+		res.PlanValue = types.StringNull()
 		return
 	}
 	if keep.IsUnknown() || (keep.ValueBool() && (key.IsUnknown() || key.IsNull())) {
@@ -609,8 +728,8 @@ func keyPathProblem(kind, keyPath types.String) (string, string) {
 // could apply: the key would read back contradicting the plan
 // ("Provider produced inconsistent result after apply"). An unknown
 // kind or value is checked once known. With `kind` left out,
-// inferExternalKind refuses a provider on an existing key of another
-// kind first.
+// inferKind refuses a provider on an existing key of another kind
+// first.
 func providerIdProblem(kind, providerId, keyId types.String) (string, string, string) {
 	if kind.IsUnknown() {
 		return "", "", ""
@@ -635,27 +754,88 @@ func providerIdProblem(kind, providerId, keyId types.String) (string, string, st
 	return "", "", ""
 }
 
+// minSplitParts and maxSplitParts bound the parts of a `Split` key, as
+// Core does (400 otherwise).
+const (
+	minSplitParts = 2
+	maxSplitParts = 8
+)
+
+// splitPartsOnlySummary heads the refusal of `parts` on a key of
+// another kind.
+const splitPartsOnlySummary = "Parts are only valid for Split encryption keys"
+
+// partsProblem is why Cicada cannot apply the planned `parts` of a key
+// of kind (a summary and a detail), or "": a `Split` key is split
+// across two to eight parts, and only a `Split` key takes parts. A
+// key's kind is fixed, and Core never takes a `Split` key off its
+// parts (an update only sends new ones), so on an existing key neither
+// change could apply. An unknown kind or set is checked once known.
+// With `kind` left out, inferKind refuses parts on an existing key of
+// another kind first.
+func partsProblem(kind types.String, parts types.Set) (string, string) {
+	if kind.IsUnknown() || parts.IsUnknown() {
+		return "", ""
+	}
+	if !isSplitKeyKind(kind.ValueString()) {
+		if parts.IsNull() {
+			return "", ""
+		}
+		return splitPartsOnlySummary,
+			"Only a `Split` key is split across parts, and a key's kind is fixed: set `kind = \"Split\"` for a key " +
+				"over these parts (which replaces an existing key of another kind)."
+	}
+	if n := len(parts.Elements()); n < minSplitParts || n > maxSplitParts {
+		return fmt.Sprintf("Split encryption keys need %d to %d parts", minSplitParts, maxSplitParts),
+			fmt.Sprintf("A `Split` key's master key is split into one share per part, each stored under its part: set "+
+				"`parts` to %d to %d distinct encryption key ids (`enckey_...`). An existing key moves to new parts, "+
+				"never off them.", minSplitParts, maxSplitParts)
+	}
+	return "", ""
+}
+
+// splitKeyMaterialSummary heads the refusal of `keep_generated_key` on
+// a `Split` key, and splitKeyMaterial says why.
+const (
+	splitKeyMaterialSummary = "Keeping the generated key is not valid for Split encryption keys"
+	splitKeyMaterial        = "Cicada Core hands no `Split` key's material out: the master key only exists as its " +
+		"shares, each stored under its part, so there is no generated key to keep. Remove `keep_generated_key`, and " +
+		"back up every part instead. A `key` you provide is accepted, but then you hold the whole key."
+)
+
+// splitKeyKeepsGeneratedKey reports a `Split` key planned with
+// `keep_generated_key` set. An unknown kind or value is checked once
+// known (by Create).
+func splitKeyKeepsGeneratedKey(kind types.String, keep types.Bool) bool {
+	return isSplitKeyKind(kind.ValueString()) && !keep.IsUnknown() && keep.ValueBool()
+}
+
 // ModifyPlan refuses at plan time what Cicada cannot apply. A `path`
-// the key's kind cannot take (keyPathProblem), and a `provider_id` /
+// the key's kind cannot take (keyPathProblem), a `provider_id` /
 // `key_id` it cannot take or a dropped provider (providerIdProblem),
-// are refused for any key the plan creates or keeps. A `Memory` key
-// without `key` or `keep_generated_key` (see memoryKeyMaterial) is
-// refused only when the plan creates the key: a create, or the create
-// half of a replacement, which Terraform plans with a null prior state.
-// A key the plan keeps is left alone there, so an existing (eg.
-// imported) `Memory` key without `key` keeps planning.
+// `parts` it cannot take or a `Split` key without two to eight
+// (partsProblem), and `keep_generated_key` on a `Split` key (see
+// splitKeyMaterial) are refused for any key the plan creates or keeps.
+// A `Memory` key without `key` or `keep_generated_key` (see
+// memoryKeyMaterial) is refused only when the plan creates the key: a
+// create, or the create half of a replacement, which Terraform plans
+// with a null prior state. A key the plan keeps is left alone there,
+// so an existing (eg. imported) `Memory` key without `key` keeps
+// planning.
 func (r *encryptionKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
 	}
 	var kind, key, keyPath, providerId, keyId types.String
 	var keep types.Bool
+	var parts types.Set
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("kind"), &kind)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("key"), &key)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("keep_generated_key"), &keep)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("path"), &keyPath)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("provider_id"), &providerId)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("key_id"), &keyId)...)
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("parts"), &parts)...)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -664,6 +844,12 @@ func (r *encryptionKeyResource) ModifyPlan(ctx context.Context, req resource.Mod
 	}
 	if attribute, summary, detail := providerIdProblem(kind, providerId, keyId); summary != "" {
 		res.Diagnostics.AddAttributeError(path.Root(attribute), summary, detail)
+	}
+	if summary, detail := partsProblem(kind, parts); summary != "" {
+		res.Diagnostics.AddAttributeError(path.Root("parts"), summary, detail)
+	}
+	if splitKeyKeepsGeneratedKey(kind, keep) {
+		res.Diagnostics.AddAttributeError(path.Root("keep_generated_key"), splitKeyMaterialSummary, splitKeyMaterial)
 	}
 	if req.State.Raw.IsNull() && memoryKeyWithoutMaterial(kind, key, keep) {
 		res.Diagnostics.AddAttributeError(path.Root("key"), memoryKeyMaterialSummary, memoryKeyMaterial)
@@ -756,6 +942,17 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		res.Diagnostics.AddAttributeError(path.Root(attribute), summary, detail)
 		return
 	}
+	// `parts` only go with a `Split` key, which needs two to eight, and
+	// a `Split` key has no generated material to keep (ModifyPlan's
+	// checks, for a value unknown at plan time).
+	if summary, detail := partsProblem(plan.Kind, plan.Parts); summary != "" {
+		res.Diagnostics.AddAttributeError(path.Root("parts"), summary, detail)
+		return
+	}
+	if splitKeyKeepsGeneratedKey(plan.Kind, plan.KeepGeneratedKey) {
+		res.Diagnostics.AddAttributeError(path.Root("keep_generated_key"), splitKeyMaterialSummary, splitKeyMaterial)
+		return
+	}
 	body := map[string]any{
 		"name":     plan.Name.ValueString(),
 		"kind":     kind,
@@ -768,13 +965,22 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		"app":      plan.App.ValueBool(),
 		"kms":      plan.Kms.ValueBool(),
 	}
+	// Only a `Split` key sends `parts`: Core takes the field as a list,
+	// left out for the other kinds (never null).
+	if isSplitKeyKind(kind) {
+		body["parts"] = stringSetToSlice(ctx, plan.Parts, &res.Diagnostics)
+		if res.Diagnostics.HasError() {
+			return
+		}
+	}
 	// CreateEncryptionKey returns the full record, which includes the
-	// key material of every kind (the only copy of a generated one,
-	// which is why a `Memory` key is created with its `key` or keeps
-	// the generated one); only the entity fields are kept. A key created as the app key moves every
-	// app secret onto itself; a move failing part way does not fail
-	// the create: the key holds the flag either way, and the entity
-	// read below counts what is left.
+	// key material of every kind but `Split` (the only copy of a
+	// generated one, which is why a `Memory` key is created with its
+	// `key` or keeps the generated one); only the entity fields are
+	// kept. A key created as the app key moves every app secret onto
+	// itself; a move failing part way does not fail the create: the
+	// key holds the flag either way, and the entity read below counts
+	// what is left.
 	var key client.EncryptionKey
 	if err := r.client.Write(ctx, "CreateEncryptionKey", body, &key); err != nil {
 		res.Diagnostics.AddError("Failed to create encryption key", err.Error())
@@ -909,6 +1115,24 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	// Only a new provider goes out: a move takes the key's custody.
 	if isExternalKeyKind(kind) && !plan.ProviderId.Equal(state.ProviderId) {
 		body["provider"] = optString(plan.ProviderId)
+	}
+	// `parts` can only be sent for Split kind keys, which never drop
+	// them (partsProblem: ModifyPlan refuses that plan, and this
+	// refuses it again once a value unknown at plan time is known).
+	// They only go out when the set changes: Core splits the same
+	// master key across the new parts, nothing under the key changing,
+	// but a re-split takes the key's custody (the parts decide who can
+	// load it), which an unrelated update should not. The same parts in
+	// another order are the same set.
+	if summary, detail := partsProblem(plan.Kind, plan.Parts); summary != "" {
+		res.Diagnostics.AddAttributeError(path.Root("parts"), summary, detail)
+		return
+	}
+	if isSplitKeyKind(kind) && !plan.Parts.Equal(state.Parts) {
+		body["parts"] = stringSetToSlice(ctx, plan.Parts, &res.Diagnostics)
+		if res.Diagnostics.HasError() {
+			return
+		}
 	}
 	setsApp := appChanged && plan.App.ValueBool()
 	var key client.EncryptionKey

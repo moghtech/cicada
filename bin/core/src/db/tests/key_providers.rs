@@ -381,6 +381,7 @@ pub(super) async fn key_providers_suite() {
       provider: Some(provider2.id.clone()),
       default: None,
       app: None,
+      parts: None,
     },
   )
   .await

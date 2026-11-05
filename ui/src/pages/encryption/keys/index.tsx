@@ -1,8 +1,9 @@
 import { ListToolbar, useEntityList } from "@/components/entity-list";
 import { DataTable, fmtUpperCamelcase, SortableHeader, Page } from "mogh_ui";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
+import PartLink from "@/components/part-link";
 import CreateEncryptionKey from "@/create/encryption-key";
-import { useSetTitle } from "@/lib/hooks";
+import { useSetTitle, useSplitKeyParts, waitingParts } from "@/lib/hooks";
 import { allows, holds, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
 import { ListColumn, timestampColumns } from "@/lib/list";
@@ -136,29 +137,8 @@ export function EncryptionKeysTable({
             cell: ({ row }) =>
               row.original.initialized ? (
                 <Badge color="green.8">Ready</Badge>
-              ) : !allows(
-                  access,
-                  "encryption_key:initialize",
-                  row.original.id,
-                ) ? (
-                // Initializing takes `encryption_key:initialize`.
-                <Badge color="red">Uninitialized</Badge>
               ) : (
-                <InitializeEncryptionKey
-                  key_id={row.original.id}
-                  target={({ onClick }) => (
-                    <Badge
-                      color="red"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onClick?.();
-                      }}
-                      style={{ cursor: "pointer" }}
-                    >
-                      Uninitialized
-                    </Badge>
-                  )}
-                />
+                <UninitializedStatus encryptionKey={row.original} />
               ),
           },
           ...timestampColumns<Types.EncryptionKeyEntity>(
@@ -180,5 +160,57 @@ export function EncryptionKeysTable({
       />
       {Table}
     </>
+  );
+}
+
+/** An uninitialized key's status: a badge opening its Initialize, to
+ * a client holding `encryption_key:initialize` on it. A Split key
+ * names the parts it waits for instead, each linking to its page
+ * (which offers its Initialize); its combined key is the fallback. */
+function UninitializedStatus({
+  encryptionKey,
+}: {
+  encryptionKey: Types.EncryptionKeyEntity;
+}) {
+  const access = useMyAccess();
+  const { parts, pending } = useSplitKeyParts(encryptionKey);
+  const waiting = waitingParts(parts);
+  if (pending) return <Badge color="red">Uninitialized</Badge>;
+  if (waiting.length > 0) {
+    return (
+      <Group gap="xs" wrap="nowrap">
+        <Badge color="red">Uninitialized</Badge>
+        <Text size="sm" c="dimmed">
+          awaits
+        </Text>
+        {waiting.map((part) => (
+          <PartLink key={part.id} part={part} />
+        ))}
+      </Group>
+    );
+  }
+  return allows(access, "encryption_key:initialize", encryptionKey.id) ? (
+    <InitializeEncryptionKey
+      key_id={encryptionKey.id}
+      target={UninitializedTarget}
+    />
+  ) : (
+    <Badge color="red">Uninitialized</Badge>
+  );
+}
+
+/** An uninitialized key's badge, opening its Initialize. */
+function UninitializedTarget({ onClick }: { onClick?: () => void }) {
+  return (
+    <Badge
+      color="red"
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick?.();
+      }}
+      style={{ cursor: "pointer" }}
+    >
+      Uninitialized
+    </Badge>
   );
 }

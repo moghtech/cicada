@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -524,6 +525,7 @@ func TestSecretUpdateBody(t *testing.T) {
 func encryptionKeyValue(kind string) encryptionKeyModel {
 	return encryptionKeyModel{
 		Id: types.StringValue("enckey_1"), Name: types.StringValue("main"), Kind: types.StringValue(kind),
+		Parts:  types.SetNull(types.StringType),
 		Cipher: types.StringValue("XChaCha20Poly1305"), Default: types.BoolValue(false), App: types.BoolValue(false),
 		Kms: types.BoolValue(false), UnrotatedAppSecrets: types.Int64Value(0), UnconvertedItems: types.Int64Value(0),
 		Initialized: types.BoolValue(true), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
@@ -534,9 +536,11 @@ func encryptionKeyValue(kind string) encryptionKeyModel {
 // changes (a rename alone takes `encryption_key:rename`): `path` only
 // for Disk keys (a Disk key's path dropped from the plan is not sent:
 // Core keeps the stored one, as the plan does), `provider` only for
-// External ones (a move takes the key's custody), `app` / `kms`
-// (changing either needs an admin), and `cipher` (a change re-encrypts
-// everything under the key).
+// External ones (a move takes the key's custody), `parts` only for
+// Split ones (a re-split takes the key's custody; the same parts in
+// another order are no change), `app` / `kms` (changing either needs
+// an admin), and `cipher` (a change re-encrypts everything under the
+// key).
 func TestEncryptionKeyUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateEncryptionKey": respond(client.EncryptionKey{Id: "enckey_1", Name: "main", Kind: "Database", Cipher: "XChaCha20Poly1305", CreatedAt: testTime, UpdatedAt: testTime}),
@@ -558,6 +562,20 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 	externalProviderDropped.ProviderId = types.StringNull()
 	databaseOnProvider := encryptionKeyValue("Database")
 	databaseOnProvider.ProviderId = types.StringValue("prov_1")
+	split := encryptionKeyValue("Split")
+	split.Parts = mustSet(t, "enckey_a", "enckey_b")
+	splitReordered := split
+	splitReordered.Parts = mustSet(t, "enckey_b", "enckey_a")
+	splitRenamed := split
+	splitRenamed.Name = types.StringValue("renamed")
+	splitResplit := split
+	splitResplit.Parts = mustSet(t, "enckey_c", "enckey_a", "enckey_d")
+	splitPartsDropped := split
+	splitPartsDropped.Parts = types.SetNull(types.StringType)
+	splitOnePart := split
+	splitOnePart.Parts = mustSet(t, "enckey_a")
+	databaseWithParts := encryptionKeyValue("Database")
+	databaseWithParts.Parts = mustSet(t, "enckey_a", "enckey_b")
 	appKey := encryptionKeyValue("Database")
 	appKey.App = types.BoolValue(true)
 	renamedAppKey := appKey
@@ -582,6 +600,13 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 		{"external provider moved", external, externalMoved, "id,provider"},
 		{"external provider dropped (refused)", external, externalProviderDropped, ""},
 		{"provider on a database key (refused)", encryptionKeyValue("Database"), databaseOnProvider, ""},
+		{"split", split, split, "id"},
+		{"split parts reordered", split, splitReordered, "id"},
+		{"split renamed", split, splitRenamed, "id,name"},
+		{"split parts changed", split, splitResplit, "id,parts"},
+		{"split parts dropped (refused)", split, splitPartsDropped, ""},
+		{"split down to one part (refused)", split, splitOnePart, ""},
+		{"parts on a database key (refused)", encryptionKeyValue("Database"), databaseWithParts, ""},
 		{"app key renamed", appKey, renamedAppKey, "id,name"},
 		{"app set", encryptionKeyValue("Database"), appKey, "app,id"},
 		{"app unset", appKey, encryptionKeyValue("Database"), "app,id"},
@@ -607,7 +632,31 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 		if cipher, ok := sent["cipher"]; ok && cipher != uc.planned.Cipher.ValueString() {
 			t.Errorf("%s: cipher %v", uc.name, cipher)
 		}
+		if parts, ok := sent["parts"]; ok {
+			want := stringSetToSlice(context.Background(), uc.planned.Parts, &diag.Diagnostics{})
+			if got := sentStrings(parts); !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
+				t.Errorf("%s: parts %v, want %v", uc.name, parts, want)
+			}
+		}
 	}
+}
+
+// sentStrings is a request body's list of strings, as the fake Core
+// decodes it (nil when it is no such list).
+func sentStrings(value any) []string {
+	list, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		s, ok := item.(string)
+		if !ok {
+			return nil
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 // TestUnrotatedAppSecretsPlan runs the framework's plan of an app

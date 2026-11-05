@@ -33,9 +33,12 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 -- Encryption keys: the master keys data envelopes are wrapped
 -- under. Kinds by where the key material lives: 'Memory' (entered
 -- on each startup, never stored), 'Disk' (a key file on the Core
--- host, at 'path'), 'Database' (in the row itself, in 'key'), and
+-- host, at 'path'), 'Database' (in the row itself, in 'key'),
 -- 'External' (in a KMS reached through a key provider: the
--- connection + credential, below, whose kind decides the store).
+-- connection + credential, below, whose kind decides the store),
+-- and 'Split' (split into shares, one per part: another key, each
+-- share envelope encrypted under its part, encryption_key_parts
+-- below).
 -- An External key only carries its location on that provider in
 -- 'key' (the OvhKms-wrapped blob, the Barbican secret ref, the
 -- Vault KV path) plus the OvhKms service key id.
@@ -43,7 +46,7 @@ CREATE TABLE encryption_keys (
   id                      UUID PRIMARY KEY,
   name                    TEXT NOT NULL,
   kind                    TEXT NOT NULL CHECK (kind IN
-    ('Memory', 'Disk', 'Database', 'External')),
+    ('Memory', 'Disk', 'Database', 'External', 'Split')),
   -- The AEAD cipher the key encrypts with. Each ciphertext records
   -- its own cipher in a format marker, so data written under
   -- another one still decrypts. Changing it re-encrypts everything
@@ -87,6 +90,11 @@ CREATE TABLE encryption_keys (
   -- External keys on a Cicada provider: the remote encryption key
   -- (id or name) whose WrapKey wrapped the master key.
   key_id                  TEXT,
+  -- A Split key's material is its parts' shares
+  -- (encryption_key_parts): no key, file or location of its own.
+  CONSTRAINT encryption_keys_split_fields CHECK (
+    kind <> 'Split' OR (key IS NULL AND path IS NULL AND key_id IS NULL)
+  ),
   -- The key used for newly encrypted data when none is picked
   -- explicitly. At most one key holds the flag (partial unique
   -- index below); when none does, default selection falls back to
@@ -338,12 +346,72 @@ ALTER TABLE encryption_keys
   FOREIGN KEY (provider) REFERENCES providers(id)
   ON DELETE RESTRICT;
 
--- The load chain from a key, any state: the key and its provider,
--- then its provider's bootstrap key and that key's provider, and so
--- on. A repeated key ends the walk as its `is_cycle` row. The one
--- walk behind the loop trigger (ensure_acyclic_key_chain below),
--- encryption_key_self_loading, and the write handlers' pre-check
--- (key_chain_reaches_provider).
+-- The shares of Split keys: one row per part, holding the part's
+-- share of the Split key's master key (the master is the XOR of
+-- every share), envelope encrypted under the part. The row id is
+-- the share's associated data (with a domain prefix,
+-- encryption::split). The part column is `encryption_key`, the key
+-- the envelope rests under, like every other envelope holder: the
+-- rotations move a share onto another key (which then is the part),
+-- the cipher conversions re-encrypt it, and
+-- refuse_archived_encryption_key guards it. A re-split replaces
+-- every row of the key at once, in one transaction, so a load
+-- reading them in one statement sees one generation.
+CREATE TABLE encryption_key_parts (
+  id                UUID PRIMARY KEY,
+  -- The Split key the share belongs to: its shares go with its
+  -- purge.
+  split_key         UUID NOT NULL REFERENCES encryption_keys(id)
+    ON DELETE CASCADE,
+  -- The order the parts are listed in.
+  position          SMALLINT NOT NULL,
+  -- The part: the key the share rests under. It cannot be purged
+  -- while a Split key (archived ones included) holds a share under
+  -- it, nor archived while an active one does
+  -- (ENCRYPTION_KEY_IN_USE).
+  encryption_key    UUID NOT NULL REFERENCES encryption_keys(id)
+    ON DELETE RESTRICT,
+  share_key         TEXT NOT NULL,
+  share_key_nonce   TEXT NOT NULL,
+  share_data        TEXT NOT NULL,
+  share_data_nonce  TEXT NOT NULL,
+  CONSTRAINT encryption_key_parts_position
+    UNIQUE (split_key, position),
+  -- Two shares under one key would give that key the two of them:
+  -- the split would hold one part fewer than it shows.
+  CONSTRAINT encryption_key_parts_distinct
+    UNIQUE (split_key, encryption_key),
+  CONSTRAINT encryption_key_parts_not_self
+    CHECK (encryption_key <> split_key)
+);
+
+CREATE INDEX encryption_key_parts_part
+  ON encryption_key_parts (encryption_key);
+
+-- Which key loads through which, any state: a key loads through its
+-- provider's bootstrap key, and a Split key through each of its
+-- parts. The edges every walk of the load chains follows, forward
+-- (encryption_key_chain below) and backward (the keys loading
+-- through a key: query::encryption_key_part::dependent_keys).
+CREATE VIEW encryption_key_edges AS
+  SELECT k.id AS from_key, p.encryption_key AS to_key
+  FROM encryption_keys k
+  JOIN providers p ON p.id = k.provider
+  WHERE p.encryption_key IS NOT NULL
+  UNION ALL
+  SELECT kp.split_key, kp.encryption_key
+  FROM encryption_key_parts kp;
+
+-- The load chain from a key, any state: every key its load goes
+-- through. That is the key and its provider, then its provider's
+-- bootstrap key and that key's provider, and so on, and for a Split
+-- key each of its parts and theirs: a tree, where a key reached by
+-- two paths is listed twice (callers ask EXISTS or take one row). A
+-- repeated key on a path ends it as its `is_cycle` row. The one walk
+-- behind the loop trigger (ensure_acyclic_key_chain below),
+-- encryption_key_self_loading, the login secret guards, and the
+-- write handlers' pre-checks (key_chain_reaches_provider,
+-- key_chain_reaches_key).
 CREATE FUNCTION encryption_key_chain(start_key UUID)
 RETURNS TABLE (key_id UUID, provider_id UUID, is_cycle BOOLEAN)
 LANGUAGE sql STABLE AS $$
@@ -352,16 +420,16 @@ LANGUAGE sql STABLE AS $$
     WHERE k.id = start_key
     UNION ALL
     SELECT k.id, k.provider FROM chain c
-    JOIN providers p ON p.id = c.provider
-    JOIN encryption_keys k ON k.id = p.encryption_key
+    JOIN encryption_key_edges e ON e.from_key = c.id
+    JOIN encryption_keys k ON k.id = e.to_key
   ) CYCLE id SET is_cycle USING visited
   SELECT c.id, c.provider, c.is_cycle FROM chain c
 $$;
 
 -- Whether the key loads by itself, without an operator: no key on
--- its load chain (the key itself included) is a Memory key (entered
--- after every restart) or archived (never loaded), and the chain
--- does not loop. The fallback for new app secrets when no app key
+-- its load chain (the key itself included, a Split key's parts and
+-- theirs too) is a Memory key (entered after every restart) or
+-- archived (never loaded), and the chain does not loop. The fallback for new app secrets when no app key
 -- is chosen only picks such a key.
 CREATE FUNCTION encryption_key_self_loading(id UUID)
 RETURNS BOOLEAN
@@ -395,15 +463,18 @@ $$;
 
 -- An External key loads through its provider's credential, which
 -- loads through the provider's bootstrap key, which may itself be
--- External: key -> provider -> bootstrap key -> ... The chain must
--- end at a non-External key. A loop would load through itself and
--- wait on its own load forever, so no write may close one.
+-- External: key -> provider -> bootstrap key -> ... A Split key
+-- loads through each of its parts. Every path must end at a key
+-- loading on its own. A loop would load through itself and wait on
+-- its own load forever, so no write may close one.
 --
--- Only an update can: a new row has nothing pointing at it yet.
--- Any loop an update closes passes through the updated row, so the
--- walk starts there (a key from itself, a provider from its new
--- bootstrap key) and any repeat is the new loop. Archived rows are
--- walked too, so a restore can never bring a loop back.
+-- On the key and provider tables only an update can: a new row has
+-- nothing pointing at it yet. A share row can on an insert too: a
+-- re-split inserts the shares of a key that exists. Any loop a
+-- write closes passes through the written row, so the walk starts
+-- there (a key from itself, a provider from its new bootstrap key, a
+-- share from its Split key) and any repeat is the new loop. Archived
+-- rows are walked too, so a restore can never bring a loop back.
 --
 -- The advisory lock ('KeyChain' in ASCII) serializes the check
 -- against every other edge change until commit. Under READ
@@ -420,6 +491,8 @@ BEGIN
   PERFORM pg_advisory_xact_lock(5432881855913355630);
   IF TG_TABLE_NAME = 'encryption_keys' THEN
     start_key := NEW.id;
+  ELSIF TG_TABLE_NAME = 'encryption_key_parts' THEN
+    start_key := NEW.split_key;
   ELSE
     start_key := NEW.encryption_key;
   END IF;
@@ -428,8 +501,9 @@ BEGIN
   WHERE c.is_cycle LIMIT 1;
   IF looped IS NOT NULL THEN
     RAISE EXCEPTION 'Encryption key ''%'' would load through itself: '
-      'its key provider chain (key -> key provider -> bootstrap key '
-      '-> ...) must end at a non-External key', looped
+      'its load chain (key -> provider -> bootstrap key -> ..., a '
+      'Split key -> each part -> ...) must end at keys loading on '
+      'their own', looped
       USING ERRCODE = 'check_violation',
         CONSTRAINT = 'encryption_key_chain_acyclic';
   END IF;
@@ -447,6 +521,9 @@ CREATE TRIGGER providers_acyclic_chain
     AND NEW.encryption_key IS DISTINCT FROM OLD.encryption_key
   )
   EXECUTE FUNCTION ensure_acyclic_key_chain();
+CREATE TRIGGER encryption_key_parts_acyclic_chain
+  AFTER INSERT OR UPDATE OF encryption_key ON encryption_key_parts
+  FOR EACH ROW EXECUTE FUNCTION ensure_acyclic_key_chain();
 
 -- Whether every group of a principal or a policy falls within the
 -- managed groups `managed` of an identity capability: named, or
@@ -1418,18 +1495,26 @@ CREATE TABLE checkpoints (
   )
 );
 
--- list_checkpoints orders by created_at DESC within a target by
--- default (with LIMIT/OFFSET pagination), so the target indexes
--- carry the sort.
--- The checkpoint history of a node / secret reads in index order.
+-- The target indexes: each secret's and each node's checkpoint
+-- chain, by version. Versions are unique within a chain, and
+-- stable: deleting a checkpoint must never renumber the ones after
+-- it (Vault clients cache version numbers), so the trigger below
+-- only ever counts up from the current MAX (destroyed versions'
+-- tombstones included). The native deletes and Vault destroy refuse
+-- a target's newest checkpoint, so the MAX never rewinds either;
+-- only purging the target drops it.
+--
+-- Every read of one target's chain walks them. The trigger numbers
+-- a chain in the order its checkpoints are written, so the version
+-- order is the creation order. list_checkpoints sorts its default
+-- (newest first) by version, so no created_at index is needed.
 -- Partial: a row has one target, and the other target's index
 -- would take a NULL entry for it (on the table every data write
 -- grows).
-CREATE INDEX checkpoints_node
-  ON checkpoints(node_id, created_at DESC) WHERE node_id IS NOT NULL;
-CREATE INDEX checkpoints_secret
-  ON checkpoints(secret_id, created_at DESC)
-  WHERE secret_id IS NOT NULL;
+CREATE UNIQUE INDEX checkpoints_secret_version
+  ON checkpoints(secret_id, version) WHERE secret_id IS NOT NULL;
+CREATE UNIQUE INDEX checkpoints_node_version
+  ON checkpoints(node_id, version) WHERE node_id IS NOT NULL;
 
 -- No trigram index on name: ListCheckpoints lists one target's
 -- checkpoints, which the target index narrows before the terms
@@ -1440,18 +1525,6 @@ CREATE INDEX checkpoints_secret
 -- with every data write.
 CREATE INDEX checkpoints_encryption_key
   ON checkpoints(encryption_key);
-
--- Versions are unique within a target's chain, and stable:
--- deleting a checkpoint must never renumber the ones after it
--- (Vault clients cache version numbers), so the trigger below only
--- ever counts up from the current MAX (destroyed versions'
--- tombstones included). The native deletes and Vault destroy refuse
--- a target's newest checkpoint, so the MAX never rewinds either;
--- only purging the target drops it.
-CREATE UNIQUE INDEX checkpoints_secret_version
-  ON checkpoints(secret_id, version) WHERE secret_id IS NOT NULL;
-CREATE UNIQUE INDEX checkpoints_node_version
-  ON checkpoints(node_id, version) WHERE node_id IS NOT NULL;
 
 -- Allocates the next version on insert (unless the insert set one).
 -- The target's parent row is locked first, serializing checkpoint
@@ -1789,18 +1862,6 @@ CREATE TABLE logs (
   -- stays NULL): every failure is worth its own record.
   count        BIGINT NOT NULL DEFAULT 1,
   read_window  TIMESTAMPTZ,
-  -- What the terms filter matches: the request, who made it, what
-  -- it addressed, from where, and (on a failed one) the error
-  -- message, so a term narrows the failures to one kind of error.
-  -- host() is the bare address (no /32 suffix). The error is the
-  -- request's whole cause chain, uncapped (a provider's response
-  -- body can be in it), so only its first 1024 characters are
-  -- searchable: enough to hold the message a caller saw, and a
-  -- bound on what every failed row adds to the trigram index.
-  search_text  TEXT NOT NULL GENERATED ALWAYS AS (
-    method || ' ' || actor_name || ' ' || coalesce(target_name, '')
-      || ' ' || host(ip) || ' ' || left(coalesce(error, ''), 1024)
-  ) STORED,
   created_at   TIMESTAMPTZ NOT NULL,
   updated_at   TIMESTAMPTZ NOT NULL
 );
@@ -1866,38 +1927,63 @@ CREATE INDEX logs_failed ON logs(created_at) WHERE error IS NOT NULL;
 CREATE INDEX logs_writes ON logs(created_at)
   WHERE operation IN ('Create', 'Update', 'Archive', 'Delete');
 
+-- What the terms filter matches: the request, who made it, what
+-- it addressed, from where, and (on a failed one) the error
+-- message, so a term narrows the failures to one kind of error.
+-- host() is the bare address (no /32 suffix). The error is the
+-- request's whole cause chain, uncapped (a provider's response
+-- body can be in it), so only its first 1024 characters are
+-- searchable: enough to hold the message a caller saw, and a
+-- bound on what every failed row adds to the trigram index.
+--
+-- Computed, not stored. A stored column repeated these columns in
+-- every row, about a fifth of its size, and every listing read it
+-- back. The index below holds the trigrams. A filter computes the
+-- text from the row by the same call (query::log), so the planner
+-- matches it to the index. A standard SQL body, so its functions
+-- are bound at creation, like log_environments_digest below.
+CREATE FUNCTION log_search_text(
+  method TEXT, actor_name TEXT, target_name TEXT, ip INET, error TEXT
+) RETURNS TEXT
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
+RETURN method || ' ' || actor_name || ' ' || coalesce(target_name, '')
+  || ' ' || host(ip) || ' ' || left(coalesce(error, ''), 1024);
+
 -- Serves the terms filter, see the trigram indexes note up top.
-CREATE INDEX logs_search_trgm
-  ON logs USING GIN (search_text gin_trgm_ops);
+CREATE INDEX logs_search_trgm ON logs USING GIN (
+  log_search_text(method, actor_name, target_name, ip, error)
+    gin_trgm_ops
+);
 
 -- A fixed-size stand-in for target_environments in the read
--- dedupe key: the md5 (32 hex chars) of the ids in order, joined
--- by ',', with 'null' for a NULL element (an unresolved reference:
--- never a uuid's text, so it stays distinct from any id, and from
--- an absent element). An empty array digests '', a NULL array is
--- NULL (so NULLS NOT DISTINCT groups the rows concerning no
--- environment). The raw array cannot be the key: an interpolated
--- read may name any number of environments (expanded to their
--- ancestors), and a btree entry is capped at about 2.7 kB, past
--- which the insert fails (54000) and the read's audit row with it.
+-- dedupe key: the sha256 of the ids in order, joined by ',', with
+-- 'null' for a NULL element (an unresolved reference: never a
+-- uuid's text, so it stays distinct from any id, and from an absent
+-- element). It is kept as its 32 raw bytes, half the size of its
+-- hex text. An empty array digests '', a NULL array is NULL (so
+-- NULLS NOT DISTINCT groups the rows concerning no environment).
+-- The raw array cannot be the key: an interpolated read may name
+-- any number of environments (expanded to their ancestors), and a
+-- btree entry is capped at about 2.7 kB, past which the insert
+-- fails (54000) and the read's audit row with it.
 --
 -- IMMUTABLE, as an index expression must be. array_to_string and
 -- convert_to are only STABLE in general, because an element type's
 -- output can depend on settings (a timestamp's on DateStyle /
 -- TimeZone) and a conversion on the database encoding; a uuid's
--- text (uuid_out) is fixed ASCII, and sha256 / encode are
--- IMMUTABLE, so for UUID[] the result depends on the argument
--- alone. sha256 rather than md5, which Postgres builds in FIPS mode
--- refuse (every deduped read's audit insert would fail). (Declared
+-- text (uuid_out) is fixed ASCII, and sha256 is IMMUTABLE, so for
+-- UUID[] the result depends on the argument alone. sha256 rather
+-- than md5, which Postgres builds in FIPS mode refuse (every
+-- deduped read's audit insert would fail). (Declared
 -- IMMUTABLE over a STABLE body, the planner never inlines it, so
 -- the index and create_log's ON CONFLICT arbiter both match the
 -- call itself.) create_log names this exact expression. A
 -- standard SQL body, so its functions are bound at creation and
 -- no search_path at call time (index maintenance runs under a
 -- restricted one) can change them.
-CREATE FUNCTION log_environments_digest(ids UUID[]) RETURNS TEXT
+CREATE FUNCTION log_environments_digest(ids UUID[]) RETURNS BYTEA
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
-RETURN encode(sha256(convert_to(array_to_string(ids, ',', 'null'), 'UTF8')), 'hex');
+RETURN sha256(convert_to(array_to_string(ids, ',', 'null'), 'UTF8'));
 
 -- The arbiter for create_log's INSERT .. ON CONFLICT upsert.
 -- NULLS NOT DISTINCT makes NULL target columns compare equal
@@ -2247,7 +2333,8 @@ CREATE TRIGGER logs_updated_at
 --
 -- It guards every column naming the key data or a credential rests
 -- under (nodes, secrets, checkpoints, the filesystem / environment
--- default keys, the providers' credentials, the app secrets), on
+-- default keys, the providers' credentials, the app secrets, the
+-- shares of Split keys), on
 -- an insert and on a row moving onto another key. A write keeping
 -- its row's key takes no new reference (the archive needed that
 -- row archived or moved off first), and a restore moves no key: it
@@ -2329,3 +2416,6 @@ CREATE TRIGGER supporter_key_active_encryption_key
   BEFORE INSERT OR UPDATE OF encryption_key ON supporter_key
   FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
   EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER encryption_key_parts_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON encryption_key_parts
+  FOR EACH ROW EXECUTE FUNCTION refuse_archived_encryption_key();

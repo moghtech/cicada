@@ -39,8 +39,11 @@ use crate::db::{
 impl SortWhitelist for CheckpointSortBy {
   fn sort_keys(self) -> SortKeys {
     match self {
+      // The insert trigger numbers a target's checkpoints in the
+      // order they are written, so the version order is the
+      // creation order. The target's version index carries it.
       CheckpointSortBy::CreatedAt => SortKeys {
-        keys: &["created_at", "id"],
+        keys: &["version"],
         tiebreak: &[],
         natural_desc: true,
       },

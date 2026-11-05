@@ -935,13 +935,20 @@ pub(super) async fn schema_checks_suite() {
       "(archived) WHERE (archived IS NOT NULL)",
     ),
     ("secrets_environment_name", "(environment, name)"),
+    // The version indexes carry the history listing too (the
+    // version order is the creation order): no created_at index.
     (
-      "checkpoints_node",
-      "(node_id, created_at DESC) WHERE (node_id IS NOT NULL)",
+      "checkpoints_node_version",
+      "(node_id, version) WHERE (node_id IS NOT NULL)",
     ),
     (
-      "checkpoints_secret",
-      "(secret_id, created_at DESC) WHERE (secret_id IS NOT NULL)",
+      "checkpoints_secret_version",
+      "(secret_id, version) WHERE (secret_id IS NOT NULL)",
+    ),
+    (
+      "logs_search_trgm",
+      "USING gin (log_search_text(method, actor_name, target_name, \
+      ip, error) gin_trgm_ops)",
     ),
   ] {
     let found: String = sqlx::query_scalar(
@@ -953,6 +960,27 @@ pub(super) async fn schema_checks_suite() {
     .unwrap();
     assert!(found.ends_with(def), "{index}: {found}");
   }
+  // The logs terms filter computes its text by the call the trigram
+  // index holds, so the planner can serve it from the index. With
+  // sequential scans off, the index is the one plan left.
+  let mut tx = crate::db::pool().begin().await.unwrap();
+  sqlx::query("SET LOCAL enable_seqscan = off")
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+  let plan: Vec<String> =
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+      "EXPLAIN SELECT id FROM logs WHERE {} ILIKE '%term%'",
+      crate::db::query::log::LOG_SEARCH_TEXT
+    )))
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+  assert!(
+    plan.iter().any(|line| line.contains("logs_search_trgm")),
+    "{plan:#?}"
+  );
+  tx.rollback().await.unwrap();
   // Nothing searches checkpoint names across targets, nor api key
   // or signing key names but within one user's keys (narrowed by
   // the (user_id, name) unique index first): no trigram index the
@@ -1088,10 +1116,12 @@ async fn log_target_kinds_and_node_perms() {
 /// `refuse_archived_encryption_key` trigger, on insert and on an
 /// update of that column: a table (or key column) added without it
 /// would let its writes land on a key being archived (see the
-/// key_archive_races suite). The one exception is the policy grant
-/// (`policy_encryption_keys`): it lands no ciphertext on the key and
-/// outlives the archive like the other grants, while the kms api
-/// refuses an archived key itself.
+/// key_archive_races suite). The exceptions land no ciphertext on
+/// the key: the policy grant (`policy_encryption_keys`), which
+/// outlives the archive like the other grants while the kms api
+/// refuses an archived key itself, and a share's Split key
+/// (`encryption_key_parts.split_key`), the owner of the share, which
+/// rests under its part (`encryption_key`, guarded).
 async fn archived_key_guard_coverage() {
   let references: Vec<(String, String)> = sqlx::query_as(
     "SELECT c.conrelid::regclass::text, a.attname::text
@@ -1101,12 +1131,14 @@ async fn archived_key_guard_coverage() {
      WHERE c.contype = 'f'
        AND c.confrelid = 'encryption_keys'::regclass
        AND c.conrelid <> 'policy_encryption_keys'::regclass
+       AND NOT (c.conrelid = 'encryption_key_parts'::regclass
+         AND a.attname = 'split_key')
      ORDER BY 1, 2",
   )
   .fetch_all(crate::db::pool())
   .await
   .unwrap();
-  assert_eq!(references.len(), 10, "{references:?}");
+  assert_eq!(references.len(), 11, "{references:?}");
   let guarded: Vec<(String, String)> = sqlx::query_as(
     "SELECT t.tgrelid::regclass::text, a.attname::text
      FROM pg_trigger t

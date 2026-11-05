@@ -832,6 +832,7 @@ async fn remote_kms(
     app: false,
     kms: true,
     cipher: None,
+    parts: Vec::new(),
   }
   .resolve(&super_admin)
   .await
@@ -1113,6 +1114,7 @@ async fn remote_kms(
       app: false,
       kms: false,
       cipher: None,
+      parts: Vec::new(),
     };
   bad_request(
     external("crs-ext-none", None).resolve(admin).await,

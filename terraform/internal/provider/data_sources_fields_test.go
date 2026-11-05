@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -22,9 +23,10 @@ func attributeAt(t *testing.T, state tfsdk.State, name string, target any) {
 // TestDataSourcesExposeRecordFields checks the data sources expose the
 // non-secret record fields the API returns (spelled as the API spells
 // them in the fixtures): a device's mounts and per-key times, an
-// encryption key's `self_loading`, a user's 2FA / password flags,
-// external logins and workload, a filesystem's sync status and a
-// trusted issuer's rules.
+// encryption key's `self_loading` and a Split key's `parts` with their
+// `part_names` (in order), a user's 2FA / password flags, external
+// logins and workload, a filesystem's sync status and a trusted
+// issuer's rules.
 func TestDataSourcesExposeRecordFields(t *testing.T) {
 	_, c := newFakeCore(t, map[string]fakeHandler{
 		"/read/GetDevice": respond(map[string]any{
@@ -36,8 +38,11 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 				{"filesystem": nil, "environments": []string{"app"}, "kind": "EnvFile", "mountpoint": "/run/app.env", "rw": false},
 			},
 		}),
+		// A Split key with a Memory part, which keeps it from loading
+		// by itself.
 		"/read/GetEncryptionKey": respond(map[string]any{
-			"id": "enckey_1", "name": "main", "kind": "Memory", "cipher": "XChaCha20Poly1305", "self_loading": false,
+			"id": "enckey_1", "name": "main", "kind": "Split", "cipher": "XChaCha20Poly1305", "self_loading": false,
+			"parts": []string{"enckey_b", "enckey_a"}, "part_names": []string{"vault", "memory"},
 			"created_at": testTime, "updated_at": testTime,
 		}),
 		"/read/GetUser": respond(map[string]any{
@@ -101,6 +106,12 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 	attributeAt(t, state, "self_loading", &selfLoading)
 	if selfLoading.IsNull() || selfLoading.ValueBool() {
 		t.Errorf("self_loading %v", selfLoading)
+	}
+	var parts, partNames []string
+	attributeAt(t, state, "parts", &parts)
+	attributeAt(t, state, "part_names", &partNames)
+	if !slices.Equal(parts, []string{"enckey_b", "enckey_a"}) || !slices.Equal(partNames, []string{"vault", "memory"}) {
+		t.Errorf("parts %v, part_names %v", parts, partNames)
 	}
 
 	state, diags = runDataSource(t, &userDataSource{baseDataSource{client: c}}, map[string]tftypes.Value{"id": tfString("user_1")})

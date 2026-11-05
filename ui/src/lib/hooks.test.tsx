@@ -6,6 +6,7 @@ import {
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
 import type { ReactNode } from "react";
+import type { Types } from "cicada_client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fakeLoginTokens } from "@/test/login-tokens";
 import {
@@ -22,6 +23,7 @@ import {
   useUser,
   useWrite,
   useWriteAny,
+  waitingParts,
 } from "./hooks";
 import { newQueryClient } from "./query-client";
 // The account hooks are mogh_ui's now: still checked against the
@@ -930,5 +932,26 @@ describe("write hooks on a refusal for an old login", () => {
     );
     expect(loginAgain).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("waitingParts", () => {
+  const listed = (id: string, initialized: boolean) =>
+    ({ id, name: id, initialized }) as unknown as Types.EncryptionKeyEntity;
+
+  it("names the listed parts that are not loaded", () => {
+    const parts = [
+      { id: "a", name: "a", listed: listed("a", true) },
+      { id: "b", name: "b", listed: listed("b", false) },
+    ];
+    expect(waitingParts(parts).map((part) => part.id)).toEqual(["b"]);
+  });
+
+  it("leaves out a part the client does not list, its state unknown", () => {
+    const parts = [
+      { id: "a", name: "a", listed: listed("a", true) },
+      { id: "u", name: "u", listed: undefined },
+    ];
+    expect(waitingParts(parts)).toEqual([]);
   });
 });

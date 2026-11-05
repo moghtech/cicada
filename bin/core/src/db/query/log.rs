@@ -377,6 +377,12 @@ impl SortWhitelist for LogSortBy {
   }
 }
 
+/// What the terms filter matches, computed from the row by the
+/// same call as the `logs_search_trgm` index, so the planner can
+/// use the index.
+pub(crate) const LOG_SEARCH_TEXT: &str =
+  "log_search_text(method, actor_name, target_name, ip, error)";
+
 /// How many of the newest rows of the trail [list_logs] looks
 /// through for an environment id's page before it reads all of the
 /// environment's rows instead. Tiny under test, so the suites'
@@ -599,8 +605,10 @@ fn list_logs_query(
   if !lookup_ids.is_empty() {
     next += if lookup_environments.is_empty() { 2 } else { 3 };
   }
-  let filter =
-    format!("{clauses}{}", terms_clause("search_text", next, terms));
+  let filter = format!(
+    "{clauses}{}",
+    terms_clause(LOG_SEARCH_TEXT, next, terms)
+  );
   let sql = if lookup_ids.is_empty() {
     format!(
       "{prefix}SELECT * FROM logs \

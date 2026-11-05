@@ -303,6 +303,7 @@ pub(super) async fn uninitialized_key_node_read_suite() {
     key_id: None,
     default: false,
     app: false,
+    parts: Vec::new(),
   }
   .resolve(&write_args(admin.clone()))
   .await
@@ -742,6 +743,7 @@ pub(super) async fn vault_settings_suite() {
     app: false,
     kms: false,
     cipher: None,
+    parts: Vec::new(),
   }
   .resolve(&no_custody)
   .await
@@ -842,6 +844,7 @@ pub(super) async fn vault_settings_suite() {
         provider: Some(target.clone()),
         default: None,
         app: None,
+        parts: None,
       }
     };
   let wrong_mount = key_provider_at("vs-keys-2", "teams/b")

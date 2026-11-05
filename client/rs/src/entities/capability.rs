@@ -266,13 +266,13 @@ pub enum Capability {
   #[strum(serialize = "encryption_key:rotate")]
   EncryptionKeyRotate,
   /// Reference the key from an environment, a filesystem, a
-  /// checkpoint, a provider credential, or a rotation.
+  /// checkpoint, a provider credential, a split key, or a rotation.
   #[serde(rename = "encryption_key:attach")]
   #[strum(serialize = "encryption_key:attach")]
   EncryptionKeyAttach,
   /// Take custody of the key, which covers moving it to another
   /// provider, changing the connection of the provider it lives on,
-  /// and its kms flag.
+  /// changing its parts, and its kms flag.
   #[serde(rename = "encryption_key:custody")]
   #[strum(serialize = "encryption_key:custody")]
   EncryptionKeyCustody,

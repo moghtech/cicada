@@ -182,6 +182,7 @@ pub(super) async fn encryption_suite() {
       provider: None,
       default: None,
       app: None,
+      parts: None,
     },
   )
   .await

@@ -149,6 +149,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       users,
       supporter_key,
       stored_bytes,
+      split_keys,
     ) = tokio::try_join!(
       query::encryption_key::encryption_key_in_use(pool(), &self.id),
       query::encryption_key::list_filesystems_by_encryption_key(
@@ -169,6 +170,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       query::user::list_users_by_totp_encryption_key(&self.id),
       query::supporter_key::supporter_key_by_encryption_key(&self.id),
       query::conversion::stored_bytes(&self.id),
+      query::encryption_key_part::split_keys_using(&self.id),
     )?;
     // The configuration is the admins' (ListLoginProviders is
     // theirs); `encryption_key:read` alone sees where the secret
@@ -276,6 +278,18 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
             && access.reaches(Capability::UserRead, &user.groups))
       })
       .collect();
+    // The Split keys holding a share under the key, among those the
+    // client lists.
+    let split_keys = served_keys(
+      &access,
+      split_keys
+        .into_iter()
+        .filter(|key| {
+          access.allows(Capability::EncryptionKeyList, &key.id)
+        })
+        .collect(),
+    )
+    .await?;
     Ok(GetEncryptionKeyUsageResponse {
       filesystems,
       environments,
@@ -289,6 +303,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       supporter_key: supporter_key.is_some(),
       in_use,
       stored_bytes,
+      split_keys,
     })
   }
 }

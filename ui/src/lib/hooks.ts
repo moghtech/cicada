@@ -508,6 +508,47 @@ export function useKeyInitialized(id: string | undefined) {
   ).data?.find((key) => key.id === id)?.initialized;
 }
 
+/** A Split key's part: the key holding one share of its master key. */
+export interface SplitKeyPart {
+  id: string;
+  /** The name the Split key's record carries, following renames. */
+  name: string;
+  /** The part as the client lists it, with its state. Unknown for a
+   * key the client does not list. */
+  listed?: Types.EncryptionKeyEntity;
+}
+
+/** The parts of the Split key `key` (none for another kind), in
+ * order, each looked up in the key listing ([useKeyInitialized]):
+ * `pending` until the listing answers. */
+export function useSplitKeyParts(key: Types.EncryptionKeyEntity | undefined): {
+  parts: SplitKeyPart[];
+  pending: boolean;
+} {
+  const ids = key?.parts ?? [];
+  const { data: keys, isPending } = useRead(
+    "ListEncryptionKeys",
+    { limit: 0 },
+    { enabled: ids.length > 0 },
+  );
+  return {
+    parts: ids.map((id, index) => ({
+      id,
+      name: key?.part_names?.[index] ?? id,
+      listed: keys?.find((listed) => listed.id === id),
+    })),
+    // A refused listing settles too: every part's state is unknown.
+    pending: ids.length > 0 && isPending,
+  };
+}
+
+/** The parts listed as not loaded: what an unloaded Split key waits
+ * for. A part the client does not list is left out, its state
+ * unknown. */
+export function waitingParts(parts: SplitKeyPart[]): SplitKeyPart[] {
+  return parts.filter((part) => part.listed && !part.listed.initialized);
+}
+
 /** The folders containing `node`, walked up its parent chain:
  * the root's child first, the root itself left out. Each folder's
  * metadata is enough (FindNodeMetadata): it decrypts nothing, and a

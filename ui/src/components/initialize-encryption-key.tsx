@@ -4,6 +4,7 @@ import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { kindInitializable } from "@/kinds/encryption-key";
+import { Types } from "cicada_client";
 import { Plus, SquareArrowUp } from "lucide-react";
 import { FC } from "react";
 
@@ -43,6 +44,7 @@ const InitializeEncryptionKey = ({
       >
         <InitializeEncryptionKeyForm
           key_id={key_id}
+          split={key.kind === Types.EncryptionKeyKind.Split}
           close={close}
           onInit={onInit}
         />
@@ -53,10 +55,14 @@ const InitializeEncryptionKey = ({
 
 const InitializeEncryptionKeyForm = ({
   key_id,
+  split,
   close,
   onInit,
 }: {
   key_id: string;
+  /** A Split key: it loads from its parts, the combined key being an
+   * override. */
+  split: boolean;
   close: () => void;
   onInit?: () => void;
 }) => {
@@ -92,11 +98,16 @@ const InitializeEncryptionKeyForm = ({
       )}
       style={{ display: "flex", flexDirection: "column", gap: "1rem" }}
     >
+      {split && (
+        <Text size="sm" c="dimmed">
+          Initialize its parts, unless you supplied the key.
+        </Text>
+      )}
       <PasswordInput
         {...form.getInputProps("key")}
         withAsterisk
         autoFocus
-        label="Key"
+        label={split ? "Combined Key" : "Key"}
         placeholder="Paste key"
         key={form.key("key")}
       />

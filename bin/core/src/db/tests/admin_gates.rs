@@ -498,6 +498,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
         default: true,
         app: false,
         cipher: None,
+        parts: Vec::new(),
       }))
     }
     M::UpdateEncryptionKey => {
@@ -510,6 +511,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
         default: Some(true),
         app: None,
         cipher: None,
+        parts: None,
       }))
     }
     M::InitializeEncryptionKey => {
@@ -776,6 +778,7 @@ pub(super) async fn app_key_gate_suite() {
     default: false,
     app: true,
     cipher: None,
+    parts: Vec::new(),
   };
   forbidden(
     create.clone().resolve(&write_args(manager.clone())).await,
@@ -1027,6 +1030,7 @@ pub(super) async fn kms_flag_gate_suite() {
     app: false,
     kms: true,
     cipher: None,
+    parts: Vec::new(),
   };
   forbidden(
     create.clone().resolve(&write_args(holder.clone())).await,

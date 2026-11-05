@@ -96,7 +96,7 @@ resource "cicada_policy" "terraform" {
 | [`cicada_filesystem`](#files-and-folders)                       | Manage a filesystem. Set interpolation, checkpointing, encryption key, optional git or Cicada source. Destroy archives.            |
 | [`cicada_filesystem_folder`](#files-and-folders)                | A folder's files in bulk, from a map or a local folder. Destroy archives the declared files, never the target folder.              |
 | [`cicada_node`](#files-and-folders)                             | One file or folder. Destroy archives (a folder recursively).                                                                       |
-| [`cicada_encryption_key`](#encryption-keys-and-rotation)        | A `Memory` / `Disk` / `Database` / `External` key. Destroy archives. Always `create_before_destroy`.                               |
+| [`cicada_encryption_key`](#encryption-keys-and-rotation)        | A `Memory` / `Disk` / `Database` / `External` / `Split` key. Destroy archives. Always `create_before_destroy`.                     |
 | [`cicada_provider`](#providers)                                 | A connection to a KMS, a secret store, a git host, or another Cicada Core. Destroy archives, refused while active keys live on it. |
 | [`cicada_device`](#devices-and-onboarding-keys)                 | A device with its own key pair. Destroy deletes.                                                                                   |
 | [`cicada_onboarding_key`](#devices-and-onboarding-keys)         | The credential new Periphery devices start with. Destroy deletes. `private_key` is returned once.                                  |
@@ -220,6 +220,8 @@ resource "cicada_encryption_key" "main" {
   }
 }
 ```
+
+- **`keep_generated_key` is refused on a split key,** since Cicada does not return key material. A state that keeps every part's `generated_key` can be recombined into the whole key.
 
 ### Providers
 

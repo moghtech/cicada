@@ -1299,6 +1299,7 @@ pub(super) async fn referenced_provider_rules_suite() {
       default: false,
       app: false,
       cipher: None,
+      parts: Vec::new(),
     }
     .resolve(&admin)
     .await

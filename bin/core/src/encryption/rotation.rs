@@ -1,6 +1,6 @@
 //! Key rotations: moving the envelope-holding rows (nodes,
 //! secrets, checkpoints, provider credentials, users' TOTP
-//! secrets) onto another master key — container-wide (a
+//! secrets, the shares of Split keys) onto another master key — container-wide (a
 //! filesystem's or environment's key), app-wide (every app secret
 //! onto the app key) or key-wide (everything under one key).
 //!
@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::db::query::{
   self,
   data_key::{DataKeyRow, DataKeySet, EnvelopeTable},
+  encryption_key_part::{ShareRow, share_associated_data},
   supporter_key::SupporterKeyRow,
   trusted_issuer::StoredTrustedIssuer,
 };
@@ -293,6 +294,66 @@ impl RotationRow for ProviderRecord {
   ) -> mogh_error::Result<bool> {
     query::provider::update_provider_credential_if(
       &self.id,
+      key,
+      data,
+      expected_key,
+    )
+    .await
+  }
+}
+
+/// A Split key's share under the key being rotated off: moving it
+/// makes the target key the Split key's part in its place. Named by
+/// its Split key.
+struct StoredShare {
+  id: uuid::Uuid,
+  split_key_name: String,
+  associated_data: String,
+  encryption_key: Option<EncryptionKeyId>,
+}
+
+impl From<ShareRow> for StoredShare {
+  fn from(share: ShareRow) -> StoredShare {
+    StoredShare {
+      id: share.id,
+      split_key_name: share.split_key_name,
+      associated_data: share_associated_data(share.id),
+      encryption_key: Some(share.encryption_key),
+    }
+  }
+}
+
+impl RotationRow for StoredShare {
+  const NOUN: &'static str = "Split key share";
+  fn name(&self) -> &str {
+    &self.split_key_name
+  }
+  fn associated_data(&self) -> &String {
+    &self.associated_data
+  }
+  fn encryption_key(&self) -> Option<&EncryptionKeyId> {
+    self.encryption_key.as_ref()
+  }
+  /// Re-read with its current part: a share moved since the listing
+  /// shows under its new part, one a re-split replaced is gone
+  /// (nothing to move: the new shares rest under the new parts).
+  async fn take_envelope(
+    &mut self,
+  ) -> mogh_error::Result<Option<EncryptedData>> {
+    let share =
+      query::encryption_key_part::get_share(self.id).await?;
+    self.encryption_key =
+      share.as_ref().map(|share| share.encryption_key.clone());
+    Ok(share.map(|share| share.envelope))
+  }
+  async fn write_if(
+    &self,
+    key: &EncryptionKeyId,
+    data: EncryptedData,
+    expected_key: &str,
+  ) -> mogh_error::Result<bool> {
+    query::encryption_key_part::write_share_if(
+      self.id,
       key,
       data,
       expected_key,
@@ -895,6 +956,8 @@ pub struct KeyContentsMoved {
   pub users: u32,
   /// The supporter key: 0 or 1.
   pub supporter_key: u32,
+  /// The Split key shares (one per Split key `from` was a part of).
+  pub split_keys: u32,
 }
 
 /// Shared failure posture for the key-wide rotation sets, like
@@ -918,6 +981,9 @@ struct RotationTally {
   first_error: Option<mogh_error::Error>,
   /// The sets refused to the caller, with their row counts.
   refused: Vec<(&'static str, usize)>,
+  /// The Split keys whose share stayed: the caller holds no custody
+  /// of them.
+  without_custody: Vec<String>,
 }
 
 impl RotationTally {
@@ -961,10 +1027,39 @@ impl RotationTally {
     self.refused.push((noun, rows));
   }
 
+  /// The share of a Split key the caller holds no custody of: it
+  /// stays, and fails the rotation (403).
+  fn refuse_share(&mut self, split_key: &str) {
+    warn!(
+      "Refused moving the share of Split key '{split_key}': it takes \
+      custody of the key"
+    );
+    self.without_custody.push(format!("'{split_key}'"));
+  }
+
   fn finish(
     self,
     moved: KeyContentsMoved,
   ) -> mogh_error::Result<KeyContentsMoved> {
+    if !self.without_custody.is_empty() {
+      let mut message = format!(
+        "Permission denied: moving the share of Split key(s) {} \
+        changes their parts, which needs 'encryption_key:custody' on \
+        them (the key became a part after the rotation was checked). \
+        Their shares keep their key. Everything else moved",
+        self.without_custody.join(", ")
+      );
+      if self.failed > 0 || self.skipped > 0 {
+        message.push_str(&format!(
+          ", except {} row(s) that failed or were written meanwhile \
+          (each is logged)",
+          self.failed + self.skipped
+        ));
+      }
+      return Err(
+        anyhow!(message).status_code(StatusCode::FORBIDDEN),
+      );
+    }
     if !self.refused.is_empty() {
       let refused = self
         .refused
@@ -1014,9 +1109,10 @@ impl RotationTally {
 
 /// Move every row holding data under `from` onto `to`: nodes,
 /// secrets, checkpoints, the provider and login provider
-/// credentials, the users' TOTP secrets and the supporter key (the
-/// app secrets move along: when `from` is the app key, the
-/// resolver has moved the flag onto `to` first).
+/// credentials, the shares of the Split keys `from` is a part of,
+/// the users' TOTP secrets and the supporter key (the app secrets
+/// move along: when `from` is the app key, the resolver has moved
+/// the flag onto `to` first).
 /// `dependent_providers` is the (already validated) list of
 /// providers bootstrapped by `from`. Both keys must already be loaded and usable. See
 /// [RotationTally] for the failure posture.
@@ -1033,15 +1129,21 @@ impl RotationTally {
 /// admin makes the app key, or seals a client secret under, while
 /// anyone else's rotation off it runs keeps those secrets.
 ///
+/// A share moves only when `may_move_share` allows its Split key
+/// (the caller's custody of it, checked by the resolver before
+/// anything moves): the share of a Split key `from` became a part of
+/// since then stays, and fails the rotation (403).
+///
 /// Unlike the filesystem / environment wide rotations this moves
 /// checkpoints by their own key, not per owning entity: a
 /// key-wide rotation must touch exactly the rows under `from`,
 /// never a checkpoint already resting under a third key.
-pub async fn rotate_key_contents(
+pub async fn rotate_key_contents_checked(
   from: &EncryptionKeyId,
   to: &EncryptionKeyId,
   dependent_providers: Vec<ProviderRecord>,
   admin: bool,
+  may_move_share: impl Fn(&EncryptionKeyId) -> bool,
 ) -> mogh_error::Result<KeyContentsMoved> {
   let mut moved = KeyContentsMoved::default();
   let mut tally = RotationTally::default();
@@ -1078,6 +1180,20 @@ pub async fn rotate_key_contents(
     &mut moved.providers,
   )
   .await;
+  // The shares of the Split keys `from` is a part of: `to` takes its
+  // place as their part (the handler vetted it for every one). A
+  // share of a Split key the caller holds no custody of stays.
+  let (shares, kept): (Vec<_>, Vec<_>) =
+    query::encryption_key_part::list_shares_under(from)
+      .await?
+      .into_iter()
+      .partition(|share| may_move_share(&share.split_key));
+  for share in kept {
+    tally.refuse_share(&share.split_key_name);
+  }
+  let shares = shares.into_iter().map(StoredShare::from).collect();
+  rotate_set(shares, from, to, &mut tally, &mut moved.split_keys)
+    .await;
   let login_providers =
     query::login_provider::list_login_providers_by_encryption_key(
       from,
@@ -1188,6 +1304,25 @@ async fn rotate_set<R: RotationRow>(
     .await;
     tally.record(R::NOUN, row.name(), result, moved);
   }
+}
+
+/// [rotate_key_contents_checked] moving every share: the suites'
+/// rotations.
+#[cfg(test)]
+pub async fn rotate_key_contents(
+  from: &EncryptionKeyId,
+  to: &EncryptionKeyId,
+  dependent_providers: Vec<ProviderRecord>,
+  admin: bool,
+) -> mogh_error::Result<KeyContentsMoved> {
+  rotate_key_contents_checked(
+    from,
+    to,
+    dependent_providers,
+    admin,
+    |_| true,
+  )
+  .await
 }
 
 /// Re-encrypts the envelope keys of every checkpoint of `target`

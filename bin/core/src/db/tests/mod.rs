@@ -171,6 +171,7 @@ mod schema_checks;
 mod secret_mappings;
 mod secret_providers;
 mod signing_keys;
+mod split_keys;
 mod subtrees;
 mod supporter;
 mod tokens;
@@ -232,6 +233,7 @@ use schema_checks::*;
 use secret_mappings::*;
 use secret_providers::*;
 use signing_keys::*;
+use split_keys::*;
 use subtrees::*;
 use supporter::*;
 use tokens::*;
@@ -447,6 +449,7 @@ fn set_default_key(
     provider: None,
     default: Some(default),
     app: None,
+    parts: None,
   }
 }
 
@@ -672,11 +675,11 @@ async fn full_db_suite(pool: PgPool) {
 
   // Stack: this one future is only ~18 KiB, but in unoptimized
   // builds every level of the poll chain keeps all of its
-  // temporaries alive, and the peak was measured at 2-3 MiB —
-  // past the 2 MiB test-thread default (boxing each suite, as the
-  // runner does, bought ~1 MiB, no more). `.cargo/config.toml`
-  // reserves 16 MiB per test thread instead, so suites can keep
-  // growing.
+  // temporaries alive. The peak, the Vault KV suite's, was measured
+  // at 2-3 MiB once, and just over 16 MiB by 2026-11 — far past the
+  // 2 MiB test-thread default (boxing each suite, as the runner
+  // does, bought ~1 MiB, no more). `.cargo/config.toml` reserves
+  // 32 MiB per test thread instead, so suites can keep growing.
 
   let mut suites = runner::Suites::from_env();
 
@@ -727,6 +730,7 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, interpolation_uninitialized_key_suite());
   suite!(suites, key_initialization_suite());
   suite!(suites, encryption_key_delete_suite());
+  suite!(suites, split_keys_suite());
   suite!(suites, encryption_key_usage_suite(&encryption_key));
   suite!(suites, filesystem_key_rotation_suite(&encryption_key));
   suite!(suites, environments_suite(&encryption_key));

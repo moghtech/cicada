@@ -456,6 +456,12 @@ pub fn encryption_key_record(
     path: r.try_get("path")?,
     provider: get_opt_id::<ProviderId>(r, "provider")?,
     provider_name: r.try_get("provider_name")?,
+    parts: r
+      .try_get::<Vec<Uuid>, _>("parts")?
+      .into_iter()
+      .map(|id| EncryptionKeyId::from_u128(id.as_u128()))
+      .collect(),
+    part_names: r.try_get("part_names")?,
     key_id: r.try_get("key_id")?,
     verification: r.try_get("verification")?,
     verification_encrypted: r.try_get("verification_encrypted")?,
@@ -589,12 +595,22 @@ pub const PROVIDER_RECORD_COLS: &str = "*, (SELECT k.name \
   FROM encryption_keys k \
   WHERE k.id = providers.encryption_key) AS encryption_key_name";
 
-/// `*` plus the key's `provider_name`: the columns of an unaliased
-/// `FROM encryption_keys` select or `RETURNING` mapped by
-/// [encryption_key_record].
+/// `*` plus the key's `provider_name`, and a Split key's `parts`
+/// with their `part_names` (in position order, empty for every other
+/// kind): the columns of an unaliased `FROM encryption_keys` select
+/// or `RETURNING` mapped by [encryption_key_record]. A `RETURNING`
+/// sees the shares as they were before its statement, so a write
+/// replacing them does so ahead of the key row's own write.
 pub const ENCRYPTION_KEY_RECORD_COLS: &str = "*, (SELECT p.name \
   FROM providers p \
-  WHERE p.id = encryption_keys.provider) AS provider_name";
+  WHERE p.id = encryption_keys.provider) AS provider_name, \
+  ARRAY(SELECT kp.encryption_key FROM encryption_key_parts kp \
+    WHERE kp.split_key = encryption_keys.id \
+    ORDER BY kp.position) AS parts, \
+  ARRAY(SELECT pk.name FROM encryption_key_parts kp \
+    JOIN encryption_keys pk ON pk.id = kp.encryption_key \
+    WHERE kp.split_key = encryption_keys.id \
+    ORDER BY kp.position) AS part_names";
 
 /// `*` plus the checkpoint's `encryption_key_name`: the columns of
 /// an unaliased `FROM checkpoints` select or `RETURNING` mapped by

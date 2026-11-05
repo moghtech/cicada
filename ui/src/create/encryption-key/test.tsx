@@ -33,19 +33,28 @@ vi.mock("cicada_client", async (importOriginal) => {
   };
 });
 
-/** A persisted draft of a Disk key: a path on the Core host. */
-function restoreDiskDraft() {
+/** Persists a draft of the create form. */
+function restoreDraft(draft: object) {
   window.localStorage.setItem(
-    draftStorageKey("test-user", "create-encryption-key-draft-v4"),
+    draftStorageKey("test-user", "create-encryption-key-draft-v5"),
     JSON.stringify({
-      name: "disk-key",
-      kind: Types.EncryptionKeyKind.Disk,
       cipher: Types.EncryptionKeyCipher.XChaCha20Poly1305,
       key: "",
-      path: "/var/lib/cicada/disk.key",
+      path: "",
       provider: "",
+      parts: [],
+      ...draft,
     }),
   );
+}
+
+/** A persisted draft of a Disk key: a path on the Core host. */
+function restoreDiskDraft() {
+  restoreDraft({
+    name: "disk-key",
+    kind: Types.EncryptionKeyKind.Disk,
+    path: "/var/lib/cicada/disk.key",
+  });
 }
 
 beforeAll(installDomShims);
@@ -232,5 +241,139 @@ describe("CreateEncryptionKey on a Vault provider", () => {
     fireEvent.submit(submit().closest("form")!);
     expect(await screen.findByText(/full location/)).toBeVisible();
     expect(mocks.write).not.toHaveBeenCalled();
+  });
+});
+
+describe("CreateEncryptionKey Split keys", () => {
+  /** The keys listed: the parts to pick from. */
+  const KEYS = [
+    { id: "k1", name: "key-one", kind: Types.EncryptionKeyKind.Memory },
+    { id: "k2", name: "key-two", kind: Types.EncryptionKeyKind.Disk },
+    { id: "k3", name: "key-three", kind: Types.EncryptionKeyKind.Disk },
+  ];
+
+  /** Serves the keys, and what a non-admin holds (`GetMyAccess`). */
+  function serve(grants: { capability: string; ids: string[] }[] = []) {
+    mocks.read.mockImplementation(async (type) => {
+      switch (type) {
+        case "ListEncryptionKeys":
+          return KEYS;
+        case "GetMyAccess":
+          return {
+            admin: mocks.admin.value,
+            grants: grants.map((grant) => ({ ...grant, all: false })),
+          };
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+  }
+
+  /** Opens the form on a Split key draft; the other kinds' fields
+   * hold leftovers, which must not be sent. */
+  async function openSplitForm() {
+    restoreDraft({
+      name: "split-key",
+      kind: Types.EncryptionKeyKind.Split,
+      path: "/var/lib/cicada/left-over.key",
+      provider: "kp1",
+    });
+    renderApp(<CreateEncryptionKey />);
+    fireEvent.click(screen.getByRole("button", { name: "Create Key" }));
+    await screen.findByLabelText(/^Name/);
+  }
+
+  /** Opens the parts picker. */
+  const openParts = () =>
+    fireEvent.click(screen.getByRole("combobox", { name: /^Parts/ }));
+
+  it("sends the picked parts, and nothing of the other kinds", async () => {
+    serve();
+    mocks.write.mockResolvedValue({
+      id: "k9",
+      name: "split-key",
+      kind: Types.EncryptionKeyKind.Split,
+      key: null,
+    });
+    await openSplitForm();
+    openParts();
+    fireEvent.click(await screen.findByRole("option", { name: "key-one" }));
+    // One part is no split.
+    expect(submit()).toBeDisabled();
+    fireEvent.click(screen.getByRole("option", { name: "key-two" }));
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("CreateEncryptionKey", {
+        name: "split-key",
+        kind: Types.EncryptionKeyKind.Split,
+        cipher: Types.EncryptionKeyCipher.XChaCha20Poly1305,
+        parts: ["k1", "k2"],
+      }),
+    );
+    // No key material is shown: the form closes.
+    await waitFor(() =>
+      expect(screen.queryByLabelText(/^Name/)).not.toBeInTheDocument(),
+    );
+  });
+
+  it("sends a provided pre-existing key along", async () => {
+    serve();
+    mocks.write.mockResolvedValue({ id: "k9", name: "split-key" });
+    await openSplitForm();
+    openParts();
+    fireEvent.click(await screen.findByRole("option", { name: "key-one" }));
+    fireEvent.click(screen.getByRole("option", { name: "key-two" }));
+    fireEvent.change(screen.getByLabelText(/^Pre-existing Key/), {
+      target: { value: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateEncryptionKey",
+        expect.objectContaining({
+          key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          parts: ["k1", "k2"],
+        }),
+      ),
+    );
+  });
+
+  /** A part is referenced: it takes `encryption_key:attach` on it. */
+  it("offers the keys the client may attach", async () => {
+    mocks.admin.value = false;
+    serve([{ capability: "encryption_key:attach", ids: ["k1", "k3"] }]);
+    await openSplitForm();
+    openParts();
+    await screen.findByRole("option", { name: "key-one" });
+    expect(
+      screen.getAllByRole("option").map((option) => option.textContent),
+    ).toEqual(["key-one", "key-three"]);
+  });
+
+  it("sends no parts for another kind", async () => {
+    serve();
+    mocks.write.mockResolvedValue({ id: "k1", name: "disk-key", key: "m" });
+    restoreDraft({
+      name: "disk-key",
+      kind: Types.EncryptionKeyKind.Disk,
+      parts: ["k1", "k2"],
+    });
+    renderApp(<CreateEncryptionKey />);
+    fireEvent.click(screen.getByRole("button", { name: "Create Key" }));
+    await screen.findByLabelText(/^Name/);
+    expect(
+      screen.queryByRole("combobox", { name: /^Parts/ }),
+    ).not.toBeInTheDocument();
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("CreateEncryptionKey", {
+        name: "disk-key",
+        kind: Types.EncryptionKeyKind.Disk,
+        cipher: Types.EncryptionKeyCipher.XChaCha20Poly1305,
+      }),
+    );
   });
 });

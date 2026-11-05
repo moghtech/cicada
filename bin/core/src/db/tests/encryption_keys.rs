@@ -175,6 +175,7 @@ pub(super) async fn encryption_keys_suite()
       default: None,
       app: None,
       cipher: None,
+      parts: None,
     }
     .resolve(&args)
     .await
@@ -196,6 +197,7 @@ pub(super) async fn encryption_keys_suite()
       default: false,
       app: false,
       cipher: None,
+      parts: Vec::new(),
     }
     .resolve(&args)
     .await
@@ -218,6 +220,7 @@ pub(super) async fn encryption_keys_suite()
       default: false,
       app: false,
       cipher: None,
+      parts: Vec::new(),
     }
     .resolve(&args)
     .await
@@ -234,6 +237,7 @@ pub(super) async fn encryption_keys_suite()
       default: false,
       app: false,
       cipher: None,
+      parts: Vec::new(),
     }
     .resolve(&args)
     .await
@@ -1212,6 +1216,7 @@ pub(super) async fn key_initialization_suite() {
     key_id: None,
     default: false,
     app: false,
+    parts: Vec::new(),
   }
   .resolve(&admin)
   .await
@@ -1291,6 +1296,7 @@ pub(super) async fn key_initialization_suite() {
     key_id: None,
     default: false,
     app: false,
+    parts: Vec::new(),
   }
   .resolve(&admin)
   .await
@@ -1310,6 +1316,7 @@ pub(super) async fn key_initialization_suite() {
     key_id: None,
     default: false,
     app: false,
+    parts: Vec::new(),
   }
   .resolve(&admin)
   .await
@@ -1509,6 +1516,7 @@ pub(super) async fn encryption_key_delete_suite() {
     key_id: None,
     default: false,
     app: false,
+    parts: Vec::new(),
   };
   let err = disk_create("delete-key-disk-refused", &key_file)
     .resolve(&manager)
@@ -1530,6 +1538,7 @@ pub(super) async fn encryption_key_delete_suite() {
     key_id: None,
     default: false,
     app: false,
+    parts: Vec::new(),
   }
   .resolve(&admin)
   .await
@@ -1548,6 +1557,7 @@ pub(super) async fn encryption_key_delete_suite() {
     key_id: None,
     default: false,
     app: false,
+    parts: Vec::new(),
   }
   .resolve(&admin)
   .await
@@ -1561,6 +1571,7 @@ pub(super) async fn encryption_key_delete_suite() {
     cipher: None,
     default: None,
     app: None,
+    parts: None,
   };
   // A manager can't point the key at another file (403 before
   // the file is read), but re-sending the key's own path, or leaving
@@ -2129,6 +2140,7 @@ pub(super) async fn vault_key_create_suite() {
       app: false,
       kms: false,
       cipher: None,
+      parts: Vec::new(),
     }
   };
 
@@ -2322,6 +2334,7 @@ pub(super) async fn plain_names_suite() {
     app: false,
     kms: false,
     cipher: None,
+    parts: Vec::new(),
   };
   bad_request(key("  ").resolve(&admin).await, "a blank key name");
   let trimmed = key(" pn-key ").resolve(&admin).await.unwrap();

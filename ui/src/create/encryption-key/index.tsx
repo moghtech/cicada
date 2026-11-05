@@ -9,11 +9,24 @@ import {
   CreateEncryptionKeyValues,
   kindInitialValues,
   kindValidators,
+  MAX_PARTS,
+  partsError,
+  partsShareCustodian,
   providerModule,
   type ProviderSettings,
+  SHARED_CUSTODIAN,
 } from "@/kinds/encryption-key";
+import IdMultiSelector from "@/components/id-multi-selector";
 import ResourceSelector from "@/components/resource-selector";
-import { Button, PasswordInput, Select, Stack, TextInput } from "@mantine/core";
+import {
+  Alert,
+  Button,
+  PasswordInput,
+  Select,
+  Stack,
+  Text,
+  TextInput,
+} from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -28,6 +41,7 @@ const EMPTY_DRAFT: CreateEncryptionKeyValues = {
   key: "",
   path: "",
   provider: "",
+  parts: [],
   ...kindInitialValues(),
 };
 
@@ -61,16 +75,15 @@ export default function CreateEncryptionKey({
     settings: { kv_mount: provider.kv_mount },
   };
   // A provider page's draft is its own, so it never carries another
-  // provider's kind specific fields. v4: the remote kinds collapsed
-  // into External, so older drafts may hold kinds that no longer
-  // exist.
+  // provider's kind specific fields. v5: a Split key's parts are a
+  // list, which older drafts lack.
   return (
     <CreateDraftPopover
       label="Create Key"
       draftKey={
         provider
-          ? `create-encryption-key-draft-v4-${provider.id}`
-          : "create-encryption-key-draft-v4"
+          ? `create-encryption-key-draft-v5-${provider.id}`
+          : "create-encryption-key-draft-v5"
       }
       emptyDraft={EMPTY_DRAFT}
       scroll={false}
@@ -105,7 +118,19 @@ function CreateEncryptionKeyForm({
   );
   const [kind, setKind] = useState(lock ? empty.kind : draft.kind);
   const [provider, setProvider] = useState(lock?.provider ?? draft.provider);
+  const [parts, setParts] = useState(draft.parts ?? empty.parts);
   const external = kind === Types.EncryptionKeyKind.External;
+  const split = kind === Types.EncryptionKeyKind.Split;
+  // The picked parts' kinds and providers tell whether they share a
+  // custodian. Keys are few: the listing the key links share.
+  const keys = useRead(
+    "ListEncryptionKeys",
+    { limit: 0 },
+    { enabled: split && parts.length > 0 },
+  ).data;
+  const sharedCustodian =
+    split &&
+    partsShareCustodian(keys?.filter((key) => parts.includes(key.id)) ?? []);
   // The selected provider's kind picks the module (fields,
   // validators, what is sent). The selector issues the same read
   // for its label, so this is served from the query cache; a lock
@@ -150,6 +175,10 @@ function CreateEncryptionKeyForm({
         (!provider || !KindModule)
           ? "External keys need a provider serving encryption keys"
           : null,
+      parts: (parts, values) =>
+        values.kind === Types.EncryptionKeyKind.Split
+          ? partsError(parts)
+          : null,
     },
     // Pre-existing `key` is master key material: it may never sit
     // in localStorage, so it is stripped from the draft.
@@ -165,6 +194,8 @@ function CreateEncryptionKeyForm({
         });
         inv(["ListEncryptionKeys"]);
         setDraft(empty);
+        // A Split key's material is never handed out: its parts'
+        // backups are its backup.
         if (
           key &&
           (key.kind === Types.EncryptionKeyKind.Memory ||
@@ -183,6 +214,7 @@ function CreateEncryptionKeyForm({
     setDraft(empty);
     setKind(empty.kind);
     setProvider(empty.provider);
+    setParts(empty.parts);
   };
 
   if (created?.key) {
@@ -216,6 +248,9 @@ function CreateEncryptionKeyForm({
             }
             if (values.kind === Types.EncryptionKeyKind.External) {
               fields.add("provider");
+            }
+            if (values.kind === Types.EncryptionKeyKind.Split) {
+              fields.add("parts");
             }
             for (const field of Object.keys(KindModule?.initialValues ?? {})) {
               fields.add(field);
@@ -294,6 +329,33 @@ function CreateEncryptionKeyForm({
           emptyText="No providers serving encryption keys."
           withinPortal={false}
         />
+      )}
+      {split && (
+        <IdMultiSelector
+          type="EncryptionKey"
+          attaches
+          value={parts}
+          onChange={(ids) => {
+            setParts(ids);
+            form.setFieldValue("parts", ids);
+          }}
+          error={form.errors.parts}
+          maxValues={MAX_PARTS}
+          withAsterisk
+          label="Parts"
+          description="The keys this key is split across."
+          comboboxProps={{ withinPortal: false }}
+        />
+      )}
+      {sharedCustodian && (
+        <Alert color="yellow" p="xs">
+          {SHARED_CUSTODIAN}
+        </Alert>
+      )}
+      {split && (
+        <Text size="sm" c="dimmed">
+          Each part's backup is this key's backup.
+        </Text>
       )}
       {KindModule?.Fields && <KindModule.Fields form={form} />}
       {!KindModule?.hideKeyInput && (

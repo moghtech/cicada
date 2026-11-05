@@ -4,11 +4,25 @@ import {
   EncryptionKeyKindInfo,
   kindDescription,
   kindInitializable,
+  MAX_PARTS,
+  partsError,
+  partsShareCustodian,
+  SHARED_CUSTODIAN,
 } from "@/kinds/encryption-key";
 import { kindLabel } from "@/kinds/provider";
+import EditInModal from "@/components/edit-in-modal";
+import IdMultiSelector from "@/components/id-multi-selector";
+import PartLink from "@/components/part-link";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { keyLoadChain } from "@/lib/provider";
+import {
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useSplitKeyParts,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { DISK_PATH_ADMIN, hostPathDescription } from "@/lib/host-paths";
 import { formatBytes } from "@/lib/format";
@@ -110,6 +124,7 @@ function EncryptionKeyPage() {
   );
   const providerKind = provider?.kind;
   const external = encryptionKey?.kind === Types.EncryptionKeyKind.External;
+  const split = encryptionKey?.kind === Types.EncryptionKeyKind.Split;
 
   const [update, setUpdate] = useDraft<Partial<Types.EncryptionKeyEntity>>(
     encryptionKey && `encryption-key:${encryptionKey.id}`,
@@ -144,10 +159,16 @@ function EncryptionKeyPage() {
   const { mutate: uninit, isPending: uninitPending } = useWrite(
     "UninitializeEncryptionKey",
     {
-      onSuccess: () => {
+      onSuccess: ({ dependents }) => {
         inv(["GetEncryptionKey"], ["ListEncryptionKeys"]);
+        // The keys loading through it (Split keys it is a part of,
+        // External keys behind a provider it bootstraps) went too.
+        const others = dependents?.length ?? 0;
         notifications.show({
-          message: "Uninitialized encryption key",
+          message:
+            others > 0
+              ? `Uninitialized encryption key. Unloaded ${others} other ${others === 1 ? "key" : "keys"} with it.`
+              : "Uninitialized encryption key",
           color: "green",
         });
       },
@@ -364,7 +385,7 @@ function EncryptionKeyPage() {
                 </InfoRow>
               )}
               {canRead &&
-                external &&
+                (external || split) &&
                 !archived &&
                 !loadsByItself(encryptionKey) && (
                   <InfoRow label="Loads by Itself" align="center">
@@ -372,14 +393,17 @@ function EncryptionKeyPage() {
                       No
                     </Badge>
                     <Text size="sm" c="dimmed">
-                      Its provider chain ends at a Memory key (or runs through
-                      an archived one): after a restart it waits for that key.
+                      {split
+                        ? "Not every part loads by itself: after a restart it waits for the parts that don't."
+                        : "Its provider chain ends at a Memory key (or runs through an archived one): after a restart it waits for that key."}
                     </Text>
                   </InfoRow>
                 )}
               <TimestampRows record={encryptionKey} />
             </Stack>
           </Section>
+
+          {split && <SplitKeyParts encryptionKey={encryptionKey} />}
 
           {!archived && usage && (canRotate || canAttach) && (
             <BulkMove
@@ -411,9 +435,14 @@ function EncryptionKeyPage() {
               custody={canCustody}
               providerLocked={!canCustody}
               reencrypted={usage && reencryptedVolume(usage)}
-              onSave={() =>
-                updateEncryptionKey({ id: encryptionKey.id, ...update })
-              }
+              onSave={async () => {
+                const refused = update.parts && partsError(update.parts);
+                if (refused) {
+                  notifications.show({ message: refused, color: "red" });
+                  throw new Error(refused);
+                }
+                await updateEncryptionKey({ id: encryptionKey.id, ...update });
+              }}
             />
           )}
 
@@ -430,7 +459,7 @@ function EncryptionKeyPage() {
 
 /** The editable settings: the default and app flags, the cipher,
  * and the kind specific location (Disk key file, External key
- * provider).
+ * provider, Split key parts).
  * Only edited fields land in `update`, so the draft is a valid
  * UpdateEncryptionKey body as is. */
 function EncryptionKeyConfig({
@@ -468,7 +497,8 @@ function EncryptionKeyConfig({
   /** Only an admin changes the app flag or sets an absolute key
    * file path. */
   admin: boolean;
-  /** `encryption_key:custody` on the key: the kms flag. */
+  /** `encryption_key:custody` on the key: the kms flag, and a Split
+   * key's parts. */
   custody: boolean;
   /** What a change of the cipher re-encrypts, once the usage is
    * loaded (`encryption_key:read`). */
@@ -478,6 +508,7 @@ function EncryptionKeyConfig({
   const disk = encryptionKey.kind === Types.EncryptionKeyKind.Disk;
   const external = encryptionKey.kind === Types.EncryptionKeyKind.External;
   const memory = encryptionKey.kind === Types.EncryptionKeyKind.Memory;
+  const split = encryptionKey.kind === Types.EncryptionKeyKind.Split;
   const selfLoading = loadsByItself(encryptionKey);
   const providerLabel = providerKind && kindLabel(providerKind);
   const original: Types.EncryptionKeyEntity = {
@@ -592,9 +623,272 @@ function EncryptionKeyConfig({
                 ) : null,
             },
           },
+          {
+            label: "Parts",
+            labelHidden: true,
+            hidden: !split,
+            fields: {
+              parts: (parts) =>
+                split ? (
+                  <ConfigItem
+                    label="Parts"
+                    description="The keys this key is split across."
+                  >
+                    <PartsPicker
+                      encryptionKey={encryptionKey}
+                      value={parts ?? []}
+                      // The same parts in any order are no change.
+                      onChange={(next) =>
+                        setUpdate(({ parts: _, ...rest }) =>
+                          sameParts(next, encryptionKey.parts ?? [])
+                            ? rest
+                            : { ...rest, parts: next },
+                        )
+                      }
+                      disabled={disabled || !custody}
+                    />
+                  </ConfigItem>
+                ) : null,
+            },
+          },
         ],
       }}
     />
+  );
+}
+
+/** A Split key's parts, in order, with their state: the key loads once
+ * every part does. A part not loaded offers its Initialize to a client
+ * holding `encryption_key:initialize` on it. */
+function SplitKeyParts({
+  encryptionKey,
+}: {
+  encryptionKey: Types.EncryptionKeyEntity;
+}) {
+  const access = useMyAccess();
+  const { parts } = useSplitKeyParts(encryptionKey);
+  const listed = parts.flatMap((part) => (part.listed ? [part.listed] : []));
+  /** Says nothing of a part the client does not list. */
+  const unknown = (
+    <Text size="sm" c="dimmed">
+      Unknown
+    </Text>
+  );
+  return (
+    <Section
+      title="Parts"
+      icon={<ICONS.EncryptionKey size="1.3rem" />}
+      titleRight={<Badge variant="light">{parts.length}</Badge>}
+      description="The keys this key is split across."
+      mt="md"
+    >
+      {partsShareCustodian(listed) && (
+        <Alert color="yellow" p="xs">
+          {SHARED_CUSTODIAN}
+        </Alert>
+      )}
+      <DataTable
+        tableKey="enckey-parts-v1"
+        data={parts}
+        getRowId={(part) => part.id}
+        columns={[
+          {
+            header: "Part",
+            accessorKey: "name",
+            cell: ({ row }) => <PartLink part={row.original} />,
+          },
+          {
+            // Where the part lives: an External key's provider, else
+            // its kind.
+            header: "Provider",
+            id: "provider",
+            cell: ({ row }) => {
+              const { listed } = row.original;
+              if (!listed) return unknown;
+              return listed.provider ? (
+                <ResourceLink
+                  type="Provider"
+                  id={listed.provider}
+                  name={listed.provider_name}
+                />
+              ) : (
+                <Text size="sm" c="dimmed">
+                  {fmtUpperCamelcase(listed.kind)}
+                </Text>
+              );
+            },
+          },
+          {
+            header: "Status",
+            id: "status",
+            cell: ({ row }) => {
+              const { id, listed } = row.original;
+              if (!listed) return unknown;
+              return listed.initialized ? (
+                <Badge color="Good" variant="light">
+                  Ready
+                </Badge>
+              ) : (
+                <Group gap="xs" wrap="nowrap">
+                  <Badge color="Critical" variant="light">
+                    Uninitialized
+                  </Badge>
+                  {allows(access, "encryption_key:initialize", id) && (
+                    <InitializeEncryptionKey
+                      key_id={id}
+                      target={InitializePartButton}
+                    />
+                  )}
+                </Group>
+              );
+            },
+          },
+          {
+            header: "Loads by Itself",
+            id: "self_loading",
+            cell: ({ row }) => {
+              const { listed } = row.original;
+              if (!listed) return unknown;
+              return loadsByItself(listed) ? (
+                <Text size="sm">Yes</Text>
+              ) : (
+                <Badge color="Warning" variant="light">
+                  No
+                </Badge>
+              );
+            },
+          },
+        ]}
+      />
+    </Section>
+  );
+}
+
+/** A part's Initialize, beside its status. */
+function InitializePartButton({ onClick }: { onClick?: () => void }) {
+  return (
+    <Button
+      size="compact-xs"
+      variant="light"
+      leftSection={<ICONS.Add size="0.8rem" />}
+      onClick={onClick}
+    >
+      Initialize
+    </Button>
+  );
+}
+
+/** Whether two lists of parts hold the same keys, in any order. */
+function sameParts(a: string[], b: string[]) {
+  return a.length === b.length && a.every((part) => b.includes(part));
+}
+
+/** A Split key's parts read inline, edited in a modal: the keys the
+ * client may attach are offered, except the key itself and the keys
+ * loading through it (Core refuses a loop). */
+function PartsPicker({
+  encryptionKey,
+  value,
+  onChange,
+  disabled,
+}: {
+  encryptionKey: Types.EncryptionKeyEntity;
+  value: string[];
+  onChange: (parts: string[]) => void;
+  disabled: boolean;
+}) {
+  // Keys are few: the listing the key links share. The picked parts
+  // read their state from it.
+  const keys = useRead("ListEncryptionKeys", { limit: 0 }).data;
+  // The saved parts' names: a part the client does not list still
+  // reads by name.
+  const names = Object.fromEntries(
+    (encryptionKey.parts ?? []).map((part, index) => [
+      part,
+      encryptionKey.part_names?.[index] ?? part,
+    ]),
+  );
+  return (
+    <EditInModal
+      label="Parts"
+      summary={
+        value.length > 0 ? (
+          <Group gap="md">
+            {value.map((id) => {
+              const listed = keys?.find((key) => key.id === id);
+              const name = names[id] ?? listed?.name ?? id;
+              return <PartLink key={id} part={{ id, name, listed }} />;
+            })}
+          </Group>
+        ) : (
+          <Text c="dimmed">None.</Text>
+        )
+      }
+      disabled={disabled}
+      size="lg"
+    >
+      <PartsEditor
+        encryptionKey={encryptionKey}
+        value={value}
+        onChange={onChange}
+        names={names}
+        keys={keys}
+      />
+    </EditInModal>
+  );
+}
+
+/** The parts picker's editor ([PartsPicker]). */
+function PartsEditor({
+  encryptionKey,
+  value,
+  onChange,
+  names,
+  keys,
+}: {
+  encryptionKey: Types.EncryptionKeyEntity;
+  value: string[];
+  onChange: (parts: string[]) => void;
+  names: Record<string, string>;
+  keys: Types.EncryptionKeyEntity[] | undefined;
+}) {
+  const access = useMyAccess();
+  // The providers tell which keys load through a provider this key
+  // bootstraps.
+  const providers = useRead(
+    "ListProviders",
+    { limit: 0 },
+    { enabled: holds(access, "provider:list") },
+  ).data;
+  const loops = useMemo(
+    () =>
+      (keys ?? [])
+        .filter((key) =>
+          keyLoadChain(key, keys, providers).keys.has(encryptionKey.id),
+        )
+        .map((key) => key.id),
+    [keys, providers, encryptionKey.id],
+  );
+  const picked = keys?.filter((key) => value.includes(key.id)) ?? [];
+  return (
+    <Stack gap="xs">
+      <IdMultiSelector
+        type="EncryptionKey"
+        attaches
+        excludeIds={[encryptionKey.id, ...loops]}
+        names={names}
+        value={value}
+        onChange={onChange}
+        maxValues={MAX_PARTS}
+        error={partsError(value)}
+        aria-label="Parts"
+      />
+      {partsShareCustodian(picked) && (
+        <Alert color="yellow" p="xs">
+          {SHARED_CUSTODIAN}
+        </Alert>
+      )}
+    </Stack>
   );
 }
 
@@ -627,7 +921,8 @@ function StatusBadge({
 type ReencryptedVolume = { items: number; bytes: number };
 
 /** The items holding ciphertext under the key (not the filesystems
- * and environments, which only name it as their key). */
+ * and environments, which only name it as their key). A Split key
+ * using it as a part holds its share under it. */
 function reencryptedVolume(
   usage: Types.GetEncryptionKeyUsageResponse,
 ): ReencryptedVolume {
@@ -640,6 +935,7 @@ function reencryptedVolume(
       usage.login_providers.length +
       (usage.trusted_issuers?.length ?? 0) +
       usage.users.length +
+      (usage.split_keys?.length ?? 0) +
       (usage.supporter_key ? 1 : 0),
     bytes: Number(usage.stored_bytes ?? 0),
   };
@@ -669,6 +965,7 @@ function usageTotal(usage: Types.GetEncryptionKeyUsageResponse) {
     usage.login_providers.length +
     (usage.trusted_issuers?.length ?? 0) +
     usage.users.length +
+    (usage.split_keys?.length ?? 0) +
     (usage.supporter_key ? 1 : 0)
   );
 }
@@ -820,6 +1117,16 @@ function EncryptionKeyUsage({
         link={(user) => ({
           to: `/users/${user.id}`,
           icon: <ICONS.User size="1rem" />,
+        })}
+      />
+
+      <UsageTable
+        title="Split Keys"
+        tableKey="enckey-usage-split-keys-v1"
+        data={usage.split_keys ?? []}
+        link={(key) => ({
+          to: `/encryption-keys/${key.id}`,
+          icon: <ICONS.EncryptionKey size="1rem" />,
         })}
       />
 
@@ -976,9 +1283,10 @@ function appSecretsText(
 }
 
 /** Whether the key loads by itself after a Core restart (the
- * server's `self_loading`: no Memory or archived key on its
- * provider chain), else it waits for an operator. Falls back to
- * the kind for a response without the field. */
+ * server's `self_loading`: no Memory or archived key on its load
+ * chain, through providers and Split key parts), else it waits for
+ * an operator. Falls back to the kind for a response without the
+ * field. */
 function loadsByItself(key: Types.EncryptionKeyEntity) {
   return key.self_loading ?? key.kind !== Types.EncryptionKeyKind.Memory;
 }
@@ -992,7 +1300,7 @@ const NOT_SELF_LOADING =
 
 /** What app secrets on a key which doesn't load by itself mean
  * after a restart. `memory`: the key is a Memory key itself, else
- * the Memory key is further down its provider chain. */
+ * the Memory key is further down its load chain. */
 const restartConsequence = (target: string, memory: boolean) =>
   `After every restart, TOTP only passes with a recovery code and stored login providers show as disabled until ${
     memory ? `${target} is initialized` : `${target} is loaded`
@@ -1018,8 +1326,8 @@ function MoveNote({
   /** App secrets (or the flag) land on a key which doesn't load
    * by itself after a restart. */
   notSelfLoading: boolean;
-  /** The target is a Memory key itself (else an External key whose
-   * provider chain ends at one). */
+  /** The target is a Memory key itself (else a key loading through
+   * one: an External key's provider chain, a Split key's parts). */
   targetMemory: boolean;
   /** The app secrets moving, when known. */
   secrets: string;
@@ -1138,7 +1446,8 @@ function BulkMove({
           `Moved ${moved.filesystems} filesystems, ${moved.environments} environments, ${moved.nodes} files, ` +
           `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
           `${moved.providers} provider credentials, ${moved.login_providers} login provider client secrets, ` +
-          `${moved.trusted_issuers ?? 0} trusted issuer reviewer credentials ` +
+          `${moved.trusted_issuers ?? 0} trusted issuer reviewer credentials, ` +
+          `${moved.split_keys ?? 0} split key shares ` +
           `and ${moved.users} user TOTP secrets.` +
           (moved.supporter_key ? " The supporter key moved too." : ""),
         color: "green",

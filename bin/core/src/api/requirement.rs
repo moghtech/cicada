@@ -338,7 +338,8 @@ pub(crate) fn secret_update(
 }
 
 /// The capabilities of the parts an UpdateEncryptionKey sets: a move
-/// to another provider is the key's custody.
+/// to another provider, and new parts for a Split key, are the key's
+/// custody.
 pub(crate) fn key_update(
   request: &UpdateEncryptionKey,
 ) -> Vec<Capability> {
@@ -352,7 +353,10 @@ pub(crate) fn key_update(
           || request.cipher.is_some(),
         EncryptionKeyUpdate,
       ),
-      (request.provider.is_some(), EncryptionKeyCustody),
+      (
+        request.provider.is_some() || request.parts.is_some(),
+        EncryptionKeyCustody,
+      ),
       (request.name.is_some(), EncryptionKeyRename),
     ],
     EncryptionKeyUpdate,

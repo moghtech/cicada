@@ -84,3 +84,80 @@ describe("MissingKeyNotice", () => {
     );
   });
 });
+
+describe("MissingKeyNotice on a Split key", () => {
+  const SPLIT = {
+    id: "k1",
+    name: "split-key",
+    kind: Types.EncryptionKeyKind.Split,
+    initialized: false,
+    parts: ["k2", "k3", "k4"],
+    part_names: ["disk-part", "mem-part", "unlisted-part"],
+  } as unknown as Types.EncryptionKeyEntity;
+  const KEYS = [
+    SPLIT,
+    {
+      id: "k2",
+      name: "disk-part",
+      kind: Types.EncryptionKeyKind.Disk,
+      initialized: true,
+    },
+    { ...MEMORY, id: "k3", name: "mem-part" },
+  ] as Types.EncryptionKeyEntity[];
+
+  function serve(grants: unknown[] = []) {
+    mocks.read.mockImplementation(async (type, params) => {
+      switch (type) {
+        case "ListEncryptionKeys":
+          return KEYS;
+        case "GetEncryptionKey":
+          return KEYS.find((key) => key.id === (params as { id: string }).id);
+        case "GetMyAccess":
+          return { admin: mocks.admin, grants };
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+  }
+
+  it("names the parts it waits for, and initializes them", async () => {
+    mocks.admin = true;
+    serve();
+    renderApp(<MissingKeyNotice encryptionKey={SPLIT} onInit={() => {}} />);
+    expect(
+      await screen.findByRole("link", { name: "mem-part" }),
+    ).toHaveAttribute("href", "/encryption-keys/k3");
+    // A part the client does not list, by name.
+    expect(screen.getByRole("link", { name: "unlisted-part" })).toHaveAttribute(
+      "href",
+      "/encryption-keys/k4",
+    );
+    // The loaded part needs nothing.
+    expect(
+      screen.queryByRole("link", { name: "disk-part" }),
+    ).not.toBeInTheDocument();
+    // The listed part awaiting initialization alone offers it.
+    expect(
+      await screen.findAllByRole("button", {
+        name: "Initialize Encryption Key",
+      }),
+    ).toHaveLength(1);
+    expect(mocks.read).not.toHaveBeenCalledWith("GetEncryptionKey", {
+      id: "k4",
+    });
+  });
+
+  it("offers a part's Initialize only with encryption_key:initialize on it", async () => {
+    serve([
+      { capability: "encryption_key:initialize", all: false, ids: ["k1"] },
+    ]);
+    renderApp(<MissingKeyNotice encryptionKey={SPLIT} onInit={() => {}} />);
+    await screen.findByRole("link", { name: "mem-part" });
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Initialize Encryption Key" }),
+    ).not.toBeInTheDocument();
+  });
+});

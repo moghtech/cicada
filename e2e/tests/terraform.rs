@@ -14,7 +14,14 @@
 //! configuration change narrows it to the subtree alone. So does a
 //! policy holding a path entry (`"<fs id>/<path>/*"`) on the synced
 //! folder: it reads back as written and named, plans clean, and
-//! `ExplainAccess` names the entry for a user of its group.
+//! `ExplainAccess` names the entry for a user of its group. A split
+//! encryption key over two Disk parts holds a secret of its own:
+//! it plans clean, and the configuration change re-splits it onto
+//! another part in place, the secret still reading back. A bumped
+//! version then replaces one of its parts (a re-split in place, the
+//! old part archived), another replaces the split key itself (the
+//! environment moves onto the new key, the old one archived), and
+//! both bumped at once do both in one apply.
 
 // An integration test links every dependency of the crate.
 #![allow(unused_crate_dependencies)]
@@ -132,6 +139,57 @@ resource "cicada_user" "deployer" {
   username = "tf-deployer"
   password = "deployerpass123"
   groups   = ["deployers"]
+}
+
+# A split key over two Disk parts, holding an environment's secret.
+# The configuration change below re-splits it onto a third part. The
+# versions rotate a part and the split key by replacement.
+resource "terraform_data" "part_one_version" {
+  input = 1 # the part's version
+}
+
+resource "terraform_data" "split_version" {
+  input = 1 # the split key's version
+}
+
+resource "cicada_encryption_key" "part_one" {
+  name = "tf-part-one-v${terraform_data.part_one_version.input}"
+  kind = "Disk"
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.part_one_version]
+  }
+}
+
+resource "cicada_encryption_key" "part_two" {
+  name = "tf-part-two"
+  kind = "Disk"
+}
+
+resource "cicada_encryption_key" "part_three" {
+  name = "tf-part-three"
+  kind = "Disk"
+}
+
+resource "cicada_encryption_key" "split" {
+  name  = "tf-split-v${terraform_data.split_version.input}"
+  kind  = "Split"
+  parts = [cicada_encryption_key.part_one.id, cicada_encryption_key.part_two.id]
+  lifecycle {
+    create_before_destroy = true
+    replace_triggered_by  = [terraform_data.split_version]
+  }
+}
+
+resource "cicada_environment" "split" {
+  name           = "tf-split"
+  encryption_key = cicada_encryption_key.split.id
+}
+
+resource "cicada_secret" "split" {
+  name        = "SPLIT_SECRET"
+  environment = cicada_environment.split.id
+  data        = "under-a-split-key"
 }
 
 data "cicada_environment" "by_path" {
@@ -400,6 +458,17 @@ fn apply_plan_drift_and_destroy() {
       })
       .collect()
   };
+  // The encryption key of the name, as listed.
+  let key_named = |name: &str| -> Value {
+    core
+      .read_raw("ListEncryptionKeys", json!({ "terms": [name] }))
+      .ok()
+      .and_then(|list| list.as_array().cloned())
+      .unwrap_or_default()
+      .into_iter()
+      .find(|key| key["name"] == name)
+      .unwrap_or(Value::Null)
+  };
   let active = |kind: &str, field: &str, name: &str| -> bool {
     core
       .read_raw(kind, json!({}))
@@ -446,6 +515,24 @@ fn apply_plan_drift_and_destroy() {
       .map(String::as_str)
       == Some("hunter2"),
     || format!("{:?}", values("tf-app/tf-prod")),
+  );
+  // `parts` is a set in Terraform: any order.
+  let split = key_named("tf-split-v1");
+  let parts = sorted_strings(&json!(
+    [key_named("tf-part-one-v1"), key_named("tf-part-two")]
+      .map(|part| part["id"].clone())
+  ));
+  checks.check(
+    "the split key exists over its two parts",
+    split["kind"] == "Split"
+      && sorted_strings(&split["parts"]) == parts,
+    || split.to_string(),
+  );
+  checks.check(
+    "the secret under the split key holds its value",
+    values("tf-split").get("SPLIT_SECRET").map(String::as_str)
+      == Some("under-a-split-key"),
+    || format!("{:?}", values("tf-split")),
   );
   checks.check(
     "the filesystem, the policy, the onboarding key and the user exist",
@@ -664,17 +751,19 @@ fn apply_plan_drift_and_destroy() {
   );
 
   // ==== a configuration change ====
-  std::fs::write(
-    tofu.workspace.join("main.tf"),
-    MAIN_TF
-      .replace("\"hunter2\"", "\"hunter3\"")
-      .replace("worker_processes 1;", "worker_processes 2;")
-      .replace(
-        r#"[cicada_environment.app.id, "${cicada_environment.app.id}/*"]"#,
-        r#"["${cicada_environment.app.id}/*"]"#,
-      ),
-  )
-  .unwrap();
+  let changed = MAIN_TF
+    .replace("\"hunter2\"", "\"hunter3\"")
+    .replace("worker_processes 1;", "worker_processes 2;")
+    .replace(
+      r#"[cicada_environment.app.id, "${cicada_environment.app.id}/*"]"#,
+      r#"["${cicada_environment.app.id}/*"]"#,
+    )
+    .replace(
+      "cicada_encryption_key.part_two.id]",
+      "cicada_encryption_key.part_three.id]",
+    );
+  std::fs::write(tofu.workspace.join("main.tf"), &changed).unwrap();
+  let split_before = key_named("tf-split-v1");
   let applied = tofu.apply();
   checks.check(
     "a changed configuration applies in place",
@@ -698,6 +787,146 @@ fn apply_plan_drift_and_destroy() {
       && below["allowed"] == true
       && through_subtree(&below),
     || format!("{tree} / {anchor} / {below}"),
+  );
+  let split = key_named("tf-split-v1");
+  let parts = sorted_strings(&json!(
+    [key_named("tf-part-one-v1"), key_named("tf-part-three")]
+      .map(|part| part["id"].clone())
+  ));
+  checks.check(
+    "the split key re-splits onto the new part in place",
+    applied.stdout.contains("cicada_encryption_key.split")
+      && split["id"] == split_before["id"]
+      && sorted_strings(&split["parts"]) == parts,
+    || format!("{split} / {}", applied.text()),
+  );
+  checks.check(
+    "the secret under it still reads",
+    values("tf-split").get("SPLIT_SECRET").map(String::as_str)
+      == Some("under-a-split-key"),
+    || format!("{:?}", values("tf-split")),
+  );
+  let plan = tofu.plan();
+  checks.check("and re-plans clean", plan.code == 0, || plan.text());
+
+  // ==== a part rotation ====
+  // The docs' "Rotating split keys": a bumped version replaces the
+  // part. The new part is created first, the split key re-splits onto
+  // it in place, and the old part is deleted last (archived).
+  let rotated_part = changed.replace(
+    "input = 1 # the part's version",
+    "input = 2 # the part's version",
+  );
+  std::fs::write(tofu.workspace.join("main.tf"), &rotated_part)
+    .unwrap();
+  let old_part = key_named("tf-part-one-v1");
+  let applied = tofu.apply();
+  let split = key_named("tf-split-v1");
+  let new_part = key_named("tf-part-one-v2");
+  let parts = sorted_strings(&json!(
+    [new_part.clone(), key_named("tf-part-three")]
+      .map(|part| part["id"].clone())
+  ));
+  checks.check(
+    "a bumped part version replaces the part and re-splits the key in place",
+    applied.code == 0
+      && !new_part.is_null()
+      && new_part["id"] != old_part["id"]
+      && split["id"] == split_before["id"]
+      && sorted_strings(&split["parts"]) == parts,
+    || format!("{split} / {new_part} / {}", applied.text()),
+  );
+  checks.check(
+    "the old part is archived",
+    key_named("tf-part-one-v1").is_null(),
+    || key_named("tf-part-one-v1").to_string(),
+  );
+  checks.check(
+    "the secret reads under the rotated part",
+    values("tf-split").get("SPLIT_SECRET").map(String::as_str)
+      == Some("under-a-split-key"),
+    || format!("{:?}", values("tf-split")),
+  );
+  let plan = tofu.plan();
+  checks.check("and re-plans clean", plan.code == 0, || plan.text());
+
+  // ==== a split key rotation ====
+  // A bumped version replaces the split key itself: a new key over
+  // the same parts, the environment moved onto it, the old one
+  // deleted last (archived).
+  let rotated_split = rotated_part.replace(
+    "input = 1 # the split key's version",
+    "input = 2 # the split key's version",
+  );
+  std::fs::write(tofu.workspace.join("main.tf"), &rotated_split)
+    .unwrap();
+  let applied = tofu.apply();
+  let new_split = key_named("tf-split-v2");
+  let environment = environments()
+    .into_iter()
+    .find(|environment| environment["path"] == "tf-split")
+    .unwrap_or_default();
+  checks.check(
+    "a bumped split key version replaces the key over the same parts",
+    applied.code == 0
+      && new_split["kind"] == "Split"
+      && new_split["id"] != split_before["id"]
+      && sorted_strings(&new_split["parts"]) == parts,
+    || format!("{new_split} / {}", applied.text()),
+  );
+  checks.check(
+    "the environment and its secret rest under the new split key",
+    environment["encryption_key"] == new_split["id"]
+      && environment["unrotated_secrets"] == 0
+      && values("tf-split").get("SPLIT_SECRET").map(String::as_str)
+        == Some("under-a-split-key"),
+    || format!("{environment} / {:?}", values("tf-split")),
+  );
+  checks.check(
+    "the old split key is archived",
+    key_named("tf-split-v1").is_null(),
+    || key_named("tf-split-v1").to_string(),
+  );
+  let plan = tofu.plan();
+  checks.check("and re-plans clean", plan.code == 0, || plan.text());
+
+  // ==== both rotations in one apply ====
+  // The new split key is created over the new part, and the old
+  // split key and the old part are deleted after it, in that order.
+  std::fs::write(
+    tofu.workspace.join("main.tf"),
+    rotated_split
+      .replace(
+        "input = 2 # the part's version",
+        "input = 3 # the part's version",
+      )
+      .replace(
+        "input = 2 # the split key's version",
+        "input = 3 # the split key's version",
+      ),
+  )
+  .unwrap();
+  let applied = tofu.apply();
+  let newest_split = key_named("tf-split-v3");
+  let parts = sorted_strings(&json!(
+    [key_named("tf-part-one-v3"), key_named("tf-part-three")]
+      .map(|part| part["id"].clone())
+  ));
+  let environment = environments()
+    .into_iter()
+    .find(|environment| environment["path"] == "tf-split")
+    .unwrap_or_default();
+  checks.check(
+    "both versions bumped at once rotate the part and the split key",
+    applied.code == 0
+      && newest_split["kind"] == "Split"
+      && sorted_strings(&newest_split["parts"]) == parts
+      && environment["encryption_key"] == newest_split["id"]
+      && key_named("tf-split-v2").is_null()
+      && key_named("tf-part-one-v2").is_null()
+      && values("tf-split").get("SPLIT_SECRET").map(String::as_str)
+        == Some("under-a-split-key"),
+    || format!("{newest_split} / {environment} / {}", applied.text()),
   );
   let plan = tofu.plan();
   checks.check("and re-plans clean", plan.code == 0, || plan.text());
@@ -733,7 +962,9 @@ fn apply_plan_drift_and_destroy() {
       && !active("ListPolicies", "name", "tf-app-tree")
       && !active("ListPolicies", "name", "tf-certs-readers")
       && !active("ListOnboardingKeys", "name", "tf-app-onboarding")
-      && !active("ListUsers", "username", "tf-deployer"),
+      && !active("ListUsers", "username", "tf-deployer")
+      && key_named("tf-split-v3").is_null()
+      && key_named("tf-part-one-v3").is_null(),
     || {
       environments()
         .iter()

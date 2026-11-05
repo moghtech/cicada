@@ -207,14 +207,22 @@ type EncryptionKey struct {
 	Kind   string `json:"kind"`
 	Cipher string `json:"cipher"`
 	// The master key (base64url): only the CreateEncryptionKey
-	// response carries it, once; reads never return it.
+	// response carries it, once, and never for a Split key; reads
+	// never return it.
 	Key  *string `json:"key"`
 	Path *string `json:"path"`
 	// External kind: the provider holding the KMS connection.
-	Provider    *string `json:"provider"`
-	KeyId       *string `json:"key_id"`
-	Initialized *bool   `json:"initialized"`
-	Default     bool    `json:"default"`
+	Provider *string `json:"provider"`
+	// Split kind: the parts, in position order, each holding one
+	// share of the master key, encrypted under it. Empty for every
+	// other kind.
+	Parts []string `json:"parts"`
+	// The names of Parts, in the same order (derived when read, so
+	// they follow renames).
+	PartNames   []string `json:"part_names"`
+	KeyId       *string  `json:"key_id"`
+	Initialized *bool    `json:"initialized"`
+	Default     bool     `json:"default"`
 	// The app key: users' TOTP secrets and login providers' client
 	// secrets rest under it.
 	App bool `json:"app"`

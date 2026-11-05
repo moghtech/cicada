@@ -10,7 +10,9 @@ import {
 import { Types } from "cicada_client";
 import { useEffect, useState } from "react";
 import { SCROLLING_PILLS } from "@/lib/form";
+import { allows, useMyAccess } from "@/lib/access";
 import {
+  type CapabilityName,
   SUBTREE_SUFFIX,
   subtreeAnchor,
   subtreeEntry,
@@ -42,6 +44,9 @@ interface Resource {
   label: (item: Item) => string;
   /** The search input width. */
   inputWidth: number;
+  /** The capability a pick referencing the resource takes (see
+   * `attaches`). */
+  attach?: CapabilityName;
 }
 
 const RESOURCES: Record<IdMultiSelectorType, Resource> = {
@@ -56,6 +61,7 @@ const RESOURCES: Record<IdMultiSelectorType, Resource> = {
     placeholder: "Select encryption keys",
     label: (item) => (item as Types.EncryptionKeyEntity).name,
     inputWidth: 160,
+    attach: "encryption_key:attach",
   },
   Environment: {
     list: "ListEnvironments",
@@ -83,6 +89,7 @@ const RESOURCES: Record<IdMultiSelectorType, Resource> = {
     placeholder: "Select providers",
     label: (item) => (item as Types.ProviderRecord).name,
     inputWidth: 160,
+    attach: "provider:attach",
   },
   User: {
     list: "ListUsers",
@@ -104,6 +111,12 @@ export interface IdMultiSelectorProps extends Omit<MultiSelectProps, "data"> {
   /** Labels for the selected values the options do not list (eg. a
    * saved policy's resolved names), by value. */
   names?: Record<string, string>;
+  /** The pick references the keys or providers (eg. a Split key's
+   * parts): only those the client may attach are options. */
+  attaches?: boolean;
+  /** Hide these options (eg. the key being edited). A selected one
+   * stays. */
+  excludeIds?: string[];
 }
 
 /** The check a picked option shows, as the dropdown's own. */
@@ -148,9 +161,13 @@ export default function IdMultiSelector({
   optionDisabled,
   subtrees,
   names,
+  attaches,
+  excludeIds,
   ...props
 }: IdMultiSelectorProps) {
   const resource = RESOURCES[type];
+  const attach = attaches ? resource.attach : undefined;
+  const access = useMyAccess({ enabled: !!attach });
   const [search, setSearch] = useState("");
   // The request type is only known at runtime (the config table),
   // so the read is untyped and narrowed to Item.
@@ -183,12 +200,18 @@ export default function IdMultiSelector({
     }
   }, [items]);
   const selected = value ?? defaultValue ?? [];
-  const options = items?.flatMap(optionsOf).map((option) => ({
-    ...option,
-    // Mantine offers no remove button on a disabled option's pill.
-    disabled:
-      !selected.includes(option.value) && !!optionDisabled?.(option.value),
-  }));
+  const offered = (item: Item) =>
+    !excludeIds?.includes(item.id) &&
+    (!attach || allows(access, attach, item.id));
+  const options = items
+    ?.filter(offered)
+    .flatMap(optionsOf)
+    .map((option) => ({
+      ...option,
+      // Mantine offers no remove button on a disabled option's pill.
+      disabled:
+        !selected.includes(option.value) && !!optionDisabled?.(option.value),
+    }));
   const selectedOnly = selected.filter(
     (value) => !options?.some((option) => option.value === value),
   );

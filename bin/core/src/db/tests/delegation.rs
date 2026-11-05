@@ -2166,6 +2166,7 @@ pub(super) async fn delegation_suite() {
       provider: None,
       default: None,
       app: None,
+      parts: None,
     };
   // `:update` covers the other fields, never a rename or a move.
   UpdateEnvironment {

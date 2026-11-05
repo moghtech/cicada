@@ -608,11 +608,45 @@ function ovhServiceAccountError(
   return clientId && certificate ? OVH_CLIENT_ID_WITH_CERTIFICATE : undefined;
 }
 
-/** The app key's load chain as the lists show it: the app key, the
- * provider it loads through, that provider's bootstrap key, and so
- * on (the server's `encryption_key_chain` from the app key). Only an
- * admin changes the connection or credential of a provider on it
- * (403 otherwise).
+/** A key's load chain as the lists show it: the key, the provider
+ * it loads through and that provider's bootstrap key, a Split key's
+ * parts, and so on from each of those (the server's
+ * `encryption_key_chain`). Every key on it must load for the key to
+ * load. Rows the lists leave out (archived ones, keys and providers
+ * the client does not list) end the walk there. */
+export function keyLoadChain(
+  key: Types.EncryptionKeyEntity | undefined,
+  keys: Types.EncryptionKeyEntity[] | undefined,
+  providers: Types.ProviderRecord[] | undefined,
+): { keys: Set<string>; providers: Set<string> } {
+  const chain = { keys: new Set<string>(), providers: new Set<string>() };
+  // Breadth first: a Split key branches into its parts.
+  const pending = key ? [key] : [];
+  for (let at = 0; at < pending.length; at++) {
+    const next = pending[at];
+    // The server refuses loops; the sets stop a walk regardless.
+    if (chain.keys.has(next.id)) continue;
+    chain.keys.add(next.id);
+    const edges = [...(next.parts ?? [])];
+    const providerId = next.provider;
+    if (providerId && !chain.providers.has(providerId)) {
+      chain.providers.add(providerId);
+      const bootstrap = providers?.find(
+        (provider) => provider.id === providerId,
+      )?.encryption_key;
+      if (bootstrap) edges.push(bootstrap);
+    }
+    for (const id of edges) {
+      const listed = keys?.find((key) => key.id === id);
+      if (listed) pending.push(listed);
+    }
+  }
+  return chain;
+}
+
+/** The app key's load chain as the lists show it ([keyLoadChain]).
+ * Only an admin changes the connection or credential of a provider
+ * on it (403 otherwise).
  *
  * The server guards more than the lists show: the chains of keys a
  * login provider's client secret still rests under, and archived
@@ -625,19 +659,6 @@ export function appKeyLoadChain(
   keys: Set<string>;
   providers: Set<string>;
 } {
-  const chain = { keys: new Set<string>(), providers: new Set<string>() };
   const appKey = keys?.find((key) => key.app);
-  let key = appKey;
-  // The server refuses loops; the sets stop a walk regardless.
-  while (key && !chain.keys.has(key.id)) {
-    chain.keys.add(key.id);
-    const providerId = key.provider;
-    if (!providerId || chain.providers.has(providerId)) break;
-    chain.providers.add(providerId);
-    const bootstrap = providers?.find(
-      (provider) => provider.id === providerId,
-    )?.encryption_key;
-    key = bootstrap ? keys?.find((key) => key.id === bootstrap) : undefined;
-  }
-  return { appKey, ...chain };
+  return { appKey, ...keyLoadChain(appKey, keys, providers) };
 }

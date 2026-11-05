@@ -49,9 +49,17 @@ This is the part backups can't capture. [Memory encryption keys](../encryption.m
 If the key material is lost, no backup brings the encrypted data back. Make sure to store it safely in a password manager or KMS with the same care as the backups themselves, remembering that whoever holds both the database and the encryption keys can decrypt everything.
 :::
 
+## Split encryption keys
+
+A [split key](../encryption.md#split-keys) has no key material of its own. Its shares rest encrypted on the database under their parent encryption keys. Back up the parent key material instead.
+
+:::warning
+Losing any one part loses everything under the split key. Keep each part's backup with a different custodian. Backups of every part in one place hold the whole key which defeats the purpose of a split key.
+:::
+
 ## Restoring a backup
 
 1. Restore the Postgres dump (shown above), with only the database service running.
 2. Restore your Cicada config file, if you use one, and the `keys` volume (or at least the Disk key files on it, `Local.ec` and any you added). The restored files must belong to `65532:65532` (`chown -R 65532:65532`, see [Container user](./advanced.mdx#container-user)).
-3. Start Cicada (`docker compose -p cicada -f cicada/core.compose.yaml up -d`), log in, and initialize each Memory encryption key. Disk keys load from their files on their own. If any are missing, it is reported in the startup log. Reads and writes under missing keys will fail until the file is back.
+3. Start Cicada (`docker compose -p cicada -f cicada/core.compose.yaml up -d`), log in, and initialize each Memory encryption key. Disk keys load from their files on their own. If any are missing, it is reported in the startup log. Reads and writes under missing keys will fail until the key is initialized.
 4. Devices with restored keys reconnect and resume syncing automatically. A device with a lost key needs a [recovery key](./connect-devices.mdx#recovery-keys), or deleted and re-onboarded. So does a device that rotated its key after the backup was taken, since the restored database won't recognize the new key.

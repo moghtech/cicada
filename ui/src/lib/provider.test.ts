@@ -14,6 +14,7 @@ import {
   CLEAR_CREDENTIAL_CONFLICT,
   CLEAR_CREDENTIAL_GIT_ONLY,
   endpointError,
+  keyLoadChain,
   KIND_SERVES,
   kindServes,
   MAX_POLL_INTERVAL_SECS,
@@ -1405,5 +1406,52 @@ describe("appKeyLoadChain", () => {
       [bootstrapped("p1", "b"), bootstrapped("p2", "app")],
     );
     expect([...looped.providers]).toEqual(["p1", "p2"]);
+  });
+
+  it("follows a Split key's parts, and their providers' bootstrap keys", () => {
+    const split = { kind: Types.EncryptionKeyKind.Split };
+    const chain = appKeyLoadChain(
+      [
+        key("app", { ...split, app: true, parts: ["memory", "vault"] }),
+        key("memory", { kind: Types.EncryptionKeyKind.Memory }),
+        key("vault", { provider: "p1" }),
+        key("boot", { ...split, parts: ["disk", "unlisted"] }),
+        key("disk", { kind: Types.EncryptionKeyKind.Disk }),
+        key("other", { provider: "p2" }),
+      ],
+      [bootstrapped("p1", "boot"), bootstrapped("p2", "disk")],
+    );
+    expect([...chain.keys]).toEqual(["app", "memory", "vault", "boot", "disk"]);
+    expect([...chain.providers]).toEqual(["p1"]);
+  });
+
+  it("stops on a loop through parts", () => {
+    const split = { kind: Types.EncryptionKeyKind.Split };
+    const chain = appKeyLoadChain(
+      [
+        key("app", { ...split, app: true, parts: ["a", "b"] }),
+        key("a", { ...split, parts: ["app", "b"] }),
+        key("b", { provider: "p1" }),
+      ],
+      [bootstrapped("p1", "a")],
+    );
+    expect([...chain.keys]).toEqual(["app", "a", "b"]);
+    expect([...chain.providers]).toEqual(["p1"]);
+  });
+});
+
+describe("keyLoadChain", () => {
+  it("walks from any key, and from none to nothing", () => {
+    const keys = [
+      { id: "s", kind: Types.EncryptionKeyKind.Split, parts: ["m", "e"] },
+      { id: "m", kind: Types.EncryptionKeyKind.Memory },
+      { id: "e", kind: Types.EncryptionKeyKind.External, provider: "p1" },
+    ] as Types.EncryptionKeyEntity[];
+    expect([...keyLoadChain(keys[0], keys, []).keys]).toEqual(["s", "m", "e"]);
+    // Without the providers, a provider's bootstrap key is unknown.
+    expect([...keyLoadChain(keys[2], keys, undefined).providers]).toEqual([
+      "p1",
+    ]);
+    expect(keyLoadChain(undefined, keys, []).keys.size).toBe(0);
   });
 });

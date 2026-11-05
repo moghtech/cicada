@@ -459,11 +459,11 @@ var environmentId = stringvalidator.RegexMatches(
 // TestEnumsMatchTheApiTypes checks it against that enum's typeshare
 // export in client/ts/src/types.ts.
 var (
-	providerKinds        = []string{"OvhKms", "Barbican", "Vault", "Cicada", "Git"} // ProviderKind
-	encryptionKeyKinds   = []string{"Memory", "Disk", "Database", "External"}       // EncryptionKeyKind
-	encryptionKeyCiphers = []string{"XChaCha20Poly1305", "Aes256Gcm"}               // EncryptionKeyCipher
-	nodeKinds            = []string{"File", "Folder"}                               // NodeKind
-	secretMappingModes   = []string{"Map", "Path"}                                  // SecretMappingMode
+	providerKinds        = []string{"OvhKms", "Barbican", "Vault", "Cicada", "Git"}    // ProviderKind
+	encryptionKeyKinds   = []string{"Memory", "Disk", "Database", "External", "Split"} // EncryptionKeyKind
+	encryptionKeyCiphers = []string{"XChaCha20Poly1305", "Aes256Gcm"}                  // EncryptionKeyCipher
+	nodeKinds            = []string{"File", "Folder"}                                  // NodeKind
+	secretMappingModes   = []string{"Map", "Path"}                                     // SecretMappingMode
 
 	// CheckpointingMode and InterpolationMode.
 	checkpointingModes = []string{"Inherit", "Enabled", "Disabled"}

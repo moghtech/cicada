@@ -1129,6 +1129,7 @@ pub(super) async fn app_key_remainder_suite() {
     default: false,
     app: true,
     cipher: None,
+    parts: Vec::new(),
   }
   .resolve(&write_args(admin.clone()))
   .await

@@ -186,10 +186,10 @@ pub fn get_encryption_key_usage() {}
 /// caller's own listings show it: the filesystems and environments
 /// it lists, the nodes and secrets (and their checkpoints) of the
 /// ones whose files and secrets it lists, the providers it lists
-/// (redacted without `provider:read`), and the users its `user:read`
-/// reaches. The login providers come without their configuration to
-/// anyone but an admin. `in_use` and `stored_bytes` count
-/// everything.
+/// (redacted without `provider:read`), the Split keys it lists, and
+/// the users its `user:read` reaches. The login providers come
+/// without their configuration to anyone but an admin. `in_use` and
+/// `stored_bytes` count everything.
 /// Response: [GetEncryptionKeyUsageResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -234,6 +234,10 @@ pub struct GetEncryptionKeyUsageResponse {
   /// Whether the supporter key set in the UI (`mogh_supporter`) is
   /// encrypted with this key.
   pub supporter_key: bool,
+  /// Split keys using this key as a part: their share of the master
+  /// key is encrypted with this key.
+  #[serde(default)]
+  pub split_keys: Vec<EncryptionKeyEntity>,
   /// Whether any active item references the key. The lists above
   /// include archived items, which do not count: an active key can
   /// be archived exactly when this is false.

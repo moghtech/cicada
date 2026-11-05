@@ -965,6 +965,13 @@ func TestNormalizedAttributesAreGuarded(t *testing.T) {
 			t.Errorf("policy %s: not guarded by %q", name, want.Description(ctx))
 		}
 	}
+	// And a Split key's parts, ids Core reports back in lowercase.
+	want = setvalidator.ValueStringsAre(encryptionKeyId)
+	attr = resourceSchemaOf(t, &encryptionKeyResource{}).Attributes["parts"]
+	sa, ok = attr.(interface{ SetValidators() []validator.Set })
+	if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
+		t.Errorf("encryption key parts: not guarded by %q", want.Description(ctx))
+	}
 
 	// So does every set of groups, which Core trims.
 	want = setvalidator.ValueStringsAre(space)

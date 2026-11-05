@@ -303,13 +303,13 @@
     "capability": "encryption_key:attach",
     "area": "encryption_key",
     "scope_kind": "encryption_key",
-    "description": "Reference the key from an environment, a filesystem, a checkpoint, a provider credential, or a rotation."
+    "description": "Reference the key from an environment, a filesystem, a checkpoint, a provider credential, a split key, or a rotation."
   },
   {
     "capability": "encryption_key:custody",
     "area": "encryption_key",
     "scope_kind": "encryption_key",
-    "description": "Take custody of the key, which covers moving it to another provider, changing the connection of the provider it lives on, and its kms flag."
+    "description": "Take custody of the key, which covers moving it to another provider, changing the connection of the provider it lives on, changing its parts, and its kms flag."
   },
   {
     "capability": "encryption_key:wrap",

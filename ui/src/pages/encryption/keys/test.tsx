@@ -258,3 +258,68 @@ describe("EncryptionKeysTable on a provider", () => {
     expect(screen.queryByRole("button", { name: "Create Key" })).toBeNull();
   });
 });
+
+describe("EncryptionKeysTable Split keys", () => {
+  /** Split across MEMORY_KEY (awaiting) and a loaded Disk key. */
+  const SPLIT_KEY = {
+    ...MEMORY_KEY,
+    id: "k3",
+    name: "split-key",
+    kind: Types.EncryptionKeyKind.Split,
+    parts: ["k1", "k2"],
+    part_names: ["memory-key", "disk-key"],
+  } as Types.EncryptionKeyEntity;
+  const DISK_KEY = {
+    ...MEMORY_KEY,
+    id: "k2",
+    name: "disk-key",
+    kind: Types.EncryptionKeyKind.Disk,
+    initialized: true,
+  } as Types.EncryptionKeyEntity;
+
+  function serveSplit(keys: Types.EncryptionKeyEntity[]) {
+    mocks.read.mockImplementation(async (type) => {
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "ListEncryptionKeys":
+          return keys;
+        case "GetMyAccess":
+          return { admin: mocks.admin, grants: mocks.grants };
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+  }
+
+  /** The table row of the key `name`. */
+  const row = async (name: string) =>
+    (await screen.findByRole("link", { name })).closest("tr")!;
+
+  it("names the parts an unloaded Split key waits for", async () => {
+    mocks.admin = true;
+    serveSplit([SPLIT_KEY, MEMORY_KEY, DISK_KEY]);
+    renderApp(<EncryptionKeysTable />);
+    const split = await row("split-key");
+    expect(
+      await within(split).findByRole("link", { name: "memory-key" }),
+    ).toHaveAttribute("href", "/encryption-keys/k1");
+    expect(
+      within(split).queryByRole("link", { name: "disk-key" }),
+    ).not.toBeInTheDocument();
+    // Its parts are initialized, not its combined key.
+    expect(
+      within(split).queryByRole("button", { name: "Initialize" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("initializes it like any key with no part waiting", async () => {
+    mocks.admin = true;
+    serveSplit([SPLIT_KEY, { ...MEMORY_KEY, initialized: true }, DISK_KEY]);
+    renderApp(<EncryptionKeysTable />);
+    const split = await row("split-key");
+    expect(
+      await within(split).findByRole("button", { name: "Initialize" }),
+    ).toBeInTheDocument();
+  });
+});

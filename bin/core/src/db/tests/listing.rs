@@ -1280,6 +1280,20 @@ pub(super) async fn sorting_suite() {
     },
   )
   .await;
+  // The default is the creation order, newest first: the version
+  // order the insert trigger numbers.
+  let newest_first = cp::list_checkpoints(
+    CheckpointTarget::Node(file.id.clone()),
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap()
+  .into_iter()
+  .map(|checkpoint| checkpoint.name)
+  .collect::<Vec<_>>();
+  assert_eq!(newest_first, ["sort-cp-c", "sort-cp-b", "sort-cp-a"]);
   check(
     "policies",
     &[

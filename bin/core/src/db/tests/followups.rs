@@ -1202,6 +1202,7 @@ pub(super) async fn lock_races_suite() {
     provider: Some(other.id.clone()),
     default: None,
     app: None,
+    parts: None,
   })
   .await
   .unwrap();
@@ -1237,6 +1238,7 @@ pub(super) async fn lock_races_suite() {
       provider: Some(provider.id.clone()),
       default: None,
       app: None,
+      parts: None,
     }));
   let restored =
     tokio::spawn(ek::restore_encryption_key(restoring.id.clone()));
@@ -1286,6 +1288,7 @@ pub(super) async fn lock_races_suite() {
     provider: Some(provider.id.clone()),
     default: None,
     app: None,
+    parts: None,
   })
   .await
   .unwrap();

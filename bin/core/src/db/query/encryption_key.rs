@@ -161,7 +161,8 @@ pub async fn count_encryption_keys(
 /// providers: as their bootstrap key; login providers, which are
 /// never archived: their client secret), and users whose TOTP
 /// secret is sealed under it (users are never archived either);
-/// both are the app secrets, see [app_encryption_key].
+/// both are the app secrets, see [app_encryption_key]. And active
+/// Split keys it is a part of (holding a share under it).
 ///
 /// Archived items do not count: they keep referencing the key
 /// through its archive (an archived key is not loaded, so their
@@ -193,7 +194,10 @@ const ENCRYPTION_KEY_IN_USE: &str = "SELECT
   OR EXISTS(SELECT 1 FROM users
     WHERE totp_encryption_key = $1)
   OR EXISTS(SELECT 1 FROM supporter_key
-    WHERE encryption_key = $1)";
+    WHERE encryption_key = $1)
+  OR EXISTS(SELECT 1 FROM encryption_key_parts kp
+    JOIN encryption_keys s ON s.id = kp.split_key
+    WHERE kp.encryption_key = $1 AND s.archived IS NULL)";
 
 /// Whether any active item references the key, see
 /// [ENCRYPTION_KEY_IN_USE]. Takes the executor: the delete asks
@@ -738,8 +742,22 @@ pub async fn create_first_encryption_key(
     .transpose()
 }
 
+/// [create_encryption_key_with_shares] without shares: the suites'
+/// (and fixtures') creates of every other kind.
+#[cfg(test)]
 pub async fn create_encryption_key(
   body: CreateEncryptionKeyQuery,
+) -> mogh_error::Result<EncryptionKeyRecord> {
+  create_encryption_key_with_shares(body, &[]).await
+}
+
+/// [create_encryption_key] with a Split key's shares (sealed under
+/// its parts), inserted after the key row on the same transaction:
+/// the key commits with all of its shares or not at all. The schema
+/// checks each share's part (active, no loop, one share each).
+pub async fn create_encryption_key_with_shares(
+  body: CreateEncryptionKeyQuery,
+  shares: &[super::encryption_key_part::NewShare],
 ) -> mogh_error::Result<EncryptionKeyRecord> {
   let provider = body.provider;
   let (default, app) = (body.default, body.app);
@@ -761,11 +779,27 @@ pub async fn create_encryption_key(
   if app {
     clear_key_flag(&mut tx, KeyFlag::App, None).await?;
   }
-  let encryption_key = insert
+  let mut encryption_key = insert
     .fetch_created(&mut *tx)
     .await
     .context("Failed to create EncryptionKey on database")
     .map(|row| encryption_key_record(&row))??;
+  if !shares.is_empty() {
+    let id = id_uuid(&encryption_key.id)?;
+    super::encryption_key_part::insert_shares(&mut tx, id, shares)
+      .await?;
+    // The insert's RETURNING ran before the shares existed: read the
+    // record again for its parts.
+    encryption_key = query_dyn(format!(
+      "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
+      WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .context("Failed to read back the created Split key")
+    .map(|row| encryption_key_record(&row))??;
+  }
   tx.commit()
     .await
     .context("Failed to commit encryption key create")?;
@@ -815,23 +849,78 @@ async fn clear_key_flag(
 pub async fn update_encryption_key(
   body: UpdateEncryptionKey,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
-  update_encryption_key_guarded(body, || Ok(())).await
+  update_encryption_key_guarded(body, || Ok(()), None, || Ok(()))
+    .await
 }
 
 /// Apply an update in one transaction. `may_move` decides a move
 /// onto another provider, on the key row locked (`FOR UPDATE`)
 /// for the update: the handler's admin gate, again on what
-/// the row holds now rather than on its earlier read. An error
-/// rolls the update back.
+/// the row holds now rather than on its earlier read. `shares`, a
+/// Split key's re-split onto `body.parts` (sealed under them), are
+/// decided the same way: they replace the key's shares only when
+/// the locked row's parts differ from `body.parts`, and only once
+/// `may_resplit` passes. An error rolls the update back.
 pub async fn update_encryption_key_guarded(
   body: UpdateEncryptionKey,
   may_move: impl FnOnce() -> mogh_error::Result<()>,
+  shares: Option<&[super::encryption_key_part::NewShare]>,
+  may_resplit: impl FnOnce() -> mogh_error::Result<()>,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to start transaction")?;
+  // A Split key re-split onto other parts, decided on the locked row
+  // like a provider move below: the parts it holds now, not the ones
+  // the handler read. A client re-sending the parts it saw, after a
+  // custodian changed them since, would otherwise split the key back.
+  // Done first, so the update's RETURNING below sees the new parts.
+  if let (Some(parts), Some(shares)) = (&body.parts, shares) {
+    let (kind, archived) = sqlx::query_as::<_, (String, bool)>(
+      "SELECT kind, archived IS NOT NULL FROM encryption_keys \
+      WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("Failed to lock the encryption key")?
+    .context("No encryption key found with given ID")
+    .status_code(StatusCode::NOT_FOUND)?;
+    if kind != EncryptionKeyKind::Split.as_ref() {
+      return Err(
+        anyhow!("'parts' can only be updated on Split kind keys")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    if archived {
+      return Err(
+        anyhow!(
+          "The encryption key was archived meanwhile: restore it \
+          before changing its parts"
+        )
+        .status_code(StatusCode::CONFLICT),
+      );
+    }
+    let current = sqlx::query_scalar::<_, Uuid>(
+      "SELECT encryption_key FROM encryption_key_parts \
+      WHERE split_key = $1",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .context("Failed to query the Split key's parts")?
+    .into_iter()
+    .collect::<HashSet<_>>();
+    let requested =
+      ids_uuid(parts)?.into_iter().collect::<HashSet<_>>();
+    if current != requested {
+      may_resplit()?;
+      super::encryption_key_part::replace_shares(&mut tx, id, shares)
+        .await?;
+    }
+  }
   // A key moving onto another provider: the target stays active
   // until the move commits (see create_encryption_key). Re-sending
   // the key's current provider is no move (the handler treats it
@@ -980,8 +1069,9 @@ pub async fn restore_encryption_key(
 }
 
 /// [restore_encryption_key] on a caller-owned transaction: the
-/// row is locked (`FOR UPDATE`), checked to be archived and its
-/// provider (if any) to be active, renamed
+/// row is locked (`FOR UPDATE`), checked to be archived, its
+/// provider (if any) and its parts (a Split key's) to be active,
+/// renamed
 /// if an active row took its name, and un-archived — nothing
 /// commits here. The batch restore runs every id on one
 /// transaction so a failure rolls back the whole batch.
@@ -1018,6 +1108,12 @@ pub async fn restore_encryption_key_on(
   if let Some(provider) = &encryption_key.provider {
     super::provider::lock_active_provider(tx, id_uuid(provider)?)
       .await?;
+  }
+  // Likewise a Split key loads through its parts: each must be
+  // active, locked (FOR KEY SHARE) against its archive until the
+  // restore commits (409 naming the archived ones).
+  if !encryption_key.parts.is_empty() {
+    ensure_keys_active(tx, &ids_uuid(&encryption_key.parts)?).await?;
   }
 
   let name = free_restored_name(
@@ -1301,20 +1397,33 @@ pub async fn batch_delete_encryption_keys_checked(
       .status_code(StatusCode::FORBIDDEN),
     );
   }
-  for key in &locked {
-    if key.archived.is_none()
-      && encryption_key_in_use(&mut *tx, &key.id).await?
-    {
-      return Err(
-        anyhow!(
-          "Encryption key '{}' is still in use by active items. Move them off of it (or delete them) before archiving.",
-          key.name
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
+  // The Split keys of the batch go first: one archived (or purged)
+  // here no longer holds its parts in use (or pins them by its
+  // shares), so a Split key and its parts archive or purge in one
+  // batch.
+  let (split_keys, rest): (Vec<_>, Vec<_>) =
+    locked.into_iter().partition(|key| key.kind.is_split());
+  let mut affected = Vec::with_capacity(ids.len());
+  for group in [split_keys, rest] {
+    for key in &group {
+      if key.archived.is_none()
+        && encryption_key_in_use(&mut *tx, &key.id).await?
+      {
+        return Err(
+          anyhow!(
+            "Encryption key '{}' is still in use by active items. Move them off of it (or delete them) before archiving.",
+            key.name
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
     }
+    let ids = group
+      .iter()
+      .map(|key| id_uuid(&key.id))
+      .collect::<mogh_error::Result<Vec<_>>>()?;
+    affected.extend(archive_or_purge_keys(&mut tx, &ids).await?);
   }
-  let affected = archive_or_purge_keys(&mut tx, &ids).await?;
   tx.commit()
     .await
     .context("Failed to commit encryption key deletes")?;

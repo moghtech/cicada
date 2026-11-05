@@ -611,6 +611,7 @@ pub(super) async fn cipher_conversion_suite() {
     default: None,
     app: None,
     kms: None,
+    parts: None,
   }
   .resolve(&args)
   .await
@@ -637,6 +638,7 @@ pub(super) async fn cipher_conversion_suite() {
     default: None,
     app: None,
     kms: None,
+    parts: None,
   }
   .resolve(&args)
   .await
@@ -677,6 +679,7 @@ pub(super) async fn cipher_conversion_suite() {
     default: None,
     app: None,
     kms: None,
+    parts: None,
   };
   let converted = update(EncryptionKeyCipher::Aes256Gcm)
     .resolve(&args)
@@ -932,6 +935,7 @@ pub(super) async fn cipher_conversion_suite() {
     default: None,
     app: None,
     kms: None,
+    parts: None,
   }
   .resolve(&args)
   .await

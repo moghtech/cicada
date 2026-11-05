@@ -8,6 +8,7 @@ pub mod dashboard;
 pub mod data_key;
 pub mod device;
 pub mod encryption_key;
+pub mod encryption_key_part;
 pub mod environment;
 pub mod filesystem;
 pub mod filesystem_source;

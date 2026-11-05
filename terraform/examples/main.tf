@@ -291,6 +291,24 @@ resource "cicada_environment_env_file" "prod" {
 #   }
 # }
 #
+# A Split key over two parts: the Memory key `main` (top of this file)
+# and the Vault key above. Its master key is split into one share per
+# part, each stored encrypted under its part, so the key loads only
+# when both do: the database with Vault alone cannot decrypt, and
+# after a Core restart the key waits until `main` is initialized.
+# Losing either part loses everything under the key, so back both up.
+# `parts` implies kind = "Split". Cicada hands no key material out,
+# so there is no keep_generated_key. `parts` changes in place: Cicada
+# splits the same master key across the new parts, which needs
+# encryption_key:custody on the key and encryption_key:attach on each
+# added part. A part rotated by replacement (create_before_destroy, as
+# above) moves the split key onto the new part before the old one goes.
+# resource "cicada_encryption_key" "split" {
+#   name  = "tf-split-key"
+#   parts = [cicada_encryption_key.main.id, cicada_encryption_key.vault.id]
+#   lifecycle { create_before_destroy = true }
+# }
+#
 # A secret mapping: the KV secret at `path` holds every name.
 # resource "cicada_secret_mapping" "vault_prod" {
 #   name        = "tf-vault-prod"

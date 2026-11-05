@@ -24,7 +24,7 @@ use crate::{
   request_body(content = CreateEncryptionKey),
   responses(
     (status = 200, description = "The created encryption key", body = CreateEncryptionKeyResponse),
-    (status = 403, description = "Needs encryption_key:create, and provider:attach on the provider (an absolute Disk path, adopting a Vault location's key, the app and kms flags take an admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:create, provider:attach on the provider, and encryption_key:attach on each part (an absolute Disk path, adopting a Vault location's key, the app and kms flags take an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -33,8 +33,9 @@ pub fn create_encryption_key() {}
 /// Create an encryption key. External keys are created on a key
 /// provider, which holds the KMS connection and credential and
 /// whose kind (OvhKms / Barbican / Vault / Cicada) decides where
-/// the key lives. Needs `encryption_key:create`, and
-/// `provider:attach` on an External key's provider. An absolute
+/// the key lives. Split keys are split across `parts`. Needs
+/// `encryption_key:create`, `provider:attach` on an External key's
+/// provider, and `encryption_key:attach` on each part. An absolute
 /// Disk `path`, adopting a key that already exists, and the `app`
 /// flag take an admin, the `kms` flag `encryption_key:custody` on
 /// every key (see `path`, `app`, `kms`).
@@ -50,10 +51,13 @@ pub struct CreateEncryptionKey {
   pub name: String,
   /// The kind of encryption key. For External keys the
   /// `provider`'s kind decides which KMS holds the key, and what
-  /// `key`, `path` and `key_id` mean.
+  /// `key`, `path` and `key_id` mean. Split keys take `parts`.
   pub kind: EncryptionKeyKind,
   /// Optional pre-existing base64url encoded key.
   /// If not provided, one will be generated.
+  /// For Split kind, whoever provides the key holds the whole key:
+  /// leave it out so that no one does (the response never returns a
+  /// Split key's material).
   /// For Disk kind, written to `path` when no file exists there
   /// yet; an existing file must hold this same key (400
   /// otherwise). For External keys on a Vault provider likewise:
@@ -108,6 +112,15 @@ pub struct CreateEncryptionKey {
   /// Prefer the id: a name re-resolves at every load, so a rename
   /// on the remote could silently retarget it.
   pub key_id: Option<String>,
+  /// Split kind only (required): the parts, two to eight distinct
+  /// active encryption keys of any kind, each loaded (409 while one
+  /// awaits initialization, 503 while one fails to load). The master
+  /// key is split into one share per part, each stored envelope
+  /// encrypted under its part, so the key loads only when every part
+  /// does. A part loading through the new key is refused (400).
+  /// Needs `encryption_key:attach` on each part (403 otherwise).
+  #[serde(default)]
+  pub parts: Vec<EncryptionKeyId>,
   /// Create the key with the `kms` flag: this Core then wraps and
   /// unwraps other Cicada Cores' master keys under it through the
   /// [WrapKey](crate::api::read::WrapKey) /
@@ -144,6 +157,7 @@ crate::redact::debug_redacting!(CreateEncryptionKey {
   path,
   provider,
   key_id,
+  parts,
   kms,
   default,
   app,
@@ -164,7 +178,7 @@ pub type CreateEncryptionKeyResponse = EncryptionKeyRecord;
   request_body(content = UpdateEncryptionKey),
   responses(
     (status = 200, description = "The updated encryption key", body = UpdateEncryptionKeyResponse),
-    (status = 403, description = "Needs encryption_key:update (a new name: encryption_key:rename; a provider move: encryption_key:custody and provider:attach; an absolute Disk path, the app and kms flags take an admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:update (a new name: encryption_key:rename; a provider move: encryption_key:custody and provider:attach; new parts: encryption_key:custody and encryption_key:attach on each added part; an absolute Disk path, the app and kms flags take an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -173,14 +187,14 @@ pub fn update_encryption_key() {}
 /// Update an encryption key. An archived key cannot be made the
 /// default or the app key (400), and a `default` / `app` flag
 /// change racing the key's archive fails with 409: the archive
-/// won, and an archived key holds neither flag. Each part needs its
+/// won, and an archived key holds neither flag. Each field needs its
 /// capability on the key: the settings (`path`, `default`, `app`,
 /// `kms`, `cipher`) `encryption_key:update`, a move to another
-/// provider `encryption_key:custody`, a new name
-/// `encryption_key:rename`. The request needs one of its parts'
-/// capabilities (403 otherwise); a name or provider sent unchanged
-/// needs nothing more. Some fields need more (see `name`, `path`,
-/// `provider`, `app`, `kms`).
+/// provider and new parts `encryption_key:custody`, a new name
+/// `encryption_key:rename`. The request needs one of its fields'
+/// capabilities (403 otherwise); a name, provider or set of parts
+/// sent unchanged needs nothing more. Some fields need more (see
+/// `name`, `path`, `provider`, `parts`, `app`, `kms`).
 /// Response: [UpdateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -229,6 +243,22 @@ pub struct UpdateEncryptionKey {
   /// opens with custody).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provider: Option<ProviderId>,
+  /// Split kind only. Split the key across these parts instead: two
+  /// to eight distinct active encryption keys of any kind, as at
+  /// create. Every part gets a fresh share of the same master key,
+  /// so nothing encrypted under the key changes. The key must be
+  /// loaded (409 while it awaits initialization, 503 while it fails
+  /// to load), and so must each new part; an archived key is
+  /// refused (400), and so is a part loading through the key (400).
+  ///
+  /// Needs `encryption_key:custody` on the key, and
+  /// `encryption_key:attach` on each added part (403 otherwise):
+  /// the parts decide who can load the key. An admin's for a key
+  /// the app secrets load through. The same parts in any order are
+  /// no change, and need neither along with another field (sent
+  /// alone, the request opens with custody).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub parts: Option<Vec<EncryptionKeyId>>,
   /// `true` makes this key the explicit default for newly
   /// encrypted data when no key is picked, taking the flag off any
   /// key currently holding it. `false` unsets it, going back to
@@ -331,7 +361,13 @@ pub fn initialize_encryption_key() {}
 /// For Memory keys, required after every Core startup.
 /// For remote KMS keys, a manual override: submit the backed up
 /// key from the create response when the KMS is unreachable or
-/// gone. Needs `encryption_key:initialize` on the key.
+/// gone. For Split keys, a manual override too: the combined key,
+/// which only exists outside Cicada when it was provided at
+/// create; a Split key otherwise loads once each of its parts
+/// does. Once initialized, the keys that load through this one
+/// (Split keys it is a part of, External keys behind a provider it
+/// bootstraps) are loaded too, best effort.
+/// Needs `encryption_key:initialize` on the key.
 /// Response: [InitializeEncryptionKeyResponse].
 #[typeshare]
 #[derive(Clone, Serialize, Deserialize, Resolve)]
@@ -365,23 +401,28 @@ pub type InitializeEncryptionKeyResponse = NoData;
   request_body(content = UninitializeEncryptionKey),
   responses(
     (status = 200, description = "Encryption key uninitialized", body = UninitializeEncryptionKeyResponse),
-    (status = 403, description = "Needs encryption_key:uninitialize (the app key, a key app secrets rest under or load through, and a kms key take an admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:uninitialize (the app key, a key app secrets rest under or load through, take an admin; a kms key, or one a kms key loads through, encryption_key:custody on the kms key)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn uninitialize_encryption_key() {}
 
 /// Uninitialize an encryption key: drop its material from Core's
-/// memory. A Memory key then awaits initialization again; any
-/// other kind loads again on next use (from its file, row or KMS).
+/// memory, along with every loaded key that loads through it (its
+/// `dependents`: Split keys it is a part of, External keys behind a
+/// provider it bootstraps, and so on down the chain). A Memory key
+/// then awaits initialization again; any other kind loads again on
+/// next use (from its file, row, KMS or parts), and so do the
+/// dependents, which can only load once it does.
 /// Needs `encryption_key:uninitialize` on the key. The app key
 /// takes an admin, as unloading it takes every app secret with it
 /// (TOTP logins, stored login providers) until it is initialized
 /// again. So does a key a login provider's client secret still
 /// rests under, and any key on the load chain of either (a
-/// bootstrap key of a provider they load through): their providers
-/// show as disabled until it loads again. A key holding the `kms`
-/// flag takes `encryption_key:custody` on it: the Cores wrapped
+/// bootstrap key of a provider they load through, a part): their
+/// providers show as disabled until it loads again. A key holding
+/// the `kms` flag, or one such a key loads through, takes
+/// `encryption_key:custody` on the flagged key: the Cores wrapped
 /// under it cannot load their keys until it loads again.
 /// Response: [UninitializeEncryptionKeyResponse].
 #[typeshare]
@@ -406,6 +447,12 @@ pub struct UninitializeEncryptionKeyResponse {
   ///   initialization, or any key not used since startup).
   /// - There is no encryption key at id.
   pub removed: bool,
+  /// The other keys unloaded with it: the loaded keys that load
+  /// through it (Split keys it is a part of, External keys behind a
+  /// provider it bootstraps, and so on down the chain), those the
+  /// client lists.
+  #[serde(default)]
+  pub dependents: Vec<EncryptionKeyId>,
 }
 
 //
@@ -418,7 +465,7 @@ pub struct UninitializeEncryptionKeyResponse {
   request_body(content = RotateEncryptionKey),
   responses(
     (status = 200, description = "Counts of moved items", body = RotateEncryptionKeyResponse),
-    (status = 403, description = "Needs encryption_key:rotate on from, and encryption_key:attach on to (moving app secrets takes an admin)", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:rotate on from, and encryption_key:attach on to (moving app secrets takes an admin; moving the shares of the Split keys from is a part of, encryption_key:custody on each)", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -428,8 +475,10 @@ pub fn rotate_encryption_key() {}
 
 /// Move everything encrypted with the `from` key onto the `to` key:
 /// nodes, secrets, checkpoints, the credentials of providers bootstrapped
-/// by `from`, login provider client secrets, users' TOTP secrets
-/// and the supporter key have their envelope keys re-encrypted
+/// by `from`, the shares of the Split keys `from` is a part of
+/// (`to` takes its place as the part), login provider client
+/// secrets, users' TOTP secrets and the supporter key have their
+/// envelope keys re-encrypted
 /// under the new master (the data itself is not re-encrypted, so
 /// this is cheap, and it keeps the cipher it was written with),
 /// and
@@ -443,7 +492,15 @@ pub fn rotate_encryption_key() {}
 /// through any of those providers (an External `to` on one of
 /// them, or on a provider chained behind one, would load through
 /// itself), otherwise the rotation is refused (400) before
-/// anything moves. Archived items are included, so nothing is left
+/// anything moves. Moving shares likewise requires `to` not to be
+/// another part of one of those Split keys (one key would hold two
+/// of its shares), nor to load through one of them (a loop),
+/// otherwise the rotation is refused (400) before anything moves.
+/// It changes their parts, so it needs `encryption_key:custody` on
+/// each of those Split keys too (403 before anything moves; a share
+/// of a Split key `from` became a part of since stays, and fails the
+/// rotation with 403 once everything else moved).
+/// Archived items are included, so nothing is left
 /// pinning the old key. The default flag stays on `from`; the app
 /// flag moves to `to` with the app secrets (every app secret
 /// follows the app key).
@@ -500,6 +557,10 @@ pub struct RotateEncryptionKeyResponse {
   /// Whether the supporter key set in the UI moved to the target
   /// key (0 or 1).
   pub supporter_key: u32,
+  /// Number of Split key shares moved to the target key (one per
+  /// Split key the source key was a part of).
+  #[serde(default)]
+  pub split_keys: u32,
 }
 
 //
@@ -528,8 +589,9 @@ pub fn delete_encryption_key() {}
 /// needs `encryption_key:purge` on it (403 otherwise).
 ///
 /// An active key can only be archived while no active item
-/// references it (400 otherwise); move them off of it
-/// ([RotateEncryptionKey]) first. Archived items keep referencing
+/// references it (400 otherwise), an active Split key using it as a
+/// part included; move them off of it ([RotateEncryptionKey])
+/// first. Archived items keep referencing
 /// it: they cannot be restored until the key is (409), and they
 /// block its permanent deletion (400) until purged. Archived keys
 /// are hidden from listings and not loaded until restored.
@@ -629,7 +691,8 @@ pub fn restore_encryption_key() {}
 /// If an active key took the name in the meantime, the restored key
 /// is renamed with a ` (restored)` suffix.
 ///
-/// A remote key's provider must be active (restore it first).
+/// A remote key's provider must be active (restore it first), and
+/// so must a Split key's parts (409 naming the archived ones).
 /// Self-loading kinds (everything except Memory) are initialized
 /// as part of the restore. If that fails (eg. unreachable KMS),
 /// the restore still succeeds (check `initialized` on the

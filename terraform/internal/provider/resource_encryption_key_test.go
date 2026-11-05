@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -12,6 +15,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/moghtech/terraform-provider-cicada/internal/client"
 )
 
 // testMasterKeyBytes / testMasterKey are a 32 byte master key, in the
@@ -22,13 +27,16 @@ var (
 	testMasterKey      = base64.URLEncoding.EncodeToString(testMasterKeyBytes)
 )
 
-// TestInferExternalKind checks the plan modifier defaulting `kind` to
-// `External` when `provider_id` is set: only at creation, an unknown
-// provider (a reference to one not created yet) counting as set, and
-// `provider_id` appearing on an existing non-External key refused at
-// plan time.
-func TestInferExternalKind(t *testing.T) {
+// TestInferKind checks the plan modifier defaulting `kind` to
+// `External` when `provider_id` is set, and to `Split` when `parts`
+// is: only at creation, an unknown value (a reference to a provider or
+// keys not created yet) counting as set, and `provider_id` or `parts`
+// appearing on an existing key of another kind refused at plan time,
+// like both on a new key.
+func TestInferKind(t *testing.T) {
 	s := resourceSchemaOf(t, &encryptionKeyResource{})
+	parts := tfStringSet("enckey_a", "enckey_b")
+	unknownParts := tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, tftypes.UnknownValue)
 	cases := []struct {
 		name string
 		// The configured `kind` (null = omitted) and the other
@@ -62,6 +70,30 @@ func TestInferExternalKind(t *testing.T) {
 		{"provider added to an existing Memory key", types.StringNull(),
 			map[string]tftypes.Value{"provider_id": tfString("prov_1")},
 			types.StringValue("Memory"), types.StringNull()},
+		{"create with parts", types.StringNull(),
+			map[string]tftypes.Value{"parts": parts},
+			types.StringNull(), types.StringValue("Split")},
+		{"create with parts not known yet", types.StringNull(),
+			map[string]tftypes.Value{"parts": unknownParts},
+			types.StringNull(), types.StringValue("Split")},
+		{"create with a provider and parts", types.StringNull(),
+			map[string]tftypes.Value{"provider_id": tfString("prov_1"), "parts": parts},
+			types.StringNull(), types.StringNull()},
+		{"explicit Split replacing a Memory key", types.StringValue("Split"),
+			map[string]tftypes.Value{"kind": tfString("Split"), "parts": parts},
+			types.StringValue("Memory"), types.StringValue("Split")},
+		{"update keeps the Split state kind", types.StringNull(),
+			map[string]tftypes.Value{"parts": parts},
+			types.StringValue("Split"), types.StringValue("Split")},
+		{"update of a Split key without parts keeps the state kind", types.StringNull(),
+			nil,
+			types.StringValue("Split"), types.StringValue("Split")},
+		{"parts added to an existing Memory key", types.StringNull(),
+			map[string]tftypes.Value{"parts": parts},
+			types.StringValue("Memory"), types.StringNull()},
+		{"provider added to an existing Split key", types.StringNull(),
+			map[string]tftypes.Value{"provider_id": tfString("prov_1"), "parts": parts},
+			types.StringValue("Split"), types.StringNull()},
 	}
 	for _, c := range cases {
 		// The initial plan value, as the framework hands it over: the
@@ -81,7 +113,7 @@ func TestInferExternalKind(t *testing.T) {
 			PlanValue:   planValue,
 		}
 		res := planmodifier.StringResponse{PlanValue: req.PlanValue}
-		inferExternalKind{}.PlanModifyString(context.Background(), req, &res)
+		inferKind{}.PlanModifyString(context.Background(), req, &res)
 		if c.plan.IsNull() {
 			if !res.Diagnostics.HasError() {
 				t.Errorf("%s: no error, planned kind %v", c.name, res.PlanValue)
@@ -505,5 +537,264 @@ func TestGeneratedKeyPlan(t *testing.T) {
 		if !out.model.GeneratedKey.Equal(kept) {
 			t.Errorf("rename with %s copy: planned generated_key %v, want the state's", name, out.model.GeneratedKey)
 		}
+	}
+}
+
+// TestSplitKeyPlan checks the plan of a `Split` key. Created over two
+// to eight parts (`kind` inferred from `parts` when left out, parts
+// not known yet included) it plans no `generated_key`: Cicada hands no
+// `Split` key's material out. An existing one plans new parts in
+// place, and no change at all for the same parts. Refused at plan
+// time: a `Split` key without two to eight parts (created so, or
+// dropping them), `parts` on a key of another kind,
+// `keep_generated_key` on a `Split` key, a `path`, and `kind` left out
+// next to both a provider and parts. The attribute's own validators
+// refuse a size out of range and a part named rather than referenced
+// by id.
+func TestSplitKeyPlan(t *testing.T) {
+	split := func(set map[string]tftypes.Value) map[string]tftypes.Value {
+		return merge(map[string]tftypes.Value{
+			"name": tfString("split"), "kind": tfString("Split"), "parts": tfStringSet("enckey_a", "enckey_b"),
+		}, set)
+	}
+	existing := encryptionKeyValue("Split")
+	existing.Name, existing.Parts = types.StringValue("split"), mustSet(t, "enckey_a", "enckey_b")
+	database := encryptionKeyValue("Database")
+	unknownParts := tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, tftypes.UnknownValue)
+	partNotKnown := tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{tfString("enckey_a"), tfUnknownString()})
+	// Both parts created in the same apply: two unknown ids, which
+	// Terraform keeps apart (two unknown values are never equal).
+	partsCreated := tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{tfUnknownString(), tfUnknownString()})
+	var nine []string
+	for i := 1; i <= 9; i++ {
+		nine = append(nine, fmt.Sprintf("enckey_%d", i))
+	}
+	const needParts = "Split encryption keys need 2 to 8 parts"
+	cases := []struct {
+		name  string
+		prior *encryptionKeyModel
+		set   map[string]tftypes.Value
+		// attribute and refused are the refusal, "" when the plan is
+		// accepted.
+		attribute, refused string
+	}{
+		{"create", nil, split(nil), "", ""},
+		{"create with kind inferred", nil, split(map[string]tftypes.Value{"kind": omit}), "", ""},
+		{"create over parts not known yet", nil, split(map[string]tftypes.Value{"kind": omit, "parts": unknownParts}), "", ""},
+		{"create over a part not known yet", nil, split(map[string]tftypes.Value{"parts": partNotKnown}), "", ""},
+		{"create over parts created alongside", nil, split(map[string]tftypes.Value{"kind": omit, "parts": partsCreated}), "", ""},
+		{"create over eight parts", nil, split(map[string]tftypes.Value{"parts": tfStringSet(nine[:8]...)}), "", ""},
+		{"create with a provided key", nil, split(map[string]tftypes.Value{"key": tfString(testMasterKey)}), "", ""},
+		{"create declining the generated key", nil, split(map[string]tftypes.Value{"keep_generated_key": tfBool(false)}), "", ""},
+		{"create keeping it, not known yet", nil,
+			split(map[string]tftypes.Value{"keep_generated_key": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)}), "", ""},
+		{"create without parts", nil, split(map[string]tftypes.Value{"parts": omit}), "parts", needParts},
+		{"create over one part", nil, split(map[string]tftypes.Value{"parts": tfStringSet("enckey_a")}), "parts", needParts},
+		{"create over nine parts", nil, split(map[string]tftypes.Value{"parts": tfStringSet(nine...)}), "parts", needParts},
+		{"create keeping the generated key", nil, split(map[string]tftypes.Value{"keep_generated_key": tfBool(true)}),
+			"keep_generated_key", splitKeyMaterialSummary},
+		{"create a database key over parts", nil, split(map[string]tftypes.Value{"kind": tfString("Database")}),
+			"parts", splitPartsOnlySummary},
+		{"create with a provider and parts", nil, split(map[string]tftypes.Value{"kind": omit, "provider_id": tfString("prov_1")}),
+			"kind", "Kind is required with both a provider and parts"},
+		{"create with a path", nil, split(map[string]tftypes.Value{"path": tfString("split.ec")}),
+			"path", "Path is only valid for Disk and External encryption keys"},
+		{"same parts", &existing, split(nil), "", ""},
+		{"same parts, kind inferred", &existing, split(map[string]tftypes.Value{"kind": omit}), "", ""},
+		{"parts changed", &existing, split(map[string]tftypes.Value{"parts": tfStringSet("enckey_a", "enckey_c")}), "", ""},
+		{"parts changed, kind inferred", &existing,
+			split(map[string]tftypes.Value{"kind": omit, "parts": tfStringSet("enckey_c", "enckey_d", "enckey_e")}), "", ""},
+		{"parts dropped", &existing, split(map[string]tftypes.Value{"parts": omit}), "parts", needParts},
+		{"parts dropped, kind inferred", &existing, split(map[string]tftypes.Value{"kind": omit, "parts": omit}), "parts", needParts},
+		{"keeping the generated key of an existing key", &existing, split(map[string]tftypes.Value{"keep_generated_key": tfBool(true)}),
+			"keep_generated_key", splitKeyMaterialSummary},
+		{"parts added to a database key", &database, split(map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Database")}),
+			"parts", splitPartsOnlySummary},
+		{"parts added to a database key, kind left out", &database, split(map[string]tftypes.Value{"name": tfString("main"), "kind": omit}),
+			"parts", splitPartsOnlySummary},
+	}
+	for _, c := range cases {
+		out := planResourceChange(t, "cicada_encryption_key", &encryptionKeyResource{}, c.prior, c.set)
+		if c.refused != "" {
+			if !out.refused(c.attribute, c.refused) || len(out.errors()) != 1 {
+				t.Errorf("%s: errors %v, want one on %s: %q", c.name, out.errors(), c.attribute, c.refused)
+			}
+			continue
+		}
+		if errs := out.errors(); len(errs) > 0 {
+			t.Errorf("%s: errors: %v", c.name, errs)
+			continue
+		}
+		if len(out.replace) > 0 || out.model.Kind.ValueString() != "Split" {
+			t.Errorf("%s: replaced for %v, planned kind %v", c.name, out.replace, out.model.Kind)
+		}
+		if c.prior == nil && !out.model.GeneratedKey.IsNull() {
+			t.Errorf("%s: planned generated_key %v, want null", c.name, out.model.GeneratedKey)
+		}
+	}
+
+	// The same parts plan no change at all; new ones an update of the
+	// parts alone.
+	same := planResourceChange(t, "cicada_encryption_key", &encryptionKeyResource{}, &existing,
+		split(map[string]tftypes.Value{"parts": tfStringSet("enckey_b", "enckey_a")}))
+	failOn(t, same.errors())
+	if unknown := unknownAttributes(same.model); unknown != "" || !same.model.Parts.Equal(existing.Parts) {
+		t.Errorf("same parts: planned unknown %q, parts %v", unknown, same.model.Parts)
+	}
+	changed := planResourceChange(t, "cicada_encryption_key", &encryptionKeyResource{}, &existing,
+		split(map[string]tftypes.Value{"parts": tfStringSet("enckey_a", "enckey_c")}))
+	failOn(t, changed.errors())
+	if !changed.model.Parts.Equal(mustSet(t, "enckey_a", "enckey_c")) || !changed.model.Id.Equal(existing.Id) {
+		t.Errorf("parts changed: planned parts %v, id %v", changed.model.Parts, changed.model.Id)
+	}
+	// Another kind plans `parts` null, matching what a refresh reads.
+	databaseCreated := planResourceChange[encryptionKeyModel](t, "cicada_encryption_key", &encryptionKeyResource{}, nil,
+		map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Database")})
+	failOn(t, databaseCreated.errors())
+	if !databaseCreated.model.Parts.IsNull() {
+		t.Errorf("create a database key: planned parts %v, want null", databaseCreated.model.Parts)
+	}
+
+	for name, c := range map[string]struct {
+		parts tftypes.Value
+		ok    bool
+	}{
+		"two parts":         {tfStringSet("enckey_a", "enckey_b"), true},
+		"eight parts":       {tfStringSet(nine[:8]...), true},
+		"not known yet":     {unknownParts, true},
+		"a part not known":  {partNotKnown, true},
+		"parts created":     {partsCreated, true},
+		"one part":          {tfStringSet("enckey_a"), false},
+		"no parts":          {tfStringSet(), false},
+		"nine parts":        {tfStringSet(nine...), false},
+		"a part by name":    {tfStringSet("enckey_a", "main"), false},
+		"a capitalized id":  {tfStringSet("enckey_a", "enckey_B"), false},
+		"a padded id":       {tfStringSet("enckey_a", " enckey_b"), false},
+		"another kind's id": {tfStringSet("enckey_a", "prov_1"), false},
+	} {
+		errs := validateConfig(t, "cicada_encryption_key", &encryptionKeyResource{}, split(map[string]tftypes.Value{"parts": c.parts}))
+		if (len(errs) == 0) != c.ok {
+			t.Errorf("%s: errors %v, want ok = %v", name, errs, c.ok)
+		}
+	}
+}
+
+// TestSplitKeyCreate checks a `Split` key's create: the body carries
+// `parts` (and no location, provider or wrapping key), and the state
+// reads the parts back without a generated key (the create response's
+// `key` is null). A key of another kind sends no `parts` at all (Core
+// takes no null there). A `Split` key without two to eight parts, or
+// keeping the generated key, and parts on another kind (values not
+// known at plan time skip the plan checks) are refused before anything
+// is sent.
+func TestSplitKeyCreate(t *testing.T) {
+	entity := encryptionKeyEntity()
+	entity.Kind, entity.Initialized = "Split", ptr(true)
+	entity.Parts, entity.PartNames = []string{"enckey_b", "enckey_a"}, []string{"vault", "memory"}
+	record := map[string]any{
+		"id": "enckey_1", "name": "main", "kind": "Split", "cipher": "XChaCha20Poly1305", "key": nil,
+		"parts": entity.Parts, "part_names": entity.PartNames, "created_at": testTime, "updated_at": testTime,
+	}
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/CreateEncryptionKey": respond(record),
+		"/read/GetEncryptionKey":     respond(entity),
+	})
+	r := &encryptionKeyResource{baseResource{client: c}}
+	planned := plannedNewKey(false)
+	planned.Kind, planned.Parts = types.StringValue("Split"), mustSet(t, "enckey_a", "enckey_b")
+	planned.GeneratedKey = types.StringNull()
+	out, stored, diags := runCreate(t, r, planned)
+	if diags.HasError() || !stored {
+		t.Fatalf("create: stored=%v diags=%v", stored, diags)
+	}
+	sent := fake.sent("/write/CreateEncryptionKey")
+	if parts := sentStrings(sent["parts"]); sent["kind"] != "Split" ||
+		!slices.Equal(slices.Sorted(slices.Values(parts)), []string{"enckey_a", "enckey_b"}) {
+		t.Errorf("create body: %v", sent)
+	}
+	for _, field := range []string{"key", "path", "provider", "key_id"} {
+		if sent[field] != nil {
+			t.Errorf("create body: %s = %v", field, sent[field])
+		}
+	}
+	if out.Kind.ValueString() != "Split" || !out.Parts.Equal(mustSet(t, "enckey_a", "enckey_b")) ||
+		!out.GeneratedKey.IsNull() || !out.Initialized.ValueBool() {
+		t.Errorf("state: kind=%v parts=%v generated_key=%v initialized=%v", out.Kind, out.Parts, out.GeneratedKey, out.Initialized)
+	}
+
+	// Another kind sends no `parts`.
+	fake.reset()
+	if _, _, diags := runCreate(t, r, plannedNewKey(false)); diags.HasError() {
+		t.Fatalf("create a database key: %v", diags)
+	}
+	if parts, ok := fake.sent("/write/CreateEncryptionKey")["parts"]; ok {
+		t.Errorf("create a database key: sent parts %v", parts)
+	}
+
+	withParts := func(kind string, parts types.Set) encryptionKeyModel {
+		m := plannedNewKey(false)
+		m.Kind, m.Parts = types.StringValue(kind), parts
+		return m
+	}
+	keeping := withParts("Split", mustSet(t, "enckey_a", "enckey_b"))
+	keeping.KeepGeneratedKey = types.BoolValue(true)
+	for name, c := range map[string]struct {
+		planned encryptionKeyModel
+		refused string
+	}{
+		"without parts":              {withParts("Split", types.SetNull(types.StringType)), "Split encryption keys need 2 to 8 parts"},
+		"over one part":              {withParts("Split", mustSet(t, "enckey_a")), "Split encryption keys need 2 to 8 parts"},
+		"keeping the generated key":  {keeping, splitKeyMaterialSummary},
+		"a database key over parts":  {withParts("Database", mustSet(t, "enckey_a", "enckey_b")), splitPartsOnlySummary},
+		"a database key, empty list": {withParts("Database", mustSet(t)), splitPartsOnlySummary},
+	} {
+		fake.reset()
+		_, stored, diags := runCreate(t, r, c.planned)
+		if stored || !errorsContain(diags, c.refused) {
+			t.Errorf("%s: stored=%v diags=%v, want %q", name, stored, diags, c.refused)
+		}
+		if paths := fake.paths(); len(paths) != 0 {
+			t.Errorf("%s: sent %v", name, paths)
+		}
+	}
+}
+
+// TestEncryptionKeyReadsParts checks a refresh (and so an import) reads
+// `parts` back as the configuration spells them: the part ids of a
+// `Split` key as a set, whatever their order, and null on every other
+// kind, whose `parts` the API answers empty.
+func TestEncryptionKeyReadsParts(t *testing.T) {
+	split := encryptionKeyEntity()
+	split.Kind, split.Initialized = "Split", ptr(false)
+	split.Parts, split.PartNames = []string{"enckey_b", "enckey_a"}, []string{"vault", "memory"}
+	database := map[string]any{
+		"id": "enckey_1", "name": "main", "kind": "Database", "cipher": "XChaCha20Poly1305",
+		"parts": []string{}, "part_names": []string{}, "created_at": testTime, "updated_at": testTime,
+	}
+	var entity any = split
+	_, c := newFakeCore(t, map[string]fakeHandler{
+		"/read/GetEncryptionKey": func(map[string]any) (int, any) { return http.StatusOK, entity },
+	})
+	r := &encryptionKeyResource{baseResource{client: c}}
+	out, kept, diags := runRead(t, r, encryptionKeyValue("Split"))
+	if diags.HasError() || !kept {
+		t.Fatalf("split: kept=%v diags=%v", kept, diags)
+	}
+	// A `Split` key tracks initialization: unloaded while a part is.
+	if !out.Parts.Equal(mustSet(t, "enckey_a", "enckey_b")) || out.Initialized.ValueBool() {
+		t.Errorf("split: parts=%v initialized=%v", out.Parts, out.Initialized)
+	}
+	entity = database
+	out, kept, diags = runRead(t, r, encryptionKeyValue("Database"))
+	if diags.HasError() || !kept {
+		t.Fatalf("database: kept=%v diags=%v", kept, diags)
+	}
+	if !out.Parts.IsNull() {
+		t.Errorf("database: parts %v, want null", out.Parts)
+	}
+	// Without `initialized` (the create record), a `Split` key reads
+	// unloaded, like the other kinds tracking initialization.
+	if got := initializedValue(&client.EncryptionKey{Kind: "Split"}); got.ValueBool() {
+		t.Errorf("split without initialized: %v", got)
 	}
 }

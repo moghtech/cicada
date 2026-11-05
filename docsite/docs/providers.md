@@ -70,9 +70,10 @@ An inline credential is encrypted under a "bootstrap" encryption key. The bootst
 | `Disk`         | **Automatic.** Trades the unseal step for automatic startup, while still protecting against offline disk theft.                                                                                                                                           |
 | `Database`     | **Colocated.** The credential and its wrapping key share one database, so a database breach alone yields the credential. The service still adds revocation and its own audit trail.                                                                       |
 | `External`     | **Chained.** The provider sits behind another provider, for example a Vault token wrapped by a key in OVH KMS. Chains can be any depth, and each key loads the chain behind it on first use. All chains must end at a non-External key.                   |
+| `Split`        | **Combined.** Loads automatically when every part of the [split key](./encryption.md#split-keys) is initialized.                                                                                                                                          |
 
 :::info
-A bootstrap key counts as in use when it encrypts provider credentials. It cannot be archived while any active provider references it. A key cannot bootstrap a provider it loads through itself. Any loop in the chain is refused with `400`.
+A bootstrap key counts as in use when it encrypts provider credentials. It cannot be archived while any active provider references it. A key cannot bootstrap a provider it loads through itself. Any loop in the chain is refused with `400`. Uninitializing a bootstrap key also unloads the External keys on the providers it bootstraps.
 :::
 
 ## Cicada

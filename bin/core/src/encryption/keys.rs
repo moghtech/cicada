@@ -51,6 +51,8 @@ pub fn convert_encryption_key(
     path: key.path,
     provider: key.provider,
     provider_name: key.provider_name,
+    parts: key.parts,
+    part_names: key.part_names,
     key_id: key.key_id,
     default: key.default,
     app: key.app,
@@ -291,6 +293,12 @@ pub struct EncryptionKeys {
   /// Recent remote load failures (when, message, status), see
   /// [FAILURE_TTL].
   failures: DashMap<String, (Instant, String, StatusCode)>,
+  /// How many times each key was removed ([EncryptionKeys::remove]).
+  /// A load publishes its key only while the count is the one it
+  /// started with ([EncryptionKeys::publish]): a key unloaded during
+  /// its load (a Split key unloaded with its part while it was
+  /// combining its shares) stays unloaded.
+  removals: DashMap<String, u64>,
 }
 
 impl EncryptionKeys {
@@ -427,6 +435,7 @@ impl EncryptionKeys {
     }
 
     self.set_cipher(id, encryption_key.cipher);
+    let removals = self.removals(id);
     if let EncryptionKeyKind::Memory = encryption_key.kind {
       // Mark the key as awaiting initialization on the map: it
       // needs an InitializeEncryptionKey call after every app
@@ -438,12 +447,12 @@ impl EncryptionKeys {
     match load_material(&encryption_key).await {
       Ok(key) => {
         let key = Arc::new(key);
-        self.keys.insert(id.to_string(), Some(key.clone()));
-        self.failures.remove(id);
-        info!(
-          "Encryption key '{}' (kind: {}) has been initialized",
-          encryption_key.name, encryption_key.kind
-        );
+        if self.publish(id, key.clone(), removals) {
+          info!(
+            "Encryption key '{}' (kind: {}) has been initialized",
+            encryption_key.name, encryption_key.kind
+          );
+        }
         Ok(LoadedKey {
           key,
           cipher: cipher_of(encryption_key.cipher),
@@ -493,12 +502,58 @@ impl EncryptionKeys {
 
   /// Drops the key from the map. True when its material was
   /// loaded: not for a Memory key only known to await
-  /// initialization, nor an unknown key.
+  /// initialization, nor an unknown key. A load of the key in flight
+  /// does not put it back ([EncryptionKeys::publish]).
   pub fn remove(&self, id: &str) -> bool {
+    // Counted before the key goes: a load publishing after this
+    // count sees it changed, one publishing before it is undone by
+    // the remove below.
+    *self.removals.entry(id.to_string()).or_default() += 1;
     self.failures.remove(id);
     self.loads.remove(id);
     self.ciphers.remove(id);
     self.keys.remove(id).is_some_and(|(_, key)| key.is_some())
+  }
+
+  /// How many times the key was removed, see `removals`.
+  fn removals(&self, id: &str) -> u64 {
+    self
+      .removals
+      .get(id)
+      .map(|count| *count)
+      .unwrap_or_default()
+  }
+
+  /// Puts a loaded key in the map, unless the key was removed since
+  /// its load started (`removals` is the count it started with): the
+  /// load hands its material to its own caller alone then. Never over
+  /// a key put in meanwhile (an Initialize), which stays. Inserted
+  /// first and checked after, so a remove racing this either changed
+  /// the count already (seen here, and this load's key taken back) or
+  /// removes the key after the insert. True when the key is loaded.
+  fn publish(&self, id: &str, key: Arc<Key>, removals: u64) -> bool {
+    let inserted = {
+      let mut entry = self.keys.entry(id.to_string()).or_insert(None);
+      if entry.is_none() {
+        *entry = Some(key.clone());
+        true
+      } else {
+        false
+      }
+    };
+    if !inserted {
+      return true;
+    }
+    if self.removals(id) == removals {
+      self.failures.remove(id);
+      return true;
+    }
+    self.keys.remove_if(id, |_, current| {
+      current
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &key))
+    });
+    false
   }
 }
 
@@ -623,11 +678,15 @@ async fn load_material(
         }
       }
     }
+    EncryptionKeyKind::Split => {
+      super::split::load_split_key(encryption_key).await?
+    }
   };
 
   // The key material can change out from under the record (a
-  // rewritten key file, a replaced remote secret), so verify
-  // before using the key to encrypt anything.
+  // rewritten key file, a replaced remote secret, a share swapped
+  // on the database), so verify before using the key to encrypt
+  // anything.
   verify_master_key(
     &encryption_key.verification,
     encryption_key.verification_encrypted.clone(),
@@ -686,11 +745,12 @@ pub async fn initialize_encryption_keys() {
   };
   // Local kinds load first: External keys reach their KMS through
   // a provider whose inline credential decrypts under a
-  // bootstrap key. An External bootstrap key (a chain of
-  // providers) loads lazily inside the load of the key it
-  // bootstraps, deduped by the per-key load lock. An External key
-  // whose chain ends at a Memory key stays unloadable (and warns)
-  // until the Memory key is initialized; it retries on use.
+  // bootstrap key, and Split keys open their shares with their
+  // parts. An External bootstrap key (a chain of providers), or a
+  // part of a Split key, loads lazily inside the load of the key it
+  // serves, deduped by the per-key load lock. A key whose chain
+  // reaches a Memory key stays unloadable (and warns) until the
+  // Memory key is initialized; it retries on use.
   let (local, external): (Vec<_>, Vec<_>) = keys
     .into_iter()
     .filter(|key| !matches!(key.kind, EncryptionKeyKind::Memory))
@@ -934,6 +994,43 @@ mod tests {
     // Uninitialize still clears it.
     assert!(keys.remove("hot"));
     assert!(!keys.contains("hot"));
+  }
+
+  /// A load publishes its key unless the key was removed while it
+  /// was loading (a Split key unloaded with its part while combining
+  /// its shares), and never over a key put in meanwhile.
+  #[test]
+  fn a_key_removed_during_its_load_stays_unloaded() {
+    let keys = EncryptionKeys::default();
+    let loaded = || Arc::new(Key::from_bytes(&mut [9; 32]));
+
+    // A load finishing undisturbed.
+    let removals = keys.removals("plain");
+    assert!(keys.publish("plain", loaded(), removals));
+    assert!(keys.contains("plain"));
+
+    // Removed while loading: the load's key is not kept.
+    let removals = keys.removals("raced");
+    assert!(!keys.remove("raced"));
+    assert!(!keys.publish("raced", loaded(), removals));
+    assert!(!keys.contains("raced"));
+    // The next load, started after the remove, publishes.
+    let removals = keys.removals("raced");
+    assert!(keys.publish("raced", loaded(), removals));
+    assert!(keys.contains("raced"));
+
+    // Removed while loading, then initialized: the initialized key
+    // stays, the stale load leaves it alone.
+    let removals = keys.removals("initialized");
+    keys.remove("initialized");
+    keys.insert(
+      String::from("initialized"),
+      Key::from_bytes(&mut [5; 32]),
+      EncryptionKeyCipher::default(),
+    );
+    assert!(keys.publish("initialized", loaded(), removals));
+    let kept = keys.cached("initialized").unwrap().unwrap();
+    assert!(*kept.key == Key::from_bytes(&mut [5; 32]));
   }
 
   /// The one mapping of a failed key load: initialization and
