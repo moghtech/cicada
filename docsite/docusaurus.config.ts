@@ -82,6 +82,14 @@ const config: Config = {
       },
       items: [
         {
+          // src/theme/NavbarItem/ComponentTypes.tsx
+          type: "custom-supporterBadge",
+          position: "left",
+          label: "Mogh Technologies",
+          logo: "img/mogh-512x512.png",
+          href: "https://mogh.tech/supporter",
+        },
+        {
           type: "docSidebar",
           sidebarId: "docs",
           position: "left",
@@ -144,7 +152,7 @@ const config: Config = {
         "json",
         "nginx",
         "hcl",
-        "ini"
+        "ini",
       ],
     },
   } satisfies Preset.ThemeConfig,
