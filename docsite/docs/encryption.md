@@ -357,8 +357,7 @@ resource "cicada_encryption_key" "memory_part" {
   lifecycle { create_before_destroy = true }
 }
 
-# Part two: a KV v2 secret in Vault.
-# No keep_generated_key: a state keeping every part's generated_key holds the whole key.
+# Part two: a KV v2 secret in a remote Vault.
 resource "cicada_encryption_key" "vault_part" {
   name        = "vault-part"
   kind        = "External"
