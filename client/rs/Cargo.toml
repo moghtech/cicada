@@ -1,9 +1,7 @@
 [package]
 name = "cicada_client"
 description = "Client for the Cicada configuration system"
-version = "0.26.0"
-# The version and catalog tests read files of the repository around
-# the crate.
+version = "0.27.0"
 exclude = ["tests/versions.rs", "tests/catalog.rs"]
 edition.workspace = true
 license.workspace = true
