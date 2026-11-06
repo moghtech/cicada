@@ -13,6 +13,8 @@ use sqlx::{
 };
 use uuid::Uuid;
 
+use super::config::{Config, ConfigPatch};
+
 /// Maps the constraint violations a write can hit to the client
 /// error they are.
 ///
@@ -394,6 +396,37 @@ impl UpdateBuilder {
     if let Some(val) = val {
       self.set(col, val);
     }
+    self
+  }
+
+  /// Merges a patch into the row's `config` json, in the statement
+  /// itself: the fields the patch sets replace the stored ones, the
+  /// fields it clears are removed, and every other field stays
+  /// exactly as stored, including the fields only a newer Cicada
+  /// knows. A whole-object write would drop those. An empty patch
+  /// leaves the column alone.
+  pub fn merge_config<T: Config>(
+    &mut self,
+    patch: ConfigPatch<T>,
+  ) -> &mut Self {
+    if patch.is_empty() {
+      return self;
+    }
+    let (set, cleared) = patch.into_parts();
+    if self.any_set {
+      self.qb.push(", ");
+    }
+    self.any_set = true;
+    // `||` replaces the top level fields the patch sets, and
+    // `- text[]` removes the ones it clears. Neither touches another
+    // field.
+    self
+      .qb
+      .push("config = (config || ")
+      .push_bind(set)
+      .push(") - ")
+      .push_bind(cleared)
+      .push("::text[]");
     self
   }
 

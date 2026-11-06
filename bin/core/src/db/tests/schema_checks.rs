@@ -332,12 +332,8 @@ pub(super) async fn schema_checks_suite() {
       .cache_ttl_secs,
     60
   );
-  refused_check(
-    "UPDATE providers SET cache_ttl_secs = -1 WHERE id = $1",
-    id_uuid(&secret_provider.id).unwrap(),
-    "providers_cache_ttl_nonneg",
-  )
-  .await;
+  // The ttl is a setting of the provider's config, held by its
+  // type instead of a CHECK (see config_columns_suite).
 
   let env = environment("sc-env").await;
   let refused = CreateSecretMapping {
@@ -859,6 +855,7 @@ pub(super) async fn schema_checks_suite() {
   purge_key(&key.id).await;
 
   cicada_checks().await;
+  config_column_checks().await;
   archived_key_guard_coverage().await;
   bump_trigger_coverage().await;
   log_target_kinds_and_node_perms().await;
@@ -1156,6 +1153,75 @@ async fn archived_key_guard_coverage() {
   assert_eq!(guarded, references);
 }
 
+/// The config columns (crate::db::config): on the tables holding
+/// one, a NOT NULL jsonb defaulting to an empty object, which the
+/// database holds to be an object and nothing more (the merge of an
+/// update relies on it). The fields are Core's to type.
+async fn config_column_checks() {
+  const TABLES: [&str; 5] = [
+    "devices",
+    "environments",
+    "filesystems",
+    "onboarding_keys",
+    "providers",
+  ];
+  let columns: Vec<(String, String, bool, Option<String>)> =
+    sqlx::query_as(
+      "SELECT table_name::text, data_type::text, \
+        is_nullable = 'NO', column_default::text \
+      FROM information_schema.columns \
+      WHERE table_schema = 'public' AND column_name = 'config' \
+        AND table_name = ANY($1) \
+      ORDER BY 1",
+    )
+    .bind(TABLES.map(String::from).to_vec())
+    .fetch_all(crate::db::pool())
+    .await
+    .unwrap();
+  assert_eq!(
+    columns,
+    TABLES.map(|table| (
+      String::from(table),
+      String::from("jsonb"),
+      true,
+      Some(String::from("'{}'::jsonb")),
+    ))
+  );
+  for (sql, constraint) in [
+    (
+      "INSERT INTO providers (id, name, kind, endpoint, config, \
+      created_at, updated_at) VALUES ($1, 'sc-config-shape', 'Git', \
+      'https://sc.example.com', '[]', now(), now())",
+      "providers_config_object",
+    ),
+    (
+      "INSERT INTO devices (id, name, config, created_at, \
+      updated_at) VALUES ($1, 'sc-config-shape', 'null', now(), \
+      now())",
+      "devices_config_object",
+    ),
+    (
+      "INSERT INTO onboarding_keys (id, name, public_key, config, \
+      created_at, updated_at) VALUES ($1, 'sc-config-shape', \
+      'sc-config-shape-pk', '\"x\"', now(), now())",
+      "onboarding_keys_config_object",
+    ),
+    (
+      "INSERT INTO filesystems (id, name, config, created_at, \
+      updated_at) VALUES ($1, 'sc-config-shape', '1', now(), now())",
+      "filesystems_config_object",
+    ),
+    (
+      "INSERT INTO environments (id, name, path, config, \
+      created_at, updated_at) VALUES ($1, 'sc-config-shape', \
+      'sc-config-shape', '[{}]', now(), now())",
+      "environments_config_object",
+    ),
+  ] {
+    refused_check(sql, new_id(), constraint).await;
+  }
+}
+
 /// Every table with an `updated_at` column carries a BEFORE UPDATE
 /// row trigger on one of the `*bump_updated_at` functions (the
 /// migrations README's rule), so no UPDATE can forget the stamp —
@@ -1441,12 +1507,12 @@ async fn credential_registry_checks() {
 }
 
 /// The Cicada provider kinds (another Cicada Core): both kind
-/// CHECKs take 'Cicada', a Cicada secret provider carries no
-/// Keystone endpoint, only a Cicada filesystem provider has a
-/// credential id and one always holds a credential, and remote
-/// environments (a rendered source) only go with a provider source
-/// pinning no git ref — every statement releasing a source resets
-/// them.
+/// CHECKs take 'Cicada', a Cicada provider carries no Keystone
+/// endpoint or KMS domain and a git host no credential id (settings
+/// of the provider's config, held by the query layer), a Cicada
+/// provider always holds a credential, and remote environments (a
+/// rendered source) only go with a provider source pinning no git
+/// ref — every statement releasing a source resets them.
 async fn cicada_checks() {
   use cicada_client::api::write::UpdateFilesystem;
 
@@ -1480,13 +1546,6 @@ async fn cicada_checks() {
     .await
     .unwrap();
   assert_eq!(secret_provider.kind, ProviderKind::Cicada);
-  refused_check(
-    "UPDATE providers SET auth_endpoint = \
-    'https://keystone.example.com' WHERE id = $1",
-    id_uuid(&secret_provider.id).unwrap(),
-    "providers_kind_extras",
-  )
-  .await;
 
   let fp_query =
     |name: &str, kind: ProviderKind| fp::CreateProviderQuery {
@@ -1529,13 +1588,41 @@ async fn cicada_checks() {
     "providers_credential_required",
   )
   .await;
-  // Nor does one become a git provider keeping its credential id.
-  refused_check(
-    "UPDATE providers SET kind = 'Git' WHERE id = $1",
-    cicada_uuid,
-    "providers_kind_extras",
-  )
-  .await;
+  // The settings only some kinds take (a Keystone endpoint, a
+  // credential id, a KMS domain) rest in the provider's config: the
+  // query layer holds every write to the rule, as a CHECK did while
+  // they were columns (config_columns_suite has the updates).
+  for (query, refused) in [
+    (
+      fp::CreateProviderQuery {
+        auth_endpoint: Some(String::from(
+          "https://keystone.example.com",
+        )),
+        token_path: Some(String::from("/run/secrets/sc-cicada-fp")),
+        ..fp_query("sc-fp-cicada-keystone", ProviderKind::Cicada)
+      },
+      "'auth_endpoint' does not apply to Cicada providers",
+    ),
+    (
+      fp::CreateProviderQuery {
+        kms_id: Some(String::from("junk")),
+        token_path: Some(String::from("/run/secrets/sc-cicada-fp")),
+        ..fp_query("sc-fp-cicada-extras", ProviderKind::Cicada)
+      },
+      "'kms_id' does not apply to Cicada providers",
+    ),
+    (
+      fp::CreateProviderQuery {
+        credential_id: Some(String::from("K_sc_K")),
+        ..fp_query("sc-fp-git-cred", ProviderKind::Git)
+      },
+      "'credential_id' does not apply to Git providers",
+    ),
+  ] {
+    let e = fp::create_provider(query).await.expect_err(refused);
+    assert_eq!(e.status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(format!("{:#}", e.error), refused);
+  }
   let e = fp::create_provider(fp_query(
     "sc-fp-cicada-bare",
     ProviderKind::Cicada,
@@ -1554,13 +1641,6 @@ async fn cicada_checks() {
     fp::create_provider(fp_query("sc-fp-git-id", ProviderKind::Git))
       .await
       .unwrap();
-  refused_check(
-    "UPDATE providers SET credential_id = 'K_sc_K' \
-    WHERE id = $1",
-    id_uuid(&git.id).unwrap(),
-    "providers_kind_extras",
-  )
-  .await;
 
   // Remote environments: not on a local filesystem, not with a git
   // ref, fine on a provider source without one.
@@ -1733,14 +1813,24 @@ async fn cicada_checks() {
       refused.error
     );
   }
-  // And the matching CHECK keeps hand writes honest.
+  // The credential sources stay columns, and their CHECKs keep
+  // hand writes honest: only OvhKms presents a certificate, and
+  // only the kinds with a token login take a workload identity.
   refused_check(
-    "INSERT INTO providers (id, name, kind, endpoint, kms_id, \
-    token_path, created_at, updated_at) VALUES ($1, \
-    'sc-kp-cicada-extras', 'Cicada', 'https://sc.example.com', \
-    'junk', '/run/secrets/sc-kp', now(), now())",
+    "INSERT INTO providers (id, name, kind, endpoint, \
+    certificate_path, created_at, updated_at) VALUES ($1, \
+    'sc-kp-cicada-cert', 'Cicada', 'https://sc.example.com', \
+    '/run/secrets/sc-cert', now(), now())",
     new_id(),
-    "providers_kind_extras",
+    "providers_certificate_kind",
+  )
+  .await;
+  refused_check(
+    "INSERT INTO providers (id, name, kind, endpoint, jwt_path, \
+    created_at, updated_at) VALUES ($1, 'sc-kp-ovh-jwt', 'OvhKms', \
+    'https://sc.example.com', '/run/secrets/sc-jwt', now(), now())",
+    new_id(),
+    "providers_jwt_kind",
   )
   .await;
 

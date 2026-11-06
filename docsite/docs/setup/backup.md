@@ -28,6 +28,12 @@ gunzip -c cicada-backup.sql.gz | docker compose -p cicada -f cicada/core.compose
   exec -T cicada-database psql -U cicada -d cicada -v ON_ERROR_STOP=1
 ```
 
+### Before an upgrade
+
+Backup the database before upgrading to a new Cicada version. Cicada may run migrations on the database which only run forward. 
+
+The previous version still starts on the migrated database in most cases, but can refuse to start when the upgrade changed the data in a way it would misread. [Downgrades](./advanced.mdx#downgrades) describes the steps back.
+
 ## Cicada's config and key files
 
 Back up your Cicada config file, if you use one, alongside the database. The `keys` volume (`/config/keys`) and the Periphery volumes hold the rest.

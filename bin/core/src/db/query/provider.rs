@@ -23,6 +23,7 @@ use crate::db::sql::{
   parse_id, query_dyn, terms_clause,
 };
 use crate::db::{
+  config::{Config as _, ConfigPatch, ProviderConfig},
   pool,
   row::{PROVIDER_RECORD_COLS, provider_record},
   sql::{
@@ -413,28 +414,42 @@ pub struct CreateProviderQuery {
 pub async fn create_provider(
   body: CreateProviderQuery,
 ) -> mogh_error::Result<ProviderRecord> {
+  // The settings held in the `config` column. Serializing them
+  // checks each against the kind (the handlers refuse a setting its
+  // kind does not accept first, with a message of their own).
+  let config = ProviderConfig {
+    auth_endpoint: body.auth_endpoint,
+    kms_id: body.kms_id,
+    credential_id: body.credential_id,
+    namespace: body.namespace,
+    kv_mount: body.kv_mount,
+    auth_mount: body.auth_mount,
+    role: body.role,
+    federation_idp: body.federation_idp,
+    federation_protocol: body.federation_protocol,
+    project_id: body.project_id,
+    cache_ttl_secs: u64::try_from(body.cache_ttl_secs)
+      .map_err(|_| {
+        anyhow!(
+          "Invalid 'cache_ttl_secs' {}: not negative",
+          body.cache_ttl_secs
+        )
+      })
+      .status_code(StatusCode::BAD_REQUEST)?,
+  }
+  .to_json(body.kind)?;
   let mut insert = InsertBuilder::with_id("providers", body.id);
   insert.returning(String::from(PROVIDER_RECORD_COLS));
   set_fields!(insert, body: {
     name,
     kind => body.kind.as_ref().to_string(),
     endpoint,
-    auth_endpoint,
-    kms_id,
-    credential_id,
-    namespace,
-    kv_mount,
-    auth_mount,
-    role,
-    federation_idp,
-    federation_protocol,
-    project_id,
+    config => config,
     token_path,
     certificate_path,
     certificate_key_path,
     jwt_path,
     encryption_key,
-    cache_ttl_secs,
     poll_interval_secs,
   });
   if let Some(credential) = body.credential {
@@ -473,9 +488,10 @@ pub enum UpdateCredential {
   Drop,
 }
 
-/// The optional columns an update clears: the request fields sent
-/// as an empty string (an absent field leaves its column
-/// unchanged). A cleared field must be None on the update body.
+/// The optional fields an update clears (columns, and settings of
+/// the `config`): the request fields sent as an empty string (an
+/// absent field leaves the stored value unchanged). A cleared field
+/// must be None on the update body.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClearFields {
   pub auth_endpoint: bool,
@@ -549,24 +565,16 @@ pub async fn update_provider(
   set_opt_fields!(update, body: {
     name,
     endpoint,
-    auth_endpoint,
-    credential_id,
     token_path,
     certificate_path,
     certificate_key_path,
     jwt_path,
-    cache_ttl_secs => body
-      .cache_ttl_secs
-      .map(|ttl| i64_field(ttl, "cache_ttl_secs"))
-      .transpose()?,
     poll_interval_secs => body
       .poll_interval_secs
       .map(validate_poll_interval)
       .transpose()?,
   });
   for (column, clear) in [
-    ("auth_endpoint", clears.auth_endpoint),
-    ("credential_id", clears.credential_id),
     ("token_path", clears.token_path),
     ("certificate_path", clears.certificate_path),
     ("certificate_key_path", clears.certificate_key_path),
@@ -603,10 +611,30 @@ pub async fn update_provider(
   ) {
     clear_envelope_columns(&mut update);
   }
+  // The settings held in the `config` column, merged into the
+  // stored ones: the update changes the fields it names and keeps
+  // the rest. Each one set is checked against the kind, as for a
+  // create.
+  let mut config = ConfigPatch::<ProviderConfig>::new(locked.kind);
+  for (field, value, clear) in [
+    ("auth_endpoint", body.auth_endpoint, clears.auth_endpoint),
+    ("credential_id", body.credential_id, clears.credential_id),
+  ] {
+    if clear {
+      config.clear(field)?;
+    } else if let Some(value) = value {
+      config.set(field, value)?;
+    }
+  }
+  if let Some(ttl) = body.cache_ttl_secs {
+    // The cap of the BIGINT column the ttl was held in.
+    i64_field(ttl, "cache_ttl_secs")?;
+    config.set("cache_ttl_secs", ttl)?;
+  }
   // The Vault settings and the login settings, as the request
   // sends them (the handler validated them): "" clears one, absent
   // leaves it.
-  for (column, value) in [
+  for (field, value) in [
     ("namespace", body.namespace),
     ("kv_mount", body.kv_mount),
     ("auth_mount", body.auth_mount),
@@ -615,10 +643,13 @@ pub async fn update_provider(
     ("federation_protocol", body.federation_protocol),
     ("project_id", body.project_id),
   ] {
-    if let Some(value) = value {
-      update.set(column, (!value.is_empty()).then_some(value));
-    }
+    match value {
+      Some(value) if value.is_empty() => config.clear(field)?,
+      Some(value) => config.set(field, value)?,
+      None => continue,
+    };
   }
+  update.merge_config(config);
   let mut provider = update
     .fetch_updated(id, &mut *tx)
     .await

@@ -134,7 +134,7 @@ The Cicada Core images run as the non-root user `65532:65532` (distroless's `non
 
 - Cicada runs at most `max_connections` queries at once (default `10`).
 - Postgres will cancel any statement of Cicada's that runs longer than `statement_timeout_secs` (default `60`). Setting `0` disables cancellation.
-- Migrations are embedded in the binary and run automatically on startup. They use a connection of their own without any timeout, so migrations are never cancelled partway.
+- Migrations are embedded in the binary and run automatically on startup. They use a connection of their own without any timeout, so migrations are never cancelled partway. See [Downgrades](#downgrades).
 - Cicada requires **PostgreSQL 15 or newer**. The example compose runs 18. If the configured database does not exist (default `cicada`), Cicada creates it on startup, so the user needs `CREATEDB` or it must be created manually
 - Cicada's connections report the `application_name` as `cicada-core` in `pg_stat_activity` and the server log, unless the uri sets a different one (`?application_name=...`).
 
@@ -147,22 +147,26 @@ database.max_connections = 10    # connections Cicada keeps open, minimum of 1
 database.statement_timeout_secs = 60  # cancel longer statements, 0 for none
 ```
 
-#### Create the cicada database manually
+### Downgrades
 
-```sql
--- Simplest: make Cicada's user the owner of its database. The owner holds
--- CREATE on the database (installing pg_trgm requires it) and on the public
--- schema, which the tables go in and which PostgreSQL 15 no longer opens
--- to every user.
-CREATE DATABASE cicada OWNER cicada;
+Cicada may apply new versioned migrations to the database in some releases. Downgrading requires the database backup (`cicada-backup.sql.gz`) from before the upgrade:
 
--- Otherwise, a user that is not the owner needs CREATE on the public schema...
-GRANT CREATE ON SCHEMA public TO cicada;
--- ...and either CREATE on the database:
-GRANT CREATE ON DATABASE cicada TO cicada;
--- or the extension installed beforehand by a privileged user (Cicada then skips it):
-CREATE EXTENSION pg_trgm;
+```bash
+# 1. Stop Cicada.
+docker compose stop cicada-core
+# 2. Drop the 'cicada' database and create it again.
+docker compose exec -T cicada-database \
+  psql -U cicada -d postgres -v ON_ERROR_STOP=1 \
+  -c 'DROP DATABASE cicada' -c 'CREATE DATABASE cicada OWNER cicada'
+# 3. Restore the backup.
+docker compose up -d --wait cicada-database
+gunzip -c cicada-backup.sql.gz | docker compose \
+  exec -T cicada-database psql -U cicada -d cicada -v ON_ERROR_STOP=1
+# 4. Deploy Cicada with previous version
+docker compose up -d cicada-core
 ```
+
+Stop the running version before starting another one on the same database. Cicada checks the database when it starts, not while it runs.
 
 <details>
 <summary>Troubleshooting</summary>
@@ -174,6 +178,7 @@ CREATE EXTENSION pg_trgm;
 | The isolation level is not READ COMMITTED                                                                                           | The pin did not reach Postgres, for example because a pooler dropped it, and the database or role default is another level.                               | Keep the database and role default at READ COMMITTED, the Postgres default.                                                                                                                                                                                              |
 | `unsupported startup parameter: extra_float_digits`, then `unsupported startup parameter in options: default_transaction_isolation` | A stock PgBouncer refuses Cicada's connection.                                                                                                            | List both in `ignore_startup_parameters` (below).                                                                                                                                                                                                                        |
 | The statement timeout is not the configured one                                                                                     | `statement_timeout_secs` is above `0` (the default is `60`), but a pooler dropped the option Cicada sets it with.                                         | Set the timeout on Cicada's role instead (`ALTER ROLE cicada SET statement_timeout = '60s'`), and `statement_timeout_secs` to `0`.                                                                                                                                       |
+| `This database was migrated by a newer Cicada, to schema compatibility level`                                                       | An older version was started on a database that an upgrade changed in a way the older version would misread (see [Downgrades](#downgrades)).              | Run the newer version again, or restore the database dump from before the upgrade.                                                                                                                                                                                       |
 | `database.max_connections` or `database.statement_timeout_secs` is invalid                                                          | `max_connections` is `0`, or `statement_timeout_secs` is over `2147483`, the most Postgres accepts.                                                       | Correct the value.                                                                                                                                                                                                                                                       |
 
 </details>

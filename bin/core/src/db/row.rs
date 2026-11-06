@@ -49,8 +49,9 @@ use mogh_error::anyhow::{Context as _, anyhow};
 use sqlx::{Row as _, postgres::PgRow};
 use uuid::Uuid;
 
-use crate::db::records::{
-  CheckpointRecord, NodeRecord, SecretRecord, UserRecord,
+use crate::db::{
+  config::{Config as _, ProviderConfig},
+  records::{CheckpointRecord, NodeRecord, SecretRecord, UserRecord},
 };
 
 /// Reads a UUID id column as its typed, TypeID formatted id.
@@ -784,19 +785,21 @@ pub fn provider_record(
   r: &PgRow,
 ) -> mogh_error::Result<ProviderRecord> {
   let kind: ProviderKind = get_enum(r, "kind")?;
+  // The settings held in the `config` column.
+  let config = ProviderConfig::read(r)?;
   Ok(ProviderRecord {
     id: get_id::<ProviderId>(r, "id")?,
     name: r.try_get("name")?,
     kind,
     serves: kind.serves().to_vec(),
     endpoint: r.try_get("endpoint")?,
-    auth_endpoint: r.try_get("auth_endpoint")?,
-    kms_id: r.try_get("kms_id")?,
-    credential_id: r.try_get("credential_id")?,
-    namespace: r.try_get("namespace")?,
-    kv_mount: r.try_get("kv_mount")?,
-    auth_mount: r.try_get("auth_mount")?,
-    role: r.try_get("role")?,
+    auth_endpoint: config.auth_endpoint,
+    kms_id: config.kms_id,
+    credential_id: config.credential_id,
+    namespace: config.namespace,
+    kv_mount: config.kv_mount,
+    auth_mount: config.auth_mount,
+    role: config.role,
     // The credential envelope itself is never mapped onto the
     // record: it is write-only over the API, and read with the key
     // it rests under when the provider is used
@@ -812,11 +815,11 @@ pub fn provider_record(
     token_path: r.try_get("token_path")?,
     certificate_path: r.try_get("certificate_path")?,
     certificate_key_path: r.try_get("certificate_key_path")?,
-    federation_idp: r.try_get("federation_idp")?,
-    federation_protocol: r.try_get("federation_protocol")?,
-    project_id: r.try_get("project_id")?,
+    federation_idp: config.federation_idp,
+    federation_protocol: config.federation_protocol,
+    project_id: config.project_id,
     jwt_path: r.try_get("jwt_path")?,
-    cache_ttl_secs: r.try_get::<i64, _>("cache_ttl_secs")? as u64,
+    cache_ttl_secs: config.cache_ttl_secs,
     poll_interval_secs: r.try_get::<i64, _>("poll_interval_secs")?
       as u64,
     last_sync: get_opt_ts(r, "last_sync")?,

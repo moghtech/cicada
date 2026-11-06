@@ -1319,7 +1319,8 @@ async fn cicada_reentry(
     .await
     .unwrap();
   sqlx::query(
-    "UPDATE providers SET credential_id = $2 WHERE id = $1",
+    "UPDATE providers SET config = config \
+      || jsonb_build_object('credential_id', $2::text) WHERE id = $1",
   )
   .bind(cicada_uuid)
   .bind(MOCK_API_KEY)
