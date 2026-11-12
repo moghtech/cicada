@@ -1,7 +1,12 @@
-//! The `config` columns: the settings of a row that need no index,
-//! constraint or reference of their own, held as one json object
-//! and typed here. A setting added later is a field of the table's
-//! config type and requires no migration.
+//! The `config` columns: settings of a row held as one json object
+//! and typed here. A new field of a table's config type is a new
+//! setting, and it requires no migration.
+//!
+//! A setting is a column by default. It is a config field when it
+//! applies to some rows only (the settings of one provider kind),
+//! or when a maintenance release adds it: such a release cannot
+//! bring a migration. The migrations README gives the full rule
+//! ("Column or config field?").
 //!
 //! Every config type follows these rules (the migrations README
 //! gives the reasons):

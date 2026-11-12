@@ -37,12 +37,19 @@
 --   ranges and IP addresses. An empty whitelist accepts all IP
 --   addresses.
 -- * Config columns (`config`). A config column contains a JSON
---   object with settings of the row. These are the settings for
---   which an index, a constraint, or a foreign key is not
---   necessary. Cicada gives the object a type (db::config). A new
---   setting is only a new field of that type, and a migration is
---   not necessary. The tables that will possibly get settings have
---   the column, and it is empty until the first setting.
+--   object with settings of the row. Cicada gives the object a type
+--   (db::config). A new field of that type is a new setting, and a
+--   migration is not necessary.
+--
+-- Most settings are usual columns. A config column is only for
+-- these settings:
+--
+-- * A setting that is applicable to only some rows, for example to
+--   the providers of one kind.
+-- * A setting that a maintenance release of a previous version
+--   adds. Because such a release cannot contain a migration, the
+--   tables that will possibly get settings have the column from the
+--   start. It is empty until the first setting.
 --
 -- These conditions are applicable to each config column. The
 -- database only makes sure that the value is an object. A write
