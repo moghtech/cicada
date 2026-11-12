@@ -72,6 +72,9 @@ const config: Config = {
 
   themeConfig: {
     image: "img/mogh-512x512.png",
+    colorMode: {
+      respectPrefersColorScheme: true,
+    },
     navbar: {
       title: "CICADA",
       hideOnScroll: true,
