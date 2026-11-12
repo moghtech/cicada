@@ -1146,7 +1146,7 @@ mod tests {
         kind,
         uid,
         allow,
-        ..crate::test_util::filesystem_options(root.join("app"))
+        ..crate::tests::util::filesystem_options(root.join("app"))
       };
     let needs = |mounts: &[FilesystemMountOptions]| {
       needs_traversal(mounts, &[], root, own)
@@ -1203,7 +1203,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let own_uid = unsafe { libc::getuid() };
-    let dir = crate::test_util::temp_root("root-perm");
+    let dir = crate::tests::util::temp_root("root-perm");
     let mode =
       |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o7777;
 
@@ -1274,7 +1274,7 @@ mod tests {
   fn tolerates_root_owned_by_another_uid() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = crate::test_util::temp_root("root-other");
+    let dir = crate::tests::util::temp_root("root-other");
     // Owned by nobody (65534), traversable and writable by others.
     std::os::unix::fs::chown(&dir, Some(65534), Some(65534)).unwrap();
     std::fs::set_permissions(
@@ -1343,7 +1343,7 @@ mod tests {
   fn objects_of_different_kinds_do_not_collide() {
     use crate::kubernetes::{ObjectKind, ObjectTarget};
     let object = |kind: ObjectKind| -> Mount {
-      let mut options = crate::test_util::filesystem_options(
+      let mut options = crate::tests::util::filesystem_options(
         PathBuf::from("apps/app"),
       );
       options.kind = crate::options::MountKind::Kubernetes;
@@ -1359,7 +1359,9 @@ mod tests {
     let secret = object(ObjectKind::Secret);
     let configmap = object(ObjectKind::ConfigMap);
     let tmpfs = Mount::Filesystem(Box::leak(Box::new(
-      crate::test_util::filesystem_options(PathBuf::from("apps/app")),
+      crate::tests::util::filesystem_options(PathBuf::from(
+        "apps/app",
+      )),
     )));
     assert!(!collide(&secret, &configmap));
     assert!(!collide(&configmap, &secret));
@@ -1395,7 +1397,7 @@ mod tests {
   /// that set up their target are cleared now.
   #[test]
   fn the_fallback_clear_leaves_refused_mounts_alone() {
-    let root = crate::test_util::temp_root("mount-clear-refused");
+    let root = crate::tests::util::temp_root("mount-clear-refused");
     let spec = |path: &Path| -> &'static EnvironmentMountOptions {
       Box::leak(Box::new(
         EnvironmentMountOptions::parse(&format!(

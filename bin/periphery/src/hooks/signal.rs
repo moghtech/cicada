@@ -689,7 +689,7 @@ mod tests {
   /// periphery's signal at the namespace's init, or at periphery.
   #[test]
   fn pidfiles_never_name_init_or_periphery() {
-    let dir = crate::test_util::temp_root("hook-pidfile");
+    let dir = crate::tests::util::temp_root("hook-pidfile");
     let pidfile = dir.join("app.pid");
     let own = std::process::id() as i32;
     let me = unsafe { libc::geteuid() };
@@ -713,7 +713,7 @@ mod tests {
   /// process's pidfile. Neither is read now.
   #[test]
   fn pidfiles_are_regular_files_only() {
-    let dir = crate::test_util::temp_root("hook-pidfile-kinds");
+    let dir = crate::tests::util::temp_root("hook-pidfile-kinds");
     let fifo = dir.join("fifo.pid");
     let path =
       std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
@@ -786,7 +786,7 @@ mod tests {
 
   #[tokio::test]
   async fn signals_the_process_in_a_pidfile() {
-    let dir = crate::test_util::temp_root("hook-kill");
+    let dir = crate::tests::util::temp_root("hook-kill");
     let mut child = std::process::Command::new("sleep")
       .arg("30")
       .spawn()

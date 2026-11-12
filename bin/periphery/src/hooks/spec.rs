@@ -1038,7 +1038,7 @@ mod tests {
 
   #[test]
   fn http_url_from_a_file() {
-    let dir = crate::test_util::temp_root("hook-spec-url");
+    let dir = crate::tests::util::temp_root("hook-spec-url");
     let file = dir.join("webhook.url");
     let spec = format!("app|http=file:{}", file.display());
 

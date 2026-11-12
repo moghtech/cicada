@@ -35,6 +35,9 @@ RUN cd ui && npm ci && npm run build
 # User 65532 is the built-in nonroot user in gcr.io/distroless/cc-debian13.
 FROM debian:trixie-slim AS dirs
 RUN install -d -o 65532 -g 65532 -m 0700 /dirs/config/keys /dirs/repo-cache
+# The directory custom root CAs are mounted to.
+# It is created here as the final image has no shell.
+RUN install -d -m 0755 /dirs/usr/local/share/ca-certificates
 
 # Copy binaries to distroless base, pinned to the Debian release the
 # binary is built on (rust:*-trixie, and the dirs stage): the untagged
@@ -50,6 +53,10 @@ COPY --from=dirs /dirs/ /
 COPY ./config/core.config.toml /config/.default.config.toml
 COPY --from=ui-builder /builder/ui/dist /app/ui
 COPY --from=core-builder /builder/target/release/ccore /usr/local/bin/ccore
+
+# Custom root CAs mounted to /usr/local/share/ca-certificates
+ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+ENV SSL_CERT_DIR="/usr/local/share/ca-certificates"
 
 # Run as gcr.io/distroless/cc-debian13 nonroot user.
 # A volume or bind mount there must be writable by this user.

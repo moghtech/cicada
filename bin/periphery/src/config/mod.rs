@@ -291,7 +291,7 @@ mod tests {
   /// contacted.
   #[test]
   fn cicada_config_sources_are_refused() {
-    let root = crate::test_util::temp_root("config-cicada-sources");
+    let root = crate::tests::util::temp_root("config-cicada-sources");
     std::fs::write(
       root.join("periphery.config.toml"),
       "device_name = \"from-the-file\"\n",

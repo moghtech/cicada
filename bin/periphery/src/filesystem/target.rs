@@ -626,7 +626,7 @@ mod tests {
   use super::*;
 
   fn temp_root(name: &str) -> PathBuf {
-    crate::test_util::temp_root(&format!("target-{name}"))
+    crate::tests::util::temp_root(&format!("target-{name}"))
   }
 
   /// The test user owns everything a test creates: as periphery it
@@ -860,7 +860,7 @@ mod tests {
     if unsafe { libc::geteuid() } == 0 {
       return;
     }
-    let root = crate::test_util::temp_root("clear-partial");
+    let root = crate::tests::util::temp_root("clear-partial");
     std::fs::create_dir(root.join("sub")).unwrap();
     // Around the failing directory in any listing order.
     std::fs::write(root.join("sub/before.txt"), "secret").unwrap();

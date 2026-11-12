@@ -922,7 +922,7 @@ mod tests {
   use super::*;
 
   fn temp_root(name: &str) -> PathBuf {
-    crate::test_util::temp_root(&format!("env-{name}"))
+    crate::tests::util::temp_root(&format!("env-{name}"))
   }
 
   fn files(entries: &[(&str, &str)]) -> Vec<SecretFile> {
@@ -1020,7 +1020,7 @@ mod tests {
     let changes = write_dir(&mount, &files, uid, gid, 0o600).unwrap();
     assert_eq!(changes.changed(), 0);
     assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 3);
-    crate::test_util::remove_tree(&root).unwrap();
+    crate::tests::util::remove_tree(&root).unwrap();
   }
 
   #[test]
@@ -1108,7 +1108,7 @@ mod tests {
       .unwrap();
     assert!(refuse().is_err());
 
-    crate::test_util::remove_tree(&root).unwrap();
+    crate::tests::util::remove_tree(&root).unwrap();
   }
 
   #[test]
@@ -1198,7 +1198,7 @@ mod tests {
     );
     assert_eq!(mode(&mount.join("A")), 0o400);
 
-    crate::test_util::remove_tree(&root).unwrap();
+    crate::tests::util::remove_tree(&root).unwrap();
   }
 
   #[test]
@@ -1314,7 +1314,7 @@ mod tests {
       "hunter3"
     );
 
-    crate::test_util::remove_tree(&root).unwrap();
+    crate::tests::util::remove_tree(&root).unwrap();
   }
 
   #[test]
@@ -1351,7 +1351,7 @@ mod tests {
     assert!(!changes.fires(true));
     assert!(std::fs::read_dir(&mount).unwrap().next().is_none());
 
-    crate::test_util::remove_tree(&root).unwrap();
+    crate::tests::util::remove_tree(&root).unwrap();
   }
 
   #[test]
@@ -1384,7 +1384,7 @@ mod tests {
     );
     assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 2);
 
-    crate::test_util::remove_tree(&root).unwrap();
+    crate::tests::util::remove_tree(&root).unwrap();
   }
 
   /// The scenario C6-14 guards, one step removed: below the mount
@@ -1456,7 +1456,7 @@ mod tests {
     untouched();
 
     // At the target: <root>/app/prod links out of the root.
-    crate::test_util::remove_tree(&root.join("app/prod")).unwrap();
+    crate::tests::util::remove_tree(&root.join("app/prod")).unwrap();
     std::os::unix::fs::symlink(&outside, root.join("app/prod"))
       .unwrap();
     ensure_target_below(&dir_mount, &root).unwrap();
@@ -1490,7 +1490,7 @@ mod tests {
     );
     untouched();
 
-    crate::test_util::remove_tree(&base).unwrap();
+    crate::tests::util::remove_tree(&base).unwrap();
   }
 
   /// A secret file the mount user grew huge (sparse, 1 TiB, free to
@@ -1519,6 +1519,6 @@ mod tests {
       std::fs::read_to_string(mount.join("DB_PASSWORD")).unwrap(),
       "hunter2"
     );
-    crate::test_util::remove_tree(&root).unwrap();
+    crate::tests::util::remove_tree(&root).unwrap();
   }
 }

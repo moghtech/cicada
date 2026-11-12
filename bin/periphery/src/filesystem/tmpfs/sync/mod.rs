@@ -1187,7 +1187,7 @@ mod test_support {
     }
   }
 
-  pub(super) use crate::test_util::filesystem_options as options;
+  pub(super) use crate::tests::util::filesystem_options as options;
 
   /// What a websocket mount's scans read up to.
   pub(super) const LIMIT: u64 =
@@ -1210,7 +1210,7 @@ mod test_support {
   }
 
   pub(super) fn temp_root(name: &str) -> PathBuf {
-    crate::test_util::temp_root(&format!("tmpfs-{name}"))
+    crate::tests::util::temp_root(&format!("tmpfs-{name}"))
   }
 
   pub(super) fn ino(path: &Path) -> u64 {

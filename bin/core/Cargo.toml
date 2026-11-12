@@ -29,7 +29,7 @@ mogh_config = { workspace = true, features = ["cicada"] }
 # The env file grammar exports and imports are rendered in.
 mogh_env_parser.workspace = true
 mogh_cache.workspace = true
-mogh_logger = { workspace = true, features = ["init"] }
+mogh_logger = { workspace = true, features = ["init", "custom_ca"] }
 mogh_server.workspace = true
 mogh_pki.workspace = true
 # external

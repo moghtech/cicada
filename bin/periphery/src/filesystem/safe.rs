@@ -1052,7 +1052,7 @@ mod tests {
   use super::*;
 
   fn temp_root(name: &str) -> PathBuf {
-    crate::test_util::temp_root(&format!("fs-{name}"))
+    crate::tests::util::temp_root(&format!("fs-{name}"))
   }
 
   #[test]
@@ -1288,7 +1288,7 @@ mod tests {
   /// that only looks gives up with an error.
   #[test]
   fn deep_chains_are_removed_without_overflowing_the_stack() {
-    use crate::test_util::{deep_chain, on_mount_stack};
+    use crate::tests::util::{deep_chain, on_mount_stack};
     let root = temp_root("deep");
     deep_chain(&root, 10_000, b"x");
     let dir = Dir::open(&root).unwrap();

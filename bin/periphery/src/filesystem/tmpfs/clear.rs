@@ -123,7 +123,7 @@ mod tests {
   /// target itself is cleared, its sync state first.
   #[test]
   fn the_clear_never_follows_a_symlink_below_the_root() {
-    let base = crate::test_util::temp_root("clear-symlinks");
+    let base = crate::tests::util::temp_root("clear-symlinks");
     let root = base.join("root");
     let outside = base.join("outside");
     std::fs::create_dir_all(root.join("real/sub")).unwrap();

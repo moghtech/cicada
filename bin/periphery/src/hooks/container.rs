@@ -731,7 +731,7 @@ mod tests {
   /// Docker socket stands, the hook parsing either way.
   #[test]
   fn a_blank_host_finds_the_first_engine_socket() {
-    let root = crate::test_util::temp_root("container-autodetect");
+    let root = crate::tests::util::temp_root("container-autodetect");
     let missing = root.join("missing.sock");
     let dir = root.join("dir.sock");
     std::fs::create_dir(&dir).unwrap();

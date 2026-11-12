@@ -27,6 +27,10 @@ RUN mv /app/arch/${TARGETPLATFORM} /usr/local/bin/cperiphery && rm -r /app/arch
 COPY ./bin/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
+# Custom root CAs mounted to /usr/local/share/ca-certificates
+ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+ENV SSL_CERT_DIR="/usr/local/share/ca-certificates"
+
 # Can mount config file to /config/*config*.toml and it will be picked up.
 ENV CICADA_CONFIG_PATHS="/config"
 # Change the default in container to /config/keys to match Core

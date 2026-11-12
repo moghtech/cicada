@@ -350,7 +350,7 @@ mod tests {
   /// Outside the root, they are errors, not removals.
   #[test]
   fn stale_entries_in_the_way_go_inside_the_root_only() {
-    let root = crate::test_util::temp_root("tmpfs-conflicts");
+    let root = crate::tests::util::temp_root("tmpfs-conflicts");
     let target =
       |rel: &str| Target::ensure(&root.join(rel), &root).unwrap();
 
@@ -455,7 +455,7 @@ mod tests {
       0
     );
     let options =
-      crate::test_util::filesystem_options(root.join("app"));
+      crate::tests::util::filesystem_options(root.join("app"));
     let (uid, gid) = crate::options::owner(None, None);
     let err = ensure_dir_target(&options, &root, uid, gid)
       .err()
@@ -501,7 +501,7 @@ mod tests {
     // A link on the way, as the old mount's user would plant it.
     std::os::unix::fs::symlink(&outside, root.join("fs")).unwrap();
     let options =
-      crate::test_util::filesystem_options(root.join("fs/app"));
+      crate::tests::util::filesystem_options(root.join("fs/app"));
     let (uid, gid) = crate::options::owner(None, None);
 
     let (fresh, dir) =

@@ -60,6 +60,25 @@ auth_rate_limit_window_seconds = 15 # CICADA_AUTH_RATE_LIMIT_WINDOW_SECONDS
 # auth_rate_limit_disabled = true   # CICADA_AUTH_RATE_LIMIT_DISABLED
 ```
 
+## Custom Certificate Authorities
+
+In order to communicate with companion services on some private networks, **Cicada Core and Periphery may need to trust custom CAs**.
+
+Both the Cicada Core and Periphery images will automatically trust the root certificates inside `/usr/local/share/ca-certificates` on startup, just mount any required ones there:
+
+```yaml
+volumes:
+  ## ... (unchanged)
+  ## Mount custom root CA certificates to trust individually
+  - /path/to/root_ca1.crt:/usr/local/share/ca-certificates/root_ca1.crt
+  - /path/to/root_ca2.crt:/usr/local/share/ca-certificates/root_ca2.crt
+  ## OR the whole folder is fine too.
+  - /path/to/custom-certs:/usr/local/share/ca-certificates
+```
+
+- The files must be readable by the user the container runs as, which is `65532` for [Cicada Core](#container-user).
+- Both log the number of certificates they trust as `Custom CAs` on startup and warn about any issues.
+
 ## HTTPS
 
 Cicada serves plain HTTP on port `9220` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly, set these options.
@@ -78,7 +97,7 @@ header_read_timeout_secs = 30   # 0 waits without a limit
 
 Cicada will immediately close connections that send no request, so clients cannot hold them open by sending headers slowly. `header_read_timeout_secs` (`CICADA_HEADER_READ_TIMEOUT_SECS`, default `30`) sets how long it waits.
 
-- `0` turns the timeout off. In this case, Cicada will not close idle connections, and a client sending headers slowly can hold its connection as long as it likes. Set this only behind a proxy that adds it own connection timeouts.
+- `0` turns the timeout off. In this case, Cicada will not close idle connections, and a client sending headers slowly can hold its connection as long as it likes. Set this only behind a proxy that adds its own connection timeouts.
 
 ### With a reverse proxy
 
@@ -124,11 +143,11 @@ signed_request_timestamp_tolerance_ms = 1000
 
 The Cicada Core images run as the non-root user `65532:65532` (distroless's `nonroot`). The following paths require permissions:
 
-| Path                                                                                                                                            | Description                                                                                                                                     |
-| ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| The `keys` volume or mount, `/config/keys`                                                                                                      | Contains the [first encryption key](../encryption.md#the-first-key) and every [Disk key](../encryption.md#disk-keys), reads them on every start |
-| `repo_cache_directory`, `/repo-cache` by default                                                                                                | Caches the repository contents of [git providers](../providers.md#git)                                                                          |
-| Config files, the [HTTPS](#https) key and certificate, the [credential files](../access-control/index.md#paths-on-the-cicada-host) of providers | Only requires read access                                                                                                                       |
+| Path                                                                                                                                                                                                             | Description                                                                                                                                     |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| The `keys` volume or mount, `/config/keys`                                                                                                                                                                       | Contains the [first encryption key](../encryption.md#the-first-key) and every [Disk key](../encryption.md#disk-keys), reads them on every start |
+| `repo_cache_directory`, `/repo-cache` by default                                                                                                                                                                 | Caches the repository contents of [git providers](../providers.md#git)                                                                          |
+| Config files, the [HTTPS](#https) key and certificate, the [custom root certificates](#custom-certificate-authorities), the [credential files](../access-control/index.md#paths-on-the-cicada-host) of providers | Only requires read access                                                                                                                       |
 
 ## Database
 

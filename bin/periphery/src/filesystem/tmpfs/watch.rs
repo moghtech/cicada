@@ -515,11 +515,11 @@ mod tests {
 
   use super::*;
   use crate::{
-    test_util::filesystem_options as options, ws::WakeReason,
+    tests::util::filesystem_options as options, ws::WakeReason,
   };
 
   fn temp_root(name: &str) -> PathBuf {
-    crate::test_util::temp_root(&format!("watch-{name}"))
+    crate::tests::util::temp_root(&format!("watch-{name}"))
   }
 
   /// How many watches the inotify instance holds (its fdinfo lists

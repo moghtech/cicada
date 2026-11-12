@@ -18,11 +18,11 @@ homepage = "https://mogh.tech/cicada"
 cicada_client = { version = "0.27.0", default-features = false }
 
 # MOGH
-mogh_logger = { version = "2.0.0", default-features = false }
+mogh_logger = { version = "2.1.0", default-features = false }
 mogh_server = { version = "3.0.0", features = ["openapi"] }
 async_timing_util = "1.1.0"
 mogh_auth_client = "9.2.0"
-mogh_auth_server = "9.2.1"
+mogh_auth_server = "9.2.2"
 mogh_secret_file = "2.0.0"
 mogh_encryption = "3.0.0"
 mogh_env_parser = "1.0.1"
@@ -58,7 +58,7 @@ serde_json = { version = "1.0.154", features = ["raw_value"] }
 # The config formats the loader's typed loads read (mogh_config's
 # versions, so the tree holds one copy of each).
 serde_yaml_ng = "0.10.0"
-toml = "1.2.0"
+toml = "1.2.1"
 sha2 = "0.11.1"
 # the keyed markers of rendered filesystem sources.
 hkdf = "0.13.0"
@@ -88,7 +88,7 @@ ipnet = "2.12.2"
 chrono = { version = "0.4.45", features = ["serde"] }
 
 # MISC
-uuid = { version = "1.28.0", features = ["v7", "serde"] }
+uuid = { version = "1.29.2", features = ["v7", "serde"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
 gix = { version = "0.90.0", features = [
   "blocking-network-client",

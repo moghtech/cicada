@@ -1088,7 +1088,7 @@ mod tests {
 
   fn token_file(name: &str) -> PathBuf {
     let dir =
-      crate::test_util::temp_root(&format!("kubernetes-{name}"));
+      crate::tests::util::temp_root(&format!("kubernetes-{name}"));
     let path = dir.join("token");
     std::fs::write(&path, "sa-token\n").unwrap();
     path

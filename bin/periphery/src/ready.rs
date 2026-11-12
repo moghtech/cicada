@@ -204,7 +204,7 @@ mod tests {
   /// it again, and nothing removed it before the process exited.
   #[test]
   fn never_writes_once_shutdown_began() {
-    let dir = crate::test_util::temp_root("ready-shutdown");
+    let dir = crate::tests::util::temp_root("ready-shutdown");
     let path = dir.join("ready");
     assert!(!write_marker_unless(&path, true));
     assert!(!path.exists());
@@ -215,7 +215,7 @@ mod tests {
 
   #[test]
   fn writes_creating_parents_and_clears() {
-    let dir = crate::test_util::temp_root("ready");
+    let dir = crate::tests::util::temp_root("ready");
     let path = dir.join("state/deep/ready");
 
     write_marker_at(&path).unwrap();

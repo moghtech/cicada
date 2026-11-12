@@ -43,6 +43,38 @@ fn periphery_config_file_has_no_unknown_keys() {
   );
 }
 
+/// A Core image's Dockerfile: its name and contents.
+fn dockerfile(image: &str) -> (String, String) {
+  let file = format!("{image}.Dockerfile");
+  let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(&file);
+  let dockerfile = std::fs::read_to_string(&path)
+    .unwrap_or_else(|e| panic!("{file}: {e}"));
+  (file, dockerfile)
+}
+
+/// The build stages of a Dockerfile and its last one, the image
+/// that runs.
+fn runtime_stage<'a>(
+  file: &str,
+  dockerfile: &'a str,
+) -> (&'a str, &'a str) {
+  dockerfile
+    .rsplit_once("\nFROM ")
+    .unwrap_or_else(|| panic!("{file} has no stage"))
+}
+
+/// Whether a line of `text` is exactly `wanted`, once trimmed.
+fn has_line(text: &str, wanted: &str) -> bool {
+  text.lines().any(|line| line.trim() == wanted)
+}
+
+/// Whether a line of `text` starts with `instruction`.
+fn has_instruction(text: &str, instruction: &str) -> bool {
+  text
+    .lines()
+    .any(|line| line.trim_start().starts_with(instruction))
+}
+
 /// Core's images run Core as a non-root user (65532, distroless's
 /// `nonroot`), which owns the directories Core writes to: the first
 /// encryption key goes to `/config/keys` (Core holds no key pair of
@@ -52,14 +84,8 @@ fn periphery_config_file_has_no_unknown_keys() {
 #[test]
 fn core_images_run_as_non_root() {
   for image in ["aio", "single-arch", "multi-arch"] {
-    let file = format!("{image}.Dockerfile");
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(&file);
-    let dockerfile = std::fs::read_to_string(&path)
-      .unwrap_or_else(|e| panic!("{file}: {e}"));
-    // The last stage is the image that runs.
-    let (_, runtime) = dockerfile
-      .rsplit_once("\nFROM ")
-      .unwrap_or_else(|| panic!("{file} has no stage"));
+    let (file, dockerfile) = dockerfile(image);
+    let (_, runtime) = runtime_stage(&file, &dockerfile);
     let user = runtime
       .lines()
       .filter_map(|line| line.trim().strip_prefix("USER "))
@@ -87,10 +113,7 @@ fn core_images_run_as_non_root() {
 #[test]
 fn core_images_pin_their_runtime_debian() {
   for image in ["aio", "single-arch"] {
-    let file = format!("{image}.Dockerfile");
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(&file);
-    let dockerfile = std::fs::read_to_string(&path)
-      .unwrap_or_else(|e| panic!("{file}: {e}"));
+    let (file, dockerfile) = dockerfile(image);
     let bases = dockerfile
       .lines()
       .filter_map(|line| line.trim().strip_prefix("FROM "))
@@ -104,6 +127,66 @@ fn core_images_pin_their_runtime_debian() {
       );
     }
   }
+}
+
+/// Core's images trust the root certificates mounted to
+/// `/usr/local/share/ca-certificates` with no entrypoint running
+/// `update-ca-certificates` (Core is not root, and the distroless
+/// images have no shell): Core's TLS clients read the system bundle
+/// (`SSL_CERT_FILE`) and every certificate file directly inside
+/// `SSL_CERT_DIR` (the logger's `custom_ca` feature says what they
+/// find there), which every image sets alike, to a directory it
+/// has. (A missing one leaves the mounted certificates untrusted,
+/// with a warning under the verifier's own log target, which the
+/// logger drops.) The setup docs have the certificates mounted
+/// there.
+#[test]
+fn core_images_read_the_mounted_root_cas() {
+  const CUSTOM_CAS: &str = "/usr/local/share/ca-certificates";
+  const SYSTEM_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+  for image in ["aio", "single-arch", "multi-arch"] {
+    let (file, dockerfile) = dockerfile(image);
+    let (stages, runtime) = runtime_stage(&file, &dockerfile);
+    for env in [
+      format!(r#"ENV SSL_CERT_FILE="{SYSTEM_BUNDLE}""#),
+      format!(r#"ENV SSL_CERT_DIR="{CUSTOM_CAS}""#),
+    ] {
+      assert!(has_line(runtime, &env), "{file} must set {env}");
+    }
+    if runtime.starts_with("gcr.io/distroless/") {
+      // The base has no such directory.
+      assert!(
+        has_line(
+          stages,
+          &format!("RUN install -d -m 0755 /dirs{CUSTOM_CAS}")
+        ) && has_line(runtime, "COPY --from=dirs /dirs/ /"),
+        "{file} must create {CUSTOM_CAS}"
+      );
+    } else {
+      // The package creates it, with the bundle.
+      assert!(
+        runtime.contains("apt-get install -y ca-certificates"),
+        "{file} must install ca-certificates"
+      );
+    }
+    // Nothing to run before Core: it needs neither root nor a
+    // shell to trust them.
+    assert!(
+      !has_instruction(runtime, "ENTRYPOINT"),
+      "{file} runs an entrypoint"
+    );
+  }
+  let docs = "docsite/docs/setup/advanced.mdx";
+  let setup = std::fs::read_to_string(
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+      .join("../..")
+      .join(docs),
+  )
+  .unwrap_or_else(|e| panic!("{docs}: {e}"));
+  assert!(
+    setup.contains(&format!(":{CUSTOM_CAS}\n")),
+    "{docs} must mount the certificates to {CUSTOM_CAS}"
+  );
 }
 
 /// `env` is the binary's environment source, whose rules let the

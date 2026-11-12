@@ -68,7 +68,7 @@ import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
 ```
 
 :::info
-If Cicada Core is behind a certificate from your own CA, mount the root certificate into the Periphery container at `/usr/local/share/ca-certificates/root_ca.crt`, and the entrypoint runs `update-ca-certificates` on start. For testing only, `CICADA_TLS_INSECURE_SKIP_VERIFY=true` skips verification.
+If Cicada Core is behind a certificate from your own CA, mount the root certificate into the Periphery container at `/usr/local/share/ca-certificates/root_ca.crt`. Periphery trusts it on start, see [Custom Certificate Authorities](./advanced.mdx#custom-certificate-authorities). For testing only, `CICADA_TLS_INSECURE_SKIP_VERIFY=true` skips verification.
 :::
 
 Set the environment in the compose file. Every variable here is also a field of the [config file](#run-the-binary-directly).

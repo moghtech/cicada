@@ -494,7 +494,7 @@ mod tests {
       (200, "not json"),
     ])
     .await;
-    let dir = crate::test_util::temp_root("ws-review");
+    let dir = crate::tests::util::temp_root("ws-review");
     let token_path = dir.join("token");
     std::fs::write(&token_path, "sa-token\n").unwrap();
     let kubernetes =

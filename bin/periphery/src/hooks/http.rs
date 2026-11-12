@@ -861,7 +861,7 @@ mod tests {
 
   #[tokio::test]
   async fn sends_headers_bearer_and_rendered_body() {
-    let dir = crate::test_util::temp_root("hook-http");
+    let dir = crate::tests::util::temp_root("hook-http");
     let token = dir.join("token");
     std::fs::write(&token, "tok-1\n").unwrap();
 
@@ -909,7 +909,7 @@ mod tests {
   /// may still go through a symlink (a Kubernetes token does).
   #[test]
   fn value_files_are_small_regular_files() {
-    let dir = crate::test_util::temp_root("hook-value-files");
+    let dir = crate::tests::util::temp_root("hook-value-files");
     let fifo = dir.join("fifo");
     let path =
       std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
@@ -948,7 +948,7 @@ mod tests {
 
   #[tokio::test]
   async fn url_file_is_reread_and_never_shown() {
-    let dir = crate::test_util::temp_root("hook-url-file");
+    let dir = crate::tests::util::temp_root("hook-url-file");
     let file = dir.join("webhook.url");
     let (base, mut requests) =
       serve(vec![(204, ""), (500, "boom")]).await;
@@ -1094,7 +1094,7 @@ mod tests {
 
   #[tokio::test]
   async fn over_a_unix_socket() {
-    let dir = crate::test_util::temp_root("hook-unix");
+    let dir = crate::tests::util::temp_root("hook-unix");
     let socket = dir.join("hook.sock");
     let unix = format!("unix={}", socket.display());
     let mut requests =
@@ -1170,7 +1170,7 @@ mod tests {
   /// a startup error.
   #[tokio::test]
   async fn body_file_is_posted_as_written() {
-    let dir = crate::test_util::temp_root("hook-body-file");
+    let dir = crate::tests::util::temp_root("hook-body-file");
     let config = dir.join("Caddyfile");
     std::fs::write(
       &config,

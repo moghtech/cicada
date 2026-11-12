@@ -21,6 +21,10 @@ FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y ca-certificates && \
   rm -rf /var/lib/apt/lists/*
 
+# Custom root CAs mounted to /usr/local/share/ca-certificates
+ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+ENV SSL_CERT_DIR="/usr/local/share/ca-certificates"
+
 WORKDIR /app
 
 ## Copy both binaries initially, but only keep appropriate one for the TARGETPLATFORM.

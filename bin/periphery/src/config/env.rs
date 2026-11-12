@@ -289,7 +289,7 @@ mod tests {
 
   impl TestDir {
     fn new(name: &str) -> TestDir {
-      TestDir(crate::test_util::temp_root(&format!(
+      TestDir(crate::tests::util::temp_root(&format!(
         "config-env-{name}"
       )))
     }

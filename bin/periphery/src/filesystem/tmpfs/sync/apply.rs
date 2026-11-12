@@ -950,7 +950,7 @@ mod tests {
   /// synced, and nothing pruned.
   #[test]
   fn deep_chains_are_cleared_scanned_and_pruned_safely() {
-    use crate::test_util::{deep_chain, on_mount_stack};
+    use crate::tests::util::{deep_chain, on_mount_stack};
     let root = temp_root("deep-chain");
     deep_chain(&root, 10_000, b"x");
     let dir = Dir::open(&root).unwrap();

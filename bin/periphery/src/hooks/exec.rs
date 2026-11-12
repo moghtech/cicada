@@ -321,7 +321,7 @@ mod tests {
 
   #[tokio::test]
   async fn runs_without_a_shell_with_the_change_in_the_env() {
-    let dir = crate::test_util::temp_root("hook-exec");
+    let dir = crate::tests::util::temp_root("hook-exec");
     let out = dir.join("out");
     let hook = action(
       &format!(
@@ -397,7 +397,7 @@ mod tests {
   /// them) is left running, not killed at the timeout.
   #[tokio::test]
   async fn a_background_process_outlives_the_run() {
-    let dir = crate::test_util::temp_root("hook-exec-bg");
+    let dir = crate::tests::util::temp_root("hook-exec-bg");
     let pidfile = dir.join("sleep.pid");
     let started = std::time::Instant::now();
     action(
