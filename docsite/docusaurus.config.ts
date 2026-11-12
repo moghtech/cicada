@@ -58,6 +58,8 @@ const config: Config = {
     ],
   ],
 
+  clientModules: ["./src/clientModules/themeBfcache.ts"],
+
   themes: [
     "@docusaurus/theme-mermaid",
     [
