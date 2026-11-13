@@ -69,6 +69,32 @@ const config: Config = {
 
   clientModules: ["./src/clientModules/themeBfcache.ts"],
 
+  plugins: [
+    // Mermaid imports only `select` from "d3", and relies on the d3 index
+    // also loading d3-transition, which adds `selection.transition()`.
+    // d3 7.9.2 is flagged `sideEffects: false`, so webpack skips its index
+    // (and d3-transition with it), and moving the mouse off a flowchart node
+    // throws "tooltipElem.transition is not a function".
+    // Keeping the index's side effects loads d3-transition again.
+    function d3TransitionSideEffects() {
+      return {
+        name: "d3-transition-side-effects",
+        configureWebpack() {
+          return {
+            module: {
+              rules: [
+                {
+                  test: /[\\/]node_modules[\\/]d3[\\/]/,
+                  sideEffects: true,
+                },
+              ],
+            },
+          };
+        },
+      };
+    },
+  ],
+
   themes: [
     "@docusaurus/theme-mermaid",
     [
