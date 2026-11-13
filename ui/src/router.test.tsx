@@ -121,8 +121,8 @@ describe("RequireAuth", () => {
 });
 
 describe("RequireAccess", () => {
-  /** The users page behind `RequireAccess` (and the Login page behind
-   * its admin gate), for a member whose `GetMyAccess` answers with
+  /** The users page behind `RequireAccess` (and a page behind the
+   * admin gate), for a member whose `GetMyAccess` answers with
    * `access` (never, while unset), or an admin. */
   function renderUsers(
     jwt: string,
@@ -148,7 +148,7 @@ describe("RequireAccess", () => {
                 <Route path="users" element={<p>the users page</p>} />
               </Route>
               <Route element={<RequireAccess requires="admin" />}>
-                <Route path="logins" element={<p>the login page</p>} />
+                <Route path="admins" element={<p>the admin page</p>} />
               </Route>
               <Route element={<RequireAccess requires="device:list" />}>
                 <Route path="devices" element={<p>the devices page</p>} />
@@ -204,8 +204,8 @@ describe("RequireAccess", () => {
   });
 
   it("opens an admin page to an admin", async () => {
-    renderUsers("admin-page-admin", [], { admin: true, at: "/logins" });
-    expect(await screen.findByText("the login page")).toBeInTheDocument();
+    renderUsers("admin-page-admin", [], { admin: true, at: "/admins" });
+    expect(await screen.findByText("the admin page")).toBeInTheDocument();
   });
 
   it("answers 404 on an admin page to a member, whatever it holds", async () => {
@@ -215,9 +215,9 @@ describe("RequireAccess", () => {
       ["user:update", "policy:update", "role:update", "log:read"].map(
         (capability) => ({ capability, all: true, ids: [] }),
       ),
-      { at: "/logins" },
+      { at: "/admins" },
     );
     expect(await screen.findByText("404: Page not found")).toBeInTheDocument();
-    expect(screen.queryByText("the login page")).not.toBeInTheDocument();
+    expect(screen.queryByText("the admin page")).not.toBeInTheDocument();
   });
 });

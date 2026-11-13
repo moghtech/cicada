@@ -130,7 +130,7 @@ func (m *supporterKeyModel) writeOnly() map[string]*types.String {
 // holdsKey reports whether the key the resource set is the one Core
 // stores: one is stored (set over the api), and its id is the one in
 // state. Core tells keys apart by the id of their payload, so a key set
-// on the Supporter page since is another one. An imported resource
+// on the Supporter settings tab since is another one. An imported resource
 // knows no id yet and adopts whatever is stored, and a stored key whose
 // payload this Core cannot decode (nothing to compare) counts as the
 // one set.
@@ -158,12 +158,12 @@ func (r *supporterKeyResource) Metadata(_ context.Context, req resource.Metadata
 func (r *supporterKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "The [Mogh supporter key](https://mogh.tech/supporter) of this Cicada Core, which shows " +
-			"the supporter badge in the UI: one per Core, set over Core's `/supporter` api as the Supporter page in " +
+			"the supporter badge in the UI: one per Core, set over Core's `/supporter` api as the Supporter settings tab in " +
 			"the UI sets it. Needs an **admin** api key or signing key (403 otherwise).\n\n" +
 			"The key is an [app secret](https://mogh.tech/cicada/docs/encryption#app-secrets): stored encrypted " +
 			"under the app key, and never read back. `key` is kept in the state (sensitive) to tell when it changes; " +
 			"`key_wo` keeps it out. What Core reads back is the supporter the stored key names (`name`, `tier`, " +
-			"`key_id`, ...), so a key replaced on the Supporter page shows as a resource to create again (the " +
+			"`key_id`, ...), so a key replaced on the Supporter settings tab shows as a resource to create again (the " +
 			"next apply sets the configured key again), and one removed there too; a key whose configured value " +
 			"changes is set in place. Destroying removes the stored key when it is still the one set here: the UI " +
 			"shows *Become a supporter* again. " +
@@ -205,7 +205,7 @@ func (r *supporterKeyResource) Schema(_ context.Context, _ resource.SchemaReques
 			},
 			"key_id": schema.StringAttribute{
 				MarkdownDescription: "The id of the key (a UUID), from its payload: what tells the configured key " +
-					"from one set on the Supporter page since, which a refresh reports as the resource gone.",
+					"from one set on the Supporter settings tab since, which a refresh reports as the resource gone.",
 				Computed: true,
 			},
 			"root_key_id": schema.StringAttribute{
@@ -315,7 +315,7 @@ func (r *supporterKeyResource) Update(ctx context.Context, req resource.UpdateRe
 }
 
 // Delete removes the stored key when it is the one the resource set:
-// another one, set on the Supporter page since the last refresh, is
+// another one, set on the Supporter settings tab since the last refresh, is
 // left (Terraform never managed it, and a refresh reports the resource
 // gone for it), and so is none at all.
 func (r *supporterKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
@@ -567,7 +567,7 @@ func (r *supporterBrandingResource) Schema(_ context.Context, _ resource.SchemaR
 			"is in use and verifies (400 otherwise), so set the key first and give this resource a `depends_on` on " +
 			"it; the default is taken for any key, and clears the branding. Core returns the branding as kept, and " +
 			"values it would trim or refuse are refused at plan time, so the state matches the configuration; " +
-			"a branding changed on the Supporter page in the UI shows as drift and is set again. Destroying " +
+			"a branding changed on the Supporter settings tab in the UI shows as drift and is set again. Destroying " +
 			"clears the branding: the heart, as a badge.",
 		Attributes: map[string]schema.Attribute{
 			"id": singletonIdAttr(supporterBrandingId),
@@ -690,7 +690,7 @@ func (r *supporterBrandingResource) Create(ctx context.Context, req resource.Cre
 
 // Read refreshes the branding as Core keeps it. There is always one
 // (the default while nothing is set), so the resource is never gone: a
-// branding cleared or changed on the Supporter page shows as drift.
+// branding cleared or changed on the Supporter settings tab shows as drift.
 func (r *supporterBrandingResource) Read(ctx context.Context, _ resource.ReadRequest, res *resource.ReadResponse) {
 	var kept client.SupporterBranding
 	if err := r.client.SupporterRead(ctx, "GetSupporterBranding", nil, &kept); err != nil {

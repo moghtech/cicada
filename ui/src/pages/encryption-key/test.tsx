@@ -1050,7 +1050,7 @@ describe("EncryptionKeyPage supporter key", () => {
     expect(await screen.findByText("Supporter Key")).toBeInTheDocument();
     expect(
       screen.getByRole("link", { name: /supporter key/i }),
-    ).toHaveAttribute("href", "/supporter");
+    ).toHaveAttribute("href", "/settings/supporter");
   });
 
   it("names it in the bulk move", async () => {

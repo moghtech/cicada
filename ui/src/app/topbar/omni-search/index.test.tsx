@@ -132,14 +132,65 @@ describe("OmniSearch", () => {
     expect(screen.getAllByText(/^TOKEN_\d$/)).toHaveLength(7);
   });
 
-  it("lists the supporter page for admins, as the sidebar does", async () => {
+  it("lists the settings and their tabs for admins, as the sidebar does", async () => {
     mocks.read.mockResolvedValue([]);
     renderApp(<OmniSearchSpotlight />);
     act(() => spotlight.open());
-    fireEvent.change(await screen.findByPlaceholderText("search..."), {
-      target: { value: "supp" },
-    });
+    const input = await screen.findByPlaceholderText("search...");
+    fireEvent.change(input, { target: { value: "supp" } });
     expect(await screen.findByText("Supporter")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "sett" } });
+    expect(await screen.findByText("Settings")).toBeInTheDocument();
+  });
+
+  /** A settings tab shows to the clients who may open it: the
+   * Providers tab takes provider:list, the others an admin. */
+  it("lists a member the settings tabs it may open", async () => {
+    mocks.admin = false;
+    mocks.read.mockImplementation(async (type) =>
+      type === "GetMyAccess"
+        ? {
+            admin: false,
+            grants: [{ capability: "provider:list", all: false, ids: ["p1"] }],
+          }
+        : [],
+    );
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    const input = await screen.findByPlaceholderText("search...");
+    fireEvent.change(input, { target: { value: "providers" } });
+    expect(await screen.findByText("Providers")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "settings" } });
+    expect(await screen.findByText("Settings")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "login" } });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+    expect(screen.queryByText("Login")).not.toBeInTheDocument();
+  });
+
+  it("leaves the settings out for a member who may open none of their tabs", async () => {
+    mocks.admin = false;
+    mocks.read.mockImplementation(async (type) =>
+      type === "GetMyAccess"
+        ? {
+            admin: false,
+            grants: [
+              { capability: "provider:read", all: true, ids: [] },
+              { capability: "user:read", all: true, ids: [] },
+            ],
+          }
+        : [],
+    );
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    const input = await screen.findByPlaceholderText("search...");
+    // The access is in once a page it opens shows.
+    fireEvent.change(input, { target: { value: "users" } });
+    expect(await screen.findByText("Users")).toBeInTheDocument();
+    for (const query of ["settings", "providers"]) {
+      fireEvent.change(input, { target: { value: query } });
+      await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+      expect(screen.queryByText(/^(Settings|Providers)$/)).toBeNull();
+    }
   });
 
   it("lists the Roles page to a member holding role:read", async () => {

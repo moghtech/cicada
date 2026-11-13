@@ -33,7 +33,7 @@ describe("targetLink", () => {
       targetLink(
         target({ kind: Types.LogTargetKind.TrustedIssuer, name: "k8s" }),
       ),
-    ).toBe("/logins");
+    ).toBe("/settings/login");
     // A role by id has its page, one by name the Roles page.
     expect(
       targetLink(target({ kind: Types.LogTargetKind.Role, id: "role_1" })),

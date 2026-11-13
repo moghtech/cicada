@@ -2,6 +2,7 @@ import { Types } from "cicada_client";
 import type { ColorIntention } from "mogh_ui";
 import { entityPath } from "@/lib/entity-paths";
 import { ICONS } from "@/lib/icons";
+import { settingsPath } from "@/lib/settings";
 
 export const OPERATION_COLORS: Record<Types.LogOperation, ColorIntention> = {
   Read: "Neutral",
@@ -88,11 +89,11 @@ export function targetLink(target: Types.LogTarget): string | undefined {
       return name ? entityPath(kind, encodeURIComponent(name)) : undefined;
     // The login providers and trusted issuers from the Core config
     // are recorded by name: their pages are keyed by an auth id the
-    // record does not have, so they link to the Login page listing
+    // record does not have, so they link to the Login tab listing
     // them.
     case Types.LogTargetKind.LoginProvider:
     case Types.LogTargetKind.TrustedIssuer:
-      return "/logins";
+      return settingsPath("login");
     // A role recorded by name (a create, or a built-in role addressed
     // by its name) links to the Roles page: GetRole resolves a
     // built-in role's name, never a custom one's.

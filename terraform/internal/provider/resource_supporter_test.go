@@ -46,7 +46,7 @@ func supporterKeyPlanned() supporterKeyModel {
 // supporter api: a create sends the key alone and records the supporter
 // Core names; a refresh keeps the resource while the stored key is the
 // one it set (warning about a key which stopped verifying), reports it
-// gone when the key was removed or replaced on the Supporter page, and
+// gone when the key was removed or replaced on the Supporter settings tab, and
 // adopts whatever is stored after an import; a destroy removes the key.
 func TestSupporterKeyLifecycle(t *testing.T) {
 	ctx := context.Background()
@@ -116,7 +116,7 @@ func TestSupporterKeyLifecycle(t *testing.T) {
 		t.Errorf("read state with an undecodable payload %+v", read)
 	}
 
-	// Another key set on the Supporter page: gone (the next apply sets
+	// Another key set on the Supporter settings tab: gone (the next apply sets
 	// the configured key again), and a destroy leaves that key alone.
 	info = supporterStored("0190a3c2-0000-7cc2-b1f0-4a5d9e3c8f21")
 	if _, kept, diags = runRead(t, r, out); diags.HasError() || kept {

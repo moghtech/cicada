@@ -2,7 +2,7 @@ import { installDomShims, renderApp } from "@/test/render";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import ProvidersPage from "./index";
+import SettingsProviders from "./index";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
@@ -66,7 +66,7 @@ function member(capabilities: string[]) {
 }
 
 async function renderPage() {
-  renderApp(<ProvidersPage />);
+  renderApp(<SettingsProviders />);
   await screen.findByText("vault");
   await waitFor(() =>
     expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
@@ -81,7 +81,7 @@ afterEach(() => {
   mocks.grants = [];
 });
 
-describe("ProvidersPage create", () => {
+describe("SettingsProviders create", () => {
   it("offers no create without provider:create", async () => {
     member(["provider:read", "provider:update", "provider:connect"]);
     serve();
@@ -103,14 +103,14 @@ describe("ProvidersPage create", () => {
   it("offers it to an admin", async () => {
     mocks.admin = true;
     serve();
-    renderApp(<ProvidersPage />);
+    renderApp(<SettingsProviders />);
     expect(
       await screen.findByRole("button", { name: "Create Provider" }),
     ).toBeInTheDocument();
   });
 });
 
-describe("ProvidersPage archive selection", () => {
+describe("SettingsProviders archive selection", () => {
   const checkbox = () =>
     within(screen.getByText("vault").closest("tr")!).getByRole(
       "checkbox",

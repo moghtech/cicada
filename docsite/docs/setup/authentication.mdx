@@ -37,7 +37,7 @@ External login providers can be configured in the config file / environment, or 
 | Source                    | Providers                                                | Managed                                                                                            |
 | ------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | Config file / environment | One of each kind: `oidc`, `github_oauth`, `google_oauth` | In the config. Listed as read-only everywhere else                                                 |
-| Database                  | Any number of each kind                                  | Admins manage on the **Login** page or with the [Terraform provider](../integrations/terraform.md) |
+| Database                  | Any number of each kind                                  | Admins manage on the **Login** tab of the **Settings** page or with the [Terraform provider](../integrations/terraform.md) |
 
 ### From the config file
 
@@ -61,7 +61,7 @@ google_oauth_client_secret = "..."
 
 ### Stored on the database
 
-Any number of OIDC / GitHub / Google providers can be stored on the database. [**Only admins**](../access-control/index.md#admin-only-capabilities) can manage them on the **Login** page or with the [Terraform provider](../integrations/terraform.md).
+Any number of OIDC / GitHub / Google providers can be stored on the database. [**Only admins**](../access-control/index.md#admin-only-capabilities) can manage them on the **Login** tab of the **Settings** page or with the [Terraform provider](../integrations/terraform.md).
 
 ```hcl title="main.tf"
 resource "cicada_login_provider" "sso" {
@@ -202,7 +202,7 @@ Whoever holds a valid token of a user can log in as them. Only enable token exch
 
 ## Trusted issuers
 
-A **trusted issuer** is a platform whose signed tokens Cicada trusts for authentication. CI jobs or Kubernetes service accounts are issued short-lived tokens through their respective platforms, which are then exchanged using the `POST /auth/token` endpoint to get a short-lived Cicada token back. The trusted issuer **rules** decide which of the platform's tokens are accepted and what groups those tokens grant. Trusted issuer tokens can also be used to [onboard devices](./connect-devices.mdx#onboard-with-a-platform-token). Admins manage trusted issuers and their rules on the **Login** page or with the [Terraform provider](../integrations/terraform.md).
+A **trusted issuer** is a platform whose signed tokens Cicada trusts for authentication. CI jobs or Kubernetes service accounts are issued short-lived tokens through their respective platforms, which are then exchanged using the `POST /auth/token` endpoint to get a short-lived Cicada token back. The trusted issuer **rules** decide which of the platform's tokens are accepted and what groups those tokens grant. Trusted issuer tokens can also be used to [onboard devices](./connect-devices.mdx#onboard-with-a-platform-token). Admins manage trusted issuers and their rules on the **Login** tab of the **Settings** page or with the [Terraform provider](../integrations/terraform.md).
 
 ```mermaid
 sequenceDiagram

@@ -3,6 +3,7 @@ import { LogsTable } from "@/components/logs-table";
 import { useRead, useSetTitle } from "@/lib/hooks";
 import { holds, type MyAccess, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
+import { settingsPath } from "@/lib/settings";
 import { ACTOR_ICONS, ACTOR_LABELS, actorLink } from "@/lib/log";
 import {
   Badge,
@@ -93,8 +94,8 @@ function ResourceTiles({
   access: myAccess,
 }: {
   counts: Types.GetCountsResponse | undefined;
-  /** The access tiles show to the clients holding what their pages'
-   * listings take, as the sidebar links. */
+  /** The providers and access tiles show to the clients holding what
+   * their pages' listings take, as the sidebar links. */
   access: MyAccess;
 }) {
   const access = counts?.access;
@@ -125,10 +126,10 @@ function ResourceTiles({
       value: counts?.encryption_keys,
       details: null,
     },
-    {
+    holds(myAccess, "provider:list") && {
       title: "Providers",
       icon: ICONS.Provider,
-      path: "/providers",
+      path: settingsPath("providers"),
       value: counts?.providers,
       details: null,
     },

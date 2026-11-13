@@ -1,14 +1,13 @@
 import { ListToolbar, useEntityList } from "@/components/entity-list";
-import { DataTable, SortableHeader, Page } from "mogh_ui";
+import { DataTable, SortableHeader } from "mogh_ui";
 import CreateProvider from "@/create/provider";
 import ServesBadges from "@/components/provider-serves";
 import { kindLabel, SERVES_LABELS } from "@/kinds/provider";
 import { useSetTitle } from "@/lib/hooks";
 import { allows, holds, useMyAccess } from "@/lib/access";
-import { ICONS } from "@/lib/icons";
 import { timestampColumns } from "@/lib/list";
 import { providerServes } from "@/lib/provider";
-import { Badge, Select, Text } from "@mantine/core";
+import { Badge, Select, Stack, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
@@ -25,7 +24,10 @@ const SERVES = Object.values(Types.ProviderResource).map((value) => ({
   label: SERVES_LABELS[value],
 }));
 
-const ProvidersPage = () => {
+/** The Providers tab of the Settings page: the connections to
+ * external systems, listed to the clients holding `provider:list`
+ * (the tab's gate). */
+const SettingsProviders = () => {
   useSetTitle("Providers");
 
   const access = useMyAccess();
@@ -144,7 +146,7 @@ const ProvidersPage = () => {
   );
 
   return (
-    <Page title="Providers" icon={ICONS.Provider}>
+    <Stack>
       <ListToolbar
         list={list}
         create={holds(access, "provider:create") && <CreateProvider />}
@@ -175,8 +177,8 @@ const ProvidersPage = () => {
         />
       </ListToolbar>
       {Table}
-    </Page>
+    </Stack>
   );
 };
 
-export default ProvidersPage;
+export default SettingsProviders;

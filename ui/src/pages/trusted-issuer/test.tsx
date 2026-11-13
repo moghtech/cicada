@@ -3,7 +3,7 @@ import { screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import TrustedIssuer from "./index";
 import LoginProvider from "../login-provider";
-import LoginPage from "../access/login";
+import SettingsLogin from "../settings/login";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
@@ -162,7 +162,7 @@ describe("the admin inputs mogh_ui offers", () => {
 
   it("are off in the trusted issuers table", async () => {
     serveAdmin();
-    renderApp(<LoginPage />);
+    renderApp(<SettingsLogin />);
     const props = await propsOf("TrustedIssuersTable");
     expect(props.ruleAdmin).toBe(false);
   });

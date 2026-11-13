@@ -714,7 +714,7 @@ func (d *Device) PublicKeyStrings() []string {
 type SupporterKeyInfo struct {
 	// Where the key in use comes from: `None` (no key), `Config` (the
 	// app's config, which Cicada has no setting for) or `Stored` (set
-	// over the api: the Supporter page in the UI, or Terraform).
+	// over the api: the Supporter settings tab in the UI, or Terraform).
 	Source string `json:"source"`
 	// Whether the app's config sets a key: never on Cicada.
 	ConfigKey bool `json:"config_key"`

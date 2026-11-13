@@ -13,10 +13,11 @@ import ResourceLink from "@/components/resource-link";
 import RotateEnvelopeButton from "@/components/rotate-envelope";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { settingsPath } from "@/lib/settings";
 import AdminOnly from "@/pages/access/admin-only";
 
 /** One external login provider, managed over the auth api. The
- * page is mogh_ui's; cicada mounts it, gates it like the Login page
+ * page is mogh_ui's; cicada mounts it, gates it like the Login tab
  * it is reached from, and lists the provider's audit logs (the
  * logins through it, first of all) below its configuration. */
 export default function LoginProvider() {
@@ -53,7 +54,7 @@ function ProviderPage({ id }: { id: string }) {
   return (
     <LoginProviderPage
       id={record?.provider_id ?? id}
-      backTo="/logins"
+      backTo={settingsPath("login")}
       adminGroups={false}
     >
       {record && <StoredClientSecret record={record} />}

@@ -14,6 +14,7 @@ import { allows, useMyAccess } from "@/lib/access";
 import type { CapabilityName } from "@/lib/capabilities";
 import { hostPathDescription } from "@/lib/host-paths";
 import { ICONS } from "@/lib/icons";
+import { settingsPath } from "@/lib/settings";
 import {
   IDENTITY_PATH_INPUT,
   type KindIdentity,
@@ -129,7 +130,7 @@ export function useProviderPage({
             ? "Permanently deleted provider."
             : "Moved provider to the Archive.",
         );
-        nav("/providers");
+        nav(settingsPath("providers"));
       },
     },
   );

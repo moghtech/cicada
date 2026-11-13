@@ -119,6 +119,24 @@ describe("HomePage capabilities", () => {
     expect(screen.queryByText("Policies")).not.toBeInTheDocument();
   });
 
+  /** The providers tile opens the Settings page's Providers tab: it
+   * shows to `provider:list`, as the tab does. */
+  it("shows the providers tile with provider:list", async () => {
+    serve(["count:read", "provider:list"]);
+    await renderHome();
+    expect((await screen.findByText("Providers")).closest("a")).toHaveAttribute(
+      "href",
+      "/settings/providers",
+    );
+  });
+
+  it("shows no providers tile to another provider capability", async () => {
+    serve(["count:read", "provider:read"]);
+    await renderHome();
+    expect(await screen.findByText("Environments")).toBeInTheDocument();
+    expect(screen.queryByText("Providers")).not.toBeInTheDocument();
+  });
+
   /** device:list lists the devices: their tile shows to it, not to
    * another device capability. */
   it("shows the devices tile with device:list", async () => {

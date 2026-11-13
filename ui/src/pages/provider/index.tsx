@@ -24,6 +24,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { settingsPath } from "@/lib/settings";
 import { hostPathDescription } from "@/lib/host-paths";
 import { allows, useMyAccess } from "@/lib/access";
 import {
@@ -255,7 +256,7 @@ function ProviderPage() {
       error={!provider ? "Provider could not be found." : undefined}
     >
       {provider && module && (
-        <EntityPage title={provider.name} backTo="/providers">
+        <EntityPage title={provider.name} backTo={settingsPath("providers")}>
           <ProviderPageHeader
             page={page}
             provider={provider}

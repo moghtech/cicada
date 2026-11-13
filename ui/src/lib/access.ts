@@ -79,6 +79,19 @@ export function holds(access: MyAccess, capability: CapabilityName) {
   return access.admin || !!grantOf(access, capability);
 }
 
+/** What a page takes: the capability its listing needs, or an admin
+ * (the admin-only pages: login providers, trusted issuers, the
+ * supporter key). */
+export type PageRequirement = CapabilityName | "admin";
+
+/** Whether the client may open a page requiring `requires`. The
+ * router 404s the others, and the sidebar and the search leave them
+ * out. */
+export function mayOpen(access: MyAccess, requires: PageRequirement) {
+  if (requires === "admin") return access.admin;
+  return holds(access, requires);
+}
+
 /** Whether the client holds `capability` on everything of its
  * scope's kind (a global capability: whether it holds it). */
 export function holdsAll(access: MyAccess, capability: CapabilityName) {

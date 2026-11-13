@@ -13,11 +13,12 @@ import ResourceLink from "@/components/resource-link";
 import RotateEnvelopeButton from "@/components/rotate-envelope";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { settingsPath } from "@/lib/settings";
 import AdminOnly from "@/pages/access/admin-only";
 
 /** One trusted issuer (workload identity), managed over the auth
  * api. The page is mogh_ui's; cicada mounts it, gates it like the
- * Login page it is reached from, suggests its groups for the rules,
+ * Login tab it is reached from, suggests its groups for the rules,
  * and lists the issuer's audit logs (its workloads' logins, first
  * of all) below its configuration. */
 export default function TrustedIssuer() {
@@ -59,7 +60,7 @@ function IssuerPage({ id }: { id: string }) {
   return (
     <TrustedIssuerPage
       id={record?.issuer_id ?? id}
-      backTo="/logins"
+      backTo={settingsPath("login")}
       groupOptions={groups?.map((group) => group.name) ?? []}
       ruleAdmin={false}
     >

@@ -79,19 +79,17 @@ describe("sidebar", () => {
       ["Environments", "/environments"],
       ["Filesystems", "/filesystems"],
       ["Encryption Keys", "/encryption-keys"],
-      ["Providers", "/providers"],
       ["Users", "/users"],
-      ["Login", "/logins"],
       ["Devices", "/devices"],
       ["Onboard", "/onboarding-keys"],
       ["Policies", "/policies"],
       ["Roles", "/roles"],
       ["Logs", "/logs"],
       ["Archive", "/archive"],
-      ["Supporter", "/supporter"],
+      ["Settings", "/settings"],
     ]);
-    // One divider between each of the five groups.
-    expect(screen.getAllByRole("separator")).toHaveLength(4);
+    // One divider between each of the four groups.
+    expect(screen.getAllByRole("separator")).toHaveLength(3);
     // No filesystems list: the sidebar reads the client's access
     // alone.
     expect(
@@ -101,10 +99,10 @@ describe("sidebar", () => {
     ).toEqual([]);
   });
 
-  it("hides the access pages and the archive from a member holding nothing", async () => {
+  it("hides the access pages, the archive and the settings from a member holding nothing", async () => {
     mocks.user.admin = false;
     renderSidebar();
-    await screen.findByRole("link", { name: "Providers" });
+    await screen.findByRole("link", { name: "Encryption Keys" });
     await waitFor(() =>
       expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
     );
@@ -117,13 +115,13 @@ describe("sidebar", () => {
       "Environments",
       "Filesystems",
       "Encryption Keys",
-      "Providers",
     ]);
-    expect(screen.getAllByRole("separator")).toHaveLength(2);
+    expect(screen.getAllByRole("separator")).toHaveLength(1);
   });
 
   /** Each access page shows to the clients holding its listing's
-   * capability. The Login page and the supporter stay admin only. */
+   * capability. The settings take one of their tabs': no capability
+   * here opens one. */
   it("shows a member the access pages its capabilities list", async () => {
     mocks.user.admin = false;
     mocks.grants = ["user:read", "role:read", "log:read", "archive:list"];
@@ -134,7 +132,6 @@ describe("sidebar", () => {
       "Environments",
       "Filesystems",
       "Encryption Keys",
-      "Providers",
       "Users",
       "Roles",
       "Logs",
@@ -154,7 +151,6 @@ describe("sidebar", () => {
       "Environments",
       "Filesystems",
       "Encryption Keys",
-      "Providers",
       "Devices",
       "Onboard",
     ]);
@@ -172,7 +168,36 @@ describe("sidebar", () => {
       "Environments",
       "Filesystems",
       "Encryption Keys",
-      "Providers",
+      "Logs",
+    ]);
+  });
+
+  /** The Settings page shows to a client who may open one of its
+   * tabs: the Providers tab takes `provider:list`. */
+  it("shows the settings to a member holding provider:list", async () => {
+    mocks.user.admin = false;
+    mocks.grants = ["provider:list"];
+    renderSidebar();
+    await screen.findByRole("link", { name: "Settings" });
+    expect(links()).toEqual([
+      ["Dashboard", "/"],
+      ["Environments", "/environments"],
+      ["Filesystems", "/filesystems"],
+      ["Encryption Keys", "/encryption-keys"],
+      ["Settings", "/settings"],
+    ]);
+  });
+
+  it("hides the settings from the other provider capabilities", async () => {
+    mocks.user.admin = false;
+    mocks.grants = ["provider:read", "provider:create", "log:read"];
+    renderSidebar();
+    await screen.findByRole("link", { name: "Logs" });
+    expect(links().map(([label]) => label)).toEqual([
+      "Dashboard",
+      "Environments",
+      "Filesystems",
+      "Encryption Keys",
       "Logs",
     ]);
   });
@@ -184,13 +209,12 @@ describe("sidebar", () => {
     ["/secret-mappings/mapping_1", "Environments"],
     ["/filesystems/fs_1/12", "Filesystems"],
     ["/encryption-keys/key_1", "Encryption Keys"],
-    ["/providers", "Providers"],
-    ["/providers/provider_1", "Providers"],
-    ["/logins", "Login"],
-    ["/login-providers/provider_1", "Login"],
-    ["/trusted-issuers/issuer_1", "Login"],
+    ["/settings", "Settings"],
+    ["/settings/login", "Settings"],
+    ["/providers/provider_1", "Settings"],
+    ["/login-providers/provider_1", "Settings"],
+    ["/trusted-issuers/issuer_1", "Settings"],
     ["/logs", "Logs"],
-    ["/supporter", "Supporter"],
     ["/onboarding-keys/key_1", "Onboard"],
     ["/roles", "Roles"],
     ["/roles/role_1", "Roles"],

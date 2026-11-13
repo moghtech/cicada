@@ -166,7 +166,7 @@ sequenceDiagram
 1. Trust the cluster as an issuer, with a rule matching the service account. The issuer is the `issuer` of `kubectl get --raw /.well-known/openid-configuration`. Managed clusters expose the JWKs at the issuer endpoint, which works with the default `Discovery` key source. A cluster which doesn't expose a discovery endpoint can verify with a [Token review issuer](../delivery/kubernetes.md#token-review) instead. Use its `review_in_cluster` mode when Cicada Core runs in the cluster. See [Trust the cluster](../delivery/kubernetes.md#trust-the-cluster) for all options.
 
 ```hcl title="main.tf"
-# Admins can also manage on the Login page.
+# Admins can also manage on the Login tab of the Settings page.
 # `keys_source` defaults to "Discovery" when left out.
 resource "cicada_trusted_issuer" "cluster" {
   name       = "Kubernetes"

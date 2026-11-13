@@ -59,6 +59,7 @@ export const ICONS = {
   RecoveryKey: LifeBuoy,
   SigningKey: Signature,
   Supporter: Heart,
+  Settings,
   /** Core itself, the audit actor of its own work (the startup
    * sync of the workload users). */
   Core: Cpu,

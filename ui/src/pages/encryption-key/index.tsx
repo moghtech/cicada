@@ -24,6 +24,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { settingsPath } from "@/lib/settings";
 import { DISK_PATH_ADMIN, hostPathDescription } from "@/lib/host-paths";
 import { formatBytes } from "@/lib/format";
 import { Alert, Badge, Button, Group, Stack, Text } from "@mantine/core";
@@ -1133,9 +1134,9 @@ function EncryptionKeyUsage({
       {usage.supporter_key && (
         <UsageSection title="Supporter Key" count={1}>
           <UsageLink
-            to="/supporter"
+            to={settingsPath("supporter")}
             icon={<ICONS.Supporter size="1rem" />}
-            name="The supporter key set on the Supporter page"
+            name="The supporter key set in the Supporter settings"
           />
         </UsageSection>
       )}

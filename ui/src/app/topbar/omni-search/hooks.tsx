@@ -1,6 +1,6 @@
 import { useRead } from "@/lib/hooks";
-import { holds, useMyAccess } from "@/lib/access";
-import { mayOpen } from "@/app/sidebar";
+import { holds, mayOpen, useMyAccess } from "@/lib/access";
+import { openSettingsTabs, settingsPath } from "@/lib/settings";
 import { capSearchChars } from "@/lib/search";
 import { ICONS } from "@/lib/icons";
 import { kindLabel } from "@/kinds/provider";
@@ -99,9 +99,10 @@ export function useOmniSearch(): {
     { limit: 0 },
     { enabled: !!data?.nodes?.length },
   ).data;
-  // The access pages show as the sidebar links do: each to the
-  // clients holding what its listing takes. Their search categories
-  // come back empty to the others.
+  // The access pages show as the sidebar links do, and the settings
+  // tabs as the Settings page shows them: each to the clients holding
+  // what its listing takes. Their search categories come back empty
+  // to the others.
   const page = (requires: Parameters<typeof mayOpen>[1]) =>
     mayOpen(access, requires);
 
@@ -133,18 +134,6 @@ export function useOmniSearch(): {
             label: "Encryption Keys",
             leftSection: <ICONS.EncryptionKey size="1.3rem" />,
             onClick: () => nav("/encryption-keys"),
-          },
-          {
-            id: "Providers",
-            label: "Providers",
-            leftSection: <ICONS.Provider size="1.3rem" />,
-            onClick: () => nav("/providers"),
-          },
-          page("admin") && {
-            id: "Login",
-            label: "Login",
-            leftSection: <ICONS.LoginProvider size="1.3rem" />,
-            onClick: () => nav("/logins"),
           },
           page("user:read") && {
             id: "Users",
@@ -188,12 +177,19 @@ export function useOmniSearch(): {
             leftSection: <ICONS.Archive size="1.3rem" />,
             onClick: () => nav("/archive"),
           },
-          page("admin") && {
-            id: "Supporter",
-            label: "Supporter",
-            leftSection: <ICONS.Supporter size="1.3rem" />,
-            onClick: () => nav("/supporter"),
+          openSettingsTabs(access).length > 0 && {
+            id: "Settings",
+            label: "Settings",
+            leftSection: <ICONS.Settings size="1.3rem" />,
+            onClick: () => nav("/settings"),
           },
+          // Each settings tab by its own name too.
+          ...openSettingsTabs(access).map(({ view, label, icon: Icon }) => ({
+            id: label,
+            label,
+            leftSection: <Icon size="1.3rem" />,
+            onClick: () => nav(settingsPath(view)),
+          })),
           {
             id: "Profile",
             label: "Profile",

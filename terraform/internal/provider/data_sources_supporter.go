@@ -36,7 +36,7 @@ func (d *supporterKeyDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 			"(the key's own request, `GetSupporterKeyInfo`; 403 otherwise).",
 		Attributes: map[string]schema.Attribute{
 			"id":     computedString("Always `" + supporterKeyId + "`."),
-			"source": computedString("Where the key in use comes from: `Stored` (set on the Supporter page in the UI, or with `cicada_supporter_key`) or `None` (no key: the UI shows *Become a supporter*). Cicada has no config setting for the key, so never `Config`."),
+			"source": computedString("Where the key in use comes from: `Stored` (set on the Supporter settings tab in the UI, or with `cicada_supporter_key`) or `None` (no key: the UI shows *Become a supporter*). Cicada has no config setting for the key, so never `Config`."),
 			"name":   computedString("The supporter's name, from the key. Null without a key."),
 			"tier":   computedString("`individual`, `organization` or `sponsor`. Null without a key."),
 			"since":  computedString("Supporter since, `YYYY-MM-DD`. Null without a key."),

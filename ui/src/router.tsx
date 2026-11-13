@@ -14,8 +14,7 @@ import {
   useSendableJwt,
   useUser,
 } from "./lib/hooks";
-import { useMyAccess } from "@/lib/access";
-import { mayOpen, type PageRequirement } from "@/app/sidebar";
+import { mayOpen, type PageRequirement, useMyAccess } from "@/lib/access";
 import { MoghAuth } from "cicada_client";
 import { Center, Loader, Stack, Text } from "@mantine/core";
 import { useAuthState, useResetOnUserChange } from "mogh_ui";
@@ -25,7 +24,6 @@ import NotFound from "@/components/not-found";
 const Login = lazy(() => import("@/pages/login"));
 const Profile = lazy(() => import("@/pages/profile"));
 const Home = lazy(() => import("@/pages/home"));
-const Logins = lazy(() => import("@/pages/access/login"));
 const LoginProvider = lazy(() => import("@/pages/login-provider"));
 const TrustedIssuer = lazy(() => import("@/pages/trusted-issuer"));
 const Users = lazy(() => import("@/pages/access/users"));
@@ -39,7 +37,7 @@ const Policy = lazy(() => import("@/pages/policy"));
 const Roles = lazy(() => import("@/pages/access/roles"));
 const Role = lazy(() => import("@/pages/role"));
 const Logs = lazy(() => import("@/pages/access/logs"));
-const Supporter = lazy(() => import("@/pages/supporter"));
+const Settings = lazy(() => import("@/pages/settings"));
 const Filesystems = lazy(() => import("@/pages/filesystems/filesystems"));
 const Node = lazy(() => import("@/pages/node"));
 const NodeRedirect = lazy(() => import("@/pages/node/redirect"));
@@ -50,7 +48,6 @@ const Secret = lazy(() => import("@/pages/secret"));
 const SecretMapping = lazy(() => import("@/pages/secret-mapping"));
 const EncryptionKeys = lazy(() => import("@/pages/encryption/keys"));
 const EncryptionKey = lazy(() => import("@/pages/encryption-key"));
-const Providers = lazy(() => import("@/pages/providers"));
 const Provider = lazy(() => import("@/pages/provider"));
 const UserDisabled = lazy(() => import("@/pages/user-disabled"));
 const Archive = lazy(() => import("@/pages/archive"));
@@ -96,10 +93,8 @@ export const Router = () => {
             />
             <Route path="checkpoints/:checkpoint" element={<Checkpoint />} />
             <Route path="profile" element={<Profile />} />
-            <Route element={<RequireAccess requires="admin" />}>
-              <Route path="logins" element={<Logins />} />
-              <Route path="supporter" element={<Supporter />} />
-            </Route>
+            {/* The page gates its tabs itself, each by what it takes. */}
+            <Route path="settings/:view?" element={<Settings />} />
             <Route element={<RequireAccess requires="user:read" />}>
               <Route path="users" element={<Users />} />
             </Route>
@@ -140,7 +135,6 @@ export const Router = () => {
               path="encryption-keys/:encryptionKey"
               element={<EncryptionKey />}
             />
-            <Route path="providers" element={<Providers />} />
             <Route path="providers/:provider" element={<Provider />} />
             <Route element={<RequireAccess requires="archive:list" />}>
               <Route path="archive" element={<Archive />} />
