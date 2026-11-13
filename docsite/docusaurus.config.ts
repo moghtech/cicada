@@ -136,11 +136,6 @@ const config: Config = {
           label: "Docs",
         },
         {
-          href: "https://opencollective.com/cicada",
-          label: "Donate",
-          position: "right",
-        },
-        {
           href: "https://docs.rs/cicada_client/latest/cicada_client",
           label: "Docs.rs",
           position: "right",
@@ -148,6 +143,11 @@ const config: Config = {
         {
           href: "https://github.com/moghtech/cicada",
           label: "GitHub",
+          position: "right",
+        },
+        {
+          href: "https://mogh.tech",
+          label: "Mogh Tech",
           position: "right",
         },
       ],
