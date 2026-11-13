@@ -160,7 +160,7 @@ export function EffectiveAccessSection({
       ) : isPending || !effective ? (
         <Loader size="sm" />
       ) : (
-        <Stack gap="md">
+        <Stack gap="xl">
           <AccessStatus effective={effective} noun={noun} />
           {!effective.admin && (
             <CapabilityAreas

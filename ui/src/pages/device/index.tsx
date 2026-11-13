@@ -173,318 +173,329 @@ export default function DevicePage() {
             }
           />
 
-          <Section
-            title="Connection"
-            icon={<Cable size="1.3rem" />}
-            description={
-              device.connected
-                ? `Connected to Core${
-                    device.periphery_version
-                      ? ` | ${device.agent ?? "periphery"} v${device.periphery_version}`
-                      : ""
-                  }`
-                : device.last_seen_at
-                  ? `Not connected | last seen ${new Date(
-                      device.last_seen_at,
-                    ).toLocaleString()}`
-                  : "This device has never connected to Core."
-            }
-          >
-            <Group>
-              <Badge
-                variant="light"
-                color={device.connected ? "green" : "gray"}
-                tt="none"
-              >
-                {device.connected ? "Connected" : "Disconnected"}
-              </Badge>
-              <Button
-                variant="default"
-                size="xs"
-                leftSection={<RefreshCw size="1rem" />}
-                disabled={!device.connected || !canCommand}
-                loading={forceSyncPending}
-                onClick={() =>
-                  sendCommand({
-                    device: device.id,
-                    command: { type: "ForceSync", params: {} },
-                  })
-                }
-              >
-                Force sync
-              </Button>
-              <Button
-                variant="default"
-                size="xs"
-                leftSection={<KeyRound size="1rem" />}
-                disabled={!device.connected || !canCommand}
-                loading={rotateKeyPending}
-                onClick={() =>
-                  rotateKey({
-                    device: device.id,
-                    command: { type: "RotateKey", params: {} },
-                  })
-                }
-              >
-                Rotate key
-              </Button>
-            </Group>
-            {device.connected && device.mounts && device.mounts.length > 0 && (
-              <DataTable
-                tableKey={`${device.id}-mounts-table-v1`}
-                data={device.mounts}
-                columns={[
-                  {
-                    header: "Mountpoint",
-                    accessorKey: "mountpoint",
-                    cell: ({ row }) => (
-                      <Text ff="monospace" fz="sm">
-                        {row.original.mountpoint}
-                      </Text>
-                    ),
-                  },
-                  {
-                    header: "Kind",
-                    accessorKey: "kind",
-                    cell: ({ row }) => (
-                      <Badge variant="outline" color="gray" size="sm">
-                        {row.original.kind === "EnvFile"
-                          ? "Env File"
-                          : row.original.kind === "SecretDir"
-                            ? "Secret Dir"
-                            : row.original.kind === "KubernetesSecret"
-                              ? "Kubernetes Secret"
-                              : row.original.kind === "KubernetesConfigMap"
-                                ? "Kubernetes ConfigMap"
-                                : row.original.kind === "Loader"
-                                  ? "Loader"
-                                  : row.original.kind}
-                      </Badge>
-                    ),
-                  },
-                  {
-                    header: "Filesystem",
-                    accessorKey: "filesystem",
-                    cell: ({ row }) =>
-                      row.original.filesystem ? (
-                        <ResourceLink
-                          type="Filesystem"
-                          id={row.original.filesystem}
-                        />
-                      ) : (
-                        <Text c="dimmed">-</Text>
-                      ),
-                  },
-                  {
-                    header: "Environments",
-                    accessorKey: "environments",
-                    cell: ({ row }) =>
-                      row.original.environments?.length ? (
-                        <Group gap={4}>
-                          {row.original.environments.map((environment) => (
-                            <EnvironmentLink
-                              key={environment}
-                              id={environment}
-                            />
-                          ))}
-                        </Group>
-                      ) : (
-                        <Text c="dimmed">-</Text>
-                      ),
-                  },
-                  {
-                    header: "Access",
-                    accessorKey: "rw",
-                    cell: ({ row }) => <AccessBadge write={row.original.rw} />,
-                  },
-                ]}
-              />
-            )}
-          </Section>
-
-          <GroupPoliciesSection
-            tableKey={`${device.id}-policy-table-v1`}
-            groups={device.groups}
-            entity="device"
-          />
-
-          <EffectiveAccessSection
-            principal={{ type: "Device", id: device.id }}
-          />
-
-          <Config
-            title="Config"
-            icon={<ICONS.Config size="1.2rem" />}
-            original={{
-              ...device,
-              public_keys: device.public_keys.map((key) => key.public_key),
-              key_max_age_secs: device.key_max_age_secs ?? 0,
-              delete_after_disconnect_secs:
-                device.delete_after_disconnect_secs ?? 0,
-            }}
-            update={update}
-            setUpdate={setUpdate}
-            onSave={() => {
-              // Throwing keeps the draft (and the field's error).
-              const { groups } = update as { groups?: string[] };
-              if (groups?.length === 0 && groupsRule) {
-                notifications.show({ message: groupsRule, color: "red" });
-                throw new Error("No groups");
+          <Stack gap="xl">
+            <Section
+              title="Connection"
+              icon={<Cable size="1.3rem" />}
+              description={
+                device.connected
+                  ? `Connected to Core${
+                      device.periphery_version
+                        ? ` | ${device.agent ?? "periphery"} v${device.periphery_version}`
+                        : ""
+                    }`
+                  : device.last_seen_at
+                    ? `Not connected | last seen ${new Date(
+                        device.last_seen_at,
+                      ).toLocaleString()}`
+                    : "This device has never connected to Core."
               }
-              // As Core stores them: a pasted PEM by its body.
-              const { public_keys } = update as { public_keys?: string[] };
-              return updateDevice({
-                id: device.id,
-                ...update,
-                ...(public_keys && {
-                  public_keys: public_keys.map(publicKeyValue),
-                }),
-              });
-            }}
-            // The public keys take `device:credential`, the rest
-            // `device:update`: each field is disabled without its own.
-            disabled={!canUpdate && !canCredential}
-            groups={{
-              "": [
-                {
-                  label: "Enabled",
-                  labelHidden: true,
-                  fields: {
-                    enabled: {
-                      description: "Disabled devices cannot access any files.",
-                      disabled: !canUpdate,
+            >
+              <Group>
+                <Badge
+                  variant="light"
+                  color={device.connected ? "green" : "gray"}
+                  tt="none"
+                >
+                  {device.connected ? "Connected" : "Disconnected"}
+                </Badge>
+                <Button
+                  variant="default"
+                  size="xs"
+                  leftSection={<RefreshCw size="1rem" />}
+                  disabled={!device.connected || !canCommand}
+                  loading={forceSyncPending}
+                  onClick={() =>
+                    sendCommand({
+                      device: device.id,
+                      command: { type: "ForceSync", params: {} },
+                    })
+                  }
+                >
+                  Force sync
+                </Button>
+                <Button
+                  variant="default"
+                  size="xs"
+                  leftSection={<KeyRound size="1rem" />}
+                  disabled={!device.connected || !canCommand}
+                  loading={rotateKeyPending}
+                  onClick={() =>
+                    rotateKey({
+                      device: device.id,
+                      command: { type: "RotateKey", params: {} },
+                    })
+                  }
+                >
+                  Rotate key
+                </Button>
+              </Group>
+              {device.connected &&
+                device.mounts &&
+                device.mounts.length > 0 && (
+                  <DataTable
+                    tableKey={`${device.id}-mounts-table-v1`}
+                    data={device.mounts}
+                    columns={[
+                      {
+                        header: "Mountpoint",
+                        accessorKey: "mountpoint",
+                        cell: ({ row }) => (
+                          <Text ff="monospace" fz="sm">
+                            {row.original.mountpoint}
+                          </Text>
+                        ),
+                      },
+                      {
+                        header: "Kind",
+                        accessorKey: "kind",
+                        cell: ({ row }) => (
+                          <Badge variant="outline" color="gray" size="sm">
+                            {row.original.kind === "EnvFile"
+                              ? "Env File"
+                              : row.original.kind === "SecretDir"
+                                ? "Secret Dir"
+                                : row.original.kind === "KubernetesSecret"
+                                  ? "Kubernetes Secret"
+                                  : row.original.kind === "KubernetesConfigMap"
+                                    ? "Kubernetes ConfigMap"
+                                    : row.original.kind === "Loader"
+                                      ? "Loader"
+                                      : row.original.kind}
+                          </Badge>
+                        ),
+                      },
+                      {
+                        header: "Filesystem",
+                        accessorKey: "filesystem",
+                        cell: ({ row }) =>
+                          row.original.filesystem ? (
+                            <ResourceLink
+                              type="Filesystem"
+                              id={row.original.filesystem}
+                            />
+                          ) : (
+                            <Text c="dimmed">-</Text>
+                          ),
+                      },
+                      {
+                        header: "Environments",
+                        accessorKey: "environments",
+                        cell: ({ row }) =>
+                          row.original.environments?.length ? (
+                            <Group gap={4}>
+                              {row.original.environments.map((environment) => (
+                                <EnvironmentLink
+                                  key={environment}
+                                  id={environment}
+                                />
+                              ))}
+                            </Group>
+                          ) : (
+                            <Text c="dimmed">-</Text>
+                          ),
+                      },
+                      {
+                        header: "Access",
+                        accessorKey: "rw",
+                        cell: ({ row }) => (
+                          <AccessBadge write={row.original.rw} />
+                        ),
+                      },
+                    ]}
+                  />
+                )}
+            </Section>
+
+            <RecoveryKeysSection
+              device={device}
+              access={access}
+              readable={canRead}
+            />
+
+            <GroupPoliciesSection
+              tableKey={`${device.id}-policy-table-v1`}
+              groups={device.groups}
+              entity="device"
+            />
+
+            <EffectiveAccessSection
+              principal={{ type: "Device", id: device.id }}
+            />
+
+            <Config
+              title="Config"
+              icon={<ICONS.Config size="1.2rem" />}
+              original={{
+                ...device,
+                public_keys: device.public_keys.map((key) => key.public_key),
+                key_max_age_secs: device.key_max_age_secs ?? 0,
+                delete_after_disconnect_secs:
+                  device.delete_after_disconnect_secs ?? 0,
+              }}
+              update={update}
+              setUpdate={setUpdate}
+              onSave={() => {
+                // Throwing keeps the draft (and the field's error).
+                const { groups } = update as { groups?: string[] };
+                if (groups?.length === 0 && groupsRule) {
+                  notifications.show({ message: groupsRule, color: "red" });
+                  throw new Error("No groups");
+                }
+                // As Core stores them: a pasted PEM by its body.
+                const { public_keys } = update as { public_keys?: string[] };
+                return updateDevice({
+                  id: device.id,
+                  ...update,
+                  ...(public_keys && {
+                    public_keys: public_keys.map(publicKeyValue),
+                  }),
+                });
+              }}
+              // The public keys take `device:credential`, the rest
+              // `device:update`: each field is disabled without its own.
+              disabled={!canUpdate && !canCredential}
+              groups={{
+                "": [
+                  {
+                    label: "Enabled",
+                    labelHidden: true,
+                    fields: {
+                      enabled: {
+                        description:
+                          "Disabled devices cannot access any files.",
+                        disabled: !canUpdate,
+                      },
                     },
                   },
-                },
-                {
-                  label: "Groups",
-                  labelHidden: true,
-                  fields: {
-                    groups: (groups, set) => (
-                      <ConfigItem
-                        label="Groups"
-                        description="The groups the device belongs to."
-                      >
-                        <GroupMultiSelector
-                          value={groups}
-                          onChange={(groups) => set({ groups })}
-                          w={{ base: "100%", sm: "400" }}
-                          disabled={!canUpdate}
-                          // Only into groups the client manages: Core
-                          // refuses a device outside them.
-                          within={managedGroups(access, "device:update")}
-                          error={
-                            canUpdate && !groups.length ? groupsRule : undefined
-                          }
-                        />
-                      </ConfigItem>
-                    ),
-                  },
-                },
-                {
-                  label: "Public keys",
-                  labelHidden: true,
-                  fields: {
-                    public_keys: (public_keys, set) => (
-                      <ConfigItem
-                        label="Public keys"
-                        description="The public keys the device's requests are signed with."
-                      >
-                        {canRead ? (
-                          <PublicKeysInput
-                            value={public_keys}
-                            added={device.public_keys}
-                            onChange={(public_keys) => set({ public_keys })}
-                            disabled={!canCredential}
+                  {
+                    label: "Groups",
+                    labelHidden: true,
+                    fields: {
+                      groups: (groups, set) => (
+                        <ConfigItem
+                          label="Groups"
+                          description="The groups the device belongs to."
+                        >
+                          <GroupMultiSelector
+                            value={groups}
+                            onChange={(groups) => set({ groups })}
+                            w={{ base: "100%", sm: "400" }}
+                            disabled={!canUpdate}
+                            // Only into groups the client manages: Core
+                            // refuses a device outside them.
+                            within={managedGroups(access, "device:update")}
+                            error={
+                              canUpdate && !groups.length
+                                ? groupsRule
+                                : undefined
+                            }
                           />
-                        ) : (
-                          <Text c="dimmed" fz="sm">
-                            Seeing the keys takes device:read.
-                          </Text>
-                        )}
-                      </ConfigItem>
-                    ),
+                        </ConfigItem>
+                      ),
+                    },
                   },
-                },
-                {
-                  label: "Key max age",
-                  labelHidden: true,
-                  fields: {
-                    key_max_age_secs: (key_max_age_secs, set) => (
-                      <ConfigItem
-                        label="Key max age"
-                        description="How long each public key authenticates."
-                      >
-                        <KeyMaxAgeSelector
-                          value={key_max_age_secs ?? 0}
-                          saved={device.key_max_age_secs ?? 0}
-                          onChange={(key_max_age_secs) =>
-                            set({ key_max_age_secs })
-                          }
-                          w={{ base: "100%", sm: "400" }}
-                          disabled={!canUpdate}
-                        />
-                      </ConfigItem>
-                    ),
+                  {
+                    label: "Public keys",
+                    labelHidden: true,
+                    fields: {
+                      public_keys: (public_keys, set) => (
+                        <ConfigItem
+                          label="Public keys"
+                          description="The public keys the device's requests are signed with."
+                        >
+                          {canRead ? (
+                            <PublicKeysInput
+                              value={public_keys}
+                              added={device.public_keys}
+                              onChange={(public_keys) => set({ public_keys })}
+                              disabled={!canCredential}
+                            />
+                          ) : (
+                            <Text c="dimmed" fz="sm">
+                              Seeing the keys takes device:read.
+                            </Text>
+                          )}
+                        </ConfigItem>
+                      ),
+                    },
                   },
-                },
-                {
-                  label: "Delete after disconnect",
-                  labelHidden: true,
-                  fields: {
-                    delete_after_disconnect_secs: (
-                      delete_after_disconnect_secs,
-                      set,
-                    ) => (
-                      <ConfigItem
-                        label="Delete after disconnect"
-                        description="Delete the device after this long without a sign of life."
-                      >
-                        <DeleteAfterDisconnectSelector
-                          value={delete_after_disconnect_secs ?? 0}
-                          saved={device.delete_after_disconnect_secs ?? 0}
-                          onChange={(delete_after_disconnect_secs) =>
-                            set({ delete_after_disconnect_secs })
-                          }
-                          w={{ base: "100%", sm: "400" }}
-                          disabled={!canUpdate}
-                        />
-                      </ConfigItem>
-                    ),
+                  {
+                    label: "Key max age",
+                    labelHidden: true,
+                    fields: {
+                      key_max_age_secs: (key_max_age_secs, set) => (
+                        <ConfigItem
+                          label="Key max age"
+                          description="How long each public key authenticates."
+                        >
+                          <KeyMaxAgeSelector
+                            value={key_max_age_secs ?? 0}
+                            saved={device.key_max_age_secs ?? 0}
+                            onChange={(key_max_age_secs) =>
+                              set({ key_max_age_secs })
+                            }
+                            w={{ base: "100%", sm: "400" }}
+                            disabled={!canUpdate}
+                          />
+                        </ConfigItem>
+                      ),
+                    },
                   },
-                },
-                {
-                  label: "Source IPs",
-                  labelHidden: true,
-                  fields: {
-                    cidr_whitelist: (cidr_whitelist, set) => (
-                      <ConfigItem
-                        label="Source IP whitelist"
-                        description="IP ranges the device may connect from. Empty allows all."
-                      >
-                        <CidrWhitelistInput
-                          value={cidr_whitelist}
-                          onChange={(cidr_whitelist) => set({ cidr_whitelist })}
-                          w={{ base: "100%", sm: "400" }}
-                          disabled={!canUpdate}
-                        />
-                      </ConfigItem>
-                    ),
+                  {
+                    label: "Delete after disconnect",
+                    labelHidden: true,
+                    fields: {
+                      delete_after_disconnect_secs: (
+                        delete_after_disconnect_secs,
+                        set,
+                      ) => (
+                        <ConfigItem
+                          label="Delete after disconnect"
+                          description="Delete the device after this long without a sign of life."
+                        >
+                          <DeleteAfterDisconnectSelector
+                            value={delete_after_disconnect_secs ?? 0}
+                            saved={device.delete_after_disconnect_secs ?? 0}
+                            onChange={(delete_after_disconnect_secs) =>
+                              set({ delete_after_disconnect_secs })
+                            }
+                            w={{ base: "100%", sm: "400" }}
+                            disabled={!canUpdate}
+                          />
+                        </ConfigItem>
+                      ),
+                    },
                   },
-                },
-              ],
-            }}
-          />
+                  {
+                    label: "Source IPs",
+                    labelHidden: true,
+                    fields: {
+                      cidr_whitelist: (cidr_whitelist, set) => (
+                        <ConfigItem
+                          label="Source IP whitelist"
+                          description="IP ranges the device may connect from. Empty allows all."
+                        >
+                          <CidrWhitelistInput
+                            value={cidr_whitelist}
+                            onChange={(cidr_whitelist) =>
+                              set({ cidr_whitelist })
+                            }
+                            w={{ base: "100%", sm: "400" }}
+                            disabled={!canUpdate}
+                          />
+                        </ConfigItem>
+                      ),
+                    },
+                  },
+                ],
+              }}
+            />
 
-          <RecoveryKeysSection
-            device={device}
-            access={access}
-            readable={canRead}
-          />
+            <HookRunsSection device={device} readable={canRead} />
 
-          <HookRunsSection device={device} readable={canRead} />
-
-          <LogsSection lock={{ involving: device.id }} />
+            <LogsSection lock={{ involving: device.id }} />
+          </Stack>
         </EntityPage>
       )}
     </PageGuard>
