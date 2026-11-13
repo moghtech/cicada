@@ -38,11 +38,17 @@ flowchart LR
   M2 --> A2["App 2"]
 ```
 
-Periphery and other devices authenticate to Cicada by signing each request with its own Ed25519 key pair. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#onboard-with-an-onboarding-key).
-
 ## Example 1: Deliver secrets
 
-Suppose a `grafana` environment in Cicada holds `ADMIN_PASSWORD` and `SECRET_KEY`. The Cicada periphery service can mount the environment as a directory in tmpfs, with a named file for each secret.
+Suppose a `grafana` environment in Cicada holds `ADMIN_PASSWORD` and `SECRET_KEY`. 
+
+```bash
+# The environment stored in Cicada
+ADMIN_PASSWORD=admin123
+SECRET_KEY=8738c1c84d230c1d28c0d98c5ac5114ddd70c5a102be557c1b7640c3c0d57f36
+```
+
+The Cicada periphery service can mount the environment as a directory in tmpfs, with a named file for each secret.
 This directory is mounted into the grafana container and used to source secrets through its environment `__FILE` syntax.
 
 ```yaml
