@@ -22,6 +22,7 @@ import {
   Accordion,
   Badge,
   Box,
+  Button,
   Group,
   Loader,
   SegmentedControl,
@@ -33,7 +34,7 @@ import {
 } from "@mantine/core";
 import { Types } from "cicada_client";
 import { Section, StatusBadge } from "mogh_ui";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 /** The principal kinds, as the sentences name them. */
@@ -145,13 +146,15 @@ export function EffectiveAccessSection({
     <Section
       title="Effective Access"
       icon={<ICONS.Access size="1.3rem" />}
-      description={`What this ${noun} may do, and why.`}
+      description={`Inspect the access held by this ${noun}.`}
     >
       {error ? (
         <Text c="dimmed" fz="sm">
           {forbiddenMessage(error)
-            ? `Seeing this ${noun}'s access takes policy:read and ${noun}:read on its groups.` +
-              (noun === "user" ? " Only admins see an admin's access." : "")
+            ? `Viewing this ${noun}'s access takes policy:read and ${noun}:read on its groups.` +
+              (noun === "user"
+                ? " Only admins may view another admin's access."
+                : "")
             : requestErrorMessage(error, "Request failed")}
         </Text>
       ) : isPending || !effective ? (
@@ -779,6 +782,7 @@ function NodeTarget({ node, path }: PickedNode) {
  * device or onboarding key it acts on, a policy write the policy.
  * The answer shows once both are picked. Each kind keeps its own
  * pick, so one target can be checked against many capabilities.
+ * Clear drops every pick, to check something else.
  */
 function ExplainAccessForm({
   principal,
@@ -798,6 +802,17 @@ function ExplainAccessForm({
   >({});
   // The file or folder target, kept with its path to name it.
   const [node, setNode] = useState<PickedNode>();
+  const capabilityInput = useRef<HTMLInputElement>(null);
+  // The pickers below unmount with the capability, and their own
+  // state with them. The capability takes the focus the button
+  // loses, ready for the next pick.
+  const clear = () => {
+    setCapability(null);
+    setContainer("Environment");
+    setTargets({});
+    setNode(undefined);
+    capabilityInput.current?.focus();
+  };
   const options = useMemo(() => {
     const groups = new Map<string, string[]>();
     for (const entry of catalog ?? []) {
@@ -848,6 +863,7 @@ function ExplainAccessForm({
     >
       <Stack gap="sm" maw={560}>
         <Select
+          ref={capabilityInput}
           label="Capability"
           placeholder={catalog ? "Pick a capability" : "Loading..."}
           description={entry?.description}
@@ -909,6 +925,17 @@ function ExplainAccessForm({
               ) : undefined
             }
           />
+        )}
+        {entry && (
+          <Button
+            variant="default"
+            size="xs"
+            w="fit-content"
+            leftSection={<ICONS.Clear size="0.9rem" />}
+            onClick={clear}
+          >
+            Clear
+          </Button>
         )}
       </Stack>
     </Section>

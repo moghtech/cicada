@@ -383,7 +383,7 @@ describe("EffectiveAccessSection", () => {
       principal: { type: "Device", id: "dev_1" },
     });
     expect(
-      screen.getByText("What this device may do, and why."),
+      screen.getByText("Inspect the access held by this device."),
     ).toBeInTheDocument();
   });
 
@@ -443,7 +443,7 @@ describe("EffectiveAccessSection", () => {
     renderSection();
     expect(
       await screen.findByText(
-        "Seeing this user's access takes policy:read and user:read on its groups. Only admins see an admin's access.",
+        "Viewing this user's access takes policy:read and user:read on its groups. Only admins may view another admin's access.",
       ),
     ).toBeInTheDocument();
   });
@@ -1161,5 +1161,77 @@ describe("EffectiveAccessSection explain", () => {
     expect(
       await screen.findByText("Permission denied: outside your managed groups"),
     ).toBeInTheDocument();
+  });
+
+  /** Clear drops the capability and the targets kept per kind, and
+   * hands the focus to the capability for the next check. */
+  it("clears every pick to check something else", async () => {
+    serve();
+    renderSection();
+    const capability = await screen.findByRole("combobox", {
+      name: "Capability",
+    });
+    // Nothing to clear yet.
+    expect(
+      screen.queryByRole("button", { name: "Clear" }),
+    ).not.toBeInTheDocument();
+    await pickCapability("secret:read");
+    await pickTarget("app/prod");
+    expect((await theAnswer()).getByText("ALLOWED")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(capability).toHaveValue(""));
+    expect(capability).toHaveFocus();
+    expect(
+      screen.queryByRole("group", { name: "Answer" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^Target/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Clear" }),
+    ).not.toBeInTheDocument();
+
+    // The target went with the capability: the same capability
+    // answers nothing before a target is picked again.
+    await pickCapability("secret:read");
+    const target = await screen.findByRole("button", { name: /^Target/ });
+    await waitFor(() => expect(target).toBeEnabled());
+    expect(target).not.toHaveTextContent("app/prod");
+    expect(
+      screen.queryByRole("group", { name: "Answer" }),
+    ).not.toBeInTheDocument();
+  });
+
+  /** A file or folder target is dropped with its filesystem. */
+  it("clears a file or folder pick with its filesystem", async () => {
+    serve();
+    renderSection();
+    await pickCapability("file:read");
+    fireEvent.click(screen.getByRole("radio", { name: "File or folder" }));
+    const filesystem = within(
+      screen.getByRole("group", { name: "File or folder" }),
+    ).getByRole("button", { name: "Filesystem Select filesystem" });
+    await waitFor(() => expect(filesystem).toBeEnabled());
+    fireEvent.click(filesystem);
+    fireEvent.click(await screen.findByRole("option", { name: /configs/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Pick app.env" }),
+    );
+    expect((await theAnswer()).getByText("ALLOWED")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    await pickCapability("file:read");
+    // The target kind starts over too.
+    expect(screen.getByRole("radio", { name: "Filesystem" })).toBeChecked();
+    fireEvent.click(screen.getByRole("radio", { name: "File or folder" }));
+    expect(
+      within(screen.getByRole("group", { name: "File or folder" })).getByText(
+        "Pick a filesystem, then a file or folder of it.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("group", { name: "Answer" }),
+    ).not.toBeInTheDocument();
   });
 });
