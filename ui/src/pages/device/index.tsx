@@ -658,25 +658,23 @@ function RecoveryKeysSection({
     <Section
       title="Recovery Keys"
       icon={<ICONS.RecoveryKey size="1.3rem" />}
-      description="Single-use keys to restore the device's access when its key is refused."
-      actions={
-        canCredential && (
-          <Group>
-            <CreateRecoveryKey device={device} />
-            <BatchDelete
-              entity="Recovery Key"
-              items={data}
-              selectedIds={selectedIds}
-              label={(key) =>
-                `Created ${new Date(key.created_at).toLocaleString()} (${recoveryKeyStatus(key)})`
-              }
-              onDelete={(ids) => batchDelete({ ids })}
-              loading={batchDeletePending}
-            />
-          </Group>
-        )
-      }
+      description="Single-use keys to recover access on this device."
     >
+      {canCredential && (
+        <Group>
+          <CreateRecoveryKey device={device} />
+          <BatchDelete
+            entity="Recovery Key"
+            items={data}
+            selectedIds={selectedIds}
+            label={(key) =>
+              `Created ${new Date(key.created_at).toLocaleString()} (${recoveryKeyStatus(key)})`
+            }
+            onDelete={(ids) => batchDelete({ ids })}
+            loading={batchDeletePending}
+          />
+        </Group>
+      )}
       {!!data?.length && (
         <DataTable
           tableKey={`${device.id}-recovery-keys-table-v1`}
