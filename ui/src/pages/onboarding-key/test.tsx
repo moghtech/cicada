@@ -1,5 +1,6 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import OnboardingKeyPage from "./index";
@@ -31,16 +32,21 @@ vi.mock("cicada_client", async (importOriginal) => {
     }),
   };
 });
-// The logs below the settings have their own reads and no part in
+// The logs below the config have their own reads and no part in
 // these tests.
 vi.mock("@/components/logs-table", () => ({ default: () => null }));
+
+const PUBLIC = "MCowBQYDK2VwAyEAkm0q3lbBqVgNn6mRzQAQ0UQZdUXBi9wOyKCSi6ijt5s=";
+/** Another key pair's. */
+const OTHER_PUBLIC =
+  "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
 
 const onboardingKey = (
   over: Partial<Types.OnboardingKeyRecord>,
 ): Types.OnboardingKeyRecord => ({
   id: "ok1",
   name: "key-one",
-  public_key: "MCowBQYDK2VwAyEAkm0q3lbBqVgNn6mRzQAQ0UQZdUXBi9wOyKCSi6ijt5s=",
+  public_key: PUBLIC,
   enabled: true,
   groups: [],
   cidr_whitelist: [],
@@ -123,6 +129,24 @@ function addGroup(group: string) {
   fireEvent.keyDown(input, { key: "Enter" });
 }
 
+/** The Config's Save buttons (its layout holds one per screen
+ * width): there are none without an unsaved change. */
+const saveButtons = () => screen.queryAllByRole("button", { name: "Save" });
+
+/** Saves the Config: its Save, then the one of the dialog listing
+ * the changes. */
+async function save() {
+  fireEvent.click(saveButtons()[0]);
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+}
+
+/** What the browser keeps of the page: its drafts. */
+const stored = () =>
+  Object.keys(localStorage)
+    .map((key) => localStorage.getItem(key))
+    .join("\n");
+
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
@@ -139,16 +163,20 @@ describe("OnboardingKeyPage switching keys", () => {
     });
     await screen.findByText("key-one");
     addGroup("ops");
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Save groups" })).toBeEnabled(),
-    );
+    await waitFor(() => expect(saveButtons()).not.toHaveLength(0));
 
     // The other key holds the same (no) groups: nothing on the page
     // tells the records apart but the id.
     await navigate("/onboarding-keys/ok2");
     await screen.findByText("key-two");
-    expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
+    expect(saveButtons()).toHaveLength(0);
     expect(screen.queryByText("ops")).not.toBeInTheDocument();
+
+    // The first key's draft waits for it.
+    await navigate("/onboarding-keys/ok1");
+    await screen.findByText("key-one");
+    expect(await screen.findByText("ops")).toBeInTheDocument();
+    expect(saveButtons()).not.toHaveLength(0);
   });
 });
 
@@ -163,7 +191,7 @@ describe("OnboardingKeyPage groups", () => {
     expect(await screen.findByText("cn=ops,ou=groups")).toBeInTheDocument();
     expect(screen.getByText("devs")).toBeInTheDocument();
     expect(screen.queryByText("cn=ops")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
+    expect(saveButtons()).toHaveLength(0);
   });
 
   it("saves the groups as the list they are", async () => {
@@ -175,9 +203,8 @@ describe("OnboardingKeyPage groups", () => {
     });
     await screen.findByText("cn=ops,ou=groups");
     addGroup("devs");
-    const save = screen.getByRole("button", { name: "Save groups" });
-    await waitFor(() => expect(save).toBeEnabled());
-    fireEvent.click(save);
+    await waitFor(() => expect(saveButtons()).not.toHaveLength(0));
+    await save();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdateOnboardingKey", {
         id: "ok1",
@@ -209,21 +236,20 @@ describe("OnboardingKeyPage bound to a trusted issuer rule", () => {
       expect(selectInput("Trusted issuer")).toHaveValue("Kubernetes (k8s)"),
     );
     expect(selectInput("Rule")).toHaveValue("Periphery pods (periphery)");
-    expect(screen.queryByText("Public Key:")).not.toBeInTheDocument();
-    const save = screen.getByRole("button", {
-      name: "Save trusted issuer rule",
-    });
-    expect(save).toBeDisabled();
+    expect(screen.queryByLabelText("Public key")).not.toBeInTheDocument();
+    expect(saveButtons()).toHaveLength(0);
     // Another issuer: its rule is still to pick.
     fireEvent.click(selectInput("Trusted issuer"));
     fireEvent.click(await screen.findByRole("option", { name: "GitHub (gh)" }));
-    expect(save).toBeDisabled();
+    expect(await screen.findByText("Pick a rule")).toBeInTheDocument();
     fireEvent.click(selectInput("Rule"));
     fireEvent.click(
       await screen.findByRole("option", { name: "Deploy (deploy)" }),
     );
-    await waitFor(() => expect(save).toBeEnabled());
-    fireEvent.click(save);
+    await waitFor(() =>
+      expect(screen.queryByText("Pick a rule")).not.toBeInTheDocument(),
+    );
+    await save();
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdateOnboardingKey", {
         id: "ok3",
@@ -231,6 +257,45 @@ describe("OnboardingKeyPage bound to a trusted issuer rule", () => {
         rule_id: "deploy",
       }),
     );
+  });
+
+  /** Another issuer starts without a rule: the save waits for it. */
+  it("keeps an issuer without its rule unsaved", async () => {
+    serve([bound]);
+    renderApp(<OnboardingKeyPage />, {
+      path: "/onboarding-keys/:onboardingKey",
+      at: "/onboarding-keys/ok3",
+    });
+    await screen.findAllByLabelText("Trusted issuer");
+    fireEvent.click(selectInput("Trusted issuer"));
+    fireEvent.click(await screen.findByRole("option", { name: "GitHub (gh)" }));
+    await screen.findByText("Pick a rule");
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ message: "Pick a rule", color: "red" }),
+      ),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("shows the rule view only without onboarding_key:update", async () => {
+    mocks.admin = false;
+    mocks.grants = [
+      { capability: "onboarding_key:read", all: false, ids: ["ops"] },
+    ];
+    serve([{ ...bound, groups: ["ops"] }]);
+    renderApp(<OnboardingKeyPage />, {
+      path: "/onboarding-keys/:onboardingKey",
+      at: "/onboarding-keys/ok3",
+    });
+    await screen.findAllByLabelText("Trusted issuer");
+    await waitFor(() =>
+      expect(selectInput("Trusted issuer")).toHaveValue("Kubernetes (k8s)"),
+    );
+    expect(selectInput("Trusted issuer")).toBeDisabled();
+    expect(selectInput("Rule")).toHaveValue("Periphery pods (periphery)");
+    expect(selectInput("Rule")).toBeDisabled();
   });
 
   it("marks a disabled rule, and its own binding as free", async () => {
@@ -299,8 +364,7 @@ describe("OnboardingKeyPage capabilities", () => {
       (await screen.findAllByRole("option")).map((o) => o.textContent),
     ).toEqual(["dev"]);
     fireEvent.click(screen.getByRole("option", { name: "dev" }));
-    const save = screen.getByRole("button", { name: "Save groups" });
-    await waitFor(() => expect(save).toBeEnabled());
+    await waitFor(() => expect(saveButtons()).not.toHaveLength(0));
     // Deleting takes onboarding_key:delete.
     expect(document.querySelector("[class*='lucide-trash']")).toBeNull();
   });
@@ -316,10 +380,15 @@ describe("OnboardingKeyPage capabilities", () => {
     // Backspace in the empty input takes the last group off.
     groups.focus();
     fireEvent.keyDown(groups, { key: "Backspace" });
-    expect(
-      await screen.findByText("Pick at least one of your managed groups."),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
+    const rule = "Pick at least one of your managed groups.";
+    expect(await screen.findByText(rule)).toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ message: rule, color: "red" }),
+      ),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
   });
 
   /** A key of no group takes the capability on every group: managing
@@ -328,12 +397,12 @@ describe("OnboardingKeyPage capabilities", () => {
     asOpsManager();
     serve([onboardingKey({ groups: [] })]);
     renderPage();
-    await screen.findByPlaceholderText("Select groups");
+    const groups = await screen.findByPlaceholderText("Select groups");
     await waitFor(() =>
       expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
     );
     expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
+    expect(groups).toBeDisabled();
   });
 
   it("is view only on a key with a group outside them", async () => {
@@ -346,7 +415,7 @@ describe("OnboardingKeyPage capabilities", () => {
     );
     expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
     expect(screen.getByRole("switch")).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
+    expect(screen.getByPlaceholderText("Select groups")).toBeDisabled();
     // The read does not reach the key either: its public key is
     // Core's to clear, and the page says so.
     expect(
@@ -380,7 +449,7 @@ describe("OnboardingKeyPage key tier", () => {
         "Seeing the public key takes onboarding_key:read.",
       ),
     ).toBeInTheDocument();
-    expect(screen.queryByLabelText("Save public key")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Public key")).not.toBeInTheDocument();
   });
 
   it("still shows a bound key's rule without the read", async () => {
@@ -399,5 +468,85 @@ describe("OnboardingKeyPage key tier", () => {
     expect(
       screen.queryByText("Seeing the public key takes onboarding_key:read."),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("OnboardingKeyPage config", () => {
+  const renderPage = () =>
+    renderApp(<OnboardingKeyPage />, {
+      path: "/onboarding-keys/:onboardingKey",
+      at: "/onboarding-keys/ok1",
+    });
+
+  it("saves the changes together", async () => {
+    serve([onboardingKey({})]);
+    mocks.write.mockResolvedValue(onboardingKey({}));
+    renderPage();
+    fireEvent.click(await screen.findByRole("switch"));
+    // A pasted PEM, whose line breaks the field drops.
+    fireEvent.change(screen.getByLabelText("Public key"), {
+      target: {
+        value: `-----BEGIN PUBLIC KEY----- ${OTHER_PUBLIC} -----END PUBLIC KEY-----`,
+      },
+    });
+    await save();
+    // As Core stores the key: the PEM's body.
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateOnboardingKey", {
+        id: "ok1",
+        enabled: false,
+        public_key: OTHER_PUBLIC,
+      }),
+    );
+  });
+
+  /** The private key of the pair is what devices onboard with: one
+   * pasted in the public key's place is refused, and stays out of
+   * the draft the browser keeps. */
+  it("keeps a pasted private key out of the draft", async () => {
+    serve([onboardingKey({})]);
+    renderPage();
+    const input = await screen.findByLabelText("Public key");
+    fireEvent.change(input, { target: { value: OTHER_PUBLIC } });
+    await waitFor(() => expect(stored()).toContain(OTHER_PUBLIC));
+    fireEvent.change(input, {
+      target: {
+        value:
+          "-----BEGIN PRIVATE KEY----- MC4CAQAwBQYDK2VwBCIEIFAKE -----END PRIVATE KEY-----",
+      },
+    });
+    const refusal =
+      "This is a private key: the one devices onboard with. Paste the public key of the pair";
+    expect(await screen.findByText(refusal)).toBeInTheDocument();
+    expect(stored()).not.toContain("PRIVATE KEY");
+    expect(stored()).not.toContain(OTHER_PUBLIC);
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ message: refusal, color: "red" }),
+      ),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("refuses to save without a public key", async () => {
+    serve([onboardingKey({})]);
+    renderPage();
+    fireEvent.change(await screen.findByLabelText("Public key"), {
+      target: { value: "" },
+    });
+    expect(
+      await screen.findByText("A public key is required"),
+    ).toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: "A public key is required",
+          color: "red",
+        }),
+      ),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
   });
 });

@@ -14,19 +14,33 @@ import {
   manages,
   useMyAccess,
 } from "@/lib/access";
+import { useDraft } from "@/lib/drafts";
 import { keyedByParam } from "@/lib/keyed-page";
-import { publicKeyError, publicKeyValue } from "@/lib/signing-key";
-import { ActionIcon, Group, Text, TextInput } from "@mantine/core";
+import {
+  publicKeyError,
+  publicKeyValue,
+  requiredPublicKeyError,
+} from "@/lib/signing-key";
+import { Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
-import { Save } from "lucide-react";
-import { EnableSwitch, EntityHeader, EntityPage, PageGuard } from "mogh_ui";
-import { useEffect, useState } from "react";
+import { Types } from "cicada_client";
+import {
+  Config,
+  ConfigInput,
+  ConfigItem,
+  EntityHeader,
+  EntityPage,
+  PageGuard,
+} from "mogh_ui";
+import { useMemo, useState, type SetStateAction } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
-/** Keyed by the key id ([keyedByParam]): the unsaved public key,
- * groups, key max age and source ips belong to one key (their reset
- * effects below only follow a change of the saved values). */
+/** Keyed by the key id ([keyedByParam]): a typed public key the
+ * draft does not keep (see `refusedKey`) belongs to one key. */
 export default keyedByParam("onboardingKey", OnboardingKeyPage);
+
+/** The unsaved edits of the Config. */
+type KeyUpdate = Partial<Types.OnboardingKeyRecord>;
 
 function OnboardingKeyPage() {
   const { onboardingKey: _onboardingKey } = useParams() as {
@@ -49,6 +63,52 @@ function OnboardingKeyPage() {
     !!onboardingKey && manages(access, "onboarding_key:update", onboardingKey);
   const canDelete =
     !!onboardingKey && manages(access, "onboarding_key:delete", onboardingKey);
+  // A key bound to a trusted issuer rule holds no key pair: its
+  // issuer and rule are edited instead of a public key. The rule
+  // tells, since Core clears the public key without
+  // onboarding_key:read on the key.
+  const bound = !!onboardingKey && !!onboardingKey.rule_id;
+  const canRead =
+    !!onboardingKey && manages(access, "onboarding_key:read", onboardingKey);
+  // Without onboarding_key:update on every group, the key keeps a
+  // group: Core refuses one of no group (403).
+  const groupsRule = groupsRequired(access, "onboarding_key:update");
+
+  // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
+  // The public key joins them once it is one: a private key pasted in
+  // its place (which the field refuses) stays with the page, and
+  // never reaches localStorage.
+  const [draft, setDraft] = useDraft<KeyUpdate>(
+    onboardingKey && `onboarding-key:${onboardingKey.id}`,
+    {},
+  );
+  const [refusedKey, setRefusedKey] = useState<string>();
+  const update = useMemo<KeyUpdate>(
+    () =>
+      refusedKey === undefined ? draft : { ...draft, public_key: refusedKey },
+    [draft, refusedKey],
+  );
+  const setUpdate = (next: SetStateAction<KeyUpdate>) => {
+    const { public_key, ...rest } =
+      typeof next === "function" ? next(update) : next;
+    const refused =
+      public_key !== undefined &&
+      publicKeyError(public_key, "onboarding key") !== null;
+    setRefusedKey(refused ? public_key : undefined);
+    setDraft(
+      refused || public_key === undefined ? rest : { ...rest, public_key },
+    );
+  };
+
+  // The rule a bound key moves to, by both ids: another issuer
+  // starts without a rule, which the save waits for.
+  const rule = {
+    issuer_id: update.issuer_id ?? onboardingKey?.issuer_id ?? "",
+    rule_id: update.rule_id ?? onboardingKey?.rule_id ?? "",
+  };
+  const issuerError = bound && !rule.issuer_id ? "Pick a trusted issuer" : null;
+  const ruleError =
+    bound && rule.issuer_id && !rule.rule_id ? "Pick a rule" : null;
 
   const { mutateAsync: updateOnboardingKey } = useWrite("UpdateOnboardingKey", {
     onSuccess: () => {
@@ -73,64 +133,6 @@ function OnboardingKeyPage() {
       nav("/onboarding-keys");
     },
   });
-
-  const [publicKey, setPublicKey] = useState(onboardingKey?.public_key);
-  useEffect(
-    () => setPublicKey(onboardingKey?.public_key),
-    [onboardingKey?.public_key],
-  );
-  const savedWhitelist = onboardingKey?.cidr_whitelist ?? [];
-  const [whitelist, setWhitelist] = useState<string[]>(savedWhitelist);
-  // Keyed on the list's value (as JSON), not the array identity: a
-  // refetch (eg. after toggling enabled) must not discard an unsaved
-  // edit.
-  const savedWhitelistKey = JSON.stringify(savedWhitelist);
-  useEffect(
-    () => setWhitelist(JSON.parse(savedWhitelistKey)),
-    [savedWhitelistKey],
-  );
-  const whitelistChanged =
-    whitelist.length !== savedWhitelist.length ||
-    whitelist.some((entry, i) => entry !== savedWhitelist[i]);
-  // Same shape for the groups the key hands its devices. Never a
-  // joined string: group names are free text, a comma included (an
-  // LDAP-style group from an OIDC claim).
-  const savedGroups = onboardingKey?.groups ?? [];
-  const [groups, setGroups] = useState<string[]>(savedGroups);
-  const savedGroupsKey = JSON.stringify(savedGroups);
-  useEffect(() => setGroups(JSON.parse(savedGroupsKey)), [savedGroupsKey]);
-  const groupsChanged =
-    groups.length !== savedGroups.length ||
-    groups.some((entry, i) => entry !== savedGroups[i]);
-  // Without onboarding_key:update on every group, the key keeps a
-  // group: Core refuses one of no group (403).
-  const groupsError = groups.length
-    ? null
-    : groupsRequired(access, "onboarding_key:update");
-  // And the key max age it hands its devices.
-  const savedKeyMaxAge = onboardingKey?.device_key_max_age_secs ?? 0;
-  const [keyMaxAge, setKeyMaxAge] = useState(savedKeyMaxAge);
-  useEffect(() => setKeyMaxAge(savedKeyMaxAge), [savedKeyMaxAge]);
-  // And the delete-after-disconnect window it hands them.
-  const savedDeleteAfter =
-    onboardingKey?.device_delete_after_disconnect_secs ?? 0;
-  const [deleteAfter, setDeleteAfter] = useState(savedDeleteAfter);
-  useEffect(() => setDeleteAfter(savedDeleteAfter), [savedDeleteAfter]);
-  // A key bound to a trusted issuer rule holds no key pair: its
-  // issuer and rule are edited instead of a public key. The rule
-  // tells, since Core clears the public key without
-  // onboarding_key:read on the key.
-  const bound = !!onboardingKey && !!onboardingKey.rule_id;
-  const canRead =
-    !!onboardingKey && manages(access, "onboarding_key:read", onboardingKey);
-  const savedIssuerId = onboardingKey?.issuer_id ?? "";
-  const savedRuleId = onboardingKey?.rule_id ?? "";
-  const [issuerId, setIssuerId] = useState(savedIssuerId);
-  const [ruleId, setRuleId] = useState(savedRuleId);
-  useEffect(() => setIssuerId(savedIssuerId), [savedIssuerId]);
-  useEffect(() => setRuleId(savedRuleId), [savedRuleId]);
-  const ruleChanged =
-    issuerId.trim() !== savedIssuerId || ruleId.trim() !== savedRuleId;
 
   return (
     <PageGuard
@@ -167,207 +169,222 @@ function OnboardingKeyPage() {
             }
           />
 
-          <Group>
-            {bound ? (
-              <>
-                <Text ff="monospace">Trusted issuer rule:</Text>
-
-                {canUpdate ? (
-                  <>
-                    <TrustedIssuerRuleSelector
-                      value={{ issuer_id: issuerId, rule_id: ruleId }}
-                      onChange={({ issuer_id, rule_id }) => {
-                        setIssuerId(issuer_id);
-                        setRuleId(rule_id);
-                      }}
-                      onboardingKeyId={onboardingKey.id}
-                      selectProps={{ w: 550, maw: "90vw" }}
-                    />
-
-                    <ActionIcon
-                      aria-label="Save trusted issuer rule"
-                      onClick={() =>
-                        updateOnboardingKey({
-                          id: onboardingKey.id,
-                          issuer_id: issuerId.trim(),
-                          rule_id: ruleId.trim(),
-                        })
-                      }
-                      disabled={
-                        !ruleChanged || !issuerId.trim() || !ruleId.trim()
-                      }
-                    >
-                      <Save size="1rem" />
-                    </ActionIcon>
-                  </>
-                ) : (
-                  <Text>
-                    {savedIssuerId} / {savedRuleId}
-                  </Text>
-                )}
-              </>
-            ) : !canRead ? (
-              <Text c="dimmed" fz="sm">
-                Seeing the public key takes onboarding_key:read.
-              </Text>
-            ) : (
-              <>
-                <Text ff="monospace">Public Key:</Text>
-
-                <TextInput
-                  w={550}
-                  maw="90vw"
-                  value={publicKey}
-                  error={publicKeyError(publicKey ?? "", "onboarding key")}
-                  onChange={(e) => setPublicKey(e.target.value)}
-                  readOnly={!canUpdate}
-                />
-
-                <ActionIcon
-                  aria-label="Save public key"
-                  onClick={() =>
-                    publicKey &&
-                    updateOnboardingKey({
-                      id: onboardingKey.id,
-                      public_key: publicKeyValue(publicKey),
-                    })
-                  }
-                  disabled={
-                    !canUpdate ||
-                    !publicKey?.trim() ||
-                    publicKey === onboardingKey.public_key ||
-                    publicKeyError(publicKey, "onboarding key") !== null
-                  }
-                >
-                  <Save size="1rem" />
-                </ActionIcon>
-              </>
-            )}
-
-            <EnableSwitch
-              ml="md"
-              label="Can onboard devices"
-              color="green.8"
-              checked={onboardingKey.enabled}
-              onCheckedChange={(enabled) =>
-                updateOnboardingKey({ id: onboardingKey.id, enabled })
-              }
-              disabled={!canUpdate}
-              redDisabled
-            />
-          </Group>
-
-          <Group>
-            <Text ff="monospace">Groups:</Text>
-
-            <GroupMultiSelector
-              w={550}
-              maw="90vw"
-              value={groups}
-              onChange={setGroups}
-              disabled={!canUpdate}
-              // Only groups the client manages: Core refuses a key
-              // handing out others.
-              within={managedGroups(access, "onboarding_key:update")}
-              description="The groups onboarded devices join."
-              error={canUpdate && groupsChanged ? groupsError : undefined}
-            />
-
-            <ActionIcon
-              aria-label="Save groups"
-              onClick={() =>
-                updateOnboardingKey({
+          <Stack gap="xl">
+            <Config
+              titleOther={<></>}
+              original={{
+                ...onboardingKey,
+                issuer_id: onboardingKey.issuer_id ?? "",
+                rule_id: onboardingKey.rule_id ?? "",
+                device_key_max_age_secs:
+                  onboardingKey.device_key_max_age_secs ?? 0,
+                device_delete_after_disconnect_secs:
+                  onboardingKey.device_delete_after_disconnect_secs ?? 0,
+              }}
+              update={update}
+              setUpdate={setUpdate}
+              onSave={async () => {
+                // Throwing keeps the draft (and the field's error).
+                const refuse = (message: string) => {
+                  notifications.show({ message, color: "red" });
+                  throw new Error(message);
+                };
+                const { groups, public_key } = update;
+                if (groups?.length === 0 && groupsRule) refuse(groupsRule);
+                const keyError =
+                  public_key !== undefined &&
+                  requiredPublicKeyError(public_key, "onboarding key");
+                if (keyError) refuse(keyError);
+                const ruleRefusal = issuerError ?? ruleError;
+                if (ruleRefusal) refuse(ruleRefusal);
+                await updateOnboardingKey({
                   id: onboardingKey.id,
-                  groups,
-                })
-              }
-              disabled={!canUpdate || !groupsChanged || !!groupsError}
-            >
-              <Save size="1rem" />
-            </ActionIcon>
-          </Group>
-
-          <Group>
-            <Text ff="monospace">Device key max age:</Text>
-
-            <KeyMaxAgeSelector
-              w={550}
-              maw="90vw"
-              value={keyMaxAge}
-              saved={savedKeyMaxAge}
-              onChange={setKeyMaxAge}
+                  ...update,
+                  // As Core stores it: a pasted PEM by its body.
+                  ...(public_key !== undefined && {
+                    public_key: publicKeyValue(public_key),
+                  }),
+                });
+              }}
               disabled={!canUpdate}
-              description="The key max age of the devices it onboards."
+              groups={{
+                "": [
+                  {
+                    label: "Enabled",
+                    labelHidden: true,
+                    fields: {
+                      enabled: {
+                        description: "A disabled key cannot onboard devices.",
+                      },
+                    },
+                  },
+                  {
+                    label: "Public key",
+                    labelHidden: true,
+                    hidden: bound,
+                    fields: {
+                      public_key: (public_key, set) =>
+                        canRead ? (
+                          <ConfigInput
+                            label="Public key"
+                            description="The public key of the key pair devices onboard with."
+                            value={public_key}
+                            onValueChange={(public_key) => set({ public_key })}
+                            inputProps={{
+                              w: { base: "100%", md: 580 },
+                              ff: "monospace",
+                              readOnly: !canUpdate,
+                              error: requiredPublicKeyError(
+                                public_key,
+                                "onboarding key",
+                              ),
+                            }}
+                          />
+                        ) : (
+                          <ConfigItem
+                            label="Public key"
+                            description="The public key of the key pair devices onboard with."
+                          >
+                            <Text c="dimmed" fz="sm">
+                              Seeing the public key takes onboarding_key:read.
+                            </Text>
+                          </ConfigItem>
+                        ),
+                    },
+                  },
+                  {
+                    label: "Issuer rule",
+                    labelHidden: true,
+                    hidden: !bound,
+                    fields: {
+                      rule_id: (_, set) => (
+                        <ConfigItem
+                          label="Trusted issuer rule"
+                          description="Devices onboard with a platform token this rule accepts."
+                        >
+                          <TrustedIssuerRuleSelector
+                            value={rule}
+                            onChange={set}
+                            onboardingKeyId={onboardingKey.id}
+                            issuerError={issuerError}
+                            ruleError={ruleError}
+                            disabled={!canUpdate}
+                            selectProps={{ w: { base: "100%", sm: "400" } }}
+                          />
+                        </ConfigItem>
+                      ),
+                    },
+                  },
+                  {
+                    label: "Groups",
+                    labelHidden: true,
+                    fields: {
+                      groups: (groups, set) => (
+                        <ConfigItem
+                          label="Groups"
+                          description="The groups onboarded devices join."
+                        >
+                          <GroupMultiSelector
+                            value={groups}
+                            onChange={(groups) => set({ groups })}
+                            w={{ base: "100%", sm: "400" }}
+                            disabled={!canUpdate}
+                            // Only groups the client manages: Core
+                            // refuses a key handing out others.
+                            within={managedGroups(
+                              access,
+                              "onboarding_key:update",
+                            )}
+                            error={
+                              canUpdate && !groups.length
+                                ? groupsRule
+                                : undefined
+                            }
+                          />
+                        </ConfigItem>
+                      ),
+                    },
+                  },
+                  {
+                    label: "Key max age",
+                    labelHidden: true,
+                    fields: {
+                      device_key_max_age_secs: (
+                        device_key_max_age_secs,
+                        set,
+                      ) => (
+                        <ConfigItem
+                          label="Device key max age"
+                          description="The key max age of the devices it onboards."
+                        >
+                          <KeyMaxAgeSelector
+                            value={device_key_max_age_secs ?? 0}
+                            saved={onboardingKey.device_key_max_age_secs ?? 0}
+                            onChange={(device_key_max_age_secs) =>
+                              set({ device_key_max_age_secs })
+                            }
+                            w={{ base: "100%", sm: "400" }}
+                            disabled={!canUpdate}
+                          />
+                        </ConfigItem>
+                      ),
+                    },
+                  },
+                  {
+                    label: "Delete after disconnect",
+                    labelHidden: true,
+                    fields: {
+                      device_delete_after_disconnect_secs: (
+                        device_delete_after_disconnect_secs,
+                        set,
+                      ) => (
+                        <ConfigItem
+                          label="Delete devices after disconnect"
+                          description="Onboarded devices are deleted after this long without activity."
+                        >
+                          <DeleteAfterDisconnectSelector
+                            value={device_delete_after_disconnect_secs ?? 0}
+                            saved={
+                              onboardingKey.device_delete_after_disconnect_secs ??
+                              0
+                            }
+                            onChange={(device_delete_after_disconnect_secs) =>
+                              set({ device_delete_after_disconnect_secs })
+                            }
+                            w={{ base: "100%", sm: "400" }}
+                            disabled={!canUpdate}
+                          />
+                        </ConfigItem>
+                      ),
+                    },
+                  },
+                  {
+                    label: "Source IPs",
+                    labelHidden: true,
+                    fields: {
+                      cidr_whitelist: (cidr_whitelist, set) => (
+                        <ConfigItem
+                          label="Source IP whitelist"
+                          description="IP ranges devices may onboard from. Empty allows all."
+                        >
+                          <CidrWhitelistInput
+                            value={cidr_whitelist}
+                            onChange={(cidr_whitelist) =>
+                              set({ cidr_whitelist })
+                            }
+                            w={{ base: "100%", sm: "400" }}
+                            disabled={!canUpdate}
+                          />
+                        </ConfigItem>
+                      ),
+                    },
+                  },
+                ],
+              }}
             />
 
-            <ActionIcon
-              aria-label="Save device key max age"
-              onClick={() =>
-                updateOnboardingKey({
-                  id: onboardingKey.id,
-                  device_key_max_age_secs: keyMaxAge,
-                })
-              }
-              disabled={!canUpdate || keyMaxAge === savedKeyMaxAge}
-            >
-              <Save size="1rem" />
-            </ActionIcon>
-          </Group>
-
-          <Group>
-            <Text ff="monospace">Delete devices after disconnect:</Text>
-
-            <DeleteAfterDisconnectSelector
-              w={550}
-              maw="90vw"
-              value={deleteAfter}
-              saved={savedDeleteAfter}
-              onChange={setDeleteAfter}
-              disabled={!canUpdate}
-              description="Onboarded devices are deleted after this long without activity."
-            />
-
-            <ActionIcon
-              aria-label="Save delete devices after disconnect"
-              onClick={() =>
-                updateOnboardingKey({
-                  id: onboardingKey.id,
-                  device_delete_after_disconnect_secs: deleteAfter,
-                })
-              }
-              disabled={!canUpdate || deleteAfter === savedDeleteAfter}
-            >
-              <Save size="1rem" />
-            </ActionIcon>
-          </Group>
-
-          <Group>
-            <Text ff="monospace">Source IPs:</Text>
-
-            <CidrWhitelistInput
-              w={550}
-              maw="90vw"
-              value={whitelist}
-              onChange={setWhitelist}
-              disabled={!canUpdate}
-              description="IP ranges devices may onboard from. Empty allows all."
-            />
-
-            <ActionIcon
-              aria-label="Save source ips"
-              onClick={() =>
-                updateOnboardingKey({
-                  id: onboardingKey.id,
-                  cidr_whitelist: whitelist,
-                })
-              }
-              disabled={!canUpdate || !whitelistChanged}
-            >
-              <Save size="1rem" />
-            </ActionIcon>
-          </Group>
-
-          <LogsSection lock={{ actor: onboardingKey.id }} mt="md" />
+            <LogsSection lock={{ actor: onboardingKey.id }} />
+          </Stack>
         </EntityPage>
       )}
     </PageGuard>

@@ -15,6 +15,8 @@ export interface TrustedIssuerRuleSelectorProps {
   onboardingKeyId?: string;
   issuerError?: React.ReactNode;
   ruleError?: React.ReactNode;
+  /** View only: the rule shows, neither select opens. */
+  disabled?: boolean;
   /** Passed to both selects (widths, portal props). */
   selectProps?: Omit<
     SelectProps,
@@ -33,6 +35,7 @@ export default function TrustedIssuerRuleSelector({
   onboardingKeyId,
   issuerError,
   ruleError,
+  disabled,
   selectProps,
 }: TrustedIssuerRuleSelectorProps) {
   const {
@@ -92,6 +95,7 @@ export default function TrustedIssuerRuleSelector({
         error={
           isError ? "The trusted issuers could not be listed" : issuerError
         }
+        disabled={disabled}
         searchable
       />
       <Select
@@ -107,7 +111,7 @@ export default function TrustedIssuerRuleSelector({
           onChange({ issuer_id: value.issuer_id, rule_id: rule_id ?? "" })
         }
         error={ruleError}
-        disabled={!value.issuer_id}
+        disabled={disabled || !value.issuer_id}
         searchable
       />
     </Stack>
