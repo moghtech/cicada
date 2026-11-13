@@ -147,8 +147,8 @@ const config: Config = {
         {
           title: "Project",
           items: [
+            { label: "Mogh Tech", href: "https://mogh.tech" },
             { label: "GitHub", href: "https://github.com/moghtech/cicada" },
-            { label: "Donate", href: "https://opencollective.com/cicada" },
           ],
         },
       ],

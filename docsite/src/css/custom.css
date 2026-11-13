@@ -17,16 +17,16 @@
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.1);
 
   /* The site palette (light), named in the comments */
-  --ifm-background-color: #ffffff; /* bg: page */
-  --ifm-background-surface-color: #ffffff; /* panel: navbar, dropdowns, cards */
-  --ifm-color-emphasis-100: #f5f7fa; /* bg-alt: home features band, footer */
-  --ifm-color-emphasis-200: #e3e6ec; /* panel-border: borders */
+  --ifm-background-color: #ffffff;
+  --ifm-background-surface-color: #ffffff;
+  --ifm-color-emphasis-100: #f5f7fa;
+  --ifm-color-emphasis-200: #e3e6ec;
   --ifm-color-emphasis-300: #e3e6ec;
-  --ifm-color-content: #0b0d12; /* text */
-  --ifm-color-content-secondary: #5a6372; /* text-dim */
-  --ifm-navbar-search-input-background-color: #f5f7fa; /* bg-alt */
-  --ifm-code-background: #f5f7fa; /* bg-alt: inline code */
-  --ifm-color-danger: #d92d20; /* danger */
+  --ifm-color-content: #0b0d12;
+  --ifm-color-content-secondary: #5a6372;
+  --ifm-navbar-search-input-background-color: #f5f7fa;
+  --ifm-code-background: #f5f7fa;
+  --ifm-color-danger: #d92d20;
   --ifm-color-danger-dark: #c3291d;
   --ifm-color-danger-darker: #b8261b;
   --ifm-color-danger-darkest: #982016;
@@ -61,16 +61,16 @@ html[data-theme='dark'] {
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
 
   /* The site palette (dark) */
-  --ifm-background-color: #0b0d12; /* bg */
-  --ifm-background-surface-color: #161a22; /* panel */
-  --ifm-color-emphasis-100: #11141b; /* bg-alt */
-  --ifm-color-emphasis-200: #232836; /* panel-border */
+  --ifm-background-color: #0b0d12;
+  --ifm-background-surface-color: #161a22;
+  --ifm-color-emphasis-100: #11141b;
+  --ifm-color-emphasis-200: #232836;
   --ifm-color-emphasis-300: #232836;
-  --ifm-color-content: #e8ecf3; /* text */
-  --ifm-color-content-secondary: #9aa3b2; /* text-dim */
-  --ifm-navbar-search-input-background-color: #0b0d12; /* bg */
-  --ifm-code-background: #161a22; /* panel */
-  --ifm-color-danger: #f87171; /* danger */
+  --ifm-color-content: #e8ecf3;
+  --ifm-color-content-secondary: #9aa3b2;
+  --ifm-navbar-search-input-background-color: #0b0d12;
+  --ifm-code-background: #161a22;
+  --ifm-color-danger: #f87171;
   --ifm-color-danger-dark: #f64f4f;
   --ifm-color-danger-darker: #f53d3d;
   --ifm-color-danger-darkest: #f10c0c;
