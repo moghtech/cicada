@@ -83,7 +83,11 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			},
 			"jwt": schema.StringAttribute{
 				MarkdownDescription: "JWT to use instead of an API key pair (not together with one). Env: " +
-					"`CICADA_JWT`, which is ignored while `api_key` / `api_secret` are set (non-empty) in the provider block.",
+					"`CICADA_JWT`, which is ignored while `api_key` / `api_secret` are set (non-empty) in the provider block. " +
+					"With `jwt` authentication, Core refuses some writes unless the login is recent: devices and their " +
+					"keys, onboarding keys, admin users, users with a password, and a change that enables a credential " +
+					"or makes its source IP whitelist larger. A token from a workload identity (for example a token " +
+					"exchange in CI) cannot do these writes at all.",
 				Optional:  true,
 				Sensitive: true,
 			},

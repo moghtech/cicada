@@ -63,6 +63,9 @@ type filesystemModel struct {
 	Interpolation  types.String `tfsdk:"interpolation"`
 	EncryptionKey  types.String `tfsdk:"encryption_key"`
 	UnrotatedNodes types.Int64  `tfsdk:"unrotated_nodes"`
+	// The filesystem's own retention, null to inherit Core's
+	// default (read back as stored).
+	CheckpointRetention types.Int64 `tfsdk:"checkpoint_retention"`
 	// The source mapping only: the sync status (synced commit /
 	// time / error) changes outside Terraform's control, so it is
 	// not part of the model.
@@ -83,6 +86,7 @@ func (m *filesystemModel) fromApi(ctx context.Context, fs *client.Filesystem, di
 	m.Interpolation = types.StringValue(fs.Interpolation)
 	m.EncryptionKey = stringPtrValue(fs.EncryptionKey)
 	m.UnrotatedNodes = types.Int64Value(fs.UnrotatedNodes)
+	m.CheckpointRetention = types.Int64PointerValue(fs.CheckpointRetention)
 	m.ProviderId = stringPtrValue(fs.Provider)
 	m.Repo = stringPtrValue(fs.Repo)
 	m.Link = stringPtrValue(fs.Link)
@@ -117,8 +121,9 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"the filesystem by name, so renaming it moves the mount on every device. A rename takes " +
 					"`filesystem:rename`; an update sends only the changed attributes, so a rename alone needs no " +
 					"`filesystem:update`. A rename also changes which group reads the filesystem without a " +
-					"policy (the group named like it), so it takes `file:read` on the filesystem too while " +
-					"implied group access is on (`403` otherwise).",
+					"policy (the group named like it). While implied group access is on, a rename is possible " +
+					"only with the capabilities of implied group access (the `reader` role) on the filesystem. " +
+					"If not, Cicada refuses the rename (`403`).",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), filesystemNameRules},
 			},
@@ -130,6 +135,11 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:    []validator.String{stringvalidator.OneOf(explicitCheckpointingModes...)},
 			},
+			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name " +
+				"that each file on the filesystem keeps, if the file and its folders have no value (see " +
+				"`cicada_node`)." + checkpointRetentionRules + " Without a value, the files use the Cicada " +
+				"default (`default_checkpoint_retention`, `10` if not set). If you remove the attribute from " +
+				"the configuration, the filesystem uses the Cicada default again."),
 			"interpolation": schema.StringAttribute{
 				MarkdownDescription: "Default secret interpolation mode for files on the filesystem: " +
 					"`Brackets` (`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`. " +
@@ -155,6 +165,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.String{encryptionKeyId},
 			},
 			"unrotated_nodes": schema.Int64Attribute{
 				MarkdownDescription: "The number of nodes (archived included) still encrypted under a key " +
@@ -175,7 +186,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"remote must be reachable from Cicada Core at apply time. Removing it releases the " +
 					"filesystem back to an ordinary hand-managed one with its current content.",
 				Optional:   true,
-				Validators: []validator.String{stringvalidator.AlsoRequires(path.MatchRoot("repo"))},
+				Validators: []validator.String{cicadaProviderId, stringvalidator.AlsoRequires(path.MatchRoot("repo"))},
 			},
 			"repo": schema.StringAttribute{
 				MarkdownDescription: "The source on the provider, without leading / trailing slashes. `Git` " +
@@ -260,6 +271,8 @@ func (r *filesystemResource) Create(ctx context.Context, req resource.CreateRequ
 		"checkpointing":  optString(plan.Checkpointing),
 		"interpolation":  optString(plan.Interpolation),
 		"encryption_key": optString(plan.EncryptionKey),
+		// Null inherits.
+		"checkpoint_retention": optInt64(plan.CheckpointRetention),
 	}
 	if !plan.ProviderId.IsNull() {
 		body["provider"] = plan.ProviderId.ValueString()
@@ -325,6 +338,7 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 	if !plan.Interpolation.Equal(state.Interpolation) {
 		body["interpolation"] = optString(plan.Interpolation)
 	}
+	putCheckpointRetention(body, plan.CheckpointRetention, state.CheckpointRetention)
 	// Only send the encryption key when it changed, or to finish a
 	// rotation which failed part way (state counts what it left
 	// behind, and ModifyPlan planned this update for it): sending it,

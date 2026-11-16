@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -105,8 +107,9 @@ func (r *filesystemFolderResource) Schema(_ context.Context, _ resource.SchemaRe
 				MarkdownDescription: "The files the folder should hold: path inside the folder → " +
 					"contents, usually built with `fileset()` + `file()` as above. Every path " +
 					"component is held to the node name rule (no `.` / `..` / empty components, no " +
-					"surrounding whitespace, at most 255 bytes), and a path cannot double as a file " +
-					"and a folder of another.",
+					"surrounding whitespace, no control characters, no `*` alone, at most 255 bytes), and " +
+					"a path cannot double as a file and a folder of another. The path of a file in the " +
+					"filesystem, with `path` before it, can have a maximum of 4096 bytes.",
 				Required:    true,
 				ElementType: types.StringType,
 			},
@@ -150,7 +153,8 @@ func (r *filesystemFolderResource) Schema(_ context.Context, _ resource.SchemaRe
 
 // validFolderPath checks a slash-joined folder-relative path against
 // the server's rule (`validate_sync_path`): plain components the node
-// name rule accepts byte for byte.
+// name rule (Core's validate_node_name) accepts byte for byte, so no
+// control character and no `*` alone either.
 func validFolderPath(p string) error {
 	for _, component := range strings.Split(p, "/") {
 		switch {
@@ -164,9 +168,43 @@ func validFolderPath(p string) error {
 			return fmt.Errorf("%q has a NUL character", p)
 		case len(component) > maxNameBytes:
 			return fmt.Errorf("%q: component %q is over %d bytes", p, component, maxNameBytes)
+		case strings.IndexFunc(component, unicode.IsControl) >= 0:
+			return fmt.Errorf("%q has a control character (a line break, a tab, an escape)", p)
+		case component == "*":
+			return fmt.Errorf("%q has a `*` component: in a policy's path entry a trailing `*` is everything "+
+				"below the folder, so no file or folder is named it", p)
 		}
 	}
 	return nil
+}
+
+// maxNodePathBytes is the longest path a node may land at in its
+// filesystem (Core's MAX_NODE_PATH_BYTES): Core refuses (400) a create,
+// a sync's included, beyond it.
+const maxNodePathBytes = 4096
+
+// syncedPathLen is the length of the path a declared file lands at in
+// the filesystem, for a folder at `folder` (Core's joined_path_len):
+// `folder/file`, the file alone at the root (`""`).
+func syncedPathLen(folder, file string) int {
+	if folder == "" {
+		return len(file)
+	}
+	return len(folder) + 1 + len(file)
+}
+
+// shortPath is a path for an error message, its start alone when it is
+// long (a path at the limit is 4096 bytes).
+func shortPath(p string) string {
+	const keep = 64
+	if len(p) <= keep {
+		return p
+	}
+	cut := keep
+	for cut > 0 && !utf8.RuneStart(p[cut]) {
+		cut--
+	}
+	return p[:cut] + "..."
 }
 
 // mapStrings unwraps a map attribute's known string elements.
@@ -193,10 +231,17 @@ func (r *filesystemFolderResource) ValidateConfig(ctx context.Context, req resou
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if !config.Path.IsNull() && !config.Path.IsUnknown() {
-		if p := config.Path.ValueString(); p != "" {
-			if err := validFolderPath(p); err != nil {
+	// The folder's path, when known: the default (the root) is "".
+	folder, folderKnown := "", !config.Path.IsUnknown()
+	if !config.Path.IsNull() && folderKnown {
+		folder = config.Path.ValueString()
+		if folder != "" {
+			if err := validFolderPath(folder); err != nil {
 				res.Diagnostics.AddAttributeError(path.Root("path"), "Invalid folder path", err.Error())
+			} else if len(folder) > maxNodePathBytes {
+				res.Diagnostics.AddAttributeError(path.Root("path"), "Folder path too long",
+					fmt.Sprintf("The folder path is %d bytes long, at most %d allowed: a device addresses no "+
+						"longer path.", len(folder), maxNodePathBytes))
 			}
 		}
 	}
@@ -207,6 +252,14 @@ func (r *filesystemFolderResource) ValidateConfig(ctx context.Context, req resou
 	for p := range files {
 		if err := validFolderPath(p); err != nil {
 			res.Diagnostics.AddAttributeError(path.Root("files"), "Invalid file path", err.Error())
+			continue
+		}
+		// Where the file lands: Core refuses (400) to create a node
+		// beyond the path limit, the sync's included.
+		if n := syncedPathLen(folder, p); folderKnown && n > maxNodePathBytes {
+			res.Diagnostics.AddAttributeError(path.Root("files"), "File path too long",
+				fmt.Sprintf("%q lands at a path of %d bytes in the filesystem, at most %d allowed: a device "+
+					"addresses no longer path.", shortPath(p), n, maxNodePathBytes))
 		}
 	}
 	// A path cannot double as a file and a folder of another.

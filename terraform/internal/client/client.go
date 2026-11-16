@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Client calls the Cicada Core API.
@@ -77,6 +79,24 @@ const DefaultTimeout = 60 * time.Second
 // without a retry (POST is not idempotent): the client drops idle
 // connections first.
 const idleConnTimeout = 20 * time.Second
+
+// What the client reads of an answer. Whatever answers at `address`
+// is read, Core or not (a captive proxy, the wrong port of a load
+// balancer, a hostile endpoint), so nothing is read without a bound.
+// maxAnswerBytes bounds a 2xx answer: 1 GiB, the bound Cicada's
+// device client reads under. A folder's files (GetFilesystemFiles)
+// are the largest answer, and a file alone may hold 256 MiB. A
+// variable so that the test can lower it.
+var maxAnswerBytes = 1 << 30
+
+const (
+	// maxErrorAnswerBytes bounds an error answer: Core's error json,
+	// its trace included, fits many times over.
+	maxErrorAnswerBytes = 1 << 20
+	// maxErrorTextBytes is how much of an error answer that is not
+	// Core's error json (a proxy's html page) the error repeats.
+	maxErrorTextBytes = 4 << 10
+)
 
 // New creates a Client. It does not contact the server.
 func New(cfg Config) (*Client, error) {
@@ -377,21 +397,92 @@ func (c *Client) send(ctx context.Context, path string, body []byte) ([]byte, er
 		return nil, fmt.Errorf("failed to reach cicada api at %s: %w", c.shown, err)
 	}
 	defer res.Body.Close()
-	resBody, err := io.ReadAll(res.Body)
+	limit := maxAnswerBytes
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		limit = maxErrorAnswerBytes
+	}
+	// One byte past the bound tells an answer at the bound from a
+	// longer one.
+	resBody, err := io.ReadAll(io.LimitReader(res.Body, int64(limit)+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
+	cut := len(resBody) > limit
+	if cut {
+		resBody = resBody[:limit]
+	}
 	if res.StatusCode < 200 || res.StatusCode > 299 {
-		apiErr := &Error{Status: res.StatusCode}
-		if json.Unmarshal(resBody, apiErr) != nil || apiErr.Error_ == "" {
-			apiErr.Error_ = strings.TrimSpace(string(resBody))
-			if apiErr.Error_ == "" {
-				apiErr.Error_ = http.StatusText(res.StatusCode)
-			}
-		}
-		return nil, apiErr
+		return nil, answerError(res.StatusCode, resBody, cut)
+	}
+	if cut {
+		return nil, fmt.Errorf("the answer to %s is larger than %d MiB, more than this provider reads: check that "+
+			"%s is the address of Cicada Core", path, maxAnswerBytes>>20, c.shown)
 	}
 	return resBody, nil
+}
+
+// answerError is the *Error of an error answer (status) with body,
+// which is cut when the answer was longer. Core's error json is taken
+// as it is; any other body (a gateway's html page, another error
+// shape) is the message, its first maxErrorTextBytes with a note when
+// longer. Either way the text comes from the network and ends up in a
+// terminal or a CI log, so its control characters are escaped
+// (escapeControl): a trace line keeps its line breaks.
+func answerError(status int, body []byte, cut bool) *Error {
+	apiErr := &Error{Status: status}
+	if !cut && json.Unmarshal(body, apiErr) == nil && apiErr.Error_ != "" {
+		apiErr.Error_ = escapeControl(apiErr.Error_, false)
+		for i, line := range apiErr.Trace {
+			apiErr.Trace[i] = escapeControl(line, true)
+		}
+		return apiErr
+	}
+	apiErr.Trace = nil
+	text := strings.TrimSpace(string(body))
+	if cut || len(text) > maxErrorTextBytes {
+		end := min(len(text), maxErrorTextBytes)
+		// Cut between two characters.
+		for end > 0 && end < len(text) && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		text = strings.TrimSpace(text[:end]) + " [cut: the answer is longer]"
+	}
+	if text == "" {
+		text = http.StatusText(status)
+	}
+	apiErr.Error_ = escapeControl(text, false)
+	return apiErr
+}
+
+// escapeControl spells each control character of text as an escape,
+// as Core's escape_control does (Rust's escape_debug: `\n`, `\t`,
+// `\u{1b}`), line breaks included unless keepLineBreaks: a text from
+// the network must not drive the terminal or the log it is printed to
+// (colors, a carriage return writing over a line, a title change).
+func escapeControl(text string, keepLineBreaks bool) string {
+	if !strings.ContainsFunc(text, unicode.IsControl) {
+		return text
+	}
+	var b strings.Builder
+	for _, r := range text {
+		switch {
+		case r == '\n' && keepLineBreaks:
+			b.WriteRune(r)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r == 0:
+			b.WriteString(`\0`)
+		case unicode.IsControl(r):
+			fmt.Fprintf(&b, `\u{%x}`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // sign sets the headers of a signed request to `path` (relative to the

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -76,8 +78,10 @@ func (r *environmentEnvFileResource) Schema(_ context.Context, _ resource.Schema
 			},
 			"env_file": schema.StringAttribute{
 				MarkdownDescription: "The environment's local secrets in `.env` syntax, usually " +
-					"`file(\"${path.module}/.env\")`. Values may be unquoted, single quoted (literal) or " +
-					"double quoted (`\\n` style escapes); `export ` prefixes are accepted.",
+					"`file(\"${path.module}/.env\")`. A value can be unquoted, single quoted (literal text) or " +
+					"double quoted. A double quoted value can contain the escapes `\\n`, `\\r`, `\\t`, `\\\"`, " +
+					"`\\\\` and `\\uXXXX`. `\\uXXXX` is the character with the four hex digits `XXXX` (for " +
+					"example `\\u2028`). Other escapes are errors. You can put `export ` before a name.",
 				Required:  true,
 				Sensitive: true,
 			},
@@ -313,12 +317,16 @@ func (r *environmentEnvFileResource) Delete(ctx context.Context, req resource.De
 		res.Diagnostics.AddError("Failed to read environment", err.Error())
 		return
 	}
-	// Resolve names to ids.
-	var secrets []client.Secret
+	// Resolve names to ids, of the STORED secrets: `local_only` leaves
+	// out the names the environment's secret mappings serve (and reads
+	// no remote store for them). A mapped name has no id, and is never
+	// this resource's to delete, even under a managed entry's name.
+	var listed client.ListSecretsResponse
 	if err := r.client.Read(ctx, "ListSecrets", map[string]any{
 		"environments": []string{env.Id},
 		"limit":        0,
-	}, &secrets); err != nil {
+		"local_only":   true,
+	}, &listed); err != nil {
 		if client.IsNotFound(err) {
 			return
 		}
@@ -330,7 +338,12 @@ func (r *environmentEnvFileResource) Delete(ctx context.Context, req resource.De
 		managed[entry.name] = true
 	}
 	var ids []string
-	for _, secret := range secrets {
+	for _, secret := range listed.Secrets {
+		// A mapped row can only come from a Core ignoring
+		// `local_only`: an empty id would fail the whole batch.
+		if secret.Mapped || secret.Id == "" {
+			continue
+		}
 		if managed[secret.Name] {
 			ids = append(ids, secret.Id)
 		}
@@ -392,13 +405,17 @@ func summarizeNames(names []string, limit int) string {
 }
 
 // parseEnvFile parses an env file into its entries, mirroring the
-// server's parser (`bin/core/src/env_file.rs`): a leading byte order
-// mark is dropped, `#` comment lines directly above an entry are its
-// description, a blank line detaches them, an `export ` prefix is
-// accepted, names the server refuses are refused, and values are
-// unquoted, single quoted (literal) or double quoted with `\n`
-// style escapes. Read compares the parsed entries rather than the
-// text, so the same secrets written two ways are not drift.
+// parser Core reads and writes env files with (`mogh_env_parser`'s
+// `parse_env_file`, which Core's `bin/core/src/env_file.rs` calls,
+// plus Core's refusal of names its export could not write back): a
+// leading byte order mark is dropped, `#` comment lines directly
+// above an entry are its description (normalized as Core stores it,
+// see normalizeEnvDescription), a blank line detaches them, an
+// `export ` prefix is accepted, names the server refuses are
+// refused, and values are unquoted, single quoted (literal) or double
+// quoted with escapes (see parseEnvValue). Read compares the parsed
+// entries rather than the text, so the same secrets written two ways
+// are not drift.
 func parseEnvFile(content string) ([]envFileEntry, error) {
 	// A byte order mark (editors on Windows save one) is not part of
 	// the first name.
@@ -444,16 +461,20 @@ func parseEnvFile(content string) ([]envFileEntry, error) {
 		if names[name] {
 			return nil, fmt.Errorf("invalid env file on line %d: duplicate entry for `%s`", number, name)
 		}
-		parsed, err := parseEnvValue(strings.TrimSpace(value), number)
+		parsed, err := parseEnvValue(strings.TrimSpace(value), name, number)
 		if err != nil {
 			return nil, err
 		}
 		text.WriteString(normalized)
 		names[name] = true
+		description := ""
+		if len(comments) > 0 {
+			description = normalizeEnvDescription(strings.Join(comments, "\n"))
+		}
 		entries = append(entries, envFileEntry{
 			name:        name,
 			value:       parsed,
-			description: strings.Join(comments, "\n"),
+			description: description,
 			text:        text.String(),
 		})
 		comments = nil
@@ -472,10 +493,52 @@ func representableName(name string) bool {
 		!strings.ContainsAny(name, "=\r\n")
 }
 
-// parseEnvValue parses the value after `=`, already trimmed: double
-// quoted with escapes, single quoted (taken literally), or unquoted
-// to the end of the line.
-func parseEnvValue(value string, number int) (string, error) {
+// isEnvLineBreak reports whether some dotenv parser ends a line at
+// c, as `mogh_env_parser`'s `is_line_break`: `\n`; a lone `\r`;
+// U+2028 / U+2029 (Node's dotenv); and VT, FF, FS, GS, RS and NEL
+// (Python's `str.splitlines`, which django-environ reads with).
+func isEnvLineBreak(c rune) bool {
+	switch c {
+	case '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u0085', '\u2028', '\u2029':
+		return true
+	}
+	return false
+}
+
+// normalizeEnvDescription is a description as Core stores and exports
+// it (`mogh_env_parser`'s `normalize_env_description`): every line
+// break of any dotenv parser (isEnvLineBreak, `\r\n` as one) a `\n`,
+// and no line ending in whitespace. A comment line of the file holding
+// such a character (a U+2028 in a hand written comment, say) is two
+// lines of the description, as Core reads it, and the export writes
+// them as two comment lines: without it, the file and its export
+// would never compare equal, and every plan would report drift.
+func normalizeEnvDescription(description string) string {
+	lines := strings.Map(func(c rune) rune {
+		if isEnvLineBreak(c) {
+			return '\n'
+		}
+		return c
+	}, strings.ReplaceAll(description, "\r\n", "\n"))
+	parts := strings.Split(lines, "\n")
+	for i, part := range parts {
+		parts[i] = strings.TrimRightFunc(part, unicode.IsSpace)
+	}
+	return strings.Join(parts, "\n")
+}
+
+// parseEnvValue parses the value of the entry `name` on line `number`,
+// after `=` and already trimmed, as `mogh_env_parser`'s `parse_value`:
+// unquoted (to the end of the line), single quoted (taken literally),
+// or double quoted with the escapes `\n`, `\r`, `\t`, `\"`, `\\` and
+// `\uXXXX` (four ASCII hex digits, in any case, of a character: not
+// a surrogate). Core's export writes the line breaks of other dotenv
+// parsers (isEnvLineBreak, besides `\n` / `\r`) in a value as that
+// escape. Any other escape, or a malformed `\uXXXX`, is an error
+// naming the line and the entry, never the escaped text nor where in
+// the value it sits: both are part of the (secret) value, and the
+// error lands in the plan output.
+func parseEnvValue(value, name string, number int) (string, error) {
 	invalid := func(message string) error {
 		return fmt.Errorf("invalid env file on line %d: %s", number, message)
 	}
@@ -499,8 +562,18 @@ func parseEnvValue(value string, number int) (string, error) {
 					out.WriteRune('\t')
 				case '"', '\\':
 					out.WriteRune(escaped)
+				case 'u':
+					c, ok := unicodeEscape(rest[i+1:])
+					if !ok {
+						// The digits are part of the (secret) value too.
+						return "", invalid(fmt.Sprintf("malformed `\\uXXXX` escape in the value of `%s`: four hex "+
+							"digits of a character (not a surrogate) follow `\\u`", name))
+					}
+					out.WriteRune(c)
+					i += 4
 				default:
-					return "", invalid(fmt.Sprintf("unsupported escape `\\%c`", escaped))
+					return "", invalid(fmt.Sprintf("unsupported escape in the value of `%s`: a double quoted value "+
+						"takes `\\n`, `\\r`, `\\t`, `\\\"`, `\\\\` (a literal backslash) and `\\uXXXX`", name))
 				}
 			case '"':
 				if strings.TrimSpace(string(rest[i+1:])) != "" {
@@ -525,6 +598,32 @@ func parseEnvValue(value string, number int) (string, error) {
 	default:
 		return value, nil
 	}
+}
+
+// unicodeEscape is the character of a `\uXXXX` escape, from the
+// four runes after the `\u`: false unless they are four ASCII hex
+// digits naming a character (a surrogate, U+D800 to U+DFFF, is none).
+func unicodeEscape(digits []rune) (rune, bool) {
+	if len(digits) < 4 {
+		return 0, false
+	}
+	var code rune
+	for _, d := range digits[:4] {
+		switch {
+		case '0' <= d && d <= '9':
+			code = code*16 + d - '0'
+		case 'a' <= d && d <= 'f':
+			code = code*16 + d - 'a' + 10
+		case 'A' <= d && d <= 'F':
+			code = code*16 + d - 'A' + 10
+		default:
+			return 0, false
+		}
+	}
+	if !utf8.ValidRune(code) {
+		return 0, false
+	}
+	return code, true
 }
 
 // renderEnvFile re-emits entries as an env file, reproducing the

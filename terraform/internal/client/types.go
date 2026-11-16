@@ -10,6 +10,11 @@ type Filesystem struct {
 	Checkpointing string  `json:"checkpointing"`
 	Interpolation string  `json:"interpolation"`
 	EncryptionKey *string `json:"encryption_key"`
+	// The filesystem's own checkpoint retention: how many unnamed
+	// checkpoints each file keeps when it and its folders set none.
+	// Nil inherits Core's `default_checkpoint_retention`; 0 keeps
+	// every checkpoint.
+	CheckpointRetention *int64 `json:"checkpoint_retention"`
 	// Nodes still encrypted under a key other than EncryptionKey:
 	// nonzero marks an unfinished / failed key rotation.
 	UnrotatedNodes int64 `json:"unrotated_nodes"`
@@ -56,6 +61,10 @@ type Node struct {
 	Interpolation string  `json:"interpolation"`
 	EncryptionKey *string `json:"encryption_key"`
 	Data          *string `json:"data"`
+	// The node's own checkpoint retention (a folder's: the files
+	// below it that set none). Nil inherits the nearest folder's
+	// above, else the filesystem's, else Core's default.
+	CheckpointRetention *int64 `json:"checkpoint_retention"`
 	// The git blob the node's data was synced from, when the
 	// filesystem is sourced from a provider.
 	SyncedOid *string `json:"synced_oid"`
@@ -76,6 +85,16 @@ type Secret struct {
 	Description     string  `json:"description"`
 	EncryptionKey   *string `json:"encryption_key"`
 	Data            *string `json:"data"`
+	// The secret's own checkpoint retention. Nil inherits its
+	// environment's, else Core's default.
+	CheckpointRetention *int64 `json:"checkpoint_retention"`
+	// ListSecrets rows only: a name one of the environment's secret
+	// mappings serves rather than a stored secret. Such a row has an
+	// EMPTY Id (nothing to read, write or delete by id), and Mapping /
+	// MappingName name the mapping serving it.
+	Mapped      bool    `json:"mapped"`
+	Mapping     *string `json:"mapping"`
+	MappingName *string `json:"mapping_name"`
 	// Archive timestamp: non-nil marks a soft-deleted record
 	// (Cicada archives before delete).
 	Archived  *string `json:"archived"`
@@ -430,6 +449,10 @@ type Environment struct {
 	Path          string  `json:"path"`
 	Description   string  `json:"description"`
 	EncryptionKey *string `json:"encryption_key"`
+	// The environment's own checkpoint retention: how many unnamed
+	// checkpoints each of its secrets keeps when the secret sets
+	// none. Nil inherits Core's default (never the parent's).
+	CheckpointRetention *int64 `json:"checkpoint_retention"`
 	// Secrets still encrypted under a key other than EncryptionKey:
 	// nonzero marks an unfinished / failed key rotation.
 	UnrotatedSecrets int64 `json:"unrotated_secrets"`
@@ -638,6 +661,27 @@ type Version struct {
 // local secrets rendered in .env syntax.
 type EnvFile struct {
 	EnvFile string `json:"env_file"`
+}
+
+// ListSecretsResponse is the response of ListSecrets: the page of
+// stored secrets and, unless the request is `local_only`, the names
+// the environments' secret mappings serve (Secret.Mapped, no id), in
+// one order; and the mappings Core could not read, whose names are
+// missing from the page.
+type ListSecretsResponse struct {
+	Secrets        []Secret              `json:"secrets"`
+	UnreadMappings []UnreadSecretMapping `json:"unread_mappings"`
+}
+
+// UnreadSecretMapping is a secret mapping ListSecrets could not read,
+// and why (Status is the one the Vault API's LIST answers with).
+type UnreadSecretMapping struct {
+	Mapping         string `json:"mapping"`
+	MappingName     string `json:"mapping_name"`
+	Environment     string `json:"environment"`
+	EnvironmentName string `json:"environment_name"`
+	Status          int    `json:"status"`
+	Error           string `json:"error"`
 }
 
 // EnvFileChanges is the response of UpdateEnvironmentEnvFile: the

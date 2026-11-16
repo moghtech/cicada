@@ -25,8 +25,8 @@ func attributeAt(t *testing.T, state tfsdk.State, name string, target any) {
 // them in the fixtures): a device's mounts and per-key times, an
 // encryption key's `self_loading` and a Split key's `parts` with their
 // `part_names` (in order), a user's 2FA / password flags, external
-// logins and workload, a filesystem's sync status and a trusted
-// issuer's rules.
+// logins and workload, a filesystem's sync status and checkpoint
+// retention, and a trusted issuer's rules.
 func TestDataSourcesExposeRecordFields(t *testing.T) {
 	_, c := newFakeCore(t, map[string]fakeHandler{
 		"/read/GetDevice": respond(map[string]any{
@@ -59,7 +59,7 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 			"id": "fs_1", "name": "mirror", "checkpointing": "Enabled", "interpolation": "Disabled", "subpath": "",
 			"capabilities":        []string{"file:read", "file:write"},
 			"source_environments": []string{}, "synced_commit": "abc123", "last_sync": testTime, "last_error": "clone failed",
-			"created_at": testTime, "updated_at": testTime,
+			"checkpoint_retention": 0, "created_at": testTime, "updated_at": testTime,
 		}),
 		"/read/ListTrustedIssuers": respond([]map[string]any{{
 			"id": "issuer_1", "issuer_id": "aaaa", "created_at": testTime, "updated_at": testTime,
@@ -158,6 +158,12 @@ func TestDataSourcesExposeRecordFields(t *testing.T) {
 	if diags := capabilities.ElementsAs(ctx, &capabilityNames, false); diags.HasError() ||
 		len(capabilityNames) != 2 || capabilityNames[1] != "file:write" {
 		t.Errorf("capabilities %v", capabilities)
+	}
+	// 0 keeps every checkpoint: a value, never read as null (inherit).
+	var retention types.Int64
+	attributeAt(t, state, "checkpoint_retention", &retention)
+	if !retention.Equal(types.Int64Value(0)) {
+		t.Errorf("checkpoint_retention %v", retention)
 	}
 
 	state, diags = runDataSource(t, &trustedIssuerDataSource{baseDataSource{client: c}}, map[string]tftypes.Value{"id": tfString("aaaa")})

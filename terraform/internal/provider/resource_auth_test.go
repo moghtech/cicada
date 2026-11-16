@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -545,7 +547,7 @@ func TestTrustedIssuerFailedUpdateRecordsStored(t *testing.T) {
 	if !errorsContain(diags, "Failed to update trusted issuer") {
 		t.Fatalf("the failure must be reported: %v", diags)
 	}
-	sent := fake.sent("/auth/manage/UpdateTrustedIssuer")["issuer"].(map[string]any)["rules"].([]any)
+	sent := fake.sent("/auth/manage/UpdateTrustedIssuer")["rules"].([]any)
 	if sent[0].(map[string]any)["id"] != "" || sent[1].(map[string]any)["id"] != "rule_deploy" {
 		t.Fatalf("rule ids sent: %v", sent)
 	}
@@ -739,7 +741,7 @@ func TestTrustedIssuerRulesAreNeverAdmin(t *testing.T) {
 	r := &trustedIssuerResource{baseResource{client: c}}
 	sentRules := func(path string) []any {
 		t.Helper()
-		return fake.sent(path)["issuer"].(map[string]any)["rules"].([]any)
+		return fake.sent(path)["rules"].([]any)
 	}
 
 	var diags diag.Diagnostics
@@ -874,7 +876,7 @@ func TestTrustedIssuerReviewTokenSentOnlyWhenChanged(t *testing.T) {
 	r := &trustedIssuerResource{baseResource{client: c}}
 	sentToken := func(path string) any {
 		t.Helper()
-		keys := fake.sent(path)["issuer"].(map[string]any)["keys"].(map[string]any)
+		keys := fake.sent(path)["keys"].(map[string]any)
 		return keys["params"].(map[string]any)["token"]
 	}
 
@@ -947,5 +949,168 @@ func TestTrustedIssuerReviewTokenSentOnlyWhenChanged(t *testing.T) {
 		if token := sentToken("/auth/manage/UpdateTrustedIssuer"); token != c.token {
 			t.Errorf("%s: sent review token %v, want %q", c.name, token, c.token)
 		}
+	}
+}
+
+// trustedIssuerCore is a fake Core holding one trusted issuer as the
+// auth api stores it: the TokenReview fields trimmed
+// (normalize_token_review), the reviewer token never listed, and the
+// review device named by its row's canonical id (lowercase, as Cicada
+// stores it). stored is the issuer as listed.
+func trustedIssuerCore(t *testing.T) (map[string]fakeHandler, func() *client.TrustedIssuerRecord) {
+	var stored *client.TrustedIssuerRecord
+	save := func(params map[string]any) (int, any) {
+		var issuer client.TrustedIssuer
+		decodeParams(t, params, &issuer)
+		if review, ok := issuer.Keys.TokenReview(); ok {
+			review.Url = strings.TrimSpace(review.Url)
+			review.Ca = strings.TrimSpace(review.Ca)
+			review.Device = strings.ToLower(strings.TrimSpace(review.Device))
+			review.Token = ""
+			issuer.Keys = client.NewTokenReviewKeys(review)
+		}
+		if issuer.Id == "" {
+			issuer.Id = "abc"
+		}
+		stored = &client.TrustedIssuerRecord{
+			Id: "issuer_1", IssuerId: issuer.Id, Issuer: issuer, CreatedAt: testTime, UpdatedAt: testTime,
+		}
+		return http.StatusOK, client.TrustedIssuerListItem{Issuer: issuer}
+	}
+	return map[string]fakeHandler{
+		"/auth/manage/CreateTrustedIssuer": save,
+		"/auth/manage/UpdateTrustedIssuer": save,
+		"/read/ListTrustedIssuers": func(map[string]any) (int, any) {
+			if stored == nil {
+				return http.StatusOK, []client.TrustedIssuerRecord{}
+			}
+			return http.StatusOK, []client.TrustedIssuerRecord{*stored}
+		},
+	}, func() *client.TrustedIssuerRecord { return stored }
+}
+
+// decodeParams decodes a request's params (or a part of them) into
+// out, as Core decodes the body.
+func decodeParams(t *testing.T, params any, out any) {
+	t.Helper()
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTrustedIssuerReviewFieldsKeepTheirSpelling applies a direct
+// TokenReview issuer whose CA is read with `file()` (a PEM file ends
+// in a line break) through Terraform's apply check: the auth api
+// stores the CA (and the url) trimmed, and the state keeps the
+// configured spelling, so the create, an update to another CA and url,
+// and the plans after each apply all go through.
+func TestTrustedIssuerReviewFieldsKeepTheirSpelling(t *testing.T) {
+	handlers, stored := trustedIssuerCore(t)
+	const ca = "-----BEGIN CERTIFICATE-----\nMIIBCA==\n-----END CERTIFICATE-----\n"
+	config := map[string]tftypes.Value{
+		"name":         tfString("Cluster"),
+		"issuer_url":   tfString("https://kubernetes.default.svc"),
+		"keys_source":  tfString("TokenReview"),
+		"review_url":   tfString("https://10.0.0.1:6443"),
+		"review_ca":    tfString(ca),
+		"review_token": tfString("reviewer"),
+		"audiences":    tfStringSet("cicada"),
+	}
+	r := &trustedIssuerResource{}
+	created := applyThroughServer[trustedIssuerModel](t, "cicada_trusted_issuer", r, nil, config, handlers)
+	if created.ReviewCa.ValueString() != ca {
+		t.Errorf("state after the create: review_ca %q", created.ReviewCa.ValueString())
+	}
+	if review, _ := stored().Issuer.Keys.TokenReview(); review.Ca != strings.TrimSpace(ca) {
+		t.Fatalf("the fake Core must store the CA trimmed: %q", review.Ca)
+	}
+
+	const rotated = "-----BEGIN CERTIFICATE-----\nMIIBCB==\n-----END CERTIFICATE-----\n\n"
+	config["review_ca"] = tfString(rotated)
+	config["review_url"] = tfString(" https://10.0.0.2:6443\n")
+	updated := applyThroughServer(t, "cicada_trusted_issuer", r, &created, config, handlers)
+	if updated.ReviewCa.ValueString() != rotated || updated.ReviewUrl.ValueString() != " https://10.0.0.2:6443\n" {
+		t.Errorf("state after the update: review_url %q, review_ca %q",
+			updated.ReviewUrl.ValueString(), updated.ReviewCa.ValueString())
+	}
+
+	// An imported issuer (state from Core alone) diffs a spelling
+	// with whitespace once; the update then keeps it.
+	var diags diag.Diagnostics
+	var imported trustedIssuerModel
+	imported.fromApi(context.Background(), stored(), &diags)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if imported.ReviewCa.ValueString() != strings.TrimSpace(rotated) {
+		t.Errorf("imported review_ca %q", imported.ReviewCa.ValueString())
+	}
+}
+
+// TestIdsInCapitalsRefusedAtPlan checks the attributes holding an id
+// Core reads in any letter case, and reports back in lowercase, refuse
+// one in capitals at plan time (typedId): the apply would otherwise
+// fail as an inconsistent result, and a `cicada_node` would be
+// replaced on every plan. A trusted issuer's review device, which Core
+// stores by its row's id, then applies in lowercase through the apply
+// check.
+func TestIdsInCapitalsRefusedAtPlan(t *testing.T) {
+	const suffix = "01j9zq3v6sk2m8f4d0c7b5a3e1"
+	upper := strings.ToUpper(suffix)
+	review := map[string]tftypes.Value{
+		"name": tfString("Cluster"), "issuer_url": tfString("https://kubernetes.default.svc"),
+		"keys_source": tfString("TokenReview"), "audiences": tfStringSet("cicada"),
+	}
+	with := func(base map[string]tftypes.Value, name string, value tftypes.Value) map[string]tftypes.Value {
+		set := map[string]tftypes.Value{name: value}
+		for k, v := range base {
+			set[k] = v
+		}
+		return set
+	}
+	for _, c := range []struct {
+		typeName  string
+		r         resource.Resource
+		attribute string
+		value     tftypes.Value
+		base      map[string]tftypes.Value
+	}{
+		{"cicada_trusted_issuer", &trustedIssuerResource{}, "review_device", tfString("dev_" + upper), review},
+		{"cicada_node", &nodeResource{}, "filesystem", tfString("fs_" + upper), map[string]tftypes.Value{
+			"name": tfString("app.env"), "kind": tfString("File"),
+		}},
+		{"cicada_secret_mapping", &secretMappingResource{}, "provider_id", tfString("prov_" + upper),
+			map[string]tftypes.Value{"name": tfString("vault"), "environment": tfString("env_" + suffix)}},
+		{"cicada_encryption_key", &encryptionKeyResource{}, "provider_id", tfString("prov_" + upper),
+			map[string]tftypes.Value{"name": tfString("kms"), "key_id": tfString("transit-key")}},
+		{"cicada_filesystem", &filesystemResource{}, "encryption_key", tfString("enckey_" + upper),
+			map[string]tftypes.Value{"name": tfString("app")}},
+		{"cicada_filesystem", &filesystemResource{}, "provider_id", tfString("prov_" + upper),
+			map[string]tftypes.Value{"name": tfString("app"), "repo": tfString("org/configs")}},
+		{"cicada_environment", &environmentResource{}, "encryption_key", tfString("enckey_" + upper),
+			map[string]tftypes.Value{"name": tfString("prod")}},
+		{"cicada_policy", &policyResource{}, "roles", tfStringSet("writer", "role_"+upper),
+			map[string]tftypes.Value{"name": tfString("release")}},
+	} {
+		errs := validateConfig(t, c.typeName, c.r, with(c.base, c.attribute, c.value))
+		refused := false
+		for _, e := range errs {
+			refused = refused || strings.Contains(e, "Id not in lowercase") && strings.Contains(e, suffix)
+		}
+		if !refused {
+			t.Errorf("%s.%s in capitals: %v", c.typeName, c.attribute, errs)
+		}
+	}
+
+	handlers, stored := trustedIssuerCore(t)
+	applied := applyThroughServer[trustedIssuerModel](t, "cicada_trusted_issuer", &trustedIssuerResource{}, nil,
+		with(review, "review_device", tfString("dev_"+suffix)), handlers)
+	if config, _ := stored().Issuer.Keys.TokenReview(); config.Device != "dev_"+suffix ||
+		applied.ReviewDevice.ValueString() != "dev_"+suffix {
+		t.Errorf("review_device stored %q, state %q", config.Device, applied.ReviewDevice.ValueString())
 	}
 }

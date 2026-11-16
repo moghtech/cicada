@@ -873,6 +873,24 @@ func TestNormalizedValueValidators(t *testing.T) {
 		{"provider id", cicadaProviderId, "prov_01j9zq3v6sk2m8f4d0c7b5a3e1", true},
 		{"provider name", cicadaProviderId, "vault", false},
 		{"provider subtree entry", cicadaProviderId, "prov_01j9zq3v6sk2m8f4d0c7b5a3e1/*", false},
+		// Every id Core reads back in lowercase refuses capitals, the
+		// prefix's included (Core refuses those outright).
+		{"filesystem id in capitals", filesystemId, "fs_01J9ZQ3V6SK2M8F4D0C7B5A3E1", false},
+		{"filesystem prefix in capitals", filesystemId, "FS_01j9zq3v6sk2m8f4d0c7b5a3e1", false},
+		{"encryption key id in capitals", encryptionKeyId, "enckey_01J9ZQ3V6SK2M8F4D0C7B5A3E1", false},
+		{"provider id in capitals", cicadaProviderId, "prov_01J9ZQ3V6SK2M8F4D0C7B5A3E1", false},
+		{"padded provider id (file())", cicadaProviderId, "prov_01j9zq3v6sk2m8f4d0c7b5a3e1\n", false},
+		{"device id", deviceId, "dev_01j9zq3v6sk2m8f4d0c7b5a3e1", true},
+		{"device id in capitals", deviceId, "dev_01J9ZQ3V6SK2M8F4D0C7B5A3E1", false},
+		{"device name", deviceId, "cluster-periphery", false},
+		{"padded device id", deviceId, " dev_01j9zq3v6sk2m8f4d0c7b5a3e1", false},
+		// A policy's roles: built-in roles by name, custom ones by an id
+		// in lowercase. Other spellings are Core's to refuse.
+		{"built-in role", roleReference{}, "writer", true},
+		{"custom role id", roleReference{}, "role_01j9zq3v6sk2m8f4d0c7b5a3e1", true},
+		{"custom role id in capitals", roleReference{}, "role_01J9ZQ3V6SK2M8F4D0C7B5A3E1", false},
+		{"custom role prefix in capitals", roleReference{}, "ROLE_01j9zq3v6sk2m8f4d0c7b5a3e1", false},
+		{"role name with capitals", roleReference{}, "Release-Manager", true},
 	}
 	for _, c := range cases {
 		var res validator.StringResponse
@@ -884,6 +902,23 @@ func TestNormalizedValueValidators(t *testing.T) {
 			t.Errorf("%s (%q): diagnostics = %v, want ok = %v", c.name, c.value, res.Diagnostics, c.ok)
 		}
 	}
+	// An id in capitals is told apart from a name, and the error spells
+	// the id as Core does.
+	var recased validator.StringResponse
+	deviceId.ValidateString(ctx, validator.StringRequest{
+		Path: path.Root("review_device"), ConfigValue: types.StringValue("dev_01J9ZQ"),
+	}, &recased)
+	if !errorsContain(recased.Diagnostics, "Id not in lowercase") || !errorsContain(recased.Diagnostics, `"dev_01j9zq"`) {
+		t.Errorf("an id in capitals: %v", recased.Diagnostics)
+	}
+	var name validator.StringResponse
+	deviceId.ValidateString(ctx, validator.StringRequest{
+		Path: path.Root("review_device"), ConfigValue: types.StringValue("cluster-periphery"),
+	}, &name)
+	if !errorsContain(name.Diagnostics, "Invalid device id") || !errorsContain(name.Diagnostics, "not a name") {
+		t.Errorf("a name: %v", name.Diagnostics)
+	}
+
 	// References still plan: an unknown value is validated once known.
 	var res validator.StringResponse
 	environmentId.ValidateString(ctx, validator.StringRequest{Path: path.Root("parent"), ConfigValue: types.StringUnknown()}, &res)
@@ -905,6 +940,7 @@ func TestNormalizedAttributesAreGuarded(t *testing.T) {
 	// slashes or whitespace, as part of its rule (TestVaultSettingRules).
 	namespace, kvMount, authMount := vaultSettingRules["namespace"], vaultSettingRules["kv_mount"],
 		vaultSettingRules["auth_mount"]
+	fsId, keyId, provId := filesystemId, encryptionKeyId, cicadaProviderId
 	guarded := map[resource.Resource]map[string]validator.String{
 		&providerResource{}: {
 			"endpoint": endpoint, "auth_endpoint": space, "kms_id": space, "credential_id": space,
@@ -912,12 +948,16 @@ func TestNormalizedAttributesAreGuarded(t *testing.T) {
 			"jwt_path": space, "role": space, "federation_idp": space, "federation_protocol": space, "project_id": space,
 			"namespace": namespace, "kv_mount": kvMount, "auth_mount": authMount,
 		},
-		&encryptionKeyResource{}: {"path": space, "key_id": space},
-		&secretMappingResource{}: {"name": space, "environment": envId, "path": emptyOk, "field": space},
-		&filesystemResource{}:    {"name": space},
-		&nodeResource{}:          {"name": space},
-		&secretResource{}:        {"name": space, "environment": envId},
-		&environmentResource{}:   {"name": space, "parent": envId},
+		&encryptionKeyResource{}: {"path": space, "key_id": space, "provider_id": provId},
+		&secretMappingResource{}: {
+			"name": space, "environment": envId, "path": emptyOk, "field": space, "provider_id": provId,
+		},
+		&filesystemResource{}:  {"name": space, "encryption_key": keyId, "provider_id": provId},
+		&nodeResource{}:        {"name": space, "filesystem": fsId},
+		&secretResource{}:      {"name": space, "environment": envId},
+		&environmentResource{}: {"name": space, "parent": envId, "encryption_key": keyId},
+		// Core stores the review device by its row's id, in lowercase.
+		&trustedIssuerResource{}: {"review_device": deviceId},
 		&deviceResource{}:        {"name": space},
 		&onboardingKeyResource{}: {"name": space},
 		&policyResource{}:        {"name": space},
@@ -1010,12 +1050,14 @@ func TestNormalizedAttributesAreGuarded(t *testing.T) {
 	if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
 		t.Errorf("policy managed_groups: not guarded by %q", want.Description(ctx))
 	}
-	want = setvalidator.ValueStringsAre(space)
-	// And a policy's roles, which Core trims before resolving them.
-	attr = resourceSchemaOf(t, &policyResource{}).Attributes["roles"]
-	sa, ok = attr.(interface{ SetValidators() []validator.Set })
-	if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
-		t.Errorf("policy roles: not guarded by %q", want.Description(ctx))
+	// And a policy's roles, which Core trims before resolving them,
+	// and whose custom role ids it reads back in lowercase.
+	for _, want := range []validator.Set{setvalidator.ValueStringsAre(space), setvalidator.ValueStringsAre(roleReference{})} {
+		attr = resourceSchemaOf(t, &policyResource{}).Attributes["roles"]
+		sa, ok = attr.(interface{ SetValidators() []validator.Set })
+		if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
+			t.Errorf("policy roles: not guarded by %q", want.Description(ctx))
+		}
 	}
 }
 
@@ -1035,8 +1077,9 @@ func hasValidator[V validator.Describer](ctx context.Context, validators []V, wa
 // integer attributes Core bounds, so an out of range value fails at
 // plan time instead of mid-apply (400): a provider's poll interval
 // (0 = manual only, up to 100 years, past which the poller's
-// interval arithmetic overflows) and the values Core stores as signed
-// 64 bit integers (never negative).
+// interval arithmetic overflows), the values Core stores as signed
+// 64 bit integers (never negative) and the checkpoint retentions (0
+// to 100000, the range Core's schema checks).
 func TestBoundedIntegersAreGuarded(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
@@ -1057,6 +1100,23 @@ func TestBoundedIntegersAreGuarded(t *testing.T) {
 		{&secretMappingResource{}, "position", 0, true},
 		{&secretMappingResource{}, "position", 9223372036854775807, true},
 		{&secretMappingResource{}, "position", -1, false},
+	}
+	// A checkpoint retention: 0 (keep every checkpoint) up to
+	// `MAX_CHECKPOINT_RETENTION`, on each resource that has one.
+	for _, r := range []resource.Resource{&secretResource{}, &environmentResource{}, &nodeResource{}, &filesystemResource{}} {
+		cases = append(cases, []struct {
+			r     resource.Resource
+			attr  string
+			value int64
+			ok    bool
+		}{
+			{r, "checkpoint_retention", 0, true},
+			{r, "checkpoint_retention", 10, true},
+			{r, "checkpoint_retention", 100000, true},
+			{r, "checkpoint_retention", 100001, false},
+			{r, "checkpoint_retention", 4294967295, false},
+			{r, "checkpoint_retention", -1, false},
+		}...)
 	}
 	for _, c := range cases {
 		attr, ok := resourceSchemaOf(t, c.r).Attributes[c.attr]

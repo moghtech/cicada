@@ -18,7 +18,7 @@ provider "cicada" {}
 # like every attribute naming a file on the Core host (`token_path`, ...);
 # a relative one names a file in Core's key directory.
 # A Memory key is created with its material as `key` (the plan refuses one
-# without: Terraform does not keep a generated one), eg. from the random
+# with neither `key` nor `keep_generated_key = true`), eg. from the random
 # provider, converted to base64url:
 #
 #   resource "terraform_data" "main_key_version" {
@@ -157,6 +157,9 @@ resource "cicada_environment" "prod" {
   parent         = cicada_environment.app.id
   description    = "managed by tofu"
   encryption_key = cicada_encryption_key.dev.id
+  # Each secret in the environment keeps its 20 newest checkpoints
+  # without a name. Set 0 to keep all checkpoints.
+  checkpoint_retention = 20
 }
 
 resource "cicada_secret" "db_password" {
@@ -440,9 +443,9 @@ resource "cicada_environment_env_file" "prod" {
 # }
 #
 # On the REMOTE Core, a key flagged for the WrapKey / UnwrapKey api
-# (admin key to change; any number of keys may hold it, and it
-# survives the archive; the users a policy grants it, or a group of its
-# name, may call the api naming it, so flag a dedicated key). Never
+# (`encryption_key:custody` on the key to change; any number of keys may
+# hold it, and it survives the archive; the users a policy grants
+# `encryption_key:wrap` on it may call the api, so flag a dedicated key). Never
 # rotated by replacement: what is wrapped under it only unwraps with it.
 # resource "cicada_encryption_key" "kek" {
 #   name = "tf-kek"
@@ -461,7 +464,7 @@ resource "cicada_environment_env_file" "prod" {
 #   name        = "tf-wrapped-key-v${terraform_data.wrapped_key_version.input}"
 #   kind        = "External"
 #   provider_id = cicada_provider.upstream.id
-#   key_id      = "tf-kek"
+#   key_id      = "<the remote key's enckey_ id>" # or its name, which follows renames on the remote
 #   lifecycle {
 #     create_before_destroy = true
 #     replace_triggered_by  = [terraform_data.wrapped_key_version]

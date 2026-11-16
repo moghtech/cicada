@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 func TestNewValidation(t *testing.T) {
@@ -385,5 +386,95 @@ func TestSupporterPaths(t *testing.T) {
 	}
 	if gotKey != "key" || info.Source != "None" {
 		t.Errorf("unexpected request key=%q / response %+v", gotKey, info)
+	}
+}
+
+// TestAnswersAreBounded checks the client reads at most maxAnswerBytes
+// of a 2xx answer (more fails the call, naming the address, before
+// anything is parsed), and at most a few KiB of an error answer that
+// is not Core's error json (cut, with a note), whatever answers at the
+// address: a captive proxy, a wrong port, a hostile endpoint.
+func TestAnswersAreBounded(t *testing.T) {
+	// 64 MiB for the test: the real bound would stream a gibibyte.
+	bound := maxAnswerBytes
+	maxAnswerBytes = 64 << 20
+	defer func() { maxAnswerBytes = bound }()
+	chunk := strings.Repeat("a", 1<<20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/read/Huge":
+			// A json string one byte past the bound.
+			_, _ = w.Write([]byte(`"`))
+			for i := 0; i < maxAnswerBytes>>20; i++ {
+				if _, err := w.Write([]byte(chunk)); err != nil {
+					return
+				}
+			}
+			_, _ = w.Write([]byte(`"`))
+		case "/read/Page":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html><body>" + strings.Repeat("Bad gateway. ", 1<<14) + "</body></html>"))
+		default:
+			_, _ = w.Write([]byte(`"fine"`))
+		}
+	}))
+	defer srv.Close()
+	c, _ := New(Config{Address: srv.URL, ApiKey: "k", ApiSecret: "s"})
+
+	var out string
+	if err := c.Read(context.Background(), "Small", nil, &out); err != nil || out != "fine" {
+		t.Fatalf("a small answer: %q, %v", out, err)
+	}
+	err := c.Read(context.Background(), "Huge", nil, &out)
+	if err == nil || !strings.Contains(err.Error(), "larger than 64 MiB") || !strings.Contains(err.Error(), srv.URL) {
+		t.Fatalf("a huge answer: %v", err)
+	}
+
+	err = c.Read(context.Background(), "Page", nil, nil)
+	apiErr, ok := err.(*Error)
+	if !ok || apiErr.Status != http.StatusBadGateway {
+		t.Fatalf("an html error page: %v", err)
+	}
+	if len(apiErr.Error_) > maxErrorTextBytes+100 || !strings.HasPrefix(apiErr.Error_, "<html><body>Bad gateway.") ||
+		!strings.HasSuffix(apiErr.Error_, "[cut: the answer is longer]") {
+		t.Errorf("an html error page reads %d bytes: %q...", len(apiErr.Error_), apiErr.Error_[:min(len(apiErr.Error_), 80)])
+	}
+}
+
+// TestErrorTextIsEscaped checks the control characters of an error
+// answer reach no terminal or CI log as such: they are spelled as
+// escapes (as Core's escape_control does), in Core's error json and in
+// any other body. Only a trace keeps its line breaks.
+func TestErrorTextIsEscaped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		if r.URL.Path == "/read/Json" {
+			_, _ = w.Write([]byte(`{"error":"bad \u001b[31mred\u001b[0m\r\nline","trace":["first\nsecond\u0007"]}`))
+			return
+		}
+		_, _ = w.Write([]byte("plain \x1b]0;title\x07 text\r\nnext\tline \x00 \xc2\x85 end"))
+	}))
+	defer srv.Close()
+	c, _ := New(Config{Address: srv.URL, ApiKey: "k", ApiSecret: "s"})
+
+	err := c.Read(context.Background(), "Json", nil, nil)
+	apiErr, ok := err.(*Error)
+	if !ok || apiErr.Error_ != `bad \u{1b}[31mred\u{1b}[0m\r\nline` || len(apiErr.Trace) != 1 ||
+		apiErr.Trace[0] != "first\nsecond\\u{7}" {
+		t.Fatalf("core's error json: %#v", err)
+	}
+	if !strings.Contains(err.Error(), "\n  - first\nsecond") {
+		t.Errorf("the trace keeps its line breaks: %q", err.Error())
+	}
+
+	err = c.Read(context.Background(), "Plain", nil, nil)
+	apiErr, ok = err.(*Error)
+	if !ok || apiErr.Error_ != `plain \u{1b}]0;title\u{7} text\r\nnext\tline \0 \u{85} end` {
+		t.Fatalf("a plain body: %#v", err)
+	}
+	for _, r := range err.Error() {
+		if r != '\n' && unicode.IsControl(r) {
+			t.Fatalf("a control character %U in %q", r, err.Error())
+		}
 	}
 }

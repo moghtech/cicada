@@ -42,8 +42,11 @@ type environmentResourceModel struct {
 	Description      types.String `tfsdk:"description"`
 	EncryptionKey    types.String `tfsdk:"encryption_key"`
 	UnrotatedSecrets types.Int64  `tfsdk:"unrotated_secrets"`
-	CreatedAt        types.String `tfsdk:"created_at"`
-	UpdatedAt        types.String `tfsdk:"updated_at"`
+	// The environment's own retention, null to inherit Core's
+	// default (read back as stored).
+	CheckpointRetention types.Int64  `tfsdk:"checkpoint_retention"`
+	CreatedAt           types.String `tfsdk:"created_at"`
+	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
 
 func (m *environmentResourceModel) fromApi(e *client.Environment) {
@@ -56,6 +59,7 @@ func (m *environmentResourceModel) fromApi(e *client.Environment) {
 	m.Description = types.StringValue(e.Description)
 	m.EncryptionKey = stringPtrValue(e.EncryptionKey)
 	m.UnrotatedSecrets = types.Int64Value(e.UnrotatedSecrets)
+	m.CheckpointRetention = types.Int64PointerValue(e.CheckpointRetention)
 	m.CreatedAt = types.StringValue(e.CreatedAt)
 	m.UpdatedAt = types.StringValue(e.UpdatedAt)
 }
@@ -155,6 +159,7 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.String{encryptionKeyId},
 			},
 			"unrotated_secrets": schema.Int64Attribute{
 				MarkdownDescription: "The number of secrets (archived included) still encrypted under a key " +
@@ -164,6 +169,12 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{useStateUnlessChanged{deps: []string{"encryption_key"}}},
 			},
+			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name " +
+				"that each secret in the environment keeps, if the secret has no value (see `cicada_secret`)." +
+				checkpointRetentionRules + " Without a value, the secrets use the Cicada default " +
+				"(`default_checkpoint_retention`, `10` if not set). The environments below this environment do " +
+				"not use its value. If you remove the attribute from the configuration, the environment uses " +
+				"the Cicada default again."),
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
@@ -181,6 +192,8 @@ func (r *environmentResource) Create(ctx context.Context, req resource.CreateReq
 		"parent":         optString(plan.Parent),
 		"description":    plan.Description.ValueString(),
 		"encryption_key": optString(plan.EncryptionKey),
+		// Null inherits.
+		"checkpoint_retention": optInt64(plan.CheckpointRetention),
 	}
 	var environment client.Environment
 	if err := r.client.Write(ctx, "CreateEnvironment", body, &environment); err != nil {
@@ -233,6 +246,7 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 	if !plan.Description.Equal(state.Description) {
 		body["description"] = plan.Description.ValueString()
 	}
+	putCheckpointRetention(body, plan.CheckpointRetention, state.CheckpointRetention)
 	// A new key rotates every secret onto it. Sent again, the key also
 	// finishes a rotation which failed part way (state counts what it
 	// left behind, and ModifyPlan planned this update for it): Core

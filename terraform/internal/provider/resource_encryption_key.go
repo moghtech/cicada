@@ -14,7 +14,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -284,6 +283,14 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"keep the key from archiving, so a `destroy` of a whole configuration archives the key last, but " +
 			"they still reference it: restoring one needs the key restored first (409), and the key can only " +
 			"be permanently deleted once they are.\n\n" +
+			"~> A `Disk` key without `path` uses the file `<name>.ec` in the key directory. A `destroy` " +
+			"archives the key and keeps the file. Two keys cannot use the same file, also when one of them " +
+			"is archived (409). Because of this, you cannot apply the same configuration again after a " +
+			"`destroy`. To apply it again, first purge the archived key on the Archive page. Then delete its " +
+			"file on the Cicada Core host. If the file stays, the next key with that name uses the key " +
+			"material in the file. To prevent this problem, put a version in the key name (`main-v2`). You " +
+			"can also set a `path` that has a version (`main-v2.ec`). Before you apply the configuration " +
+			"again, change the version.\n\n" +
 			"~> `terraform import` of an `External` kind key cannot recover `path` (the API never returns " +
 			"the KV location), so the first plan against a config with `path` set schedules a " +
 			"replacement. Prefer managing `External` keys from creation.",
@@ -296,8 +303,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the encryption key. Must be unique, without control " +
 					"characters (line breaks, tabs, escapes). Another Cicada Core may name the key in its " +
-					"WrapKey / UnwrapKey calls, so a rename takes `encryption_key:rename` (and `encryption_key:wrap` " +
-					"on a key holding the `kms` flag while implied group access is on for users); an update " +
+					"WrapKey / UnwrapKey calls, so a rename takes `encryption_key:rename`; an update " +
 					"sends only the changed attributes, so a rename alone needs no `encryption_key:update`.",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace, noControlCharacters{}},
@@ -377,12 +383,16 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"path": schema.StringAttribute{
 				MarkdownDescription: "`Disk` kind: the base64 encoded key file. Omitted, Core names it after " +
 					"the key, `<name>.ec` in its key directory (`key_directory`, `/config/keys` by default), " +
-					"and the provider reads the stored path back. A relative path names a file inside the key " +
+					"and the provider reads the stored path back; a key named `.` or `..`, or with a `/` in its " +
+					"name, then needs a `path` (refused at plan time). A relative path names a file inside the key " +
 					"directory and needs no admin key. An absolute path names any file on the Cicada Core " +
 					"host, which needs an **admin** key to set or change (Core reads the file). If the file " +
 					"exists the key is loaded from it, which needs an admin key too (the create returns " +
 					"that key's material), otherwise the key is written to it. No two keys share a file, " +
-					"archived keys included (409). The provider only sends it when it changes, so other updates " +
+					"archived keys included (409). Without `path`, the file name comes from the key name. A " +
+					"`destroy` keeps the file. A new key with the same name cannot use the file until you purge " +
+					"the archived key and delete the file. Put a version in the name, or set a `path` that has a " +
+					"version. The provider only sends it when it changes, so other updates " +
 					"of the key need no admin key, and removed from the configuration the stored path is " +
 					"kept. Refused at plan time on `Memory`, " +
 					"`Database` and `Split` keys. `External` kind: the key's location in the KMS of " +
@@ -429,7 +439,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"existing key, or setting it on a key of another kind, is refused at plan time (a key's kind " +
 					"is fixed).",
 				Optional:   true,
-				Validators: []validator.String{noSurroundingSpace},
+				Validators: []validator.String{cicadaProviderId},
 			},
 			"key_id": schema.StringAttribute{
 				MarkdownDescription: "`External` kind on an `OvhKms` or `Cicada` provider (required there, " +
@@ -472,7 +482,9 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"by the next apply unless the configuration sets it too. The flag creates no ordering: " +
 					"environments and filesystems in the same apply that omit `encryption_key` resolve their " +
 					"default when they are created, which can be before this key exists — reference this " +
-					"key's id on them instead of relying on the flag.",
+					"key's id on them instead of relying on the flag. To set the flag, or to remove it from a " +
+					"key, you must have `encryption_key:update` on all keys (`403` if not). An update that " +
+					"does not change the flag does not send it.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
@@ -541,9 +553,15 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"initialized": schema.BoolAttribute{
 				MarkdownDescription: "Whether the key is currently loaded in Core memory (`Memory` keys need " +
 					"initialization after restart; `External` keys load themselves from the KMS on first use, and " +
-					"`Split` keys from their parts once every part loads). Always true for `Disk` / `Database` keys.",
-				Computed:      true,
-				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+					"`Split` keys from their parts once every part loads). Always true for `Disk` / `Database` keys. " +
+					"Unknown in the plan of every update of the key: an update can load the key (a change of " +
+					"`cipher`, setting `app`, new `parts`), and Cicada loads and unloads keys without any change to " +
+					"this resource.",
+				// No plan modifier: a value planned from state would be
+				// contradicted by an update that loads the key ("inconsistent
+				// result after apply"), so like the counts above it is
+				// unknown whenever the key updates.
+				Computed: true,
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
@@ -810,6 +828,29 @@ func splitKeyKeepsGeneratedKey(kind types.String, keep types.Bool) bool {
 	return isSplitKeyKind(kind.ValueString()) && !keep.IsUnknown() && keep.ValueBool()
 }
 
+// diskKeyFileNameSummary heads the refusal of a `Disk` key created
+// without `path` whose name cannot name its key file.
+const diskKeyFileNameSummary = "Name cannot name the key file"
+
+// diskKeyFileNameProblem is why Core cannot create a `Disk` key without
+// `path` (withoutPath) under name, or "": Core names its key file after
+// the key, `<name>.ec` in its key directory (disk_key_path_for), so the
+// name must be a single path component, not `.` or `..`, without `/` or
+// NUL characters (400 otherwise). An unknown kind or name is checked
+// once known (by Create).
+func diskKeyFileNameProblem(kind, name types.String, withoutPath bool) string {
+	if !withoutPath || kind.IsUnknown() || name.IsUnknown() || name.IsNull() || kind.ValueString() != "Disk" {
+		return ""
+	}
+	n := name.ValueString()
+	if n != "." && n != ".." && !strings.ContainsAny(n, "/\x00") {
+		return ""
+	}
+	return fmt.Sprintf("A `Disk` key without `path` names its key file after the key, `<name>.ec` in Cicada "+
+		"Core's key directory, so the name must be a single path component: not `.` or `..`, and without `/` or "+
+		"NUL characters. Set `path` for a key named %q (a relative path is a file in the key directory).", n)
+}
+
 // ModifyPlan refuses at plan time what Cicada cannot apply. A `path`
 // the key's kind cannot take (keyPathProblem), a `provider_id` /
 // `key_id` it cannot take or a dropped provider (providerIdProblem),
@@ -821,14 +862,20 @@ func splitKeyKeepsGeneratedKey(kind types.String, keep types.Bool) bool {
 // create, or the create half of a replacement, which Terraform plans
 // with a null prior state. A key the plan keeps is left alone there,
 // so an existing (eg. imported) `Memory` key without `key` keeps
-// planning.
+// planning. So is a `Disk` key without `path` whose name cannot name
+// its key file (diskKeyFileNameProblem): a rename keeps the stored
+// file.
 func (r *encryptionKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	var kind, key, keyPath, providerId, keyId types.String
+	var kind, key, keyPath, providerId, keyId, name, configuredPath types.String
 	var keep types.Bool
 	var parts types.Set
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("name"), &name)...)
+	// The planned path of a Disk key without one is unknown (Core names
+	// the file), as is one configured from a value not known yet.
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("path"), &configuredPath)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("kind"), &kind)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("key"), &key)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("keep_generated_key"), &keep)...)
@@ -853,6 +900,11 @@ func (r *encryptionKeyResource) ModifyPlan(ctx context.Context, req resource.Mod
 	}
 	if req.State.Raw.IsNull() && memoryKeyWithoutMaterial(kind, key, keep) {
 		res.Diagnostics.AddAttributeError(path.Root("key"), memoryKeyMaterialSummary, memoryKeyMaterial)
+	}
+	if req.State.Raw.IsNull() {
+		if detail := diskKeyFileNameProblem(kind, name, configuredPath.IsNull()); detail != "" {
+			res.Diagnostics.AddAttributeError(path.Root("name"), diskKeyFileNameSummary, detail)
+		}
 	}
 	planUnfinishedConversion(ctx, req, res)
 }
@@ -893,6 +945,8 @@ func planUnfinishedConversion(ctx context.Context, req resource.ModifyPlanReques
 	for _, name := range []string{"unconverted_items", "unrotated_app_secrets"} {
 		res.Diagnostics.Append(res.Plan.SetAttribute(ctx, path.Root(name), types.Int64Unknown())...)
 	}
+	// Sending the cipher loads the key, as any cipher change does.
+	res.Diagnostics.Append(res.Plan.SetAttribute(ctx, path.Root("initialized"), types.BoolUnknown())...)
 	res.Diagnostics.Append(res.Plan.SetAttribute(ctx, path.Root("updated_at"), types.StringUnknown())...)
 	res.Diagnostics.AddAttributeWarning(path.Root("unconverted_items"), "Unfinished cipher change",
 		fmt.Sprintf("%d item(s) under encryption key %s are still encrypted with another cipher: a re-encryption "+
@@ -951,6 +1005,13 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 	}
 	if splitKeyKeepsGeneratedKey(plan.Kind, plan.KeepGeneratedKey) {
 		res.Diagnostics.AddAttributeError(path.Root("keep_generated_key"), splitKeyMaterialSummary, splitKeyMaterial)
+		return
+	}
+	// ModifyPlan's check, for a name or kind unknown at plan time. The
+	// planned path is unknown here only when none is configured: Core
+	// names the file then, while a configured one is known by now.
+	if detail := diskKeyFileNameProblem(plan.Kind, plan.Name, plan.Path.IsUnknown()); detail != "" {
+		res.Diagnostics.AddAttributeError(path.Root("name"), diskKeyFileNameSummary, detail)
 		return
 	}
 	body := map[string]any{

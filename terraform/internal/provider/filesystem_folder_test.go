@@ -93,11 +93,92 @@ func TestFilesystemFolderValidateConfig(t *testing.T) {
 			"path":       tfString("configs/"),
 			"files":      tfStringMap(map[string]string{"a": "x"}),
 		},
+		// The node name rule refuses control characters and a `*`
+		// alone (Core's validate_node_name, which validate_sync_path
+		// runs on each component).
+		"control character": {
+			"filesystem": tfString("fs_1"),
+			"files":      tfStringMap(map[string]string{"conf/a\tb": "x"}),
+		},
+		"control character in the target path": {
+			"filesystem": tfString("fs_1"),
+			"path":       tfString("configs/\x1b[31m"),
+			"files":      tfStringMap(map[string]string{"a": "x"}),
+		},
+		"star component": {
+			"filesystem": tfString("fs_1"),
+			"files":      tfStringMap(map[string]string{"*/a": "x"}),
+		},
+		// Where a file lands: at most 4096 bytes (MAX_NODE_PATH_BYTES).
+		"file path beyond the limit": {
+			"filesystem": tfString("fs_1"),
+			"path":       tfString("configs/app"),
+			"files":      tfStringMap(map[string]string{pathOfLen(4096 - len("configs/app/") + 1): "x"}),
+		},
+		"file path beyond the limit at the root": {
+			"filesystem": tfString("fs_1"),
+			"files":      tfStringMap(map[string]string{pathOfLen(4097): "x"}),
+		},
+		"target path beyond the limit": {
+			"filesystem": tfString("fs_1"),
+			"path":       tfString(pathOfLen(4097)),
+			"files":      tfStringMap(map[string]string{"a": "x"}),
+		},
 	} {
 		if res := run(set); !res.Diagnostics.HasError() {
 			t.Errorf("%s: config should not validate", name)
 		}
 	}
+
+	// At the limit, and `*` inside a name, pass.
+	for name, set := range map[string]map[string]tftypes.Value{
+		"file path at the limit": {
+			"filesystem": tfString("fs_1"),
+			"path":       tfString("configs/app"),
+			"files":      tfStringMap(map[string]string{pathOfLen(4096 - len("configs/app/")): "x", "a*": "y"}),
+		},
+		"file path at the limit at the root": {
+			"filesystem": tfString("fs_1"),
+			"files":      tfStringMap(map[string]string{pathOfLen(4096): "x"}),
+		},
+		"target path not known yet": {
+			"filesystem": tfString("fs_1"),
+			"path":       tfUnknownString(),
+			"files":      tfStringMap(map[string]string{pathOfLen(4096): "x"}),
+		},
+	} {
+		if res := run(set); res.Diagnostics.HasError() {
+			t.Errorf("%s: %v", name, res.Diagnostics)
+		}
+	}
+	// The error names the length, not the whole path.
+	res := run(map[string]tftypes.Value{
+		"filesystem": tfString("fs_1"),
+		"files":      tfStringMap(map[string]string{pathOfLen(4097): "x"}),
+	})
+	if !errorsContain(res.Diagnostics, "4097 bytes") || errorsContain(res.Diagnostics, pathOfLen(4097)) {
+		t.Errorf("path limit message: %v", res.Diagnostics)
+	}
+}
+
+// pathOfLen is a valid slash-joined path of exactly n bytes: components
+// of at most 255 bytes.
+func pathOfLen(n int) string {
+	var parts []string
+	for left := n; left > 0; {
+		size := min(200, left)
+		// A separator alone would be left: keep a byte for a last
+		// component after it.
+		if left-size == 1 {
+			size--
+		}
+		parts = append(parts, strings.Repeat("d", size))
+		left -= size
+		if left > 0 {
+			left-- // the separator
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 // TestFilesystemFolderApply checks the declaration Create sends —

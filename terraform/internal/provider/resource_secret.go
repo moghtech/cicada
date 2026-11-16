@@ -32,8 +32,11 @@ type secretModel struct {
 	Description     types.String `tfsdk:"description"`
 	Data            types.String `tfsdk:"data"`
 	EncryptionKey   types.String `tfsdk:"encryption_key"`
-	CreatedAt       types.String `tfsdk:"created_at"`
-	UpdatedAt       types.String `tfsdk:"updated_at"`
+	// The secret's own retention, null to inherit (read back as
+	// stored, so a value set outside Terraform shows in the plan).
+	CheckpointRetention types.Int64  `tfsdk:"checkpoint_retention"`
+	CreatedAt           types.String `tfsdk:"created_at"`
+	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
 
 // fromApi maps the API entity into the model. `data` follows the prior
@@ -74,6 +77,7 @@ func (m *secretModel) fromApi(s *client.Secret) {
 		m.Data = types.StringNull()
 	}
 	m.EncryptionKey = stringPtrValue(s.EncryptionKey)
+	m.CheckpointRetention = types.Int64PointerValue(s.CheckpointRetention)
 	m.CreatedAt = types.StringValue(s.CreatedAt)
 	m.UpdatedAt = types.StringValue(s.UpdatedAt)
 }
@@ -130,6 +134,13 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"of any update of the secret, since the environment's key may rotate in the same apply.",
 				Computed: true,
 			},
+			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name " +
+				"that the secret keeps. When Cicada writes a checkpoint of the secret, it keeps only this number " +
+				"of the newest checkpoints without a name and deletes the others." + checkpointRetentionRules +
+				" Without a value, the secret uses the value of its environment. If the environment has no " +
+				"value, the secret uses the Cicada default (`default_checkpoint_retention`, `10` if not set). " +
+				"If you remove the attribute from the configuration, the secret uses the value of its " +
+				"environment again."),
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
@@ -148,6 +159,8 @@ func (r *secretResource) Create(ctx context.Context, req resource.CreateRequest,
 		"environment": plan.Environment.ValueString(),
 		"description": plan.Description.ValueString(),
 		"data":        optString(plan.Data),
+		// Null inherits.
+		"checkpoint_retention": optInt64(plan.CheckpointRetention),
 	}
 	var secret client.Secret
 	if err := r.client.Write(ctx, "CreateSecret", body, &secret); err != nil {
@@ -205,6 +218,7 @@ func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest,
 	if !plan.Environment.Equal(state.Environment) {
 		body["environment"] = plan.Environment.ValueString()
 	}
+	putCheckpointRetention(body, plan.CheckpointRetention, state.CheckpointRetention)
 	// UpdateSecret responds with the environment name resolved;
 	// UpdateSecretData skips the lookup, so carry it over (the state's
 	// without an UpdateSecret, refreshed on the next read).

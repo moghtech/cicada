@@ -145,7 +145,8 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 					"it carries the store endpoint and credential, and must be of a kind serving secrets " +
 					"(`Vault`, `Barbican` or `Cicada`). Changing it moves the mapping onto another provider " +
 					"in place.",
-				Required: true,
+				Required:   true,
+				Validators: []validator.String{cicadaProviderId},
 			},
 			"mode": schema.StringAttribute{
 				MarkdownDescription: "How names map onto the remote store: `Map` (one remote secret holds " +

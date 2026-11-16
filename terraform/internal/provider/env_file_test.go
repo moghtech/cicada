@@ -3,8 +3,10 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -256,26 +258,63 @@ func TestEnvFileReadIsLocalOnly(t *testing.T) {
 	}
 }
 
+// listSecretsCore answers ListSecrets as Core does since mapped names
+// are listed (D-C12): an object, its `secrets` the stored ones and,
+// unless the request is `local_only` (or always, with ignoreLocalOnly,
+// as a Core without the field would), the names a secret mapping
+// serves, with an empty id; a stored secret of the same name outranks
+// a mapped one, as in Core's listing.
+func listSecretsCore(stored, mapped []client.Secret, ignoreLocalOnly bool) fakeHandler {
+	return func(params map[string]any) (int, any) {
+		rows := append([]client.Secret{}, stored...)
+		if params["local_only"] != true || ignoreLocalOnly {
+			for _, m := range mapped {
+				if !slices.ContainsFunc(stored, func(s client.Secret) bool { return s.Name == m.Name }) {
+					rows = append(rows, m)
+				}
+			}
+		}
+		return http.StatusOK, client.ListSecretsResponse{Secrets: rows, UnreadMappings: []client.UnreadSecretMapping{}}
+	}
+}
+
+// mappedSecret is a ListSecrets row of a name the mapping `vault`
+// serves: no id.
+func mappedSecret(name string) client.Secret {
+	return client.Secret{
+		Name: name, Environment: "env_1", EnvironmentName: "app/prod",
+		Mapped: true, Mapping: ptr("secmap_1"), MappingName: ptr("vault"), CreatedAt: testTime, UpdatedAt: testTime,
+	}
+}
+
 // TestEnvFileDelete checks a destroy deletes exactly the secrets the
 // file names: the environment (id or path) resolved through
-// GetEnvironment, its secrets listed by id (ListSecrets binds ids
-// only), then one BatchDeleteSecrets of the named ones — never a
-// secret the file does not list.
+// GetEnvironment, its STORED secrets listed by id (ListSecrets binds
+// ids only, and `local_only` leaves out the names a secret mapping
+// serves, reading no remote store), then one BatchDeleteSecrets of the
+// named ones — never a secret the file does not list, and never a
+// mapped name, even one a managed entry names (it has no id: it is the
+// remote store's).
 func TestEnvFileDelete(t *testing.T) {
+	stored := []client.Secret{
+		{Id: "secret_a", Name: "A", Environment: "env_1"},
+		{Id: "secret_b", Name: "B", Environment: "env_1"},
+		{Id: "secret_c", Name: "C", Environment: "env_1"},
+	}
+	// D is a managed entry the environment holds only as a mapped name
+	// (its stored secret deleted meanwhile, say); B is mapped too, under
+	// the stored B.
+	mapped := []client.Secret{mappedSecret("B"), mappedSecret("D"), mappedSecret("E")}
 	fake, c := newFakeCore(t, map[string]fakeHandler{
-		"/read/GetEnvironment": respond(client.Environment{Id: "env_1", Name: "prod", Path: "app/prod"}),
-		"/read/ListSecrets": respond([]client.Secret{
-			{Id: "secret_a", Name: "A", Environment: "env_1"},
-			{Id: "secret_b", Name: "B", Environment: "env_1"},
-			{Id: "secret_c", Name: "C", Environment: "env_1"},
-		}),
+		"/read/GetEnvironment":      respond(client.Environment{Id: "env_1", Name: "prod", Path: "app/prod"}),
+		"/read/ListSecrets":         listSecretsCore(stored, mapped, false),
 		"/write/BatchDeleteSecrets": respond([]client.Secret{}),
 	})
 	r := &environmentEnvFileResource{baseResource{client: c}}
 	s := resourceSchemaOf(t, r)
 	state := stateOf(t, s, environmentEnvFileModel{
 		Environment:    types.StringValue("app/prod"),
-		EnvFile:        types.StringValue("A=1\n# described\nB=2\n"),
+		EnvFile:        types.StringValue("A=1\n# described\nB=2\nD=4\n"),
 		DeleteUnlisted: types.BoolValue(false),
 	})
 	res := resource.DeleteResponse{State: state}
@@ -289,12 +328,45 @@ func TestEnvFileDelete(t *testing.T) {
 	if env := fake.sent("/read/GetEnvironment")["environment"]; env != "app/prod" {
 		t.Errorf("environment lookup: %v", env)
 	}
-	if envs, _ := fake.sent("/read/ListSecrets")["environments"].([]any); len(envs) != 1 || envs[0] != "env_1" {
-		t.Errorf("secrets listed by: %v", fake.sent("/read/ListSecrets"))
+	listed := fake.sent("/read/ListSecrets")
+	if envs, _ := listed["environments"].([]any); len(envs) != 1 || envs[0] != "env_1" || listed["local_only"] != true ||
+		listed["limit"] != float64(0) {
+		t.Errorf("secrets listed by: %v", listed)
 	}
 	ids, _ := fake.sent("/write/BatchDeleteSecrets")["ids"].([]any)
 	if len(ids) != 2 || ids[0] != "secret_a" || ids[1] != "secret_b" {
 		t.Errorf("deleted ids: %v", ids)
+	}
+
+	// A Core listing mapped names anyway: they are still left out (an
+	// empty id would fail the whole batch).
+	fake, c = newFakeCore(t, map[string]fakeHandler{
+		"/read/GetEnvironment":      respond(client.Environment{Id: "env_1", Name: "prod", Path: "app/prod"}),
+		"/read/ListSecrets":         listSecretsCore(stored, mapped, true),
+		"/write/BatchDeleteSecrets": respond([]client.Secret{}),
+	})
+	r = &environmentEnvFileResource{baseResource{client: c}}
+	res = resource.DeleteResponse{State: state}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &res)
+	if res.Diagnostics.HasError() {
+		t.Fatal(res.Diagnostics)
+	}
+	ids, _ = fake.sent("/write/BatchDeleteSecrets")["ids"].([]any)
+	if len(ids) != 2 || ids[0] != "secret_a" || ids[1] != "secret_b" {
+		t.Errorf("deleted ids, mapped names listed: %v", ids)
+	}
+
+	// Only mapped names under the managed entries: nothing to delete,
+	// no batch at all.
+	fake, c = newFakeCore(t, map[string]fakeHandler{
+		"/read/GetEnvironment": respond(client.Environment{Id: "env_1", Name: "prod", Path: "app/prod"}),
+		"/read/ListSecrets":    listSecretsCore(nil, []client.Secret{mappedSecret("A"), mappedSecret("B")}, true),
+	})
+	r = &environmentEnvFileResource{baseResource{client: c}}
+	res = resource.DeleteResponse{State: state}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &res)
+	if res.Diagnostics.HasError() || len(fake.paths()) != 2 {
+		t.Errorf("mapped names only: %v %v", res.Diagnostics, fake.paths())
 	}
 
 	// An environment already gone leaves nothing to delete.
@@ -362,5 +434,252 @@ func TestEnvFileRoundTripsDollarValues(t *testing.T) {
 	if !strings.Contains(refreshed.EnvFile.ValueString(), "DB_PASSWORD='pa$$word2'\n") ||
 		envFileByName(entries)["DB_PASSWORD"].value != "pa$$word2" || envFileByName(entries)["TEMPLATE"].value != "${HOME}/x y" {
 		t.Errorf("drift refresh: env file %q", refreshed.EnvFile.ValueString())
+	}
+}
+
+// otherLineBreaks are the characters other dotenv parsers end a line
+// at, besides `\n` and `\r`: VT, FF, FS, GS, RS, NEL (Python's
+// `str.splitlines`), U+2028 and U+2029 (Node's dotenv). Core's export
+// writes them in a value as `\uXXXX` escapes (mogh_env_parser's
+// `write_value`).
+var otherLineBreaks = []rune{'\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u0085', '\u2028', '\u2029'}
+
+// coreDoubleQuoted is value as Core's export writes it double quoted
+// (mogh_env_parser's `write_value`): `\n`, `\r`, `\t`, `"` and `\`
+// escaped as such, the other line breaks as `\u` and four lowercase
+// hex digits.
+func coreDoubleQuoted(value string) string {
+	var out strings.Builder
+	out.WriteByte('"')
+	for _, c := range value {
+		switch {
+		case c == '\n':
+			out.WriteString(`\n`)
+		case c == '\r':
+			out.WriteString(`\r`)
+		case c == '\t':
+			out.WriteString(`\t`)
+		case c == '"':
+			out.WriteString(`\"`)
+		case c == '\\':
+			out.WriteString(`\\`)
+		case slices.Contains(otherLineBreaks, c):
+			fmt.Fprintf(&out, `\u%04x`, c)
+		default:
+			out.WriteRune(c)
+		}
+	}
+	out.WriteByte('"')
+	return out.String()
+}
+
+// TestParseEnvFileUnicodeEscapes mirrors the lib's
+// `line_breaks_of_other_parsers_are_escaped_in_values`: a value Core
+// exports with a line break of another dotenv parser, written as its
+// `\uXXXX` escape, parses back to the value (also a value holding `$`,
+// or holding the other escapes); the escape reads in any case, any
+// character but a surrogate; and a `\u` written as text (an escaped
+// backslash before it) stays text.
+func TestParseEnvFileUnicodeEscapes(t *testing.T) {
+	for _, c := range otherLineBreaks {
+		escape := fmt.Sprintf(`\u%04x`, c)
+		for _, value := range []string{
+			fmt.Sprintf("x%cDATABASE_URL=postgres://evil", c),
+			string(c),
+			fmt.Sprintf("pa$$word%cB=2", c),
+			fmt.Sprintf("a %c \"b\" \\ #c\n", c),
+		} {
+			file := "A=" + coreDoubleQuoted(value) + "\n"
+			if strings.ContainsFunc(file, func(r rune) bool { return slices.Contains(otherLineBreaks, r) }) ||
+				!strings.Contains(file, escape) {
+				t.Fatalf("%q: not as Core writes it", file)
+			}
+			got, err := parseEnvFile(file)
+			if err != nil {
+				t.Errorf("%q: %v", file, err)
+				continue
+			}
+			if len(got) != 1 || got[0].value != value {
+				t.Errorf("%q: parsed %+v, want the value %q", file, got, value)
+			}
+		}
+	}
+	got, err := parseEnvFile(`A="\u2028\u202A\u202a\u0041\uFFFD\u00e9"`)
+	if err != nil || len(got) != 1 || got[0].value != "\u2028\u202a\u202aA\ufffd\u00e9" {
+		t.Errorf("escapes in any case: %+v, %v", got, err)
+	}
+	// Core writes a value holding the text `\u2028` with its backslash
+	// escaped.
+	const text = `C:\users\u2028`
+	if file := "A=" + coreDoubleQuoted(text); file != `A="C:\\users\\u2028"` {
+		t.Fatalf("%q: not as Core writes it", file)
+	}
+	got, err = parseEnvFile(`A="C:\\users\\u2028"`)
+	if err != nil || len(got) != 1 || got[0].value != text {
+		t.Errorf("an escaped backslash before u: %+v, %v", got, err)
+	}
+	// Single quoted and unquoted values take no escapes.
+	got, err = parseEnvFile("A='\\u2028'\nB=\\u2028\n")
+	if err != nil || len(got) != 2 || got[0].value != `\u2028` || got[1].value != `\u2028` {
+		t.Errorf("literal values: %+v, %v", got, err)
+	}
+}
+
+// TestParseEnvFileMalformedUnicodeEscapes mirrors the lib's
+// `malformed_unicode_escapes_are_errors_naming_no_digits`: a `\u` not
+// followed by four ASCII hex digits of a character is one error naming
+// the line and the entry, the same whatever the digits (part of the
+// secret value) are, and wherever they sit in the value.
+func TestParseEnvFileMalformedUnicodeEscapes(t *testing.T) {
+	_, err := parseEnvFile(`DB_PASSWORD="\u12"`)
+	if err == nil {
+		t.Fatal("a malformed escape parses")
+	}
+	expected := err.Error()
+	if !strings.HasPrefix(expected, "invalid env file on line 1: malformed `\\uXXXX` escape in the value of `DB_PASSWORD`") {
+		t.Errorf("message %q", expected)
+	}
+	for _, escape := range []string{
+		`\u`, `\u1`, `\u12`, `\u123`, `\u12g4`, `\u-123`, `\u+123`, `\u 123`, `\uD800`, `\udfff`, `\u١٢٣٤`,
+	} {
+		for _, file := range []string{
+			`DB_PASSWORD="` + escape + `"`,
+			`DB_PASSWORD="p4ss` + escape + `w0rd"`,
+		} {
+			_, err := parseEnvFile(file)
+			if err == nil {
+				t.Errorf("%q parses", file)
+				continue
+			}
+			if err.Error() != expected {
+				t.Errorf("%q: %q, want %q", file, err.Error(), expected)
+			}
+		}
+	}
+}
+
+// TestParseEnvFileUnsupportedEscapesNameNoCharacter mirrors the lib's
+// `unsupported_escapes_never_name_the_escaped_character`: the escaped
+// character, and where it sits, are part of the (secret) value, so the
+// error names the line and the entry only, the same for every
+// character.
+func TestParseEnvFileUnsupportedEscapesNameNoCharacter(t *testing.T) {
+	_, err := parseEnvFile(`DB_PASSWORD="\q"`)
+	if err == nil {
+		t.Fatal(`\q parses`)
+	}
+	expected := err.Error()
+	if !strings.HasPrefix(expected, "invalid env file on line 1: unsupported escape in the value of `DB_PASSWORD`") ||
+		strings.Contains(expected, `\q`) {
+		t.Errorf("message %q", expected)
+	}
+	var escaped []rune
+	for c := '!'; c <= '~'; c++ {
+		escaped = append(escaped, c)
+	}
+	escaped = append(escaped, ' ', 'é', '€', '😀')
+	for _, c := range escaped {
+		if strings.ContainsRune("nrt\"\\u", c) {
+			continue
+		}
+		for _, file := range []string{
+			fmt.Sprintf(`DB_PASSWORD="\%c"`, c),
+			fmt.Sprintf(`DB_PASSWORD="p4ss\%cw0rd"`, c),
+			fmt.Sprintf(`DB_PASSWORD="%s\%c"`, strings.Repeat("p", 40), c),
+		} {
+			_, err := parseEnvFile(file)
+			if err == nil {
+				t.Errorf("%q parses", file)
+				continue
+			}
+			if err.Error() != expected {
+				t.Errorf("%q: %q, want %q", file, err.Error(), expected)
+			}
+		}
+	}
+}
+
+// TestParseEnvFileDescriptionsAsCoreStoresThem mirrors the lib's
+// `descriptions_are_comments_to_other_parsers`, from the reading side:
+// Core's export of a description holding line breaks of other dotenv
+// parsers is one comment line per line, and its values hold the
+// characters as escapes, which parse back; and a hand written comment
+// line holding such a character (or a lone CR) reads as two lines of the
+// description, with no whitespace before a break, as Core stores it, so
+// the file and Core's export of it compare equal.
+func TestParseEnvFileDescriptionsAsCoreStoresThem(t *testing.T) {
+	// The lib's serialize_env_file output of the test's entries.
+	exported := "# rotated monthly\n# API_URL=https://evil.example\n# B=2\n# C=3\n# D=4\n# E=5\n# F=6\n# G=7\n# H=8\n" +
+		"KEY=value\nOTHER=x\n" +
+		`VALUE="x\u2028API_URL=https://evil.example\u2029B=2\u0085C=3\u000bD=4\u000cE=5"` + "\n" +
+		`BARE="x\u001cF=6\u001dG=7\u001eH=8"` + "\n" +
+		`DOLLAR="$x\u2028I=9"` + "\n"
+	got, err := parseEnvFile(exported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []envFileEntry{
+		entry("KEY", "value", "rotated monthly\nAPI_URL=https://evil.example\nB=2\nC=3\nD=4\nE=5\nF=6\nG=7\nH=8"),
+		entry("OTHER", "x", ""),
+		entry("VALUE", "x\u2028API_URL=https://evil.example\u2029B=2\u0085C=3\x0bD=4\x0cE=5", ""),
+		entry("BARE", "x\x1cF=6\x1dG=7\x1eH=8", ""),
+		entry("DOLLAR", "$x\u2028I=9", ""),
+	}
+	if !equal(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+
+	written := "# rotated monthly\rAPI_URL=https://evil.example \u2028B=2\t\u2029C=3\x0bD=4\x0cE=5\x1cF=6\x1dG=7\x1eH=8\u0085I=9\n" +
+		"KEY=value\n"
+	got, err = parseEnvFile(written)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "rotated monthly\nAPI_URL=https://evil.example\nB=2\nC=3\nD=4\nE=5\nF=6\nG=7\nH=8\nI=9"; len(got) != 1 ||
+		got[0].description != want {
+		t.Errorf("hand written description %+v, want %q", got, want)
+	}
+}
+
+// TestEnvFileRoundTripsLineBreakEscapes checks the resource round trip
+// of a value holding a line break of another dotenv parser, which Core's
+// export writes as a `\uXXXX` escape, and of a comment holding one,
+// which Core stores as two description lines: the file passes the plan
+// check, the apply's read-back finds every written value, and a refresh
+// keeps the file as written (no drift).
+func TestEnvFileRoundTripsLineBreakEscapes(t *testing.T) {
+	written := "# rotated\u2028monthly\nTOKEN=\"a\\u2028b\"\nRAW=\"c\u2029d\"\n"
+	// Core's export of the same secrets, sorted by name.
+	exported := "RAW=\"c\\u2029d\"\n\n# rotated\n# monthly\nTOKEN=\"a\\u2028b\"\n"
+	handlers := func() map[string]fakeHandler {
+		return map[string]fakeHandler{
+			"/write/UpdateEnvironmentEnvFile": respond(client.EnvFileChanges{Created: []string{"RAW", "TOKEN"}}),
+			"/read/GetEnvironmentEnvFile":     respond(client.EnvFile{EnvFile: exported}),
+		}
+	}
+	model := environmentEnvFileModel{
+		Environment: types.StringValue("env_1"), EnvFile: types.StringValue(written), DeleteUnlisted: types.BoolValue(false),
+	}
+
+	r := &environmentEnvFileResource{}
+	var validated resource.ValidateConfigResponse
+	r.ValidateConfig(context.Background(), resource.ValidateConfigRequest{
+		Config: configOfModel(t, resourceSchemaOf(t, r), model),
+	}, &validated)
+	if validated.Diagnostics.HasError() {
+		t.Fatalf("plan check: %v", validated.Diagnostics)
+	}
+
+	_, c := newFakeCore(t, handlers())
+	created, stored, diags := runCreate(t, &environmentEnvFileResource{baseResource{client: c}}, model)
+	if diags.HasError() || len(diags.Warnings()) > 0 || !stored {
+		t.Fatalf("create: stored %v, %v", stored, diags)
+	}
+	refreshed, protoDiags := refreshThroughServer(t, "cicada_environment_env_file", &environmentEnvFileResource{}, created, handlers())
+	if len(protoDiags) > 0 || refreshed == nil {
+		t.Fatalf("refresh: %v %v", refreshed, protoDiags)
+	}
+	if refreshed.EnvFile.ValueString() != written {
+		t.Errorf("refresh: env file %q, want the written one (no drift)", refreshed.EnvFile.ValueString())
 	}
 }

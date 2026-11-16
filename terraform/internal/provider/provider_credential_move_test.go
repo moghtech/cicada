@@ -140,11 +140,12 @@ func requestsOf(t *testing.T, name string, fake *fakeCore) []string {
 // UpdateProviderEncryptionKey whenever the key is the only credential
 // change, on every kind: the credential is not sent (Core counts a
 // re-sent one as a credential change, taking `encryption_key:custody`
-// on a provider encryption keys live on, verifies it against a
-// `Cicada` remote again and resyncs the sourced filesystems), the
+// on a provider encryption keys live on, and resyncs the sourced
+// filesystems), the
 // update follows only for the other changes the plan makes, and a new
 // credential, endpoint or `credential_id` keeps the one update
-// carrying the credential under the new key.
+// carrying the credential under the new key. The update carries the
+// unchanged `name` no longer (TestProviderUpdateSendsOnlyWhatChanged).
 func TestProviderCredentialKeyMoves(t *testing.T) {
 	str := types.StringValue
 	const (
@@ -164,28 +165,28 @@ func TestProviderCredentialKeyMoves(t *testing.T) {
 		{"key alone", vault, with(vault, func(*providerResourceModel) {}), []string{move}},
 		{"key and name", vault, with(vault, func(v *providerResourceModel) { v.Name = str("vault-2") }), []string{move, update + "id,name"}},
 		{"key and cache ttl", vault, with(vault, func(v *providerResourceModel) { v.CacheTtlSecs = types.Int64Value(60) }),
-			[]string{move, update + "cache_ttl_secs,id,name"}},
+			[]string{move, update + "cache_ttl_secs,id"}},
 		{"ovh token and certificate, key alone", ovh, with(ovh, func(*providerResourceModel) {}), []string{move}},
 		{"key and token", vault, with(vault, func(v *providerResourceModel) { v.Credential = str("token-2") }),
-			[]string{update + "credential,encryption_key,id,name"}},
+			[]string{update + "credential,encryption_key,id"}},
 		{"key and endpoint", vault, with(vault, func(v *providerResourceModel) { v.Endpoint = str("https://vault-2.example.com") }),
-			[]string{update + "credential,encryption_key,endpoint,id,name"}},
+			[]string{update + "credential,encryption_key,endpoint,id"}},
 		{"key and approle", vault, with(vault, func(v *providerResourceModel) { v.CredentialId = str("role") }),
-			[]string{update + "credential,credential_id,encryption_key,id,name"}},
-		{"key and files", vault, vaultFileValue("/etc/vault-token"), []string{update + "id,name,token_path"}},
+			[]string{update + "credential,credential_id,encryption_key,id"}},
+		{"key and files", vault, vaultFileValue("/etc/vault-token"), []string{update + "id,token_path"}},
 		// A workload identity holds no credential: nothing moves, the
 		// switch is an update (its stored credential is cleared).
-		{"identity", vault, withIdentity(vault, "/var/run/secrets/token"), []string{update + "id,jwt_path,name,role"}},
+		{"identity", vault, withIdentity(vault, "/var/run/secrets/token"), []string{update + "id,jwt_path,role"}},
 		{"cicada key alone (never verified)", cicada, with(cicada, func(*providerResourceModel) {}), []string{move}},
 		{"cicada key and remote api key", cicada, with(cicada, func(v *providerResourceModel) { v.CredentialId = str("K_b_K") }),
-			[]string{update + "credential,credential_id,encryption_key,id,name"}},
+			[]string{update + "credential,credential_id,encryption_key,id"}},
 		{"git key alone (no resync)", git, with(git, func(*providerResourceModel) {}), []string{move}},
 		{"git key and poll interval", git, with(git, func(v *providerResourceModel) { v.PollIntervalSecs = types.Int64Value(60) }),
-			[]string{move, update + "id,name,poll_interval_secs"}},
+			[]string{move, update + "id,poll_interval_secs"}},
 		{"git key and token", git, with(git, func(v *providerResourceModel) { v.Credential = str("ghp_2") }),
-			[]string{update + "credential,encryption_key,id,name"}},
+			[]string{update + "credential,encryption_key,id"}},
 		{"git key and endpoint", git, with(git, func(v *providerResourceModel) { v.Endpoint = str("https://git.example.com") }),
-			[]string{update + "credential,encryption_key,endpoint,id,name"}},
+			[]string{update + "credential,encryption_key,endpoint,id"}},
 	}
 	for _, c := range cases {
 		stored := storedProvider(c.prior)
@@ -388,5 +389,100 @@ func TestProviderCredentialRules(t *testing.T) {
 		if _, resent := providerUpdateBody(&plan, &state)["credential"]; resent != c.resent {
 			t.Errorf("%s: resent = %v, want %v", c.name, resent, c.resent)
 		}
+	}
+}
+
+// TestProviderUpdateSendsOnlyWhatChanged checks an UpdateProvider body
+// carries only what the plan changes. Core asks `provider:update` for
+// the name, the resource settings and the key a credential rests
+// under, and `provider:connect` for the connection, for each part a
+// request carries: so a rename carries no connection, and a credential
+// rotation (or a new endpoint) neither the unchanged `name` nor the
+// unchanged `encryption_key`, which Core keeps the credential under
+// anyway. A role granting `provider:connect` alone can rotate it.
+func TestProviderUpdateSendsOnlyWhatChanged(t *testing.T) {
+	str := types.StringValue
+	base := vaultProviderValue(nil)
+	with := func(state providerResourceModel, change func(*providerResourceModel)) providerResourceModel {
+		change(&state)
+		return state
+	}
+	files := vaultFileValue("/t")
+	for _, c := range []struct {
+		name        string
+		state, plan providerResourceModel
+		keys        string
+	}{
+		{"unchanged", base, base, "id"},
+		{"rename", base, with(base, func(m *providerResourceModel) { m.Name = str("vault-2") }), "id,name"},
+		{"credential rotation", base, with(base, func(m *providerResourceModel) { m.Credential = str("token-2") }),
+			"credential,id"},
+		{"new endpoint", base, with(base, func(m *providerResourceModel) { m.Endpoint = str("https://vault-2.example.com") }),
+			"credential,endpoint,id"},
+		{"rotation under a new key", base, with(base, func(m *providerResourceModel) {
+			m.Credential, m.EncryptionKey = str("token-2"), str("enckey_2")
+		}), "credential,encryption_key,id"},
+		{"rotation with Core picking the key", base, with(base, func(m *providerResourceModel) {
+			m.Credential, m.EncryptionKey = str("token-2"), types.StringUnknown()
+		}), "credential,id"},
+		{"from a file, under a configured key", files, base, "credential,encryption_key,id"},
+		{"rename and rotation", base, with(base, func(m *providerResourceModel) {
+			m.Name, m.Credential = str("vault-2"), str("token-2")
+		}), "credential,id,name"},
+		{"cache ttl", base, with(base, func(m *providerResourceModel) { m.CacheTtlSecs = types.Int64Value(60) }),
+			"cache_ttl_secs,id"},
+	} {
+		plan, state := c.plan, c.state
+		if keys := keysOf(providerUpdateBody(&plan, &state)); keys != c.keys {
+			t.Errorf("%s: sends %s, want %s", c.name, keys, c.keys)
+		}
+	}
+}
+
+// TestProviderConnectionChangeNeedsNoUpdate runs updates against a Core
+// refusing (403) every field `provider:update` covers (the name, the
+// resource settings, the bootstrap key), as it does for a caller
+// granted `provider:connect` alone: a credential rotation, in either
+// form, and a new endpoint go through, while a rename is refused.
+func TestProviderConnectionChangeNeedsNoUpdate(t *testing.T) {
+	str := types.StringValue
+	_, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/UpdateProvider": func(params map[string]any) (int, any) {
+			for _, field := range []string{"name", "cache_ttl_secs", "poll_interval_secs", "encryption_key"} {
+				if v, sent := params[field]; sent && v != nil {
+					return http.StatusForbidden, map[string]any{"error": "Permission denied: needs 'provider:update'"}
+				}
+			}
+			record := providerRecord("Vault", "vault", "https://vault.example.com")
+			record.CredentialSet, record.EncryptionKey = true, ptr("enckey_1")
+			return http.StatusOK, record
+		},
+	})
+	r := &providerResource{baseResource{client: c}}
+	vault := vaultProviderValue(nil)
+	twin := vault
+	twin.Credential, twin.CredentialWoVersion = types.StringNull(), types.Int64Value(1)
+	bumped := twin
+	bumped.CredentialWo, bumped.CredentialWoVersion = str("token-2"), types.Int64Value(2)
+	rotated := vault
+	rotated.Credential = str("token-2")
+	moved := vault
+	moved.Endpoint = str("https://vault-2.example.com")
+	for _, uc := range []struct {
+		name           string
+		prior, planned providerResourceModel
+	}{
+		{"credential rotation", vault, rotated},
+		{"write-only credential, new version", twin, bumped},
+		{"new endpoint", vault, moved},
+	} {
+		if _, diags := runUpdate(t, r, uc.prior, uc.planned); diags.HasError() {
+			t.Errorf("%s: %v", uc.name, diags)
+		}
+	}
+	renamed := vault
+	renamed.Name = str("vault-2")
+	if _, diags := runUpdate(t, r, vault, renamed); !errorsContain(diags, "provider:update") {
+		t.Errorf("a rename must need provider:update: %v", diags)
 	}
 }

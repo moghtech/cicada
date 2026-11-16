@@ -108,6 +108,26 @@ func reviewTokenToSend(plan, state *trustedIssuerModel) string {
 	return token.configuredString()
 }
 
+// trimmedSpelling is a TokenReview field as the auth api stores it
+// (trimmed by normalize_token_review, empty for none), kept in the
+// spelling of prior (the configuration or the state) when that trims
+// to the stored value. A CA read with `file()` ends in a line break,
+// which the store drops, and the applied state must keep the planned
+// value (as permString keeps a permission's spelling): otherwise the
+// create fails ("inconsistent result after apply"), and the tainted
+// issuer is recreated on every later apply, with new users for its
+// rules. Without a prior spelling (an import) the stored value is the
+// state.
+func trimmedSpelling(stored string, prior types.String) types.String {
+	if !prior.IsNull() && !prior.IsUnknown() && strings.TrimSpace(prior.ValueString()) == stored {
+		return prior
+	}
+	if stored == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(stored)
+}
+
 func (m *trustedIssuerModel) fromApi(ctx context.Context, r *client.TrustedIssuerRecord, diags *diag.Diagnostics) {
 	issuer := r.Issuer
 	m.Id = types.StringValue(issuer.Id)
@@ -116,19 +136,13 @@ func (m *trustedIssuerModel) fromApi(ctx context.Context, r *client.TrustedIssue
 	m.Enabled = types.BoolValue(issuer.Enabled)
 	m.IssuerUrl = types.StringValue(issuer.Issuer)
 	m.KeysSource = types.StringValue(issuer.Keys.Source)
-	nullIfEmpty := func(value string) types.String {
-		if value == "" {
-			return types.StringNull()
-		}
-		return types.StringValue(value)
-	}
 	if review, ok := issuer.Keys.TokenReview(); ok {
 		// The reviewer token is never returned (reads carry it
 		// blanked or redacted): it stays from config / state.
 		m.Keys = types.StringNull()
-		m.ReviewUrl = nullIfEmpty(review.Url)
-		m.ReviewCa = nullIfEmpty(review.Ca)
-		m.ReviewDevice = nullIfEmpty(review.Device)
+		m.ReviewUrl = trimmedSpelling(review.Url, m.ReviewUrl)
+		m.ReviewCa = trimmedSpelling(review.Ca, m.ReviewCa)
+		m.ReviewDevice = trimmedSpelling(review.Device, m.ReviewDevice)
 		m.ReviewInCluster = types.BoolValue(review.InCluster)
 	} else {
 		m.ReviewUrl = types.StringNull()
@@ -253,7 +267,8 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"review_ca": schema.StringAttribute{
 				MarkdownDescription: "The PEM bundle the api server's certificate is verified against, with " +
-					"`review_url`. Unset: the system roots.",
+					"`review_url`. Unset: the system roots. A bundle read with `file()` can keep its final line " +
+					"break: Cicada stores the bundle trimmed, and the state keeps the configured value.",
 				Optional: true,
 			},
 			"review_token": schema.StringAttribute{
@@ -274,8 +289,10 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 				MarkdownDescription: "The device (periphery) running in the cluster, by id (`dev_...`), whose " +
 					"own service account reviews the tokens of a `TokenReview` issuer: Cicada then stores no " +
 					"cluster credential and needs no reach to the api server. The periphery's service account " +
-					"needs the `system:auth-delegator` cluster role.",
-				Optional: true,
+					"needs the `system:auth-delegator` cluster role. Only an admin key can change the public " +
+					"keys of this device or delete it (`403` for other keys).",
+				Optional:   true,
+				Validators: []validator.String{deviceId},
 			},
 			"review_in_cluster": schema.BoolAttribute{
 				MarkdownDescription: "Review with the cluster Cicada itself runs in: its own mounted service " +
@@ -579,11 +596,13 @@ func ruleIds(planned, prior []workloadRuleModel) []string {
 	return ids
 }
 
-// issuerBody is the auth api's `issuer` (create and update share
-// it), `prior` the state's rules for an update. Each rule's `admin`
-// goes out false: the request replaces the whole issuer, and a
-// workload user is never an admin (Cicada refuses a rule setting it,
-// 400).
+// issuerBody is the body of the auth api's `CreateTrustedIssuer` and
+// `UpdateTrustedIssuer`: the issuer's fields, for an update with the
+// `id` of the issuer it replaces and `prior`, the state's rules. A
+// create sends no id (the auth server generates it). Each rule's
+// `admin` goes out false: the request replaces the whole issuer, and
+// a workload user is never an admin (Cicada refuses a rule setting
+// it, 400).
 func issuerBody(ctx context.Context, m *trustedIssuerModel, id string, prior []workloadRuleModel, reviewToken string, diags *diag.Diagnostics) map[string]any {
 	var issuerKeys client.TrustedIssuerKeys
 	if m.KeysSource.ValueString() == "TokenReview" {
@@ -621,8 +640,7 @@ func issuerBody(ctx context.Context, m *trustedIssuerModel, id string, prior []w
 			"token_ttl_secs": rule.TokenTtlSecs.ValueInt64(),
 		})
 	}
-	return map[string]any{
-		"id":                 id,
+	body := map[string]any{
 		"name":               m.Name.ValueString(),
 		"enabled":            m.Enabled.ValueBool(),
 		"issuer":             m.IssuerUrl.ValueString(),
@@ -631,6 +649,10 @@ func issuerBody(ctx context.Context, m *trustedIssuerModel, id string, prior []w
 		"max_token_age_secs": m.MaxTokenAgeSecs.ValueInt64(),
 		"rules":              rules,
 	}
+	if id != "" {
+		body["id"] = id
+	}
+	return body
 }
 
 // trustedIssuerIdMatch matches an issuer by its auth id or its record
@@ -656,7 +678,7 @@ func (r *trustedIssuerResource) Create(ctx context.Context, req resource.CreateR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	body := map[string]any{"issuer": issuerBody(ctx, &plan, "", nil, plan.reviewTokenInput().configuredString(), &res.Diagnostics)}
+	body := issuerBody(ctx, &plan, "", nil, plan.reviewTokenInput().configuredString(), &res.Diagnostics)
 	forgetWriteOnly(plan.writeOnly())
 	if res.Diagnostics.HasError() {
 		return
@@ -721,7 +743,7 @@ func (r *trustedIssuerResource) Update(ctx context.Context, req resource.UpdateR
 	// The reviewer token travels only when it (or its twin's version)
 	// changes, or with a new review_url (reviewTokenToSend); an empty
 	// one keeps the stored credential.
-	body := map[string]any{"issuer": issuerBody(ctx, &plan, state.Id.ValueString(), state.Rules, reviewTokenToSend(&plan, &state), &res.Diagnostics)}
+	body := issuerBody(ctx, &plan, state.Id.ValueString(), state.Rules, reviewTokenToSend(&plan, &state), &res.Diagnostics)
 	forgetWriteOnly(plan.writeOnly())
 	if res.Diagnostics.HasError() {
 		return

@@ -88,7 +88,9 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"onboarding Periphery is handed) would authenticate as this device. " +
 					"A Periphery rotating its own key pair (`key_rotation_interval`) changes this list on the server, " +
 					"so add `lifecycle { ignore_changes = [public_keys] }` to a device whose Periphery rotates " +
-					"(including every device with a nonzero `key_max_age_secs`).",
+					"(including every device with a nonzero `key_max_age_secs`). If a `cicada_trusted_issuer` " +
+					"names the device as `review_device`, only an admin key can change its `public_keys` or " +
+					"delete it (`403` for other keys).",
 				ElementType: types.StringType,
 				Required:    true,
 				// Core trims keys, drops blanks and stores each in its

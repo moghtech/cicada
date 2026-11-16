@@ -448,11 +448,7 @@ var (
 // its prefix and lowercase letters and digits (idSuffix), so no path
 // passes, nor a policy's subtree entry (`"<id>/*"`), which only
 // `cicada_policy.environments` takes (scopeEntry).
-var environmentId = stringvalidator.RegexMatches(
-	regexp.MustCompile(`^env_`+idSuffix+`$`),
-	"must be an environment id (`env_...`), not a path: reference `cicada_environment.<name>.id` "+
-		"or the `cicada_environment` data source's `id`",
-)
+var environmentId = typedId{prefix: "env", what: "an environment id", not: "a path", resource: "cicada_environment"}
 
 // The enum values the API accepts, spelled once for the validators.
 // Each copies a Rust enum (named in its comment), and
@@ -1096,8 +1092,9 @@ type providerTarget struct {
 // file's contents go to the endpoint like a credential), which counts
 // only from an admin key too. Any other update sends the
 // credential only when it changes, so an unrelated one (a rename)
-// neither re-verifies a `Cicada` provider against the remote nor
-// reverts a credential changed outside Terraform.
+// does not revert a credential changed outside Terraform. An update
+// stores the connection and does not verify it (TestProvider does),
+// whatever it carries.
 func credentialReentered(plan, state providerTarget) bool {
 	return !plan.endpoint.Equal(state.endpoint) ||
 		((plan.kind == "Barbican" || plan.kind == "OvhKms") && !plan.authEndpoint.Equal(state.authEndpoint)) ||
@@ -1115,9 +1112,9 @@ func credentialReentered(plan, state providerTarget) bool {
 // `encryption_key:attach` on the new key does (an admin on a provider
 // the app secrets load through), while Core counts a re-sent
 // credential as a credential change (on a provider encryption keys
-// live on, one taking `encryption_key:custody` on them), verifies it
-// again against a `Cicada` remote, and resyncs the provider's sourced
-// filesystems.
+// live on, one taking `encryption_key:custody` on them) and resyncs
+// the provider's sourced filesystems. Neither verifies the
+// credential: an update stores the connection and does not verify it.
 func movedCredentialKey(planned, prior types.String, unchanged bool) string {
 	if !unchanged || planned.IsNull() || planned.IsUnknown() || prior.IsNull() || prior.IsUnknown() ||
 		planned.Equal(prior) {
@@ -1219,6 +1216,50 @@ func (p providerRequests) send(ctx context.Context, c *client.Client, out any, m
 // it from the configuration plans no change.
 const keptWhenRemoved = " Removing it from the configuration keeps the current value (no change is planned): " +
 	"set it explicitly to change it back."
+
+// maxCheckpointRetention is the largest `checkpoint_retention` Core
+// accepts (`MAX_CHECKPOINT_RETENTION`, the range its schema checks):
+// more is refused at plan time, not with a 400 in the middle of an
+// apply.
+const maxCheckpointRetention = 100000
+
+// checkpointRetentionRules closes the description of every
+// `checkpoint_retention`: what Cicada removes, and the range.
+const checkpointRetentionRules = " Named checkpoints do not count, and Cicada does not delete them. Cicada always " +
+	"keeps the newest checkpoint. Set `0` to keep all checkpoints. The maximum value is `100000`. A decrease " +
+	"deletes checkpoints only when Cicada writes the next checkpoint."
+
+// checkpointRetentionAttribute is the `checkpoint_retention` of a
+// secret, an environment, a node and a filesystem: the resource's own
+// value, null to inherit one (the description says from where).
+// Unlike the modes (keptWhenRemoved), it is optional and NOT
+// computed: Core picks no value for it, null is a setting of its own
+// (inherit), so removing it from the configuration plans null, which
+// the update sends as `clear_checkpoint_retention`, and a value set
+// in Cicada outside Terraform shows in the next plan as a change back.
+func checkpointRetentionAttribute(description string) schema.Int64Attribute {
+	return schema.Int64Attribute{
+		MarkdownDescription: description,
+		Optional:            true,
+		Validators:          []validator.Int64{int64validator.Between(0, maxCheckpointRetention)},
+	}
+}
+
+// putCheckpointRetention adds a `checkpoint_retention` change to an
+// update body: the planned value when it differs from the state's,
+// or `clear_checkpoint_retention` when the plan removes it (back to
+// inheriting). Never the two together, which Core refuses (400), and
+// nothing for an unchanged value, so an unrelated update does not
+// take the capability the setting needs.
+func putCheckpointRetention(body map[string]any, planned, state types.Int64) {
+	switch {
+	case planned.IsUnknown() || planned.Equal(state):
+	case planned.IsNull():
+		body["clear_checkpoint_retention"] = true
+	default:
+		body["checkpoint_retention"] = planned.ValueInt64()
+	}
+}
 
 // optString returns a *string for a request body: nil when the value is null / unknown.
 func optString(v types.String) *string {
@@ -1475,7 +1516,8 @@ func (m maxBytes) ValidateString(ctx context.Context, req validator.StringReques
 // secret mappings, encryption keys, providers, devices, onboarding
 // keys and policies (names.rs
 // refuse_control_characters). Such a character labels nothing, and the
-// log lines naming the record would carry it raw.
+// log lines naming the record would carry it raw. Node and secret
+// names take the same rule through nameRules.controls.
 type noControlCharacters struct{}
 
 func (noControlCharacters) Description(context.Context) string {
@@ -1512,26 +1554,38 @@ type nameRules struct {
 	// breaks, not starting with `#`, `export ` or a byte order mark),
 	// and without `:`.
 	secret bool
+	// controls: without control characters (Unicode's Cc category:
+	// line breaks, tabs, escapes) anywhere, as Core's
+	// refuse_control_characters checks node and secret names. A line
+	// break of a secret name keeps the env file syntax's message,
+	// which Core gives first too.
+	controls bool
+	// star: not `*` alone, which a policy's path entry reads as
+	// everything below a folder (Core's validate_node_name).
+	star bool
 }
 
 var (
-	nodeNameRules       = nameRules{kind: "node", component: true}
+	nodeNameRules       = nameRules{kind: "node", component: true, controls: true, star: true}
 	filesystemNameRules = nameRules{kind: "filesystem", component: true, reserved: ",|;?\r\n",
 		why: "they separate mount specs, their parameters and hook selectors, and start the query of a cicada:// path"}
 	environmentNameRules = nameRules{kind: "environment", component: true, reserved: "+,&|;?=\r\n",
 		why: "they separate specs, their parameters and the environment lists of mount specs, CICADA_ENVIRONMENTS " +
 			"and cicada:// paths"}
-	secretNameRules = nameRules{kind: "secret", secret: true}
+	secretNameRules = nameRules{kind: "secret", secret: true, controls: true}
 )
 
 func (r nameRules) Description(context.Context) string {
 	switch {
 	case r.secret:
 		return "must survive env file syntax (no `=` or line breaks, not starting with `#`, `export ` or a byte " +
-			"order mark) and must not contain `:`"
+			"order mark) and must not contain `:` or control characters (tabs, escapes)"
 	case r.reserved != "":
 		return "must be a single path component (not `.` or `..`, without `/` or NUL characters) without any of " +
 			r.listed() + " or line breaks"
+	case r.star:
+		return "must be a single path component (not `.` or `..`, without `/` or NUL characters), not `*`, and " +
+			"without control characters (line breaks, tabs, escapes)"
 	default:
 		return "must be a single path component: not `.` or `..`, and without `/` or NUL characters"
 	}
@@ -1572,6 +1626,13 @@ func (r nameRules) problem(name string) string {
 				"in interpolation references (`[[NAME:-default]]`): such a secret could never be interpolated."
 		}
 	}
+	if r.controls && strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return "A " + r.kind + " name must not contain control characters (line breaks, tabs, escapes)."
+	}
+	if r.star && name == "*" {
+		return "A " + r.kind + " name must not be `*`: in a policy's path entry a trailing `*` is everything below " +
+			"the folder."
+	}
 	return ""
 }
 
@@ -1594,36 +1655,112 @@ var usernameRule = stringvalidator.RegexMatches(
 
 // idSuffix is what follows the prefix of a Cicada id: lowercase
 // letters and digits (Core writes 26 of lowercase Crockford base32;
-// the tests' fake ids are shorter). Core takes capitals too but
-// reports the id back in lowercase, which would not match the applied
-// state.
-const idSuffix = `[0-9a-z]+`
+// the tests' fake ids are shorter).
+var idSuffix = regexp.MustCompile(`^[0-9a-z]+$`)
 
-// filesystemId checks an attribute taking a filesystem id: Core
-// resolves only ids (`fs_...`) there, so a name fails the apply.
-var filesystemId = stringvalidator.RegexMatches(
-	regexp.MustCompile(`^fs_`+idSuffix+`$`),
-	"must be a filesystem id (`fs_...`), not a name: reference `cicada_filesystem.<name>.id` "+
-		"or the `cicada_filesystem` data source's `id`",
+// typedId checks an attribute taking the id of one resource type. It
+// is the one rule for every attribute holding an id that Core reads
+// back: Core decodes an id in any letter case but stores it, and
+// reports it back, in its canonical lowercase spelling. An id in
+// capitals would then never match the applied state ("inconsistent
+// result after apply"; on an attribute that replaces the resource, a
+// replacement on every plan). So such an id is refused at plan time,
+// with its lowercase spelling in the error. A plan modifier cannot
+// lowercase it instead: Terraform requires the plan of an attribute
+// that is not computed to equal the configuration. Core resolves only
+// ids where typedId applies, so a name (or a path: `not`) is refused
+// too, as it would fail the apply.
+type typedId struct {
+	// prefix is the id's type prefix (`fs`), what names the id ("a
+	// filesystem id"), not what a value is mistaken for ("a name"),
+	// and resource the resource (and data source) the id is read from
+	// (`cicada_filesystem`).
+	prefix, what, not, resource string
+}
+
+// canonical reports whether value is an id of the type, spelled as
+// Core spells it.
+func (v typedId) canonical(value string) bool {
+	suffix, ok := strings.CutPrefix(value, v.prefix+"_")
+	return ok && idSuffix.MatchString(suffix)
+}
+
+// recased is value's lowercase spelling when that, and not value, is
+// an id of the type ("" otherwise).
+func (v typedId) recased(value string) string {
+	if lower := strings.ToLower(value); lower != value && v.canonical(lower) {
+		return lower
+	}
+	return ""
+}
+
+func (v typedId) Description(context.Context) string {
+	return fmt.Sprintf("must be %s (`%s_...`) in lowercase, not %s: reference `%s.<name>.id` or the `%s` "+
+		"data source's `id`", v.what, v.prefix, v.not, v.resource, v.resource)
+}
+
+func (v typedId) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v typedId) ValidateString(ctx context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || v.canonical(req.ConfigValue.ValueString()) {
+		return
+	}
+	value := req.ConfigValue.ValueString()
+	if lower := v.recased(value); lower != "" {
+		res.Diagnostics.AddAttributeError(req.Path, "Id not in lowercase", recasedDetail(value, lower))
+		return
+	}
+	res.Diagnostics.AddAttributeError(req.Path, "Invalid "+strings.TrimPrefix(strings.TrimPrefix(v.what, "an "), "a "),
+		fmt.Sprintf("%q: the value %s.", value, v.Description(ctx)))
+}
+
+// recasedDetail is the error detail refusing value, an id in another
+// letter case than lower, Core's spelling.
+func recasedDetail(value, lower string) string {
+	return fmt.Sprintf("%q: Core reads an id in any letter case but reports it back in lowercase, which "+
+		"would not match the planned value and fail the apply. Write it %q.", value, lower)
+}
+
+var (
+	// filesystemId: `fs_...`.
+	filesystemId = typedId{prefix: "fs", what: "a filesystem id", not: "a name", resource: "cicada_filesystem"}
+	// encryptionKeyId: `enckey_...`.
+	encryptionKeyId = typedId{prefix: "enckey", what: "an encryption key id", not: "a name",
+		resource: "cicada_encryption_key"}
+	// cicadaProviderId: `prov_...` (named apart from the `providerId`
+	// locals).
+	cicadaProviderId = typedId{prefix: "prov", what: "a provider id", not: "a name", resource: "cicada_provider"}
+	// deviceId: `dev_...`.
+	deviceId = typedId{prefix: "dev", what: "a device id", not: "a name", resource: "cicada_device"}
+	// customRoleId: a custom role's `role_...`.
+	customRoleId = typedId{prefix: "role", what: "a custom role id", not: "a name", resource: "cicada_role"}
 )
 
-// encryptionKeyId checks an attribute taking an encryption key id:
-// Core resolves only ids (`enckey_...`) there, so a name fails the
-// apply.
-var encryptionKeyId = stringvalidator.RegexMatches(
-	regexp.MustCompile(`^enckey_`+idSuffix+`$`),
-	"must be an encryption key id (`enckey_...`), not a name: reference `cicada_encryption_key.<name>.id` "+
-		"or the `cicada_encryption_key` data source's `id`",
-)
+// roleReference checks an entry of a policy's `roles`: a built-in role
+// by its name, or a custom role by its id, which Core reads back in
+// lowercase, so a `role_` id in capitals is refused (typedId). Any
+// other spelling is left to Core, which refuses an unknown role.
+type roleReference struct{}
 
-// cicadaProviderId checks an attribute taking a provider id (named
-// apart from the `providerId` locals): Core resolves only ids
-// (`prov_...`) there, so a name fails the apply.
-var cicadaProviderId = stringvalidator.RegexMatches(
-	regexp.MustCompile(`^prov_`+idSuffix+`$`),
-	"must be a provider id (`prov_...`), not a name: reference `cicada_provider.<name>.id` "+
-		"or the `cicada_provider` data source's `id`",
-)
+func (roleReference) Description(context.Context) string {
+	return "a custom role id (`role_...`) must be in lowercase"
+}
+
+func (v roleReference) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (roleReference) ValidateString(_ context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	value := req.ConfigValue.ValueString()
+	if lower := customRoleId.recased(value); lower != "" {
+		res.Diagnostics.AddAttributeError(req.Path, "Id not in lowercase", recasedDetail(value, lower))
+	}
+}
 
 // notBlank refuses a value Core would take for no value at all (empty
 // or whitespace only), where omitting it means something else; `omit`

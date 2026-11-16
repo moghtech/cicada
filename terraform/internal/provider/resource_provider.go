@@ -474,13 +474,15 @@ func (r *providerResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 			"but a rename or its `cache_ttl_secs` / `poll_interval_secs` needs an **admin** key. The provider " +
 			"sends `endpoint`, `auth_endpoint`, `credential_id`, the Vault settings, the workload identity and the " +
 			"inline credential only when they change (and the credential with a new endpoint, above), so a rename " +
-			"takes `provider:update` alone.\n\n" +
+			"takes `provider:update` alone. It sends `name`, `cache_ttl_secs`, `poll_interval_secs` and " +
+			"`encryption_key` only when they change too, so a change of the connection or the credential alone " +
+			"takes `provider:connect` without `provider:update`.\n\n" +
 			"Creating a `Vault` / `Barbican` / `Cicada` provider verifies the credential against the remote, so " +
 			"it must be reachable from Cicada Core at apply time (an `OvhKms` provider's service account login " +
 			"is verified at create and the KMS itself when its first key is created, a `Git` host when a " +
-			"filesystem sources a repository). A `Cicada` provider is verified " +
-			"again on every update carrying the credential or changing its endpoint or `credential_id`, and " +
-			"never accepts this Core's own address. Only `kind` and `kms_id` force a replacement; everything " +
+			"filesystem sources a repository). A `Cicada` provider never accepts this Core's own address. An " +
+			"update stores the connection and does not verify it. Use `TestProvider` to verify it. Only `kind` " +
+			"and `kms_id` force a replacement; everything " +
 			"else updates in place (keys already loaded stay cached until Core restarts or they are " +
 			"uninitialized; the cached values of the provider's mappings are dropped; the sourced filesystems " +
 			"sync again when the endpoint, the credential or `credential_id` changes), and removing a " +
@@ -1027,17 +1029,22 @@ func providerCredentialMove(plan, state *providerResourceModel) string {
 // other update leaving them alone, takes `provider:update` alone. A new
 // bootstrap key alone sends no credential either:
 // UpdateProviderEncryptionKey moves the stored one
-// (providerCredentialMove). The per-resource settings travel when they
-// change, for a kind serving the resource.
+// (providerCredentialMove). Core asks `provider:update` for the name,
+// the resource settings and the bootstrap key, and `provider:connect`
+// for the connection, per part a request carries: so `name` and the
+// per-resource settings (for a kind serving the resource) travel only
+// when they change too, and the credential goes without its unchanged
+// bootstrap key. A connection change then takes `provider:connect`
+// alone, as from the UI.
 func providerUpdateBody(plan, state *providerResourceModel) map[string]any {
 	kind := plan.Kind.ValueString()
 	// A new endpoint (or Cicada credential_id) re-sends the configured
 	// source, the `OvhKms` inline parts as exactly the configured set,
 	// so the request holds the complete credential.
 	reentered := credentialReentered(plan.target(), state.target())
-	body := map[string]any{
-		"id":   state.Id.ValueString(),
-		"name": plan.Name.ValueString(),
+	body := map[string]any{"id": state.Id.ValueString()}
+	if !plan.Name.Equal(state.Name) {
+		body["name"] = plan.Name.ValueString()
 	}
 	if !plan.Endpoint.Equal(state.Endpoint) {
 		body["endpoint"] = plan.Endpoint.ValueString()
@@ -1061,14 +1068,18 @@ func providerUpdateBody(plan, state *providerResourceModel) map[string]any {
 	case plan.inline():
 		// Core never returns the inline parts: state holds the plain
 		// ones last sent, or the twins' versions (neither after an
-		// import). They travel when they change (with the planned
-		// bootstrap key, which may only go along with a part: the
-		// configured one, the one the credential rests under, or
-		// unknown for Core to pick, see bootstrapKeyModifier), on the
-		// switch from credential files, and with a new endpoint (or
-		// `Cicada` credential_id); a credential changed outside
-		// Terraform stays until then. A new bootstrap key alone moves
-		// the stored credential instead (providerCredentialMove).
+		// import). They travel when they change, on the switch from
+		// credential files, and with a new endpoint (or `Cicada`
+		// credential_id); a credential changed outside Terraform stays
+		// until then. A new bootstrap key alone moves the stored
+		// credential instead (providerCredentialMove). The planned
+		// bootstrap key (the configured one, the one the credential
+		// rests under, or unknown for Core to pick, see
+		// bootstrapKeyModifier) may only go along with a part, and only
+		// does when it differs from the key the credential rests under:
+		// without one, Core stores the credential under that key (else
+		// the default), as the plan has it, and asks no
+		// `provider:update`.
 		if providerCredentialMove(plan, state) == "" && (reentered || providerInlineChanged(plan, state)) {
 			if kind == "OvhKms" {
 				// The planned token / certificate are the whole inline
@@ -1083,7 +1094,9 @@ func providerUpdateBody(plan, state *providerResourceModel) map[string]any {
 			} else {
 				body["credential"] = plan.credentialInput().send()
 			}
-			body["encryption_key"] = optString(plan.EncryptionKey)
+			if key := optString(plan.EncryptionKey); key != nil && !plan.EncryptionKey.Equal(state.EncryptionKey) {
+				body["encryption_key"] = key
+			}
 		}
 	case plan.files():
 		// A path only travels when it changes: setting or changing a

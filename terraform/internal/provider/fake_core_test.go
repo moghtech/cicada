@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -448,29 +449,12 @@ func planResourceChange[M any](t *testing.T, typeName string, r resource.Resourc
 	ctx := context.Background()
 	s := resourceSchemaOf(t, r)
 	typ := s.Type().TerraformType(ctx)
-	config := rawObject(t, typ, set)
 	priorRaw := tftypes.NewValue(typ, nil)
 	if prior != nil {
 		priorRaw = stateOf(t, s, *prior).Raw
 	}
-	dynamic := func(v tftypes.Value) *tfprotov6.DynamicValue {
-		t.Helper()
-		dv, err := tfprotov6.NewDynamicValue(typ, v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return &dv
-	}
 	server := providerserver.NewProtocol6(New("test")())()
-	res, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
-		TypeName:         typeName,
-		PriorState:       dynamic(priorRaw),
-		ProposedNewState: dynamic(proposedNewState(t, s, priorRaw, config)),
-		Config:           dynamic(config),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	res := planThrough(t, server, typeName, s, priorRaw, rawObject(t, typ, set))
 	out := plannedChange[M]{diags: res.Diagnostics}
 	for _, p := range res.RequiresReplace {
 		out.replace = append(out.replace, attributeName(p))
@@ -479,16 +463,233 @@ func planResourceChange[M any](t *testing.T, typeName string, r resource.Resourc
 	if res.PlannedState == nil {
 		return out
 	}
-	raw, err := res.PlannedState.Unmarshal(typ)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !raw.IsNull() {
+	if raw := unmarshalDynamic(t, typ, res.PlannedState); !raw.IsNull() {
 		if diags := (tfsdk.Plan{Schema: s, Raw: raw}).Get(ctx, &out.model); diags.HasError() {
 			t.Fatal(diags)
 		}
 	}
 	return out
+}
+
+// planThrough sends server the PlanResourceChange Terraform sends for
+// the resource typeName (schema s): the prior state (a null one plans
+// a create), the configuration, and the proposed new state built from
+// the two.
+func planThrough(t *testing.T, server tfprotov6.ProviderServer, typeName string, s rschema.Schema, prior, config tftypes.Value) *tfprotov6.PlanResourceChangeResponse {
+	t.Helper()
+	typ := s.Type().TerraformType(context.Background())
+	res, err := server.PlanResourceChange(context.Background(), &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         typeName,
+		PriorState:       dynamicValue(t, typ, prior),
+		ProposedNewState: dynamicValue(t, typ, proposedNewState(t, s, prior, config)),
+		Config:           dynamicValue(t, typ, config),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// dynamicValue is v as the protocol carries it.
+func dynamicValue(t *testing.T, typ tftypes.Type, v tftypes.Value) *tfprotov6.DynamicValue {
+	t.Helper()
+	dv, err := tfprotov6.NewDynamicValue(typ, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &dv
+}
+
+// unmarshalDynamic is the value the protocol carries in dv, null for
+// none.
+func unmarshalDynamic(t *testing.T, typ tftypes.Type, dv *tfprotov6.DynamicValue) tftypes.Value {
+	t.Helper()
+	if dv == nil {
+		return tftypes.NewValue(typ, nil)
+	}
+	raw, err := dv.Unmarshal(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// failOnErrors fails the test with the error diagnostics of the
+// protocol call named step.
+func failOnErrors(t *testing.T, step string, diags []*tfprotov6.Diagnostic) {
+	t.Helper()
+	for _, d := range diags {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Fatalf("%s: %s: %s: %s", step, attributeName(d.Attribute), d.Summary, d.Detail)
+		}
+	}
+}
+
+// applyThroughServer runs one `terraform apply` of the resource
+// typeName (r) through the provider server, configured for a fake Core
+// answering handlers: it validates and plans the configured attributes
+// set from prior (nil: a create), applies the plan, and checks the new state
+// against the plan as Terraform does after every apply. A value the
+// plan knew must come back exactly as planned, or Terraform fails the
+// apply ("Provider produced inconsistent result after apply") although
+// Core made the change. The next run is checked too: a refresh, then a
+// plan of the same configuration, which must change nothing.
+//
+// The unit tests that call Create / Update directly never meet that
+// check, and a handler echoing what the test sent never meets what
+// Core normalizes. So the handlers given here should store and answer
+// what Core would (trimmed, in its canonical case, with the state the
+// write leaves behind). Any error diagnostic fails the test. It
+// returns the applied state.
+func applyThroughServer[M any](t *testing.T, typeName string, r resource.Resource, prior *M, set map[string]tftypes.Value, handlers map[string]fakeHandler) M {
+	t.Helper()
+	ctx := context.Background()
+	s := resourceSchemaOf(t, r)
+	typ := s.Type().TerraformType(ctx)
+	server := configuredServer(t, handlers)
+	config := rawObject(t, typ, set)
+	priorRaw := tftypes.NewValue(typ, nil)
+	if prior != nil {
+		priorRaw = stateOf(t, s, *prior).Raw
+	}
+
+	// Terraform validates the configuration before it plans.
+	validated, err := server.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: typeName, Config: dynamicValue(t, typ, config),
+		ClientCapabilities: &tfprotov6.ValidateResourceConfigClientCapabilities{WriteOnlyAttributesAllowed: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failOnErrors(t, "validate", validated.Diagnostics)
+	planned := planThrough(t, server, typeName, s, priorRaw, config)
+	failOnErrors(t, "plan", planned.Diagnostics)
+	plannedRaw := unmarshalDynamic(t, typ, planned.PlannedState)
+	if plannedRaw.Equal(priorRaw) {
+		t.Fatalf("plan: no change to apply")
+	}
+	applied, err := server.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName:       typeName,
+		PriorState:     dynamicValue(t, typ, priorRaw),
+		PlannedState:   planned.PlannedState,
+		Config:         dynamicValue(t, typ, config),
+		PlannedPrivate: planned.PlannedPrivate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failOnErrors(t, "apply", applied.Diagnostics)
+	newRaw := unmarshalDynamic(t, typ, applied.NewState)
+	for _, problem := range inconsistencies("", plannedRaw, newRaw) {
+		t.Errorf("Provider produced inconsistent result after apply: %s", problem)
+	}
+
+	// The next plan: Terraform refreshes the state first.
+	read, err := server.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+		TypeName: typeName, CurrentState: applied.NewState, Private: applied.Private,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failOnErrors(t, "refresh", read.Diagnostics)
+	refreshed := unmarshalDynamic(t, typ, read.NewState)
+	if refreshed.IsNull() {
+		t.Fatalf("refresh: the applied resource is gone")
+	}
+	again := planThrough(t, server, typeName, s, refreshed, config)
+	failOnErrors(t, "plan after the apply", again.Diagnostics)
+	if againRaw := unmarshalDynamic(t, typ, again.PlannedState); !againRaw.Equal(refreshed) {
+		t.Errorf("the plan after the apply changes %v", rawChanges(refreshed, againRaw))
+	}
+
+	var out M
+	if diags := (tfsdk.State{Schema: s, Raw: newRaw}).Get(ctx, &out); diags.HasError() {
+		t.Fatal(diags)
+	}
+	return out
+}
+
+// inconsistencies lists where an applied value departs from the
+// planned one, as Terraform's check after an apply finds it
+// (objchange.AssertObjectCompatible): a known planned value must come
+// back equal, null staying null, while an unknown one may become any
+// value. A set holding unknown values is not compared (Terraform
+// cannot pair its elements either). `at` is the attribute path so far.
+func inconsistencies(at string, planned, applied tftypes.Value) []string {
+	problem := func(now string) []string {
+		return []string{fmt.Sprintf("%s: was %s, but now %s", strings.TrimPrefix(at, "."), planned, now)}
+	}
+	switch {
+	case !planned.IsKnown():
+		return nil
+	case !applied.IsKnown():
+		return problem("unknown")
+	case planned.IsNull() || applied.IsNull():
+		if planned.IsNull() != applied.IsNull() {
+			return problem(applied.String())
+		}
+		return nil
+	}
+	var out []string
+	switch typ := planned.Type().(type) {
+	case tftypes.Object:
+		var p, a map[string]tftypes.Value
+		_, _ = planned.As(&p), applied.As(&a)
+		names := make([]string, 0, len(typ.AttributeTypes))
+		for name := range typ.AttributeTypes {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			out = append(out, inconsistencies(at+"."+name, p[name], a[name])...)
+		}
+	case tftypes.List, tftypes.Tuple:
+		var p, a []tftypes.Value
+		_, _ = planned.As(&p), applied.As(&a)
+		if len(p) != len(a) {
+			return problem(applied.String())
+		}
+		for i := range p {
+			out = append(out, inconsistencies(fmt.Sprintf("%s[%d]", at, i), p[i], a[i])...)
+		}
+	case tftypes.Map:
+		var p, a map[string]tftypes.Value
+		_, _ = planned.As(&p), applied.As(&a)
+		if len(p) != len(a) {
+			return problem(applied.String())
+		}
+		for key, v := range p {
+			w, ok := a[key]
+			if !ok {
+				return problem(applied.String())
+			}
+			out = append(out, inconsistencies(fmt.Sprintf("%s[%q]", at, key), v, w)...)
+		}
+	case tftypes.Set:
+		if planned.IsFullyKnown() && !planned.Equal(applied) {
+			return problem(applied.String())
+		}
+	default:
+		if !planned.Equal(applied) {
+			return problem(applied.String())
+		}
+	}
+	return out
+}
+
+// rawChanges names the top level attributes whose values differ
+// between two objects of one type, with the two values.
+func rawChanges(before, after tftypes.Value) []string {
+	var b, a map[string]tftypes.Value
+	_, _ = before.As(&b), after.As(&a)
+	var changed []string
+	for name, v := range b {
+		if !v.Equal(a[name]) {
+			changed = append(changed, fmt.Sprintf("%s (%s to %s)", name, v, a[name]))
+		}
+	}
+	sort.Strings(changed)
+	return changed
 }
 
 // proposedNewState is Terraform's proposed new state (objchange's
@@ -525,32 +726,7 @@ func proposedNewState(t *testing.T, s rschema.Schema, prior, config tftypes.Valu
 func refreshThroughServer[M any](t *testing.T, typeName string, r resource.Resource, prior M, handlers map[string]fakeHandler) (*M, []*tfprotov6.Diagnostic) {
 	t.Helper()
 	ctx := context.Background()
-	handlers["/read/GetVersion"] = respond(client.Version{Version: "test"})
-	srv := httptest.NewServer(&fakeCore{t: t, handlers: handlers})
-	t.Cleanup(srv.Close)
-
-	server := providerserver.NewProtocol6(New("test")())()
-	schemas, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	providerType := schemas.Provider.ValueType()
-	config, err := tfprotov6.NewDynamicValue(providerType, rawObject(t, providerType, map[string]tftypes.Value{
-		"address": tfString(srv.URL), "api_key": tfString("key"), "api_secret": tfString("secret"),
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	configured, err := server.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: &config})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, d := range configured.Diagnostics {
-		if d.Severity == tfprotov6.DiagnosticSeverityError {
-			t.Fatalf("configure: %s: %s", d.Summary, d.Detail)
-		}
-	}
-
+	server := configuredServer(t, handlers)
 	s := resourceSchemaOf(t, r)
 	typ := s.Type().TerraformType(ctx)
 	current, err := tfprotov6.NewDynamicValue(typ, stateOf(t, s, prior).Raw)
@@ -576,4 +752,38 @@ func refreshThroughServer[M any](t *testing.T, typeName string, r resource.Resou
 		t.Fatal(diags)
 	}
 	return &out, res.Diagnostics
+}
+
+// configuredServer is the provider server, configured as Terraform
+// configures it, for a fake Core answering handlers (which gains the
+// GetVersion the provider verifies its credentials with).
+func configuredServer(t *testing.T, handlers map[string]fakeHandler) tfprotov6.ProviderServer {
+	t.Helper()
+	ctx := context.Background()
+	handlers["/read/GetVersion"] = respond(client.Version{Version: "test"})
+	srv := httptest.NewServer(&fakeCore{t: t, handlers: handlers})
+	t.Cleanup(srv.Close)
+
+	server := providerserver.NewProtocol6(New("test")())()
+	schemas, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	providerType := schemas.Provider.ValueType()
+	config, err := tfprotov6.NewDynamicValue(providerType, rawObject(t, providerType, map[string]tftypes.Value{
+		"address": tfString(srv.URL), "api_key": tfString("key"), "api_secret": tfString("secret"),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	configured, err := server.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: &config})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range configured.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Fatalf("configure: %s: %s", d.Summary, d.Detail)
+		}
+	}
+	return server
 }

@@ -45,8 +45,11 @@ type nodeModel struct {
 	EncryptionKey types.String `tfsdk:"encryption_key"`
 	SyncedOid     types.String `tfsdk:"synced_oid"`
 	Inode         types.Int64  `tfsdk:"inode"`
-	CreatedAt     types.String `tfsdk:"created_at"`
-	UpdatedAt     types.String `tfsdk:"updated_at"`
+	// The node's own retention, null to inherit (read back as
+	// stored).
+	CheckpointRetention types.Int64  `tfsdk:"checkpoint_retention"`
+	CreatedAt           types.String `tfsdk:"created_at"`
+	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
 
 // fromApi maps the API entity into the model. `data` is only mapped for
@@ -66,6 +69,7 @@ func (m *nodeModel) fromApi(n *client.Node) {
 	m.EncryptionKey = stringPtrValue(n.EncryptionKey)
 	m.SyncedOid = stringPtrValue(n.SyncedOid)
 	m.Inode = types.Int64Value(int64(n.Inode))
+	m.CheckpointRetention = types.Int64PointerValue(n.CheckpointRetention)
 	m.CreatedAt = types.StringValue(n.CreatedAt)
 	m.UpdatedAt = types.StringValue(n.UpdatedAt)
 	if n.Kind == "File" && n.Data != nil && !prior.IsNull() {
@@ -95,6 +99,7 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				MarkdownDescription: "The filesystem id (`fs_...`) the node belongs to.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Validators:          []validator.String{filesystemId},
 			},
 			"parent": schema.Int64Attribute{
 				MarkdownDescription: "The inode number of the parent folder. Defaults to `1` (the filesystem root).",
@@ -138,6 +143,14 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:    []validator.String{stringvalidator.OneOf(checkpointingModes...)},
 			},
+			"checkpoint_retention": checkpointRetentionAttribute("The number of checkpoints without a name " +
+				"that the file keeps. On a folder, the value of the files below it that have no value. When " +
+				"Cicada writes a checkpoint of the file, it keeps only this number of the newest checkpoints " +
+				"without a name and deletes the others." + checkpointRetentionRules + " Without a value, the " +
+				"node uses the value of the nearest folder above it that has a value. If no folder has a " +
+				"value, the node uses the value of the filesystem. If the filesystem has no value, the node " +
+				"uses the Cicada default (`default_checkpoint_retention`, `10` if not set). If you remove the " +
+				"attribute from the configuration, the node uses the value of the folders or the filesystem again."),
 			"interpolation": schema.StringAttribute{
 				MarkdownDescription: "Secret interpolation mode (files only): `Inherit` (from the filesystem, default), " +
 					"`Brackets` (`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`." +
@@ -237,6 +250,8 @@ func (r *nodeResource) Create(ctx context.Context, req resource.CreateRequest, r
 		"checkpointing": optString(plan.Checkpointing),
 		"interpolation": optString(plan.Interpolation),
 		"data":          optString(plan.Data),
+		// Null inherits.
+		"checkpoint_retention": optInt64(plan.CheckpointRetention),
 	}
 	if res.Diagnostics.HasError() {
 		return
@@ -307,6 +322,7 @@ func (r *nodeResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if !plan.Interpolation.Equal(state.Interpolation) {
 		body["interpolation"] = optString(plan.Interpolation)
 	}
+	putCheckpointRetention(body, plan.CheckpointRetention, state.CheckpointRetention)
 	if res.Diagnostics.HasError() {
 		return
 	}

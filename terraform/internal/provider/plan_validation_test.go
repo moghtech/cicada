@@ -69,18 +69,24 @@ func TestNamesCoreRefuses(t *testing.T) {
 		ok, bad   []string
 		base      map[string]tftypes.Value
 	}{
+		// Filesystem and environment names reserve only their grammars'
+		// separators (a tab passes).
 		{"cicada_filesystem", &filesystemResource{}, "name",
-			[]string{"app", "my-app.v2_x@eu", "a b"},
+			[]string{"app", "my-app.v2_x@eu", "a b", "a\tb"},
 			[]string{".", "..", "a/b", "a\x00b", "a,b", "a|b", "a;b", "a?b"}, nil},
+		// Node and secret names refuse every control character too
+		// (Core's validate_node_name / validate_secret_name), and a node
+		// is not named `*`.
 		{"cicada_node", &nodeResource{}, "name",
-			[]string{"app.env", ".hidden", "a,b;c?", "a\tb"},
-			[]string{".", "..", "a/b", "a\x00b"}, map[string]tftypes.Value{"filesystem": tfString("fs_1")}},
+			[]string{"app.env", ".hidden", "a,b;c?", "a b", "a*", "**"},
+			controlled(".", "..", "a/b", "a\x00b", "*", "a\nb"), map[string]tftypes.Value{"filesystem": tfString("fs_1")}},
 		{"cicada_environment", &environmentResource{}, "name",
-			[]string{"prod", "my-app.v2_x@eu"},
+			[]string{"prod", "my-app.v2_x@eu", "a\tb"},
 			[]string{".", "..", "a/b", "c++", "a,b", "a&b", "a|b", "a;b", "a?b", "a=b"}, nil},
 		{"cicada_secret", &secretResource{}, "name",
-			[]string{"DB_PASSWORD", "app/db.password", "a b"},
-			[]string{"A:B", "A=B", "#A", "export A", "\uFEFFA", "a\nb"}, map[string]tftypes.Value{"environment": tfString("env_1")}},
+			[]string{"DB_PASSWORD", "app/db.password", "a b", "*"},
+			controlled("A:B", "A=B", "#A", "export A", "\uFEFFA", "a\nb", "a\x00b"),
+			map[string]tftypes.Value{"environment": tfString("env_1")}},
 		{"cicada_device", &deviceResource{}, "name", []string{"web-1", "web 1 é"}, controlled("", " web", "web\t"),
 			map[string]tftypes.Value{"public_keys": tfStringSet(testPublicKey)}},
 		{"cicada_onboarding_key", &onboardingKeyResource{}, "name", []string{"app", "app key"}, controlled("", "app "), nil},
@@ -146,6 +152,7 @@ func TestPlanTimeChecks(t *testing.T) {
 		{"own short private key", "cicada_onboarding_key", &onboardingKeyResource{}, map[string]tftypes.Value{"name": tfString("k"), "private_key": tfString("O_mine_O")}, false},
 		{"env file", "cicada_environment_env_file", &environmentEnvFileResource{}, envFile(tfString("A=1\n# described\nB=2\n")), true},
 		{"env file name with a colon", "cicada_environment_env_file", &environmentEnvFileResource{}, envFile(tfString("A:B=1\n")), false},
+		{"env file name with a tab", "cicada_environment_env_file", &environmentEnvFileResource{}, envFile(tfString("A\tB=1\n")), false},
 		{"env file name too long", "cicada_environment_env_file", &environmentEnvFileResource{}, envFile(tfString(strings.Repeat("A", 1025) + "=1\n")), false},
 		{"env file malformed", "cicada_environment_env_file", &environmentEnvFileResource{}, envFile(tfString("not an entry\n")), false},
 		{"env file not known yet", "cicada_environment_env_file", &environmentEnvFileResource{}, envFile(tfUnknownString()), true},

@@ -798,3 +798,132 @@ func TestEncryptionKeyReadsParts(t *testing.T) {
 		t.Errorf("split without initialized: %v", got)
 	}
 }
+
+// encryptionKeyCore is a fake Core holding one encryption key as Core
+// does: a create stores it, a read answers the stored entity, and an
+// update applies the fields sent. An update changing `cipher`, setting
+// `app` or re-splitting `parts` loads the key itself
+// (usable_encryption_key), so it reads back initialized afterwards.
+func encryptionKeyCore(t *testing.T, stored client.EncryptionKey) (map[string]fakeHandler, *client.EncryptionKey) {
+	key := &stored
+	return map[string]fakeHandler{
+		"/read/GetEncryptionKey": func(map[string]any) (int, any) { return http.StatusOK, *key },
+		"/write/UpdateEncryptionKey": func(params map[string]any) (int, any) {
+			if name, ok := params["name"].(string); ok {
+				key.Name = name
+			}
+			if cipher, ok := params["cipher"].(string); ok {
+				key.Cipher = cipher
+				key.Initialized = ptr(true)
+			}
+			if app, ok := params["app"].(bool); ok {
+				key.App = app
+				if app {
+					key.Initialized = ptr(true)
+				}
+			}
+			return http.StatusOK, *key
+		},
+	}, key
+}
+
+// TestEncryptionKeyUpdateLoadingTheKey applies updates of an
+// `External` key Core holds unloaded (its KMS was down at startup, or
+// it was uninitialized) through Terraform's apply check: a change of
+// `cipher` (or setting `app`) loads the key, so `initialized` reads
+// back true where the refresh read false. The plan holds it unknown
+// on every update, so the apply goes through; a rename, which does not
+// load the key, plans it unknown too. No change plans nothing.
+func TestEncryptionKeyUpdateLoadingTheKey(t *testing.T) {
+	stored := client.EncryptionKey{
+		Id: "enckey_1", Name: "kms", Kind: "External", Cipher: "XChaCha20Poly1305", Provider: ptr("prov_1"),
+		Initialized: ptr(false), CreatedAt: testTime, UpdatedAt: testTime,
+	}
+	handlers, key := encryptionKeyCore(t, stored)
+	config := map[string]tftypes.Value{
+		"name": tfString("kms"), "provider_id": tfString("prov_1"), "path": tfString("secret/kms"),
+	}
+	var prior encryptionKeyModel
+	prior.fromApi(&stored)
+	prior.Path = types.StringValue("secret/kms")
+	prior.KeepGeneratedKey = types.BoolNull()
+	prior.GeneratedKey = types.StringNull()
+	prior.Key = types.StringNull()
+
+	// A no-change plan keeps the refreshed value.
+	if p := planResourceChange(t, "cicada_encryption_key", &encryptionKeyResource{}, &prior, config); len(p.errors()) > 0 ||
+		changedAttributes(prior, p.model) != "" {
+		t.Fatalf("no change: errors %v, changed %q", p.errors(), changedAttributes(prior, p.model))
+	}
+	// A rename plans it unknown, like the other live counts.
+	config["name"] = tfString("kms-2")
+	if p := planResourceChange(t, "cicada_encryption_key", &encryptionKeyResource{}, &prior, config); !p.model.Initialized.IsUnknown() {
+		t.Errorf("a rename plans initialized %v", p.model.Initialized)
+	}
+	config["name"] = tfString("kms")
+
+	config["cipher"] = tfString("Aes256Gcm")
+	applied := applyThroughServer(t, "cicada_encryption_key", &encryptionKeyResource{}, &prior, config, handlers)
+	if !applied.Initialized.ValueBool() || !*key.Initialized || applied.Cipher.ValueString() != "Aes256Gcm" {
+		t.Errorf("after the cipher change: initialized %v (Core %v), cipher %v",
+			applied.Initialized, *key.Initialized, applied.Cipher)
+	}
+
+	// Unloaded again (UninitializeEncryptionKey): setting `app` loads it.
+	key.Initialized = ptr(false)
+	applied.Initialized = types.BoolValue(false)
+	config["app"] = tfBool(true)
+	applied = applyThroughServer(t, "cicada_encryption_key", &encryptionKeyResource{}, &applied, config, handlers)
+	if !applied.Initialized.ValueBool() || !applied.App.ValueBool() {
+		t.Errorf("after setting app: initialized %v, app %v", applied.Initialized, applied.App)
+	}
+}
+
+// TestDiskKeyFileNamePlan checks a `Disk` key created without `path`,
+// whose file Core names after the key (`<name>.ec`), is refused at plan
+// time when the name is no single path component (`.`, `..`, a `/`):
+// Core refuses it (400) and the apply would fail mid-way. With a
+// `path`, on another kind, on an existing key (a rename keeps the
+// stored file) and for a name not known yet, the plan goes through;
+// Create refuses it once the name is known.
+func TestDiskKeyFileNamePlan(t *testing.T) {
+	disk := encryptionKeyValue("Disk")
+	disk.Path = types.StringValue("main.ec")
+	cases := []struct {
+		name    string
+		prior   *encryptionKeyModel
+		set     map[string]tftypes.Value
+		refused bool
+	}{
+		{"a name with a slash", nil, map[string]tftypes.Value{"name": tfString("payments/main"), "kind": tfString("Disk")}, true},
+		{"dot", nil, map[string]tftypes.Value{"name": tfString("."), "kind": tfString("Disk")}, true},
+		{"dot dot", nil, map[string]tftypes.Value{"name": tfString(".."), "kind": tfString("Disk")}, true},
+		{"a plain name", nil, map[string]tftypes.Value{"name": tfString("payments-main"), "kind": tfString("Disk")}, false},
+		{"dots in a name", nil, map[string]tftypes.Value{"name": tfString("main.v2"), "kind": tfString("Disk")}, false},
+		{"with a path", nil, map[string]tftypes.Value{
+			"name": tfString("payments/main"), "kind": tfString("Disk"), "path": tfString("payments-main.ec"),
+		}, false},
+		{"another kind", nil, map[string]tftypes.Value{"name": tfString("payments/main"), "kind": tfString("Database")}, false},
+		{"a rename of an existing key", &disk, map[string]tftypes.Value{"name": tfString("payments/main"), "kind": tfString("Disk")}, false},
+		{"a name not known yet", nil, map[string]tftypes.Value{"name": tfUnknownString(), "kind": tfString("Disk")}, false},
+	}
+	for _, c := range cases {
+		out := planResourceChange(t, "cicada_encryption_key", &encryptionKeyResource{}, c.prior, c.set)
+		refused := out.refused("name", "names its key file after the key") && out.refused("name", "Set `path`")
+		if refused != c.refused || !c.refused && len(out.errors()) > 0 {
+			t.Errorf("%s: errors %v, want refused = %v", c.name, out.errors(), c.refused)
+		}
+	}
+
+	// Create checks it again once the name is known: nothing is sent.
+	fake, c := newFakeCore(t, map[string]fakeHandler{})
+	planned := encryptionKeyValue("Disk")
+	planned.Name = types.StringValue("payments/main")
+	planned.Id, planned.Path = types.StringUnknown(), types.StringUnknown()
+	if _, _, diags := runCreate(t, &encryptionKeyResource{baseResource{client: c}}, planned); !errorsContain(diags, "Set `path`") {
+		t.Errorf("create: %v", diags)
+	}
+	if len(fake.paths()) > 0 {
+		t.Errorf("create sent %v", fake.paths())
+	}
+}

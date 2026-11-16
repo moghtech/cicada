@@ -139,12 +139,16 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"defines them unless " +
 					"overridden (`cicada_builtin_role`). A role's capabilities apply to the scopes of the policy, " +
 					"and an edit of the role reaches it. Not checked at plan time: Core refuses an unknown role, " +
-					"and a built-in role by its id (400).",
+					"and a built-in role by its id (400). A custom role's id in capitals is refused at plan time: " +
+					"Core reports it back in lowercase.",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
 				Default:     setdefault.StaticValue(emptyStringSet()),
-				Validators:  []validator.Set{setvalidator.ValueStringsAre(noSurroundingSpace)},
+				Validators: []validator.Set{
+					setvalidator.ValueStringsAre(noSurroundingSpace),
+					setvalidator.ValueStringsAre(roleReference{}),
+				},
 			},
 			"role_names": schema.SetAttribute{
 				MarkdownDescription: "The current names of `roles` (a built-in role's is the role itself, a custom " +

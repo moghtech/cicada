@@ -284,22 +284,22 @@ func TestProviderEncryptionKeyPlan(t *testing.T) {
 }
 
 // TestProviderUpdateBody checks what an update sends, over every kind
-// and credential source: `endpoint`, `auth_endpoint` (`Barbican` /
-// `OvhKms`), the Vault settings, `credential_id` ("" clears it) and
-// the per-resource settings (`cache_ttl_secs` for the kinds serving
-// secrets, `poll_interval_secs` for those serving filesystems) only
-// when they change; the credential source — the inline parts with
-// their `encryption_key`, the file paths, or the workload identity
+// and credential source: `name`, `endpoint`, `auth_endpoint`
+// (`Barbican` / `OvhKms`), the Vault settings, `credential_id` (""
+// clears it) and the per-resource settings (`cache_ttl_secs` for the
+// kinds serving secrets, `poll_interval_secs` for those serving
+// filesystems) only when they change; the credential source — the
+// inline parts (with their `encryption_key` only when it is not the
+// one they rest under), the file paths, or the workload identity
 // `jwt_path` with its companions — only when it changes, switches the
 // source (setting or changing a file path takes an admin), or
 // goes along with a new `endpoint` / `auth_endpoint` / `Cicada`
 // `credential_id` as the credential re-entry Core requires for it; a
 // `Git` provider dropping its credential sends `clear_credential`; a
 // dropped `jwt_path` goes as "" (Core clears it) with the credential
-// the config has instead. A rename never re-sends anything (a `Cicada`
-// provider is verified against the remote whenever the credential
-// travels), and a new bootstrap key alone sends no UpdateProvider: the
-// stored credential moves (TestProviderCredentialKeyMoves).
+// the config has instead. A rename never re-sends anything, and a new
+// bootstrap key alone sends no UpdateProvider: the stored credential
+// moves (TestProviderCredentialKeyMoves).
 func TestProviderUpdateBody(t *testing.T) {
 	str := types.StringValue
 	fake, c := newFakeCore(t, map[string]fakeHandler{
@@ -362,111 +362,113 @@ func TestProviderUpdateBody(t *testing.T) {
 	ovhAccount.CredentialId = str("client-id")
 	ovhAccountCa := ovhAccount
 	ovhAccountCa.AuthEndpoint = str("https://ca.ovh.com/auth/oauth2/token")
-	ovhParts := "certificate,certificate_key,credential,encryption_key"
+	// The inline parts, which go without the bootstrap key while it
+	// stays the one they rest under.
+	ovhParts := "certificate,certificate_key,credential"
 	cases := []updateCase[providerResourceModel]{
 		// Git.
 		{"git rename", git, renamed(git), "id,name"},
-		{"git poll interval", git, polled, "id,name,poll_interval_secs"},
-		{"git endpoint", git, repointed(git), "credential,encryption_key,endpoint,id,name"},
-		{"git endpoint and new token", git, repointed(gitProviderValue(ptr("ghp_2"), key, nil)), "credential,encryption_key,endpoint,id,name"},
-		{"git endpoint after an import", gitImported, repointed(git), "credential,encryption_key,endpoint,id,name"},
-		{"git endpoint, same file", gitFile, repointed(gitFile), "endpoint,id,name,token_path"},
-		{"git endpoint, token to file", git, repointed(gitFile), "endpoint,id,name,token_path"},
-		{"git endpoint, file to token", gitFile, repointed(git), "credential,encryption_key,endpoint,id,name"},
-		{"git endpoint, stays public", public, repointed(public), "endpoint,id,name"},
-		{"git endpoint, token dropped", git, repointed(public), "clear_credential,endpoint,id,name"},
-		{"git new token", git, gitProviderValue(ptr("ghp_2"), key, nil), "credential,encryption_key,id,name"},
+		{"git poll interval", git, polled, "id,poll_interval_secs"},
+		{"git endpoint", git, repointed(git), "credential,endpoint,id"},
+		{"git endpoint and new token", git, repointed(gitProviderValue(ptr("ghp_2"), key, nil)), "credential,endpoint,id"},
+		{"git endpoint after an import", gitImported, repointed(git), "credential,endpoint,id"},
+		{"git endpoint, same file", gitFile, repointed(gitFile), "endpoint,id,token_path"},
+		{"git endpoint, token to file", git, repointed(gitFile), "endpoint,id,token_path"},
+		{"git endpoint, file to token", gitFile, repointed(git), "credential,encryption_key,endpoint,id"},
+		{"git endpoint, stays public", public, repointed(public), "endpoint,id"},
+		{"git endpoint, token dropped", git, repointed(public), "clear_credential,endpoint,id"},
+		{"git new token", git, gitProviderValue(ptr("ghp_2"), key, nil), "credential,id"},
 		{"git token to another key", git, gitProviderValue(token, ptr("enckey_2"), nil), ""},
-		{"git new token under another key", git, gitProviderValue(ptr("ghp_2"), ptr("enckey_2"), nil), "credential,encryption_key,id,name"},
-		{"git token after an import", gitImported, git, "credential,encryption_key,id,name"},
-		{"git token to file", git, gitFile, "id,name,token_path"},
-		{"git same file", gitFile, gitFile, "id,name"},
-		{"git other file", gitFile, gitProviderValue(nil, nil, ptr("/etc/token2")), "id,name,token_path"},
-		{"git token dropped (public)", git, public, "clear_credential,id,name"},
-		{"git file dropped (public)", gitFile, public, "clear_credential,id,name"},
-		{"git imported token dropped", gitImported, public, "clear_credential,id,name"},
-		{"git stays public", public, public, "id,name"},
+		{"git new token under another key", git, gitProviderValue(ptr("ghp_2"), ptr("enckey_2"), nil), "credential,encryption_key,id"},
+		{"git token after an import", gitImported, git, "credential,id"},
+		{"git token to file", git, gitFile, "id,token_path"},
+		{"git same file", gitFile, gitFile, "id"},
+		{"git other file", gitFile, gitProviderValue(nil, nil, ptr("/etc/token2")), "id,token_path"},
+		{"git token dropped (public)", git, public, "clear_credential,id"},
+		{"git file dropped (public)", gitFile, public, "clear_credential,id"},
+		{"git imported token dropped", gitImported, public, "clear_credential,id"},
+		{"git stays public", public, public, "id"},
 		// Cicada.
 		{"cicada rename, inline", cicada, renamed(cicada), "id,name"},
-		{"cicada same file", cicadaFile, cicadaFile, "id,name"},
-		{"cicada key rotated, inline", cicada, cicadaProviderValue(keyB, secretB), "credential,credential_id,encryption_key,id,name"},
-		{"cicada key id changed, same secret", cicada, cicadaProviderValue(keyB, secretA), "credential,credential_id,encryption_key,id,name"},
-		{"cicada key id changed, same file", cicadaFile, cicadaFileValue(keyB), "credential_id,id,name,token_path"},
-		{"cicada to signing key, same file", cicadaFile, cicadaFileValue(nil), "credential_id,id,name,token_path"},
-		{"cicada to api key, same file", cicadaFileValue(nil), cicadaFile, "credential_id,id,name,token_path"},
-		{"cicada to signing key, inline", cicada, cicadaProviderValue(nil, testSigningKey), "credential,credential_id,encryption_key,id,name"},
-		{"cicada endpoint, inline", cicada, repointed(cicada), "credential,encryption_key,endpoint,id,name"},
-		{"cicada endpoint, same file", cicadaFile, repointed(cicadaFile), "endpoint,id,name,token_path"},
+		{"cicada same file", cicadaFile, cicadaFile, "id"},
+		{"cicada key rotated, inline", cicada, cicadaProviderValue(keyB, secretB), "credential,credential_id,id"},
+		{"cicada key id changed, same secret", cicada, cicadaProviderValue(keyB, secretA), "credential,credential_id,id"},
+		{"cicada key id changed, same file", cicadaFile, cicadaFileValue(keyB), "credential_id,id,token_path"},
+		{"cicada to signing key, same file", cicadaFile, cicadaFileValue(nil), "credential_id,id,token_path"},
+		{"cicada to api key, same file", cicadaFileValue(nil), cicadaFile, "credential_id,id,token_path"},
+		{"cicada to signing key, inline", cicada, cicadaProviderValue(nil, testSigningKey), "credential,credential_id,id"},
+		{"cicada endpoint, inline", cicada, repointed(cicada), "credential,endpoint,id"},
+		{"cicada endpoint, same file", cicadaFile, repointed(cicadaFile), "endpoint,id,token_path"},
 		{"cicada poll interval and cache ttl", cicada, func() providerResourceModel {
 			m := cicada
 			m.CacheTtlSecs, m.PollIntervalSecs = types.Int64Value(30), types.Int64Value(60)
 			return m
-		}(), "cache_ttl_secs,id,name,poll_interval_secs"},
+		}(), "cache_ttl_secs,id,poll_interval_secs"},
 		{"cicada identity renamed", cicadaIdentity, renamed(cicadaIdentity), "id,name"},
-		{"cicada identity, endpoint moved", cicadaIdentity, repointed(cicadaIdentity), "endpoint,id,jwt_path,name"},
-		{"cicada identity, other token file", cicadaIdentity, withIdentity(cicadaIdentity, "/run/spiffe/jwt"), "id,jwt_path,name"},
-		{"cicada api key to identity", cicada, cicadaIdentity, "credential_id,id,jwt_path,name"},
-		{"cicada signing key file to identity", cicadaFileValue(nil), cicadaIdentity, "id,jwt_path,name"},
-		{"cicada identity to signing key file", cicadaIdentity, cicadaFileValue(nil), "id,jwt_path,name,token_path"},
-		{"cicada identity to api key, inline", cicadaIdentity, cicada, "credential,credential_id,encryption_key,id,jwt_path,name"},
+		{"cicada identity, endpoint moved", cicadaIdentity, repointed(cicadaIdentity), "endpoint,id,jwt_path"},
+		{"cicada identity, other token file", cicadaIdentity, withIdentity(cicadaIdentity, "/run/spiffe/jwt"), "id,jwt_path"},
+		{"cicada api key to identity", cicada, cicadaIdentity, "credential_id,id,jwt_path"},
+		{"cicada signing key file to identity", cicadaFileValue(nil), cicadaIdentity, "id,jwt_path"},
+		{"cicada identity to signing key file", cicadaIdentity, cicadaFileValue(nil), "id,jwt_path,token_path"},
+		{"cicada identity to api key, inline", cicadaIdentity, cicada, "credential,credential_id,encryption_key,id,jwt_path"},
 		// Vault.
 		{"vault inline renamed", vault, renamed(vault), "id,name"},
 		{"vault files renamed", vaultFile, renamed(vaultFile), "id,name"},
 		{"vault approle renamed", approle, renamed(approle), "id,name"},
-		{"vault cache ttl", vault, cached, "cache_ttl_secs,id,name"},
-		{"vault endpoint moved, inline", vault, repointed(vault), "credential,encryption_key,endpoint,id,name"},
-		{"vault endpoint moved, token file", vaultFile, repointed(vaultFile), "endpoint,id,name,token_path"},
-		{"vault endpoint moved, file to inline", vaultFile, repointed(vault), "credential,encryption_key,endpoint,id,name"},
+		{"vault cache ttl", vault, cached, "cache_ttl_secs,id"},
+		{"vault endpoint moved, inline", vault, repointed(vault), "credential,endpoint,id"},
+		{"vault endpoint moved, token file", vaultFile, repointed(vaultFile), "endpoint,id,token_path"},
+		{"vault endpoint moved, file to inline", vaultFile, repointed(vault), "credential,encryption_key,endpoint,id"},
 		{"vault endpoint moved and renamed, files", vaultFile, repointed(renamed(vaultFile)), "endpoint,id,name,token_path"},
-		{"vault unchanged approle", approle, approle, "id,name"},
-		{"vault approle added", vault, approle, "credential_id,id,name"},
-		{"vault approle dropped", approle, vault, "credential_id,id,name"},
-		{"vault new credential", vault, withCredential(vault, "token-2"), "credential,encryption_key,id,name"},
+		{"vault unchanged approle", approle, approle, "id"},
+		{"vault approle added", vault, approle, "credential_id,id"},
+		{"vault approle dropped", approle, vault, "credential_id,id"},
+		{"vault new credential", vault, withCredential(vault, "token-2"), "credential,id"},
 		{"vault credential to another key", vault, withEncryptionKey(vault, "enckey_2"), ""},
-		{"vault new credential under another key", vault, withEncryptionKey(withCredential(vault, "token-2"), "enckey_2"), "credential,encryption_key,id,name"},
-		{"vault imported (credential never read back)", withCredential(vault, ""), vault, "credential,encryption_key,id,name"},
-		{"vault same token file", vaultFile, vaultFile, "id,name"},
-		{"vault other token file", vaultFile, vaultFileValue("/etc/vault-token2"), "id,name,token_path"},
-		{"vault inline to file", vault, vaultFile, "id,name,token_path"},
-		{"vault file to inline", vaultFile, vault, "credential,encryption_key,id,name"},
+		{"vault new credential under another key", vault, withEncryptionKey(withCredential(vault, "token-2"), "enckey_2"), "credential,encryption_key,id"},
+		{"vault imported (credential never read back)", withCredential(vault, ""), vault, "credential,id"},
+		{"vault same token file", vaultFile, vaultFile, "id"},
+		{"vault other token file", vaultFile, vaultFileValue("/etc/vault-token2"), "id,token_path"},
+		{"vault inline to file", vault, vaultFile, "id,token_path"},
+		{"vault file to inline", vaultFile, vault, "credential,encryption_key,id"},
 		{"vault identity renamed", vaultIdentity, renamed(vaultIdentity), "id,name"},
-		{"vault identity, endpoint moved", vaultIdentity, repointed(vaultIdentity), "endpoint,id,jwt_path,name"},
-		{"vault identity, other token file", vaultIdentity, withIdentity(vaultIdentity, "/run/spiffe/jwt"), "id,jwt_path,name"},
-		{"vault identity, role changed", vaultIdentity, vaultIdentityRole, "id,name,role"},
-		{"vault identity, auth mount set", vaultIdentity, vaultIdentityMount, "auth_mount,id,name"},
-		{"vault inline to identity", vault, vaultIdentity, "id,jwt_path,name,role"},
-		{"vault approle to identity", approle, vaultIdentity, "credential_id,id,jwt_path,name,role"},
-		{"vault file to identity", vaultFile, vaultIdentity, "id,jwt_path,name,role"},
-		{"vault identity to inline", vaultIdentity, vault, "credential,encryption_key,id,jwt_path,name,role"},
-		{"vault identity to file", vaultIdentity, vaultFile, "id,jwt_path,name,role,token_path"},
+		{"vault identity, endpoint moved", vaultIdentity, repointed(vaultIdentity), "endpoint,id,jwt_path"},
+		{"vault identity, other token file", vaultIdentity, withIdentity(vaultIdentity, "/run/spiffe/jwt"), "id,jwt_path"},
+		{"vault identity, role changed", vaultIdentity, vaultIdentityRole, "id,role"},
+		{"vault identity, auth mount set", vaultIdentity, vaultIdentityMount, "auth_mount,id"},
+		{"vault inline to identity", vault, vaultIdentity, "id,jwt_path,role"},
+		{"vault approle to identity", approle, vaultIdentity, "credential_id,id,jwt_path,role"},
+		{"vault file to identity", vaultFile, vaultIdentity, "id,jwt_path,role"},
+		{"vault identity to inline", vaultIdentity, vault, "credential,encryption_key,id,jwt_path,role"},
+		{"vault identity to file", vaultIdentity, vaultFile, "id,jwt_path,role,token_path"},
 		// Barbican.
-		{"barbican inline", barbican, barbican, "id,name"},
+		{"barbican inline", barbican, barbican, "id"},
 		{"barbican files renamed", barbicanFile, renamed(barbicanFile), "id,name"},
-		{"barbican files, endpoint moved", barbicanFile, repointed(barbicanFile), "endpoint,id,name,token_path"},
-		{"barbican files, auth endpoint moved", barbicanFile, reauth(barbicanFile), "auth_endpoint,id,name,token_path"},
-		{"barbican inline, auth endpoint moved", barbican, reauth(barbican), "auth_endpoint,credential,encryption_key,id,name"},
-		{"barbican identity", barbicanIdentity, barbicanIdentity, "id,name"},
-		{"barbican identity, auth endpoint moved", barbicanIdentity, reauth(barbicanIdentity), "auth_endpoint,id,jwt_path,name"},
-		{"barbican identity, project changed", barbicanIdentity, barbicanIdentityProject, "id,name,project_id"},
-		{"barbican identity, protocol set", barbicanIdentity, barbicanIdentityProtocol, "federation_protocol,id,name"},
-		{"barbican file to identity", barbicanFile, barbicanIdentity, "credential_id,federation_idp,id,jwt_path,name,project_id"},
-		{"barbican identity to file", barbicanIdentity, barbicanFile, "credential_id,federation_idp,id,jwt_path,name,project_id,token_path"},
+		{"barbican files, endpoint moved", barbicanFile, repointed(barbicanFile), "endpoint,id,token_path"},
+		{"barbican files, auth endpoint moved", barbicanFile, reauth(barbicanFile), "auth_endpoint,id,token_path"},
+		{"barbican inline, auth endpoint moved", barbican, reauth(barbican), "auth_endpoint,credential,id"},
+		{"barbican identity", barbicanIdentity, barbicanIdentity, "id"},
+		{"barbican identity, auth endpoint moved", barbicanIdentity, reauth(barbicanIdentity), "auth_endpoint,id,jwt_path"},
+		{"barbican identity, project changed", barbicanIdentity, barbicanIdentityProject, "id,project_id"},
+		{"barbican identity, protocol set", barbicanIdentity, barbicanIdentityProtocol, "federation_protocol,id"},
+		{"barbican file to identity", barbicanFile, barbicanIdentity, "credential_id,federation_idp,id,jwt_path,project_id"},
+		{"barbican identity to file", barbicanIdentity, barbicanFile, "credential_id,federation_idp,id,jwt_path,project_id,token_path"},
 		// OvhKms.
-		{"ovh files", ovhFiles, ovhFiles, "id,name"},
+		{"ovh files", ovhFiles, ovhFiles, "id"},
 		{"ovh inline renamed", ovhInline, renamed(ovhInline), "id,name"},
-		{"ovh inline, new certificate", ovhInline, ovhNewCertificate, ovhParts + ",id,name"},
+		{"ovh inline, new certificate", ovhInline, ovhNewCertificate, ovhParts + ",id"},
 		{"ovh inline, other bootstrap key", ovhInline, withEncryptionKey(ovhInline, "enckey_2"), ""},
-		{"ovh inline to files", ovhInline, ovhFiles, "certificate_key_path,certificate_path,id,name,token_path"},
-		{"ovh files to inline", ovhFiles, ovhToken, ovhParts + ",id,name"},
-		{"ovh certificate moved", ovhCert, ovhCertMoved, "certificate_path,id,name"},
-		{"ovh inline, endpoint moved", ovhToken, repointed(ovhToken), ovhParts + ",endpoint,id,name"},
-		{"ovh files, endpoint moved", ovhFiles, repointed(ovhFiles), "certificate_key_path,certificate_path,endpoint,id,name,token_path"},
+		{"ovh inline to files", ovhInline, ovhFiles, "certificate_key_path,certificate_path,id,token_path"},
+		{"ovh files to inline", ovhFiles, ovhToken, ovhParts + ",encryption_key,id"},
+		{"ovh certificate moved", ovhCert, ovhCertMoved, "certificate_path,id"},
+		{"ovh inline, endpoint moved", ovhToken, repointed(ovhToken), ovhParts + ",endpoint,id"},
+		{"ovh files, endpoint moved", ovhFiles, repointed(ovhFiles), "certificate_key_path,certificate_path,endpoint,id,token_path"},
 		{"ovh service account renamed", ovhAccount, renamed(ovhAccount), "id,name"},
-		{"ovh token to service account", ovhToken, ovhAccount, "credential_id,id,name"},
-		{"ovh service account to token", ovhAccount, ovhToken, "credential_id,id,name"},
-		{"ovh service account, token endpoint set", ovhAccount, ovhAccountCa, "auth_endpoint," + ovhParts + ",id,name"},
-		{"ovh service account, token endpoint dropped", ovhAccountCa, ovhAccount, "auth_endpoint," + ovhParts + ",id,name"},
-		{"ovh service account, endpoint moved", ovhAccountCa, repointed(ovhAccountCa), ovhParts + ",endpoint,id,name"},
+		{"ovh token to service account", ovhToken, ovhAccount, "credential_id,id"},
+		{"ovh service account to token", ovhAccount, ovhToken, "credential_id,id"},
+		{"ovh service account, token endpoint set", ovhAccount, ovhAccountCa, "auth_endpoint," + ovhParts + ",id"},
+		{"ovh service account, token endpoint dropped", ovhAccountCa, ovhAccount, "auth_endpoint," + ovhParts + ",id"},
+		{"ovh service account, endpoint moved", ovhAccountCa, repointed(ovhAccountCa), ovhParts + ",endpoint,id"},
 	}
 	for _, uc := range cases {
 		fake.reset()
@@ -616,10 +618,12 @@ func TestProviderUpdateClearsDroppedFields(t *testing.T) {
 			map[string]*string{"credential": nil, "certificate": nil, "encryption_key": nil},
 		},
 		{
+			// The key the credential rests under stays out: Core keeps
+			// the credential under it.
 			"inline certificate added",
 			ovhProviderValue(token, nil, nil, nil, nil),
 			ovhProviderValue(token, cert, nil, nil, nil),
-			map[string]*string{"credential": token, "certificate": cert, "encryption_key": ptr("enckey_1")},
+			map[string]*string{"credential": token, "certificate": cert, "encryption_key": nil},
 		},
 		{
 			// A new bootstrap key with a changed part sends the whole
@@ -773,16 +777,18 @@ func TestProviderUpdateResendsCredentialOnNewEndpoint(t *testing.T) {
 			map[string]*string{"token_path": cleared, "certificate_path": certPath, "certificate_key_path": nil},
 		},
 		{
+			// Without the key the credential rests under, which Core
+			// keeps it under.
 			"inline token",
 			ovhProviderValue(token, nil, nil, nil, nil),
 			moved(ovhProviderValue(token, nil, nil, nil, nil)),
-			map[string]*string{"credential": token, "certificate": cleared, "certificate_key": nil, "encryption_key": ptr("enckey_1")},
+			map[string]*string{"credential": token, "certificate": cleared, "certificate_key": nil},
 		},
 		{
 			"inline token and certificate",
 			ovhProviderValue(token, cert, nil, nil, nil),
 			moved(ovhProviderValue(token, cert, nil, nil, nil)),
-			map[string]*string{"credential": token, "certificate": cert, "certificate_key": nil, "encryption_key": ptr("enckey_1")},
+			map[string]*string{"credential": token, "certificate": cert, "certificate_key": nil},
 		},
 		{
 			// The way to repoint a file-based provider without an admin key.
@@ -835,6 +841,8 @@ func TestProviderRenameNeedsNoElevation(t *testing.T) {
 		"encryption_key", "token_path", "certificate_path", "certificate_key_path",
 		"jwt_path", "role", "federation_idp", "federation_protocol", "project_id", "namespace", "kv_mount", "auth_mount",
 	}
+	// The stored name: an update sends `name` only when it changes.
+	var storedName string
 	_, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateProvider": func(params map[string]any) (int, any) {
 			for _, field := range guarded {
@@ -843,7 +851,11 @@ func TestProviderRenameNeedsNoElevation(t *testing.T) {
 					return http.StatusForbidden, map[string]any{"error": "Permission denied: changing the endpoint, credential, credential files or Vault namespace / mounts of provider 'okms' needs 'encryption_key:custody' on every key living on it (archived ones included)"}
 				}
 			}
-			record := providerRecord("Vault", params["name"].(string), "https://vault.example.com")
+			name := storedName
+			if sent, ok := params["name"].(string); ok {
+				name = sent
+			}
+			record := providerRecord("Vault", name, "https://vault.example.com")
 			return http.StatusOK, record
 		},
 		"/write/UpdateProviderEncryptionKey": func(params map[string]any) (int, any) {
@@ -876,6 +888,7 @@ func TestProviderRenameNeedsNoElevation(t *testing.T) {
 		"git token":                 gitProviderValue(ptr("ghp_1"), ptr("enckey_1"), nil),
 		"git public":                gitProviderValue(nil, nil, nil),
 	} {
+		storedName = prior.Name.ValueString()
 		planned := prior
 		planned.Name = types.StringValue("renamed")
 		if _, diags := runUpdate(t, r, prior, planned); diags.HasError() {

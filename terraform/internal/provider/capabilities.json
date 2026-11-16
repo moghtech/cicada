@@ -273,7 +273,7 @@
     "capability": "encryption_key:update",
     "area": "encryption_key",
     "scope_kind": "encryption_key",
-    "description": "Change a key's default flag, cipher, and relative Disk path."
+    "description": "Change a key's cipher and relative Disk path. Held on every key: also move the instance's default key flag."
   },
   {
     "capability": "encryption_key:rename",
@@ -309,7 +309,7 @@
     "capability": "encryption_key:custody",
     "area": "encryption_key",
     "scope_kind": "encryption_key",
-    "description": "Take custody of the key, which covers moving it to another provider, changing the connection of the provider it lives on, changing its parts, and its kms flag."
+    "description": "Take custody of the key, which covers moving it to another provider, changing the connection of the provider it lives on, changing a split key's parts, and its kms flag."
   },
   {
     "capability": "encryption_key:wrap",

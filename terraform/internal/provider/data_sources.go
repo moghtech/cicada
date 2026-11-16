@@ -75,24 +75,25 @@ func (d *filesystemDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a filesystem by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":                  lookupString("The filesystem id (`fs_...`)."),
-			"name":                lookupString("The filesystem name."),
-			"checkpointing":       computedString("Default checkpointing mode."),
-			"interpolation":       computedString("Default interpolation mode."),
-			"encryption_key":      computedString("Default encryption key id."),
-			"unrotated_nodes":     computedInt64("The number of nodes (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
-			"capabilities":        computedStringList("The capabilities the caller holds on the filesystem (`file:write`, `checkpoint:read`, ...), in catalog order. A sourced filesystem still refuses file writes."),
-			"provider_id":         computedString("The provider (`prov_...`: a git host, or another Cicada Core) this filesystem sources its content from, or null for a hand-managed one."),
-			"repo":                computedString("The source on the provider (a git repository path, appended to its endpoint to form the clone URL, or the remote filesystem of a `Cicada` provider, by id or name), or null."),
-			"link":                computedString("The full URL of the source repository (the provider's endpoint joined with `repo`), or the remote filesystem's page on the remote Core (`Cicada`), or null for a hand-managed filesystem."),
-			"git_ref":             computedString("The branch / tag synced from (`Git` providers), or null (the remote HEAD)."),
-			"subpath":             computedString("The source subfolder — or single file — the filesystem materializes (empty: the source root)."),
-			"source_environments": computedStringList("`Cicada` sources: the remote environments the remote Core renders the files with, in order (empty: raw files, interpolated locally)."),
-			"synced_commit":       computedString("Sourced filesystems: the commit (`Git`) or remote revision (`Cicada`) the files were last synced from, or null."),
-			"last_sync":           computedString("Sourced filesystems: when the last sync attempt finished (ISO 8601), or null."),
-			"last_error":          computedString("Sourced filesystems: why the last sync failed, or null when it succeeded."),
-			"created_at":          computedString("Creation time (ISO 8601)."),
-			"updated_at":          computedString("Last update time (ISO 8601)."),
+			"id":                   lookupString("The filesystem id (`fs_...`)."),
+			"name":                 lookupString("The filesystem name."),
+			"checkpointing":        computedString("Default checkpointing mode."),
+			"interpolation":        computedString("Default interpolation mode."),
+			"encryption_key":       computedString("Default encryption key id."),
+			"unrotated_nodes":      computedInt64("The number of nodes (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
+			"checkpoint_retention": computedInt64("The number of checkpoints without a name that each file keeps, if the file and its folders have no value. Null if the files use the Cicada default."),
+			"capabilities":         computedStringList("The capabilities the caller holds on the filesystem (`file:write`, `checkpoint:read`, ...), in catalog order. A sourced filesystem still refuses file writes."),
+			"provider_id":          computedString("The provider (`prov_...`: a git host, or another Cicada Core) this filesystem sources its content from, or null for a hand-managed one."),
+			"repo":                 computedString("The source on the provider (a git repository path, appended to its endpoint to form the clone URL, or the remote filesystem of a `Cicada` provider, by id or name), or null."),
+			"link":                 computedString("The full URL of the source repository (the provider's endpoint joined with `repo`), or the remote filesystem's page on the remote Core (`Cicada`), or null for a hand-managed filesystem."),
+			"git_ref":              computedString("The branch / tag synced from (`Git` providers), or null (the remote HEAD)."),
+			"subpath":              computedString("The source subfolder — or single file — the filesystem materializes (empty: the source root)."),
+			"source_environments":  computedStringList("`Cicada` sources: the remote environments the remote Core renders the files with, in order (empty: raw files, interpolated locally)."),
+			"synced_commit":        computedString("Sourced filesystems: the commit (`Git`) or remote revision (`Cicada`) the files were last synced from, or null."),
+			"last_sync":            computedString("Sourced filesystems: when the last sync attempt finished (ISO 8601), or null."),
+			"last_error":           computedString("Sourced filesystems: why the last sync failed, or null when it succeeded."),
+			"created_at":           computedString("Creation time (ISO 8601)."),
+			"updated_at":           computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -159,8 +160,10 @@ type nodeDataSourceModel struct {
 	EncryptionKey types.String `tfsdk:"encryption_key"`
 	SyncedOid     types.String `tfsdk:"synced_oid"`
 	Inode         types.Int64  `tfsdk:"inode"`
-	CreatedAt     types.String `tfsdk:"created_at"`
-	UpdatedAt     types.String `tfsdk:"updated_at"`
+	// The node's own retention, null when it inherits one.
+	CheckpointRetention types.Int64  `tfsdk:"checkpoint_retention"`
+	CreatedAt           types.String `tfsdk:"created_at"`
+	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
 
 func (d *nodeDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -197,18 +200,19 @@ func (d *nodeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 				ElementType: types.StringType,
 				Optional:    true,
 			},
-			"parent":         computedInt64("Parent inode number."),
-			"name":           computedString("The node name."),
-			"kind":           computedString("`File` or `Folder`."),
-			"perm":           computedString("Unix permission bits in octal notation, eg. `0644`."),
-			"checkpointing":  computedString("Checkpointing mode."),
-			"interpolation":  computedString("Interpolation mode."),
-			"data":           schema.StringAttribute{MarkdownDescription: "File contents.", Computed: true, Sensitive: true},
-			"encryption_key": computedString("Encryption key id."),
-			"synced_oid":     computedString("The git blob this node's data was synced from, when the filesystem is sourced from a `Git` provider. Null on hand-managed nodes."),
-			"inode":          computedInt64("The inode number."),
-			"created_at":     computedString("Creation time (ISO 8601)."),
-			"updated_at":     computedString("Last update time (ISO 8601)."),
+			"parent":               computedInt64("Parent inode number."),
+			"name":                 computedString("The node name."),
+			"kind":                 computedString("`File` or `Folder`."),
+			"perm":                 computedString("Unix permission bits in octal notation, eg. `0644`."),
+			"checkpointing":        computedString("Checkpointing mode."),
+			"interpolation":        computedString("Interpolation mode."),
+			"data":                 schema.StringAttribute{MarkdownDescription: "File contents.", Computed: true, Sensitive: true},
+			"encryption_key":       computedString("Encryption key id."),
+			"synced_oid":           computedString("The git blob this node's data was synced from, when the filesystem is sourced from a `Git` provider. Null on hand-managed nodes."),
+			"inode":                computedInt64("The inode number."),
+			"checkpoint_retention": computedInt64("The number of checkpoints without a name that the file keeps (on a folder, the files below it that have no value). Null if the node uses the value of a folder, the filesystem or the Cicada default."),
+			"created_at":           computedString("Creation time (ISO 8601)."),
+			"updated_at":           computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -289,6 +293,7 @@ func (d *nodeDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	m.EncryptionKey = stringPtrValue(node.EncryptionKey)
 	m.SyncedOid = stringPtrValue(node.SyncedOid)
 	m.Inode = types.Int64Value(int64(node.Inode))
+	m.CheckpointRetention = types.Int64PointerValue(node.CheckpointRetention)
 	m.CreatedAt = types.StringValue(node.CreatedAt)
 	m.UpdatedAt = types.StringValue(node.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
@@ -316,12 +321,13 @@ func (d *secretDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 			"name": lookupString("The secret name. Required with `environment`."),
 			"environment": lookupString("The environment holding the secret, by id or path (`app/prod`); " +
 				"inherited secrets are not found. Required with `name`."),
-			"environment_name": computedString("The path of the secret's environment (`app/prod`)."),
-			"description":      computedString("The description."),
-			"data":             schema.StringAttribute{MarkdownDescription: "The secret value.", Computed: true, Sensitive: true},
-			"encryption_key":   computedString("Encryption key id."),
-			"created_at":       computedString("Creation time (ISO 8601)."),
-			"updated_at":       computedString("Last update time (ISO 8601)."),
+			"environment_name":     computedString("The path of the secret's environment (`app/prod`)."),
+			"description":          computedString("The description."),
+			"data":                 schema.StringAttribute{MarkdownDescription: "The secret value.", Computed: true, Sensitive: true},
+			"encryption_key":       computedString("Encryption key id."),
+			"checkpoint_retention": computedInt64("The number of checkpoints without a name that the secret keeps. Null if the secret uses the value of its environment or the Cicada default."),
+			"created_at":           computedString("Creation time (ISO 8601)."),
+			"updated_at":           computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -1289,8 +1295,10 @@ type environmentDataSourceModel struct {
 	EncryptionKey    types.String `tfsdk:"encryption_key"`
 	UnrotatedSecrets types.Int64  `tfsdk:"unrotated_secrets"`
 	Capabilities     types.List   `tfsdk:"capabilities"`
-	CreatedAt        types.String `tfsdk:"created_at"`
-	UpdatedAt        types.String `tfsdk:"updated_at"`
+	// The environment's own retention, null when it inherits one.
+	CheckpointRetention types.Int64  `tfsdk:"checkpoint_retention"`
+	CreatedAt           types.String `tfsdk:"created_at"`
+	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
 
 func (d *environmentDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -1306,16 +1314,17 @@ func (d *environmentDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"environment that holds it). `name` alone only finds a root environment (a root's path is its " +
 			"name): look nested environments up by `path`.",
 		Attributes: map[string]schema.Attribute{
-			"id":                lookupString("The environment id (`env_...`)."),
-			"path":              lookupString("The environment path: its ancestors' names and its own joined by `/`, root first (`app/prod`). A root's path is its name."),
-			"name":              lookupString("The environment's leaf name, unique among siblings. As a lookup key it only finds a root environment (a nested `prod` is `app/prod`, use `path`)."),
-			"parent":            computedString("The parent environment id (`env_...`), or null for a root."),
-			"description":       computedString("The environment description."),
-			"encryption_key":    computedString("The environment-wide encryption key id, or null."),
-			"unrotated_secrets": computedInt64("The number of secrets (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
-			"capabilities":      computedStringList("The capabilities the caller holds on the environment (`secret:read`, `secret:write`, ...), in catalog order."),
-			"created_at":        computedString("Creation time (ISO 8601)."),
-			"updated_at":        computedString("Last update time (ISO 8601)."),
+			"id":                   lookupString("The environment id (`env_...`)."),
+			"path":                 lookupString("The environment path: its ancestors' names and its own joined by `/`, root first (`app/prod`). A root's path is its name."),
+			"name":                 lookupString("The environment's leaf name, unique among siblings. As a lookup key it only finds a root environment (a nested `prod` is `app/prod`, use `path`)."),
+			"parent":               computedString("The parent environment id (`env_...`), or null for a root."),
+			"description":          computedString("The environment description."),
+			"encryption_key":       computedString("The environment-wide encryption key id, or null."),
+			"unrotated_secrets":    computedInt64("The number of secrets (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
+			"capabilities":         computedStringList("The capabilities the caller holds on the environment (`secret:read`, `secret:write`, ...), in catalog order."),
+			"checkpoint_retention": computedInt64("The number of checkpoints without a name that each secret in the environment keeps, if the secret has no value. Null if the secrets use the Cicada default."),
+			"created_at":           computedString("Creation time (ISO 8601)."),
+			"updated_at":           computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -1363,6 +1372,7 @@ func (d *environmentDataSource) Read(ctx context.Context, req datasource.ReadReq
 	m.Description = types.StringValue(env.Description)
 	m.EncryptionKey = types.StringPointerValue(env.EncryptionKey)
 	m.UnrotatedSecrets = types.Int64Value(env.UnrotatedSecrets)
+	m.CheckpointRetention = types.Int64PointerValue(env.CheckpointRetention)
 	m.Capabilities =
 		stringListValue(ctx, env.Capabilities, &res.Diagnostics)
 	m.CreatedAt = types.StringValue(env.CreatedAt)
