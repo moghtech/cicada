@@ -181,10 +181,16 @@ pub(crate) async fn with_chain<T>(
 }
 
 /// The `/read` router layer reading [HOPS_HEADER] (absent = 0) and
-/// [VIA_HEADER] (absent = none): 400 on garbage, 508 with this
-/// Core's own id among the ids (a loop) or over [MAX_HOPS], else
-/// the request runs with its chain in scope for outbound Cicada
-/// calls.
+/// [VIA_HEADER] (absent = none): 400 on garbage, 508 over
+/// [MAX_HOPS] or with this Core's own id among the ids (a loop),
+/// else the request runs with its chain in scope for outbound
+/// Cicada calls.
+///
+/// The count is checked before the ids: a request one hop past the
+/// limit carries one id more than a chain may hold (each Core
+/// appends its own, and the Vault client sends past the limit, its
+/// endpoint possibly a real Vault), and must get the typed 508, not
+/// the 400 of a malformed chain.
 pub async fn hops_layer(
   req: axum::extract::Request,
   next: axum::middleware::Next,
@@ -200,6 +206,12 @@ pub async fn hops_layer(
           .status_code(StatusCode::BAD_REQUEST)
       })?,
   };
+  if hops > MAX_HOPS {
+    return Err(
+      anyhow::Error::from(HopLimit::Exceeded)
+        .status_code(StatusCode::LOOP_DETECTED),
+    );
+  }
   let via = match req.headers().get(VIA_HEADER) {
     None => Vec::new(),
     Some(value) => value
@@ -230,12 +242,6 @@ pub async fn hops_layer(
         .status_code(StatusCode::LOOP_DETECTED),
     );
   }
-  if hops > MAX_HOPS {
-    return Err(
-      anyhow::Error::from(HopLimit::Exceeded)
-        .status_code(StatusCode::LOOP_DETECTED),
-    );
-  }
   Ok(
     HOPS
       .scope(hops, VIA.scope(Arc::new(via), next.run(req)))
@@ -261,6 +267,43 @@ pub const MAX_REMOTE_FILE_BYTES: u64 = 64 << 20;
 /// How much a rendered file may grow over its listed (template)
 /// size: secrets resolved into it.
 pub const RENDER_GROWTH_BYTES: u64 = 4 << 20;
+
+/// The bytes of content answers (a file's GetNode, its data
+/// included) Core holds in flight at once, across every sync of
+/// every Cicada provider: a fetch reserves its answer cap before
+/// the request and holds it until the answer is parsed and checked
+/// ([reserve_content]), so what a remote can make Core buffer is
+/// bounded however many files and providers sync at once (the
+/// prefetch budgets only bound what a sync keeps afterwards). The
+/// parsed copy of an answer is at most as large as the answer.
+///
+/// 256 MiB: a file listed at [MAX_REMOTE_FILE_BYTES] (or without a
+/// size) caps its answer at the JSON escaping worst case, six times
+/// its size plus 1 MiB (about 385 / 409 MiB), so it reserves all of
+/// it and fetches alone; a file of a few KiB reserves about 1 MiB,
+/// so a couple of hundred of those fetch at once before any waits.
+const CONTENT_IN_FLIGHT_BYTES: usize = 256 << 20;
+
+/// The permits of [CONTENT_IN_FLIGHT_BYTES], one per byte.
+static CONTENT_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
+  std::sync::LazyLock::new(|| {
+    tokio::sync::Semaphore::new(CONTENT_IN_FLIGHT_BYTES)
+  });
+
+/// Reserve an answer cap of `cap` bytes out of the `budget` the
+/// semaphore holds (all of it for a larger cap: that fetch runs
+/// alone), waiting while other fetches hold them.
+async fn reserve_content(
+  permits: &tokio::sync::Semaphore,
+  budget: usize,
+  cap: usize,
+) -> anyhow::Result<tokio::sync::SemaphorePermit<'_>> {
+  let weight = u32::try_from(cap.min(budget)).unwrap_or(u32::MAX);
+  permits
+    .acquire_many(weight)
+    .await
+    .context("The content fetch limit is closed")
+}
 
 /// How much of a remote error message is echoed.
 const MAX_REMOTE_MESSAGE_BYTES: usize = 1024;
@@ -981,25 +1024,32 @@ impl RemoteCicada {
         ));
       }
       // An OAuth error answer names the reason; anything else is
-      // read as the remote's message.
+      // read as the remote's message. Either is the remote's to
+      // choose (JSON strings decode `\n` into real line breaks), and
+      // is logged, backed off with and stored as a sync error:
+      // capped and control-escaped like [remote_message].
       let message =
         match read_capped(response, TOKEN_CAP, transport_error).await
         {
           Ok(bytes) => {
-            match serde_json::from_slice::<Refusal>(&bytes) {
-              Ok(refusal) if !refusal.error.is_empty() => format!(
-                "{}{}",
-                refusal.error,
-                refusal
-                  .error_description
-                  .map(|description| format!(": {description}"))
-                  .unwrap_or_default()
-              ),
-              _ => truncate(
-                String::from_utf8_lossy(&bytes).trim().to_string(),
-                MAX_REMOTE_MESSAGE_BYTES,
-              ),
-            }
+            let message =
+              match serde_json::from_slice::<Refusal>(&bytes) {
+                Ok(refusal) if !refusal.error.is_empty() => format!(
+                  "{}{}",
+                  refusal.error,
+                  refusal
+                    .error_description
+                    .map(|description| format!(": {description}"))
+                    .unwrap_or_default()
+                ),
+                _ => {
+                  String::from_utf8_lossy(&bytes).trim().to_string()
+                }
+              };
+            crate::clients::escape_control(truncate(
+              message,
+              MAX_REMOTE_MESSAGE_BYTES,
+            ))
           }
           Err(e) => format!("{e:#}"),
         };
@@ -1206,10 +1256,11 @@ impl RemoteCicada {
       && let Ok(user) = serde_json::from_slice::<RemoteUser>(&bytes)
       && user.admin
     {
+      // Debug-quoted and capped: the name is the remote's to choose.
       warn!(
-        "Remote Cicada user '{}' is an admin: a provider's remote \
+        "Remote Cicada user {:?} is an admin: a provider's remote \
         user needs only read grants on what it sources",
-        user.username
+        truncate(user.username, MAX_REMOTE_MESSAGE_BYTES)
       );
     }
     Ok(())
@@ -1493,7 +1544,12 @@ impl RemoteCicada {
   /// by the remote against the environments. The entity is
   /// validated: an archived node, one on another filesystem or not
   /// a file is gone (the next walk sees it); encrypted data the
-  /// remote could not decrypt is an error, never an empty file.
+  /// remote could not decrypt is an error, never an empty file; and
+  /// content past the listed size (plus [RENDER_GROWTH_BYTES] when
+  /// rendered; [MAX_REMOTE_FILE_BYTES] stands in for a size the
+  /// listing left out) is refused, so the JSON escaping allowance
+  /// of the answer cap never lets a remote store more than it
+  /// listed. The answer is fetched under [CONTENT_IN_FLIGHT_BYTES].
   pub async fn node_contents(
     &self,
     id: &str,
@@ -1515,9 +1571,19 @@ impl RemoteCicada {
     } else {
       0
     };
-    let cap = listed_size
-      .map(|size| (size + growth).saturating_mul(6) + (1 << 20))
-      .unwrap_or((MAX_REMOTE_FILE_BYTES + growth) * 6 + (1 << 20));
+    // The content the file may hold, and its answer's cap: JSON
+    // escapes a byte into six at worst.
+    let allowed = listed_size
+      .unwrap_or(MAX_REMOTE_FILE_BYTES)
+      .saturating_add(growth);
+    let cap = usize::try_from(
+      allowed.saturating_mul(6).saturating_add(1 << 20),
+    )
+    .unwrap_or(usize::MAX);
+    // Held until the answer is parsed and checked.
+    let _reserved =
+      reserve_content(&CONTENT_PERMITS, CONTENT_IN_FLIGHT_BYTES, cap)
+        .await?;
     let entity: Entity = self
       .read(
         &GetNode {
@@ -1527,7 +1593,7 @@ impl RemoteCicada {
             .map(<[String]>::to_vec)
             .unwrap_or_default(),
         },
-        usize::try_from(cap).unwrap_or(usize::MAX),
+        cap,
         CONTENT_TIMEOUT,
       )
       .await?;
@@ -1536,28 +1602,43 @@ impl RemoteCicada {
       data,
       encryption_key,
     } = entity;
+    // The name as the answer gives it, the remote's to choose (the
+    // walk validated the listed one): debug-quoted and capped.
+    let name =
+      || truncate(node.name.clone(), MAX_REMOTE_MESSAGE_BYTES);
     if node.id != id
       || node.archived.is_some()
       || node.filesystem != filesystem
       || node.kind != "File"
     {
       return Err(anyhow!(
-        "Remote file '{}' changed while syncing (archived, moved or \
+        "Remote file {:?} changed while syncing (archived, moved or \
         replaced); the next sync picks it up",
-        node.name
+        name()
       ));
     }
     let data = match (data, encryption_key) {
       (Some(data), _) => Zeroizing::new(data),
       (None, Some(_)) => {
         return Err(anyhow!(
-          "The remote Cicada Core could not decrypt '{}' (its \
+          "The remote Cicada Core could not decrypt {:?} (its \
           encryption key is not initialized)",
-          node.name
+          name()
         ));
       }
       (None, None) => Zeroizing::new(String::new()),
     };
+    if data.len() as u64 > allowed {
+      return Err(anyhow!(
+        "The remote Cicada Core answered {} bytes of content for a \
+        file listed at {} (at most {allowed} accepted); the next sync \
+        picks up a file that changed meanwhile",
+        data.len(),
+        listed_size.map_or(String::from("no size"), |size| format!(
+          "{size} bytes"
+        )),
+      ));
+    }
     Ok(RemoteContents { node, data })
   }
 }

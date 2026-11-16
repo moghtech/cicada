@@ -76,6 +76,52 @@ impl std::fmt::Display for GitRef {
 /// nodes (matches the byte-write path's file size limit).
 const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The largest commit (or annotated tag) object the sync inflates.
+/// A commit holds its tree id, parents, signature and message: a
+/// few KiB, rarely tens. zlib compresses one byte repeated about
+/// 1000:1, so a pack far within [MAX_FETCH_BYTES] can carry a
+/// commit of gigabytes, which anyone pushing to the synced branch
+/// can make: its size is read from the object header first, and
+/// one past this fails the sync before it is inflated.
+const MAX_COMMIT_BYTES: u64 = 1 << 20;
+
+/// The largest tree object the walk inflates, checked like
+/// [MAX_COMMIT_BYTES]. An entry is its mode, its name and an object
+/// id, so a tree of [MAX_WALK_NODES] entries named up to the node
+/// name limit (255 bytes) takes about 30 MB: every tree the walk
+/// could take whole fits.
+const MAX_TREE_BYTES: u64 = 32 << 20;
+
+/// The largest single allocation gix makes for object data of the
+/// cache (`gitoxide.objects.allocLimit`): every object lookup, and
+/// the fetch's pack indexing, which inflates each object received
+/// to hash it (gix-pack 0.77 `cache/delta/traverse/resolve.rs`
+/// checks the declared size of each base and delta result against
+/// it, `index/write/mod.rs` hands it over, gix 0.90
+/// `remote/connection/fetch/receive_pack.rs` sets it from the
+/// repository's config). Without it a crafted object of gigabytes
+/// is inflated by the fetch itself. A blob up to [MAX_BLOB_BYTES]
+/// fits, with room to spare; a larger object fails the fetch
+/// instead of being skipped once read.
+const ALLOC_LIMIT: u64 = MAX_BLOB_BYTES + (16 << 20);
+
+/// What the sync inflates at most: [ALLOC_LIMIT],
+/// [MAX_COMMIT_BYTES], [MAX_TREE_BYTES] (lowered by the tests).
+#[derive(Clone, Copy)]
+struct ObjectLimits {
+  alloc: u64,
+  commit: u64,
+  tree: u64,
+}
+
+impl ObjectLimits {
+  const DEFAULT: ObjectLimits = ObjectLimits {
+    alloc: ALLOC_LIMIT,
+    commit: MAX_COMMIT_BYTES,
+    tree: MAX_TREE_BYTES,
+  };
+}
+
 /// Hard ceiling on one network operation. A remote that stalls
 /// mid-transfer would otherwise block its provider's sync lock
 /// (and the poll loop awaiting it) forever: on expiry the fetch's
@@ -101,8 +147,9 @@ const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The most a fetch may receive: the pack the remote sends for the
 /// refs' commits (depth 1, so every blob of their trees), whatever
-/// the blob size limit later skips ([MAX_BLOB_BYTES] applies only
-/// when a blob is read back). Past it the transfer is stopped and
+/// the blob size limit later skips ([MAX_BLOB_BYTES] applies when a
+/// blob is read back; the fetch itself refuses an object past
+/// [ALLOC_LIMIT] once inflated). Past it the transfer is stopped and
 /// the fetch fails before the pack lands in the cache, which may
 /// live on a tmpfs: a ref holding multi-GB blobs would otherwise be
 /// downloaded into it on every change.
@@ -130,6 +177,7 @@ pub struct Git {
   max_packs: usize,
   /// See [MAX_FETCH_BYTES] (lowered by the tests).
   max_fetch_bytes: u64,
+  limits: ObjectLimits,
 }
 
 impl Git {
@@ -144,7 +192,15 @@ impl Git {
       cache_dir,
       max_packs: MAX_CACHE_PACKS,
       max_fetch_bytes: MAX_FETCH_BYTES,
+      limits: ObjectLimits::DEFAULT,
     }
+  }
+
+  /// [Git::new] with other object limits than [ObjectLimits::DEFAULT].
+  #[cfg(test)]
+  fn with_limits(mut self, limits: ObjectLimits) -> Git {
+    self.limits = limits;
+    self
   }
 
   /// [Git::new] with another pack limit than [MAX_CACHE_PACKS].
@@ -170,8 +226,10 @@ impl Git {
     let endpoint = self.endpoint.clone();
     let token = self.token.clone();
     let cache_dir = self.cache_dir.clone();
+    let alloc = self.limits.alloc;
     let task = tokio::task::spawn_blocking(move || {
-      ls_remote_blocking(&endpoint, token, &cache_dir)
+      let repo = open_cache(&cache_dir, alloc)?;
+      ls_remote_blocking(&repo, &endpoint, token)
     });
     match tokio::time::timeout(LS_REMOTE_TIMEOUT, task).await {
       Ok(joined) => joined.context("Git ls-remote task panicked")?,
@@ -203,6 +261,7 @@ impl Git {
     let token = self.token.clone();
     let cache_dir = self.cache_dir.clone();
     let max_packs = self.max_packs;
+    let alloc = self.limits.alloc;
     let interrupt = Arc::new(AtomicBool::new(false));
     let budget = FetchBudget::new(self.max_fetch_bytes, &interrupt);
     let flag = interrupt.clone();
@@ -222,7 +281,7 @@ impl Git {
         })?;
       }
       fetch_blocking(
-        &endpoint, token, &cache_dir, refs, &flag, budget,
+        &endpoint, token, &cache_dir, alloc, refs, &flag, budget,
       )
     });
     match tokio::time::timeout(FETCH_TIMEOUT, task).await {
@@ -253,8 +312,9 @@ impl Git {
     valid_name: fn(&str) -> bool,
   ) -> mogh_error::anyhow::Result<Vec<GitFile>> {
     let cache_dir = self.cache_dir.clone();
+    let limits = self.limits;
     tokio::task::spawn_blocking(move || {
-      tree_blocking(&cache_dir, &commit, &subpath, valid_name)
+      tree_blocking(&cache_dir, limits, &commit, &subpath, valid_name)
     })
     .await
     .context("Git tree task panicked")?
@@ -268,8 +328,9 @@ impl Git {
     oid: String,
   ) -> mogh_error::anyhow::Result<Option<String>> {
     let cache_dir = self.cache_dir.clone();
+    let alloc = self.limits.alloc;
     tokio::task::spawn_blocking(move || {
-      blob_blocking(&cache_dir, &oid)
+      blob_blocking(&cache_dir, alloc, &oid)
     })
     .await
     .context("Git blob task panicked")?
@@ -290,6 +351,11 @@ impl Git {
 /// http transport's are), its alternate Display already holds its
 /// whole cause chain, which gix then walks again. A segment whose
 /// text the segments after it already spell out is dropped.
+///
+/// Control characters are escaped: a server's `ERR` packet line is
+/// rendered as the server sent it, and the text reaches the logs
+/// and the sources' `last_error` (a raw line break would forge log
+/// lines).
 fn gix_error(
   error: impl Into<gix::Error>,
 ) -> mogh_error::anyhow::Error {
@@ -307,7 +373,9 @@ fn gix_error(
     })
     .map(|(_, segment)| segment.as_str())
     .collect::<Vec<_>>();
-  mogh_error::anyhow::Error::msg(segments.join(": "))
+  mogh_error::anyhow::Error::msg(super::escape_control(
+    segments.join(": "),
+  ))
 }
 
 /// `.context(..)` for gix results: gix errors (`gix::Exn`) are
@@ -346,13 +414,21 @@ pub(crate) fn pack_count(cache_dir: &Path) -> usize {
 
 /// Open the bare cache repository, initializing it on first use.
 /// Opened isolated: the Core host's git configuration must not
-/// influence syncs.
+/// influence syncs. Every allocation for object data is limited to
+/// `alloc_limit` bytes ([ALLOC_LIMIT]): the cache belongs to Core,
+/// so gix trusts it fully and would apply no limit of its own.
 fn open_cache(
   cache_dir: &Path,
+  alloc_limit: u64,
 ) -> mogh_error::anyhow::Result<gix::Repository> {
   let open = |dir: &Path| {
-    gix::open_opts(dir, gix::open::Options::isolated())
-      .gix_context("Failed to open the repository cache")
+    gix::open_opts(
+      dir,
+      gix::open::Options::isolated().config_overrides([format!(
+        "gitoxide.objects.allocLimit={alloc_limit}"
+      )]),
+    )
+    .gix_context("Failed to open the repository cache")
   };
   if cache_dir.join("HEAD").exists() {
     return open(cache_dir);
@@ -415,11 +491,10 @@ fn origin(
 }
 
 fn ls_remote_blocking(
+  repo: &gix::Repository,
   endpoint: &str,
   token: Option<SecretString>,
-  cache_dir: &Path,
 ) -> mogh_error::anyhow::Result<Vec<(String, String)>> {
-  let repo = open_cache(cache_dir)?;
   let remote = repo
     .remote_at(endpoint)
     .gix_context("Invalid git endpoint URL")?;
@@ -459,17 +534,18 @@ fn fetch_blocking(
   endpoint: &str,
   token: Option<SecretString>,
   cache_dir: &Path,
+  alloc_limit: u64,
   refs: Vec<GitRef>,
   interrupt: &AtomicBool,
   budget: FetchBudget,
 ) -> mogh_error::anyhow::Result<HashMap<GitRef, String>> {
-  let repo = open_cache(cache_dir)?;
+  let repo = open_cache(cache_dir, alloc_limit)?;
   // Filter the requested refs against the remote's advertisement
   // first: gix rejects a fetch in which no refspec matches, and a
   // ref deleted upstream must fail only the sources that use it —
   // absent from the result, never an error for the whole fetch.
   let advertised: std::collections::HashSet<String> =
-    ls_remote_blocking(endpoint, token.clone(), cache_dir)?
+    ls_remote_blocking(&repo, endpoint, token.clone())?
       .into_iter()
       .map(|(name, _)| name)
       .collect();
@@ -519,17 +595,31 @@ fn fetch_blocking(
       1.try_into().expect("nonzero"),
     ))
     .receive(budget.clone(), interrupt)
-    .map_err(|e| match budget.exceeded() {
-      // Stopped by the budget, not failed: say so, rather than the
-      // interruption's error.
-      true => anyhow!(
-        "The fetch was stopped after {} bytes: the files at the \
-        synced ref are too large to sync (the repository's tree is \
-        fetched whole, whatever the subpath). Remove the large \
-        files from the ref, or sync from a repository without them",
-        budget.state.limit
-      ),
-      false => gix_error(e),
+    .map_err(|e| {
+      if budget.exceeded() {
+        // Stopped by the budget, not failed: say so, rather than
+        // the interruption's error.
+        return anyhow!(
+          "The fetch was stopped after {} bytes: the files at the \
+          synced ref are too large to sync (the repository's tree is \
+          fetched whole, whatever the subpath). Remove the large \
+          files from the ref, or sync from a repository without them",
+          budget.state.limit
+        );
+      }
+      let error = gix_error(e);
+      // gix-pack refusing an allocation past the limit ("Entry too
+      // large to fit in memory"): an object it would have inflated
+      // to index the pack.
+      if error.to_string().contains("too large to fit in memory") {
+        return anyhow!(
+          "The fetch was stopped: an object at the synced ref is \
+          larger than {alloc_limit} bytes once inflated (a file over \
+          the size limit, or a crafted commit or tree), and is not \
+          read. Remove it from the ref, or sync from a ref without it"
+        );
+      }
+      error
     })
     .context("Failed to fetch from the git remote")?;
 
@@ -696,39 +786,118 @@ impl gix::progress::NestedProgress for FetchBudget {
   }
 }
 
+/// The object, inflated only once its header says it takes at most
+/// `max` bytes (see [MAX_COMMIT_BYTES]). `what` names it in the
+/// refusal, `missing` is the context of a failed lookup.
+fn find_bounded<'repo>(
+  repo: &'repo gix::Repository,
+  id: gix::ObjectId,
+  max: u64,
+  what: &str,
+  missing: &'static str,
+) -> mogh_error::anyhow::Result<gix::Object<'repo>> {
+  let size = repo.find_header(id).gix_context(missing)?.size();
+  if size > max {
+    return Err(anyhow!(
+      "The git {what} {id} takes {size} bytes, more than the {max} a \
+      sync reads"
+    ));
+  }
+  repo.find_object(id).gix_context(missing)
+}
+
+/// [find_bounded] for a tree.
+fn find_tree<'repo>(
+  repo: &'repo gix::Repository,
+  id: gix::ObjectId,
+  max: u64,
+  missing: &'static str,
+) -> mogh_error::anyhow::Result<gix::Tree<'repo>> {
+  find_bounded(repo, id, max, "tree", missing)?
+    .try_into_tree()
+    .map_err(|_| anyhow!("Tree entry is not a tree"))
+}
+
+/// The most annotated tags followed from a synced id to its commit
+/// (the ids are peeled already: a tag object is the exception).
+const MAX_TAG_PEELS: usize = 8;
+
 fn tree_blocking(
   cache_dir: &Path,
+  limits: ObjectLimits,
   commit: &str,
   subpath: &str,
   valid_name: fn(&str) -> bool,
 ) -> mogh_error::anyhow::Result<Vec<GitFile>> {
-  let repo = open_cache(cache_dir)?;
+  const MISSING: &str =
+    "Synced commit missing from the repository cache";
+  let repo = open_cache(cache_dir, limits.alloc)?;
   let id = gix::ObjectId::from_hex(commit.as_bytes())
     .gix_context("Invalid commit id")?;
-  let commit = repo
-    .find_object(id)
-    .gix_context("Synced commit missing from the repository cache")?
-    .peel_to_kind(gix::object::Kind::Commit)
-    .gix_context("Synced ref does not point at a commit")?
-    .into_commit();
-  let mut tree = commit
-    .tree()
-    .gix_context("Failed to read the commit tree")?;
+  let mut object =
+    find_bounded(&repo, id, limits.commit, "commit", MISSING)?;
+  for _ in 0..MAX_TAG_PEELS {
+    if object.kind != gix::object::Kind::Tag {
+      break;
+    }
+    let target = object
+      .into_tag()
+      .target_id()
+      .gix_context("Failed to read the synced tag")?
+      .detach();
+    object =
+      find_bounded(&repo, target, limits.commit, "commit", MISSING)?;
+  }
+  if object.kind != gix::object::Kind::Commit {
+    return Err(anyhow!("Synced ref does not point at a commit"));
+  }
+  let tree_id = object
+    .into_commit()
+    .tree_id()
+    .gix_context("Failed to read the commit tree")?
+    .detach();
+  let mut tree = find_tree(
+    &repo,
+    tree_id,
+    limits.tree,
+    "Failed to read the commit tree",
+  )?;
   let subpath = subpath.trim_matches('/');
   if !subpath.is_empty() {
-    let entry = tree
-      .peel_to_entry_by_path(subpath)
-      .gix_context("Failed to look up the subpath")?
-      .with_context(|| {
-        format!("The repository has no '{subpath}' at the synced ref")
-      })?;
+    // Looked up one folder at a time, each tree read bounded.
+    let components = subpath
+      .split('/')
+      .filter(|component| !component.is_empty() && *component != ".")
+      .collect::<Vec<_>>();
+    let missing = || {
+      anyhow!("The repository has no '{subpath}' at the synced ref")
+    };
+    let (last, folders) =
+      components.split_last().ok_or_else(missing)?;
+    for folder in folders {
+      let id = match tree.find_entry(*folder) {
+        Some(entry) if entry.mode().is_tree() => {
+          entry.oid().to_owned()
+        }
+        _ => return Err(missing()),
+      };
+      tree = find_tree(
+        &repo,
+        id,
+        limits.tree,
+        "Failed to look up the subpath",
+      )?;
+    }
+    let (mode, oid) = tree
+      .find_entry(*last)
+      .map(|entry| (entry.mode(), entry.oid().to_owned()))
+      .ok_or_else(missing)?;
     use gix::object::tree::EntryKind;
-    match entry.mode().kind() {
+    match mode.kind() {
       // A subpath naming a single file materializes just that
       // file, as the only file at the filesystem root.
       EntryKind::Blob | EntryKind::BlobExecutable => {
-        let name =
-          subpath.rsplit('/').next().unwrap_or(subpath).to_string();
+        let name = last.to_string();
         if !valid_name(&name) {
           return Err(anyhow!(
             "The subpath's file name {name:?} is not a valid node \
@@ -737,9 +906,9 @@ fn tree_blocking(
         }
         return Ok(vec![GitFile {
           path: name,
-          oid: entry.oid().to_string(),
+          oid: oid.to_string(),
           executable: matches!(
-            entry.mode().kind(),
+            mode.kind(),
             EntryKind::BlobExecutable
           ),
         }]);
@@ -755,17 +924,16 @@ fn tree_blocking(
         ));
       }
       EntryKind::Tree => {
-        tree = entry
-          .object()
-          .gix_context("Failed to read the subpath object")?
-          .try_into_tree()
-          .map_err(|_| {
-            anyhow!("The subpath '{subpath}' is not a folder")
-          })?;
+        tree = find_tree(
+          &repo,
+          oid,
+          limits.tree,
+          "Failed to read the subpath object",
+        )?;
       }
     }
   }
-  walk_tree(&repo, tree.id, valid_name)
+  walk_tree(&repo, tree.id, limits.tree, valid_name)
 }
 
 /// The files of the tree, walked iteratively (an explicit stack, not
@@ -776,6 +944,7 @@ fn tree_blocking(
 fn walk_tree(
   repo: &gix::Repository,
   root: gix::ObjectId,
+  max_tree_bytes: u64,
   valid_name: fn(&str) -> bool,
 ) -> mogh_error::anyhow::Result<Vec<GitFile>> {
   use gix::object::tree::EntryKind;
@@ -784,11 +953,14 @@ fn walk_tree(
   let mut path_bytes = 0usize;
   let mut trees = vec![(root, String::new(), 0usize)];
   while let Some((id, prefix, depth)) = trees.pop() {
-    let tree = repo
-      .find_object(id)
-      .gix_context("Failed to read a subtree")?
-      .try_into_tree()
-      .map_err(|_| anyhow!("Tree entry is not a tree"))?;
+    // Bounded before it is inflated: the entry bounds below count
+    // only once the whole tree object is in memory.
+    let tree = find_tree(
+      repo,
+      id,
+      max_tree_bytes,
+      "Failed to read a subtree",
+    )?;
     for entry in tree.iter() {
       let entry = entry.gix_context("Failed to read a tree entry")?;
       walked += 1;
@@ -858,9 +1030,10 @@ fn walk_tree(
 
 fn blob_blocking(
   cache_dir: &Path,
+  alloc_limit: u64,
   oid: &str,
 ) -> mogh_error::anyhow::Result<Option<String>> {
-  let repo = open_cache(cache_dir)?;
+  let repo = open_cache(cache_dir, alloc_limit)?;
   let id = gix::ObjectId::from_hex(oid.as_bytes())
     .gix_context("Invalid blob id")?;
   // Size from the object header, so an oversized blob is skipped
@@ -1228,11 +1401,14 @@ mod tests {
   }
 
   /// A repository (under a fresh temp dir named after `test`) whose
-  /// HEAD commit holds the tree `build` makes with `git mktree`,
-  /// fetched into a cache: the git client and that commit. None
-  /// (the test skips) without the `git` CLI.
-  async fn crafted_repo(
+  /// HEAD commit, with `message`, holds the tree `build` makes with
+  /// `git mktree`: the git client of a cache for it (with `limits`),
+  /// that commit and the temp dir. None (the test skips) without the
+  /// `git` CLI.
+  fn crafted_commit(
     test: &str,
+    message: &str,
+    limits: ObjectLimits,
     build: impl FnOnce(&dyn Fn(&str) -> String, &str) -> String,
   ) -> Option<(Git, String, PathBuf)> {
     if !std::process::Command::new("git")
@@ -1257,15 +1433,124 @@ mod tests {
     let tree = build(&mktree, &blob);
     let commit = git_with_input(
       &work,
-      &["commit-tree", &tree, "-m", "crafted"],
-      "",
+      &["commit-tree", &tree, "-F", "-"],
+      message,
     );
     sh(&work, &["git", "update-ref", "refs/heads/main", &commit]);
     let git =
-      Git::new(work.to_str().unwrap(), None, base.join("cache"));
+      Git::new(work.to_str().unwrap(), None, base.join("cache"))
+        .with_limits(limits);
+    Some((git, commit, base))
+  }
+
+  /// [crafted_commit] with the default limits, fetched into its
+  /// cache.
+  async fn crafted_repo(
+    test: &str,
+    build: impl FnOnce(&dyn Fn(&str) -> String, &str) -> String,
+  ) -> Option<(Git, String, PathBuf)> {
+    let (git, commit, base) =
+      crafted_commit(test, "crafted", ObjectLimits::DEFAULT, build)?;
     let resolved = git.fetch(vec![GitRef::Head]).await.unwrap();
     assert_eq!(resolved[&GitRef::Head], commit);
     Some((git, commit, base))
+  }
+
+  /// A commit whose message alone is past [MAX_COMMIT_BYTES] (one
+  /// byte repeated: a few KiB in the pack) is refused by its
+  /// header, never inflated; and the fetch itself, which inflates
+  /// every object it receives to index it, refuses an object past
+  /// the allocation limit instead of inflating it.
+  #[tokio::test]
+  async fn oversize_commits_are_refused_uninflated() {
+    let message = "x".repeat(2 << 20);
+    let build = |mktree: &dyn Fn(&str) -> String, blob: &str| {
+      mktree(&entries(&[("100644", blob, "a.txt")]))
+    };
+    let Some((git, commit, base)) = crafted_commit(
+      "bigcommit",
+      &message,
+      ObjectLimits::DEFAULT,
+      build,
+    ) else {
+      return;
+    };
+    git.fetch(vec![GitRef::Head]).await.unwrap();
+    let error = format!(
+      "{:#}",
+      git
+        .tree(commit, String::new(), valid_node_name)
+        .await
+        .unwrap_err()
+    );
+    assert!(error.contains("git commit"), "{error}");
+    assert!(error.contains("more than the 1048576"), "{error}");
+    let _ = std::fs::remove_dir_all(&base);
+
+    let Some((git, _, base)) = crafted_commit(
+      "bigcommit-alloc",
+      &message,
+      ObjectLimits {
+        alloc: 1 << 20,
+        ..ObjectLimits::DEFAULT
+      },
+      build,
+    ) else {
+      return;
+    };
+    let error = format!(
+      "{:#}",
+      git.fetch(vec![GitRef::Head]).await.unwrap_err()
+    );
+    assert!(error.contains("larger than 1048576 bytes"), "{error}");
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// A tree past the tree bound is refused by its header before it
+  /// is inflated, at the root, on the way to a subpath and in the
+  /// walk.
+  #[tokio::test]
+  async fn oversize_trees_are_refused_uninflated() {
+    let limits = ObjectLimits {
+      tree: 1024,
+      ..ObjectLimits::DEFAULT
+    };
+    let Some((git, commit, base)) =
+      crafted_commit("bigtree", "crafted", limits, |mktree, blob| {
+        let names =
+          (0..100).map(|i| format!("file-{i}")).collect::<Vec<_>>();
+        let big = mktree(&entries(
+          &names
+            .iter()
+            .map(|name| ("100644", blob, name.as_str()))
+            .collect::<Vec<_>>(),
+        ));
+        let small = mktree(&entries(&[("100644", blob, "a.txt")]));
+        mktree(&entries(&[
+          ("040000", &big, "big"),
+          ("040000", &small, "small"),
+        ]))
+      })
+    else {
+      return;
+    };
+    git.fetch(vec![GitRef::Head]).await.unwrap();
+    for subpath in ["", "big", "big/file-1"] {
+      let error = format!(
+        "{:#}",
+        git
+          .tree(commit.clone(), subpath.to_string(), valid_node_name)
+          .await
+          .unwrap_err()
+      );
+      assert!(error.contains("git tree"), "{subpath}: {error}");
+    }
+    let files = git
+      .tree(commit, String::from("small"), valid_node_name)
+      .await
+      .unwrap();
+    assert_eq!(files.len(), 1);
+    let _ = std::fs::remove_dir_all(&base);
   }
 
   /// `git mktree -z` input: NUL-terminated `mode type oid\tname`
@@ -1471,6 +1756,51 @@ mod tests {
       assert!(!text.contains(", at "), "{text}");
       assert!(!text.contains(".rs:"), "{text}");
     }
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// A server's `ERR` packet line is rendered as the server sent
+  /// it: its control characters are escaped, so a line break in it
+  /// never forges a log line or a line of `last_error`.
+  #[tokio::test]
+  async fn git_server_errors_are_control_escaped() {
+    fn pkt_line(payload: &str) -> String {
+      format!("{:04x}{payload}", payload.len() + 4)
+    }
+    let body = format!(
+      "{}0000{}",
+      pkt_line("# service=git-upload-pack\n"),
+      pkt_line(
+        "ERR repo gone\n2026-11-13T18:00:00Z  INFO ccore: forged"
+      )
+    );
+    let app = axum::Router::new().fallback(move || {
+      let body = body.clone();
+      async move {
+        (
+          [(
+            "content-type",
+            "application/x-git-upload-pack-advertisement",
+          )],
+          body,
+        )
+      }
+    });
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+      axum::serve(listener, app).await.unwrap();
+    });
+    let base = std::env::temp_dir()
+      .join(format!("cicada-git-err-line-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let git =
+      Git::new(&format!("http://{addr}/x.git"), None, base.join("c"));
+    let error = format!("{:#}", git.ls_remote().await.unwrap_err());
+    assert!(error.contains("repo gone"), "{error}");
+    assert!(error.contains("\\n2026-11-13"), "{error}");
+    assert!(!error.contains('\n'), "{error}");
     let _ = std::fs::remove_dir_all(&base);
   }
 }

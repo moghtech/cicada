@@ -8,86 +8,24 @@
 //! older names still read (with a warning when the current name is
 //! set too), and errors naming the variable, never its value.
 
-use std::{ffi::OsString, path::PathBuf};
-
 use cicada_client::entities::config::core::CoreConfig;
-use mogh_config::{ConfigLoader, EnvSource};
-use serde::Deserialize;
+use mogh_config::{EnvSource, LoaderEnv};
 
 /// The settings of the config loading itself, read from the
-/// environment before the config files (they say which files).
-#[derive(Debug, Deserialize)]
-pub(super) struct LoaderEnv {
-  /// `CICADA_CONFIG_PATHS` (or `CICADA_CONFIG_PATH`): the config
-  /// files or folders, merged in order (later ones override earlier
-  /// ones). A `cicada://` path loads from another Cicada (never in
-  /// the health probe, see [super::probe_config]). Default:
-  /// `/config`, which in the image holds the bundled default config
-  /// (`/config/.default.config.toml`). Set blank, no config file is
-  /// loaded: the defaults, with the environment.
-  #[serde(default = "default_config_paths")]
-  pub config_paths: Vec<PathBuf>,
-  /// `CICADA_CONFIG_KEYWORDS` (or `CICADA_CONFIG_KEYWORD`): the
-  /// files of the config folders which load, those whose name
-  /// matches one of these wildcard patterns. Default: `*config.*`.
-  #[serde(default = "default_config_keywords")]
-  pub config_keywords: Vec<String>,
-  /// `CICADA_MERGE_NESTED_CONFIG`: merge nested config objects across
-  /// the config files. Default: `true`.
-  #[serde(default = "default_true")]
-  pub merge_nested_config: bool,
-  /// `CICADA_EXTEND_CONFIG_ARRAYS`: extend config arrays across the
-  /// config files. Default: `true`.
-  #[serde(default = "default_true")]
-  pub extend_config_arrays: bool,
-  /// `CICADA_CONFIG_DEBUG`: print which files and variables the
-  /// config is loaded from (the variables by name only).
-  #[serde(default)]
-  pub config_debug: bool,
-}
-
-fn default_config_paths() -> Vec<PathBuf> {
-  vec![PathBuf::from("/config")]
-}
-
-fn default_config_keywords() -> Vec<String> {
-  vec![String::from("*config.*")]
-}
-
-fn default_true() -> bool {
-  true
-}
-
-/// The variables of [LoaderEnv].
-pub(super) fn loader_env_source() -> EnvSource {
-  EnvSource::new("CICADA_")
-    .fields([
-      "config_paths",
-      "config_keywords",
-      "merge_nested_config",
-      "extend_config_arrays",
-      "config_debug",
-    ])
-    .alias("CICADA_CONFIG_PATH", "CICADA_CONFIG_PATHS")
-    .alias("CICADA_CONFIG_KEYWORD", "CICADA_CONFIG_KEYWORDS")
-    // Blank loads no config file, as it always did, rather than the
-    // default `/config`.
-    .allow_empty(["CICADA_CONFIG_PATHS"])
-}
-
-/// [LoaderEnv] from the environment `vars`.
-pub(super) fn loader_env(
-  vars: &[(OsString, OsString)],
-) -> mogh_config::Result<LoaderEnv> {
-  ConfigLoader {
-    paths: &[],
-    match_wildcards: &[],
-    include_file_name: "",
-    merge_nested: true,
-    extend_array: false,
-    debug_print: false,
-  }
-  .load_with_env(&loader_env_source().with_vars(vars.to_vec()))
+/// environment before the config files (they say which files):
+/// mogh_config's table of them under `CICADA_`
+/// (`CICADA_CONFIG_PATHS` / `_PATH`, `CICADA_CONFIG_KEYWORDS` /
+/// `_KEYWORD`, `CICADA_MERGE_NESTED_CONFIG`,
+/// `CICADA_EXTEND_CONFIG_ARRAYS`, `CICADA_CONFIG_DEBUG`). The config
+/// paths default to `/config`, which in the image holds the bundled
+/// default config (`/config/.default.config.toml`); set blank, no
+/// config file is loaded (the defaults, with the environment). A
+/// `cicada://` path loads from another Cicada (never in the health
+/// probe, see [super::probe_config]).
+pub(super) fn loader_env() -> LoaderEnv {
+  LoaderEnv::new("CICADA_")
+    .default_paths(["/config"])
+    .allow_empty_paths()
 }
 
 /// The older names of variables, still read: `(older, current)`.
@@ -152,6 +90,10 @@ pub(super) fn core_env_source() -> EnvSource {
   FLAT_PREFIXES
     .into_iter()
     .fold(env, |env, (path, prefix)| env.flat_prefix(path, prefix))
+    // A security header is left out when empty, which the
+    // environment must be able to say: blank sends no header,
+    // rather than leaving the default policy.
+    .allow_empty(["CICADA_CONTENT_SECURITY_POLICY"])
 }
 
 #[cfg(test)]
@@ -168,7 +110,7 @@ mod tests {
 
   use super::{
     super::{ConfigSources, load_core_config},
-    ALIASES, core_env_source, loader_env_source,
+    ALIASES, core_env_source, loader_env,
   };
 
   /// A temporary directory, removed on drop.
@@ -220,6 +162,45 @@ mod tests {
       env.push(("CICADA_CONFIG_PATHS".into(), "".into()));
     }
     load_core_config(env, ConfigSources::All)
+  }
+
+  /// D-L9: the keys of the config files which no field takes come
+  /// back beside the config, as mogh_config names them (file and
+  /// path, never a value), for Core to log once its logger is up; a
+  /// correct file gives none, and the variables are never checked.
+  #[test]
+  fn unknown_config_keys_are_reported() {
+    let dir = TestDir::new("unknown-keys");
+    let report = |contents: &str| {
+      let path = dir.write("core.config.toml", contents);
+      let (config, unknown) =
+        super::super::load_core_config_reporting(
+          vec![
+            ("CICADA_CONFIG_PATHS".into(), path.into()),
+            ("CICADA_TITEL".into(), "not checked".into()),
+          ],
+          ConfigSources::All,
+        )
+        .unwrap();
+      (
+        config.title,
+        unknown
+          .iter()
+          .map(|key| (key.path.clone(), key.to_string()))
+          .collect::<Vec<_>>(),
+      )
+    };
+    assert_eq!(report("title = \"Fine\"\n"), ("Fine".into(), vec![]));
+    let (title, unknown) =
+      report("title = \"Kept\"\ntitel = \"hunter2\"\n");
+    assert_eq!(title, "Kept");
+    assert_eq!(unknown.len(), 1, "{unknown:?}");
+    assert_eq!(unknown[0].0, "titel");
+    assert!(
+      unknown[0].1.contains("is no config field"),
+      "{unknown:?}"
+    );
+    assert!(!unknown[0].1.contains("hunter2"), "{unknown:?}");
   }
 
   /// A variable, a value of it, and whether the config holds it.
@@ -291,11 +272,14 @@ mod tests {
     "CICADA_AUTH_RATE_LIMIT_DISABLED" = "true" => |c| c.auth_rate_limit_disabled;
     "CICADA_AUTH_RATE_LIMIT_MAX_ATTEMPTS" = "9" => |c| c.auth_rate_limit_max_attempts == 9;
     "CICADA_AUTH_RATE_LIMIT_WINDOW_SECONDS" = "45" => |c| c.auth_rate_limit_window_seconds == 45;
+    "CICADA_AUTH_LOGIN_START_LIMIT" = "10" => |c| c.auth_login_start_limit == 10;
+    "CICADA_AUTH_LOGIN_START_WINDOW_SECONDS" = "30" => |c| c.auth_login_start_window_seconds == 30;
     "CICADA_TRUSTED_PROXIES" = "10.0.0.1, private" => |c| c.trusted_proxies == ["10.0.0.1", "private"];
     "CICADA_HEADER_READ_TIMEOUT_SECS" = "620" => |c| c.header_read_timeout_secs == 620;
     "CICADA_CORS_ALLOWED_ORIGINS" = "https://a.example, https://b.example" => |c| c.cors_allowed_origins == ["https://a.example", "https://b.example"];
     "CICADA_CORS_ALLOW_CREDENTIALS" = "true" => |c| c.cors_allow_credentials;
     "CICADA_SESSION_ALLOW_CROSS_SITE" = "true" => |c| c.session_allow_cross_site;
+    "CICADA_CONTENT_SECURITY_POLICY" = "default-src 'none'" => |c| c.content_security_policy == "default-src 'none'";
     "CICADA_DISABLE_IMPLIED_GROUP_ACCESS" = "true" => |c| c.disable_implied_group_access;
     "CICADA_DISABLE_USER_IMPLIED_GROUP_ACCESS" = "true" => |c| c.disable_user_implied_group_access == Some(true);
     "CICADA_DISABLE_DEVICE_IMPLIED_GROUP_ACCESS" = "false" => |c| c.disable_device_implied_group_access == Some(false);
@@ -303,6 +287,7 @@ mod tests {
     "CICADA_AUDIT_LOG_RETENTION_DAYS" = "30" => |c| c.audit_log_retention_days == 30;
     "CICADA_DEVICE_LOG_RETENTION_CAP" = "100" => |c| c.device_log_retention_cap == 100;
     "CICADA_DEVICE_LOG_RETENTION_DAYS" = "14" => |c| c.device_log_retention_days == 14;
+    "CICADA_DEFAULT_CHECKPOINT_RETENTION" = "3" => |c| c.default_checkpoint_retention == 3;
     "CICADA_LOGGING_LEVEL" = "debug" => |c| c.logging.level == LogLevel::Debug;
     "CICADA_LOGGING_STDIO" = "json" => |c| c.logging.stdio == StdioLogMode::Json;
     "CICADA_LOGGING_PRETTY" = "true" => |c| c.logging.pretty;
@@ -494,6 +479,137 @@ mod tests {
     ])
     .unwrap();
     assert_eq!(config.jwt_secret, "a-plain-secret");
+  }
+
+  /// The Content-Security-Policy is sent by default, the policy
+  /// mogh_ui's README names ("Content Security Policy", copied
+  /// exactly; the config template states it too), and the
+  /// environment can empty it: set blank, no header, rather than
+  /// the config file's value (or the default) staying.
+  #[test]
+  fn the_content_security_policy_is_on_by_default_and_empties() {
+    use cicada_client::entities::config::core::DEFAULT_CONTENT_SECURITY_POLICY;
+    assert_eq!(
+      DEFAULT_CONTENT_SECURITY_POLICY,
+      "default-src 'self'; style-src 'self' 'unsafe-inline'; \
+      img-src 'self' data: https:; worker-src 'self' blob:; \
+      object-src 'none'; base-uri 'self'; frame-ancestors 'self'; \
+      form-action 'self'"
+    );
+    assert_eq!(
+      load(&[]).unwrap().content_security_policy,
+      DEFAULT_CONTENT_SECURITY_POLICY
+    );
+    let dir = TestDir::new("csp");
+    let template = std::fs::read_to_string(concat!(
+      env!("CARGO_MANIFEST_DIR"),
+      "/../../config/core.config.toml"
+    ))
+    .unwrap();
+    dir.write("core.config.toml", &template);
+    let config =
+      load(&[("CICADA_CONFIG_PATHS", &dir.path())]).unwrap();
+    assert_eq!(
+      config.content_security_policy,
+      DEFAULT_CONTENT_SECURITY_POLICY
+    );
+    for blank in ["", " "] {
+      let config = load(&[
+        ("CICADA_CONFIG_PATHS", &dir.path()),
+        ("CICADA_CONTENT_SECURITY_POLICY", blank),
+      ])
+      .unwrap();
+      assert_eq!(config.content_security_policy, "", "{blank:?}");
+    }
+  }
+
+  /// The policy reaches every response through the server config
+  /// (mogh_server's security headers), and an empty one sends no
+  /// header at all.
+  #[tokio::test]
+  async fn the_content_security_policy_is_sent_unless_empty() {
+    use axum::{Router, body::Body, http::Request, routing::get};
+    use cicada_client::entities::config::core::DEFAULT_CONTENT_SECURITY_POLICY;
+    use tower::ServiceExt as _;
+    let sent = async |config: CoreConfig| {
+      let app = mogh_server::configure_app(
+        Router::new().route("/", get(|| async { "ok" })),
+        &&config,
+      )
+      .unwrap();
+      app
+        .oneshot(Request::get("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+        .headers()
+        .get("content-security-policy")
+        .map(|value| value.to_str().unwrap().to_string())
+    };
+    assert_eq!(
+      sent(CoreConfig::default()).await.as_deref(),
+      Some(DEFAULT_CONTENT_SECURITY_POLICY)
+    );
+    assert_eq!(
+      sent(CoreConfig {
+        content_security_policy: String::new(),
+        ..CoreConfig::default()
+      })
+      .await,
+      None
+    );
+  }
+
+  /// Core's own app under the DEFAULT policy (D-C18, mogh_server
+  /// 4.0): `/docs` is answered with the policy plus the two sources
+  /// the Scalar page loads (its script from jsDelivr, its fonts),
+  /// so it renders without an operator adding them; the UI's pages
+  /// and the api keep the plain policy, without them.
+  #[tokio::test]
+  async fn the_docs_page_gets_its_sources_and_the_ui_does_not() {
+    use axum::{body::Body, http::Request};
+    use cicada_client::entities::config::core::DEFAULT_CONTENT_SECURITY_POLICY;
+    use tower::ServiceExt as _;
+    const SCRIPT: &str = "https://cdn.jsdelivr.net/npm/@scalar/";
+    const FONTS: &str = "https://fonts.scalar.com";
+    let config = CoreConfig::default();
+    assert_eq!(
+      config.content_security_policy,
+      DEFAULT_CONTENT_SECURITY_POLICY
+    );
+    let app = mogh_server::configure_app(crate::api::app(), &&config)
+      .unwrap();
+    let policy = async |path: &str| {
+      let response = app
+        .clone()
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+      response
+        .headers()
+        .get("content-security-policy")
+        .map(|value| value.to_str().unwrap().to_string())
+        .unwrap_or_else(|| panic!("{path}: no policy"))
+    };
+    let docs = policy("/docs").await;
+    assert!(
+      docs.starts_with(DEFAULT_CONTENT_SECURITY_POLICY),
+      "{docs}"
+    );
+    assert!(
+      docs.contains(&format!("script-src 'self' {SCRIPT}")),
+      "{docs}"
+    );
+    assert!(
+      docs.contains(&format!("font-src 'self' {FONTS}")),
+      "{docs}"
+    );
+    for path in ["/", "/environments", "/version"] {
+      assert_eq!(
+        policy(path).await,
+        DEFAULT_CONTENT_SECURITY_POLICY,
+        "{path}"
+      );
+    }
   }
 
   /// A value the field can't take stops Core with an error naming the
@@ -757,7 +873,7 @@ mod tests {
     let mut rows = ROWS.iter().map(|row| row.var).collect::<Vec<_>>();
     rows.sort();
     assert_eq!(names, rows);
-    let names = loader_env_source().names().unwrap();
+    let names = loader_env().names().unwrap();
     assert_eq!(
       names,
       [
@@ -801,12 +917,9 @@ mod tests {
     let compose = read("compose/core.compose.yaml");
     let setup = read("docsite/docs/setup/advanced.mdx");
     let mut names = core_env_source().names().unwrap();
-    names.extend(loader_env_source().names().unwrap());
+    names.extend(loader_env().names().unwrap());
     names.extend(ALIASES.iter().map(|(older, _)| older.to_string()));
-    names.extend(
-      ["CICADA_CONFIG_PATH", "CICADA_CONFIG_KEYWORD"]
-        .map(String::from),
-    );
+    names.extend(loader_env().alias_names());
     let is_read = |var: &str| {
       names.iter().any(|name| {
         name == var

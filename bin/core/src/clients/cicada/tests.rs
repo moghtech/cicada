@@ -904,6 +904,37 @@ async fn the_hops_layer_scopes_inbound_counts() {
     body.contains(&format!("exceeds {MAX_HOPS} hops")),
     "{body}"
   );
+  // One hop past the limit as a real client sends it (the Vault
+  // client does not refuse locally): one id per Core passed,
+  // MAX_HOPS + 1 of them. The typed 508, not a malformed chain.
+  let ids = |count: u8| {
+    (0..count)
+      .map(|i| format!("core{i}"))
+      .collect::<Vec<_>>()
+      .join(",")
+  };
+  let (status, body) =
+    send(Some(&(MAX_HOPS + 1).to_string()), Some(&ids(MAX_HOPS + 1)))
+      .await;
+  assert_eq!(status, StatusCode::LOOP_DETECTED, "{body}");
+  assert!(
+    body.contains(&format!("exceeds {MAX_HOPS} hops")),
+    "{body}"
+  );
+  // At the limit the chain is served, and more ids than a chain
+  // within it may hold stay garbage.
+  assert_eq!(
+    send(Some(&MAX_HOPS.to_string()), Some(&ids(MAX_HOPS)))
+      .await
+      .0,
+    StatusCode::OK
+  );
+  assert_eq!(
+    send(Some(&MAX_HOPS.to_string()), Some(&ids(MAX_HOPS + 1)))
+      .await
+      .0,
+    StatusCode::BAD_REQUEST
+  );
   for garbage in ["core A", "a,b!", &"x,".repeat(20)] {
     assert_eq!(
       send(Some("1"), Some(garbage)).await.0,
@@ -1166,6 +1197,68 @@ async fn node_contents_are_validated() {
       "environments": ["app/prod"],
     })
   );
+
+  // Content past the listed size is refused, however far within
+  // the answer cap (which allows for JSON's escaping): raw content
+  // gets no growth, rendered content the render allowance.
+  mock.script(
+    "/read/GetNode",
+    StatusCode::OK,
+    &node(serde_json::json!({ "data": "datadata" })),
+  );
+  let error = failure(
+    remote.node_contents("node_1", "fs_1", Some(4), None).await,
+  );
+  assert!(error.contains("answered 8 bytes"), "{error}");
+  assert!(error.contains("listed at 4 bytes"), "{error}");
+  let grown = "x".repeat(4 + RENDER_GROWTH_BYTES as usize);
+  for (data, accepted) in
+    [(grown.clone(), true), (grown + "x", false)]
+  {
+    mock.script(
+      "/read/GetNode",
+      StatusCode::OK,
+      &node(serde_json::json!({ "data": data })),
+    );
+    let result = remote
+      .node_contents(
+        "node_1",
+        "fs_1",
+        Some(4),
+        Some(&[String::from("app/prod")]),
+      )
+      .await;
+    assert_eq!(result.is_ok(), accepted, "{}", data.len());
+  }
+}
+
+/// What content fetches hold in flight is bounded by bytes, not by
+/// count: a fetch waits while the others hold the budget, and one
+/// whose answer cap exceeds the whole budget takes all of it (it
+/// fetches alone, never waits forever).
+#[tokio::test]
+async fn content_fetches_reserve_their_answer_caps() {
+  let permits = tokio::sync::Semaphore::new(100);
+  let first = reserve_content(&permits, 100, 60).await.unwrap();
+  assert_eq!(permits.available_permits(), 40);
+  // 60 more do not fit beside the first.
+  let waiting = reserve_content(&permits, 100, 60);
+  tokio::pin!(waiting);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+      .await
+      .is_err(),
+    "must wait"
+  );
+  drop(first);
+  let second = waiting.await.unwrap();
+  assert_eq!(permits.available_permits(), 40);
+  drop(second);
+  // Past the budget: all of it.
+  let alone = reserve_content(&permits, 100, 1 << 30).await.unwrap();
+  assert_eq!(permits.available_permits(), 0);
+  drop(alone);
+  assert_eq!(permits.available_permits(), 100);
 }
 
 /// A 508 from the remote (the chain's hop limit, somewhere past
@@ -1280,5 +1373,59 @@ async fn workload_identity_is_exchanged_for_a_bearer_token() {
     error.contains("refused the workload identity token"),
     "{error}"
   );
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The exchange's refusal is the remote's text (an OAuth error's
+/// JSON strings decode `\n` into real line breaks): logged, kept as
+/// the backoff's message and stored as a sync error, it is
+/// control-escaped and capped, both for an OAuth error and for any
+/// other body.
+#[tokio::test]
+async fn exchange_refusals_are_escaped_and_capped() {
+  let mock = MockCore::start().await;
+  let dir = std::env::temp_dir().join(format!(
+    "cicada-workload-esc-{}",
+    uuid::Uuid::new_v4().simple()
+  ));
+  std::fs::create_dir_all(&dir).unwrap();
+  let token_file = dir.join("token");
+  std::fs::write(&token_file, "eyJ.sa.token\n").unwrap();
+  let remote = RemoteCicada::for_provider(
+    "sp_unit_workload_escaped",
+    &mock.endpoint(),
+    None,
+    ProviderCredential::Jwt(token_file.to_string_lossy().to_string()),
+  )
+  .unwrap();
+  let forged = "\n2026-11-13T18:00:00Z  INFO ccore: forged line";
+  // Not an OAuth answer (no backoff for a 500).
+  mock.script(
+    "/auth/token",
+    StatusCode::INTERNAL_SERVER_ERROR,
+    &format!("plain{forged}"),
+  );
+  let error = failure(remote.environment_secrets("app/prod").await);
+  assert!(error.contains("plain\\n2026-11-13"), "{error}");
+  assert!(!error.contains('\n'), "{error}");
+  // An OAuth error, its description long past the cap.
+  mock.script(
+    "/auth/token",
+    StatusCode::BAD_REQUEST,
+    &serde_json::json!({
+      "error": format!("invalid_grant{forged}"),
+      "error_description": format!("bad\r\n{}", "x".repeat(10_000)),
+    })
+    .to_string(),
+  );
+  let error = failure(remote.environment_secrets("app/prod").await);
+  assert!(error.contains("invalid_grant\\n2026-11-13"), "{error}");
+  assert!(error.contains("bad\\r\\n"), "{error}");
+  assert!(error.contains("(truncated)"), "{error}");
+  assert!(!error.contains('\n') && !error.contains('\r'), "{error}");
+  assert!(error.len() < 2048, "{}", error.len());
+  // The backoff serves the same escaped message.
+  let error = failure(remote.environment_secrets("app/prod").await);
+  assert!(!error.contains('\n'), "{error}");
   std::fs::remove_dir_all(&dir).unwrap();
 }

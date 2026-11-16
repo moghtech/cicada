@@ -6,23 +6,18 @@
 //! leave a dead key in the file which every deployment copying it
 //! inherits, silently doing nothing. These tests load each file the
 //! way the binaries do and fail on any key its config struct
-//! ignores. Periphery's file is checked here too, to share the key
-//! tracker: Core is the crate with both config structs and the
-//! loader at hand.
+//! ignores, as mogh_config reports them (the list Core and
+//! Periphery log as warnings at startup). Periphery's file is
+//! checked here too: Core is the crate with both config structs and
+//! the loader at hand.
 
-use std::{cell::RefCell, path::PathBuf};
+use std::path::{Path, PathBuf};
 
 use cicada_client::entities::config::{
   core::CoreConfig, periphery::PeripheryConfig,
 };
 use mogh_config::ConfigLoader;
-use serde::{
-  de::{
-    self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess,
-    Visitor, value::BorrowedStrDeserializer,
-  },
-  forward_to_deserialize_any,
-};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 #[test]
@@ -189,55 +184,238 @@ fn core_images_read_the_mounted_root_cas() {
   );
 }
 
+/// Every image and the TypeScript client declare the license id the
+/// workspace declares to crates.io (`GPL-3.0-or-later`, D-X1):
+/// SPDX's `GPL-3.0` is the deprecated id, read as "only". Each
+/// Dockerfile under `bin/` labels its image with it, and
+/// client/ts's npm manifest and its lock name it. (The UI's image
+/// and lock are under ui/.)
+#[test]
+fn every_manifest_declares_the_workspace_license() {
+  const LICENSE: &str = "GPL-3.0-or-later";
+  let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+  let read = |file: &str| {
+    std::fs::read_to_string(root.join(file))
+      .unwrap_or_else(|e| panic!("{file}: {e}"))
+  };
+  assert!(
+    has_line(
+      &read("Cargo.toml"),
+      &format!("license = \"{LICENSE}\"")
+    ),
+    "the workspace's license"
+  );
+  let mut labelled = 0;
+  for dir in ["bin", "bin/core", "bin/periphery"] {
+    for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+      let name = entry.unwrap().file_name().into_string().unwrap();
+      if !name.ends_with(".Dockerfile") {
+        continue;
+      }
+      let file = format!("{dir}/{name}");
+      let labels = read(&file)
+        .lines()
+        .filter_map(|line| {
+          line
+            .trim()
+            .strip_prefix("LABEL org.opencontainers.image.licenses=")
+        })
+        .map(String::from)
+        .collect::<Vec<_>>();
+      assert_eq!(labels, [format!("\"{LICENSE}\"")], "{file}");
+      labelled += 1;
+    }
+  }
+  assert_eq!(labelled, 8, "the Dockerfiles under bin/");
+  for file in
+    ["client/ts/package.json", "client/ts/package-lock.json"]
+  {
+    let manifest: Value = serde_json::from_str(&read(file)).unwrap();
+    let declared = if file.ends_with("lock.json") {
+      &manifest["packages"][""]["license"]
+    } else {
+      &manifest["license"]
+    };
+    assert_eq!(declared, LICENSE, "{file}");
+  }
+}
+
+/// The members of the workspace manifest `manifest` (its
+/// `members = [...]` list, one quoted path each).
+fn workspace_members(manifest: &str) -> Vec<String> {
+  let (_, list) = manifest
+    .split_once("members = [")
+    .expect("the workspace manifest has no members list");
+  let (list, _) = list
+    .split_once(']')
+    .expect("the members list is not closed");
+  list
+    .split(',')
+    .map(|member| member.trim().trim_matches('"'))
+    .filter(|member| !member.is_empty())
+    .map(String::from)
+    .collect()
+}
+
+/// The Dockerfiles under `bin/` running `cargo build`, with their
+/// contents, sorted by path. Pinned, so a new one is seen by the
+/// tests of what they share.
+fn compiling_dockerfiles() -> Vec<(String, String)> {
+  let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+  let mut compiling = Vec::new();
+  for dir in ["bin", "bin/core", "bin/periphery"] {
+    for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+      let name = entry.unwrap().file_name().into_string().unwrap();
+      if !name.ends_with(".Dockerfile") {
+        continue;
+      }
+      let file = format!("{dir}/{name}");
+      let dockerfile = std::fs::read_to_string(root.join(&file))
+        .unwrap_or_else(|e| panic!("{file}: {e}"));
+      if dockerfile.lines().any(|line| line.contains("cargo build")) {
+        compiling.push((file, dockerfile));
+      }
+    }
+  }
+  compiling.sort();
+  assert_eq!(
+    compiling
+      .iter()
+      .map(|(file, _)| file.as_str())
+      .collect::<Vec<_>>(),
+    [
+      "bin/binaries.Dockerfile",
+      "bin/chef.binaries.Dockerfile",
+      "bin/core/aio.Dockerfile",
+      "bin/periphery/aio.Dockerfile",
+    ],
+    "the Dockerfiles running cargo"
+  );
+  compiling
+}
+
+/// The images compiling the workspace copy each member the root
+/// manifest names by its path (not by a glob such as `bin/*`, which
+/// takes only the directories that are there): cargo refuses to load
+/// a workspace whose named member has no manifest, so a member
+/// missing from the build context stops the build at its first cargo
+/// command (`e2e` once did, in every image but the chef one, which
+/// copies the whole context).
+#[test]
+fn compiling_images_copy_every_named_member() {
+  let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    .join("../../Cargo.toml");
+  let members =
+    workspace_members(&std::fs::read_to_string(manifest).unwrap());
+  for member in ["bin/*", "client/rs", "e2e"] {
+    assert!(
+      members.iter().any(|listed| listed == member),
+      "the members read from Cargo.toml ({members:?}) lack {member}"
+    );
+  }
+  for (file, dockerfile) in compiling_dockerfiles() {
+    // The chef image copies the whole build context.
+    if has_line(&dockerfile, "COPY . .") {
+      continue;
+    }
+    for member in
+      members.iter().filter(|member| !member.contains('*'))
+    {
+      assert!(
+        has_line(&dockerfile, &format!("COPY ./{member} ./{member}")),
+        "{file} runs cargo without the workspace member {member}"
+      );
+    }
+  }
+}
+
+/// The builds run only what they pin: the build tools are installed
+/// `--locked` at fixed versions (`cargo strip` runs over the release
+/// binaries, `cargo set-version` over the manifests: an unpinned
+/// install compiles whatever the crates and their dependencies
+/// publish that day), and every builder image is an exact Rust
+/// release, one for all of them (no `latest` tag).
+#[test]
+fn compiling_images_pin_their_build_tools() {
+  let mut rust = Vec::new();
+  for (file, dockerfile) in compiling_dockerfiles() {
+    let installs = dockerfile
+      .lines()
+      .filter_map(|line| {
+        line.trim().strip_prefix("RUN cargo install ")
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(installs.len(), 1, "{file} installs its tools once");
+    for install in installs {
+      let mut args = install.split_whitespace();
+      assert_eq!(args.next(), Some("--locked"), "{file}: {install}");
+      for tool in args {
+        let (name, version) = tool
+          .split_once('@')
+          .unwrap_or_else(|| panic!("{file}: {tool} has no version"));
+        assert!(
+          ["cargo-strip", "cargo-edit"].contains(&name)
+            && version.split('.').count() == 3,
+          "{file}: {tool}"
+        );
+      }
+    }
+    for base in dockerfile
+      .lines()
+      .filter_map(|line| line.trim().strip_prefix("FROM "))
+      .filter(|base| {
+        base.starts_with("rust:")
+          || base.starts_with("lukemathwalker/cargo-chef:")
+      })
+    {
+      assert!(!base.contains("latest"), "{file}: {base}");
+      // The Rust release of the tag (`rust:1.100.0-trixie`,
+      // `cargo-chef:0.1.78-rust-1.100.0-bookworm`), and the chef's
+      // own release.
+      let release = |tag: &str| {
+        tag.split('-').next().unwrap_or_default().to_string()
+      };
+      let version = release(
+        base
+          .rsplit("rust")
+          .next()
+          .unwrap_or_default()
+          .trim_start_matches([':', '-']),
+      );
+      if let Some(chef) =
+        base.strip_prefix("lukemathwalker/cargo-chef:")
+      {
+        assert_eq!(
+          release(chef).split('.').count(),
+          3,
+          "{file}: {base}"
+        );
+      }
+      assert_eq!(version.split('.').count(), 3, "{file}: {base}");
+      rust.push(version.to_string());
+    }
+  }
+  rust.dedup();
+  assert_eq!(rust.len(), 1, "the builders use Rust {rust:?}");
+}
+
 /// `env` is the binary's environment source, whose rules let the
-/// file spell the login provider tables flat (`oidc_enabled`):
-/// the file loads with it, over no variables, and its keys are
-/// folded as the loader folds them before they are checked.
+/// file spell the login provider tables flat (`oidc_enabled`): the
+/// file loads with it, over no variables, as the binary loads it,
+/// and mogh_config names each key no field of `T` takes (D-L9: its
+/// list, the one Core and Periphery log at startup).
 fn check<T: DeserializeOwned>(
   file: &str,
   include_file_name: &'static str,
   env: Option<fn() -> mogh_config::EnvSource>,
 ) {
-  let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-    .join("../../config")
-    .join(file);
-  // As the binaries load it.
-  let paths = [path.as_path()];
-  let load = || ConfigLoader {
-    paths: &paths,
-    match_wildcards: &[],
+  let unknown = unknown_keys::<T>(
+    &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+      .join("../../config")
+      .join(file),
     include_file_name,
-    merge_nested: true,
-    extend_array: true,
-    debug_print: false,
-  };
-  let no_vars =
-    || env.map(|env| env().with_vars(Vec::<(String, String)>::new()));
-  // Every value has to fit its field.
-  let loaded = match no_vars() {
-    Some(env) => load().load_with_env::<T>(&env),
-    None => load().load::<T>(),
-  };
-  if let Err(e) = loaded {
-    panic!("{file} doesn't load: {e}");
-  }
-  let mut source = load()
-    .load::<Value>()
-    .unwrap_or_else(|e| panic!("{file} doesn't load: {e}"));
-  if let (Some(env), Some(object)) =
-    (no_vars(), source.as_object_mut())
-  {
-    env
-      .fold_flat_keys(&path, object)
-      .unwrap_or_else(|e| panic!("{file}: {e}"));
-  }
-  // The loader only warns about a file it can't parse, and goes on
-  // without it.
-  assert!(
-    source.as_object().is_some_and(|source| !source.is_empty()),
-    "{file} doesn't parse"
+    env,
   );
-  let unknown = unknown_keys::<T>(&source);
   assert!(
     unknown.is_empty(),
     "{file} has keys {} doesn't know (renamed or removed fields?): {unknown:?}",
@@ -245,155 +423,82 @@ fn check<T: DeserializeOwned>(
   );
 }
 
-/// The paths (`oidc.client_id`, `logging.level`) of the
-/// keys in `value` which deserializing a `T` skips.
-fn unknown_keys<T: DeserializeOwned>(value: &Value) -> Vec<String> {
-  let unknown = RefCell::new(Vec::new());
-  T::deserialize(Tracked {
-    value,
-    path: String::new(),
-    unknown: &unknown,
-  })
-  .unwrap_or_else(|e| panic!("{e}"));
-  unknown.into_inner()
+/// The paths (`oidc.client_id`, `logging.level`) of the keys of the
+/// config file at `path` which no field of `T` takes, as mogh_config
+/// reports them loading it like the binaries do. Every value has to
+/// fit its field (a failing load panics), and a file holding no
+/// settings (blank, or every line commented out) loads as an empty
+/// config which would pass without checking anything: refused.
+fn unknown_keys<T: DeserializeOwned>(
+  path: &Path,
+  include_file_name: &'static str,
+  env: Option<fn() -> mogh_config::EnvSource>,
+) -> Vec<String> {
+  let file = path.display();
+  let text = std::fs::read_to_string(path)
+    .unwrap_or_else(|e| panic!("{file}: {e}"));
+  assert!(
+    text
+      .lines()
+      .map(str::trim)
+      .any(|line| { !line.is_empty() && !line.starts_with('#') }),
+    "{file} holds no settings to check"
+  );
+  let paths = [path];
+  let loader = ConfigLoader {
+    paths: &paths,
+    match_wildcards: &[],
+    include_file_name,
+    merge_nested: true,
+    extend_array: true,
+    debug_print: false,
+  };
+  let loaded = match env {
+    Some(env) => loader.load_with_env_reporting::<T>(
+      &env().with_vars(Vec::<(String, String)>::new()),
+    ),
+    None => loader.load_reporting::<T>(),
+  }
+  .unwrap_or_else(|e| panic!("{file} doesn't load: {e}"));
+  loaded
+    .unknown_keys
+    .into_iter()
+    .map(|key| {
+      assert_eq!(key.file, path, "the key's file");
+      key.path
+    })
+    .collect()
 }
 
-/// Deserializes a json value, recording the path of every value the
-/// target type skips: the derived `Deserialize` of a struct without
-/// `deny_unknown_fields` reads a key no field takes as `IgnoredAny`.
-/// Enum contents are not followed (no config enum holds a struct).
-struct Tracked<'a> {
-  value: &'a Value,
-  path: String,
-  unknown: &'a RefCell<Vec<String>>,
-}
-
-impl<'a> Tracked<'a> {
-  fn child(&self, value: &'a Value, path: String) -> Self {
-    Tracked {
-      value,
-      path,
-      unknown: self.unknown,
-    }
-  }
-}
-
-impl<'de> de::Deserializer<'de> for Tracked<'de> {
-  type Error = serde_json::Error;
-
-  fn deserialize_any<V: Visitor<'de>>(
-    self,
-    visitor: V,
-  ) -> Result<V::Value, Self::Error> {
-    match self.value {
-      Value::Array(items) => visitor.visit_seq(TrackedSeq {
-        items: items.iter().enumerate(),
-        parent: &self,
-      }),
-      Value::Object(entries) => visitor.visit_map(TrackedMap {
-        entries: entries.iter(),
-        value: None,
-        parent: &self,
-      }),
-      leaf => leaf.deserialize_any(visitor),
-    }
-  }
-
-  fn deserialize_ignored_any<V: Visitor<'de>>(
-    self,
-    visitor: V,
-  ) -> Result<V::Value, Self::Error> {
-    self.unknown.borrow_mut().push(self.path);
-    visitor.visit_unit()
-  }
-
-  fn deserialize_option<V: Visitor<'de>>(
-    self,
-    visitor: V,
-  ) -> Result<V::Value, Self::Error> {
-    match self.value {
-      Value::Null => visitor.visit_none(),
-      _ => visitor.visit_some(self),
-    }
-  }
-
-  fn deserialize_newtype_struct<V: Visitor<'de>>(
-    self,
-    _name: &'static str,
-    visitor: V,
-  ) -> Result<V::Value, Self::Error> {
-    visitor.visit_newtype_struct(self)
-  }
-
-  fn deserialize_enum<V: Visitor<'de>>(
-    self,
-    name: &'static str,
-    variants: &'static [&'static str],
-    visitor: V,
-  ) -> Result<V::Value, Self::Error> {
-    self.value.deserialize_enum(name, variants, visitor)
-  }
-
-  forward_to_deserialize_any! {
-    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
-    string bytes byte_buf unit unit_struct seq tuple tuple_struct
-    map struct identifier
-  }
-}
-
-struct TrackedSeq<'a, 'p> {
-  items: std::iter::Enumerate<std::slice::Iter<'a, Value>>,
-  parent: &'p Tracked<'a>,
-}
-
-impl<'a> SeqAccess<'a> for TrackedSeq<'a, '_> {
-  type Error = serde_json::Error;
-
-  fn next_element_seed<S: DeserializeSeed<'a>>(
-    &mut self,
-    seed: S,
-  ) -> Result<Option<S::Value>, Self::Error> {
-    let Some((index, value)) = self.items.next() else {
-      return Ok(None);
-    };
-    let path = format!("{}[{index}]", self.parent.path);
-    seed.deserialize(self.parent.child(value, path)).map(Some)
-  }
-}
-
-struct TrackedMap<'a, 'p> {
-  entries: serde_json::map::Iter<'a>,
-  value: Option<(&'a str, &'a Value)>,
-  parent: &'p Tracked<'a>,
-}
-
-impl<'a> MapAccess<'a> for TrackedMap<'a, '_> {
-  type Error = serde_json::Error;
-
-  fn next_key_seed<S: DeserializeSeed<'a>>(
-    &mut self,
-    seed: S,
-  ) -> Result<Option<S::Value>, Self::Error> {
-    let Some((key, value)) = self.entries.next() else {
-      return Ok(None);
-    };
-    self.value = Some((key, value));
-    seed
-      .deserialize(BorrowedStrDeserializer::new(key))
-      .map(Some)
-  }
-
-  fn next_value_seed<S: DeserializeSeed<'a>>(
-    &mut self,
-    seed: S,
-  ) -> Result<S::Value, Self::Error> {
-    let (key, value) =
-      self.value.take().expect("a value follows its key");
-    let path = if self.parent.path.is_empty() {
-      key.to_string()
-    } else {
-      format!("{}.{key}", self.parent.path)
-    };
-    seed.deserialize(self.parent.child(value, path))
-  }
+/// The check finds a key no field takes: a typo of a top-level
+/// field, of a nested one, and of one the file spells flat (the
+/// login provider tables), each named by its path in the config.
+/// The shipped files then hold none (the two tests above).
+#[test]
+fn a_mistyped_key_is_found() {
+  let dir = std::env::temp_dir().join(format!(
+    "cicada-core-unknown-keys-test-{}",
+    std::process::id()
+  ));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let path = dir.join("core.config.toml");
+  std::fs::write(
+    &path,
+    "title = \"Cicada\"\ntitel = \"typo\"\n\
+     oidc_enabeld = true\n\
+     [database]\nmax_conections = 4\n",
+  )
+  .unwrap();
+  let mut unknown = unknown_keys::<CoreConfig>(
+    &path,
+    ".ccoreinclude",
+    Some(super::env::core_env_source),
+  );
+  unknown.sort();
+  let _ = std::fs::remove_dir_all(&dir);
+  assert_eq!(
+    unknown,
+    ["database.max_conections", "oidc.enabeld", "titel"]
+  );
 }

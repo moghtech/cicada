@@ -170,6 +170,8 @@ pub(crate) const MAX_TOKEN_LEASE: Duration =
 pub(crate) struct CachedToken {
   pub token: SecretString,
   pub expires_at: Option<Instant>,
+  /// When it was minted (see [TokenCache::drop_token_unless_fresh]).
+  pub minted_at: Instant,
 }
 
 impl CachedToken {
@@ -179,11 +181,13 @@ impl CachedToken {
   /// [MAX_TOKEN_LEASE] before it meets the clock.
   pub(crate) fn leased(token: SecretString, lease: Duration) -> Self {
     let lease = lease.min(MAX_TOKEN_LEASE);
+    let minted_at = Instant::now();
     CachedToken {
       token,
       expires_at: (!lease.is_zero())
-        .then(|| Instant::now().checked_add(lease.mul_f64(0.9)))
+        .then(|| minted_at.checked_add(lease.mul_f64(0.9)))
         .flatten(),
+      minted_at,
     }
   }
 
@@ -259,6 +263,38 @@ impl<K: Eq + Hash + Clone> TokenCache<K> {
       .is_some_and(|cached| cached.token.expose_secret() == token)
     {
       *cached = None;
+    }
+  }
+
+  /// [TokenCache::drop_token] for a refusal that may be the remote's
+  /// policy as well as the token's end (Vault answers both with
+  /// 403): the cached token is kept while it was minted less than
+  /// `fresh_for` ago, since a token refused moments after its login
+  /// is refused by policy, and a new login would be refused the same
+  /// (one more token and, for an AppRole, one more use of its secret
+  /// id per call). Whether a retry can get another token: false only
+  /// when the refused token is the cached one and still fresh.
+  pub(crate) async fn drop_token_unless_fresh(
+    &self,
+    key: &K,
+    token: &str,
+    fresh_for: Duration,
+  ) -> bool {
+    let Some(slot) = self.slots.get(key).map(|slot| slot.clone())
+    else {
+      return true;
+    };
+    let mut cached = slot.lock().await;
+    match cached.as_ref() {
+      Some(current) if current.token.expose_secret() == token => {
+        if current.minted_at.elapsed() < fresh_for {
+          return false;
+        }
+        *cached = None;
+        true
+      }
+      // Another token was minted meanwhile (or none is cached).
+      _ => true,
     }
   }
 
@@ -761,6 +797,179 @@ fn endpoint_has_userinfo(endpoint: &str) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// The certificates of Periphery's TLS tests (its `tests/tls`):
+  /// two unrelated roots, A and B, and a server certificate for
+  /// `127.0.0.1` B issued, with its key (kept without its armor).
+  mod tls {
+    pub const ROOT_A: &str =
+      include_str!("../../../periphery/src/tests/tls/root_a.pem");
+    pub const ROOT_B: &str =
+      include_str!("../../../periphery/src/tests/tls/root_b.pem");
+    const LEAF_B: &str =
+      include_str!("../../../periphery/src/tests/tls/leaf_b.pem");
+    const LEAF_B_KEY: &str = include_str!(
+      "../../../periphery/src/tests/tls/leaf_b.key.base64"
+    );
+
+    /// Serves `https://127.0.0.1:<port>` with the certificate B
+    /// issued, answering each request 204, on a thread of its own
+    /// for the rest of the process.
+    pub fn serve() -> String {
+      use std::{
+        io::{Read as _, Write as _},
+        sync::Arc,
+      };
+
+      use rustls::pki_types::{
+        CertificateDer, PrivateKeyDer, pem::PemObject as _,
+      };
+      let certificate =
+        CertificateDer::from_pem_slice(LEAF_B.as_bytes()).unwrap();
+      let key = format!(
+        "-----BEGIN {0}-----\n{1}\n-----END {0}-----\n",
+        "PRIVATE KEY",
+        LEAF_B_KEY.trim(),
+      );
+      let key =
+        PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+      let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+          rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap(),
+      );
+      let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let address =
+        format!("https://{}", listener.local_addr().unwrap());
+      std::thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+          let Ok(connection) =
+            rustls::ServerConnection::new(config.clone())
+          else {
+            continue;
+          };
+          let mut stream = rustls::StreamOwned::new(connection, tcp);
+          // The request head, then the answer. A client refusing
+          // the certificate ends the handshake here instead.
+          let mut head = Vec::new();
+          let mut byte = [0u8];
+          while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+              Ok(1) => head.push(byte[0]),
+              _ => break,
+            }
+          }
+          let _ = stream.write_all(
+            b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n",
+          );
+          stream.conn.send_close_notify();
+          let _ = stream.flush();
+        }
+      });
+      address
+    }
+  }
+
+  /// What tells [ssl_cert_dir_child] started by
+  /// [clients_trust_a_root_under_ssl_cert_dir] apart from a plain
+  /// `--ignored` run, and what it must find: `reached` or `refused`.
+  const SSL_CERT_DIR_CHILD: &str = "CICADA_TEST_SSL_CERT_DIR_CHILD";
+
+  /// The images point `SSL_CERT_FILE` at the system bundle and
+  /// `SSL_CERT_DIR` at `/usr/local/share/ca-certificates`, where an
+  /// operator mounts a private root (a Vault, an OIDC issuer behind
+  /// their own CA). The outbound clients ([http_client_builder]:
+  /// every provider, the remote Cicada, the KMS) trust a root found
+  /// there besides the bundle: with root B in the directory (an
+  /// unrelated root A as the bundle) a server B vouches for is
+  /// reached, without the directory it is refused. reqwest's
+  /// platform verifier reads both variables from the environment,
+  /// which one test cannot change for the tests next to it: each
+  /// side runs in a child process, the test binary again.
+  #[test]
+  fn clients_trust_a_root_under_ssl_cert_dir() {
+    for with_dir in [true, false] {
+      let dir = std::env::temp_dir().join(format!(
+        "cicada-core-ssl-cert-dir-{}-{with_dir}",
+        std::process::id()
+      ));
+      let _ = std::fs::remove_dir_all(&dir);
+      let custom_cas = dir.join("ca-certificates");
+      std::fs::create_dir_all(&custom_cas).unwrap();
+      let bundle = dir.join("ca-certificates.crt");
+      std::fs::write(&bundle, tls::ROOT_A).unwrap();
+      std::fs::write(custom_cas.join("root_b.crt"), tls::ROOT_B)
+        .unwrap();
+      let child = format!(
+        "{}::ssl_cert_dir_child",
+        module_path!().split_once("::").unwrap().1
+      );
+      let mut command =
+        std::process::Command::new(std::env::current_exe().unwrap());
+      command
+        .args([&child, "--exact", "--ignored", "--test-threads=1"])
+        .env(
+          SSL_CERT_DIR_CHILD,
+          if with_dir { "reached" } else { "refused" },
+        )
+        .env("SSL_CERT_FILE", &bundle);
+      if with_dir {
+        command.env("SSL_CERT_DIR", &custom_cas);
+      } else {
+        command.env_remove("SSL_CERT_DIR");
+      }
+      let output = command.output().unwrap();
+      let report = String::from_utf8_lossy(&output.stdout);
+      let errors = String::from_utf8_lossy(&output.stderr);
+      assert!(
+        output.status.success(),
+        "with_dir {with_dir}: {report}\n{errors}"
+      );
+      assert!(
+        report.contains("1 passed"),
+        "with_dir {with_dir}: {report}\n{errors}"
+      );
+      let _ = std::fs::remove_dir_all(&dir);
+    }
+  }
+
+  /// See [clients_trust_a_root_under_ssl_cert_dir].
+  #[tokio::test]
+  #[ignore = "run by clients_trust_a_root_under_ssl_cert_dir"]
+  async fn ssl_cert_dir_child() {
+    let Ok(expected) = std::env::var(SSL_CERT_DIR_CHILD) else {
+      return;
+    };
+    let _ =
+      rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let address = tls::serve();
+    let answer = http_client_builder()
+      .build()
+      .unwrap()
+      .get(format!("{address}/"))
+      .send()
+      .await;
+    match expected.as_str() {
+      "reached" => {
+        assert_eq!(answer.unwrap().status(), 204);
+      }
+      "refused" => {
+        let error =
+          answer.expect_err("a root only the directory holds");
+        assert!(
+          format!("{error:?}").contains("UnknownIssuer"),
+          "{error:?}"
+        );
+      }
+      other => panic!("{SSL_CERT_DIR_CHILD}={other}"),
+    }
+  }
 
   #[test]
   fn remote_error_bodies_are_capped() {

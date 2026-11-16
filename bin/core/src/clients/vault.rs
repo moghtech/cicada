@@ -128,6 +128,16 @@ struct TokenKey {
 /// Vault rejects it, or [forget_token].
 static LOGIN_TOKENS: TokenCache<TokenKey> = TokenCache::new();
 
+/// How soon after its login a refused (403) token is taken to be
+/// refused by policy, not revoked: kept, and no new login made (see
+/// [Vault::send]). A minute: a policy denial costs at most one
+/// login per minute and slot however often it is hit (a device
+/// fingerprint of a Path mode mapping whose token lacks the metadata
+/// read made one per call), and a policy fixed on the Vault side
+/// reaches the next login within about as long. A token revoked in
+/// its first minute stays refused for what is left of it.
+const FRESH_LOGIN: Duration = Duration::from_secs(60);
+
 /// Drop every cached login token of the provider (any
 /// endpoint / login), so the next call logs in afresh. Call on
 /// provider-level writes (the endpoint / credential may have
@@ -749,9 +759,15 @@ impl Vault {
     )
   }
 
-  /// Send an authenticated request. A 403 on a reused AppRole
-  /// token (revoked, or expired ahead of its lease) drops it from
-  /// the shared cache and retries once with a fresh login.
+  /// Send an authenticated request. A 403 on a reused login token
+  /// (revoked, or expired ahead of its lease) drops it from the
+  /// shared cache and retries once with a fresh login, unless the
+  /// token was minted within [FRESH_LOGIN]: Vault answers a policy
+  /// denial with 403 too, and a token refused that soon after its
+  /// login is refused by policy (the 403 is the answer, no second
+  /// login is made). A denial lasting past the window logs in again
+  /// once per window at most, which also picks up a policy fixed
+  /// meanwhile.
   ///
   /// The endpoint may be another Cicada Core's Vault compatible
   /// API, which resolves the environment's mappings like its
@@ -784,9 +800,7 @@ impl Vault {
     if response.status() == reqwest::StatusCode::FORBIDDEN
       && self.forget_reused_token(token.expose_secret()).await
     {
-      debug!(
-        "Vault rejected a reused AppRole token, logging in again"
-      );
+      debug!("Vault rejected a reused login token, logging in again");
       let token = self.token().await?;
       return dispatch(
         &client,
@@ -861,16 +875,19 @@ impl Vault {
       .await
   }
 
-  /// Drop `token` from the shared slot if it is the token cached
-  /// there (a newer one, logged in meanwhile by another client, is
-  /// kept). False when this client does not share tokens: nothing
-  /// to retry with.
+  /// Drop the refused `token` from the shared slot if it is the
+  /// token cached there (a newer one, logged in meanwhile by another
+  /// client, is kept), unless it was minted within [FRESH_LOGIN].
+  /// Whether a retry can get another token: false when this client
+  /// does not share tokens, or the refused token is the cached one
+  /// and fresh (a policy answer).
   async fn forget_reused_token(&self, token: &str) -> bool {
     let Some(key) = self.token_key() else {
       return false;
     };
-    LOGIN_TOKENS.drop_token(&key, token).await;
-    true
+    LOGIN_TOKENS
+      .drop_token_unless_fresh(&key, token, FRESH_LOGIN)
+      .await
   }
 
   /// Acquire a call token for this client alone: a login when the
@@ -1834,9 +1851,14 @@ mod tests {
     assert!(!vault(None, Some("r")).forget_reused_token("t").await);
     let shared = vault(Some("test-provider"), Some("r"));
     let slot = token_slot(&shared).unwrap();
+    // Minted past the fresh login window.
+    let minted_at = std::time::Instant::now()
+      .checked_sub(FRESH_LOGIN * 2)
+      .unwrap();
     *slot.lock().await = Some(CachedToken {
       token: SecretString::from(String::from("t")),
       expires_at: None,
+      minted_at,
     });
     // Another client of the provider sees the token; a rejected
     // stale token leaves a newer one in place, a rejected current
@@ -1850,6 +1872,18 @@ mod tests {
     );
     assert!(other.forget_reused_token("t").await);
     assert!(slot.lock().await.is_none());
+    // A current one minted moments ago is kept: no retry (a policy
+    // answer).
+    *slot.lock().await = Some(CachedToken {
+      token: SecretString::from(String::from("fresh")),
+      expires_at: None,
+      minted_at: std::time::Instant::now(),
+    });
+    assert!(!other.forget_reused_token("fresh").await);
+    assert_eq!(
+      slot.lock().await.as_ref().unwrap().token.expose_secret(),
+      "fresh"
+    );
     // Provider writes drop the slot itself.
     forget_token("test-provider");
     assert!(!LOGIN_TOKENS.any(|key| key.provider == "test-provider"));
@@ -1900,6 +1934,81 @@ mod tests {
     forget_token("leased-provider");
   }
 
+  /// A 403 for a token logged in moments ago is the policy's
+  /// answer: no second login, and the token stays (two refusals in
+  /// a row cost one login). A 403 for an older token is its
+  /// revocation: dropped, logged in again, retried once.
+  #[tokio::test]
+  async fn policy_denials_of_fresh_tokens_log_in_once() {
+    use crate::db::tests::cicada_mock::MockCore;
+    use axum::http::StatusCode;
+    let mock = MockCore::start().await;
+    let login = |token: &str| {
+      mock.script(
+        "/v1/auth/approle/login",
+        StatusCode::OK,
+        &format!(
+          r#"{{"auth": {{"client_token": "{token}", "lease_duration": 3600}}}}"#
+        ),
+      )
+    };
+    let denied = || {
+      mock.script(
+        "/v1/secret/data/team-a/x",
+        StatusCode::FORBIDDEN,
+        r#"{"errors": ["permission denied"]}"#,
+      )
+    };
+    login("hvs.first");
+    denied();
+    denied();
+    let mut vault = Vault::new(
+      &mock.endpoint(),
+      "secret/team-a",
+      ProviderCredential::Inline("secret-id".into()),
+      Some(String::from("role")),
+    )
+    .unwrap();
+    vault.token_cache_key = Some(String::from("policy-provider"));
+    for _ in 0..2 {
+      let error = format!(
+        "{:#}",
+        vault.fetch_value("x", DEFAULT_FIELD).await.unwrap_err()
+      );
+      assert!(error.contains("403"), "{error}");
+    }
+    assert_eq!(mock.seen_at("/v1/auth/approle/login").len(), 1);
+    assert_eq!(mock.seen_at("/v1/secret/data/team-a/x").len(), 2);
+
+    // The same token past the window: a refusal drops it, the
+    // retry logs in and reads.
+    token_slot(&vault)
+      .unwrap()
+      .lock()
+      .await
+      .as_mut()
+      .unwrap()
+      .minted_at = std::time::Instant::now()
+      .checked_sub(FRESH_LOGIN * 2)
+      .unwrap();
+    denied();
+    login("hvs.second");
+    mock.script(
+      "/v1/secret/data/team-a/x",
+      StatusCode::OK,
+      r#"{"data": {"data": {"value": "read"}}}"#,
+    );
+    let value = vault.fetch_value("x", DEFAULT_FIELD).await.unwrap();
+    assert_eq!(value.as_deref().map(String::as_str), Some("read"));
+    assert_eq!(mock.seen_at("/v1/auth/approle/login").len(), 2);
+    let reads = mock.seen_at("/v1/secret/data/team-a/x");
+    assert_eq!(
+      reads.last().unwrap().header("x-vault-token"),
+      Some("hvs.second")
+    );
+    forget_token("policy-provider");
+  }
+
   /// A token is bound to where it was minted: a client of the same
   /// provider at another endpoint (the provider moved, while a
   /// client built from the old record kept logging in at the old
@@ -1924,6 +2033,7 @@ mod tests {
     *token_slot(&old).unwrap().lock().await = Some(CachedToken {
       token: SecretString::from(String::from("old-token")),
       expires_at: None,
+      minted_at: std::time::Instant::now(),
     });
     // Same endpoint (normalized) and role: shared.
     let same = vault("https://old.example/", "r");
