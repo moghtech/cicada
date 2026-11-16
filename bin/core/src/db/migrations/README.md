@@ -202,6 +202,11 @@ change the schema. It gets a migration that contains only that
 that each new field gets a decision about the level, although most
 fields have no migration.
 
+A new built-in role keeps the level, because a previous `ccore` does
+not change the row of a built-in role that it does not know. If a
+release removes a built-in role or changes its name, add the name to
+`RETIRED_BUILTIN_ROLES` and keep it there.
+
 If you are not sure, increase the level. You can correct a start
 that `ccore` rejects. You cannot correct a version that ignores a
 limit and gives no error. Write in the release notes that a
@@ -350,7 +355,9 @@ level, unless its removal causes no damage.
   that table. The variant does not change `updated_at` when only
   those columns change. The telemetry columns are
   `users.workload_subject`, `devices.last_seen_at`, and the sync
-  stamps of the filesystems and the providers.
+  stamps of the filesystems and the providers. The variant for the
+  users also ignores `users.totp_last_step`, which each TOTP login
+  writes.
 
   The envelope tables (nodes, secrets, checkpoints) use
   `envelope_bump_updated_at`. It does not change `updated_at` for a
@@ -402,7 +409,10 @@ level, unless its removal causes no damage.
 - **Encrypted envelopes**: four columns (`data_key`,
   `data_key_nonce`, `data_data`, `data_data_nonce`). If the envelope
   is optional, a CHECK makes sure that all four are set or that none
-  is set.
+  is set. The columns contain the text form of mogh_encryption. A
+  table for large data stores the ciphertext as bytes
+  (`data_data BYTEA`, the same as `nodes`), and Cicada changes the
+  form only at the database boundary (db::payload).
 
   One more column identifies the key that wraps the envelope. A
   CHECK in the two directions makes sure that this column is set

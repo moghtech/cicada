@@ -51,6 +51,7 @@ use uuid::Uuid;
 
 use crate::db::{
   config::{Config as _, ProviderConfig},
+  payload::payload_text,
   records::{CheckpointRecord, NodeRecord, SecretRecord, UserRecord},
 };
 
@@ -114,10 +115,25 @@ fn get_opt_ts(
   r.try_get::<Option<DateTime<Utc>>, _>(col)
 }
 
-/// Read a four-column encrypted envelope by its column prefix
-/// (`data` for entity data, `credential` for inline credentials,
-/// `totp` for a user's TOTP secret), if set (all-or-none enforced
-/// by CHECK constraints).
+/// The row's own `checkpoint_retention` (secrets, environments,
+/// nodes, filesystems): null inherits. The schema keeps it in
+/// `0..=MAX_CHECKPOINT_RETENTION`, so a value out of `u32` is a
+/// corrupt row.
+fn get_retention(r: &PgRow) -> mogh_error::Result<Option<u32>> {
+  r.try_get::<Option<i32>, _>("checkpoint_retention")?
+    .map(|value| {
+      u32::try_from(value)
+        .context("Invalid checkpoint_retention in database")
+    })
+    .transpose()
+    .map_err(Into::into)
+}
+
+/// Read a four-column encrypted envelope stored as text by its
+/// column prefix (`data` for the supporter key, `credential` for
+/// inline credentials, `totp` for a user's TOTP secret), if set
+/// (all-or-none enforced by CHECK constraints). The content rows
+/// keep their ciphertext as bytes: see [opt_encrypted_data].
 pub fn opt_envelope(
   r: &PgRow,
   prefix: &str,
@@ -149,11 +165,26 @@ pub fn keyed_credential(
   ))
 }
 
-/// Read the encrypted data envelope columns, if set.
+/// Read the encrypted data envelope of a content row (nodes,
+/// secrets, checkpoints), if set: `data_data` holds the ciphertext
+/// as bytes, read borrowed from the row and given back in the text
+/// form ([payload_text]). The supporter key's envelope is text
+/// throughout, see [opt_envelope].
 fn opt_encrypted_data(
   r: &PgRow,
-) -> sqlx::Result<Option<EncryptedData>> {
-  opt_envelope(r, "data")
+) -> mogh_error::Result<Option<EncryptedData>> {
+  let Some(key) = r.try_get::<Option<String>, _>("data_key")? else {
+    return Ok(None);
+  };
+  let data_nonce = r.try_get::<String, _>("data_data_nonce")?;
+  let data =
+    payload_text(r.try_get::<&[u8], _>("data_data")?, &data_nonce)?;
+  Ok(Some(EncryptedData {
+    key,
+    key_nonce: r.try_get("data_key_nonce")?,
+    data,
+    data_nonce,
+  }))
 }
 
 /// The workload identity rule a user belongs to, if any (both
@@ -509,6 +540,7 @@ pub fn filesystem_record(
     id: get_id::<FilesystemId>(r, "id")?,
     name: r.try_get("name")?,
     checkpointing: get_enum(r, "checkpointing")?,
+    checkpoint_retention: get_retention(r)?,
     interpolation: get_enum(r, "interpolation")?,
     encryption_key: get_opt_id::<EncryptionKeyId>(
       r,
@@ -550,8 +582,9 @@ pub fn archived_filesystem_list_item(
 /// which can hold large file contents: list queries must not ship
 /// it over the wire just to discard it (the old `OMIT data`).
 pub const NODE_BASE_COLS: &str = "id, filesystem, inode, parent, \
-  name, perm, kind, checkpointing, interpolation, encryption_key, \
-  synced_oid, size, archived, created_at, updated_at";
+  name, perm, kind, checkpointing, checkpoint_retention, \
+  interpolation, encryption_key, synced_oid, size, archived, \
+  created_at, updated_at";
 
 /// The derived `encryption_key_name` column: the name of the key
 /// `{table}.encryption_key` points at, null without one. Every
@@ -577,8 +610,9 @@ pub fn provider_name_col(table: &str, column: &str) -> String {
 /// [NODE_BASE_COLS] plus the node's `encryption_key_name` (see
 /// [key_name_col]), for an unaliased `FROM nodes`.
 pub const NODE_LIST_COLS: &str = "id, filesystem, inode, parent, \
-  name, perm, kind, checkpointing, interpolation, encryption_key, \
-  synced_oid, size, archived, created_at, updated_at, \
+  name, perm, kind, checkpointing, checkpoint_retention, \
+  interpolation, encryption_key, synced_oid, size, archived, \
+  created_at, updated_at, \
   (SELECT k.name FROM encryption_keys k \
   WHERE k.id = nodes.encryption_key) AS encryption_key_name";
 
@@ -637,6 +671,7 @@ pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
       .transpose()?,
     kind: get_enum(r, "kind")?,
     checkpointing: get_enum(r, "checkpointing")?,
+    checkpoint_retention: get_retention(r)?,
     interpolation: get_enum(r, "interpolation")?,
     encryption_key: get_opt_id::<EncryptionKeyId>(
       r,
@@ -679,6 +714,7 @@ pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
     perm: item.perm,
     kind: item.kind,
     checkpointing: item.checkpointing,
+    checkpoint_retention: item.checkpoint_retention,
     interpolation: item.interpolation,
     encryption_key: item.encryption_key,
     encryption_key_name: item.encryption_key_name,
@@ -704,6 +740,7 @@ pub fn environment_record(
     parent: get_opt_id::<EnvironmentId>(r, "parent")?,
     path: r.try_get("path")?,
     description: r.try_get("description")?,
+    checkpoint_retention: get_retention(r)?,
     encryption_key: get_opt_id::<EncryptionKeyId>(
       r,
       "encryption_key",
@@ -739,7 +776,8 @@ pub fn archived_environment_list_item(
 /// (`query::secret::environment_name_col`, or the join's
 /// `e.name AS environment_name`), which the mapper requires.
 pub const SECRET_LIST_COLS: &str = "secrets.id, secrets.name, \
-  secrets.environment, secrets.description, secrets.encryption_key, \
+  secrets.environment, secrets.description, \
+  secrets.checkpoint_retention, secrets.encryption_key, \
   secrets.archived, secrets.created_at, secrets.updated_at, \
   (SELECT k.name FROM encryption_keys k \
   WHERE k.id = secrets.encryption_key) AS encryption_key_name";
@@ -753,6 +791,7 @@ pub fn secret_list_item(
     environment: get_id::<EnvironmentId>(r, "environment")?,
     environment_name: r.try_get("environment_name")?,
     description: r.try_get("description")?,
+    checkpoint_retention: get_retention(r)?,
     encryption_key: get_opt_id::<EncryptionKeyId>(
       r,
       "encryption_key",
@@ -761,6 +800,38 @@ pub fn secret_list_item(
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
+    mapped: false,
+    mapping: None,
+    mapping_name: None,
+  })
+}
+
+/// A row of the secret listing with mapped names
+/// (`query::secret::list_secrets_with_mapped`): a stored secret
+/// ([secret_list_item]), or, where its `mapping` is set, a name the
+/// mapping serves (no id, the mapping's timestamps).
+pub fn listed_secret_item(
+  r: &PgRow,
+) -> mogh_error::Result<SecretListItem> {
+  let Some(mapping) = get_opt_id::<SecretMappingId>(r, "mapping")?
+  else {
+    return secret_list_item(r);
+  };
+  Ok(SecretListItem {
+    id: SecretId(String::new()),
+    name: r.try_get("name")?,
+    environment: get_id::<EnvironmentId>(r, "environment")?,
+    environment_name: r.try_get("environment_name")?,
+    description: String::new(),
+    checkpoint_retention: None,
+    encryption_key: None,
+    encryption_key_name: None,
+    archived: None,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+    mapped: true,
+    mapping: Some(mapping),
+    mapping_name: r.try_get("mapping_name")?,
   })
 }
 
@@ -772,6 +843,7 @@ pub fn secret_record(r: &PgRow) -> mogh_error::Result<SecretRecord> {
     environment: item.environment,
     environment_name: item.environment_name,
     description: item.description,
+    checkpoint_retention: item.checkpoint_retention,
     encryption_key: item.encryption_key,
     encryption_key_name: item.encryption_key_name,
     data: opt_encrypted_data(r)?,

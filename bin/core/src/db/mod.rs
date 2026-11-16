@@ -11,6 +11,7 @@ use tracing::{info, warn};
 use crate::config::core_config;
 
 pub mod config;
+pub mod payload;
 pub mod query;
 pub mod records;
 pub mod row;
@@ -143,7 +144,7 @@ pub async fn derive_core_id(
 
 /// The oldest Postgres the schema supports, as `server_version_num`:
 /// 15 (`NULLS NOT DISTINCT` on the audit log's read dedupe index;
-/// the key-chain walk's `CYCLE` clause needs 14).
+/// the environment chains' `CYCLE` clause needs 14).
 const MIN_SERVER_VERSION_NUM: i32 = 150000;
 
 /// The connected server's `server_version_num` (eg. 170004).
@@ -225,8 +226,10 @@ fn with_statement_timeout(
 /// `database.statement_timeout_secs` (60 by default). A migration
 /// on a big table (an index, a rewrite) may run longer, and one
 /// cancelled stops every start at it. The startup option outranks a
-/// role or database default too; a pooler dropping it (see
-/// [pin_read_committed]) leaves the server's own, as for the pool.
+/// role or database default too. A pooler dropping it (see
+/// [pin_read_committed]) would leave the server's own, the very
+/// timeout the docs tell an operator behind PgBouncer to set on the
+/// role: [run_migrations] sets 0 again with a statement.
 fn migration_options(options: PgConnectOptions) -> PgConnectOptions {
   options.options([("statement_timeout", "0")])
 }
@@ -237,12 +240,24 @@ fn migration_options(options: PgConnectOptions) -> PgConnectOptions {
 /// one rather than a bare connection: `Migrator::run` over a
 /// `&mut PgConnection` makes Core's startup future fail the `Send`
 /// bound of the spawn running it.)
+///
+/// Right after it connects, the connection runs
+/// `SET statement_timeout = 0` as well as carrying the startup
+/// option: the `SET` outranks a role or database default too, and a
+/// pooler passes it on where it drops the startup option. A session
+/// pooler keeps it for the connection's session, and session
+/// pooling is the mode the migrator's advisory lock needs anyway.
 async fn run_migrations(
   migrator: &sqlx::migrate::Migrator,
   options: &PgConnectOptions,
 ) -> mogh_error::Result<()> {
   let pool = PgPoolOptions::new()
     .max_connections(1)
+    .after_connect(|conn, _| {
+      Box::pin(async move {
+        conn.execute("SET statement_timeout = 0").await.map(|_| ())
+      })
+    })
     .connect_with(options.clone())
     .await
     .context("Failed to connect to database for the migrations")?;
@@ -1634,7 +1649,10 @@ mod version_tests {
   /// statement_timeout: a migration running longer than
   /// `database.statement_timeout_secs` (60 by default) is not
   /// cancelled, which would stop every start at it. On a pool
-  /// connection (1 s here) the same migration is.
+  /// connection (1 s here) the same migration is. A database (or
+  /// role) default does not reach the migrations either, also when
+  /// a pooler drops the startup option: the docs tell an operator
+  /// behind PgBouncer to set the timeout there.
   #[sqlx::test(migrations = false)]
   async fn migrations_run_without_the_statement_timeout(
     _pool_options: PgPoolOptions,
@@ -1660,11 +1678,34 @@ mod version_tests {
       .unwrap();
     let err = migrator.run(&pool).await.unwrap_err();
     assert!(format!("{err}").contains("statement timeout"), "{err}");
+
+    // The timeout as a database default: each new session without
+    // an option of its own gets it.
+    sqlx::query(
+      "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET \
+      statement_timeout = ''1s''', current_database()); END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     pool.close().await;
+    let bare = connect(base.clone(), 1).await.unwrap();
+    assert_eq!(pool_statement_timeout_ms(&bare).await.unwrap(), 1000);
+    bare.close().await;
 
     run_migrations(&migrator, &migration_options(base.clone()))
       .await
       .unwrap();
+    // Without the startup option, as behind a pooler dropping it,
+    // the statement the connection runs first still clears it.
+    std::fs::write(
+      dir.join("2_slow.sql"),
+      "SELECT pg_sleep(1.5); CREATE TABLE slow_migration_2 (id INT);",
+    )
+    .unwrap();
+    let migrator =
+      sqlx::migrate::Migrator::new(dir.as_path()).await.unwrap();
+    run_migrations(&migrator, &base).await.unwrap();
     let pool =
       connect(with_statement_timeout(base, 1), 1).await.unwrap();
     let applied: i64 = sqlx::query_scalar(
@@ -1673,8 +1714,12 @@ mod version_tests {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(applied, 1);
+    assert_eq!(applied, 2);
     sqlx::query("SELECT id FROM slow_migration")
+      .fetch_all(&pool)
+      .await
+      .unwrap();
+    sqlx::query("SELECT id FROM slow_migration_2")
       .fetch_all(&pool)
       .await
       .unwrap();

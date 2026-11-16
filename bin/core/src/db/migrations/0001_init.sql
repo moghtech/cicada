@@ -21,7 +21,10 @@
 --   `*_data`, `*_data_nonce`). One more column identifies the
 --   encryption key that wraps the data key. If the envelope is
 --   optional, a CHECK makes sure that all the columns are set or
---   that none is set.
+--   that none is set. The columns contain the text form of
+--   mogh_encryption (base64url). Only `data_data` of nodes,
+--   secrets, and checkpoints contains bytes (refer to
+--   nodes.data_data).
 -- * Encryption key indexes (`*_encryption_key`). They are for the
 --   RESTRICT check of a key purge, the in-use check of a key, and
 --   the rotation lists.
@@ -164,8 +167,9 @@ CREATE TABLE encryption_keys (
   -- The default key. Cicada encrypts new data with it when a
   -- request does not select a key. A maximum of one key has the
   -- flag (refer to encryption_keys_single_default). If no key has
-  -- it, the newest active key is the default. The archive of the
-  -- key clears the flag.
+  -- it, the active key with the earliest created_at is the
+  -- default. Thus a new key does not become the default. The
+  -- archive of the key clears the flag.
   is_default              BOOLEAN NOT NULL DEFAULT FALSE,
   -- The app key. This key encrypts the app secrets. The app secrets
   -- are the user TOTP secrets, the client secrets of stored login
@@ -183,8 +187,8 @@ CREATE TABLE encryption_keys (
   --   encryption_keys_single_app). If no key has it, the default
   --   key encrypts the new app secrets if it loads without an
   --   operator (refer to encryption_key_self_loading). If it does
-  --   not, the newest active key that loads without an operator
-  --   encrypts them.
+  --   not, the active key with the earliest created_at that loads
+  --   without an operator encrypts them.
   -- * The archive of the key clears the flag.
   is_app                  BOOLEAN NOT NULL DEFAULT FALSE,
   -- TRUE if the WrapKey request and the UnwrapKey request can use
@@ -478,37 +482,84 @@ CREATE VIEW encryption_key_edges AS
 -- The chain starts with the key and its provider. Then it continues
 -- with the bootstrap key of the provider and the provider of that
 -- key, until the chain stops. For a Split key, it continues through
--- each of its parts. The result is a tree, and a key that is on two
--- paths is in the result two times.
+-- each of its parts. A key is in the result one time, also if it is
+-- on two paths. `UNION` removes each row that occurs again, and the
+-- walk does not continue from it. As a result, the walk reads each
+-- key one time, and a loop does not make it continue without end.
+-- Two Split keys can have the same part, and then the number of
+-- paths can become two times larger at each level. The time of
+-- this walk increases with the number of keys, and not with the
+-- number of paths.
 --
--- The queries that use the function use EXISTS or read one row. If
--- a key occurs again on a path, the path stops there, and the row
--- of that key has `is_cycle` set.
+-- The result does not tell if the chain has a loop (refer to
+-- encryption_key_in_loop and encryption_key_chain_loops).
 --
 -- All of these use this one function: the loop trigger
 -- (ensure_acyclic_key_chain), encryption_key_self_loading, the
 -- login secret guards, and the first checks of the write API
 -- (key_chain_reaches_provider, key_chain_reaches_key).
 CREATE FUNCTION encryption_key_chain(start_key UUID)
-RETURNS TABLE (key_id UUID, provider_id UUID, is_cycle BOOLEAN)
+RETURNS TABLE (key_id UUID, provider_id UUID)
 LANGUAGE sql STABLE AS $$
   WITH RECURSIVE chain AS (
     SELECT k.id, k.provider FROM encryption_keys k
     WHERE k.id = start_key
-    UNION ALL
+    UNION
     SELECT k.id, k.provider FROM chain c
     JOIN encryption_key_edges e ON e.from_key = c.id
     JOIN encryption_keys k ON k.id = e.to_key
-  ) CYCLE id SET is_cycle USING visited
-  SELECT c.id, c.provider, c.is_cycle FROM chain c
+  )
+  SELECT c.id, c.provider FROM chain c
 $$;
 
--- TRUE if the key loads without an operator. The condition is that
--- no key on its load chain is a Memory key or an archived key. An
--- operator must enter a Memory key after each restart, and Cicada
--- does not load an archived key. The chain includes the key, and,
--- for a Split key, its parts and their chains. The chain must have
--- no loop. When no app key is set, the fallback for new app secrets
+-- TRUE if the key loads through itself, because it is on a loop.
+-- The condition is that a key on its load chain has an edge to the
+-- key. The function reads each key of the chain one time. The loop
+-- trigger (ensure_acyclic_key_chain) uses it.
+CREATE FUNCTION encryption_key_in_loop(id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM encryption_key_chain($1) c
+    JOIN encryption_key_edges e ON e.from_key = c.key_id
+    WHERE e.to_key = $1
+  )
+$$;
+
+-- TRUE if the load chain of the key has a loop. The loop can be
+-- after the key, and then it does not include the key.
+--
+-- In a chain without a loop, the number of edges of a path is less
+-- than the number of keys of the chain. A path with more edges goes
+-- through a key two times. The function follows all the paths of
+-- the chain until they have as many edges as the chain has keys.
+-- It records a key one time for each length of a path to it, and
+-- not one time for each path. If a path gets to that length, the
+-- chain has a loop. encryption_key_self_loading uses the function.
+CREATE FUNCTION encryption_key_chain_loops(start_key UUID)
+RETURNS BOOLEAN
+LANGUAGE sql STABLE AS $$
+  WITH RECURSIVE size AS (
+    SELECT count(*) AS keys FROM encryption_key_chain(start_key)
+  ), walk AS (
+    SELECT start_key AS id, 0::BIGINT AS depth
+    UNION
+    SELECT e.to_key, w.depth + 1 FROM walk w
+    JOIN encryption_key_edges e ON e.from_key = w.id
+    WHERE w.depth < (SELECT keys FROM size)
+  )
+  SELECT EXISTS (
+    SELECT 1 FROM walk WHERE depth = (SELECT keys FROM size)
+  )
+$$;
+
+-- TRUE if the key loads without an operator. The conditions are
+-- that no key on its load chain is a Memory key or an archived key,
+-- and that the chain has no loop. An operator must enter a Memory
+-- key after each restart, Cicada does not load an archived key, and
+-- a key on a loop waits for the load of that same key. The chain
+-- includes the key, and, for a Split key, its parts and their
+-- chains. When no app key is set, the fallback for new app secrets
 -- selects only such a key.
 CREATE FUNCTION encryption_key_self_loading(id UUID)
 RETURNS BOOLEAN
@@ -517,8 +568,9 @@ LANGUAGE sql STABLE AS $$
     AND NOT EXISTS (
       SELECT 1 FROM encryption_key_chain($1) c
       JOIN encryption_keys k ON k.id = c.key_id
-      WHERE c.is_cycle OR k.kind = 'Memory' OR k.archived IS NOT NULL
+      WHERE k.kind = 'Memory' OR k.archived IS NOT NULL
     )
+    AND NOT encryption_key_chain_loops($1)
 $$;
 
 -- The cipher that encrypted one layer of an envelope. The function
@@ -527,13 +579,16 @@ $$;
 -- that is 32 characters and 16 characters. The result is NULL if
 -- there is no nonce, or if no known cipher uses that length.
 --
--- The format marker of the ciphertext also identifies the cipher.
--- The marker is at the start of the ciphertext, but Postgres stores
--- the ciphertext of a file out of line (TOAST). A read of the
--- marker gets a chunk for each row. The nonce is a short column in
--- the row. If a new cipher has the same nonce length as a different
--- cipher, the marker becomes necessary. The lists and the counts of
--- the cipher conversion use this function (query::conversion).
+-- In the text form, the format marker of the ciphertext also
+-- identifies the cipher. The ciphertext in nodes, secrets, and
+-- checkpoints has no marker, and Cicada reads its cipher from the
+-- nonce length in the same way (db::payload). The nonce is a short
+-- column in the row. Postgres stores the ciphertext of a file out
+-- of line (TOAST), and a read of it gets a chunk for each row. If a
+-- new cipher has the same nonce length as a different cipher, these
+-- three tables must get a column for the cipher. The lists and the
+-- counts of the cipher conversion use this function
+-- (query::conversion).
 CREATE FUNCTION nonce_cipher(nonce TEXT)
 RETURNS TEXT
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
@@ -555,11 +610,13 @@ $$;
 -- a loop, because no row points at a new row. A share row can also
 -- close a loop on an INSERT, because a re-split makes new share
 -- rows for a key that is not new. Each loop that a write closes
--- goes through the row of that write. The check starts at that row:
--- a key starts at that key, a provider at its new bootstrap key,
--- and a share at its Split key. A key that occurs again in the
--- chain is the new loop. Because the check includes archived rows,
--- a restore cannot make a loop.
+-- goes through the row of that write, and through one key of that
+-- row. The check starts at that key. For a key, it is that key. For
+-- a provider, it is its new bootstrap key. For a share, it is its
+-- Split key. If that key loads through itself
+-- (encryption_key_in_loop), the write closes a loop. The check
+-- reads each key of the chain one time. Because the check includes
+-- archived rows, a restore cannot make a loop.
 --
 -- The advisory lock ('KeyChain' in ASCII) makes the check wait for
 -- all the other edge changes until their commit. Cicada operates at
@@ -582,9 +639,8 @@ BEGIN
   ELSE
     start_key := NEW.encryption_key;
   END IF;
-  SELECT k.name INTO looped FROM encryption_key_chain(start_key) c
-  JOIN encryption_keys k ON k.id = c.key_id
-  WHERE c.is_cycle LIMIT 1;
+  SELECT k.name INTO looped FROM encryption_keys k
+  WHERE k.id = start_key AND encryption_key_in_loop(start_key);
   IF looped IS NOT NULL THEN
     RAISE EXCEPTION 'Encryption key ''%'' would load through itself: '
       'its load chain (key -> provider -> bootstrap key -> ..., a '
@@ -663,6 +719,12 @@ CREATE TABLE users (
   -- recovery login removes one hash. The removal of TOTP removes
   -- all the hashes.
   totp_recovery_codes TEXT[] NOT NULL DEFAULT '{}',
+  -- The time step (RFC 6238) of the last TOTP code that Cicada
+  -- accepted for the user. Cicada rejects a code if its step is
+  -- equal to or less than this value. This lets each code operate
+  -- only one time, also after Cicada starts again. An enrollment
+  -- and the removal of TOTP set the column to NULL.
+  totp_last_step     BIGINT,
   -- TRUE if an external login does not include the second factor
   -- that the user has in Cicada. Then the second factor is the task
   -- of the provider. The external logins are the OIDC login, the
@@ -1306,6 +1368,13 @@ CREATE TABLE filesystems (
   encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   checkpointing   TEXT NOT NULL DEFAULT 'Enabled'
     CHECK (checkpointing IN ('Enabled', 'Disabled')),
+  -- The number of unnamed checkpoints that each file keeps, if the
+  -- file and its folders have no value (refer to
+  -- nodes.checkpoint_retention). If this column is NULL, the file
+  -- uses the default_checkpoint_retention setting of Cicada.
+  checkpoint_retention  INTEGER
+    CONSTRAINT filesystems_checkpoint_retention_range
+    CHECK (checkpoint_retention BETWEEN 0 AND 100000),
   interpolation   TEXT NOT NULL DEFAULT 'Brackets'
     CHECK (interpolation IN ('Brackets', 'CurlyBrackets', 'EnvVar', 'Disabled')),
   -- The source. A filesystem with a provider has a source.
@@ -1398,6 +1467,29 @@ CREATE TABLE nodes (
     CHECK (kind IN ('Folder', 'File')),
   checkpointing   TEXT NOT NULL DEFAULT 'Inherit'
     CHECK (checkpointing IN ('Inherit', 'Enabled', 'Disabled')),
+  -- The retention: the number of unnamed checkpoints that the file
+  -- keeps (N). When Cicada writes a checkpoint of a file, it keeps
+  -- the newest N unnamed checkpoints of the file and removes the
+  -- other unnamed checkpoints, in the same transaction
+  -- (query::checkpoint). It removes them in the same way as
+  -- DeleteCheckpoint, and the version numbers of the other
+  -- checkpoints do not change.
+  --
+  -- * NULL: the file uses the value of the nearest folder above it.
+  --   If no folder has a value, it uses the value of the
+  --   filesystem. If the filesystem has no value, it uses the
+  --   default_checkpoint_retention setting of Cicada.
+  -- * 0: the file keeps all its checkpoints.
+  --
+  -- A checkpoint with a name does not count, and Cicada does not
+  -- remove it. Cicada does not remove the newest checkpoint of a
+  -- file. The value of a folder is applicable to the files below
+  -- it. A lower value removes checkpoints only at the next
+  -- checkpoint of each file. secrets.checkpoint_retention is the
+  -- same for a secret.
+  checkpoint_retention  INTEGER
+    CONSTRAINT nodes_checkpoint_retention_range
+    CHECK (checkpoint_retention BETWEEN 0 AND 100000),
   interpolation   TEXT NOT NULL DEFAULT 'Inherit'
     CHECK (interpolation IN ('Inherit', 'Brackets', 'CurlyBrackets', 'EnvVar', 'Disabled')),
   -- The key that wraps the data key of the node. It is the key of
@@ -1409,7 +1501,14 @@ CREATE TABLE nodes (
   encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   data_key         TEXT,
   data_key_nonce   TEXT,
-  data_data        TEXT,
+  -- The ciphertext of the file, as bytes. The text form of a
+  -- ciphertext is a cipher marker and base64url, and it is
+  -- approximately 33 percent larger. This column contains the bytes
+  -- without the marker, because the length of data_data_nonce
+  -- identifies the cipher (refer to nonce_cipher). Cicada adds the
+  -- marker again when it reads the column (db::payload). The
+  -- data_data columns of secrets and checkpoints are the same.
+  data_data        BYTEA,
   data_data_nonce  TEXT,
   -- The marker of the source version for the data of a synced node.
   -- The sync writes it. A diff compares the markers and does not
@@ -1555,6 +1654,14 @@ CREATE TABLE environments (
   -- API, and the Terraform provider identify environments by path.
   path            TEXT NOT NULL,
   description     TEXT NOT NULL DEFAULT '',
+  -- The number of unnamed checkpoints that each secret of the
+  -- environment keeps, if the secret has no value (refer to
+  -- secrets.checkpoint_retention). If this column is NULL, the
+  -- secret uses the default_checkpoint_retention setting of Cicada.
+  -- A child environment does not use the value of its parent.
+  checkpoint_retention  INTEGER
+    CONSTRAINT environments_checkpoint_retention_range
+    CHECK (checkpoint_retention BETWEEN 0 AND 100000),
   -- The encryption key of the environment. It encrypts all the
   -- secrets in the environment. It operates the same as
   -- filesystems.encryption_key does for files. The derived count
@@ -1594,13 +1701,22 @@ CREATE TABLE secrets (
   environment     UUID NOT NULL
     REFERENCES environments(id) ON DELETE CASCADE,
   description     TEXT NOT NULL DEFAULT '',
+  -- The number of unnamed checkpoints that the secret keeps. It
+  -- operates the same as nodes.checkpoint_retention. If it is NULL,
+  -- the secret uses the value of its environment. If the
+  -- environment has no value, the secret uses the
+  -- default_checkpoint_retention setting of Cicada.
+  checkpoint_retention  INTEGER
+    CONSTRAINT secrets_checkpoint_retention_range
+    CHECK (checkpoint_retention BETWEEN 0 AND 100000),
   -- The key that wraps the data key of the secret. It is the key of
   -- the environment, but during a key rotation it can be the
   -- previous key (refer to nodes.encryption_key).
   encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   data_key         TEXT,
   data_key_nonce   TEXT,
-  data_data        TEXT,
+  -- The ciphertext as bytes (refer to nodes.data_data).
+  data_data        BYTEA,
   data_data_nonce  TEXT,
   archived        TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL,
@@ -1656,13 +1772,15 @@ CREATE TABLE checkpoints (
   description     TEXT NOT NULL DEFAULT '',
   -- The version number in the chain of the target, which only
   -- increases. The assign_checkpoint_version trigger sets it. The
-  -- chain of a secret is the full history of its values, because
-  -- each new secret and each value update writes a checkpoint. This
+  -- chain of a secret is the history of its values, because each
+  -- new secret and each value update writes a checkpoint. This
   -- gives each secret versions as in KV v2, and the
   -- Vault-compatible API supplies them (`/vault/v1`). The chain of
   -- a node contains only the writes that its checkpointing mode
   -- kept, or that the `checkpoint` override of a request kept.
-  -- Filesystems with a source write no checkpoints.
+  -- Filesystems with a source write no checkpoints. The retention
+  -- removes unnamed checkpoints from a chain (refer to
+  -- nodes.checkpoint_retention).
   version         INTEGER NOT NULL,
   -- The data envelope of the checkpoint, with the checkpoint id as
   -- associated data, and the key that wraps its data key. The two
@@ -1670,7 +1788,8 @@ CREATE TABLE checkpoints (
   encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   data_key         TEXT,
   data_key_nonce   TEXT,
-  data_data        TEXT,
+  -- The ciphertext as bytes (refer to nodes.data_data).
+  data_data        BYTEA,
   data_data_nonce  TEXT,
   -- Set when the Vault-compatible API destroys the version
   -- (`destroy/`). The row stays as a tombstone. The version keeps
@@ -1711,9 +1830,10 @@ CREATE TABLE checkpoints (
 -- subsequent checkpoints, because Vault clients cache version
 -- numbers. To prevent such a change, the assign_checkpoint_version
 -- trigger only counts up from the MAX at that time, and the MAX
--- includes tombstones. Because the native deletes and the Vault
--- destroy reject the newest checkpoint of a target, the MAX does
--- not decrease. Only the purge of the target removes it.
+-- includes tombstones. The native deletes and the Vault destroy
+-- reject the newest checkpoint of a target, and the retention does
+-- not remove it. As a result, the MAX does not decrease. Only the
+-- purge of the target removes it.
 --
 -- The trigger gives the numbers of a chain in the sequence in which
 -- Cicada writes the checkpoints, and the version sequence is the
@@ -2377,16 +2497,19 @@ CREATE TRIGGER encryption_keys_updated_at
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 -- users.workload_subject is telemetry: it tells which workload used
 -- the user last. Each token exchange writes it again, and many
--- repositories and refs can agree with one rule. That is not a
--- change of the user. A write that changes only this column does
--- not change updated_at, the same as for devices.last_seen_at.
+-- repositories and refs can agree with one rule. Each TOTP login
+-- writes users.totp_last_step. These writes are not a change of the
+-- user. A write that changes only these columns does not change
+-- updated_at, the same as for devices.last_seen_at.
 CREATE FUNCTION users_bump_updated_at() RETURNS trigger
 LANGUAGE plpgsql AS
 $$
 BEGIN
-  IF to_jsonb(NEW) - 'updated_at' - 'workload_subject'
+  IF to_jsonb(NEW)
+       - ARRAY['updated_at', 'workload_subject', 'totp_last_step']
      IS DISTINCT FROM
-     to_jsonb(OLD) - 'updated_at' - 'workload_subject'
+     to_jsonb(OLD)
+       - ARRAY['updated_at', 'workload_subject', 'totp_last_step']
   THEN
     NEW.updated_at = now();
   END IF;

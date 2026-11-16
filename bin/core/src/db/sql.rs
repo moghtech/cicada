@@ -14,6 +14,7 @@ use sqlx::{
 use uuid::Uuid;
 
 use super::config::{Config, ConfigPatch};
+use super::payload::payload_bytes;
 
 /// Maps the constraint violations a write can hit to the client
 /// error they are.
@@ -384,6 +385,30 @@ impl UpdateBuilder {
     self.any_set = true;
     self.qb.push(col).push(" = ").push_bind(val);
     self
+  }
+
+  /// Sets or clears the row's own `checkpoint_retention` (secrets,
+  /// environments, nodes, filesystems) as an update request asks:
+  /// `value` sets it, `clear: true` sets it back to NULL (inherit),
+  /// neither leaves it as it is. The handlers refuse the two at once
+  /// and a value out of range first
+  /// (`api::write::checkpoint::checked_retention_update`); the
+  /// schema's range check refuses the rest.
+  pub fn set_retention(
+    &mut self,
+    value: Option<u32>,
+    clear: Option<bool>,
+  ) -> &mut Self {
+    match (value, clear) {
+      (Some(value), _) => self.set(
+        "checkpoint_retention",
+        Some(i32::try_from(value).unwrap_or(i32::MAX)),
+      ),
+      (None, Some(true)) => {
+        self.set("checkpoint_retention", None::<i32>)
+      }
+      _ => self,
+    }
   }
 
   pub fn set_opt<T>(&mut self, col: &str, val: Option<T>) -> &mut Self
@@ -785,19 +810,29 @@ pub fn set_credential_envelope(
 /// An [UpdateBuilder] pre-populated with a new encrypted data
 /// envelope (`encryption_key` plus the four `data_*` columns):
 /// the shared shape of the checkpoint / node / secret data updates.
+/// The ciphertext is bound as bytes ([payload_bytes]), its text form
+/// dropped before the statement is built.
 pub fn encrypted_data_update(
   table: &str,
   encryption_key: Uuid,
   data: EncryptedData,
-) -> UpdateBuilder {
+) -> mogh_error::Result<UpdateBuilder> {
+  let EncryptedData {
+    key,
+    key_nonce,
+    data: text,
+    data_nonce,
+  } = data;
+  let bytes = payload_bytes(&text, &data_nonce)?;
+  drop(text);
   let mut update = UpdateBuilder::new(table);
   update
     .set("encryption_key", encryption_key)
-    .set("data_key", data.key)
-    .set("data_key_nonce", data.key_nonce)
-    .set("data_data", data.data)
-    .set("data_data_nonce", data.data_nonce);
-  update
+    .set("data_key", key)
+    .set("data_key_nonce", key_nonce)
+    .set("data_data", bytes)
+    .set("data_data_nonce", data_nonce);
+  Ok(update)
 }
 
 /// Sets struct fields on an [InsertBuilder], with the column name
@@ -1010,10 +1045,12 @@ pub const MAX_SEARCH_TERM_CHARS: usize = 256;
 /// each is one array element compared per row.
 pub const MAX_FILTER_GROUPS: usize = 100;
 
-/// Refuses (400) a group filter past [MAX_FILTER_GROUPS] groups, or
-/// with one longer than [MAX_SEARCH_TERM_CHARS] characters, like
+/// Refuses (400) a group filter (the request field `field`) past
+/// [MAX_FILTER_GROUPS] groups, or with one longer than
+/// [MAX_SEARCH_TERM_CHARS] characters or holding a NUL, like
 /// [check_search_terms]. The error never repeats a group.
 pub fn check_group_filter(
+  field: &str,
   groups: &[String],
 ) -> mogh_error::Result<()> {
   if groups.len() > MAX_FILTER_GROUPS {
@@ -1026,14 +1063,15 @@ pub fn check_group_filter(
     );
   }
   for group in groups {
-    check_search_term("A group to filter by", group)?;
+    check_search_term(&format!("A group in '{field}'"), group)?;
   }
   Ok(())
 }
 
 /// Refuses (400) search terms past the caps every query taking
 /// them relies on: more than [MAX_SEARCH_TERMS] terms, or one
-/// longer than [MAX_SEARCH_TERM_CHARS] characters. The read
+/// longer than [MAX_SEARCH_TERM_CHARS] characters (or holding a
+/// NUL, see [check_search_term]). The read
 /// dispatch checks every request's terms with it before the
 /// request resolves (`ReadRequest::check_bounds`), so no query
 /// building a [terms_clause] (or matching [terms_match]) sees
@@ -1051,16 +1089,19 @@ pub fn check_search_terms(
     );
   }
   for term in terms {
-    check_search_term("A search term", term)?;
+    check_search_term("A search term in 'terms'", term)?;
   }
   Ok(())
 }
 
 /// Refuses (400) one search term (or the Search keyword) longer
 /// than [MAX_SEARCH_TERM_CHARS] characters, see
-/// [check_search_terms]. `what` names it in the error, which never
-/// repeats it. Counting stops right past the cap, so an oversized
-/// term costs no more to refuse than an allowed one.
+/// [check_search_terms]. `what` names it and its request field in
+/// the error, which never repeats it. Counting stops right past the
+/// cap, so an oversized term costs no more to refuse than an
+/// allowed one. A term holding a NUL (U+0000) is refused too: it
+/// is bound as text, which cannot hold one in Postgres, and the
+/// statement would fail with the database's error as the message.
 pub fn check_search_term(
   what: &str,
   term: &str,
@@ -1070,6 +1111,15 @@ pub fn check_search_term(
       anyhow!(
         "{what} is too long: at most {MAX_SEARCH_TERM_CHARS} \
         characters"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if term.contains('\0') {
+    return Err(
+      anyhow!(
+        "{what} holds a NUL (U+0000), which cannot be searched \
+        for. Remove it."
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
