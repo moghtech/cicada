@@ -46,9 +46,19 @@ cmd = "CICADA_WRITE_CATALOG=1 cargo test -p cicada_client --test catalog"
 alias = "bc"
 cmd = "deno run --allow-all action/build.ts"
 
+[test-periphery-privileged]
+alias = "tpp"
+description = "runs Periphery's ignored privileged tests: the tmpfs mounts in a user namespace (unshare), the directories of another uid as root in a throwaway debian:trixie-slim container (docker)"
+cmd = '''
+bin=$(cargo test -p cicada_periphery --no-run 2>&1 | sed -n 's/.*unittests src\/main.rs (\(.*\))$/\1/p') &&
+bin=$(realpath "$bin") &&
+unshare -rm "$bin" --ignored --exact --test-threads=1 filesystem::tmpfs::tests::a_tmpfs_that_stays_in_this_namespace_is_refused filesystem::tmpfs::tests::a_tmpfs_is_mounted_on_the_directory_reached &&
+docker run --rm -v "$bin:/cperiphery-tests:ro" debian:trixie-slim /cperiphery-tests --ignored --exact --test-threads=1 filesystem::target::tests::a_leftover_directory_of_another_user_is_refused mount::tests::tolerates_root_owned_by_another_uid
+'''
+
 [e2e]
 description = "runs the whole end to end suite (docker, kubectl and Postgres needed, see e2e/README.md)"
-cmd = "CICADA_E2E=1 cargo test -p cicada_e2e -- --ignored --test-threads=1"
+cmd = "CICADA_E2E=1 cargo test -p cicada_e2e --no-fail-fast -- --ignored --test-threads=1"
 
 [e2e-kubernetes]
 alias = "e2ek"

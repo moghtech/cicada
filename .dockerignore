@@ -4,12 +4,14 @@
 # dist and binaries: local ones would only bloat the context, and
 # copied over a clean install they would change the build (a dev
 # checkout's `ui/.env.development` set the UI's Core host). Local
-# configuration, keys and data never belong in an image layer.
+# configuration, keys and data never belong in an image layer, and
+# neither does the repository's history (no build reads it).
 **/node_modules
 **/dist
 **/target
 target-*
 **/.env*
+.git
 .dev
 .cicada
 .claude
