@@ -15,7 +15,7 @@ use crate::{
     },
     sql::{Page, Sort},
   },
-  permission::Access,
+  permission::{Access, find_target, outside},
 };
 
 /// How `user:read` narrows what a client sees of the users: an
@@ -59,31 +59,19 @@ impl Resolve<ReadArgs> for GetUser {
     let access = Access::of(client).await?;
     access.require(Capability::UserRead)?;
     let scoped = user_scope(&access).is_some();
-    // Limited to named groups, as opposed to `*` (whose holder
-    // sees every non-admin anyway and gets the real 404, like the
-    // other permitted_* lookups).
-    let limited = matches!(user_scope(&access), Some(Some(_)));
-    let user = match find_user_entity(self.id).await {
-      // A reader of limited scope cannot probe which usernames
-      // exist outside its managed groups: a missing name (or id)
-      // answers the out-of-scope 403, like [permitted_environment]
-      // and the other name lookups.
-      Err(e) if limited && e.status == StatusCode::NOT_FOUND => {
-        return Err(
-          anyhow!("Permission denied: outside your managed groups")
-            .status_code(StatusCode::FORBIDDEN),
-        );
-      }
-      user => user?,
-    };
+    // A reader of limited scope cannot probe which usernames exist
+    // outside its managed groups (see find_target).
+    let user = find_target(
+      &access,
+      Capability::UserRead,
+      find_user_entity(self.id),
+    )
+    .await?;
     if scoped
       && (user.admin
         || !access.reaches(Capability::UserRead, &user.groups))
     {
-      return Err(
-        anyhow!("Permission denied: outside your managed groups")
-          .status_code(StatusCode::FORBIDDEN),
-      );
+      return Err(outside());
     }
     Ok(user)
   }

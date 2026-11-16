@@ -55,7 +55,10 @@ impl Resolve<ReadArgs> for GetDevice {
     let access = Access::of(client).await?;
     access.require(Capability::DeviceList)?;
     let mut device = query::device::get_device(&self.id.0).await?;
-    access.ensure_reaches(Capability::DeviceList, &device.groups)?;
+    access.ensure_reaches_target(
+      Capability::DeviceList,
+      &device.groups,
+    )?;
     registry::overlay_connection(&mut device);
     redact_unreached(&access, std::slice::from_mut(&mut device));
     Ok(device)
@@ -73,7 +76,10 @@ impl Resolve<ReadArgs> for ListHookRuns {
     access.require(Capability::DeviceRead)?;
     // 404 on an unknown device, not an empty list.
     let device = query::device::get_device(&self.device.0).await?;
-    access.ensure_reaches(Capability::DeviceRead, &device.groups)?;
+    access.ensure_reaches_target(
+      Capability::DeviceRead,
+      &device.groups,
+    )?;
     query::hook_run::list_hook_runs(
       id_uuid(&device.id)?,
       self.failed,

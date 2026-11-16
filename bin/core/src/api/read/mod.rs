@@ -524,9 +524,10 @@ impl ReadRequest {
   pub(crate) fn check_bounds(&self) -> mogh_error::Result<()> {
     use ReadRequest::*;
     match self {
-      Search(r) => {
-        check_search_term("The Search keyword", &r.keyword)
-      }
+      Search(r) => check_search_term(
+        "The Search keyword ('keyword')",
+        &r.keyword,
+      ),
 
       GetEnvironmentEnvFile(r) => {
         check_environment_references(&r.environments)
@@ -548,24 +549,24 @@ impl ReadRequest {
 
       ListGroups(r) => {
         check_search_terms(&r.terms)?;
-        check_group_filter(&r.names)
+        check_group_filter("names", &r.names)
       }
       ListUsers(r) => {
         check_search_terms(&r.terms)?;
-        check_group_filter(&r.groups)
+        check_group_filter("groups", &r.groups)
       }
       ListDevices(r) => {
         check_search_terms(&r.terms)?;
-        check_group_filter(&r.groups)
+        check_group_filter("groups", &r.groups)
       }
       ListHookRuns(r) => check_search_terms(&r.terms),
       ListOnboardingKeys(r) => {
         check_search_terms(&r.terms)?;
-        check_group_filter(&r.groups)
+        check_group_filter("groups", &r.groups)
       }
       ListPolicies(r) => {
         check_search_terms(&r.terms)?;
-        check_group_filter(&r.groups)
+        check_group_filter("groups", &r.groups)
       }
       ListFilesystems(r) => check_search_terms(&r.terms),
       ListArchivedFilesystems(r) => check_search_terms(&r.terms),
@@ -955,6 +956,8 @@ impl Resolve<ReadArgs> for GetCoreInfo {
       implied_group_access: implied.any(),
       user_implied_group_access: implied.users,
       device_implied_group_access: implied.devices,
+      default_checkpoint_retention: config
+        .default_checkpoint_retention,
     };
     Ok(info)
   }
@@ -970,20 +973,29 @@ impl Resolve<ReadArgs> for GetUsername {
     // Backs the UI's account switcher (a user naming, and picturing,
     // the logins stored in its browser): devices have no use for
     // usernames.
+    use cicada_client::entities::{
+      capability::Capability, user::UserId,
+    };
     client.users_only()?;
-    let user = get_user(&self.user_id).await?;
     // The own name needs nothing, another user's `user:list`
-    // reaching it.
+    // reaching it: required before the lookup, like every other
+    // read, so a caller without it cannot tell which ids are users.
+    // An admin's name too, unlike the other identity reads: admins
+    // show as the actors of the audit log, which `user:list` names.
     let own = client.as_user().is_ok_and(|caller| {
-      super::write::same_id(&caller.id, &user.id)
+      super::write::same_id(&caller.id, &UserId(self.user_id.clone()))
     });
-    if !own {
-      crate::permission::Access::of(client)
-        .await?
-        .ensure_reaches(
-          cicada_client::entities::capability::Capability::UserList,
-          &user.groups,
-        )?;
+    let access = if own {
+      None
+    } else {
+      let access = crate::permission::Access::of(client).await?;
+      access.require(Capability::UserList)?;
+      Some(access)
+    };
+    let user = get_user(&self.user_id).await?;
+    if let Some(access) = access {
+      access
+        .ensure_reaches_target(Capability::UserList, &user.groups)?;
     }
     Ok(GetUsernameResponse {
       username: user.username,
@@ -1153,6 +1165,9 @@ mod tests {
           "{kind}"
         );
       }
+      // A NUL: Postgres text cannot hold one. Refused naming the
+      // field, never with the database's error.
+      refused_naming(with(vec!["a", "b\0c"]), "'terms'", kind);
     }
     let search = |keyword: &str| {
       request("Search", &serde_json::json!({ "keyword": keyword }))
@@ -1163,6 +1178,42 @@ mod tests {
       search(&too_long).unwrap_err().status,
       axum::http::StatusCode::BAD_REQUEST
     );
+    refused_naming(search("a\0"), "'keyword'", "Search");
+    for (kind, field) in [
+      ("ListUsers", "groups"),
+      ("ListDevices", "groups"),
+      ("ListOnboardingKeys", "groups"),
+      ("ListPolicies", "groups"),
+      ("ListGroups", "names"),
+    ] {
+      let refused = request(
+        kind,
+        &serde_json::json!({ field: ["ops", "o\0ps"] }),
+      )
+      .check_bounds();
+      refused_naming(refused, &format!("'{field}'"), kind);
+    }
+  }
+
+  /// A 400 whose message names `field` and the NUL, and does not
+  /// repeat what was sent.
+  fn refused_naming(
+    result: mogh_error::Result<()>,
+    field: &str,
+    kind: &str,
+  ) {
+    let e = result.unwrap_err();
+    assert_eq!(
+      e.status,
+      axum::http::StatusCode::BAD_REQUEST,
+      "{kind}"
+    );
+    let message = format!("{:#}", e.error);
+    assert!(
+      message.contains(field) && message.contains("NUL"),
+      "{kind}: {message}"
+    );
+    assert!(!message.contains("ops"), "{kind}: {message}");
   }
 
   /// Metadata reads (names, ids, config, sizes) fire on every page
@@ -1178,6 +1229,7 @@ mod tests {
         page: None,
         sort_by: Default::default(),
         sort_desc: None,
+        local_only: false,
       }),
       ReadRequest::GetSecretInfo(GetSecretInfo {
         id: SecretId::from_u128(1),

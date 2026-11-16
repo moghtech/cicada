@@ -43,13 +43,74 @@ async fn ensure_node_read(
   inode: u64,
 ) -> mogh_error::Result<()> {
   let path = query::node::node_path(filesystem, inode).await?;
-  if access.allows_path(capability, filesystem, &path)
-    || (capability == Capability::FileList
-      && access.on_way_to(capability, filesystem, &path))
-  {
+  if reads_path(access, capability, filesystem, &path) {
     return Ok(());
   }
   Err(denied(capability))
+}
+
+/// Whether the client reads the node at `path` with `capability`
+/// (see [ensure_node_read]).
+fn reads_path(
+  access: &Access,
+  capability: Capability,
+  filesystem: &FilesystemId,
+  path: &str,
+) -> bool {
+  access.allows_path(capability, filesystem, path)
+    || (capability == Capability::FileList
+      && access.on_way_to(capability, filesystem, path))
+}
+
+/// The check of a lookup by inode, or by parent and name, before
+/// it runs, for a client holding `capability` on path entries of
+/// the filesystem alone: the node the request names must be one it
+/// reads ([reads_path]), and a node that does not exist (an inode
+/// of no node, a parent of no node) is the same 403 as one outside
+/// its entries, so it cannot map which inodes and names exist
+/// outside them. A client holding the filesystem whole sees every
+/// name in it, and gets the lookup's own 404. The node is checked
+/// again once found ([ensure_node_read]): it may have moved.
+async fn ensure_lookup(
+  access: &Access,
+  capability: Capability,
+  filesystem: &FilesystemId,
+  inode: Option<u64>,
+  parent: Option<u64>,
+  name: Option<&str>,
+) -> mogh_error::Result<()> {
+  if access.allows(capability, filesystem) {
+    return Ok(());
+  }
+  let path = match (inode, name) {
+    (Some(inode), _) => {
+      query::node::find_node_path(filesystem, inode).await?
+    }
+    (None, Some(name)) => {
+      query::node::find_node_path(filesystem, parent.unwrap_or(1))
+        .await?
+        .map(|parent| joined(&parent, name))
+    }
+    // Neither: the lookup's own 400.
+    (None, None) => return Ok(()),
+  };
+  match path {
+    Some(path)
+      if reads_path(access, capability, filesystem, &path) =>
+    {
+      Ok(())
+    }
+    _ => Err(denied(capability)),
+  }
+}
+
+/// The path of `name` in the folder at `parent` (`""`, the root).
+fn joined(parent: &str, name: &str) -> String {
+  if parent.is_empty() {
+    name.to_string()
+  } else {
+    format!("{parent}/{name}")
+  }
 }
 
 /// The path a lookup by path asks for, as the lookup walks it (its
@@ -107,9 +168,24 @@ impl Resolve<ReadArgs> for ListNodes {
     // lookups by inode, name or path).
     query::filesystem::ensure_active(&self.filesystem).await?;
     // Through path entries, the children they cover and the way
-    // down to them; a folder nothing is held at or below is a 403.
-    let parent =
-      query::node::node_path(&self.filesystem, self.parent).await?;
+    // down to them; a folder nothing is held at or below is a 403,
+    // and so is a parent of no node to a client not holding the
+    // filesystem whole (which could not tell the two apart
+    // otherwise). One holding it whole lists the nothing it has.
+    let parent = match query::node::find_node_path(
+      &self.filesystem,
+      self.parent,
+    )
+    .await?
+    {
+      Some(parent) => parent,
+      None
+        if access.allows(Capability::FileList, &self.filesystem) =>
+      {
+        String::new()
+      }
+      None => return Err(denied(Capability::FileList)),
+    };
     let names = match access.names_under(
       Capability::FileList,
       &self.filesystem,
@@ -211,6 +287,15 @@ impl Resolve<ReadArgs> for FindNode {
       std::mem::take(&mut self.environments),
     )
     .await?;
+    ensure_lookup(
+      &access,
+      Capability::FileRead,
+      &self.filesystem,
+      self.inode,
+      self.parent,
+      self.name.as_deref(),
+    )
+    .await?;
     let node = query::node::find_node(self).await?;
     ensure_node_read(
       &access,
@@ -238,6 +323,15 @@ impl Resolve<ReadArgs> for FindNodeMetadata {
       std::mem::take(&mut self.environments),
     )
     .await?;
+    ensure_lookup(
+      &access,
+      Capability::FileList,
+      &self.filesystem,
+      self.inode,
+      self.parent,
+      self.name.as_deref(),
+    )
+    .await?;
     // Only an interpolated read needs the contents (of a file: its
     // size is measured after interpolation). Without interpolation
     // the node is looked up without them, served with its stored
@@ -257,9 +351,18 @@ impl Resolve<ReadArgs> for FindNodeMetadata {
       return Ok(item);
     }
     let node = query::node::find_node(self.into_find_node()).await?;
+    // A file's interpolated size is a content read: `file:read` on
+    // it. On `file:list` the client would learn which secrets the
+    // file names (the size moves with them), and through a failed
+    // interpolation the placeholder names and `:?` messages of a
+    // file it may not read. A folder holds no contents: listed.
+    let capability = match node.kind {
+      NodeKind::File => Capability::FileRead,
+      NodeKind::Folder => Capability::FileList,
+    };
     ensure_node_read(
       &access,
-      Capability::FileList,
+      capability,
       &node.filesystem,
       node.inode,
     )
@@ -315,6 +418,26 @@ impl Resolve<ReadArgs> for GetFilesystemFiles {
     let access = Access::of(client).await?;
     access.ensure_touches(Capability::FileRead, &self.filesystem)?;
     let prefix = validate_subpath(&self.path)?;
+    // A path entry's holder reads under a folder it holds, or on
+    // the way down to one, whether or not it exists: any other
+    // folder is a 403 before the existence and kind checks below,
+    // so it cannot map which folders and files exist outside its
+    // entries. (Always passed by a client holding the filesystem
+    // whole, and for the root.)
+    let under = |prefix: &str| {
+      access.allows_path(
+        Capability::FileRead,
+        &self.filesystem,
+        prefix,
+      ) || access.on_way_to(
+        Capability::FileRead,
+        &self.filesystem,
+        prefix,
+      )
+    };
+    if !prefix.is_empty() && !under(&prefix) {
+      return Err(denied(Capability::FileRead));
+    }
     // The filesystem must exist and be active (404, like the sync
     // side): its nodes' rows are not archived with it, so listing
     // them directly would quietly serve an archived filesystem's

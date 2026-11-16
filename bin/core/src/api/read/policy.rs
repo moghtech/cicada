@@ -1,8 +1,5 @@
 use cicada_client::api::read::{GetPolicy, ListPolicies};
 use cicada_client::entities::capability::Capability;
-use mogh_error::{
-  AddStatusCodeError as _, StatusCode, anyhow::anyhow,
-};
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -11,7 +8,7 @@ use crate::{
     query::{self, policy::list_all_policies},
     sql::{Page, Sort},
   },
-  permission::Access,
+  permission::{Access, find_target},
 };
 
 /// The managed groups `policy:read` reaches: None for an admin (no
@@ -54,27 +51,17 @@ impl Resolve<ReadArgs> for GetPolicy {
     // Before the lookup: a caller without the capability cannot
     // tell which policies exist. Then the reach, like GetUser.
     access.require(Capability::PolicyRead)?;
-    let policy = match query::policy::get_policy(self.id).await {
-      // A reader of limited scope (named groups, not `*`, whose
-      // holder reaches every policy anyway) cannot probe which
-      // policy names exist outside its managed groups: a missing
-      // name (or id) answers the out-of-scope 403, like the other
-      // name lookups.
-      Err(e)
-        if matches!(policy_scope(&access), Some(Some(_)))
-          && e.status == StatusCode::NOT_FOUND =>
-      {
-        return Err(
-          anyhow!(
-            "Permission denied: the policy's groups are outside \
-            your managed groups"
-          )
-          .status_code(StatusCode::FORBIDDEN),
-        );
-      }
-      policy => policy?,
-    };
-    access.ensure_reaches_policy(
+    // A reader of limited scope cannot probe which policy names
+    // exist outside its managed groups (see find_target).
+    let policy = find_target(
+      &access,
+      Capability::PolicyRead,
+      query::policy::get_policy(self.id),
+    )
+    .await?;
+    // The same text as a missing one's: the refusal names none of
+    // the policy's groups.
+    access.ensure_reaches_target(
       Capability::PolicyRead,
       &policy.groups,
     )?;

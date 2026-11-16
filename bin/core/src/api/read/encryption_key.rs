@@ -5,7 +5,7 @@ use cicada_client::entities::encryption_key::{
   EncryptionKeyEntity, EncryptionKeyId, EncryptionKeyRecord,
 };
 use data_encoding::BASE64;
-use mogh_encryption::{EnvelopeEncryptedData, Zeroizing, aead};
+use mogh_encryption::{Zeroizing, aead};
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_error::{AddStatusCode as _, AddStatusCodeError as _};
 use mogh_resolver::Resolve;
@@ -334,8 +334,8 @@ async fn kms_key(
     return Err(
       anyhow!(
         "Encryption key '{}' does not serve the WrapKey / \
-        UnwrapKey api (an admin sets the kms flag with \
-        UpdateEncryptionKey)",
+        UnwrapKey api (a client with encryption_key:custody \
+        on the key sets the kms flag with UpdateEncryptionKey)",
         key.name
       )
       .status_code(StatusCode::FORBIDDEN),
@@ -415,21 +415,14 @@ impl Resolve<ReadArgs> for WrapKey {
     // prefix, never the bare context: blobs and this Core's row
     // envelopes must stay cryptographically disjoint (see
     // [kms::wrap_aad]).
-    let EnvelopeEncryptedData { key, data } = aead::envelope_encrypt(
+    let envelope = aead::envelope_encrypt(
       &plaintext,
       &loaded.key,
       &kms::wrap_aad(&self.context),
       loaded.cipher,
     )?;
     Ok(WrapKeyResponse {
-      blob: kms::encode_blob(
-        &cicada_client::entities::EncryptedData {
-          key: key.data,
-          key_nonce: key.nonce,
-          data: data.data,
-          data_nonce: data.nonce,
-        },
-      )?,
+      blob: kms::encode_blob(&crate::encryption::stored(envelope))?,
     })
   }
 }
@@ -444,16 +437,7 @@ impl Resolve<ReadArgs> for UnwrapKey {
     let data = kms::decode_blob(&self.blob)
       .status_code(StatusCode::BAD_REQUEST)?;
     let (key, loaded) = kms_key(client, &self.key).await?;
-    let envelope = EnvelopeEncryptedData {
-      key: mogh_encryption::EncryptedData {
-        data: data.key,
-        nonce: data.key_nonce,
-      },
-      data: mogh_encryption::EncryptedData {
-        data: data.data,
-        nonce: data.data_nonce,
-      },
-    };
+    let envelope = crate::encryption::envelope_of(data);
     // Decrypted with the material loaded above (never a reload),
     // so a failure here is the blob's alone — and never echoed:
     // the blob simply does not unwrap under this key.

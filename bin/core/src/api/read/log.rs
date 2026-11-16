@@ -27,15 +27,26 @@ use crate::{
   permission::Access,
 };
 
-/// What the client sees of the trail: everything for an admin
-/// (None), else the records of what its other capabilities list
-/// ([LogVisibility]): a record shows when the client lists its
-/// target, its own records always, and the records without a
-/// target (logins, failed lookups) when it reaches their actor.
-async fn visibility(
+/// The `log:read` gate of the trail's reads, and what the client
+/// sees of it ([visibility]), from one resolution of its grants.
+async fn readable_logs(
   client: &Client,
 ) -> mogh_error::Result<Option<LogVisibility>> {
   let access = Access::of(client).await?;
+  access.require(Capability::LogRead)?;
+  visibility(client, &access)
+}
+
+/// What the client sees of the trail, by its `access`: everything
+/// for an admin (None), else the records of what its other
+/// capabilities list ([LogVisibility]): a record shows when the
+/// client lists its target, its own records always, and the
+/// records without a target (logins, failed lookups) when it
+/// reaches their actor.
+fn visibility(
+  client: &Client,
+  access: &Access,
+) -> mogh_error::Result<Option<LogVisibility>> {
   if matches!(access, Access::Admin) {
     return Ok(None);
   }
@@ -45,16 +56,16 @@ async fn visibility(
   Ok(Some(LogVisibility {
     actor: id_uuid(&user.id)?,
     environments: uuids::<EnvironmentId>(
-      &access,
+      access,
       Capability::EnvironmentList,
     )?,
-    secrets: uuids::<EnvironmentId>(&access, Capability::SecretList)?,
+    secrets: uuids::<EnvironmentId>(access, Capability::SecretList)?,
     mappings: uuids::<EnvironmentId>(
-      &access,
+      access,
       Capability::MappingList,
     )?,
     filesystems: uuids::<FilesystemId>(
-      &access,
+      access,
       Capability::FilesystemList,
     )?,
     // The filesystems held whole: a path entry shows no records.
@@ -65,13 +76,10 @@ async fn visibility(
       .map(ids_uuid)
       .transpose()?,
     encryption_keys: uuids::<EncryptionKeyId>(
-      &access,
+      access,
       Capability::EncryptionKeyList,
     )?,
-    providers: uuids::<ProviderId>(
-      &access,
-      Capability::ProviderList,
-    )?,
+    providers: uuids::<ProviderId>(access, Capability::ProviderList)?,
     // Core's own rows go with reading every user.
     system: users
       .as_ref()
@@ -166,8 +174,7 @@ impl Resolve<ReadArgs> for ListLogs {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.require(Capability::LogRead).await?;
-    let visibility = visibility(client).await?;
+    let visibility = readable_logs(client).await?;
     let filters = LogFilters {
       operations: self.operations,
       actors: filter_ids(&self.actors),
@@ -217,8 +224,7 @@ impl Resolve<ReadArgs> for GetActivity {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.require(Capability::LogRead).await?;
-    let visibility = visibility(client).await?;
+    let visibility = readable_logs(client).await?;
     let days = self.days.unwrap_or(7).clamp(1, 90);
     let top = self.top.unwrap_or(10).clamp(1, 100);
     // Postgres takes ' Europe/Berlin' as an unknown zone,

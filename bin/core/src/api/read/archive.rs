@@ -2,7 +2,7 @@ use cicada_client::api::read::{ArchiveItem, ListArchive};
 use cicada_client::entities::{
   Iso8601Timestamp, capability::Capability,
   encryption_key::EncryptionKeyId, environment::EnvironmentId,
-  provider::ProviderId,
+  filesystem::FilesystemId, provider::ProviderId,
 };
 use mogh_resolver::Resolve;
 
@@ -19,9 +19,9 @@ use crate::{
 /// The whole archive in one request, merged most recently archived
 /// first. The policy scoped kinds (filesystems, nodes,
 /// environments, secrets) are listed with exactly the narrowing of
-/// their ListArchived* resolvers, from the client's filesystem /
-/// secret access resolved once instead of once per resolver, and so
-/// are the providers and encryption keys.
+/// their ListArchived* resolvers, from the client's access resolved
+/// once instead of once per resolver, and so are the providers and
+/// encryption keys.
 impl Resolve<ReadArgs> for ListArchive {
   async fn resolve(
     self,
@@ -31,29 +31,36 @@ impl Resolve<ReadArgs> for ListArchive {
     // Like the other cross-family aggregate reads (Search,
     // GetCounts): a user surface, not for devices.
     client.users_only()?;
-    // Clients only see the archives of the filesystems /
-    // environments whose contents they list (see
-    // ListArchivedFilesystems, ListArchivedNodes,
-    // ListArchivedEnvironments and ListArchivedSecrets), from one
-    // resolution of the client's grants.
+    // Clients only see the archived filesystems / environments
+    // they list (`filesystem:list`, `environment:list`), and the
+    // archived nodes / secrets of the filesystems / environments
+    // whose contents they list (`file:list`, `secret:list`), like
+    // ListArchivedFilesystems, ListArchivedEnvironments,
+    // ListArchivedNodes and ListArchivedSecrets, from one resolution
+    // of the client's grants.
     let access = Access::of(client).await?;
     access.require(Capability::ArchiveList)?;
-    // The filesystems whose files the client lists, whole or
-    // through a path entry, and the archived nodes its path entries
-    // cover.
+    let filesystems =
+      access.granted::<FilesystemId>(Capability::FilesystemList);
+    // The filesystems whose files the client lists, whole, and the
+    // archived nodes its path entries cover.
     let files = access.file_scope(Capability::FileList);
     let nodes = files.covered_nodes().await?;
-    let filesystems = files.touched();
-    let environments = access
-      .granted::<EnvironmentId>(Capability::SecretList)
-      .as_deref()
-      .map(ids_uuid)
-      .transpose()?;
+    let environment_ids = |capability| {
+      access
+        .granted::<EnvironmentId>(capability)
+        .as_deref()
+        .map(ids_uuid)
+        .transpose()
+    };
+    let environments = environment_ids(Capability::EnvironmentList)?;
+    let secret_environments =
+      environment_ids(Capability::SecretList)?;
     // Unpaginated: the archive page renders and filters the whole
     // listing client side.
     let (mut filesystems, nodes, mut environments, secrets) = tokio::try_join!(
       query::filesystem::list_archived_filesystems(
-        filesystems.clone(),
+        filesystems,
         &[],
         Page::ALL,
       ),
@@ -64,12 +71,12 @@ impl Resolve<ReadArgs> for ListArchive {
         Page::ALL
       ),
       query::environment::list_archived_environments(
-        environments.clone(),
+        environments,
         &[],
         Page::ALL,
       ),
       query::secret::list_archived_secrets(
-        environments,
+        secret_environments,
         &[],
         Page::ALL
       ),

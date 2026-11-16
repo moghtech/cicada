@@ -15,7 +15,10 @@ impl Resolve<ReadArgs> for ListRecoveryKeys {
     access.require(Capability::DeviceRead)?;
     // 404 on an unknown device, not an empty list.
     let device = query::device::get_device(&self.device.0).await?;
-    access.ensure_reaches(Capability::DeviceRead, &device.groups)?;
+    access.ensure_reaches_target(
+      Capability::DeviceRead,
+      &device.groups,
+    )?;
     query::recovery_key::list_recovery_keys(&device.id).await
   }
 }

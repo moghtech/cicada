@@ -16,7 +16,7 @@ use crate::{
 };
 
 pub(crate) mod read;
-mod requirement;
+pub(crate) mod requirement;
 mod vault;
 pub(crate) mod write;
 
@@ -29,6 +29,7 @@ pub(crate) use read::secret::environments_fingerprint;
 #[cfg(test)]
 pub(crate) use vault::{
   vault_auth_suite, vault_capability_suite, vault_kv_suite,
+  vault_retention_suite,
 };
 #[cfg(test)]
 pub(crate) use write::WriteArgs;
@@ -150,15 +151,22 @@ fn hide_auth_server_errors() -> mogh_error::HideServerErrorDetailsLayer
 
 /// The supporter key api (mogh_supporter), nested at `/supporter`:
 /// the badge's signed key for every user, its management for
-/// admins. Authenticated like the auth management api. Its server
-/// errors reach the caller with their top-level message alone (the
-/// causes are in Core's log), as the auth router's logins: the
-/// authentication runs inside it.
+/// admins. Authenticated like the auth management api, see
+/// [hide_supporter_server_errors] for its server errors.
 pub(crate) fn supporter_router() -> Router {
-  mogh_supporter::server::router::<CicadaAuthImpl>().layer(
-    mogh_error::hide_server_error_details(
-      mogh_error::ServerErrorDetail::Message,
-    ),
+  mogh_supporter::server::router::<CicadaAuthImpl>()
+    .layer(hide_supporter_server_errors())
+}
+
+/// How the supporter router answers a server error (5xx): with its
+/// top-level message alone, the causes only in Core's log, as the
+/// auth router's logins. The authentication runs inside the router,
+/// so any bearer reaches its errors, and the causes of a database
+/// error name internals (the connection target, the query).
+fn hide_supporter_server_errors()
+-> mogh_error::HideServerErrorDetailsLayer {
+  mogh_error::hide_server_error_details(
+    mogh_error::ServerErrorDetail::Message,
   )
 }
 
@@ -276,12 +284,6 @@ mod tests {
     assert_eq!(traceparent(&Client::User(user), &headers), None);
   }
 
-  /// The `/read/{Type}` and `/write/{Type}` routes build their
-  /// request with [mogh_error::variant_request]: a name no request
-  /// has, or params of the wrong shape, are the caller's error
-  /// (`422`, as the tagged routes' body extractor answers), never a
-  /// `500`, and the error never repeats a param's value (a secret's
-  /// value is a param of the secret writes).
   /// The auth router keeps a server error's causes from the routes
   /// which answer anyone (their top-level message stays, Core's own
   /// or a reason meant for the user), and leaves the management
@@ -333,6 +335,52 @@ mod tests {
     }
   }
 
+  /// The supporter router keeps a server error's causes from every
+  /// route (any bearer reaches them): its top-level message stays.
+  #[tokio::test]
+  async fn supporter_server_errors_are_hidden() {
+    use axum::{body::Body, routing::post};
+    use mogh_error::{
+      AddStatusCode as _,
+      anyhow::{Context as _, anyhow},
+    };
+    use tower::ServiceExt as _;
+    async fn failing() -> mogh_error::Result<()> {
+      Err(anyhow!("db.internal:5432 refused the connection"))
+        .context("Failed to get user")
+        .status_code(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+    }
+    let app = Router::new()
+      .route("/read/GetSupporterKey", post(failing))
+      .route("/write/UpdateSupporterKey", post(failing))
+      .layer(hide_supporter_server_errors());
+    for path in ["/read/GetSupporterKey", "/write/UpdateSupporterKey"]
+    {
+      let response = app
+        .clone()
+        .oneshot(
+          axum::http::Request::post(path)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+      assert_eq!(response.status(), 500, "{path}");
+      let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+      let body = String::from_utf8(body.to_vec()).unwrap();
+      assert!(body.contains("Failed to get user"), "{path}: {body}");
+      assert!(!body.contains("db.internal"), "{path}: {body}");
+    }
+  }
+
+  /// The `/read/{Type}` and `/write/{Type}` routes build their
+  /// request with [mogh_error::variant_request]: a name no request
+  /// has, or params of the wrong shape, are the caller's error
+  /// (`422`, as the tagged routes' body extractor answers), never a
+  /// `500`, and the error never repeats a param's value (a secret's
+  /// value is a param of the secret writes).
   #[test]
   fn variant_requests_refuse_bad_params_as_client_errors() {
     use mogh_error::variant_request;

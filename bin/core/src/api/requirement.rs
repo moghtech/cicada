@@ -268,6 +268,8 @@ pub(crate) fn node_update(request: &UpdateNode) -> Vec<Capability> {
       (
         request.perm.is_some()
           || request.checkpointing.is_some()
+          || request.checkpoint_retention.is_some()
+          || request.clear_checkpoint_retention.is_some()
           || request.interpolation.is_some(),
         FileUpdate,
       ),
@@ -286,6 +288,8 @@ pub(crate) fn environment_update(
     &[
       (
         request.description.is_some()
+          || request.checkpoint_retention.is_some()
+          || request.clear_checkpoint_retention.is_some()
           || request.encryption_key.is_some(),
         EnvironmentUpdate,
       ),
@@ -304,6 +308,8 @@ pub(crate) fn filesystem_update(
     &[
       (
         request.checkpointing.is_some()
+          || request.checkpoint_retention.is_some()
+          || request.clear_checkpoint_retention.is_some()
           || request.interpolation.is_some()
           || request.encryption_key.is_some(),
         FilesystemUpdate,
@@ -329,7 +335,12 @@ pub(crate) fn secret_update(
 ) -> Vec<Capability> {
   parts(
     &[
-      (request.description.is_some(), SecretUpdate),
+      (
+        request.description.is_some()
+          || request.checkpoint_retention.is_some()
+          || request.clear_checkpoint_retention.is_some(),
+        SecretUpdate,
+      ),
       (request.environment.is_some(), SecretMove),
       (request.name.is_some(), SecretRename),
     ],
@@ -503,7 +514,8 @@ impl ReadRequest {
 
       // ==== NODE ====
       // Interpolating a size or contents needs `secret:read` on each
-      // environment as well.
+      // environment as well, and a file's interpolated size
+      // `file:read` on the file (checked once it is found).
       ListNodes(_) | GetNodeInfo(_) | FindNodeMetadata(_)
       | ListArchivedNodes(_) => needs(FileList),
       GetNode(_)

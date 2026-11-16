@@ -46,8 +46,10 @@ impl Resolve<ReadArgs> for GetOnboardingKey {
     access.require(Capability::OnboardingKeyList)?;
     let mut key =
       query::onboarding_key::get_onboarding_key(&self.id.0).await?;
-    access
-      .ensure_reaches(Capability::OnboardingKeyList, &key.groups)?;
+    access.ensure_reaches_target(
+      Capability::OnboardingKeyList,
+      &key.groups,
+    )?;
     redact_unreached(&access, std::slice::from_mut(&mut key));
     Ok(key)
   }

@@ -26,12 +26,13 @@ use strum::IntoEnumIterator as _;
 
 use crate::{
   api::read::ReadArgs,
-  auth::middleware::Client,
+  auth::middleware::{Client, MINTS_CREDENTIALS},
   db::{query, sql::parse_id},
   permission::{
-    Access, GrantSource, Scope, SourcedGrant, implied_group_access,
-    permitted_encryption_key, permitted_environment,
-    permitted_filesystem, sourced_grants_of, within,
+    Access, GrantSource, Scope, SourcedGrant, find_target,
+    implied_group_access, outside, permitted_encryption_key,
+    permitted_environment, permitted_filesystem, sourced_grants_of,
+    within,
   },
 };
 
@@ -110,8 +111,11 @@ impl Resolve<ReadArgs> for GetEffectiveAccess {
 /// handlers decide it: an admin holds everything, a device the
 /// secret and file capabilities alone, an identity capability
 /// reaches a principal whose groups all fall within the managed
-/// groups of its grants (never an admin), and a disabled principal
-/// is refused whatever its grants give.
+/// groups of its grants (never an admin, but for `user:list`:
+/// GetUsername names an admin too, as admins show as the actors of
+/// the audit log), a disabled principal is refused whatever its
+/// grants give, and so is a workload user a capability minting
+/// credentials ([MINTS_CREDENTIALS]).
 impl Resolve<ReadArgs> for ExplainAccess {
   async fn resolve(
     self,
@@ -138,6 +142,7 @@ impl Resolve<ReadArgs> for ExplainAccess {
       response.denial = Some(AccessDenial::DeviceCapability);
       false
     } else if matches!(target, Target::Principal { admin: true, .. })
+      && self.capability != Capability::UserList
     {
       response.denial = Some(AccessDenial::AdminTarget);
       false
@@ -175,9 +180,16 @@ impl Resolve<ReadArgs> for ExplainAccess {
       }
       granted
     };
-    response.allowed = granted && principal.enabled;
+    // Refused after the grants matched, whatever they give: a
+    // disabled principal by the authentication itself, a workload
+    // user by every write minting a credential.
+    let mints = principal.workload
+      && MINTS_CREDENTIALS.contains(&self.capability);
+    response.allowed = granted && principal.enabled && !mints;
     if granted && !principal.enabled {
       response.denial = Some(AccessDenial::Disabled);
+    } else if granted && mints {
+      response.denial = Some(AccessDenial::WorkloadCredential);
     }
     Ok(response)
   }
@@ -193,6 +205,8 @@ struct Principal {
   groups: Vec<String>,
   /// A user, else a device.
   user: bool,
+  /// The user of a workload identity rule.
+  workload: bool,
 }
 
 impl Principal {
@@ -234,6 +248,7 @@ async fn principal(
         name: user.username,
         enabled: user.enabled,
         admin: user.admin,
+        workload: user.workload.is_some(),
         groups: user.groups,
         user: true,
       })
@@ -252,6 +267,7 @@ async fn principal(
         name: device.name,
         enabled: device.enabled,
         admin: false,
+        workload: false,
         groups: device.groups,
         user: false,
       })
@@ -275,8 +291,14 @@ async fn visible_user(
     return query::user::find_user_entity(caller.id.0.clone()).await;
   }
   access.require(Capability::UserRead)?;
-  let user =
-    query::user::find_user_entity(reference.to_string()).await?;
+  // A caller of limited scope cannot probe which usernames exist
+  // outside its managed groups, as with GetUser.
+  let user = find_target(
+    access,
+    Capability::UserRead,
+    query::user::find_user_entity(reference.to_string()),
+  )
+  .await?;
   if !sees_user(access, user.admin, &user.groups) {
     return Err(outside());
   }
@@ -300,11 +322,6 @@ fn sees_user(
 ) -> bool {
   matches!(access, Access::Admin)
     || (!admin && access.reaches(Capability::UserRead, groups))
-}
-
-fn outside() -> mogh_error::Error {
-  anyhow!("Permission denied: outside your managed groups")
-    .status_code(StatusCode::FORBIDDEN)
 }
 
 /// What [ExplainAccess] checks the capability on, resolved.
@@ -444,7 +461,13 @@ async fn target(
       if policy_area =>
     {
       access.require(Capability::PolicyRead)?;
-      let policy = query::policy::get_policy(reference).await?;
+      // Nor policy names, as with GetPolicy.
+      let policy = find_target(
+        access,
+        Capability::PolicyRead,
+        query::policy::get_policy(reference),
+      )
+      .await?;
       if !access.reaches(Capability::PolicyRead, &policy.groups) {
         return Err(outside());
       }
@@ -634,19 +657,26 @@ impl GrantsOf<'_> {
         ..Default::default()
       };
     }
-    let name = |id: String| {
-      let name = match kind {
-        // The managed groups are group names already.
-        ScopeKind::ManagedGroup => id.clone(),
-        // A resource gone since the grant was resolved names
-        // itself.
-        _ => self
-          .of
-          .names
-          .get(&id)
-          .cloned()
-          .unwrap_or_else(|| id.clone()),
+    // The managed groups are group names and prefix entries as
+    // written, whatever they look like (a group may be named like a
+    // resource id, a subtree or a path entry): each one an id named
+    // by itself.
+    if kind == ScopeKind::ManagedGroup {
+      let ids = scope.explicit_ids();
+      return Named {
+        names: ids.clone(),
+        ids,
+        ..Default::default()
       };
+    }
+    // A resource gone since the grant was resolved names itself.
+    let name = |id: String| {
+      let name = self
+        .of
+        .names
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| id.clone());
       (id, name)
     };
     let sorted = |ids: Vec<String>| {

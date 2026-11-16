@@ -5,6 +5,7 @@ use cicada_client::api::read::{
   GetEnvironmentEnvFileResponse, GetEnvironmentSecrets,
   GetEnvironmentsFingerprint, GetEnvironmentsFingerprintResponse,
   GetSecret, GetSecretInfo, ListArchivedSecrets, ListSecrets,
+  ListSecretsResponse, UnreadSecretMapping,
 };
 use cicada_client::entities::{
   Iso8601Timestamp,
@@ -23,7 +24,9 @@ use crate::{
     query,
     sql::{Page, Sort, ids_uuid},
   },
-  encryption::{decrypt_secret, into_plain, strict_secret_value},
+  encryption::{
+    decrypt_secret, into_plain, read_secret, strict_secret_value,
+  },
   env_file::EnvFileEntry,
   permission::{
     Access, ensure_permission, hide_archived_in_environment,
@@ -125,8 +128,9 @@ impl EnvironmentRefusal {
 /// environment is refused just like an ungranted one (403, see
 /// [permitted_environment]) unless it is an id the client is
 /// granted; those, and unscoped clients, get the 404. An
-/// environment named again stays in the list: where it counts is
-/// the reader's rule (see [last_places], [expand_requested]).
+/// environment named again stays in the list: the readers keep it
+/// once, at its first place (see [first_places],
+/// [expand_requested]).
 async fn resolve_permitted_environments(
   client: &Client,
   references: &[String],
@@ -216,19 +220,117 @@ impl Resolve<ReadArgs> for ListSecrets {
               .collect::<Vec<_>>()
           };
           if environments.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ListSecretsResponse::default());
           }
           environments
         }
       };
-    query::secret::list_secrets(
+    let (mapped, unread_mappings) = if self.local_only {
+      (Vec::new(), Vec::new())
+    } else {
+      mapped_names(&environments).await?
+    };
+    let secrets = query::secret::list_secrets_with_mapped(
       &environments,
+      &mapped,
       &self.terms,
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
     )
-    .await
+    .await?;
+    Ok(ListSecretsResponse {
+      secrets,
+      unread_mappings,
+    })
   }
+}
+
+/// How many secret mappings ListSecrets reads at once: a listing of
+/// many environments waits for its slowest provider, not for the
+/// sum of them, without asking every provider at once.
+const CONCURRENT_MAPPING_READS: usize = 8;
+
+/// The names the secret mappings of `environments` (every active
+/// environment for an empty list) serve, for ListSecrets: each
+/// environment's own mappings (inherited names are not listed, as
+/// for stored secrets), read by the rule the Vault API's LIST reads
+/// them by (`secret_providers::served_names`: the provider cache,
+/// else the remote store; the names an env file cannot carry left
+/// out), each name once per environment, the lowest position's
+/// (as the export resolves it). A mapping that cannot be read fails
+/// nothing: its names are missing, and it is returned beside them
+/// with its failure as the Vault API reports it
+/// (`secret_providers::mapping_failure`).
+async fn mapped_names(
+  environments: &[EnvironmentId],
+) -> mogh_error::Result<(
+  Vec<query::secret::MappedName>,
+  Vec<UnreadSecretMapping>,
+)> {
+  use futures_util::{StreamExt as _, stream};
+  use std::collections::HashSet;
+
+  let served =
+    query::secret_mapping::mapped_environments(environments).await?;
+  let chains =
+    query::secret_mapping::mappings_for_environments(&served).await?;
+  // Every mapping of every chain, in chain order per environment.
+  let mappings = served
+    .iter()
+    .filter_map(|environment| chains.get(&environment.0))
+    .flatten()
+    .collect::<Vec<_>>();
+  // The futures collected first: a closure in the stream's type
+  // would be asked to be general over the borrows' lifetimes.
+  let reads = mappings
+    .iter()
+    .map(|(mapping, provider)| {
+      crate::secret_providers::served_names(mapping, provider)
+    })
+    .collect::<Vec<_>>();
+  let read = stream::iter(reads)
+    .buffered(CONCURRENT_MAPPING_READS)
+    .collect::<Vec<_>>()
+    .await;
+  let mut mapped = Vec::new();
+  let mut unread = Vec::new();
+  let mut claimed: HashSet<(&str, String)> = HashSet::new();
+  for ((mapping, _), names) in mappings.iter().zip(read) {
+    match names {
+      Ok(names) => {
+        let environment =
+          crate::db::sql::id_uuid(&mapping.environment)?;
+        let mapping_id = crate::db::sql::id_uuid(&mapping.id)?;
+        for name in names {
+          if claimed
+            .insert((mapping.environment.0.as_str(), name.clone()))
+          {
+            mapped.push(query::secret::MappedName {
+              environment,
+              name,
+              mapping: mapping_id,
+            });
+          }
+        }
+      }
+      Err(e) => {
+        let e = crate::secret_providers::mapping_failure(
+          e,
+          mapping,
+          "enumerate",
+        );
+        unread.push(UnreadSecretMapping {
+          mapping: mapping.id.clone(),
+          mapping_name: mapping.name.clone(),
+          environment: mapping.environment.clone(),
+          environment_name: mapping.environment_name.clone(),
+          status: e.status.as_u16(),
+          error: format!("{:#}", e.error),
+        });
+      }
+    }
+  }
+  Ok((mapped, unread))
 }
 
 impl Resolve<ReadArgs> for GetSecretInfo {
@@ -281,7 +383,9 @@ impl Resolve<ReadArgs> for GetSecret {
       "No secret found with given ID",
     )
     .await?;
-    decrypt_secret(secret).await
+    // 409 for a value under a key awaiting initialization, never a
+    // `data: null` read as an empty secret (see read_secret).
+    read_secret(secret).await
   }
 }
 
@@ -302,7 +406,7 @@ impl Resolve<ReadArgs> for FindSecret {
     .await?;
     let secret =
       query::secret::find_secret(&self.name, &environment.id).await?;
-    decrypt_secret(secret).await
+    read_secret(secret).await
   }
 }
 
@@ -392,7 +496,7 @@ pub(crate) async fn resolved_environment_entries(
   local_only: bool,
 ) -> mogh_error::Result<Vec<EnvFileEntry>> {
   let environments = if local_only {
-    last_places(requested)
+    first_places(requested)
       .into_iter()
       .map(|environment| (environment, false))
       .collect()
@@ -481,7 +585,7 @@ pub(crate) async fn resolved_environment_entries(
         chain_entries.push(entries);
       }
     }
-    // Taken: every environment is listed once (see [last_places]
+    // Taken: every environment is listed once (see [first_places]
     // and [expand_requested]).
     let secrets = secrets_by_environment
       .remove(&environment.id.0)
@@ -520,22 +624,22 @@ pub(crate) async fn resolved_environment_entries(
   Ok(entries)
 }
 
-/// The environments in request order, each at its last place only
-/// (`x, y, x` -> `y, x`): a `local_only` export lets a later
-/// environment win the names they share, so an environment listed
-/// twice wins again at its second place, which its last place
-/// alone serves exactly the same, reading and decrypting it once.
-fn last_places(
+/// The environments in request order, each at its first place only
+/// (`x, y, x` -> `x, y`), read and decrypted once: where an
+/// environment named again counts in every read naming environments
+/// (the inheriting export, interpolation, the fingerprint), as both
+/// export requests document. `local_only` filters what is read (no
+/// ancestors, no mappings), never the order: kept at its last place,
+/// a repeated environment won the names it shares with the ones
+/// between, and the two views of one request differed.
+fn first_places(
   environments: Vec<EnvironmentRecord>,
 ) -> Vec<EnvironmentRecord> {
   let mut seen = std::collections::HashSet::new();
-  let mut kept = environments
+  environments
     .into_iter()
-    .rev()
     .filter(|environment| seen.insert(environment.id.0.clone()))
-    .collect::<Vec<_>>();
-  kept.reverse();
-  kept
+    .collect()
 }
 
 /// The requested environments expanded to their ancestor chains

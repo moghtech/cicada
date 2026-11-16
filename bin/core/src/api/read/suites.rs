@@ -108,11 +108,13 @@ async fn seeded_memory_key(
   )
   .await
   .unwrap();
-  crate::encryption::encryption_keys().insert(
-    key.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [byte; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &key.id.0,
+      mogh_encryption::Key::from_bytes(&mut [byte; 32]),
+      Default::default(),
+    )
+    .unwrap();
   key
 }
 
@@ -125,6 +127,7 @@ async fn environment_with(
 ) -> EnvironmentId {
   let environment =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from(name),
       description: String::new(),
@@ -135,6 +138,7 @@ async fn environment_with(
     .id;
   for (name, value) in secrets {
     CreateSecret {
+      checkpoint_retention: None,
       name: String::from(*name),
       environment: environment.clone(),
       description: String::new(),
@@ -225,6 +229,9 @@ fn list_secrets(terms: Vec<String>) -> ReadRequest {
     page: None,
     sort_by: Default::default(),
     sort_desc: None,
+    // The stored secrets alone: a listing of every environment
+    // would read the other suites' secret mappings too.
+    local_only: true,
   })
 }
 
@@ -324,9 +331,8 @@ fn env_secrets(
 ///   one reference longer than MAX_ENVIRONMENT_REFERENCE_BYTES) is
 ///   a 400 for each of the seven reads, recorded nowhere;
 /// - an environment named again serves nothing new: it is read and
-///   recorded once (the merge keeps its rules: a `local_only`
-///   export lets it win again at its last place, an inheriting one
-///   expands it at its first);
+///   recorded once, and counts at its first place, `local_only` or
+///   not (`local_only` filters what is read, never the order);
 /// - a refused export answers the refused references once each,
 ///   and records one record per environment named: a refused one's
 ///   names its own refusal, the others' that another one was
@@ -531,12 +537,12 @@ pub(crate) async fn environment_list_suite() {
     );
   }
 
-  // A repeated environment is read and recorded once. Where it
-  // counts is the merge's rule: `rlist-a, rlist-b, rlist-a` under
-  // `local_only` wins again at its last place (SHARED from
-  // `rlist-a`), the inheriting export expands it at its first
-  // (SHARED from `rlist-b`).
-  for (local_only, shared) in [(true, "from-a"), (false, "from-b")] {
+  // A repeated environment is read and recorded once, and counts
+  // at its first place: `rlist-a, rlist-b, rlist-a` serves SHARED
+  // from `rlist-b`, `local_only` or not, as the docs of both
+  // requests say (`local_only` once kept it at its last place, so
+  // SHARED from `rlist-a`).
+  for (local_only, shared) in [(true, "from-b"), (false, "from-b")] {
     let reader = user_client(
       &format!("rlist-reader-{local_only}"),
       true,
@@ -627,6 +633,7 @@ async fn node(
   kind: NodeKind,
 ) -> NodeRecord {
   query::node::create_node(query::node::CreateNodeQuery {
+    checkpoint_retention: None,
     filesystem: filesystem.clone(),
     parent,
     name: String::from(name),
@@ -649,6 +656,7 @@ async fn node(
 /// walks likewise.
 pub(crate) async fn node_lookup_suite() {
   let fs = query::filesystem::create_filesystem(CreateFilesystem {
+    checkpoint_retention: None,
     source_environments: None,
     name: String::from("rlookup-fs"),
     checkpointing: None,
@@ -834,6 +842,7 @@ pub(crate) async fn grant_resolution_suite() {
   use crate::permission::GRANT_RESOLUTIONS;
 
   let fs = query::filesystem::create_filesystem(CreateFilesystem {
+    checkpoint_retention: None,
     source_environments: None,
     name: String::from("rgrants-fs"),
     checkpointing: None,
@@ -849,6 +858,7 @@ pub(crate) async fn grant_resolution_suite() {
   let file = node(&fs.id, 1, "app.env", NodeKind::File).await;
   let environment =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("rgrants-env"),
       description: String::new(),
@@ -949,6 +959,7 @@ pub(crate) async fn node_info_suite() {
   let admin = user_client("rinfo-admin", true, Vec::new()).await;
   let key = seeded_memory_key("rinfo-key", 211).await;
   let fs = CreateFilesystem {
+    checkpoint_retention: None,
     source_environments: None,
     name: String::from("rinfo-fs"),
     checkpointing: None,
@@ -963,6 +974,7 @@ pub(crate) async fn node_info_suite() {
   .await
   .unwrap();
   let file = CreateNode {
+    checkpoint_retention: None,
     filesystem: fs.id.clone(),
     parent: 1,
     name: String::from("rinfo.txt"),
