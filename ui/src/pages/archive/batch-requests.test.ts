@@ -77,25 +77,35 @@ describe("ARCHIVE_KINDS", () => {
 });
 
 /** One selected row of every archived type, plus an External key
- * (living on a provider) next to the plain key. */
+ * (living on a provider) and a Split key next to the plain key. */
 const ROWS = [
   ...ALL.map((type) => ({ type, id: `${type} id` })),
   { type: "Encryption Key" as const, id: "external key id", provider: "p" },
+  { type: "Encryption Key" as const, id: "split key id", split: true },
 ];
 
 /** The steps of the batch requests for `action` over ROWS, the
- * encryption keys told apart by whether they live on a provider. */
+ * encryption keys told apart by their step. */
 function steps(action: "batchRestore" | "batchDelete") {
   return batchRequests(action, ROWS).map(({ type, ids }) =>
     type === "Encryption Key"
       ? ids.includes("external key id")
         ? "External Key"
-        : "Key"
+        : ids.includes("split key id")
+          ? "Split Key"
+          : "Key"
       : type,
   );
 }
 
-type Step = Exclude<ArchivedType, "Encryption Key"> | "External Key" | "Key";
+type Step =
+  | Exclude<ArchivedType, "Encryption Key">
+  | "External Key"
+  | "Split Key"
+  | "Key";
+
+/** The three kinds of key steps. */
+const KEYS = ["Key", "External Key", "Split Key"] as const;
 
 describe("batchRequests", () => {
   const order = (action: "batchRestore" | "batchDelete") => {
@@ -133,7 +143,10 @@ describe("batchRequests", () => {
     before("Provider", "Filesystem");
     before("Provider", "Environment");
     before("Provider", "Secret");
-    for (const key of ["Key", "External Key"] as const) {
+    // A Split key needs its parts active, local or External ones.
+    before("Key", "Split Key");
+    before("External Key", "Split Key");
+    for (const key of KEYS) {
       before(key, "Filesystem");
       before(key, "Environment");
       before(key, "Folder");
@@ -149,13 +162,16 @@ describe("batchRequests", () => {
   it("purges what references an item before it", () => {
     const before = order("batchDelete");
     // The foreign keys hold a key until everything under it is gone.
-    for (const key of ["Key", "External Key"] as const) {
+    for (const key of KEYS) {
       before("Secret", key);
       before("File", key);
       before("Folder", key);
       before("Environment", key);
       before("Filesystem", key);
     }
+    // A Split key holds a share under each part.
+    before("Split Key", "Key");
+    before("Split Key", "External Key");
     // A provider refuses to go while keys live on it, and holds its
     // bootstrap key.
     before("External Key", "Provider");
@@ -170,5 +186,42 @@ describe("batchRequests", () => {
 
   it("purges in the reverse of the restore order", () => {
     expect(steps("batchDelete")).toEqual(steps("batchRestore").reverse());
+  });
+
+  /** A Split key over External parts, archived with the parts and
+   * their provider: each step is a batch of its own, the Split key's
+   * after the parts' (restore) and before them (purge). */
+  it("restores a Split key after its External parts, and purges it first", () => {
+    const rows = [
+      { type: "Encryption Key" as const, id: "prod", split: true },
+      { type: "Encryption Key" as const, id: "vault-a", provider: "vault" },
+      { type: "Encryption Key" as const, id: "vault-b", provider: "vault" },
+      { type: "Provider" as const, id: "vault" },
+    ];
+    expect(batchRequests("batchRestore", rows)).toEqual([
+      { type: "Provider", ids: ["vault"] },
+      { type: "Encryption Key", ids: ["vault-a", "vault-b"] },
+      { type: "Encryption Key", ids: ["prod"] },
+    ]);
+    expect(batchRequests("batchDelete", rows)).toEqual([
+      { type: "Encryption Key", ids: ["prod"] },
+      { type: "Encryption Key", ids: ["vault-a", "vault-b"] },
+      { type: "Provider", ids: ["vault"] },
+    ]);
+  });
+
+  it("restores a Split key after its local parts, and purges it first", () => {
+    const rows = [
+      { type: "Encryption Key" as const, id: "prod", split: true },
+      { type: "Encryption Key" as const, id: "disk-a" },
+    ];
+    expect(batchRequests("batchRestore", rows)).toEqual([
+      { type: "Encryption Key", ids: ["disk-a"] },
+      { type: "Encryption Key", ids: ["prod"] },
+    ]);
+    expect(batchRequests("batchDelete", rows)).toEqual([
+      { type: "Encryption Key", ids: ["prod"] },
+      { type: "Encryption Key", ids: ["disk-a"] },
+    ]);
   });
 });

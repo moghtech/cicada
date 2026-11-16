@@ -5,7 +5,7 @@ import {
   useSetTitle,
   useWrite,
 } from "@/lib/hooks";
-import { holds, mayName, RENAME_NAMING_RULE, useMyAccess } from "@/lib/access";
+import { holds, mayName, renameNamingRule, useMyAccess } from "@/lib/access";
 import { has } from "@/lib/capabilities";
 import { ICONS } from "@/lib/icons";
 import {
@@ -14,7 +14,7 @@ import {
   mayCreateUnder,
   mayMove,
   mayMoveUnder,
-  MOVE_READ_RULE,
+  moveRule,
   splitPath,
 } from "@/lib/environment";
 import { validateEnvironmentName } from "@/lib/names";
@@ -39,6 +39,11 @@ import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import EnvironmentPath from "@/components/environment-path";
 import FullEnvironmentModal from "@/components/full-environment-modal";
 import DescriptionInput from "@/components/description-input";
+import {
+  CheckpointRetentionSetting,
+  type RetentionUpdate,
+  useDefaultRetentionInherit,
+} from "@/components/checkpoint-retention";
 import LogsSection from "@/components/logs-table";
 import CreateEnvironment from "@/create/environment";
 import { ListToolbar, useEntityList } from "@/components/entity-list";
@@ -77,15 +82,16 @@ export default function EnvironmentPage() {
   // page holds this record alone, so Core refuses the rest.
   const canUpdate = has(environment, "environment:update");
   // A group named like the environment's path reads it without a
-  // policy: while implied group access is on, a new name takes
-  // `secret:read` on it too (Core's naming rule).
+  // policy: while implied group access is on, a new name takes what
+  // that group gets there too (Core's naming rule, [mayName]).
   const access = useMyAccess();
   const implied = useImpliedGroupAccess();
   const named =
     !!environment && mayName(access, "secret:read", environment.id, implied);
   const canRename = has(environment, "environment:rename") && named;
-  // A move takes `secret:read` in every configuration ([mayMove]).
-  const canMove = mayMove(environment);
+  // A move takes `secret:read` in every configuration, and the
+  // naming rule's capabilities while implied access is on ([mayMove]).
+  const canMove = mayMove(environment, implied);
   // Said once the client's access is in: until then its read is
   // unknown.
   const namingLocked =
@@ -240,12 +246,12 @@ export default function EnvironmentPage() {
 
           {namingLocked && (
             <Text c="dimmed" fz="sm">
-              {RENAME_NAMING_RULE["secret:read"]}
+              {renameNamingRule("secret:read", implied)}
             </Text>
           )}
           {moveLocked && (
             <Text c="dimmed" fz="sm">
-              {MOVE_READ_RULE}
+              {moveRule(implied)}
             </Text>
           )}
 
@@ -308,14 +314,13 @@ function ChildrenSection({
   environment: Types.EnvironmentRecord;
 }) {
   // Creating takes `environment:create` (global) and
-  // `environment:attach` on this environment, with `secret:read`
-  // while implied group access is on ([mayCreateUnder]). Archiving
-  // takes `environment:delete` on each child.
+  // `environment:attach` on this environment, with the naming rule's
+  // capabilities while implied group access is on ([mayCreateUnder]).
+  // Archiving takes `environment:delete` on each child.
   const access = useMyAccess();
   const implied = useImpliedGroupAccess();
   const canCreate =
-    holds(access, "environment:create") &&
-    mayCreateUnder(environment, implied.users || implied.devices);
+    holds(access, "environment:create") && mayCreateUnder(environment, implied);
 
   const list = useEntityList({
     list: "ListEnvironments",
@@ -375,8 +380,9 @@ function ChildrenSection({
 }
 
 /** The environment-wide configuration: the description, the parent
- * the environment inherits from, and the encryption key every secret
- * in the environment encrypts under. */
+ * the environment inherits from, the encryption key every secret in
+ * the environment encrypts under, and how many checkpoints each of
+ * them keeps. */
 function Config({
   environment,
   editable,
@@ -385,20 +391,24 @@ function Config({
   saving,
 }: {
   environment: Types.EnvironmentRecord;
-  /** `environment:update`: the description and the key. */
+  /** `environment:update`: the description, the key and the
+   * checkpoint retention. */
   editable: boolean;
-  /** `environment:move` and `secret:read` ([mayMove]): the parent. */
+  /** What a move takes ([mayMove]): the parent. */
   movable: boolean;
-  onSave: (update: {
-    parent?: string;
-    description?: string;
-    encryption_key?: string;
-  }) => Promise<unknown>;
+  onSave: (
+    update: {
+      parent?: string;
+      description?: string;
+      encryption_key?: string;
+    } & RetentionUpdate,
+  ) => Promise<unknown>;
   saving: boolean;
 }) {
   const [newParent, setNewParent] = useState<string>();
   const [newKey, setNewKey] = useState<string>();
   const unrotated = Number(environment.unrotated_secrets ?? 0);
+  const retentionInherit = useDefaultRetentionInherit();
   // The root is `""`, on the record (no parent) as in the update
   // (move to the root).
   const currentParent = environment.parent ?? "";
@@ -419,7 +429,7 @@ function Config({
     <Section
       title="Configuration"
       icon={<ICONS.Config size="1.3rem" />}
-      description="The description, parent and encryption key of the environment."
+      description="The settings of the environment."
       mt="md"
     >
       <Stack gap="md">
@@ -529,6 +539,17 @@ function Config({
               </Group>
             )}
           </Group>
+        </InfoRow>
+        {/* A parent's is not inherited: an empty one takes Cicada's
+            default. */}
+        <InfoRow label="Checkpoint Retention" align="center">
+          <CheckpointRetentionSetting
+            stored={environment.checkpoint_retention}
+            inherit={retentionInherit}
+            editable={editable}
+            onSave={onSave}
+            saving={saving}
+          />
         </InfoRow>
       </Stack>
     </Section>

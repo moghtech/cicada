@@ -95,6 +95,7 @@ function serve(forbidden: string[] = []) {
       case "GetCoreInfo":
         return {
           title: "Cicada",
+          default_checkpoint_retention: 10,
           implied_group_access: mocks.implied,
           user_implied_group_access: mocks.implied,
           device_implied_group_access: mocks.implied,
@@ -146,14 +147,16 @@ function serve(forbidden: string[] = []) {
     if (type !== "UpdateEnvironment") {
       throw new Error(`unexpected write ${type}`);
     }
-    const { id, ...update } = params as {
+    const { id, clear_checkpoint_retention, ...update } = params as {
       id: string;
       name?: string;
       parent?: string;
+      clear_checkpoint_retention?: boolean;
     };
     const index = ENVIRONMENTS.findIndex((e) => e.id === id);
     const before = ENVIRONMENTS[index];
     const after = { ...before, ...update };
+    if (clear_checkpoint_retention) delete after.checkpoint_retention;
     // A rename or move changes the path of the environment and of
     // its whole subtree.
     const parent = ENVIRONMENTS.find((e) => e.id === after.parent);
@@ -176,7 +179,9 @@ const renderPage = (at: string) =>
 /** The Configuration section's rows. The children table renders
  * its "Encryption Key" column header as a `p` too, but inside a
  * `th`; the row label is the one outside any header cell. */
-async function configRow(label: "Description" | "Parent" | "Encryption Key") {
+async function configRow(
+  label: "Description" | "Parent" | "Encryption Key" | "Checkpoint Retention",
+) {
   const cells = await screen.findAllByText(label, { selector: "p" });
   const cell = cells.find((cell) => !cell.closest("th"));
   return within(cell!.parentElement as HTMLElement);
@@ -287,6 +292,62 @@ describe("EnvironmentPage configuration", () => {
       expect(description.getByRole("button", { name: "Save" })).toBeDisabled(),
     );
     expect(input).toHaveValue("Production overrides");
+  });
+
+  it("saves the checkpoint retention, and an emptied field as the clear", async () => {
+    ENVIRONMENTS[1] = { ...ENVIRONMENTS[1], checkpoint_retention: 6 };
+    serve();
+    renderPage("/environments/prod-id");
+
+    const row = await configRow("Checkpoint Retention");
+    const input = await row.findByRole("textbox", {
+      name: "Checkpoint Retention",
+    });
+    expect(input).toHaveValue("6");
+    // A parent's is not inherited: Cicada's default, by its count.
+    await vi.waitFor(() =>
+      expect(input).toHaveAttribute(
+        "placeholder",
+        "Inherit: 10 (Cicada's default)",
+      ),
+    );
+    expect(row.getByRole("button", { name: "Save" })).toBeDisabled();
+
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.click(row.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateEnvironment", {
+        id: "prod-id",
+        clear_checkpoint_retention: true,
+      }),
+    );
+    // The saved record ends the draft.
+    await vi.waitFor(() =>
+      expect(row.getByRole("button", { name: "Save" })).toBeDisabled(),
+    );
+    expect(input).toHaveValue("");
+
+    fireEvent.change(input, { target: { value: "0" } });
+    fireEvent.click(row.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() =>
+      expect(mocks.write).toHaveBeenLastCalledWith("UpdateEnvironment", {
+        id: "prod-id",
+        checkpoint_retention: 0,
+      }),
+    );
+  });
+
+  it("shows a member the checkpoint retention, without the input", async () => {
+    mocks.admin = false;
+    asReader();
+    ENVIRONMENTS[1] = { ...ENVIRONMENTS[1], checkpoint_retention: 0 };
+    serve();
+    renderPage("/environments/prod-id");
+
+    const row = await configRow("Checkpoint Retention");
+    expect(row.getByText("0 (keep all)")).toBeInTheDocument();
+    expect(row.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(row.queryByRole("button", { name: "Save" })).toBeNull();
   });
 
   it("shows a member the description, without the input", async () => {
@@ -450,15 +511,24 @@ describe("EnvironmentPage capabilities", () => {
   const {
     SecretList,
     SecretRead,
+    EnvironmentList,
+    MappingList,
     EnvironmentUpdate,
     EnvironmentRename,
     EnvironmentMove,
     EnvironmentAttach,
     EnvironmentDelete,
   } = Types.Capability;
+  /** The reader role's environment capabilities: what a group named
+   * like an environment's path gets there through implied access. */
+  const READER = [SecretList, SecretRead, EnvironmentList, MappingList];
   /** Why a move is not offered without secret:read. */
   const MOVE_READ =
-    "Moving it takes secret:read on it and on every environment below it: the move hands them to the policies granting everything below the new parent or one of its ancestors.";
+    "Moving it takes secret:read on it and on every environment below it.";
+  /** Why a move is not offered without the reader role while implied
+   * group access is on. */
+  const MOVE_NAMED =
+    "Moving it takes secret:list, secret:read, environment:list and mapping:list on it and on every environment below it.";
   /** The environments with `capabilities` on each. */
   const holding = (capabilities: Types.Capability[]) => {
     ENVIRONMENTS = ENVIRONMENTS.map((environment) => ({
@@ -538,20 +608,22 @@ describe("EnvironmentPage capabilities", () => {
   });
 
   /** A group named like the environment's path reads it without a
-   * policy: while implied group access is on, a new name takes
-   * secret:read on it (Core's naming rule). A move takes it anyway. */
-  it("leaves the rename and the move to secret:read while implied group access is on", async () => {
+   * policy: while implied group access is on, a new name (a rename, a
+   * move) takes what that group gets there, the reader role's
+   * capabilities, not the value read alone (Core's naming rule). */
+  it("leaves the rename and the move to the reader role while implied group access is on", async () => {
     mocks.admin = false;
     mocks.implied = true;
-    holding([SecretList, EnvironmentRename, EnvironmentMove]);
+    mocks.grants = ["secret:list", "secret:read"];
+    holding([SecretList, SecretRead, EnvironmentRename, EnvironmentMove]);
     serve();
     renderPage("/environments/prod-id");
     expect(
       await screen.findByText(
-        "A group named like the environment's path reads it without a policy: renaming it takes secret:read on it and on every environment below it.",
+        "A group named like the environment's path reads it without a policy: renaming it takes secret:list, secret:read, environment:list and mapping:list on it and on every environment below it.",
       ),
     ).toBeInTheDocument();
-    expect(screen.getByText(MOVE_READ)).toBeInTheDocument();
+    expect(screen.getByText(MOVE_NAMED)).toBeInTheDocument();
     expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
     const parent = await configRow("Parent");
     expect(parent.queryByRole("button")).not.toBeInTheDocument();
@@ -574,18 +646,23 @@ describe("EnvironmentPage capabilities", () => {
     expect(parent.queryByRole("button")).not.toBeInTheDocument();
   });
 
-  it("offers the rename and the move holding secret:read there", async () => {
+  it("offers the rename and the move holding the reader role there", async () => {
     mocks.admin = false;
     mocks.implied = true;
-    mocks.grants = ["secret:read"];
-    holding([SecretList, SecretRead, EnvironmentRename, EnvironmentMove]);
+    mocks.grants = [
+      "secret:list",
+      "secret:read",
+      "environment:list",
+      "mapping:list",
+    ];
+    holding([...READER, EnvironmentRename, EnvironmentMove]);
     serve();
     renderPage("/environments/prod-id");
     expect(await screen.findByTitle("Rename")).toBeInTheDocument();
     const parent = await configRow("Parent");
     expect(parent.getByRole("button", { name: "app" })).toBeInTheDocument();
     expect(screen.queryByText(/renaming it takes/)).toBeNull();
-    expect(screen.queryByText(MOVE_READ)).toBeNull();
+    expect(screen.queryByText(/^Moving it takes/)).toBeNull();
   });
 
   it("offers the delete with environment:delete alone", async () => {
@@ -625,11 +702,13 @@ describe("EnvironmentPage capabilities", () => {
 
   /** A child serves this environment's secrets, and a group named
    * like its path reads it while implied group access is on: Core
-   * takes environment:attach here, and secret:read then too. */
+   * takes environment:attach here, and the reader role's
+   * capabilities then too (the naming rule). */
   it.each([
     [[EnvironmentAttach], false, true],
     [[EnvironmentAttach], true, false],
-    [[EnvironmentAttach, SecretRead], true, true],
+    [[EnvironmentAttach, SecretRead], true, false],
+    [[EnvironmentAttach, ...READER], true, true],
     [[SecretList, SecretRead, EnvironmentUpdate], false, false],
   ])(
     "offers a child's create holding %j here, implied group access %s: %s",

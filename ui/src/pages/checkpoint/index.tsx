@@ -6,7 +6,8 @@ import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
-import MissingKeyNotice from "@/components/missing-key-notice";
+import UnreadContents from "@/components/unread-contents";
+import { useDecryptedContents } from "@/lib/decrypted-contents";
 import {
   EntityHeader,
   EntityPage,
@@ -48,9 +49,10 @@ export default function CheckpointPage() {
     { enabled: !!checkpoint?.target.id },
   );
 
+  // An unnamed checkpoint is titled as its header names it.
   useSetTitle(
     checkpoint
-      ? checkpoint.name + (target ? " | " + target.name : "")
+      ? (checkpoint.name || "Checkpoint") + (target ? " | " + target.name : "")
       : undefined,
   );
 
@@ -60,25 +62,25 @@ export default function CheckpointPage() {
   const targetFilesystem = !secret
     ? (target as Types.NodeListItem | undefined)?.filesystem
     : undefined;
-  const filesystem = useRead(
+  const { data: filesystem, isPending: filesystemPending } = useRead(
     "GetFilesystem",
     { id: targetFilesystem! },
     { enabled: !!targetFilesystem },
-  ).data;
+  );
   const secretEnvironment = secret
     ? (target as Types.SecretListItem | undefined)?.environment
     : undefined;
-  const environment = useRead(
+  const { data: environment, isPending: environmentPending } = useRead(
     "GetEnvironment",
     { environment: secretEnvironment! },
     { enabled: !!secretEnvironment },
-  ).data;
+  );
   // A file checkpoint's capabilities are the file's, by its path
   // ([fileAccess]): the filesystem record marks the whole-filesystem
   // grants, the client's path entries the rest.
   const access = useMyAccess();
   const files = fileAccess(access, filesystem);
-  const { path } = useNodePath(
+  const { path, settled } = useNodePath(
     secret ? undefined : (target as Types.NodeListItem | undefined),
   );
   // The capability on the target: a secret's on its environment, a
@@ -94,6 +96,14 @@ export default function CheckpointPage() {
   // checkpoint's to compare with) take `secret:read` / `file:read`
   // there.
   const canRead = onTarget("secret:read", "file:read");
+  // Whether that is still unknown: the target and its container load,
+  // and a path entry's holder waits for the file's path.
+  const accessPending =
+    !target ||
+    (secret
+      ? environmentPending
+      : filesystemPending ||
+        (!canRead && !settled && files.anywhere("file:read")));
   // A restore writes the checkpoint's contents back to the file or
   // secret: it takes reading them, and `file:update` /
   // `secret:update` there. A filesystem sourced from a provider
@@ -111,16 +121,29 @@ export default function CheckpointPage() {
   const canUpdate = onTarget("checkpoint:update", "checkpoint:update");
   const canDelete = onTarget("checkpoint:delete", "checkpoint:delete");
 
-  const { data: contents } = useRead(
-    "GetCheckpoint",
-    { id: _checkpoint },
-    { enabled: canRead },
+  // The checkpoint's contents, and the state of their key.
+  const contents = useDecryptedContents(
+    { type: "GetCheckpoint", params: { id: _checkpoint } },
+    {
+      readable: canRead,
+      pending: accessPending,
+      encryptionKey: checkpoint?.encryption_key,
+      encryptionKeyName: checkpoint?.encryption_key_name,
+    },
   );
-  // The target's current contents, the restore's diff.
-  const { data: targetContents } = useRead(
-    `Get${checkpoint?.target.type ?? "Node"}`,
-    { id: checkpoint?.target.id! },
-    { enabled: canRestore && !!checkpoint?.target.id },
+  // The target's current contents, the restore's diff: a restore
+  // waits for them, never diffing against contents unknown.
+  const targetId = checkpoint?.target.id ?? "";
+  const targetContents = useDecryptedContents(
+    secret
+      ? { type: "GetSecret", params: { id: targetId } }
+      : { type: "GetNode", params: { id: targetId } },
+    {
+      readable: canRestore && !!targetId,
+      pending: accessPending,
+      encryptionKey: target?.encryption_key,
+      encryptionKeyName: target?.encryption_key_name,
+    },
   );
 
   const { mutateAsync: updateCheckpoint, isPending: updateCheckpointPending } =
@@ -162,21 +185,10 @@ export default function CheckpointPage() {
     },
   });
 
-  // The keys, and whether they are loaded: a reader of the
-  // checkpoint learns it from its contents (no data while the key
-  // awaits initialization), anyone else from the key listing. The
-  // target's key counts where a restore reads the target.
-  const encryptionKeys = useRead("ListEncryptionKeys", { limit: 0 }).data;
-  const checkpointKey = encryptionKeys?.find(
-    (key) => key.id === checkpoint?.encryption_key,
-  );
-  const keyMissing = canRead
-    ? !!contents && typeof contents.data !== "string"
-    : checkpointKey?.initialized === false;
-  const targetKey = encryptionKeys?.find(
-    (key) => !!target?.encryption_key && key.id === target.encryption_key,
-  );
-  const targetKeyMissing = canRestore && targetKey?.initialized === false;
+  // Where the restore cannot read the target (its key awaits
+  // initialization, or the read failed), the page says so.
+  const targetUnread =
+    targetContents.state === "keyMissing" || targetContents.state === "error";
 
   const {
     mutate: updateCheckpointEncryptionKey,
@@ -226,13 +238,14 @@ export default function CheckpointPage() {
 
   const [compare, setCompare] = useState<string | undefined>(undefined);
 
-  const { data: compareCheckpoint } = useRead(
-    "GetCheckpoint",
-    {
-      id: compare!,
-    },
-    { enabled: !!compare && canRead },
+  // The other checkpoint's contents, compared with: never as empty
+  // when they cannot be read.
+  const compared = useDecryptedContents(
+    { type: "GetCheckpoint", params: { id: compare ?? "" } },
+    { readable: !!compare && canRead, encryptionKey: undefined },
   );
+  const comparedUnread =
+    compared.state === "keyMissing" || compared.state === "error";
 
   return (
     <PageGuard
@@ -292,7 +305,11 @@ export default function CheckpointPage() {
             state="Checkpoint"
             status={new Date(checkpoint.created_at).toLocaleString()}
             icon={ICONS.Checkpoint}
-            intent={keyMissing ? "Critical" : "Good"}
+            intent={
+              contents.state === "keyMissing" || contents.state === "error"
+                ? "Critical"
+                : "Good"
+            }
             onRename={
               canUpdate
                 ? async (name) =>
@@ -347,32 +364,37 @@ export default function CheckpointPage() {
                 archived: restore it first to roll it back.
               </Text>
             )}
-            {contents?.data &&
+            {/* An empty checkpoint restores too: "" is contents. */}
+            {contents.state === "ready" &&
               canRestore &&
               (checkpoint.target.type === "Node" ? (
                 <ConfirmCheckpointSave
                   name={target?.name}
-                  original={targetContents?.data}
+                  original={targetContents.data}
                   data={contents.data}
                   onSave={(save) =>
                     updateNodeData({ id: checkpoint.target.id, ...save })
                   }
-                  initName="Restore checkpoint"
                   initDescription={`Restored contents at checkpoint "${checkpoint.name || checkpoint.id}"`}
-                  disabled={targetContents?.data === contents.data}
+                  disabled={
+                    targetContents.state !== "ready" ||
+                    targetContents.data === contents.data
+                  }
                   restore
                 />
               ) : (
                 <ConfirmCheckpointSave
                   name={target?.name}
-                  original={targetContents?.data}
+                  original={targetContents.data}
                   data={contents.data}
                   onSave={(save) =>
                     updateSecretData({ id: checkpoint.target.id, ...save })
                   }
-                  initName="Restore checkpoint"
                   initDescription={`Restored contents at checkpoint "${checkpoint.name || checkpoint.id}"`}
-                  disabled={targetContents?.data === contents.data}
+                  disabled={
+                    targetContents.state !== "ready" ||
+                    targetContents.data === contents.data
+                  }
                   restore
                 />
               ))}
@@ -408,28 +430,24 @@ export default function CheckpointPage() {
             )}
           </Group>
 
-          {keyMissing ? (
-            <MissingKeyNotice
-              encryptionKey={checkpointKey}
-              onInit={() => inv(["GetCheckpoint", { id: _checkpoint }])}
-            />
-          ) : targetKeyMissing ? (
-            <MissingKeyNotice
-              encryptionKey={targetKey}
-              onInit={() => inv([`Get${checkpoint.target.type}`])}
-            />
-          ) : !canRead ? (
+          {contents.state === "hidden" ? (
             <Text c="dimmed">
               The contents stay hidden: reading them takes{" "}
               {secret ? "secret:read" : "file:read"}.
             </Text>
-          ) : compareCheckpoint ? (
+          ) : contents.state !== "ready" ? (
+            <UnreadContents contents={contents} />
+          ) : targetUnread ? (
+            <UnreadContents contents={targetContents} />
+          ) : comparedUnread ? (
+            <UnreadContents contents={compared} />
+          ) : compared.state === "ready" ? (
             <MonacoDiffEditor
               language={
                 target?.name ? languageFromPath(target?.name) : undefined
               }
-              original={contents?.data ?? ""}
-              modified={compareCheckpoint?.data ?? ""}
+              original={contents.data ?? ""}
+              modified={compared.data ?? ""}
               readOnly
             />
           ) : (
@@ -437,7 +455,7 @@ export default function CheckpointPage() {
               language={
                 target?.name ? languageFromPath(target?.name) : undefined
               }
-              value={contents?.data ?? ""}
+              value={contents.data ?? ""}
               readOnly
             />
           )}

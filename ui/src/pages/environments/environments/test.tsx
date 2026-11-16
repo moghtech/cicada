@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { rowOf } from "@/test/rows";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -114,7 +115,7 @@ describe("EnvironmentsPage access", () => {
     });
     renderApp(<EnvironmentsPage />);
     const access = async (name: string) => {
-      const row = (await screen.findByText(name)).closest("tr")!;
+      const row = await rowOf(name);
       return row.textContent;
     };
     expect(await access("both")).toContain("Read / Write");

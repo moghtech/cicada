@@ -1,32 +1,28 @@
 import { ListToolbar, useEntityList } from "@/components/entity-list";
-import { DataTable, SortableHeader, Page } from "mogh_ui";
+import {
+  DataTable,
+  SortableHeader,
+  Page,
+  CidrWhitelistInput,
+  ExpiresIn,
+} from "mogh_ui";
 import CreateOnboardingKey from "@/create/onboarding-key";
 import { useInvalidate, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { timestampColumns } from "@/lib/list";
 import { Types } from "cicada_client";
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
-import ExpiresIn from "@/components/expires-in";
-import {
-  groupsRequired,
-  holds,
-  managedGroups,
-  manages,
-  useMyAccess,
-} from "@/lib/access";
+import { holds, managedGroups, manages, useMyAccess } from "@/lib/access";
 import { notifications } from "@mantine/notifications";
+import { refuseNoGroups } from "@/lib/principal-groups";
+import { useMemo } from "react";
 
 export default function OnboardingKeysPage() {
   useSetTitle("Onboarding Keys");
 
   const inv = useInvalidate();
-  // `onboarding_key:update` / `:delete` reach the keys whose groups
-  // all fall within their managed groups (an admin's: every key).
   const access = useMyAccess();
-  const locked = (key: Types.OnboardingKeyRecord) =>
-    !manages(access, "onboarding_key:update", key);
   const list = useEntityList({
     list: "ListOnboardingKeys",
     tableKey: "onboarding-keys-table-v2",
@@ -37,22 +33,29 @@ export default function OnboardingKeysPage() {
     archives: false,
     invalidate: ["ListGroups"],
   });
+  const { table } = list;
   const { mutate: updateOnboardingKey } = useWrite("UpdateOnboardingKey", {
-    onSuccess: () => inv(["ListOnboardingKeys"], ["ListGroups"]),
+    onSuccess: (key) => {
+      notifications.show({
+        message: `Updated onboarding key '${key.name}'.`,
+        color: "green",
+      });
+      inv(["ListOnboardingKeys"], ["ListGroups"]);
+    },
   });
-  return (
-    <Page title="Onboarding Keys" icon={ICONS.OnboardingKey}>
-      <ListToolbar
-        list={list}
-        create={
-          holds(access, "onboarding_key:create") && <CreateOnboardingKey />
-        }
-        canDelete={holds(access, "onboarding_key:delete")}
-      />
+  // Memoized on the query result, as the other lists: a cell built
+  // anew on each page render is a new component, which would remount
+  // (an open groups picker included).
+  const Table = useMemo(() => {
+    // `onboarding_key:update` / `:delete` reach the keys whose groups
+    // all fall within their managed groups (an admin's: every key).
+    const locked = (key: Types.OnboardingKeyRecord) =>
+      !manages(access, "onboarding_key:update", key);
+    return (
       <DataTable
-        {...list.table}
+        {...table}
         selectOptions={{
-          ...list.table.selectOptions,
+          ...table.selectOptions,
           // The selection serves the batch delete.
           canSelectRow: (row) =>
             manages(access, "onboarding_key:delete", row.original),
@@ -90,13 +93,8 @@ export default function OnboardingKeysPage() {
                 onChange={(groups) => {
                   // Core refuses a key of no group without
                   // onboarding_key:update on every group.
-                  const refused = groups.length
-                    ? null
-                    : groupsRequired(access, "onboarding_key:update");
-                  if (refused) {
-                    notifications.show({ message: refused, color: "red" });
+                  if (refuseNoGroups(access, "onboarding_key:update", groups))
                     return;
-                  }
                   updateOnboardingKey({ id: row.original.id, groups });
                 }}
                 onClick={(e) => e.stopPropagation()}
@@ -129,15 +127,25 @@ export default function OnboardingKeysPage() {
             ),
             id: Types.OnboardingKeySortBy.ExpiresAt,
             accessorKey: "expires_at",
-            cell: ({ row }) => (
-              <ExpiresIn expires_at={row.original.expires_at} />
-            ),
+            cell: ({ row }) => <ExpiresIn expires={row.original.expires_at} />,
           },
           ...timestampColumns<Types.OnboardingKeyRecord>(
             Types.OnboardingKeySortBy,
           ),
         ]}
       />
+    );
+  }, [table, access]);
+  return (
+    <Page title="Onboarding Keys" icon={ICONS.OnboardingKey}>
+      <ListToolbar
+        list={list}
+        create={
+          holds(access, "onboarding_key:create") && <CreateOnboardingKey />
+        }
+        canDelete={holds(access, "onboarding_key:delete")}
+      />
+      {Table}
     </Page>
   );
 }

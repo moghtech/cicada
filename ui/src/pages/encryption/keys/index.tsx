@@ -3,6 +3,7 @@ import { DataTable, fmtUpperCamelcase, SortableHeader, Page } from "mogh_ui";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import PartLink from "@/components/part-link";
 import CreateEncryptionKey from "@/create/encryption-key";
+import { kindInitializable } from "@/kinds/encryption-key";
 import { useSetTitle, useSplitKeyParts, waitingParts } from "@/lib/hooks";
 import { allows, holds, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
@@ -164,9 +165,12 @@ export function EncryptionKeysTable({
 }
 
 /** An uninitialized key's status: a badge opening its Initialize, to
- * a client holding `encryption_key:initialize` on it. A Split key
- * names the parts it waits for instead, each linking to its page
- * (which offers its Initialize); its combined key is the fallback. */
+ * a client holding `encryption_key:initialize` on it, for a kind that
+ * takes key material (a Disk or Database key that failed to load, eg.
+ * its file gone, shows the plain badge: no Initialize changes it). A
+ * Split key names the parts it waits for instead, each linking to its
+ * page (which offers its Initialize); its combined key is the
+ * fallback. */
 function UninitializedStatus({
   encryptionKey,
 }: {
@@ -189,9 +193,10 @@ function UninitializedStatus({
       </Group>
     );
   }
-  return allows(access, "encryption_key:initialize", encryptionKey.id) ? (
+  return kindInitializable(encryptionKey.kind) &&
+    allows(access, "encryption_key:initialize", encryptionKey.id) ? (
     <InitializeEncryptionKey
-      key_id={encryptionKey.id}
+      encryptionKey={encryptionKey}
       target={UninitializedTarget}
     />
   ) : (

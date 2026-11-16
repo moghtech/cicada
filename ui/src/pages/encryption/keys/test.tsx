@@ -35,7 +35,7 @@ vi.mock("cicada_client", async (importOriginal) => {
     }),
   };
 });
-// The initialize modal and the create form have their own reads:
+// The initialize modal and the create form have their own tests:
 // buttons stand in for them.
 vi.mock("@/components/initialize-encryption-key", () => ({
   default: () => <button>Initialize</button>,
@@ -142,6 +142,35 @@ describe("EncryptionKeysTable", () => {
     );
     const row = screen.getByText("other-key").closest("tr")!;
     expect(row.textContent).toContain("Uninitialized");
+  });
+
+  /** A Disk or Database key that failed to load (its file gone) takes
+   * no key material: its state shows, without an Initialize. */
+  it("shows an unloaded Disk key's state to an admin", async () => {
+    mocks.admin = true;
+    mocks.read.mockImplementation(async (type) => {
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "ListEncryptionKeys":
+          return [
+            { ...MEMORY_KEY, id: "k3", name: "disk-key", kind: "Disk" },
+            { ...MEMORY_KEY, id: "k4", name: "db-key", kind: "Database" },
+          ];
+        case "GetMyAccess":
+          return { admin: true, grants: [] };
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+    renderApp(<EncryptionKeysTable />);
+    await screen.findByText("disk-key");
+    await accessLoaded();
+    for (const name of ["disk-key", "db-key"]) {
+      const row = screen.getByText(name).closest("tr")!;
+      expect(row.textContent).toContain("Uninitialized");
+    }
+    expect(screen.queryByRole("button", { name: "Initialize" })).toBeNull();
   });
 
   it("offers no create without encryption_key:create", async () => {

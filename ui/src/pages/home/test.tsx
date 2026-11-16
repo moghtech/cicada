@@ -114,9 +114,42 @@ describe("HomePage capabilities", () => {
     serve(["count:read", "user:read"]);
     await renderHome();
     expect(await screen.findByText("Users")).toBeInTheDocument();
-    expect(screen.getByText("Environments")).toBeInTheDocument();
     expect(screen.queryByText("Devices")).not.toBeInTheDocument();
     expect(screen.queryByText("Policies")).not.toBeInTheDocument();
+    // The content tiles take their listings too.
+    expect(screen.queryByText("Environments")).not.toBeInTheDocument();
+  });
+
+  /** A content tile shows to its page's listing capability, as the
+   * sidebar link does: GetCounts' figure of a kind the client does
+   * not list is no page it may open. */
+  it("shows each content tile with its listing's capability", async () => {
+    serve(["count:read", "environment:list", "encryption_key:list"]);
+    await renderHome();
+    expect(
+      (await screen.findByText("Environments")).closest("a"),
+    ).toHaveAttribute("href", "/environments");
+    expect(screen.getByText("Encryption keys").closest("a")).toHaveAttribute(
+      "href",
+      "/encryption-keys",
+    );
+    expect(screen.queryByText("Filesystems")).not.toBeInTheDocument();
+  });
+
+  it("shows no content tile to another content capability", async () => {
+    serve([
+      "count:read",
+      "user:read",
+      "secret:read",
+      "file:read",
+      "filesystem:create",
+      "encryption_key:read",
+    ]);
+    await renderHome();
+    expect(await screen.findByText("Users")).toBeInTheDocument();
+    for (const title of ["Environments", "Filesystems", "Encryption keys"]) {
+      expect(screen.queryByText(title)).not.toBeInTheDocument();
+    }
   });
 
   /** The providers tile opens the Settings page's Providers tab: it
@@ -131,7 +164,7 @@ describe("HomePage capabilities", () => {
   });
 
   it("shows no providers tile to another provider capability", async () => {
-    serve(["count:read", "provider:read"]);
+    serve(["count:read", "environment:list", "provider:read"]);
     await renderHome();
     expect(await screen.findByText("Environments")).toBeInTheDocument();
     expect(screen.queryByText("Providers")).not.toBeInTheDocument();
@@ -147,7 +180,7 @@ describe("HomePage capabilities", () => {
   });
 
   it("shows no devices tile to another device capability", async () => {
-    serve(["count:read", "device:update"]);
+    serve(["count:read", "environment:list", "device:update"]);
     await renderHome();
     expect(await screen.findByText("Environments")).toBeInTheDocument();
     expect(screen.queryByText("Devices")).not.toBeInTheDocument();
@@ -326,7 +359,7 @@ describe("HomePage health", () => {
   });
 
   it("asks for no health without health:read", async () => {
-    serve(["count:read"], ISSUES);
+    serve(["count:read", "environment:list"], ISSUES);
     await renderHome();
     expect(await screen.findByText("Environments")).toBeInTheDocument();
     expect(reads()).not.toContain("GetHealth");

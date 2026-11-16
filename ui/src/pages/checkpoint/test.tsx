@@ -22,6 +22,8 @@ const mocks = vi.hoisted(() => ({
   extra: [] as string[],
   /** The secret's `archived` timestamp, when archived. */
   archived: undefined as string | undefined,
+  /** The props the restore's save confirm was last given. */
+  restoreProps: undefined as Record<string, unknown> | undefined,
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -40,11 +42,14 @@ vi.mock("cicada_client", async (importOriginal) => {
     }),
   };
 });
-// Monaco needs a real browser; the sections around the header have
-// their own reads and no part in these tests.
+// Monaco needs a real browser: a plain element holding the value.
+// The sections around the header have their own reads and no part
+// in these tests.
 vi.mock("mogh_ui", async (importOriginal) => ({
   ...(await importOriginal<typeof import("mogh_ui")>()),
-  MonacoEditor: () => null,
+  MonacoEditor: ({ value }: { value: string }) => (
+    <pre data-testid="editor">{value}</pre>
+  ),
   MonacoDiffEditor: () => null,
 }));
 vi.mock("@/components/checkpoint-table", () => ({ default: () => null }));
@@ -62,7 +67,10 @@ vi.mock("@/components/resource-selector", () => ({
   }) => <button disabled={disabled}>{placeholder ?? type}</button>,
 }));
 vi.mock("@/components/confirm-checkpoint-save", () => ({
-  default: () => <button>Restore</button>,
+  default: (props: { disabled?: boolean }) => {
+    mocks.restoreProps = props;
+    return <button disabled={props.disabled}>Restore</button>;
+  },
 }));
 // A file's breadcrumbs name its filesystem, once read.
 vi.mock("@/components/node-breadcrumbs", () => ({
@@ -486,18 +494,30 @@ describe("CheckpointPage file target", () => {
 describe("CheckpointPage without the read", () => {
   const { SecretList, SecretUpdate, CheckpointUpdate } = Types.Capability;
 
-  /** A member holding `capabilities` on the secret's environment,
-   * its key `initialized` or not. */
-  function serveMember(capabilities: Types.Capability[], initialized = true) {
+  /** A member holding `capabilities` on the secret's environment
+   * (and `encryption_key:list` with `listKeys`), its key
+   * `initialized` or not. */
+  function serveMember(
+    capabilities: Types.Capability[],
+    initialized = true,
+    listKeys = true,
+  ) {
     mocks.admin = false;
     serve();
     const reads = mocks.read.getMockImplementation()!;
     mocks.read.mockImplementation(async (type, params) =>
       type === "GetEnvironment"
         ? { id: "env-1", name: "app", path: "app", capabilities }
-        : type === "ListEncryptionKeys"
-          ? [{ id: "k1", name: "key-one", kind: "Disk", initialized }]
-          : reads(type, params),
+        : type === "GetMyAccess"
+          ? {
+              admin: false,
+              grants: listKeys
+                ? [{ capability: "encryption_key:list", all: true, ids: [] }]
+                : [],
+            }
+          : type === "ListEncryptionKeys"
+            ? [{ id: "k1", name: "key-one", kind: "Disk", initialized }]
+            : reads(type, params),
     );
     renderApp(<CheckpointPage />, {
       path: "/checkpoints/:checkpoint",
@@ -560,5 +580,186 @@ describe("CheckpointPage without the read", () => {
     expect(
       await screen.findByText(/Failed to read data: missing encryption key/),
     ).toBeInTheDocument();
+  });
+
+  /** ListEncryptionKeys takes `encryption_key:list`: the key's state
+   * stays unknown without it, and nothing is refused on the way. */
+  it("reads no key listing without encryption_key:list", async () => {
+    serveMember([SecretList], false, false);
+    expect(
+      await screen.findByText(/The contents stay hidden/),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "ListEncryptionKeys",
+      expect.anything(),
+    );
+  });
+});
+
+describe("CheckpointPage contents", () => {
+  /** Core's answer to a read whose key fails to load (an unreachable
+   * KMS): an error, not the contents. */
+  const UNREACHABLE = {
+    status: 503,
+    result: { error: "Failed to reach the KMS", trace: [] },
+  };
+
+  /** The page of `cp-1`, `override` answering reads before `serve`. */
+  function renderWith(
+    override: (type: string, params: unknown) => unknown = () => undefined,
+  ) {
+    serve();
+    const reads = mocks.read.getMockImplementation()!;
+    mocks.read.mockImplementation(
+      async (type, params) =>
+        (await override(type, params)) ?? reads(type, params),
+    );
+    renderApp(<CheckpointPage />, {
+      path: "/checkpoints/:checkpoint",
+      at: "/checkpoints/cp-1",
+    });
+  }
+
+  it("shows a failed read as the error, never empty contents", async () => {
+    renderWith((type) => {
+      if (type === "GetCheckpoint") throw UNREACHABLE;
+    });
+    expect(
+      await screen.findByText("Failed to reach the KMS"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("editor")).not.toBeInTheDocument();
+    // Nothing to roll back to.
+    expect(screen.queryByRole("button", { name: "Restore" })).toBeNull();
+    expect(screen.queryByText(/missing encryption key/)).toBeNull();
+  });
+
+  it("names the key the checkpoint carries while it awaits initialization", async () => {
+    mocks.admin = false;
+    renderWith((type) => {
+      switch (type) {
+        case "GetMyAccess":
+          return { admin: false, grants: [] };
+        case "GetCheckpoint":
+          // The key isn't loaded: Core answers without the data.
+          return {
+            ...CHAIN[1],
+            data: undefined,
+            encryption_key_name: "key-one",
+          };
+      }
+    });
+    expect(
+      await screen.findByText(/Failed to read data: missing encryption key/),
+    ).toHaveTextContent(/key key-one$/);
+    expect(screen.queryByTestId("editor")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Restore" })).toBeNull();
+    // Without encryption_key:list: no listing.
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "ListEncryptionKeys",
+      expect.anything(),
+    );
+  });
+
+  /** A create's first checkpoint has no name unless the request gave
+   * one: it shows as any unnamed checkpoint. */
+  it("shows an unnamed checkpoint as Checkpoint, its title too", async () => {
+    renderWith((type, params) => {
+      const unnamed = { ...CHAIN[1], name: "" };
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "GetCheckpointInfo":
+          return (params as { id: string }).id === "cp-1"
+            ? info(unnamed)
+            : undefined;
+        case "GetCheckpoint":
+          return (params as { id: string }).id === "cp-1" ? unnamed : undefined;
+      }
+    });
+    expect((await screen.findAllByText("Checkpoint")).length).toBeGreaterThan(
+      0,
+    );
+    await waitFor(() =>
+      expect(document.title).toBe("Checkpoint | DB_URL | Cicada"),
+    );
+  });
+
+  /** Core keeps a named checkpoint beyond the retention: the
+   * restore's own checkpoint is named only by the user. */
+  it("gives the restore's checkpoint no name of its own", async () => {
+    renderWith();
+    await screen.findByRole("button", { name: "Restore" });
+    expect(mocks.restoreProps).toMatchObject({
+      initDescription: 'Restored contents at checkpoint "first"',
+    });
+    expect(mocks.restoreProps).not.toHaveProperty("initName");
+  });
+
+  it("restores an empty checkpoint", async () => {
+    renderWith((type) => {
+      if (type === "GetCheckpoint") return { ...CHAIN[1], data: "" };
+    });
+    expect(
+      await screen.findByRole("button", { name: "Restore" }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled(),
+    );
+    expect(screen.getByTestId("editor")).toBeEmptyDOMElement();
+  });
+
+  /** Core answers the target secret's read 409 while its key awaits
+   * initialization (the secret moved onto another key than the
+   * checkpoint's): the key's notice, no restore over an unknown
+   * value. */
+  it("shows the target secret's missing key, restoring nothing over it", async () => {
+    renderWith((type) => {
+      if (type === "GetSecretInfo") {
+        return {
+          id: "sec-1",
+          name: "DB_URL",
+          environment: "env-1",
+          environment_name: "app",
+          encryption_key: "k2",
+          encryption_key_name: "mem-key",
+        };
+      }
+      if (type === "GetSecret") {
+        throw {
+          status: 409,
+          result: {
+            error:
+              "Encryption key 'mem-key' awaits initialization: the value of secret 'DB_URL' cannot be read until it is initialized",
+            trace: ["Encryption key not initialized"],
+          },
+        };
+      }
+      if (type === "ListEncryptionKeys") {
+        return [
+          { id: "k1", name: "key-one", initialized: true },
+          { id: "k2", name: "mem-key", initialized: false },
+        ];
+      }
+    });
+    expect(
+      await screen.findByText(/Failed to read data: missing encryption key/),
+    ).toHaveTextContent(/key mem-key$/);
+    expect(screen.queryByTestId("editor")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore" })).toBeDisabled();
+  });
+
+  /** The restore diffs the checkpoint against the target's current
+   * value: never against one that failed to read. */
+  it("restores nothing over a target that failed to read", async () => {
+    renderWith((type) => {
+      if (type === "GetSecret") throw UNREACHABLE;
+    });
+    expect(
+      await screen.findByText("Failed to reach the KMS"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore" })).toBeDisabled();
   });
 });

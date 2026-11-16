@@ -94,13 +94,13 @@ function ResourceTiles({
   access: myAccess,
 }: {
   counts: Types.GetCountsResponse | undefined;
-  /** The providers and access tiles show to the clients holding what
-   * their pages' listings take, as the sidebar links. */
+  /** Each tile shows to the clients holding what its page's listing
+   * takes, as the sidebar links. */
   access: MyAccess;
 }) {
   const access = counts?.access;
   const tiles: (Tile | false)[] = [
-    {
+    holds(myAccess, "environment:list") && {
       title: "Environments",
       icon: ICONS.Environment,
       path: "/environments",
@@ -112,14 +112,14 @@ function ResourceTiles({
         </>
       ),
     },
-    {
+    holds(myAccess, "filesystem:list") && {
       title: "Filesystems",
       icon: ICONS.Filesystem,
       path: "/filesystems",
       value: counts?.filesystems,
       details: <Detail value={counts?.files} label="files" />,
     },
-    {
+    holds(myAccess, "encryption_key:list") && {
       title: "Encryption keys",
       icon: ICONS.EncryptionKey,
       path: "/encryption-keys",

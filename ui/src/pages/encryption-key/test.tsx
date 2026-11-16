@@ -1,5 +1,11 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -23,6 +29,9 @@ const mocks = vi.hoisted(() => ({
   grants: [] as { capability: string; all: boolean; ids: string[] }[],
   /** Core's implied group access (`GetCoreInfo`). */
   implied: { users: false, devices: false },
+  /** The keys a mocked selector names in `data-offers`, filtered as
+   * the selector filters its options. */
+  options: [] as Types.EncryptionKeyEntity[],
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -48,20 +57,38 @@ vi.mock("cicada_client", async (importOriginal) => {
 // in these tests.
 vi.mock("@/components/logs-table", () => ({ default: () => null }));
 // A selector is a button picking OTHER_KEY (the bulk move selectors
-// name themselves by their placeholder).
+// name themselves by their placeholder), naming in `data-offers` the
+// keys of `mocks.options` it would offer.
 vi.mock("@/components/resource-selector", () => ({
   default: ({
     onSelect,
     placeholder,
+    disabled,
+    excludeId,
+    filter,
   }: {
     onSelect: (id: string) => void;
     placeholder?: string;
-  }) => <button onClick={() => onSelect("k2")}>{placeholder}</button>,
+    disabled?: boolean;
+    excludeId?: string;
+    filter?: (item: { id: string }) => boolean;
+  }) => (
+    <button
+      onClick={() => onSelect("k2")}
+      disabled={disabled}
+      data-offers={mocks.options
+        .filter((key) => key.id !== excludeId && (!filter || filter(key)))
+        .map((key) => key.id)
+        .join(" ")}
+    >
+      {placeholder}
+    </button>
+  ),
 }));
 // An Initialize is a button naming the key it initializes.
 vi.mock("@/components/initialize-encryption-key", () => ({
-  default: ({ key_id }: { key_id: string }) => (
-    <button>Initialize {key_id}</button>
+  default: ({ encryptionKey }: { encryptionKey: { id: string } }) => (
+    <button>Initialize {encryptionKey.id}</button>
   ),
 }));
 vi.mock("@mantine/notifications", () => ({
@@ -284,6 +311,7 @@ afterEach(() => {
   mocks.admin.value = true;
   mocks.grants = [];
   mocks.implied = { users: false, devices: false };
+  mocks.options = [];
 });
 
 describe("EncryptionKeyPage delete", () => {
@@ -326,6 +354,72 @@ describe("EncryptionKeyPage delete", () => {
     await waitFor(() => expect(button).toBeDisabled());
   });
 });
+
+/** Core narrows the usage lists to what the client lists; `in_use`
+ * and `stored_bytes` count everything. */
+describe("EncryptionKeyPage usage the client does not list", () => {
+  /** Data under the key, none of it listed to the client. */
+  const unlistedUsage = (in_use: boolean) =>
+    ({
+      ...emptyUsage(),
+      in_use,
+      stored_bytes: 2048,
+    }) as Types.GetEncryptionKeyUsageResponse;
+
+  it("says the key is used by items the client does not list", async () => {
+    serve(KEY, unlistedUsage(true));
+    renderKey();
+    expect(
+      await screen.findByText("Used by items you do not list (2.0 KB)."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing uses this key yet/)).toBeNull();
+    await pickCipher();
+    expect(
+      await screen.findByText(
+        "Saving re-encrypts everything under the key: 2.0 KB.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("disables purging an archived key data still rests under", async () => {
+    serve({ ...KEY, archived: ARCHIVED_AT }, unlistedUsage(false));
+    renderKey();
+    const button = await deleteButton();
+    await waitFor(() => expect(button).toBeDisabled());
+  });
+
+  it("offers the bulk move away", async () => {
+    serve(KEY, unlistedUsage(true));
+    renderKey();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select target key" }),
+    );
+    await waitFor(() =>
+      expect(screen.getAllByRole("button", { name: "Move" })[0]).toBeEnabled(),
+    );
+  });
+});
+
+/** The config's Cipher select, once it is enabled
+ * (`encryption_key:update` on the key). */
+async function cipherSelect() {
+  let input: HTMLElement | undefined;
+  await waitFor(() => {
+    input = screen
+      .getAllByLabelText("Cipher")
+      .find((element) => element.getAttribute("type") !== "hidden");
+    expect(input).toBeEnabled();
+  });
+  return input!;
+}
+
+/** Picks `label` in the config's Cipher select, once it is enabled:
+ * a change of the cipher says what saving it re-encrypts. */
+async function pickCipher(label = "AES-256-GCM") {
+  const input = await cipherSelect();
+  fireEvent.click(input);
+  fireEvent.click(await screen.findByRole("option", { name: label }));
+}
 
 /** The App Key switch of the config section. */
 async function appKeySwitch() {
@@ -378,7 +472,9 @@ describe("EncryptionKeyPage app key", () => {
     expect(await appKeySwitch()).toBeDisabled();
     // So does a bulk move off it (it carries the flag).
     expect(
-      screen.getByText("This is the app key: moving it takes an admin."),
+      screen.getByText(
+        "This is the app key: uninitializing or moving it takes an admin.",
+      ),
     ).toBeInTheDocument();
   });
 
@@ -432,10 +528,14 @@ describe("EncryptionKeyPage cipher", () => {
       stored_bytes: 2048,
     } as Types.GetEncryptionKeyUsageResponse);
     renderKey();
+    expect(
+      await screen.findByText("The cipher new data is encrypted with."),
+    ).toBeInTheDocument();
+    await pickCipher();
     // The secret and its checkpoint, archived both.
     expect(
       await screen.findByText(
-        /This key holds 2 items \(2\.0 KB\), checkpoints and archived items included\.$/,
+        "Saving re-encrypts everything under the key: 2.0 KB.",
       ),
     ).toBeInTheDocument();
   });
@@ -443,8 +543,11 @@ describe("EncryptionKeyPage cipher", () => {
   it("says when nothing is encrypted with the key", async () => {
     serve(KEY, emptyUsage());
     renderKey();
+    await pickCipher();
     expect(
-      await screen.findByText(/Nothing is encrypted with this key yet\.$/),
+      await screen.findByText(
+        "Saving re-encrypts nothing: nothing is encrypted with this key yet.",
+      ),
     ).toBeInTheDocument();
   });
 });
@@ -586,9 +689,19 @@ describe("EncryptionKeyPage rename", () => {
 });
 
 describe("EncryptionKeyPage restart warnings", () => {
+  /** Sets the app flag in the config draft, once an admin may. */
+  async function setAppFlag() {
+    const app = await appKeySwitch();
+    await waitFor(() => expect(app).toBeEnabled());
+    fireEvent.click(app);
+  }
+
+  /** Setting the app flag on a key which doesn't load by itself
+   * says what that means. */
   it("warns on an External key whose provider chain ends at a Memory key", async () => {
     serve(CHAINED_KEY, emptyUsage());
     renderKey();
+    await setAppFlag();
     expect(
       await screen.findByText(
         /This key doesn't load by itself after a restart \(Memory or archived key in chain\)\. .*until it is loaded\./,
@@ -603,6 +716,7 @@ describe("EncryptionKeyPage restart warnings", () => {
     // chain too (it is never loaded): the text names both reasons.
     serve(ARCHIVED_CHAIN_KEY, emptyUsage());
     renderKey();
+    await setAppFlag();
     expect(
       await screen.findByText(
         /This key doesn't load by itself after a restart \(Memory or archived key in chain\)\./,
@@ -616,6 +730,7 @@ describe("EncryptionKeyPage restart warnings", () => {
   it("warns on a Memory key", async () => {
     serve(MEMORY_KEY, emptyUsage());
     renderKey();
+    await setAppFlag();
     expect(
       await screen.findByText(
         /This key doesn't load by itself after a restart.*until it is initialized\./,
@@ -628,7 +743,7 @@ describe("EncryptionKeyPage restart warnings", () => {
   it("does not warn on a key which loads by itself", async () => {
     serve({ ...KEY, kind: Types.EncryptionKeyKind.External }, emptyUsage());
     renderKey();
-    await appKeySwitch();
+    await setAppFlag();
     expect(
       screen.queryByText(/doesn't load by itself/),
     ).not.toBeInTheDocument();
@@ -695,11 +810,45 @@ describe("EncryptionKeyPage uninitialize", () => {
     renderKey();
     await deleteButton();
     expect(await uninitializeButton()).toBeDisabled();
+    // The same sentence under the Uninitialize and the bulk move.
     expect(
-      screen.getByText(
-        "This is the app key: uninitializing it takes an admin.",
-      ),
-    ).toBeInTheDocument();
+      screen.getAllByText(
+        "This is the app key: uninitializing or moving it takes an admin.",
+      ).length,
+    ).toBeGreaterThan(0);
+  });
+
+  /** Core's guard covers the app secrets' load chain: the lists show
+   * this key bootstrapping the provider the app key lives on. */
+  it("leaves uninitializing a key the app secrets load through to admins", async () => {
+    keyManager();
+    // The providers show the chain.
+    mocks.grants.push({ capability: "provider:list", all: true, ids: [] });
+    /** The app key, External on a provider this key bootstraps. */
+    const APP: Types.EncryptionKeyEntity = {
+      ...CHAINED_KEY,
+      id: "k8",
+      name: "app-key",
+      app: true,
+      provider: "kp2",
+    };
+    serve(MEMORY_KEY, emptyUsage(), OTHER_KEY, [APP]);
+    const reads = mocks.read.getMockImplementation()!;
+    mocks.read.mockImplementation(async (type, params) =>
+      type === "ListProviders"
+        ? [PROVIDER, { ...PROVIDER, id: "kp2", encryption_key: "k1" }]
+        : reads(type, params),
+    );
+    renderKey();
+    // Under the Uninitialize and the bulk move.
+    expect(
+      (
+        await screen.findAllByText(
+          "The app secrets load through this key: uninitializing or moving it takes an admin.",
+        )
+      ).length,
+    ).toBe(2);
+    expect(await uninitializeButton()).toBeDisabled();
   });
 
   it("lets an admin uninitialize the app key", async () => {
@@ -731,6 +880,67 @@ describe("EncryptionKeyPage uninitialize", () => {
     renderKey();
     await deleteButton();
     expect(await uninitializeButton()).toBeEnabled();
+  });
+
+  /** Core unloads every loaded key loading through the key with it:
+   * the page names them before the click is confirmed. */
+  it("names the keys it unloads before the Uninitialize is confirmed", async () => {
+    /** A Split key with this key as a part. */
+    const SPLIT: Types.EncryptionKeyEntity = {
+      ...KEY,
+      id: "k5",
+      name: "key-five",
+      kind: Types.EncryptionKeyKind.Split,
+      parts: ["k1", "k2"],
+    };
+    /** An External key on a provider this key bootstraps. */
+    const BEHIND: Types.EncryptionKeyEntity = {
+      ...CHAINED_KEY,
+      id: "k6",
+      name: "key-six",
+      provider: "kp2",
+    };
+    /** Loading through it too, but not loaded: nothing to unload. */
+    const ASLEEP: Types.EncryptionKeyEntity = {
+      ...SPLIT,
+      id: "k7",
+      name: "key-seven",
+      initialized: false,
+    };
+    serve(MEMORY_KEY, emptyUsage(), OTHER_KEY, [SPLIT, BEHIND, ASLEEP]);
+    const reads = mocks.read.getMockImplementation()!;
+    mocks.read.mockImplementation(async (type, params) =>
+      type === "ListProviders"
+        ? [PROVIDER, { ...PROVIDER, id: "kp2", encryption_key: "k1" }]
+        : reads(type, params),
+    );
+    mocks.write.mockResolvedValue({ removed: true, dependents: ["k5", "k6"] });
+    renderKey();
+    const uninitialize = await uninitializeButton();
+    await waitFor(() => expect(uninitialize).toBeEnabled());
+    // Once the lists answered (a second click on the plain confirm
+    // button would send the write).
+    for (const list of ["ListEncryptionKeys", "ListProviders"]) {
+      await waitFor(() =>
+        expect(mocks.read).toHaveBeenCalledWith(list, { limit: 0 }),
+      );
+    }
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    fireEvent.click(await uninitializeButton());
+    expect(await screen.findByRole("dialog")).toHaveTextContent(
+      "Also unloads: key-five, key-six",
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: "Uninitialize",
+      }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UninitializeEncryptionKey", {
+        id: "k1",
+      }),
+    );
   });
 });
 
@@ -828,6 +1038,24 @@ describe("EncryptionKeyPage key provider move", () => {
     await waitFor(async () => expect(await appKeySwitch()).toBeEnabled());
     expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
   });
+
+  /** Core takes an admin to move the app key onto another provider,
+   * custody or not. */
+  it("leaves moving the app key to an admin, custody or not", async () => {
+    member(["encryption_key:read", "encryption_key:custody"]);
+    serve({ ...EXTERNAL_KEY, app: true }, emptyUsage());
+    renderKey();
+    expect(
+      await screen.findByText(
+        /This is the app key: uninitializing or moving it takes an admin\.$/,
+      ),
+    ).toBeInTheDocument();
+    // The provider selector (the one mocked selector without a name).
+    const selector = [
+      ...document.querySelectorAll<HTMLButtonElement>("button[data-offers]"),
+    ].find((button) => !button.textContent);
+    expect(selector).toBeDisabled();
+  });
 });
 
 describe("EncryptionKeyPage settings without the read", () => {
@@ -837,12 +1065,8 @@ describe("EncryptionKeyPage settings without the read", () => {
     member(["encryption_key:list", "encryption_key:update"]);
     serve({ ...KEY, kind: Types.EncryptionKeyKind.Disk }, emptyUsage());
     renderKey();
+    // The current path stays hidden: the placeholder says so.
     expect(await screen.findByPlaceholderText("Hidden")).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        /The current one stays hidden: reading it takes encryption_key:read\./,
-      ),
-    ).toBeInTheDocument();
   });
 
   it("shows no settings to a client listing the key alone", async () => {
@@ -889,11 +1113,73 @@ describe("EncryptionKeyPage capabilities", () => {
     member(["encryption_key:read", "encryption_key:update"]);
     serve(KEY, emptyUsage());
     await renderAt("k1");
-    expect(await defaultSwitch()).toBeEnabled();
+    await cipherSelect();
+    // The default flag takes it on every key (the default flag tests
+    // below).
+    expect(await defaultSwitch()).toBeDisabled();
     // Renaming takes encryption_key:rename, deleting
     // encryption_key:delete.
     expect(screen.queryByTitle("Rename")).toBeNull();
     expect(trash()).toBeNull();
+  });
+
+  /** The default key is the instance's: every environment and
+   * filesystem created without a key lands under it. Core takes
+   * encryption_key:update on every key to set or take off the flag. */
+  describe("the default flag", () => {
+    const EVERYWHERE = "Moving it takes encryption_key:update on every key.";
+
+    it("leaves the flag to encryption_key:update on every key", async () => {
+      // Every key capability, on both keys alone.
+      keyManager();
+      serve(KEY, emptyUsage());
+      await renderAt("k1");
+      // The rest of the settings are this key's own: its access is in.
+      await cipherSelect();
+      expect(await defaultSwitch()).toBeDisabled();
+      expect(screen.getByText(EVERYWHERE)).toBeInTheDocument();
+    });
+
+    it("leaves taking the flag off its key to it too", async () => {
+      keyManager();
+      serve({ ...KEY, default: true }, emptyUsage());
+      await renderAt("k1");
+      await cipherSelect();
+      const flag = await defaultSwitch();
+      expect(flag).toBeChecked();
+      expect(flag).toBeDisabled();
+    });
+
+    it("moves the flag with encryption_key:update on every key", async () => {
+      member(["encryption_key:read"]);
+      mocks.grants.push({
+        capability: "encryption_key:update",
+        all: true,
+        ids: [],
+      });
+      mocks.write.mockResolvedValue({ ...KEY, default: true });
+      serve(KEY, emptyUsage());
+      await renderAt("k1");
+      const flag = await defaultSwitch();
+      await waitFor(() => expect(flag).toBeEnabled());
+      expect(screen.queryByText(EVERYWHERE)).toBeNull();
+      fireEvent.click(flag);
+      fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+      const dialog = await screen.findByRole("dialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(mocks.write).toHaveBeenCalledWith("UpdateEncryptionKey", {
+          id: "k1",
+          default: true,
+        }),
+      );
+    });
+
+    it("lets an admin move it", async () => {
+      serve(KEY, emptyUsage());
+      await renderAt("k1");
+      await waitFor(async () => expect(await defaultSwitch()).toBeEnabled());
+    });
   });
 
   /** Another Core may address a key by its name (WrapKey /
@@ -963,11 +1249,34 @@ describe("EncryptionKeyPage capabilities", () => {
     ).toBeEnabled();
   });
 
+  /** A bulk move takes `:rotate` / `:attach` alone: write does not
+   * imply read, which only adds the usage. */
+  it("offers the bulk move without encryption_key:read", async () => {
+    member([
+      "encryption_key:list",
+      "encryption_key:rotate",
+      "encryption_key:attach",
+    ]);
+    serve(KEY, emptyUsage());
+    await renderAt("k1");
+    expect(
+      await screen.findByRole("button", { name: "Select target key" }),
+    ).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Select source key" }),
+    ).toBeEnabled();
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "GetEncryptionKeyUsage",
+      expect.anything(),
+    );
+  });
+
   it("offers no uninitialize without encryption_key:uninitialize", async () => {
     member(["encryption_key:read", "encryption_key:update"]);
     serve(MEMORY_KEY, emptyUsage());
     await renderAt("k1");
-    expect(await defaultSwitch()).toBeEnabled();
+    // The settings are the key's: its access is in.
+    await cipherSelect();
     expect(screen.queryByRole("button", { name: "Uninitialize" })).toBeNull();
   });
 
@@ -1170,14 +1479,20 @@ describe("EncryptionKeyPage trusted issuers", () => {
     );
   });
 
+  /** The size Core counts covers the credential: the listed items
+   * are no measure of it (they are narrowed to what the client
+   * lists). */
   it("counts the credential into what a cipher change re-encrypts", async () => {
     serve(KEY, {
       ...issuerUsage(),
       stored_bytes: 512,
     } as Types.GetEncryptionKeyUsageResponse);
     renderKey();
+    await pickCipher();
     expect(
-      await screen.findByText(/This key holds 1 item \(/),
+      await screen.findByText(
+        "Saving re-encrypts everything under the key: 512 B.",
+      ),
     ).toBeInTheDocument();
   });
 
@@ -1423,6 +1738,111 @@ describe("EncryptionKeyPage as a Split key's part", () => {
       "/encryption-keys/k5",
     );
     expect(button).toBeDisabled();
+  });
+
+  /** Moving a part's share takes custody of the Split key (Core: a
+   * 403 before anything moves). */
+  it("locks the move away without custody of the Split key", async () => {
+    member(
+      [
+        "encryption_key:list",
+        "encryption_key:read",
+        "encryption_key:rotate",
+        "encryption_key:attach",
+      ],
+      ["k1", "k2"],
+    );
+    serve(KEY, partUsage());
+    renderKey();
+    expect(
+      await screen.findByText(
+        "Its Split key shares move too: that takes encryption_key:custody on each Split key it is a part of.",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select target key" }),
+    );
+    expect(screen.getAllByRole("button", { name: "Move" })[0]).toBeDisabled();
+  });
+
+  /** Split key `key-five` over this key and key-two. */
+  const SPLIT: Types.EncryptionKeyEntity = {
+    ...KEY,
+    id: "k5",
+    name: "key-five",
+    kind: Types.EncryptionKeyKind.Split,
+    parts: ["k1", "k2"],
+  };
+  const SPARE: Types.EncryptionKeyEntity = { ...KEY, id: "k4", name: "spare" };
+
+  /** Core refuses a target that is another part of the Split key
+   * (one key holding two of its shares), or loads through it, or
+   * through a provider this key bootstraps (a loop): 400. */
+  it("offers no target Core refuses", async () => {
+    const OUTER: Types.EncryptionKeyEntity = {
+      ...SPLIT,
+      id: "k6",
+      name: "key-six",
+      parts: ["k5", "k4"],
+    };
+    const BEHIND: Types.EncryptionKeyEntity = {
+      ...CHAINED_KEY,
+      id: "k7",
+      name: "key-seven",
+      provider: "kp2",
+    };
+    serve(KEY, { ...partUsage(), split_keys: [SPLIT] }, OTHER_KEY, [
+      SPLIT,
+      OUTER,
+      BEHIND,
+      SPARE,
+    ]);
+    const reads = mocks.read.getMockImplementation()!;
+    mocks.read.mockImplementation(async (type, params) =>
+      type === "ListProviders"
+        ? [PROVIDER, { ...PROVIDER, id: "kp2", encryption_key: "k1" }]
+        : reads(type, params),
+    );
+    mocks.options = [KEY, OTHER_KEY, SPLIT, OUTER, BEHIND, SPARE];
+    renderKey();
+    const select = await screen.findByRole("button", {
+      name: "Select target key",
+    });
+    await waitFor(() => expect(select.dataset.offers).toBe("k4"));
+    // The mocked selector picks key-two, the Split key's other part.
+    fireEvent.click(select);
+    expect(screen.getAllByRole("button", { name: "Move" })[0]).toBeDisabled();
+  });
+
+  /** The same rules the other way: no source this key loads through
+   * (here through a provider the source bootstraps), none sharing a
+   * Split key with it. */
+  it("offers no source Core refuses", async () => {
+    const ON_PROVIDER: Types.EncryptionKeyEntity = {
+      ...CHAINED_KEY,
+      self_loading: true,
+    };
+    const OTHER_SPARE: Types.EncryptionKeyEntity = {
+      ...KEY,
+      id: "k9",
+      name: "spare-two",
+    };
+    serve(ON_PROVIDER, partUsage(), OTHER_KEY, [SPLIT, SPARE, OTHER_SPARE]);
+    const reads = mocks.read.getMockImplementation()!;
+    mocks.read.mockImplementation(async (type, params) =>
+      type === "ListProviders"
+        ? [{ ...PROVIDER, encryption_key: "k4" }]
+        : reads(type, params),
+    );
+    mocks.options = [ON_PROVIDER, OTHER_KEY, SPLIT, SPARE, OTHER_SPARE];
+    renderKey();
+    const select = await screen.findByRole("button", {
+      name: "Select source key",
+    });
+    await waitFor(() => expect(select.dataset.offers).toBe("k5 k9"));
+    // The mocked selector picks key-two, sharing the Split key.
+    fireEvent.click(select);
+    expect(screen.getAllByRole("button", { name: "Move" })[1]).toBeDisabled();
   });
 
   it("moves its shares in a bulk move", async () => {

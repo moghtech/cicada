@@ -1,10 +1,8 @@
 import BatchDelete from "@/components/batch-delete";
 import ConfirmDelete from "@/components/confirm-delete";
-import ExpiresIn from "@/components/expires-in";
 import { EffectiveAccessSection } from "@/components/effective-access";
 import { AccessBadge, GroupPoliciesSection } from "@/components/group-policies";
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
-import GroupMultiSelector from "@/components/group-multi-selector";
+import PrincipalGroupsField from "@/components/principal-groups-field";
 import DeleteAfterDisconnectSelector from "@/components/delete-after-disconnect-selector";
 import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
@@ -13,15 +11,10 @@ import LogsSection from "@/components/logs-table";
 import CreateRecoveryKey from "@/create/recovery-key";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  groupsRequired,
-  holds,
-  managedGroups,
-  manages,
-  type MyAccess,
-  useMyAccess,
-} from "@/lib/access";
-import { publicKeyError, publicKeyValue } from "@/lib/signing-key";
+import { holds, manages, type MyAccess, useMyAccess } from "@/lib/access";
+import { refuseNoGroups } from "@/lib/principal-groups";
+import { keyedByParam } from "@/lib/keyed-page";
+import { draftPublicKey, KEY_HINTS } from "@/lib/signing-key";
 import {
   ActionIcon,
   Badge,
@@ -46,11 +39,29 @@ import {
   PageGuard,
   Section,
   StatusBadge,
+  CidrWhitelistInput,
+  ExpiresIn,
+  publicKeyError,
+  publicKeyValue,
 } from "mogh_ui";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type SetStateAction } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
-export default function DevicePage() {
+/** Keyed by the device id ([keyedByParam]): a typed public key the
+ * draft does not keep (see `refusedKeys`) belongs to one device. */
+export default keyedByParam("device", DevicePage);
+
+/** The unsaved edits of the Config: the public keys as their rows
+ * read. */
+type DeviceUpdate = Partial<
+  Omit<Types.DeviceRecord, "public_keys"> & { public_keys: string[] }
+>;
+
+/** A device needs a key to authenticate: Core refuses a list of none
+ * (blanks dropped). */
+const NO_KEY = "A device needs at least one public key";
+
+function DevicePage() {
   const { device: _device } = useParams() as {
     device: string;
   };
@@ -72,12 +83,48 @@ export default function DevicePage() {
     !!device && manages(access, "device:credential", device);
   const canCommand = !!device && manages(access, "device:command", device);
   const canDelete = !!device && manages(access, "device:delete", device);
-  // Without device:update on every group, the device keeps a group:
-  // Core refuses one of no group (403).
-  const groupsRule = groupsRequired(access, "device:update");
 
   // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
-  const [update, setUpdate] = useDraft(device && `device:${device.id}`, {});
+  // A public key row joins them once it is a key: a private key
+  // pasted in its place (which the row refuses) stays with the page
+  // (`refusedKeys`, the typed text by row), never reaches
+  // localStorage, and is never sent.
+  const [draft, setDraft] = useDraft<DeviceUpdate>(
+    device && `device:${device.id}`,
+    {},
+  );
+  const [refusedKeys, setRefusedKeys] = useState<(string | undefined)[]>();
+  const update = useMemo<DeviceUpdate>(() => {
+    if (!refusedKeys || !draft.public_keys) return draft;
+    return {
+      ...draft,
+      // The draft holds a refused row blank (`draftPublicKey`): a key
+      // there since (another tab's) wins over the refused text.
+      public_keys: draft.public_keys.map((key, i) =>
+        key === "" ? (refusedKeys[i] ?? key) : key,
+      ),
+    };
+  }, [draft, refusedKeys]);
+  const setUpdate = (next: SetStateAction<DeviceUpdate>) => {
+    const value = typeof next === "function" ? next(update) : next;
+    const { public_keys } = value;
+    const refused = public_keys?.map((key) =>
+      publicKeyError(key, KEY_HINTS.device) ? key : undefined,
+    );
+    setRefusedKeys(
+      refused?.some((key) => key !== undefined) ? refused : undefined,
+    );
+    setDraft(
+      public_keys
+        ? {
+            ...value,
+            public_keys: public_keys.map((key) =>
+              draftPublicKey(key, KEY_HINTS.device),
+            ),
+          }
+        : value,
+    );
+  };
 
   useSetTitle(device ? device.name + " | Device" : undefined);
 
@@ -335,21 +382,33 @@ export default function DevicePage() {
               }}
               update={update}
               setUpdate={setUpdate}
-              onSave={() => {
+              onSave={async () => {
                 // Throwing keeps the draft (and the field's error).
-                const { groups } = update as { groups?: string[] };
-                if (groups?.length === 0 && groupsRule) {
-                  notifications.show({ message: groupsRule, color: "red" });
+                const refuse = (message: string) => {
+                  notifications.show({ message, color: "red" });
+                  throw new Error(message);
+                };
+                const { groups, public_keys } = update;
+                // Without device:update on every group, the device
+                // keeps a group: Core refuses one of no group (403).
+                if (refuseNoGroups(access, "device:update", groups)) {
                   throw new Error("No groups");
                 }
-                // As Core stores them: a pasted PEM by its body.
-                const { public_keys } = update as { public_keys?: string[] };
-                return updateDevice({
+                // A refused row (a private key) is never sent.
+                const keyError = public_keys
+                  ?.map((key) => publicKeyError(key, KEY_HINTS.device))
+                  .find((error) => error !== null);
+                if (keyError) refuse(keyError);
+                // As Core stores them: blank rows dropped, a pasted PEM
+                // by its body.
+                const keys = public_keys
+                  ?.filter((key) => key.trim())
+                  .map(publicKeyValue);
+                if (keys?.length === 0) refuse(NO_KEY);
+                await updateDevice({
                   id: device.id,
                   ...update,
-                  ...(public_keys && {
-                    public_keys: public_keys.map(publicKeyValue),
-                  }),
+                  ...(keys && { public_keys: keys }),
                 });
               }}
               // The public keys take `device:credential`, the rest
@@ -373,25 +432,13 @@ export default function DevicePage() {
                     labelHidden: true,
                     fields: {
                       groups: (groups, set) => (
-                        <ConfigItem
-                          label="Groups"
+                        <PrincipalGroupsField
+                          capability="device:update"
+                          value={groups}
+                          onChange={(groups) => set({ groups })}
+                          disabled={!canUpdate}
                           description="The groups the device belongs to."
-                        >
-                          <GroupMultiSelector
-                            value={groups}
-                            onChange={(groups) => set({ groups })}
-                            w={{ base: "100%", sm: "400" }}
-                            disabled={!canUpdate}
-                            // Only into groups the client manages: Core
-                            // refuses a device outside them.
-                            within={managedGroups(access, "device:update")}
-                            error={
-                              canUpdate && !groups.length
-                                ? groupsRule
-                                : undefined
-                            }
-                          />
-                        </ConfigItem>
+                        />
                       ),
                     },
                   },
@@ -519,6 +566,8 @@ function PublicKeysInput({
   /** View only (without `device:credential`). */
   disabled?: boolean;
 }) {
+  // Blank rows are dropped on save: the first says when none is left.
+  const none = !disabled && value.every((key) => !key.trim());
   return (
     <Stack gap="md" w={{ base: "100%", md: 580 }}>
       {value.map((key, i) => {
@@ -530,9 +579,13 @@ function PublicKeysInput({
             placeholder="Enter public key"
             ff="monospace"
             readOnly={disabled}
-            error={publicKeyError(key, "device")}
+            error={
+              publicKeyError(key, KEY_HINTS.device) ??
+              (none && i === 0 ? NO_KEY : null)
+            }
             description={saved && <PublicKeyDates publicKey={saved} />}
-            inputWrapperOrder={["input", "description"]}
+            // The error is listed too: Mantine renders only these.
+            inputWrapperOrder={["input", "description", "error"]}
             onChange={(e) =>
               onChange(
                 value.map((k, index) => (index === i ? e.target.value : k)),
@@ -720,7 +773,7 @@ function RecoveryKeysSection({
               header: "Expires In",
               accessorKey: "expires_at",
               cell: ({ row }) => (
-                <ExpiresIn expires_at={row.original.expires_at} />
+                <ExpiresIn expires={row.original.expires_at} />
               ),
             },
           ]}

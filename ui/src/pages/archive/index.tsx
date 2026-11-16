@@ -20,7 +20,7 @@ import {
   allowsSubtree,
   mayName,
   type NamedRead,
-  RESTORE_NAMING_RULE,
+  restoreNamingRule,
   useMyAccess,
 } from "@/lib/access";
 import { kindLabel } from "@/kinds/provider";
@@ -28,9 +28,18 @@ import { splitPath } from "@/lib/environment";
 import BatchDelete from "@/components/batch-delete";
 import EnvironmentPath from "@/components/environment-path";
 import ConfirmDelete from "@/components/confirm-delete";
-import { Box, Button, Group, Menu, Text, Tooltip } from "@mantine/core";
+import {
+  ActionIcon,
+  Box,
+  Button,
+  Group,
+  Menu,
+  Text,
+  Tooltip,
+} from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
+import { Trash2 } from "lucide-react";
 import { Types, type WriteResponses } from "cicada_client";
 import { ReactNode, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
@@ -72,6 +81,9 @@ type ArchivedRow = {
   /** The provider an archived External key lives on (see
    * [BATCH_ORDER]). */
   provider?: string;
+  /** An archived Split key: it comes back after its parts, and goes
+   * before them (see [BATCH_ORDER]). */
+  split?: boolean;
   /** An archived key's kms flag: its restore takes the wrap its
    * name gives ([NAMED_READS]). */
   kms?: boolean;
@@ -249,10 +261,19 @@ export const ARCHIVE_KINDS: Record<ArchivedType, ArchiveKind> = {
   }),
 };
 
-/** One step of the batch actions: the selected rows of `type`
- * (for encryption keys, `onProvider` picks the External keys living
- * on a provider, or the others). */
-type BatchStep = { type: ArchivedType; onProvider?: boolean };
+/** The encryption keys of one batch step: the Split keys, the
+ * External keys living on a provider, or the others (local kinds). */
+type KeyStep = "local" | "onProvider" | "split";
+
+/** The step of an archived encryption key. */
+function keyStep(row: { provider?: string; split?: boolean }): KeyStep {
+  if (row.split) return "split";
+  return row.provider ? "onProvider" : "local";
+}
+
+/** One step of the batch actions: the selected rows of `type` (for
+ * encryption keys, those of `keys`). */
+type BatchStep = { type: ArchivedType; keys?: KeyStep };
 
 /**
  * The cross-type order of the batch actions, as the references
@@ -268,14 +289,19 @@ type BatchStep = { type: ArchivedType; onProvider?: boolean };
  * Keys and providers reference each other (an External key lives on
  * a provider, a provider's credential rests under a bootstrap key),
  * so the keys are split: the ones on a provider restore after the
- * providers, the others before every provider. A provider whose
- * bootstrap key is an External key of the same selection still
- * takes a second batch.
+ * providers, the others before every provider. A Split key needs its
+ * parts active (Core refuses its restore while one is archived, and
+ * a part's purge while the Split key holds a share under it), and
+ * its parts may be keys of either step: the Split keys take a step of
+ * their own after both (Core orders Split keys nested in one another
+ * within the step). A provider whose bootstrap key is an External or
+ * Split key of the same selection still takes a second batch.
  */
 const BATCH_ORDER = completeSteps([
-  { type: "Encryption Key", onProvider: false },
+  { type: "Encryption Key", keys: "local" },
   { type: "Provider" },
-  { type: "Encryption Key", onProvider: true },
+  { type: "Encryption Key", keys: "onProvider" },
+  { type: "Encryption Key", keys: "split" },
   { type: "Filesystem" },
   { type: "Environment" },
   { type: "Folder" },
@@ -301,16 +327,20 @@ function completeSteps<const T extends readonly BatchStep[]>(
  * backwards). */
 export function batchRequests(
   action: "batchRestore" | "batchDelete",
-  rows: { type: ArchivedType; id: string; provider?: string }[],
+  rows: {
+    type: ArchivedType;
+    id: string;
+    provider?: string;
+    split?: boolean;
+  }[],
 ): { type: ArchivedType; ids: string[] }[] {
   const steps =
     action === "batchRestore" ? BATCH_ORDER : [...BATCH_ORDER].reverse();
-  return steps.flatMap(({ type, onProvider }) => {
+  return steps.flatMap(({ type, keys }) => {
     const ids = rows
       .filter(
         (row) =>
-          row.type === type &&
-          (onProvider === undefined || !!row.provider === onProvider),
+          row.type === type && (keys === undefined || keyStep(row) === keys),
       )
       .map((row) => row.id);
     return ids.length ? [{ type, ids }] : [];
@@ -382,15 +412,15 @@ export default function ArchivePage() {
       allows(access, "encryption_key:custody", row.id));
   // Why the naming rule refuses the row's restore, if it does: an
   // environment or a filesystem coming back gives a group of its
-  // name the read, which the client must hold there while implied
-  // group access is on.
+  // name the reader role's capabilities there, which the client must
+  // hold there while implied group access is on.
   const implied = useImpliedGroupAccess();
   const restoreLock = (row: ArchivedRow) => {
     const read = NAMED_READS[row.type];
     if (!read) return undefined;
     return mayName(access, read, row.scope, implied)
       ? undefined
-      : RESTORE_NAMING_RULE[read];
+      : restoreNamingRule(read, implied);
   };
   const mayRestore = (row: ArchivedRow) => canRestore(row) && !restoreLock(row);
 
@@ -474,6 +504,7 @@ export default function ArchivePage() {
               archived: entry.item.archived,
               scope: entry.item.id,
               provider: entry.item.provider,
+              split: entry.item.kind === Types.EncryptionKeyKind.Split,
               kms: entry.item.kms,
             };
         }
@@ -640,6 +671,13 @@ export default function ArchivePage() {
     x: number;
     y: number;
   } | null>(null);
+  // The row whose permanent delete is being confirmed, from its
+  // trash button or its context menu: one dialog for the page. A
+  // dialog inside a row's cell would not last: the table renders its
+  // cells anew (a new component each) on every render of the page,
+  // which the purge itself causes, and the dialog would close at the
+  // click instead of waiting for the purge, or staying open when it
+  // is refused.
   const [purgeTarget, setPurgeTarget] = useState<ArchivedRow | null>(null);
 
   return (
@@ -800,15 +838,13 @@ export default function ArchivePage() {
                     </Tooltip>
                   )}
                   {canPurge(row.original) && (
-                    <ConfirmDelete
-                      iconOnly
-                      action="Permanently Delete"
-                      entityType={row.original.type}
-                      name={row.original.name}
-                      info={purgeInfo(row.original)}
-                      onConfirm={() => purge(row.original)}
-                      loading={purgePending && purgingId === row.original.id}
-                    />
+                    <ActionIcon
+                      size="xl"
+                      aria-label={`Permanently Delete ${row.original.type}`}
+                      onClick={() => setPurgeTarget(row.original)}
+                    >
+                      <Trash2 size="1.3rem" />
+                    </ActionIcon>
                   )}
                 </Group>
               );

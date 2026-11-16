@@ -15,7 +15,7 @@ import IdMultiSelector from "@/components/id-multi-selector";
 import PartLink from "@/components/part-link";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
-import { keyLoadChain } from "@/lib/provider";
+import { appKeyLoadChain, keyLoadChain } from "@/lib/provider";
 import {
   useInvalidate,
   useRead,
@@ -35,6 +35,7 @@ import {
   Config,
   ConfigItem,
   ConfirmButton,
+  ConfirmModal,
   DataTable,
   EntityHeader,
   EntityPage,
@@ -54,12 +55,17 @@ import {
 } from "@/components/record-details";
 import LogsSection from "@/components/logs-table";
 import { keyedByParam } from "@/lib/keyed-page";
-import { allows, useMyAccess, holds } from "@/lib/access";
+import { allows, useMyAccess, holds, holdsAll } from "@/lib/access";
 import type { CapabilityName } from "@/lib/capabilities";
 
 /** Why the provider of an External key is locked to the viewer. */
 const PROVIDER_MOVE_CUSTODY =
   "Moving the key takes encryption_key:custody on it.";
+
+/** Why the Default flag is locked to a holder of
+ * `encryption_key:update` on some keys alone. */
+const DEFAULT_MOVE_EVERYWHERE =
+  "Moving it takes encryption_key:update on every key.";
 
 /** Keyed by the key id ([keyedByParam]): the bulk move's picked
  * target and source belong to one key. */
@@ -92,6 +98,11 @@ function EncryptionKeyPage() {
   const canRestore = can("encryption_key:restore");
   // Moving an External key onto another provider.
   const canCustody = can("encryption_key:custody");
+  // The default key is the instance's: every environment and
+  // filesystem created without a key lands under it, with no attach.
+  // Setting or taking off the flag takes `encryption_key:update` on
+  // every key, not on this one alone (Core's rule).
+  const canMoveDefault = holdsAll(access, "encryption_key:update");
   // A bulk move takes `:rotate` on its source and `:attach` on its
   // target.
   const canRotate = can("encryption_key:rotate");
@@ -111,7 +122,13 @@ function EncryptionKeyPage() {
     { enabled: canRead },
   );
 
+  // Core narrows each usage list to what the client lists: `total`
+  // counts what it shows. `in_use` (an active item references the
+  // key) and `stored_bytes` (the ciphertext under it, archived items
+  // included) count everything.
   const total = useMemo(() => (usage ? usageTotal(usage) : 0), [usage]);
+  const storedBytes = Number(usage?.stored_bytes ?? 0);
+  const usedAtAll = !!usage && (total > 0 || usage.in_use || storedBytes > 0);
 
   // An External key's provider: its kind decides which KMS the
   // key lives in, and so the description, the kind specific
@@ -157,24 +174,25 @@ function EncryptionKeyPage() {
     },
   });
 
-  const { mutate: uninit, isPending: uninitPending } = useWrite(
-    "UninitializeEncryptionKey",
-    {
-      onSuccess: ({ dependents }) => {
-        inv(["GetEncryptionKey"], ["ListEncryptionKeys"]);
-        // The keys loading through it (Split keys it is a part of,
-        // External keys behind a provider it bootstraps) went too.
-        const others = dependents?.length ?? 0;
-        notifications.show({
-          message:
-            others > 0
-              ? `Uninitialized encryption key. Unloaded ${others} other ${others === 1 ? "key" : "keys"} with it.`
-              : "Uninitialized encryption key",
-          color: "green",
-        });
-      },
+  const {
+    mutate: uninit,
+    mutateAsync: uninitAsync,
+    isPending: uninitPending,
+  } = useWrite("UninitializeEncryptionKey", {
+    onSuccess: ({ dependents }) => {
+      inv(["GetEncryptionKey"], ["ListEncryptionKeys"]);
+      // The keys loading through it (Split keys it is a part of,
+      // External keys behind a provider it bootstraps) went too.
+      const others = dependents?.length ?? 0;
+      notifications.show({
+        message:
+          others > 0
+            ? `Uninitialized encryption key. Unloaded ${others} other ${others === 1 ? "key" : "keys"} with it.`
+            : "Uninitialized encryption key",
+        color: "green",
+      });
     },
-  );
+  });
 
   const { mutate: restore, isPending: restorePending } = useWrite(
     "RestoreEncryptionKey",
@@ -207,17 +225,50 @@ function EncryptionKeyPage() {
   const manageable = !!encryptionKey && kindInitializable(encryptionKey.kind);
   const unrotatedApp = Number(encryptionKey?.unrotated_app_secrets ?? 0);
   const unconverted = Number(encryptionKey?.unconverted_items ?? 0);
-  // Uninitializing the app key takes an admin: it leaves TOTP
-  // (recovery codes aside) and every stored login provider unusable
-  // for everyone until it loads again. So does a key a login
-  // provider's client secret still rests under (a trusted issuer's
-  // reviewer credential too, which only admins see in the usage,
-  // and a key either loads through, which only the server knows:
-  // it answers 403), and a key holding the kms flag (the Cores
-  // wrapped under it cannot load their keys meanwhile).
+  const offersUninitialize =
+    canUninitialize && manageable && !archived && !!encryptionKey?.initialized;
+  // The keys and providers the load chains walk: for the keys an
+  // Uninitialize unloads, the app secrets' chain and the bulk move's
+  // targets.
+  const chainLists = useChainLists(
+    !archived && (offersUninitialize || canRotate || canAttach || canCustody),
+  );
+  // Uninitializing the app key, or moving it (a bulk move, another
+  // provider, other parts), takes an admin: TOTP (recovery codes
+  // aside) and every stored login provider stay unusable for
+  // everyone until it loads again. So does a key a login provider's
+  // client secret still rests under, and a key the app secrets load
+  // through (a trusted issuer's reviewer credential too, which only
+  // admins see in the usage, and what the lists leave out, which
+  // only the server knows: it answers 403).
+  const appChain = useMemo(
+    () => appKeyLoadChain(chainLists.keys, chainLists.providers),
+    [chainLists.keys, chainLists.providers],
+  );
   const holdsClientSecrets = (usage?.login_providers.length ?? 0) > 0;
-  const uninitLocked = (!!encryptionKey?.app || holdsClientSecrets) && !admin;
+  const adminOnly =
+    admin || !encryptionKey
+      ? undefined
+      : adminOnlyReason(encryptionKey, holdsClientSecrets, appChain);
+  // A key holding the kms flag takes custody: the Cores wrapped under
+  // it cannot load their keys meanwhile.
   const kmsLocked = !!encryptionKey?.kms && !canCustody;
+  // Core unloads every loaded key whose load chain includes this one
+  // with it (Split keys it is a part of, External keys behind a
+  // provider it bootstraps): the ones the client lists are named
+  // before the Uninitialize is confirmed. The server's own count
+  // follows in the notification.
+  const unloadedWith = useMemo(
+    () =>
+      encryptionKey
+        ? keysLoadingThrough(
+            encryptionKey.id,
+            chainLists.keys,
+            chainLists.providers,
+          ).filter((key) => key.initialized)
+        : [],
+    [encryptionKey, chainLists.keys, chainLists.providers],
+  );
   // Deleting an active key archives it; deleting an archived one is
   // for good.
   const canDelete = can(
@@ -280,7 +331,7 @@ function EncryptionKeyPage() {
                     usage
                       ? kmsLocked ||
                         (archived
-                          ? total > 0
+                          ? usedAtAll
                           : usage.in_use || (!!encryptionKey.app && !admin))
                       : canRead ||
                         kmsLocked ||
@@ -341,32 +392,54 @@ function EncryptionKeyPage() {
                     )
                   : manageable &&
                     (encryptionKey.initialized
-                      ? canUninitialize && (
+                      ? canUninitialize &&
+                        (unloadedWith.length > 0 ? (
+                          <ConfirmModal
+                            icon={<ICONS.Clear size="1rem" />}
+                            onConfirm={() =>
+                              uninitAsync({ id: encryptionKey.id })
+                            }
+                            loading={uninitPending}
+                            disabled={!!adminOnly || kmsLocked}
+                            confirmProps={{ color: "red" }}
+                            additional={
+                              <Text>
+                                Also unloads:{" "}
+                                <b>
+                                  {unloadedWith
+                                    .map((key) => key.name)
+                                    .join(", ")}
+                                </b>
+                              </Text>
+                            }
+                          >
+                            Uninitialize
+                          </ConfirmModal>
+                        ) : (
                           <ConfirmButton
                             icon={<ICONS.Clear size="1rem" />}
                             onClick={() => uninit({ id: encryptionKey.id })}
                             loading={uninitPending}
-                            disabled={uninitLocked || kmsLocked}
+                            disabled={!!adminOnly || kmsLocked}
                             confirmProps={{ variant: "filled", color: "red" }}
                           >
                             Uninitialize
                           </ConfirmButton>
-                        )
+                        ))
                       : canInitialize && (
-                          <InitializeEncryptionKey key_id={encryptionKey.id} />
+                          <InitializeEncryptionKey
+                            encryptionKey={encryptionKey}
+                          />
                         ))}
               </InfoRow>
               {canUninitialize &&
                 !archived &&
                 manageable &&
                 encryptionKey.initialized &&
-                (uninitLocked || kmsLocked) && (
+                (!!adminOnly || kmsLocked) && (
                   <Text size="sm" c="dimmed">
-                    {encryptionKey.app
-                      ? "This is the app key: uninitializing it takes an admin."
-                      : uninitLocked
-                        ? "Login provider client secrets rest under this key: uninitializing it takes an admin."
-                        : "Other Cores wrap their keys under this key (kms flag): uninitializing it takes encryption_key:custody."}
+                    {adminOnly ??
+                      "Other Cores wrap their keys under this key (kms flag): uninitializing it takes encryption_key:custody."}
                   </Text>
                 )}
               {/* The kind's details come with the full record. */}
@@ -406,15 +479,19 @@ function EncryptionKeyPage() {
 
           {split && <SplitKeyParts encryptionKey={encryptionKey} />}
 
-          {!archived && usage && (canRotate || canAttach) && (
+          {/* `:rotate` here moves away, `:attach` here moves onto it:
+              neither takes the read, which only adds the usage. */}
+          {!archived && (canRotate || canAttach) && (
             <BulkMove
               encryptionKey={encryptionKey}
-              inUse={total > 0}
-              totpUsers={usage.users.length}
-              loginProviders={usage.login_providers.length}
-              trustedIssuers={usage.trusted_issuers?.length ?? 0}
-              supporterKey={usage.supporter_key}
+              usage={usage}
+              // Unknown without the usage: offered, Core decides.
+              inUse={usage ? usedAtAll : true}
               admin={admin}
+              adminOnly={adminOnly}
+              appChain={appChain}
+              keys={chainLists.keys}
+              providers={chainLists.providers}
               canMoveOut={canRotate}
               canMoveIn={canAttach}
             />
@@ -431,10 +508,11 @@ function EncryptionKeyPage() {
               setUpdate={setUpdate}
               disabled={!(canUpdate || canCustody) || archived}
               updatable={canUpdate}
+              movesDefault={canMoveDefault}
               fullRecord={canRead}
               admin={admin}
               custody={canCustody}
-              providerLocked={!canCustody}
+              adminOnly={adminOnly}
               reencrypted={usage && reencryptedVolume(usage)}
               onSave={async () => {
                 const refused = update.parts && partsError(update.parts);
@@ -448,7 +526,11 @@ function EncryptionKeyPage() {
           )}
 
           {!archived && usage && (
-            <EncryptionKeyUsage usage={usage} total={total} />
+            <EncryptionKeyUsage
+              usage={usage}
+              total={total}
+              usedAtAll={usedAtAll}
+            />
           )}
 
           <LogsSection lock={{ target: encryptionKey.id }} mt="md" />
@@ -470,10 +552,11 @@ function EncryptionKeyConfig({
   setUpdate,
   disabled,
   updatable,
+  movesDefault,
   fullRecord,
   admin,
   custody,
-  providerLocked,
+  adminOnly,
   reencrypted,
   onSave,
 }: {
@@ -481,25 +564,26 @@ function EncryptionKeyConfig({
   /** The current provider's kind (External keys), once loaded:
    * the server only moves a key between providers of one kind. */
   providerKind: Types.ProviderKind | undefined;
-  /** Moving an External key onto another provider takes
-   * `encryption_key:custody`. */
-  providerLocked: boolean;
+  /** Why moving the key (another provider, other parts) takes an
+   * admin here ([adminOnlyReason]). */
+  adminOnly: string | undefined;
   update: Partial<Types.EncryptionKeyEntity>;
   setUpdate: React.Dispatch<
     React.SetStateAction<Partial<Types.EncryptionKeyEntity>>
   >;
   disabled: boolean;
-  /** `encryption_key:update`: the default flag, the cipher and the
-   * key file path. */
+  /** `encryption_key:update`: the cipher and the key file path. */
   updatable: boolean;
+  /** `encryption_key:update` on every key: the default flag. */
+  movesDefault: boolean;
   /** The Disk key's file path comes with the full record
    * (`encryption_key:read`): Core redacts it from anyone else. */
   fullRecord: boolean;
   /** Only an admin changes the app flag or sets an absolute key
    * file path. */
   admin: boolean;
-  /** `encryption_key:custody` on the key: the kms flag, and a Split
-   * key's parts. */
+  /** `encryption_key:custody` on the key: the kms flag, an External
+   * key's provider, a Split key's parts. */
   custody: boolean;
   /** What a change of the cipher re-encrypts, once the usage is
    * loaded (`encryption_key:read`). */
@@ -511,7 +595,16 @@ function EncryptionKeyConfig({
   const memory = encryptionKey.kind === Types.EncryptionKeyKind.Memory;
   const split = encryptionKey.kind === Types.EncryptionKeyKind.Split;
   const selfLoading = loadsByItself(encryptionKey);
+  // The draft sets the app flag on a key which doesn't load by itself.
+  const settingApp = !!update.app && !encryptionKey.app && !selfLoading;
+  // The draft changes the cipher.
+  const changingCipher =
+    update.cipher !== undefined && update.cipher !== encryptionKey.cipher;
   const providerLabel = providerKind && kindLabel(providerKind);
+  // Moving the key onto another provider takes custody of it, and an
+  // admin where [adminOnlyReason] says so.
+  const providerLock =
+    adminOnly ?? (custody ? undefined : PROVIDER_MOVE_CUSTODY);
   const original: Types.EncryptionKeyEntity = {
     ...encryptionKey,
     path: encryptionKey.path ?? "",
@@ -536,25 +629,25 @@ function EncryptionKeyConfig({
             fields: {
               default: {
                 label: "Default Key",
-                description:
-                  "The key new data encrypts under when none is picked.",
-                disabled: !updatable,
+                description: movesDefault
+                  ? "The key new data encrypts under when none is picked."
+                  : DEFAULT_MOVE_EVERYWHERE,
+                disabled: !movesDefault,
               },
               app: {
                 label: "App Key",
                 type: "boolean",
-                description: `Encrypts app data, like login providers. Admins only.${
-                  selfLoading
-                    ? ""
-                    : ` This key ${NOT_SELF_LOADING}. ${restartConsequence("it", memory)}`
-                }`,
+                // What setting the flag on a key which doesn't load by
+                // itself means shows while the draft sets it.
+                description: settingApp
+                  ? `This key ${NOT_SELF_LOADING}. ${restartConsequence("it", memory)}`
+                  : "The key app secrets are encrypted under. Admins only.",
                 disabled: !admin,
               },
               kms: {
                 label: "KMS (WrapKey / UnwrapKey)",
                 type: "boolean",
-                description:
-                  "Serves WrapKey / UnwrapKey to other Cores and the users granted it. Takes encryption_key:custody.",
+                description: "Serves WrapKey / UnwrapKey to other Cores.",
                 disabled: !custody,
               },
             },
@@ -565,7 +658,11 @@ function EncryptionKeyConfig({
             fields: {
               cipher: {
                 label: "Cipher",
-                description: cipherDescription(reencrypted),
+                // What a change re-encrypts shows while the draft
+                // changes it.
+                description: changingCipher
+                  ? reencryptionNote(reencrypted)
+                  : "The cipher new data is encrypted with.",
                 options: CIPHER_OPTIONS,
                 disabled: !updatable,
               },
@@ -579,11 +676,10 @@ function EncryptionKeyConfig({
               path: {
                 label: "Key File",
                 placeholder: fullRecord ? "<name>.ec" : "Hidden",
+                // The current one is redacted without the read: the
+                // placeholder says "Hidden".
                 description: hostPathDescription(
-                  "The key file on the Core host, relative to the key directory or absolute." +
-                    (fullRecord
-                      ? ""
-                      : " The current one stays hidden: reading it takes encryption_key:read."),
+                  "The key file on the Core host, relative to the key directory or absolute.",
                   admin,
                   DISK_PATH_ADMIN,
                 ),
@@ -602,24 +698,31 @@ function EncryptionKeyConfig({
                 external ? (
                   <ConfigItem
                     label="Provider"
-                    description={`${
+                    description={
                       providerLabel
                         ? `Move the key to another ${providerLabel} provider.`
                         : "Move the key to another provider of the same kind."
-                    }${providerLocked ? ` ${PROVIDER_MOVE_CUSTODY}` : ""}`}
+                    }
                   >
-                    <ResourceSelector
-                      type="Provider"
-                      kind={providerKind}
-                      serves={Types.ProviderResource.EncryptionKeys}
-                      selected={update.provider ?? encryptionKey.provider}
-                      onSelect={(provider) => set({ provider })}
-                      emptyText={`No ${providerLabel} providers.`}
-                      // Unfiltered until the current provider's
-                      // kind is known.
-                      disabled={disabled || !providerKind || providerLocked}
-                      targetProps={{ w: { base: "100%", sm: 400 } }}
-                    />
+                    <Stack gap="xs" align="start">
+                      <ResourceSelector
+                        type="Provider"
+                        kind={providerKind}
+                        serves={Types.ProviderResource.EncryptionKeys}
+                        selected={update.provider ?? encryptionKey.provider}
+                        onSelect={(provider) => set({ provider })}
+                        emptyText={`No ${providerLabel} providers.`}
+                        // Unfiltered until the current provider's
+                        // kind is known.
+                        disabled={disabled || !providerKind || !!providerLock}
+                        targetProps={{ w: { base: "100%", sm: 400 } }}
+                      />
+                      {providerLock && (
+                        <Text size="sm" c="dimmed">
+                          {providerLock}
+                        </Text>
+                      )}
+                    </Stack>
                   </ConfigItem>
                 ) : null,
             },
@@ -635,19 +738,26 @@ function EncryptionKeyConfig({
                     label="Parts"
                     description="The keys this key is split across."
                   >
-                    <PartsPicker
-                      encryptionKey={encryptionKey}
-                      value={parts ?? []}
-                      // The same parts in any order are no change.
-                      onChange={(next) =>
-                        setUpdate(({ parts: _, ...rest }) =>
-                          sameParts(next, encryptionKey.parts ?? [])
-                            ? rest
-                            : { ...rest, parts: next },
-                        )
-                      }
-                      disabled={disabled || !custody}
-                    />
+                    <Stack gap="xs" align="start">
+                      <PartsPicker
+                        encryptionKey={encryptionKey}
+                        value={parts ?? []}
+                        // The same parts in any order are no change.
+                        onChange={(next) =>
+                          setUpdate(({ parts: _, ...rest }) =>
+                            sameParts(next, encryptionKey.parts ?? [])
+                              ? rest
+                              : { ...rest, parts: next },
+                          )
+                        }
+                        disabled={disabled || !custody || !!adminOnly}
+                      />
+                      {adminOnly && (
+                        <Text size="sm" c="dimmed">
+                          {adminOnly}
+                        </Text>
+                      )}
+                    </Stack>
                   </ConfigItem>
                 ) : null,
             },
@@ -736,7 +846,7 @@ function SplitKeyParts({
                   </Badge>
                   {allows(access, "encryption_key:initialize", id) && (
                     <InitializeEncryptionKey
-                      key_id={id}
+                      encryptionKey={listed}
                       target={InitializePartButton}
                     />
                   )}
@@ -863,11 +973,9 @@ function PartsEditor({
   ).data;
   const loops = useMemo(
     () =>
-      (keys ?? [])
-        .filter((key) =>
-          keyLoadChain(key, keys, providers).keys.has(encryptionKey.id),
-        )
-        .map((key) => key.id),
+      keysLoadingThrough(encryptionKey.id, keys, providers).map(
+        (key) => key.id,
+      ),
     [keys, providers, encryptionKey.id],
   );
   const picked = keys?.filter((key) => value.includes(key.id)) ?? [];
@@ -890,6 +998,38 @@ function PartsEditor({
         </Alert>
       )}
     </Stack>
+  );
+}
+
+/** The keys and providers as the client lists them (keys are few),
+ * for the load chains ([keyLoadChain]): each read only with its
+ * `:list`, and while `enabled`. */
+function useChainLists(enabled: boolean) {
+  const access = useMyAccess();
+  const keys = useRead(
+    "ListEncryptionKeys",
+    { limit: 0 },
+    { enabled: enabled && holds(access, "encryption_key:list") },
+  ).data;
+  const providers = useRead(
+    "ListProviders",
+    { limit: 0 },
+    { enabled: enabled && holds(access, "provider:list") },
+  ).data;
+  return { keys, providers };
+}
+
+/** The listed keys loading through the key `id` (its load chain
+ * holds it, [keyLoadChain]): the Split keys it is a part of, at any
+ * depth, and the External keys behind a provider it bootstraps. A
+ * key the lists leave out stays unknown. */
+function keysLoadingThrough(
+  id: string,
+  keys: Types.EncryptionKeyEntity[] | undefined,
+  providers: Types.ProviderRecord[] | undefined,
+): Types.EncryptionKeyEntity[] {
+  return (keys ?? []).filter(
+    (key) => key.id !== id && keyLoadChain(key, keys, providers).keys.has(id),
   );
 }
 
@@ -942,16 +1082,16 @@ function reencryptedVolume(
   };
 }
 
-/** The cipher field's description: what changing it does, and how
- * much it re-encrypts once the usage is known. */
-function cipherDescription(volume: ReencryptedVolume | undefined) {
-  const change = "Changing it re-encrypts everything under the key.";
-  if (!volume) return change;
-  if (volume.items === 0) {
-    return `${change} Nothing is encrypted with this key yet.`;
+/** What saving a change of the key's cipher re-encrypts, once the
+ * usage is known. The size counts everything under the key, archived
+ * items and checkpoints included; the items only those the client
+ * lists (Core narrows the lists), so they are no measure of it. */
+function reencryptionNote(volume: ReencryptedVolume | undefined) {
+  if (!volume) return "Saving re-encrypts everything under the key.";
+  if (volume.items === 0 && volume.bytes === 0) {
+    return "Saving re-encrypts nothing: nothing is encrypted with this key yet.";
   }
-  const items = volume.items === 1 ? "1 item" : `${volume.items} items`;
-  return `${change} This key holds ${items} (${formatBytes(volume.bytes)}), checkpoints and archived items included.`;
+  return `Saving re-encrypts everything under the key: ${formatBytes(volume.bytes)}.`;
 }
 
 /** Everything the usage response counts toward "in use". */
@@ -1033,19 +1173,26 @@ function UsageTable<T extends { name: string; archived?: string | null }>({
 function EncryptionKeyUsage({
   usage,
   total,
+  usedAtAll,
 }: {
   usage: Types.GetEncryptionKeyUsageResponse;
+  /** The items listed: those the client lists. */
   total: number;
+  /** Whether anything uses the key, listed or not. */
+  usedAtAll: boolean;
 }) {
+  const stored = Number(usage.stored_bytes ?? 0);
   return (
     <Section
       title="Encrypted with this key"
       icon={<ICONS.Permission size="1.3rem" />}
       titleRight={total > 0 && <Badge variant="light">{total}</Badge>}
       description={
-        total === 0
-          ? "Nothing uses this key yet."
-          : "Everything encrypted under this key."
+        total > 0
+          ? "Everything encrypted under this key."
+          : usedAtAll
+            ? `Used by items you do not list${stored > 0 ? ` (${formatBytes(stored)})` : ""}.`
+            : "Nothing uses this key yet."
       }
       mt="md"
     >
@@ -1177,7 +1324,7 @@ function UnfinishedAppMove({
   });
   return (
     <Alert color="yellow" title="App secret move unfinished">
-      <Group justify="space-between">
+      <Stack gap="xs" align="start">
         <Text size="sm">
           {unrotated === 1
             ? "1 app secret (a user TOTP secret, a login provider client secret, a trusted issuer reviewer credential, or the supporter key) is still under its previous key"
@@ -1197,7 +1344,7 @@ function UnfinishedAppMove({
             Finish Move
           </Button>
         )}
-      </Group>
+      </Stack>
     </Alert>
   );
 }
@@ -1231,7 +1378,7 @@ function UnfinishedConversion({
   });
   return (
     <Alert color="yellow" title="Re-encryption unfinished">
-      <Group justify="space-between">
+      <Stack gap="xs" align="start">
         <Text size="sm">
           {unconverted === 1
             ? "1 item under this key is still encrypted with another cipher."
@@ -1250,7 +1397,7 @@ function UnfinishedConversion({
         >
           Finish Re-encryption
         </Button>
-      </Group>
+      </Stack>
     </Alert>
   );
 }
@@ -1371,35 +1518,69 @@ function MoveNote({
   );
 }
 
+/** What only an admin may do to a key ([adminOnlyReason]). */
+const ADMIN_ONLY = ": uninitializing or moving it takes an admin.";
+
+/**
+ * Why only an admin may uninitialize the key, or move it or what
+ * rests under it (a bulk move away, another provider, other parts),
+ * as Core refuses anyone else (403): the app key, a key holding login
+ * provider client secrets, a key the app secrets load through
+ * ([appKeyLoadChain], as the lists show it). Undefined where the page
+ * knows of none: Core may still know one (a trusted issuer's reviewer
+ * credential, what the lists leave out).
+ */
+function adminOnlyReason(
+  key: Types.EncryptionKeyEntity,
+  holdsClientSecrets: boolean,
+  appChain: { appKey?: Types.EncryptionKeyEntity; keys: Set<string> },
+): string | undefined {
+  if (key.app) return `This is the app key${ADMIN_ONLY}`;
+  if (holdsClientSecrets) {
+    return `Login provider client secrets rest under this key${ADMIN_ONLY}`;
+  }
+  if (appChain.appKey && appChain.keys.has(key.id)) {
+    return `The app secrets load through this key${ADMIN_ONLY}`;
+  }
+  return undefined;
+}
+
+/** Why a bulk move away takes custody: the shares of the Split keys
+ * the key is a part of move with it. */
+const SHARES_CUSTODY =
+  "Its Split key shares move too: that takes encryption_key:custody on each Split key it is a part of.";
+
 function BulkMove({
   encryptionKey,
+  usage,
   inUse,
-  totpUsers,
-  loginProviders,
-  trustedIssuers,
-  supporterKey,
   admin,
+  adminOnly,
+  appChain,
+  keys,
+  providers,
   canMoveOut,
   canMoveIn,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
+  /** What rests under the key, with `encryption_key:read`. */
+  usage: Types.GetEncryptionKeyUsageResponse | undefined;
   inUse: boolean;
   /** `encryption_key:rotate` on this key: moving its items away. */
   canMoveOut: boolean;
   /** `encryption_key:attach` on this key: moving items onto it. */
   canMoveIn: boolean;
-  /** Users whose TOTP secret rests under this key. */
-  totpUsers: number;
-  /** Login providers whose client secret rests under this key. */
-  loginProviders: number;
-  /** Trusted issuers whose reviewer credential rests under this
-   * key (the admins' data: zero for anyone else). */
-  trustedIssuers: number;
-  /** Whether the supporter key rests under this key. */
-  supporterKey: boolean;
   admin: boolean;
+  /** Why moving away from this key takes an admin. */
+  adminOnly: string | undefined;
+  /** The app secrets' load chain, as the lists show it. */
+  appChain: { keys: Set<string> };
+  /** The keys and providers as the client lists them. */
+  keys: Types.EncryptionKeyEntity[] | undefined;
+  providers: Types.ProviderRecord[] | undefined;
 }) {
   const inv = useInvalidate();
+  const access = useMyAccess();
   const [target, setTarget] = useState<string | undefined>(undefined);
   const [source, setSource] = useState<string | undefined>(undefined);
   // The other key's kind and flags: app secrets can move onto a
@@ -1417,12 +1598,15 @@ function BulkMove({
     { enabled: !!source },
   );
   const isApp = !!encryptionKey.app;
-  const secrets = appSecretsText(
-    totpUsers,
-    loginProviders,
-    trustedIssuers,
-    supporterKey,
-  );
+  // The app secrets moving away, once the usage tells.
+  const secrets = usage
+    ? appSecretsText(
+        usage.users.length,
+        usage.login_providers.length,
+        usage.trusted_issuers?.length ?? 0,
+        usage.supporter_key,
+      )
+    : "";
   const targetLoaded = !!target && targetKey?.id === target;
   const targetNotSelfLoading = targetLoaded && !loadsByItself(targetKey);
   const targetMemory =
@@ -1430,15 +1614,72 @@ function BulkMove({
   const sourceApp = !!source && sourceKey?.id === source && !!sourceKey.app;
   const thisNotSelfLoading = !loadsByItself(encryptionKey);
   const thisMemory = encryptionKey.kind === Types.EncryptionKeyKind.Memory;
-  // Moving the app key, or a login provider's client secret, away
-  // takes an admin (a trusted issuer's reviewer credential too, but
-  // only admins see those in the usage). A source's login provider
-  // secrets are unknown here: the server refuses those.
-  const outLocked = !admin && (isApp || loginProviders > 0);
-  const inLocked = !admin && sourceApp;
-  // The source of a move onto this key is rotated: it takes
-  // `encryption_key:rotate` there.
-  const access = useMyAccess();
+
+  // Core's rules for the shares of Split keys: the share of each
+  // Split key the source is a part of moves onto the target, which
+  // takes custody of each (403), a target none of its other parts
+  // (one key holding two shares of it) and not loading through it (a
+  // loop, as a target loading through a provider the source
+  // bootstraps): 400. Mirrored over the keys the client lists.
+  const splitKeysOf = useMemo(() => {
+    const listed = keys ?? [];
+    return (id: string) => {
+      const using = listed.filter((key) => key.parts?.includes(id));
+      // The usage names this key's own, the listing aside.
+      if (id === encryptionKey.id) {
+        for (const key of usage?.split_keys ?? []) {
+          if (!using.some((known) => known.id === key.id)) using.push(key);
+        }
+      }
+      return using;
+    };
+  }, [keys, usage, encryptionKey.id]);
+  const withoutCustody = (splitKeys: Types.EncryptionKeyEntity[]) =>
+    splitKeys.some(
+      (splitKey) => !allows(access, "encryption_key:custody", splitKey.id),
+    );
+  const ownSplitKeys = useMemo(
+    () => splitKeysOf(encryptionKey.id),
+    [splitKeysOf, encryptionKey.id],
+  );
+  // Away: neither a key loading through this one nor another part
+  // of its Split keys.
+  const refusedTargets = useMemo(
+    () =>
+      new Set([
+        ...keysLoadingThrough(encryptionKey.id, keys, providers).map(
+          (key) => key.id,
+        ),
+        ...ownSplitKeys.flatMap((splitKey) => splitKey.parts ?? []),
+      ]),
+    [encryptionKey.id, keys, providers, ownSplitKeys],
+  );
+  // Onto this key: no source it loads through, none sharing a Split
+  // key with it, none whose Split keys the client holds no custody of.
+  const thisChain = useMemo(
+    () => keyLoadChain(encryptionKey, keys, providers).keys,
+    [encryptionKey, keys, providers],
+  );
+  const refusedSource = (id: string) => {
+    if (thisChain.has(id)) return true;
+    const splitKeys = splitKeysOf(id);
+    return (
+      splitKeys.some((splitKey) =>
+        splitKey.parts?.includes(encryptionKey.id),
+      ) || withoutCustody(splitKeys)
+    );
+  };
+
+  const outLock =
+    adminOnly ?? (withoutCustody(ownSplitKeys) ? SHARES_CUSTODY : undefined);
+  const inLock =
+    admin || !source
+      ? undefined
+      : sourceApp
+        ? "The source is the app key: moving it takes an admin."
+        : appChain.keys.has(source)
+          ? "The app secrets load through the source key: moving it takes an admin."
+          : undefined;
 
   const { mutate: rotate, isPending } = useWrite("RotateEncryptionKey", {
     onSuccess: (moved) => {
@@ -1487,6 +1728,8 @@ function BulkMove({
           selected={target}
           onSelect={setTarget}
           placeholder="Select target key"
+          excludeId={encryptionKey.id}
+          filter={(key) => !refusedTargets.has(key.id)}
           disabled={!inUse || !canMoveOut}
           targetProps={{ w: { base: "100%", xs: 300 } }}
         />
@@ -1499,26 +1742,28 @@ function BulkMove({
           disabled={
             !canMoveOut ||
             !inUse ||
-            outLocked ||
+            !!outLock ||
             !target ||
-            target === encryptionKey.id
+            target === encryptionKey.id ||
+            refusedTargets.has(target)
           }
         >
           Move
         </ConfirmButton>
       </Group>
-      {outLocked && (
+      {canMoveOut && outLock && (
         <Text size="sm" c="dimmed">
-          {isApp
-            ? "This is the app key: moving it takes an admin."
-            : "Login provider client secrets rest under this key: moving them takes an admin."}
+          {outLock}
         </Text>
       )}
       {!!target && target !== encryptionKey.id && (
         <MoveNote
           flag={isApp}
           defaultStays={!!encryptionKey.default}
-          notSelfLoading={targetNotSelfLoading && (isApp || !!secrets)}
+          // Unknown without the usage: warned of.
+          notSelfLoading={
+            targetNotSelfLoading && (isApp || !usage || !!secrets)
+          }
           targetMemory={targetMemory}
           secrets={secrets}
           source="This key"
@@ -1535,7 +1780,11 @@ function BulkMove({
           // The source is rotated away from, not attached: it takes
           // `encryption_key:rotate` there.
           attaches={false}
-          filter={(key) => allows(access, "encryption_key:rotate", key.id)}
+          excludeId={encryptionKey.id}
+          filter={(key) =>
+            allows(access, "encryption_key:rotate", key.id) &&
+            !refusedSource(key.id)
+          }
           disabled={!canMoveIn}
           targetProps={{ w: { base: "100%", xs: 300 } }}
         />
@@ -1546,15 +1795,19 @@ function BulkMove({
           }
           loading={isPending}
           disabled={
-            !canMoveIn || inLocked || !source || source === encryptionKey.id
+            !canMoveIn ||
+            !!inLock ||
+            !source ||
+            source === encryptionKey.id ||
+            refusedSource(source)
           }
         >
           Move
         </ConfirmButton>
       </Group>
-      {inLocked && (
+      {inLock && (
         <Text size="sm" c="dimmed">
-          The source is the app key: moving it takes an admin.
+          {inLock}
         </Text>
       )}
       {!!source && source !== encryptionKey.id && (

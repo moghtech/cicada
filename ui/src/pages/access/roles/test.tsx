@@ -1,5 +1,6 @@
 import { CUSTOM_ROLE, ROLES } from "@/test/catalog";
 import { installDomShims, renderApp } from "@/test/render";
+import { rowOf } from "@/test/rows";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -95,7 +96,7 @@ function serve() {
 
 /** The table row of the role `name`. */
 async function row(name: string) {
-  return within((await screen.findByText(name)).closest("tr")!);
+  return within(await rowOf(name));
 }
 
 /** Whether the row of `name` can be selected for the batch delete. */

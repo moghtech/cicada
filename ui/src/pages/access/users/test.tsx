@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { rowOf } from "@/test/rows";
 import { fireEvent, screen, within } from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -45,6 +46,9 @@ vi.mock("mogh_ui", async (importOriginal) => ({
   // The auth api's login options: no local logins, no create button
   // (unless a test turns them on).
   useLoginOptions: () => ({ data: { local: mocks.local } }),
+  CidrWhitelistInput: ({ disabled }: { disabled?: boolean }) => (
+    <input aria-label="source ips" disabled={disabled} />
+  ),
 }));
 // Only whether the table disables them, the groups offered, and an
 // emptied pick matter here.
@@ -75,11 +79,6 @@ vi.mock("@/components/group-multi-selector", () => ({
 // The create form has reads of its own.
 vi.mock("@/create/user", () => ({
   default: () => <button>Create User</button>,
-}));
-vi.mock("@/components/cidr-whitelist-input", () => ({
-  default: ({ disabled }: { disabled?: boolean }) => (
-    <input aria-label="source ips" disabled={disabled} />
-  ),
 }));
 
 const user = (over: Partial<Types.UserListItem>) =>
@@ -133,7 +132,7 @@ function serve() {
 /** The enabled / admin switches and the groups and source ip inputs
  * of `username`'s row, as disabled or not. */
 async function rowControls(username: string) {
-  const row = (await screen.findByText(username)).closest("tr")!;
+  const row = await rowOf(username);
   // The caller loads after the rows: wait for its rules to apply.
   await screen.findAllByRole("switch");
   const switches = within(row).getAllByRole("switch");
@@ -256,7 +255,7 @@ describe("UsersPage capabilities", () => {
       }),
     );
     // Its groups picker offers the managed groups alone.
-    const row = (await screen.findByText("operator")).closest("tr")!;
+    const row = await rowOf("operator");
     expect(within(row).getByLabelText("groups")).toHaveAttribute(
       "data-within",
       '["ops"]',

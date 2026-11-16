@@ -1,23 +1,23 @@
 import { ListToolbar, useEntityList } from "@/components/entity-list";
-import { DataTable, EnableSwitch, SortableHeader, Page } from "mogh_ui";
+import {
+  DataTable,
+  EnableSwitch,
+  SortableHeader,
+  Page,
+  CidrWhitelistInput,
+} from "mogh_ui";
 import { useInvalidate, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { timestampColumns } from "@/lib/list";
 import { Badge, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
+import { refuseNoGroups } from "@/lib/principal-groups";
 import { useMemo } from "react";
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
 import CreateDevice from "@/create/device";
-import {
-  groupsRequired,
-  holds,
-  managedGroups,
-  manages,
-  useMyAccess,
-} from "@/lib/access";
+import { holds, managedGroups, manages, useMyAccess } from "@/lib/access";
 
 export default function DevicesPage() {
   useSetTitle("Devices");
@@ -131,13 +131,7 @@ export default function DevicesPage() {
                 onChange={(groups) => {
                   // Core refuses a device of no group without
                   // device:update on every group.
-                  const refused = groups.length
-                    ? null
-                    : groupsRequired(access, "device:update");
-                  if (refused) {
-                    notifications.show({ message: refused, color: "red" });
-                    return;
-                  }
+                  if (refuseNoGroups(access, "device:update", groups)) return;
                   updateDevice({ id: row.original.id, groups });
                 }}
                 onClick={(e) => e.stopPropagation()}

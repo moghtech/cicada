@@ -1,5 +1,13 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { rowOf } from "@/test/rows";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { notifications } from "@mantine/notifications";
 import {
   afterEach,
   beforeAll,
@@ -143,6 +151,42 @@ describe("ArchivePage permanent delete", () => {
     expect(trash()).toBeNull();
   });
 
+  /** The row's confirm dialog waits for the purge, and stays open
+   * when Core refuses it (eg. a key still referenced). */
+  it("keeps a row's confirm open while the purge runs, and when refused", async () => {
+    serve(["archive:list", "secret:list", "secret:restore", "secret:purge"]);
+    let refuse = (_: unknown) => {};
+    mocks.write.mockImplementation(
+      () => new Promise((_, reject) => (refuse = reject)),
+    );
+    renderApp(<ArchivePage />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Permanently Delete Secret" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("OLD_TOKEN");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Permanently Delete Secret" }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("DeleteSecret", {
+        id: "secret-1",
+      }),
+    );
+    // While it runs.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await act(async () =>
+      refuse({ status: 409, result: { error: "Still referenced" } }),
+    );
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ color: "red" }),
+      ),
+    );
+    expect(screen.getByRole("dialog")).toHaveTextContent("OLD_TOKEN");
+  });
+
   it("offers it to an admin", async () => {
     mocks.admin = true;
     serve();
@@ -245,10 +289,6 @@ function serveNamed(
   );
 }
 
-/** The row of the archived item `name`. */
-const rowOf = async (name: string) =>
-  (await screen.findByText(name)).closest("tr")!;
-
 /** The restore button of the row of `name`, once the client's access
  * shows it. */
 const rowRestore = async (name: string) =>
@@ -267,6 +307,15 @@ const coreInfoRead = () =>
 
 describe("ArchivePage naming rule", () => {
   const ON = { users: true, devices: true };
+  /** The reader role's capabilities of each kind: what a group of
+   * the name gets on what comes back. */
+  const ENVIRONMENT_READER = [
+    "secret:list",
+    "secret:read",
+    "environment:list",
+    "mapping:list",
+  ];
+  const FILESYSTEM_READER = ["file:list", "file:read", "filesystem:list"];
 
   // A title left by an earlier test would pass for this one's.
   beforeEach(() => {
@@ -274,7 +323,7 @@ describe("ArchivePage naming rule", () => {
   });
 
   /** A group of the name reads what comes back: the restore takes
-   * that read while implied group access is on. */
+   * what that group gets while implied group access is on. */
   it("locks the restores whose name gives a read the client lacks", async () => {
     serveNamed(ON);
     renderApp(<ArchivePage />);
@@ -292,12 +341,22 @@ describe("ArchivePage naming rule", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("restores with the read the name gives", async () => {
-    serveNamed(ON, ["secret:read", "file:read"]);
+  it("restores with everything the name gives", async () => {
+    serveNamed(ON, [...ENVIRONMENT_READER, ...FILESYSTEM_READER]);
     renderApp(<ArchivePage />);
     await coreInfoRead();
     for (const name of ["old-env", "old-files", "kms-key", "plain-key"]) {
       await waitFor(async () => expect(await rowRestore(name)).toBeEnabled());
+    }
+  });
+
+  /** The value read alone is not what a group of the name gets. */
+  it("locks the restores holding the value reads alone", async () => {
+    serveNamed(ON, ["secret:read", "file:read"]);
+    renderApp(<ArchivePage />);
+    await coreInfoRead();
+    for (const name of ["old-env", "old-files"]) {
+      await waitFor(async () => expect(await rowRestore(name)).toBeDisabled());
     }
   });
 
@@ -312,7 +371,7 @@ describe("ArchivePage naming rule", () => {
 
   /** Core skips what the rule refuses: the batch keeps the rest. */
   it("keeps the batch restore, leaving out the rows the rule locks", async () => {
-    serveNamed(ON, ["secret:read"]);
+    serveNamed(ON, ENVIRONMENT_READER);
     renderApp(<ArchivePage />);
     await coreInfoRead();
     await waitFor(async () =>
@@ -524,8 +583,8 @@ describe("ArchivePage nodes by path", () => {
 
 describe("ArchivePage kms key purge", () => {
   /** Core's reads over [NAMED] for a client holding every purge on
-   * everything. */
-  function servePurges() {
+   * everything, and `encryption_key:custody` on the `custody` keys. */
+  function servePurges(custody: string[] = []) {
     mocks.read.mockImplementation(async (type) => {
       switch (type) {
         case "GetCoreInfo":
@@ -534,11 +593,18 @@ describe("ArchivePage kms key purge", () => {
           return {
             admin: false,
             grants: [
-              "archive:list",
-              "environment:purge",
-              "filesystem:purge",
-              "encryption_key:purge",
-            ].map((capability) => ({ capability, all: true, ids: [] })),
+              ...[
+                "archive:list",
+                "environment:purge",
+                "filesystem:purge",
+                "encryption_key:purge",
+              ].map((capability) => ({ capability, all: true, ids: [] })),
+              {
+                capability: "encryption_key:custody",
+                all: false,
+                ids: custody,
+              },
+            ],
           };
         case "ListArchive":
           return NAMED;
@@ -554,15 +620,17 @@ describe("ArchivePage kms key purge", () => {
     (await rowOf(name)).querySelector("[class*='lucide-trash']");
 
   /** Purging a key holding the kms flag pauses the Cores wrapped
-   * under it for good: an admin's, whatever the client holds. */
-  it("leaves purging a kms key to an admin", async () => {
+   * under it for good: it takes `encryption_key:custody` on the key,
+   * whatever else the client holds. */
+  it("leaves purging a kms key to encryption_key:custody on it", async () => {
     servePurges();
     renderApp(<ArchivePage />);
     await waitFor(async () =>
       expect(await rowTrash("plain-key")).not.toBeNull(),
     );
     expect(await rowTrash("kms-key")).toBeNull();
-    // The batch leaves it out (Core refuses a batch holding one).
+    // The batch leaves it out (Core refuses a batch holding one the
+    // client has no custody of).
     fireEvent.click(screen.getByRole("checkbox", { name: "Select all rows" }));
     fireEvent.click(
       screen.getByRole("button", { name: "Permanently Delete Items" }),
@@ -579,7 +647,13 @@ describe("ArchivePage kms key purge", () => {
     );
   });
 
-  it("lets an admin purge a kms key", async () => {
+  it("lets a holder of encryption_key:custody on it purge a kms key", async () => {
+    servePurges(["key_kms"]);
+    renderApp(<ArchivePage />);
+    await waitFor(async () => expect(await rowTrash("kms-key")).not.toBeNull());
+  });
+
+  it("lets an admin, custodian of every key, purge a kms key", async () => {
     mocks.admin = true;
     servePurges();
     renderApp(<ArchivePage />);

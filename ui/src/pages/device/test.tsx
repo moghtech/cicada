@@ -66,6 +66,9 @@ vi.mock("@/components/group-multi-selector", () => ({
 }));
 
 const PUBLIC = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+/** Another key pair's. */
+const OTHER_PUBLIC =
+  "MCowBQYDK2VwAyEAkm0q3lbBqVgNn6mRzQAQ0UQZdUXBi9wOyKCSi6ijt5s=";
 
 const DEVICE = {
   id: "dev1",
@@ -113,6 +116,23 @@ async function renderPage() {
     expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
   );
 }
+
+/** Saves the Config: its Save, then the one of the dialog listing
+ * the changes. */
+async function save() {
+  fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+}
+
+/** What the browser keeps of the page: its drafts. */
+const stored = () =>
+  Object.keys(localStorage)
+    .map((key) => localStorage.getItem(key))
+    .join("\n");
+
+/** The public key rows. */
+const keyInputs = () => screen.getAllByPlaceholderText("Enter public key");
 
 beforeAll(installDomShims);
 afterEach(() => {
@@ -172,6 +192,131 @@ describe("DevicePage capabilities", () => {
       ),
     );
     expect(mocks.write).not.toHaveBeenCalled();
+  });
+});
+
+describe("DevicePage public keys", () => {
+  const PRIVATE =
+    "-----BEGIN PRIVATE KEY----- MC4CAQAwBQYDK2VwBCIEIFAKE -----END PRIVATE KEY-----";
+
+  /** The device's private key never leaves the device: one pasted
+   * in a public key's place is refused, stays out of the draft the
+   * browser keeps, and is never sent. */
+  it("keeps a pasted private key out of the draft", async () => {
+    member("device:read", "device:credential");
+    serve();
+    await renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Add key" }));
+    const input = keyInputs()[1];
+    fireEvent.change(input, { target: { value: OTHER_PUBLIC } });
+    await waitFor(() => expect(stored()).toContain(OTHER_PUBLIC));
+    fireEvent.change(input, { target: { value: PRIVATE } });
+    const refusal =
+      "This is a private key, which never leaves the device. Paste its public key: the device logs it when it starts, and keeps it in the .pub file beside its key file";
+    expect(await screen.findByText(refusal)).toBeInTheDocument();
+    expect(input).toHaveValue(PRIVATE);
+    expect(stored()).not.toContain("PRIVATE KEY");
+    expect(stored()).not.toContain(OTHER_PUBLIC);
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ message: refusal, color: "red" }),
+      ),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("refuses to save without a public key", async () => {
+    member("device:read", "device:credential");
+    serve();
+    await renderPage();
+    await screen.findByRole("button", { name: "Add key" });
+    fireEvent.change(keyInputs()[0], { target: { value: " " } });
+    const rule = "A device needs at least one public key";
+    expect(await screen.findByText(rule)).toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({ message: rule, color: "red" }),
+      ),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  /** As Core stores the list: blank rows dropped, a PEM by its
+   * body. */
+  it("saves the keys without the blank rows", async () => {
+    member("device:read", "device:credential");
+    serve();
+    mocks.write.mockResolvedValue(DEVICE);
+    await renderPage();
+    const add = await screen.findByRole("button", { name: "Add key" });
+    fireEvent.click(add);
+    fireEvent.click(add);
+    fireEvent.change(keyInputs()[2], {
+      target: {
+        value: `-----BEGIN PUBLIC KEY----- ${OTHER_PUBLIC} -----END PUBLIC KEY-----`,
+      },
+    });
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateDevice", {
+        id: "dev1",
+        public_keys: [PUBLIC, OTHER_PUBLIC],
+      }),
+    );
+  });
+});
+
+/** A device a trusted issuer reviews its workload tokens with: Core
+ * leaves its keys, recovery keys and delete to an admin. Nothing the
+ * page reads tells a member so (the issuers are an admin's read), so
+ * Core's refusal reaches it as Core words it. */
+describe("DevicePage review device", () => {
+  const refusal = (action: string) => ({
+    status: 403,
+    result: {
+      error: `The device reviews the workload tokens of a trusted issuer, and whoever connects as it vouches for every rule of that issuer: only an admin may ${action}`,
+    },
+  });
+  const shown = (type: string, action: string) =>
+    expect(notifications.show).toHaveBeenCalledWith({
+      title: `Write request ${type} failed`,
+      message: `${refusal(action).result.error} | See console for details`,
+      color: "red",
+    });
+
+  it("shows Core's refusal of new keys as it is", async () => {
+    member("device:read", "device:credential");
+    serve();
+    mocks.write.mockRejectedValue(refusal("set its public keys"));
+    await renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Add key" }));
+    fireEvent.change(keyInputs()[1], { target: { value: OTHER_PUBLIC } });
+    await save();
+    await waitFor(() => shown("UpdateDevice", "set its public keys"));
+  });
+
+  it("shows Core's refusal of the delete as it is", async () => {
+    member("device:read", "device:delete");
+    serve();
+    mocks.write.mockRejectedValue(refusal("delete it"));
+    await renderPage();
+    const trash = await waitFor(() => {
+      const button = document
+        .querySelector("[class*='lucide-trash']")
+        ?.closest("button");
+      expect(button).toBeTruthy();
+      return button!;
+    });
+    fireEvent.click(trash);
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete Device",
+      }),
+    );
+    await waitFor(() => shown("DeleteDevice", "delete it"));
+    expect(mocks.write).toHaveBeenCalledWith("DeleteDevice", { id: "dev1" });
   });
 });
 

@@ -5,21 +5,15 @@ import {
   SortableHeader,
   useLoginOptions,
   Page,
+  CidrWhitelistInput,
 } from "mogh_ui";
 import { useInvalidate, useSetTitle, useUser, useWrite } from "@/lib/hooks";
-import {
-  groupsRequired,
-  holds,
-  managedGroups,
-  manages,
-  useMyAccess,
-} from "@/lib/access";
+import { holds, managedGroups, manages, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
 import { timestampColumns } from "@/lib/list";
 import { Types } from "cicada_client";
-import { notifications } from "@mantine/notifications";
+import { refuseNoGroups } from "@/lib/principal-groups";
 import { useMemo } from "react";
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import CreateUser from "@/create/user";
 import ResourceLink from "@/components/resource-link";
@@ -137,13 +131,7 @@ export default function UsersPage() {
                 onChange={(groups) => {
                   // Core refuses a user of no group without
                   // user:update on every group.
-                  const refused = groups.length
-                    ? null
-                    : groupsRequired(access, "user:update");
-                  if (refused) {
-                    notifications.show({ message: refused, color: "red" });
-                    return;
-                  }
+                  if (refuseNoGroups(access, "user:update", groups)) return;
                   updateUser({ id: row.original.id, groups });
                 }}
                 onClick={(e) => e.stopPropagation()}
