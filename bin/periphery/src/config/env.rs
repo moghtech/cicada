@@ -11,95 +11,21 @@
 //! `CONTAINER_HOST` and `DOCKER_HOST` are read for
 //! `CICADA_CONTAINER_HOST` when it is unset (see [FALLBACKS]).
 
-use std::{ffi::OsString, path::PathBuf};
-
-use cicada_client::entities::config::logger::LogLevel;
-use mogh_config::{ConfigLoader, EnvSource};
-use serde::Deserialize;
+use mogh_config::{EnvSource, LoaderDebug, LoaderEnv};
 
 /// The settings of the config loading itself, read from the
-/// environment before the config files (they say which files).
-#[derive(Debug, Deserialize)]
-pub(super) struct LoaderEnv {
-  /// `CICADA_CONFIG_PATHS` (or `CICADA_CONFIG_PATH`): the config
-  /// files or folders, merged in order (later ones override earlier
-  /// ones). A `cicada:` source is refused (D15, see
-  /// [super::load_periphery_config]). Default: none (the defaults,
-  /// with the environment); the images set `/config`.
-  #[serde(default)]
-  pub config_paths: Vec<PathBuf>,
-  /// `CICADA_CONFIG_KEYWORDS` (or `CICADA_CONFIG_KEYWORD`): the
-  /// files of the config folders which load, those whose name
-  /// matches one of these wildcard patterns. Default: `*config.*`.
-  #[serde(default = "default_config_keywords")]
-  pub config_keywords: Vec<String>,
-  /// `CICADA_MERGE_NESTED_CONFIG`: merge nested config objects across
-  /// the config files. Default: `true`.
-  #[serde(default = "default_true")]
-  pub merge_nested_config: bool,
-  /// `CICADA_EXTEND_CONFIG_ARRAYS`: extend config arrays across the
-  /// config files. Default: `true`.
-  #[serde(default = "default_true")]
-  pub extend_config_arrays: bool,
-  /// `CICADA_LOGGING_LEVEL`, read before the config files too: at
-  /// `debug` or `trace`, the config loading prints which files and
-  /// variables (by name only) it loads.
-  #[serde(default)]
-  pub logging: LoaderLogging,
-}
-
-/// See [LoaderEnv::logging].
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct LoaderLogging {
-  #[serde(default)]
-  pub level: Option<LogLevel>,
-}
-
-impl LoaderEnv {
-  /// Whether the config loading prints what it loads.
-  pub fn debug_print(&self) -> bool {
-    matches!(
-      self.logging.level,
-      Some(LogLevel::Debug | LogLevel::Trace)
-    )
-  }
-}
-
-fn default_config_keywords() -> Vec<String> {
-  vec![String::from("*config.*")]
-}
-
-fn default_true() -> bool {
-  true
-}
-
-/// The variables of [LoaderEnv].
-pub(super) fn loader_env_source() -> EnvSource {
-  EnvSource::new("CICADA_")
-    .fields([
-      "config_paths",
-      "config_keywords",
-      "merge_nested_config",
-      "extend_config_arrays",
-      "logging.level",
-    ])
-    .alias("CICADA_CONFIG_PATH", "CICADA_CONFIG_PATHS")
-    .alias("CICADA_CONFIG_KEYWORD", "CICADA_CONFIG_KEYWORDS")
-}
-
-/// [LoaderEnv] from the environment `vars`.
-pub(super) fn loader_env(
-  vars: &[(OsString, OsString)],
-) -> mogh_config::Result<LoaderEnv> {
-  ConfigLoader {
-    paths: &[],
-    match_wildcards: &[],
-    include_file_name: "",
-    merge_nested: true,
-    extend_array: false,
-    debug_print: false,
-  }
-  .load_with_env(&loader_env_source().with_vars(vars.to_vec()))
+/// environment before the config files (they say which files):
+/// mogh_config's table of them under `CICADA_`
+/// (`CICADA_CONFIG_PATHS` / `_PATH`, `CICADA_CONFIG_KEYWORDS` /
+/// `_KEYWORD`, `CICADA_MERGE_NESTED_CONFIG`,
+/// `CICADA_EXTEND_CONFIG_ARRAYS`). No config path by default (the
+/// defaults, with the environment; the images set `/config`), and a
+/// `cicada:` source is refused (D15, see
+/// [super::load_periphery_config]). `CICADA_LOGGING_LEVEL`, read
+/// before the config files too, makes the loading print which files
+/// and variables (by name only) it loads at `debug` or `trace`.
+pub(super) fn loader_env() -> LoaderEnv {
+  LoaderEnv::new("CICADA_").debug(LoaderDebug::LoggingLevel)
 }
 
 /// The config fields with a variable named after them: `CICADA_`
@@ -217,7 +143,7 @@ mod tests {
 
   use super::{
     super::load_periphery_config, ALIASES, FIELDS, loader_env,
-    loader_env_source, periphery_env_source,
+    periphery_env_source,
   };
 
   /// Every `PeripheryConfig` field has its row in [FIELDS] (itself,
@@ -324,6 +250,34 @@ mod tests {
   /// environment.
   fn load(vars_: &[(&str, &str)]) -> anyhow::Result<PeripheryConfig> {
     load_periphery_config(vars(vars_))
+  }
+
+  /// D-L9: the keys of the config files which no field takes come
+  /// back beside the config, as mogh_config names them (file and
+  /// path, never a value), for Periphery to log once its logger is
+  /// up; a correct file gives none.
+  #[test]
+  fn unknown_config_keys_are_reported() {
+    let dir = TestDir::new("unknown-keys");
+    let report = |contents: &str| {
+      let path = dir.write("periphery.config.toml", contents);
+      let (_, unknown) =
+        super::super::load_periphery_config_reporting(vars(&[(
+          "CICADA_CONFIG_PATHS",
+          &path,
+        )]))
+        .unwrap();
+      unknown
+        .iter()
+        .map(|key| (key.path.clone(), key.to_string()))
+        .collect::<Vec<_>>()
+    };
+    assert!(report("device_name = \"fine\"\n").is_empty());
+    let unknown =
+      report("device_name = \"kept\"\ndevice_nmae = \"hunter2\"\n");
+    assert_eq!(unknown.len(), 1, "{unknown:?}");
+    assert_eq!(unknown[0].0, "device_nmae");
+    assert!(!unknown[0].1.contains("hunter2"), "{unknown:?}");
   }
 
   /// A variable, a value of it, and whether the config holds it.
@@ -766,10 +720,10 @@ mod tests {
       ("info", false),
       ("", false),
     ] {
-      let loader =
-        loader_env(&vars(&[("CICADA_LOGGING_LEVEL", level)]))
-          .unwrap();
-      assert_eq!(loader.debug_print(), debug, "{level}");
+      let loader = loader_env()
+        .read_vars(vars(&[("CICADA_LOGGING_LEVEL", level)]))
+        .unwrap();
+      assert_eq!(loader.config_debug, debug, "{level}");
     }
   }
 
@@ -782,7 +736,7 @@ mod tests {
     let mut rows = ROWS.iter().map(|row| row.var).collect::<Vec<_>>();
     rows.sort();
     assert_eq!(names, rows);
-    let names = loader_env_source().names().unwrap();
+    let names = loader_env().names().unwrap();
     assert_eq!(
       names,
       [
@@ -830,12 +784,9 @@ mod tests {
       .join("\n");
     let setup = read("docsite/docs/setup/connect-devices.mdx");
     let mut names = periphery_env_source().names().unwrap();
-    names.extend(loader_env_source().names().unwrap());
+    names.extend(loader_env().names().unwrap());
     names.extend(ALIASES.iter().map(|(other, _)| other.to_string()));
-    names.extend(
-      ["CICADA_CONFIG_PATH", "CICADA_CONFIG_KEYWORD"]
-        .map(String::from),
-    );
+    names.extend(loader_env().alias_names());
     let is_read = |var: &str| {
       names.iter().any(|name| {
         name == var

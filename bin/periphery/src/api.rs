@@ -17,6 +17,35 @@ use crate::options::Transport;
 /// quietly; everything else is a real error.
 pub use cicada_client::device::core_unreachable;
 
+/// Whether Core refused what the request asked for, not the
+/// device: a `404` (the filesystem, file or environment is gone) or
+/// a `403` not granting it. Core's own answer only
+/// ([answered_by_core](cicada_client::answered_by_core)): what
+/// answers in its place while it restarts (a proxy's `404` page, a
+/// firewall's `403`) says nothing of the mount. Never Core refusing
+/// the device itself ([device_refused](cicada_client::device::device_refused):
+/// disabled, or not taken from its address), nor a device key which
+/// expired ([DEVICE_KEY_EXPIRED](cicada_client::entities::device::DEVICE_KEY_EXPIRED),
+/// a recovery fixes it): the mounts keep serving through those, as
+/// through a Core that is down. The application loader tells its
+/// refused entries apart the same way (cicada_loader's cache
+/// `refused`), but for the device refusal, on which it drops
+/// everything.
+pub fn refused(e: &anyhow::Error) -> bool {
+  use cicada_client::reqwest::StatusCode;
+  if !cicada_client::answered_by_core(e)
+    || cicada_client::device::device_refused(e)
+  {
+    return false;
+  }
+  match e.downcast_ref::<StatusCode>() {
+    Some(&StatusCode::NOT_FOUND) => true,
+    Some(&StatusCode::FORBIDDEN) => !format!("{e:#}")
+      .contains(cicada_client::entities::device::DEVICE_KEY_EXPIRED),
+    _ => false,
+  }
+}
+
 /// Whether Core refused to send the response because it does not
 /// fit in one websocket message (413 in its place, see
 /// [MAX_MESSAGE_BYTES]): the content, typically a file's, is too
@@ -127,8 +156,67 @@ impl Api {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use cicada_client::reqwest::StatusCode;
+
+  /// Core's answer of `status` with its error `message`, as the
+  /// clients make the error of it.
+  pub(crate) fn core_answer(
+    status: StatusCode,
+    message: &str,
+  ) -> anyhow::Error {
+    cicada_client::answer_error(
+      status,
+      serde_json::json!({ "error": message, "trace": [] })
+        .to_string()
+        .as_bytes(),
+    )
+    .context("Failed to fetch env file for environments app/prod")
+  }
+
+  /// Only Core's own 403 / 404 for what was asked refuses the
+  /// mount: not the device refused (disabled, its address), not an
+  /// expired key, not a stand-in's answer, not another status.
+  #[test]
+  fn refused_is_core_refusing_what_the_mount_delivers() {
+    use cicada_client::entities::device::{
+      DEVICE_ADDRESS_NOT_ALLOWED, DEVICE_DISABLED, DEVICE_KEY_EXPIRED,
+    };
+    assert!(super::refused(&core_answer(
+      StatusCode::FORBIDDEN,
+      "Permission denied: this needs the 'secret:read' capability"
+    )));
+    assert!(super::refused(&core_answer(
+      StatusCode::NOT_FOUND,
+      "No environment found"
+    )));
+    for message in [
+      DEVICE_DISABLED,
+      DEVICE_ADDRESS_NOT_ALLOWED,
+      DEVICE_KEY_EXPIRED,
+    ] {
+      assert!(
+        !super::refused(&core_answer(StatusCode::FORBIDDEN, message)),
+        "{message}"
+      );
+    }
+    for status in [
+      StatusCode::UNAUTHORIZED,
+      StatusCode::BAD_REQUEST,
+      StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+      assert!(
+        !super::refused(&core_answer(status, "no")),
+        "{status}"
+      );
+    }
+    // A proxy's page in Core's place, and no answer at all.
+    assert!(!super::refused(&cicada_client::answer_error(
+      StatusCode::NOT_FOUND,
+      b"404 page not found"
+    )));
+    assert!(!super::refused(&anyhow::anyhow!("unreachable")));
+  }
 
   #[test]
   fn only_a_413_is_too_large() {

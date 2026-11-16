@@ -14,6 +14,7 @@ use crate::config::periphery_config;
 pub use crate::device::device;
 
 mod api;
+mod bounded;
 mod config;
 mod device;
 mod environment;
@@ -52,6 +53,7 @@ async fn app() -> anyhow::Result<()> {
 
   let startup = async {
     info!("Cicada Periphery version: v{}", env!("CARGO_PKG_VERSION"));
+    config::warn_unknown_config_keys();
 
     let config = periphery_config();
 

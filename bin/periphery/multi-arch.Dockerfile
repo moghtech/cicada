@@ -13,7 +13,7 @@ FROM ${AARCH64_BINARIES} AS aarch64
 FROM debian:trixie-slim
 
 COPY ./bin/periphery/debian-deps.sh .
-RUN sh ./debian-deps.sh && rm ./debian-deps.sh
+RUN bash ./debian-deps.sh && rm ./debian-deps.sh
 
 WORKDIR /app
 
@@ -40,7 +40,7 @@ ENV CICADA_PRIVATE_KEY="file:/config/keys/cperiphery.key"
 # file mount has completed its first sync. Kept on a container-local path
 # rather than under the (usually bind mounted, shared) mount root, so the
 # healthcheck reflects this container alone. Containers consuming the mounts
-# can wait with `depends_on: cicada-periphery: condition: service_healthy`.
+# can wait with `depends_on: cperiphery: condition: service_healthy`.
 ENV CICADA_READY_MARKER="/run/cperiphery/ready"
 HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --start-interval=1s \
   CMD test -f "${CICADA_READY_MARKER:-${CICADA_DEFAULT_MOUNT_ROOT:-/run/cicada}/.cicada-ready}"
@@ -51,4 +51,4 @@ CMD [ "cperiphery" ]
 # Label for ghcr
 LABEL org.opencontainers.image.source="https://github.com/moghtech/cicada"
 LABEL org.opencontainers.image.description="Cicada Periphery"
-LABEL org.opencontainers.image.licenses="GPL-3.0"
+LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"

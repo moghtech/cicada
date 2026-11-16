@@ -61,8 +61,10 @@ pub const PATH_ANNOTATION: &str = "cicada.moghtech.com/path";
 /// carries that its mount no longer sets (a dropped `remote=`) is
 /// removed along with a sync.
 const ANNOTATION_PREFIX: &str = "cicada.moghtech.com/";
-/// The most an object's entries may hold: the API's limit on a
-/// Secret or ConfigMap, checked before anything is sent.
+/// The most an object's values may hold together: the API's limit
+/// on a Secret or ConfigMap (`MaxSecretSize`, which its validation
+/// sums the decoded values against, keys not counted, a Secret's
+/// base64 neither), checked before anything is sent.
 pub const MAX_OBJECT_BYTES: usize = 1 << 20;
 /// The annotation `kubectl rollout restart` sets on a workload's
 /// pod template, which makes the workload roll its pods.
@@ -215,6 +217,13 @@ impl Kubernetes {
   /// CA bundle at `ca_path` when the file exists (a missing one
   /// means a server with a publicly trusted certificate, or plain
   /// http to a test). The bundle is read once, here.
+  ///
+  /// A bundle is the only trust root, as it is for kubectl and
+  /// client-go: the platform's roots (the public ones and every
+  /// custom CA under `SSL_CERT_DIR`) would otherwise each vouch
+  /// for the server the service account token is sent to, a token
+  /// that may rewrite Secrets and workloads, or answer token
+  /// reviews. The platform's roots apply only without a bundle.
   pub fn new(
     api: &str,
     token_path: PathBuf,
@@ -264,9 +273,7 @@ impl Kubernetes {
               "No certificate in the Kubernetes CA bundle {ca_path:?}"
             ));
           }
-          for certificate in certificates {
-            builder = builder.add_root_certificate(certificate);
-          }
+          builder = builder.tls_certs_only(certificates);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -294,27 +301,27 @@ impl Kubernetes {
   }
 
   /// The bearer token, read afresh: a projected service account
-  /// token rotates, and the kubelet rewrites the file.
+  /// token rotates, and the kubelet rewrites the file. A regular
+  /// file only, at most [TOKEN_FILE_LIMIT] bytes, the open never
+  /// waiting (see [crate::bounded::read_regular_file]); the path
+  /// may go through a symlink, as a projected token's does.
   async fn token(&self) -> anyhow::Result<Zeroizing<String>> {
     let path = self.token_path.clone();
     let token = tokio::task::spawn_blocking(move || {
-      use std::io::Read as _;
-      let file = std::fs::File::open(&path).with_context(|| {
-        format!("Failed to open the token file {path:?}")
+      let (contents, _) = crate::bounded::read_regular_file(
+        &path,
+        TOKEN_FILE_LIMIT,
+        true,
+      )
+      .with_context(|| {
+        format!("Failed to read the token file {path:?}")
       })?;
-      let mut token = String::new();
-      file
-        .take(TOKEN_FILE_LIMIT as u64 + 1)
-        .read_to_string(&mut token)
-        .with_context(|| {
-          format!("Failed to read the token file {path:?}")
+      let contents = Zeroizing::new(contents);
+      let token =
+        std::str::from_utf8(&contents).with_context(|| {
+          format!("The token file {path:?} is not UTF-8")
         })?;
-      if token.len() > TOKEN_FILE_LIMIT {
-        return Err(anyhow!(
-          "The token file {path:?} is over {TOKEN_FILE_LIMIT} bytes"
-        ));
-      }
-      Ok(Zeroizing::new(token.trim().to_string()))
+      anyhow::Ok(Zeroizing::new(token.trim().to_string()))
     })
     .await
     .context("The read of the token file was cancelled")??;
@@ -440,15 +447,19 @@ impl Kubernetes {
     let mut data = Map::with_capacity(entries.len());
     let mut size = 0;
     for entry in entries {
-      let value = target.kind.encode(&entry.value);
-      size += entry.key.len() + value.len();
-      data.insert(entry.key.clone(), Value::String(value));
+      // The bytes the API counts: the value itself, the same for
+      // both kinds (a Secret's base64 decoded), never its key.
+      size += entry.value.len();
+      data.insert(
+        entry.key.clone(),
+        Value::String(target.kind.encode(&entry.value)),
+      );
     }
     // Checked before anything is sent: the API refuses an oversize
     // object (422) on every attempt, each carrying it whole.
     if size > MAX_OBJECT_BYTES {
       return Err(anyhow!(
-        "{what}: the entries hold {size} bytes, over the {MAX_OBJECT_BYTES} a Secret or ConfigMap holds | leave some out (a filesystem mount with remote=), or split them over several mounts"
+        "{what}: the values hold {size} bytes, over the {MAX_OBJECT_BYTES} a Secret or ConfigMap holds | leave some out (a filesystem mount with remote=), or split them over several mounts"
       ));
     }
     let current = self.get_object(target).await?;
@@ -984,34 +995,15 @@ fn refusal(
 }
 
 /// The start of `response`'s body, at most [BODY_READ_LIMIT] bytes
-/// of it, as text. Empty when it cannot be read.
-async fn body_start(mut response: reqwest::Response) -> String {
-  let mut body = Vec::new();
-  while body.len() < BODY_READ_LIMIT {
-    match response.chunk().await {
-      Ok(Some(chunk)) => {
-        let room = BODY_READ_LIMIT - body.len();
-        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
-      }
-      Ok(None) | Err(_) => break,
-    }
-  }
-  String::from_utf8_lossy(&body).into_owned()
+/// of it, see [crate::bounded::body_start].
+async fn body_start(response: reqwest::Response) -> String {
+  crate::bounded::body_start(response, BODY_READ_LIMIT).await
 }
 
-/// The start of an answer, escaped, for one log line.
+/// The start of an answer, escaped, for one log line: at most
+/// [EXCERPT_LEN] bytes, see [crate::bounded::excerpt].
 pub fn excerpt(text: &str) -> String {
-  let text = text.trim();
-  let mut end = text.len().min(EXCERPT_LEN);
-  while !text.is_char_boundary(end) {
-    end -= 1;
-  }
-  let excerpt = format!("{:?}", &text[..end]);
-  if end < text.len() {
-    format!("{excerpt}…")
-  } else {
-    excerpt
-  }
+  crate::bounded::excerpt(text, EXCERPT_LEN)
 }
 
 /// Whether `name` is a DNS subdomain name as the API requires of a
@@ -1075,6 +1067,24 @@ pub fn default_secret_name(
   valid_name(&name).then_some(name)
 }
 
+/// The clear of a mount Core no longer serves what it delivers to
+/// (see [crate::mount::Revocation]): the object written without a
+/// key, as a sync of nothing writes it ([Kubernetes::sync_object],
+/// recording each key removed). The shutdown leaves the object as
+/// it is, for the pods to keep their contents across a restart; a
+/// refusal is no restart. A failed write is the error, for the next
+/// refused pass to try again.
+pub fn clear_revoked(
+  kubernetes: &Kubernetes,
+  target: &ObjectTarget,
+  changes: &mut SyncChanges,
+) -> anyhow::Result<()> {
+  if block_on(kubernetes.sync_object(target, &[], changes))? {
+    info!("Emptied the {target}");
+  }
+  Ok(())
+}
+
 /// Runs `fut` from a blocking thread (the mount loops run on tokio's
 /// blocking pool, where the runtime's handle is in scope).
 pub fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
@@ -1084,7 +1094,12 @@ pub fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::hooks::testing::serve;
+  use crate::{
+    hooks::testing::{serve, serve_tls},
+    tests::util::tls::{
+      PLATFORM_ROOT_B_CHILD, ROOT_A, ROOT_B, run_trusting_root_b,
+    },
+  };
 
   fn token_file(name: &str) -> PathBuf {
     let dir =
@@ -1486,6 +1501,61 @@ mod tests {
     assert!(changes.held_contents);
   }
 
+  /// The size check counts what the API counts: the values (a
+  /// Secret's decoded), never the keys nor the base64. A Secret of
+  /// 900 KiB used to be refused, its base64 alone over 1 MiB. Up
+  /// to exactly [MAX_OBJECT_BYTES] is sent, one byte more is not,
+  /// for either kind.
+  #[tokio::test]
+  async fn the_size_check_counts_the_values() {
+    let missing = r#"{"kind":"Status","code":404}"#;
+    for target in [target(), configmap()] {
+      let (api, mut seen) = serve(vec![
+        (404, missing),
+        (201, "{}"),
+        (404, missing),
+        (201, "{}"),
+      ])
+      .await;
+      let kubernetes = client(&api, &format!("size-{}", target.kind));
+      for size in [900 << 10, MAX_OBJECT_BYTES] {
+        let wanted = entries(&[
+          ("tls.crt", &"x".repeat(size - 100)),
+          ("tls.key", &"x".repeat(100)),
+        ]);
+        assert!(
+          kubernetes
+            .sync_object(
+              &target,
+              &wanted,
+              &mut SyncChanges::default()
+            )
+            .await
+            .unwrap(),
+          "{target} {size}"
+        );
+        assert_eq!(seen.recv().await.unwrap().method, "GET");
+        assert_eq!(seen.recv().await.unwrap().method, "POST");
+      }
+      let over = entries(&[
+        ("a", &"x".repeat(MAX_OBJECT_BYTES / 2)),
+        ("b", &"x".repeat(MAX_OBJECT_BYTES / 2 + 1)),
+      ]);
+      let e = kubernetes
+        .sync_object(&target, &over, &mut SyncChanges::default())
+        .await
+        .unwrap_err();
+      assert!(
+        format!("{e:#}").contains(&format!(
+          "the values hold {} bytes",
+          MAX_OBJECT_BYTES + 1
+        )),
+        "{e:#}"
+      );
+      assert!(seen.try_recv().is_err(), "nothing sent for {target}");
+    }
+  }
+
   /// An immutable object holding other entries than the mount's is
   /// refused for good before anything is sent; one holding the
   /// entries under stale annotations of Periphery's gets a patch
@@ -1570,7 +1640,7 @@ mod tests {
     assert_eq!(body["metadata"]["resourceVersion"], "9");
     assert_eq!(body["data"], json!({ "DB_PASSWORD": "cHc=" }));
 
-    let big = entries(&[("BIG", &"x".repeat(MAX_OBJECT_BYTES))]);
+    let big = entries(&[("BIG", &"x".repeat(MAX_OBJECT_BYTES + 1))]);
     let e = kubernetes
       .sync_object(&target(), &big, &mut changes)
       .await
@@ -1595,6 +1665,46 @@ mod tests {
     let body: Value = serde_json::from_str(&post.body).unwrap();
     assert_eq!(body["data"], json!({}));
     assert_eq!(changes.changed(), 0);
+  }
+
+  /// The token file is read as a small regular file, through a
+  /// symlink (a projected token's path goes through one): a FIFO
+  /// at the path used to block a blocking-pool thread on every
+  /// request, a device or a directory to be read as a token.
+  #[tokio::test]
+  async fn the_token_file_is_a_small_regular_file() {
+    let dir = crate::tests::util::temp_root("kubernetes-token-kinds");
+    let client = |path: PathBuf| {
+      Kubernetes::new("http://127.0.0.1:1", path, None, None).unwrap()
+    };
+    let fifo = dir.join("fifo");
+    let path =
+      std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
+        .unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let e = tokio::time::timeout(
+      Duration::from_secs(10),
+      client(fifo).token(),
+    )
+    .await
+    .expect("reading a FIFO token file blocked")
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("not a regular file"), "{e:#}");
+    let e = client(dir.clone()).token().await.unwrap_err();
+    assert!(format!("{e:#}").contains("not a regular file"), "{e:#}");
+
+    let token = dir.join("token");
+    std::fs::write(&token, "sa-token\n").unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&token, &link).unwrap();
+    assert_eq!(
+      client(link).token().await.unwrap().as_str(),
+      "sa-token"
+    );
+    std::fs::write(&token, "x".repeat(TOKEN_FILE_LIMIT + 1)).unwrap();
+    let e = client(token).token().await.unwrap_err();
+    assert!(format!("{e:#}").contains("larger than"), "{e:#}");
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 
   /// The token is read from its file on every request, so a
@@ -1790,5 +1900,56 @@ mod tests {
       None,
     )
     .unwrap();
+  }
+
+  /// A CA bundle is the only trust root of the client, as for
+  /// kubectl: a server whose certificate a root of the platform's
+  /// (a public one, a custom CA) vouches for is refused before the
+  /// token is sent, when the bundle names another root. Without a
+  /// bundle, the platform's roots apply. Runs in a process whose
+  /// platform trusts root B, see [run_trusting_root_b].
+  #[test]
+  fn a_ca_bundle_is_the_only_trust_root() {
+    run_trusting_root_b(&format!(
+      "{}::a_ca_bundle_is_the_only_trust_root_child",
+      module_path!().split_once("::").unwrap().1
+    ));
+  }
+
+  /// See [a_ca_bundle_is_the_only_trust_root].
+  #[tokio::test]
+  #[ignore = "run by a_ca_bundle_is_the_only_trust_root"]
+  async fn a_ca_bundle_is_the_only_trust_root_child() {
+    let Some(dir) = std::env::var_os(PLATFORM_ROOT_B_CHILD) else {
+      return;
+    };
+    let dir = PathBuf::from(dir);
+    let root_a = dir.join("root-a.pem");
+    std::fs::write(&root_a, ROOT_A).unwrap();
+    let root_b = dir.join("root-b.pem");
+    std::fs::write(&root_b, ROOT_B).unwrap();
+    let token = token_file("ca-only");
+    let missing = r#"{"kind":"Status","code":404}"#;
+    // One answer more than the reached clients take: a client
+    // trusting what it should not gets one too, and a 404.
+    let (api, mut seen) = serve_tls(vec![(404, missing); 3]).await;
+    let client = |ca: &Path| {
+      Kubernetes::new(&api, token.clone(), Some(ca), None).unwrap()
+    };
+
+    // No bundle: the platform's root B vouches for the server.
+    let platform = client(&dir.join("missing.crt"));
+    assert!(platform.get_object(&target()).await.unwrap().is_none());
+    assert!(seen.recv().await.is_some());
+    // A bundle holding B: reached.
+    let bundle_b = client(&root_b);
+    assert!(bundle_b.get_object(&target()).await.unwrap().is_none());
+    assert!(seen.recv().await.is_some());
+    // A bundle holding A only: refused at the handshake though the
+    // platform trusts B, and the token never sent.
+    let bundle_a = client(&root_a);
+    let e = bundle_a.get_object(&target()).await.unwrap_err();
+    assert!(format!("{e:#}").contains("request failed"), "{e:#}");
+    assert!(seen.try_recv().is_err());
   }
 }

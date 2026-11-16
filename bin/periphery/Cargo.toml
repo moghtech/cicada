@@ -38,3 +38,7 @@ chrono.workspace = true
 [dev-dependencies]
 # Paused-clock tests of the hook scheduler.
 tokio = { workspace = true, features = ["test-util"] }
+# The TLS servers of the trust root tests (kubernetes_ca_path,
+# the http hooks' ca=).
+rustls.workspace = true
+tokio-rustls.workspace = true

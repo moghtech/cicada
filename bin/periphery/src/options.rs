@@ -258,6 +258,162 @@ pub(crate) fn parse_bool_value(
   }
 }
 
+/// The parameters a tmpfs or FUSE filesystem mount takes, aliases
+/// included (see [FilesystemMountOptions::parse]).
+const FILESYSTEM_PARAMS: &[&str] = &[
+  "remote",
+  "path",
+  "folder",
+  "file",
+  "kind",
+  "type",
+  "local",
+  "mount",
+  "rw",
+  "interpolated",
+  "env",
+  "envs",
+  "environments",
+  "uid",
+  "gid",
+  "allow",
+  "sync",
+  "interval",
+  "clear",
+  "transport",
+];
+
+/// The parameters a `kind=kubernetes` filesystem mount takes,
+/// aliases included (see [FilesystemMountOptions::parse_kubernetes]).
+/// `local=`, `rw=true` and the file parameters (`uid=`, `gid=`,
+/// `allow=`, `clear=`) are taken to be refused, or ignored with a
+/// warning of their own.
+const FILESYSTEM_KUBERNETES_PARAMS: &[&str] = &[
+  "remote",
+  "path",
+  "folder",
+  "file",
+  "kind",
+  "type",
+  "secret",
+  "configmap",
+  "namespace",
+  "ns",
+  "secret_type",
+  "interpolated",
+  "env",
+  "envs",
+  "environments",
+  "sync",
+  "interval",
+  "transport",
+  "local",
+  "mount",
+  "rw",
+  "uid",
+  "gid",
+  "allow",
+  "clear",
+];
+
+/// The parameters an environment file or secret directory mount
+/// takes, aliases included (see [EnvironmentMountOptions::parse]).
+const ENVIRONMENT_PARAMS: &[&str] = &[
+  "kind",
+  "format",
+  "local",
+  "mount",
+  "uid",
+  "gid",
+  "mode",
+  "perm",
+  "sync",
+  "interval",
+  "clear",
+  "transport",
+];
+
+/// The parameters a `kind=kubernetes` environment mount takes,
+/// aliases included (see [EnvironmentMountOptions::parse_kubernetes]).
+/// `local=` and the file parameters (`uid=`, `gid=`, `mode=`,
+/// `clear=`) are taken to be refused, or ignored with a warning of
+/// their own.
+const ENVIRONMENT_KUBERNETES_PARAMS: &[&str] = &[
+  "kind",
+  "format",
+  "secret",
+  "name",
+  "namespace",
+  "ns",
+  "secret_type",
+  "sync",
+  "interval",
+  "transport",
+  "local",
+  "mount",
+  "uid",
+  "gid",
+  "mode",
+  "perm",
+  "clear",
+];
+
+/// The parameters of a spec its kind of mount does not take (not in
+/// `takes`), sorted: a typo (`uuid=`, `intepolated=`), or one of
+/// another kind of mount (`mode=` on a filesystem mount, whose files
+/// take Cicada's perm; `allow=` on an environment mount).
+fn unknown_params<'a>(
+  kv_map: &HashMap<&'a str, &str>,
+  takes: &[&str],
+) -> Vec<&'a str> {
+  let mut unknown = kv_map
+    .keys()
+    .copied()
+    .filter(|key| !takes.contains(key))
+    .collect::<Vec<_>>();
+  unknown.sort_unstable();
+  unknown
+}
+
+/// Warns once about each of a spec's [unknown_params], as the hook
+/// specs do: a typo would otherwise leave the default the operator
+/// meant to change (owner, mode, `interpolated=false` delivering
+/// resolved secrets where the templates were asked for), without a
+/// word. The key is shown only when it reads as a parameter name
+/// ([reads_as_key]). `mount` names the spec's mount as configured
+/// (`filesystem app`, `environment app/prod`), `hint` what its kind
+/// takes.
+fn warn_unknown_params(
+  kv_map: &HashMap<&str, &str>,
+  takes: &[&str],
+  mount: &str,
+  hint: &str,
+) {
+  for key in unknown_params(kv_map, takes) {
+    let elsewhere = [
+      FILESYSTEM_PARAMS,
+      FILESYSTEM_KUBERNETES_PARAMS,
+      ENVIRONMENT_PARAMS,
+      ENVIRONMENT_KUBERNETES_PARAMS,
+    ]
+    .iter()
+    .any(|params| params.contains(&key));
+    if !reads_as_key(key) {
+      warn!(
+        "Ignoring an unknown spec parameter of the {mount} mount (its key is not shown: it does not read as a parameter name) | {hint}"
+      );
+    } else if elsewhere {
+      warn!(
+        "Ignoring spec parameter '{key}=' of the {mount} mount, which this kind of mount does not take | {hint}"
+      );
+    } else {
+      warn!(
+        "Ignoring unknown spec parameter '{key}=' of the {mount} mount | {hint}"
+      );
+    }
+  }
+}
+
 /// The first of `keys` present in a spec, with the key as the spec
 /// spelled it, so a refusal can name the parameter that was used.
 /// The primary spelling comes first and wins when a spec gives both.
@@ -589,6 +745,12 @@ impl FilesystemMountOptions {
     if kind == MountKind::Kubernetes {
       return Self::parse_kubernetes(filesystem, path, &kv_map);
     }
+    warn_unknown_params(
+      &kv_map,
+      FILESYSTEM_PARAMS,
+      &format!("filesystem {name_or_id}"),
+      "tmpfs and fuse mounts take remote=, local=, kind=, rw=, interpolated=, env=, uid=, gid=, allow=, sync=, clear=, transport=",
+    );
 
     // Relative mountpoints resolve under the filesystem's own
     // directory in the mount root. Without a mountpoint, a remote
@@ -722,6 +884,12 @@ impl FilesystemMountOptions {
       ENVIRONMENTS_ANNOTATION, FILESYSTEM_ANNOTATION, ObjectKind,
       ObjectTarget, PATH_ANNOTATION,
     };
+    warn_unknown_params(
+      kv_map,
+      FILESYSTEM_KUBERNETES_PARAMS,
+      &format!("filesystem {}", filesystem.name),
+      "kind=kubernetes filesystem mounts take remote=, secret=, configmap=, namespace=, secret_type=, env=, interpolated=, sync=, transport=",
+    );
     if let Some((key, _)) = spec_param(kv_map, &["local", "mount"]) {
       return Err(anyhow!(
         "Invalid {key}= with kind=kubernetes | the files are not mounted on the device: name the object with secret= or configmap= (and place it with namespace=)"
@@ -916,11 +1084,13 @@ pub fn preliminary_mount_infos()
       rw,
     });
   }
-  for spec in crate::config::environment_specs() {
-    if let Ok(options) = EnvironmentMountOptions::parse(spec) {
-      mounts.push(options.mount_info());
-    }
-  }
+  // Parsed once (the specs need no Core), so their warnings are
+  // given once too.
+  mounts.extend(
+    crate::config::environment_mount_options()
+      .iter()
+      .map(EnvironmentMountOptions::mount_info),
+  );
   mounts
 }
 
@@ -1107,6 +1277,12 @@ impl EnvironmentMountOptions {
     if format == EnvironmentFormat::Kubernetes {
       return Self::parse_kubernetes(environments, &kv_map);
     }
+    warn_unknown_params(
+      &kv_map,
+      ENVIRONMENT_PARAMS,
+      &format!("environment {}", environments.join(",")),
+      "env and dir mounts take kind=, local=, uid=, gid=, mode=, sync=, clear=, transport=",
+    );
 
     // Relative mountpoints resolve under the mount root. Without a
     // mountpoint, the file (or directory) is named after the
@@ -1151,6 +1327,12 @@ impl EnvironmentMountOptions {
     environments: Vec<String>,
     kv_map: &HashMap<&str, &str>,
   ) -> anyhow::Result<EnvironmentMountOptions> {
+    warn_unknown_params(
+      kv_map,
+      ENVIRONMENT_KUBERNETES_PARAMS,
+      &format!("environment {}", environments.join(",")),
+      "kind=kubernetes environment mounts take secret=, namespace=, secret_type=, sync=, transport=",
+    );
     if let Some((key, _)) = spec_param(kv_map, &["local", "mount"]) {
       return Err(anyhow!(
         "Invalid {key}= with kind=kubernetes | a Kubernetes Secret is not mounted on the device: name it with secret= (and place it with namespace=)"
@@ -1228,38 +1410,6 @@ impl EnvironmentMountOptions {
     })
   }
 
-  /// Whether this mount sits at the default mountpoint (no
-  /// `local=` of its own). The default of an environment file
-  /// moved from `<root>/<names>.env` to `<root>/<names>/.env`, so
-  /// a mount refused at the default path can say so.
-  pub fn uses_default_mountpoint(&self) -> bool {
-    if self.kubernetes.is_some() {
-      return false;
-    }
-    let root = &periphery_config().default_mount_root;
-    default_mountpoint(root, &self.environments, self.format)
-      .is_ok_and(|default| self.local_mountpoint == default)
-  }
-
-  /// Where the environment file used to be written before the
-  /// default moved into its own directory, for diagnostics only.
-  /// `None` for an environment path (`app/prod`): that layout
-  /// predates paths, so no such file ever existed.
-  pub fn legacy_default_mountpoint(&self) -> Option<PathBuf> {
-    if self
-      .environments
-      .iter()
-      .any(|environment| environment.contains('/'))
-    {
-      return None;
-    }
-    Some(
-      periphery_config()
-        .default_mount_root
-        .join(format!("{}.env", self.environments.join("-"))),
-    )
-  }
-
   /// The mount declaration sent to Core over the websocket.
   pub fn mount_info(&self) -> cicada_client::api::ws::MountInfo {
     cicada_client::api::ws::MountInfo {
@@ -1282,6 +1432,7 @@ mod tests {
 
   fn filesystems_named(name: &str) -> [FilesystemRecord; 1] {
     [FilesystemRecord {
+      checkpoint_retention: None,
       encryption_key_name: None,
       provider_name: None,
       id: FilesystemId("id-1".into()),
@@ -1753,12 +1904,9 @@ mod tests {
     assert_eq!(options.environments, vec!["app1/prod".to_string()]);
     assert_eq!(options.name, "app1/prod");
     assert_eq!(options.local_mountpoint, root.join("app1/prod/.env"));
-    assert!(options.uses_default_mountpoint());
-    assert_eq!(options.legacy_default_mountpoint(), None);
     let options =
       EnvironmentMountOptions::parse("app1/prod|kind=dir").unwrap();
     assert_eq!(options.local_mountpoint, root.join("app1/prod"));
-    assert!(options.uses_default_mountpoint());
     // Several keep the joined name, `/` replaced.
     let options =
       EnvironmentMountOptions::parse("app1/prod,app2/prod").unwrap();
@@ -1766,25 +1914,15 @@ mod tests {
       options.local_mountpoint,
       root.join("app1-prod-app2-prod/.env")
     );
-    assert!(options.uses_default_mountpoint());
-    assert_eq!(options.legacy_default_mountpoint(), None);
     // An id is a single segment.
     let options =
       EnvironmentMountOptions::parse("env_01abc").unwrap();
     assert_eq!(options.local_mountpoint, root.join("env_01abc/.env"));
-    assert_eq!(
-      options.legacy_default_mountpoint(),
-      Some(root.join("env_01abc.env"))
-    );
-    // The legacy layout only ever held plain names.
+    // A relative mount= lands under the root.
     let options =
       EnvironmentMountOptions::parse("base,prod|mount=x.env")
         .unwrap();
-    assert!(!options.uses_default_mountpoint());
-    assert_eq!(
-      options.legacy_default_mountpoint(),
-      Some(root.join("base-prod.env"))
-    );
+    assert_eq!(options.local_mountpoint, root.join("x.env"));
 
     assert!(EnvironmentMountOptions::parse("").is_err());
     assert!(EnvironmentMountOptions::parse("|mount=x.env").is_err());
@@ -1824,7 +1962,6 @@ mod tests {
         .unwrap();
     assert_eq!(options.environments, vec!["../x".to_string()]);
     assert_eq!(options.local_mountpoint, PathBuf::from("/tmp/x.env"));
-    assert!(!options.uses_default_mountpoint());
   }
 
   #[test]
@@ -2017,7 +2154,6 @@ mod tests {
       PathBuf::from("apps/app-prod")
     );
     assert!(!options.clear_on_shutdown);
-    assert!(!options.uses_default_mountpoint());
     let info = options.mount_info();
     assert_eq!(
       info.kind,
@@ -2112,5 +2248,86 @@ mod tests {
     ] {
       assert!(!reads_as_key(secret), "{secret}");
     }
+  }
+
+  /// The parameters of `spec` its kind does not take, as its parser
+  /// warns about them (see [warn_unknown_params]).
+  fn ignored<'a>(spec: &'a str, takes: &[&str]) -> Vec<&'a str> {
+    unknown_params(&parse_kv_map(spec), takes)
+  }
+
+  /// A tmpfs / FUSE filesystem spec warns about a typo and about a
+  /// parameter of another kind of mount, never about its own
+  /// (aliases included). Each parses as before.
+  #[test]
+  fn filesystem_specs_warn_about_parameters_they_do_not_take() {
+    let own = "remote=a|path=a|folder=a|file=a|kind=fuse|type=fuse|local=x|mount=x|rw=false|interpolated=true|env=e|envs=e|environments=e|uid=1|gid=1|allow=2|sync=5m|interval=5m|clear=true|transport=ws";
+    assert!(ignored(own, FILESYSTEM_PARAMS).is_empty());
+    assert_eq!(
+      ignored(
+        "uuid=1000|alow=1001|mode=0444|intepolated=false|secret=s",
+        FILESYSTEM_PARAMS
+      ),
+      ["alow", "intepolated", "mode", "secret", "uuid"]
+    );
+    let options = FilesystemMountOptions::parse(
+      "app|uuid=1000|mode=0444",
+      &filesystems(),
+    )
+    .unwrap();
+    assert_eq!(options.uid, None);
+  }
+
+  /// A `kind=kubernetes` filesystem spec takes the object
+  /// parameters; the file parameters it ignores with a warning of
+  /// their own are not warned about twice.
+  #[test]
+  fn kubernetes_filesystem_specs_warn_about_parameters_they_do_not_take()
+   {
+    let own = "remote=a|kind=kubernetes|secret=s|configmap=c|namespace=n|ns=n|secret_type=t|interpolated=false|env=e|sync=5m|transport=http|uid=1|gid=1|allow=2|clear=false|rw=false";
+    assert!(ignored(own, FILESYSTEM_KUBERNETES_PARAMS).is_empty());
+    assert_eq!(
+      ignored(
+        "namespce=apps|mode=0444|name=s|format=dir",
+        FILESYSTEM_KUBERNETES_PARAMS
+      ),
+      ["format", "mode", "name", "namespce"]
+    );
+  }
+
+  /// An environment file / secret directory spec: `allow=` and
+  /// `rw=` are a filesystem mount's, `type=` is not its kind's
+  /// alias (`format=` is), and `env=` is no parameter of it (the
+  /// environments lead the spec).
+  #[test]
+  fn environment_specs_warn_about_parameters_they_do_not_take() {
+    let own = "kind=dir|format=dir|local=x|mount=x|uid=1|gid=1|mode=0440|perm=0440|sync=5m|interval=5m|clear=true|transport=ws";
+    assert!(ignored(own, ENVIRONMENT_PARAMS).is_empty());
+    assert_eq!(
+      ignored(
+        "allow=1001|rw=true|type=dir|env=x|mdoe=0444",
+        ENVIRONMENT_PARAMS
+      ),
+      ["allow", "env", "mdoe", "rw", "type"]
+    );
+    let options =
+      EnvironmentMountOptions::parse("app/prod|allow=1001").unwrap();
+    assert_eq!(options.format, EnvironmentFormat::EnvFile);
+  }
+
+  /// A `kind=kubernetes` environment spec takes the Secret
+  /// parameters; `configmap=` is a filesystem mount's.
+  #[test]
+  fn kubernetes_environment_specs_warn_about_parameters_they_do_not_take()
+   {
+    let own = "kind=kubernetes|format=k8s|secret=s|name=s|namespace=n|ns=n|secret_type=t|sync=5m|interval=5m|transport=http|uid=1|gid=1|mode=0400|perm=0400|clear=false";
+    assert!(ignored(own, ENVIRONMENT_KUBERNETES_PARAMS).is_empty());
+    assert_eq!(
+      ignored(
+        "configmap=c|rw=true|remote=a|secert=s",
+        ENVIRONMENT_KUBERNETES_PARAMS
+      ),
+      ["configmap", "remote", "rw", "secert"]
+    );
   }
 }

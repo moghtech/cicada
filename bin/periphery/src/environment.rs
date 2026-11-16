@@ -122,7 +122,9 @@ pub fn mount(
   // no event arrives.
   let trigger = crate::ws::register_trigger(None, true);
 
-  let mut cache = Cache::default();
+  // Shared by the sync and the revocation's clear, which run in
+  // turn on this thread.
+  let cache = std::cell::RefCell::new(Cache::default());
   let mount_ref = crate::hooks::MountRef::environment(options);
   crate::mount::run_sync_loop(
     crate::mount::SyncLabel {
@@ -140,8 +142,20 @@ pub fn mount(
     &trigger,
     ready,
     pending,
-    |changes| sync(options, uid, gid, &mut cache, changes),
+    |changes| {
+      sync(options, uid, gid, &mut cache.borrow_mut(), changes)
+    },
     || {},
+    crate::mount::Revocation {
+      probe: || probe(options),
+      clear: |changes: &mut SyncChanges| {
+        // The secrets held in memory go with the target (zeroized
+        // as dropped): the refill fetches again.
+        *cache.borrow_mut() = Cache::default();
+        clear_revoked(options, changes);
+        Ok(())
+      },
+    },
   )?;
 
   if options.clear_on_shutdown {
@@ -154,6 +168,30 @@ pub fn mount(
   }
 
   Ok(())
+}
+
+/// Asks Core for the mount's environments again, metadata only
+/// (their fingerprint, as every sync does first): the probe
+/// confirming a refusal (see [crate::mount::Revocation]).
+fn probe(options: &EnvironmentMountOptions) -> anyhow::Result<()> {
+  crate::secrets::fingerprint(
+    options.transport,
+    &options.environments,
+  )
+  .map(|_| ())
+}
+
+/// The clear of a mount Core no longer serves its environments to
+/// (see [crate::mount::Revocation]): [clear], the shutdown's, which
+/// truncates the file (or every secret file of a directory) in
+/// place, recorded as a change of the target so the change hooks
+/// run.
+fn clear_revoked(
+  options: &EnvironmentMountOptions,
+  changes: &mut SyncChanges,
+) {
+  clear(options);
+  changes.remove_entry(Path::new(""), true);
 }
 
 /// Empties the mount's file (or every secret file of a directory
@@ -451,7 +489,7 @@ fn mount_kubernetes(
   crate::mount::target_set_up(&options.local_mountpoint);
 
   let trigger = crate::ws::register_trigger(None, true);
-  let mut cache = Cache::default();
+  let cache = std::cell::RefCell::new(Cache::default());
   let mount_ref = crate::hooks::MountRef::environment(options);
   crate::mount::run_sync_loop(
     crate::mount::SyncLabel {
@@ -470,10 +508,21 @@ fn mount_kubernetes(
     pending,
     |changes| {
       sync_kubernetes(
-        options, target, kubernetes, &mut cache, changes,
+        options,
+        target,
+        kubernetes,
+        &mut cache.borrow_mut(),
+        changes,
       )
     },
     || {},
+    crate::mount::Revocation {
+      probe: || probe(options),
+      clear: |changes: &mut SyncChanges| {
+        *cache.borrow_mut() = Cache::default();
+        crate::kubernetes::clear_revoked(kubernetes, target, changes)
+      },
+    },
   )?;
 
   info!(
@@ -917,7 +966,10 @@ fn write_dir(
 
 #[cfg(test)]
 mod tests {
-  use std::{os::unix::fs::MetadataExt as _, path::PathBuf};
+  use std::{
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    path::PathBuf,
+  };
 
   use super::*;
 
@@ -1198,6 +1250,45 @@ mod tests {
     );
     assert_eq!(mode(&mount.join("A")), 0o400);
 
+    // The mount user (who owns the directory) puts a hard link to
+    // a file outside it under a wanted name: the pass replaces the
+    // name, and the file outside keeps its bytes and mode. It used
+    // to be rewritten with the secret and chmodded to the mount's
+    // mode (and chowned to its uid, as root).
+    let outside = root.join("outside");
+    std::fs::write(&outside, "outside").unwrap();
+    std::fs::set_permissions(
+      &mount,
+      std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::remove_file(mount.join("A")).unwrap();
+    std::fs::hard_link(&outside, mount.join("A")).unwrap();
+    std::fs::set_permissions(
+      &mount,
+      std::fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+    let outside_mode = mode(&outside);
+    let changes = write_dir(
+      &mount,
+      &files(&[("A", "11"), ("C", "3")]),
+      uid,
+      gid,
+      default,
+    )
+    .unwrap();
+    assert_eq!(changes.written, 1);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside");
+    assert_eq!(mode(&outside), outside_mode);
+    assert_eq!(std::fs::metadata(&outside).unwrap().nlink(), 1);
+    assert_eq!(
+      std::fs::read_to_string(mount.join("A")).unwrap(),
+      "11"
+    );
+    assert_eq!(mode(&mount.join("A")), 0o400);
+    assert_eq!(mode(&mount), 0o500);
+
     crate::tests::util::remove_tree(&root).unwrap();
   }
 
@@ -1350,6 +1441,62 @@ mod tests {
     assert!(!changes.held_contents);
     assert!(!changes.fires(true));
     assert!(std::fs::read_dir(&mount).unwrap().next().is_none());
+
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
+  /// A mount Core no longer serves its environments to is cleared
+  /// the way the shutdown clears it, in place (the inodes stay, for
+  /// what binds them into containers), and the clear is a change of
+  /// the target, for the change hooks.
+  #[test]
+  fn a_revoked_mount_is_cleared_in_place_as_a_change() {
+    let root = temp_root("revoked-clear");
+    std::fs::create_dir_all(&root).unwrap();
+    let spec = |kind: &str, rel: &str| {
+      Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&format!(
+          "app/prod|kind={kind}|mount={}",
+          root.join(rel).display()
+        ))
+        .unwrap(),
+      ))
+    };
+
+    let env_file = spec("env", "app.env");
+    ensure_target(env_file).unwrap();
+    std::fs::write(root.join("app.env"), "DB_PASSWORD=hunter2\n")
+      .unwrap();
+    let ino = std::fs::metadata(root.join("app.env")).unwrap().ino();
+    let mut changes = SyncChanges::default();
+    clear_revoked(env_file, &mut changes);
+    assert_eq!(std::fs::read(root.join("app.env")).unwrap(), b"");
+    assert_eq!(
+      std::fs::metadata(root.join("app.env")).unwrap().ino(),
+      ino
+    );
+    assert!(changes.changed() > 0 && changes.fires(false));
+
+    let dir = spec("dir", "secrets");
+    ensure_target(dir).unwrap();
+    std::fs::write(root.join("secrets/DB_PASSWORD"), "hunter2")
+      .unwrap();
+    let ino = std::fs::metadata(root.join("secrets/DB_PASSWORD"))
+      .unwrap()
+      .ino();
+    let mut changes = SyncChanges::default();
+    clear_revoked(dir, &mut changes);
+    assert_eq!(
+      std::fs::read(root.join("secrets/DB_PASSWORD")).unwrap(),
+      b""
+    );
+    assert_eq!(
+      std::fs::metadata(root.join("secrets/DB_PASSWORD"))
+        .unwrap()
+        .ino(),
+      ino
+    );
+    assert!(changes.changed() > 0);
 
     crate::tests::util::remove_tree(&root).unwrap();
   }

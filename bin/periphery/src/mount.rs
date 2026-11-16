@@ -122,6 +122,24 @@ pub struct SyncLabel<'a> {
   pub mount: &'a MountRef,
 }
 
+/// What a mount does when Core no longer serves what it delivers,
+/// see [run_sync_loop].
+pub struct Revocation<P, C> {
+  /// Asks Core again for the mount's own subject (its filesystem,
+  /// its environments): an `Err` Core refuses it with
+  /// ([crate::api::refused]) confirms the revocation. A pass also
+  /// fails with a `404` when a file goes while it reads the tree,
+  /// which says nothing of the mount.
+  pub probe: P,
+  /// Empties the target the way the shutdown does ([Mount::clear]:
+  /// files truncated in place; a Kubernetes object, which the
+  /// shutdown leaves, written empty), forgets what the mount holds
+  /// of it in memory, and records the change. An `Err` (the object
+  /// could not be written) leaves the clear to the next refused
+  /// pass.
+  pub clear: C,
+}
+
 /// Drives one mount's sync loop until shutdown: sync, then sleep
 /// until a pushed change event (debounced into one sync) or the
 /// reconcile interval. Shared by tmpfs filesystem mounts and
@@ -140,6 +158,18 @@ pub struct SyncLabel<'a> {
 /// then the target may be missing or empty, so the caller's
 /// backoff loop handles the error instead of exposing the target
 /// for a full sync interval.
+///
+/// A pass Core refuses for what the mount delivers (403 not
+/// granted, 404 gone: a revoked grant, a deleted environment or
+/// filesystem; see [revoked_by_core]) clears the target
+/// ([Revocation]) instead of serving the old secrets on: the
+/// application loader drops such an entry the same way. The clear
+/// is a change, so the change hooks run (restarting the apps into
+/// the empty target), once per refusal; the loop then waits for the
+/// grant to come back (a change event, or the reconcile interval),
+/// whose sync fills the target again and runs the hooks again. A
+/// refused device, an expired key, an unreachable Core and every
+/// other failure keep the last synced contents, as before.
 #[allow(clippy::too_many_arguments)]
 pub fn run_sync_loop(
   SyncLabel {
@@ -155,8 +185,18 @@ pub fn run_sync_loop(
   pending: &mut SyncChanges,
   mut sync: impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
   mut on_synced: impl FnMut(),
+  Revocation {
+    mut probe,
+    mut clear,
+  }: Revocation<
+    impl FnMut() -> anyhow::Result<()>,
+    impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
+  >,
 ) -> anyhow::Result<()> {
   let mut synced = false;
+  // Whether the target was cleared for a refusal since the last
+  // successful pass: one clear (and one hook run) per refusal.
+  let mut revoked = false;
   // Why the pass runs: the first at startup, then the trigger's
   // wake (a change event, the reconcile interval), or the short
   // wait after a failure.
@@ -200,6 +240,59 @@ pub fn run_sync_loop(
       result
     };
 
+    let revoked_now = match &result {
+      Err(error) => {
+        revocation(error, &mut revoked, &mut probe, &mut clear)
+      }
+      Ok(()) => Revoked::No,
+    };
+    if !matches!(revoked_now, Revoked::No) {
+      let error = result.as_ref().err().map(|e| format!("{e:#}"));
+      let error = error.unwrap_or_default();
+      let cleared = match revoked_now {
+        Revoked::Cleared(cleared) => {
+          warn!(
+            "{desc}: Core no longer serves what the mount delivers (not granted, or gone), cleared the target | {error}"
+          );
+          Some(cleared)
+        }
+        Revoked::ClearFailed(cleared, e) => {
+          error!(
+            "{desc}: Core no longer serves what the mount delivers (not granted, or gone), and clearing the target failed, trying again on the next pass | {error} | {e:#}"
+          );
+          Some(cleared)
+        }
+        _ => {
+          debug!("{desc}: still refused, the target stays cleared");
+          None
+        }
+      };
+      // What the clear changed, also part way: the apps restart
+      // into it.
+      if cleared.is_some_and(|cleared| cleared.changed() > 0)
+        && !crate::should_shutdown()
+      {
+        crate::hooks::changed(mount);
+      }
+      // The target holds the answer now, an empty one, rather than
+      // stale contents to hide behind the caller's backoff: the
+      // loop goes on, and the refill is no first sync (the apps
+      // saw the target emptied, the hooks run for it). It waits
+      // for the grant to come back: a change event, or the
+      // reconcile interval.
+      synced = true;
+      wake = match trigger.wait(sync_interval) {
+        crate::ws::WakeReason::Shutdown => break,
+        crate::ws::WakeReason::Triggered => {
+          crate::sleep_unless_shutdown(crate::ws::sync_debounce());
+          trigger.clear();
+          "triggered"
+        }
+        crate::ws::WakeReason::Timeout => "timeout",
+      };
+      continue;
+    }
+
     // A failure while connected retries soon rather than leaving
     // the target stale for the full reconcile interval; a
     // disconnection instead waits for the reconnect wake.
@@ -234,6 +327,7 @@ pub fn run_sync_loop(
         first,
         notify,
       } => {
+        revoked = false;
         ready.ready();
         // Outside the pass's span on purpose: a hook run is
         // coalesced over several mounts and has no single parent.
@@ -274,6 +368,58 @@ pub fn run_sync_loop(
     };
   }
   Ok(())
+}
+
+/// Whether a failed pass's `error` is Core refusing what the mount
+/// delivers ([crate::api::refused]: 403 not granted, 404 gone, the
+/// device itself not refused), confirmed by `probe` (see
+/// [Revocation::probe]): only then is the target cleared.
+fn revoked_by_core(
+  error: &anyhow::Error,
+  probe: impl FnOnce() -> anyhow::Result<()>,
+) -> bool {
+  crate::api::refused(error)
+    && probe().is_err_and(|e| crate::api::refused(&e))
+}
+
+/// What a failed pass meant for the target, see [revocation].
+#[derive(Debug)]
+enum Revoked {
+  /// No revocation ([revoked_by_core]): the failure is handled as
+  /// any other.
+  No,
+  /// Revoked, and the target cleared now, with what that changed.
+  Cleared(SyncChanges),
+  /// Revoked, and the clear failed (what it changed before, and
+  /// why): the next refused pass tries again.
+  ClearFailed(SyncChanges, anyhow::Error),
+  /// Revoked, the target cleared for this refusal already.
+  AlreadyCleared,
+}
+
+/// A failed pass's `error`, as [run_sync_loop] first looks at it:
+/// a revocation clears the target once ([Revocation]), `revoked`
+/// remembering it until a pass succeeds.
+fn revocation(
+  error: &anyhow::Error,
+  revoked: &mut bool,
+  probe: impl FnOnce() -> anyhow::Result<()>,
+  clear: impl FnOnce(&mut SyncChanges) -> anyhow::Result<()>,
+) -> Revoked {
+  if !revoked_by_core(error, probe) {
+    return Revoked::No;
+  }
+  if *revoked {
+    return Revoked::AlreadyCleared;
+  }
+  let mut cleared = SyncChanges::default();
+  match clear(&mut cleared) {
+    Ok(()) => {
+      *revoked = true;
+      Revoked::Cleared(cleared)
+    }
+    Err(e) => Revoked::ClearFailed(cleared, e),
+  }
 }
 
 /// How a sync pass went, as [run_sync_loop] acts on it.
@@ -339,8 +485,25 @@ fn after_pass(
   }
 }
 
+/// Refuses a `default_mount_root` that is not an absolute path (a
+/// config file can set it empty, or relative). Every default
+/// mountpoint is `<root>/<a name chosen in Cicada>`, handed as is
+/// to the mount calls and to `fusermount3`: under such a root that
+/// name would lead the path (a filesystem renamed `-z` reading as
+/// an option), and the mounts would land relative to the working
+/// directory.
+fn check_mount_root(root: &Path) -> anyhow::Result<()> {
+  if !root.is_absolute() {
+    return Err(anyhow::anyhow!(
+      "Invalid default_mount_root {root:?} | it must be an absolute path, such as the default /run/cicada"
+    ));
+  }
+  Ok(())
+}
+
 /// Creates the default mount root if missing and applies the
-/// configured owner and permissions to it.
+/// configured owner and permissions to it, once [check_mount_root]
+/// accepts it.
 #[instrument("EnsureMountRoot", skip_all)]
 fn ensure_mount_root(
   all_options: &[FilesystemMountOptions],
@@ -348,6 +511,7 @@ fn ensure_mount_root(
 ) -> anyhow::Result<()> {
   let config = periphery_config();
   let root = &config.default_mount_root;
+  check_mount_root(root)?;
 
   let own_uid = unsafe { libc::getuid() };
   let needs_traversal =
@@ -753,22 +917,6 @@ pub async fn mounts() -> anyhow::Result<()> {
         other.mountpoint(),
         other.label()
       );
-      // Probable issue: an environment whose name matches a
-      // filesystem mount, refused only since the default env file
-      // path moved into its own directory.
-      if let Mount::Environment(options) = mount
-        && options.format
-          == crate::options::EnvironmentFormat::EnvFile
-        && options.uses_default_mountpoint()
-        && let Some(legacy) = options.legacy_default_mountpoint()
-      {
-        error!(
-          "The default path of {} is {:?}; it used to be {:?} | set an explicit local= on this spec to place it elsewhere",
-          mount.label(),
-          mount.mountpoint(),
-          legacy,
-        );
-      }
       // Nothing will ever appear at this mountpoint, so it counts
       // as a mount given up for good. The ready marker is dropped
       // (a consumer waiting on it must not be told it is ready)
@@ -1198,6 +1346,22 @@ mod tests {
     assert_eq!(default_root_mode(Some(0o1700), true), 0o1711);
   }
 
+  /// Only an absolute mount root is taken: under an empty or a
+  /// relative one, a filesystem name from Cicada would lead every
+  /// default mountpoint.
+  #[test]
+  fn the_mount_root_must_be_absolute() {
+    check_mount_root(Path::new("/run/cicada")).unwrap();
+    check_mount_root(Path::new("/")).unwrap();
+    for root in ["", "run/cicada", "./mounts", "-z", "~/cicada"] {
+      let e = check_mount_root(Path::new(root)).unwrap_err();
+      assert!(
+        format!("{e:#}").contains("absolute"),
+        "{root:?}: {e:#}"
+      );
+    }
+  }
+
   #[test]
   fn applies_root_perm_as_owner() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -1388,6 +1552,113 @@ mod tests {
     assert_eq!(resolve_group("root").unwrap(), 0);
     assert_eq!(resolve_group("12345").unwrap(), 12345);
     assert!(resolve_group("no-such-group-cicada").is_err());
+  }
+
+  /// Core refusing what a mount delivers (a revoked grant: 403 not
+  /// granted; a deleted environment or filesystem: 404), confirmed
+  /// by the probe, clears the target once per refusal, as the
+  /// application loader drops such an entry. Everything else keeps
+  /// the last synced contents: a refused device, an expired key, a
+  /// stand-in's answer, a race the probe does not confirm (a file
+  /// gone while the pass read the tree). A failed clear is tried
+  /// again on the next refused pass.
+  #[test]
+  fn a_revoked_mount_is_cleared_once_per_refusal() {
+    use cicada_client::{
+      entities::device::{DEVICE_DISABLED, DEVICE_KEY_EXPIRED},
+      reqwest::StatusCode,
+    };
+    let core = |status, message: &str| {
+      crate::api::tests::core_answer(status, message)
+    };
+    let not_granted = || {
+      core(
+        StatusCode::FORBIDDEN,
+        "Permission denied: this needs the 'secret:read' capability",
+      )
+    };
+    let gone = || core(StatusCode::NOT_FOUND, "No environment found");
+    let clears = std::cell::Cell::new(0);
+    let clear = |changes: &mut SyncChanges| {
+      clears.set(clears.get() + 1);
+      changes.remove_entry(Path::new(""), true);
+      Ok(())
+    };
+    let refused = || -> anyhow::Result<()> { Err(not_granted()) };
+    let served = || -> anyhow::Result<()> { Ok(()) };
+
+    let mut revoked = false;
+    let Revoked::Cleared(cleared) =
+      revocation(&not_granted(), &mut revoked, refused, clear)
+    else {
+      panic!("a revoked grant clears the target");
+    };
+    assert_eq!(cleared.changed(), 1);
+    assert!(revoked);
+    // Still refused: the target stays cleared, no second clear (nor
+    // hook run).
+    assert!(matches!(
+      revocation(&not_granted(), &mut revoked, refused, clear),
+      Revoked::AlreadyCleared
+    ));
+    assert_eq!(clears.get(), 1);
+    // A pass synced in between (the grant back) ends the refusal: a
+    // new one clears again. A deleted environment does too.
+    revoked = false;
+    let gone_probe = || -> anyhow::Result<()> { Err(gone()) };
+    assert!(matches!(
+      revocation(&gone(), &mut revoked, gone_probe, clear),
+      Revoked::Cleared(_)
+    ));
+    assert_eq!(clears.get(), 2);
+
+    // Not a revocation: the target keeps serving.
+    revoked = false;
+    let probed = std::cell::Cell::new(false);
+    for error in [
+      core(StatusCode::FORBIDDEN, DEVICE_DISABLED),
+      core(StatusCode::FORBIDDEN, DEVICE_KEY_EXPIRED),
+      core(StatusCode::INTERNAL_SERVER_ERROR, "Request failed"),
+      cicada_client::answer_error(
+        StatusCode::NOT_FOUND,
+        b"404 page not found",
+      ),
+      anyhow::anyhow!("Core is unreachable"),
+    ] {
+      let probe = || {
+        probed.set(true);
+        refused()
+      };
+      assert!(
+        matches!(
+          revocation(&error, &mut revoked, probe, clear),
+          Revoked::No
+        ),
+        "{error:#}"
+      );
+    }
+    assert!(!probed.get(), "nothing to confirm");
+    // A refusal the probe does not confirm: a file gone mid pass.
+    assert!(matches!(
+      revocation(&gone(), &mut revoked, served, clear),
+      Revoked::No
+    ));
+    assert_eq!(clears.get(), 2);
+    assert!(!revoked);
+
+    // A failed clear (an object not written) is tried again.
+    let failing = |_: &mut SyncChanges| -> anyhow::Result<()> {
+      Err(anyhow::anyhow!("the API server is unreachable"))
+    };
+    assert!(matches!(
+      revocation(&not_granted(), &mut revoked, refused, failing),
+      Revoked::ClearFailed(..)
+    ));
+    assert!(!revoked);
+    assert!(matches!(
+      revocation(&not_granted(), &mut revoked, refused, clear),
+      Revoked::Cleared(_)
+    ));
   }
 
   /// The shutdown-budget fallback used to clear every configured

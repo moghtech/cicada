@@ -1,11 +1,12 @@
 ## All in one, multi stage compile + runtime Docker build for your architecture.
 
-FROM rust:1.98.0-trixie AS builder
-RUN cargo install cargo-strip cargo-edit
+FROM rust:1.100.0-trixie AS builder
+RUN cargo install --locked cargo-strip@0.2.3 cargo-edit@0.13.13
 
 WORKDIR /builder
 COPY Cargo.toml Cargo.lock ./
 COPY ./lib ./lib
+COPY ./e2e ./e2e
 COPY ./client/rs ./client/rs
 COPY ./bin/periphery ./bin/periphery
 
@@ -21,7 +22,7 @@ RUN cargo build -p cicada_periphery --release && cargo strip
 FROM debian:trixie-slim
 
 COPY ./bin/periphery/debian-deps.sh .
-RUN sh ./debian-deps.sh && rm ./debian-deps.sh
+RUN bash ./debian-deps.sh && rm ./debian-deps.sh
 
 COPY --from=builder /builder/target/release/cperiphery /usr/local/bin/cperiphery
 
@@ -41,7 +42,7 @@ ENV CICADA_PRIVATE_KEY="file:/config/keys/cperiphery.key"
 # file mount has completed its first sync. Kept on a container-local path
 # rather than under the (usually bind mounted, shared) mount root, so the
 # healthcheck reflects this container alone. Containers consuming the mounts
-# can wait with `depends_on: cicada-periphery: condition: service_healthy`.
+# can wait with `depends_on: cperiphery: condition: service_healthy`.
 ENV CICADA_READY_MARKER="/run/cperiphery/ready"
 HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --start-interval=1s \
   CMD test -f "${CICADA_READY_MARKER:-${CICADA_DEFAULT_MOUNT_ROOT:-/run/cicada}/.cicada-ready}"
@@ -52,4 +53,4 @@ CMD [ "cperiphery" ]
 # Label for ghcr
 LABEL org.opencontainers.image.source="https://github.com/moghtech/cicada"
 LABEL org.opencontainers.image.description="Cicada Periphery"
-LABEL org.opencontainers.image.licenses="GPL-3.0"
+LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"
