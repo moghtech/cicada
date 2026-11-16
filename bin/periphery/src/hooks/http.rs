@@ -174,19 +174,8 @@ fn read_value_file(
   path: &Path,
   limit: usize,
 ) -> anyhow::Result<String> {
-  use std::{io::Read as _, os::unix::fs::OpenOptionsExt as _};
-  let file = std::fs::OpenOptions::new()
-    .read(true)
-    .custom_flags(libc::O_NONBLOCK)
-    .open(path)?;
-  if !file.metadata()?.is_file() {
-    return Err(anyhow!("not a regular file"));
-  }
-  let mut contents = Vec::new();
-  file.take(limit as u64 + 1).read_to_end(&mut contents)?;
-  if contents.len() > limit {
-    return Err(anyhow!("larger than {limit} bytes"));
-  }
+  let (contents, _) =
+    crate::bounded::read_regular_file(path, limit, true)?;
   Ok(String::from_utf8(contents)?)
 }
 
@@ -493,9 +482,10 @@ impl HttpAction {
       if certificates.is_empty() {
         return Err(anyhow!("No certificate in ca={ca:?}"));
       }
-      for certificate in certificates {
-        builder = builder.add_root_certificate(certificate);
-      }
+      // Extra roots, trusted next to the platform's: what ca=
+      // promises (unlike kubernetes_ca_path, the only root of the
+      // Kubernetes client).
+      builder = builder.tls_certs_merge(certificates);
     }
     if let Some(unix) = &unix {
       builder = builder.unix_socket(unix.clone());
@@ -636,37 +626,17 @@ pub(super) fn render_body(
 }
 
 /// The start of `response`'s body, at most [BODY_READ_LIMIT] bytes
-/// of it, as text (invalid UTF-8 replaced). Empty when it cannot be
-/// read.
+/// of it, see [crate::bounded::body_start].
 pub(super) async fn body_start(
-  mut response: reqwest::Response,
+  response: reqwest::Response,
 ) -> String {
-  let mut body = Vec::new();
-  while body.len() < BODY_READ_LIMIT {
-    match response.chunk().await {
-      Ok(Some(chunk)) => {
-        let room = BODY_READ_LIMIT - body.len();
-        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
-      }
-      Ok(None) | Err(_) => break,
-    }
-  }
-  String::from_utf8_lossy(&body).into_owned()
+  crate::bounded::body_start(response, BODY_READ_LIMIT).await
 }
 
-/// The start of a response body, escaped, for one log line.
+/// The start of a response body, escaped, for one log line: at
+/// most [EXCERPT_LEN] bytes, see [crate::bounded::excerpt].
 pub(super) fn excerpt(text: &str) -> String {
-  let text = text.trim();
-  let mut end = text.len().min(EXCERPT_LEN);
-  while !text.is_char_boundary(end) {
-    end -= 1;
-  }
-  let excerpt = format!("{:?}", &text[..end]);
-  if end < text.len() {
-    format!("{excerpt}…")
-  } else {
-    excerpt
-  }
+  crate::bounded::excerpt(text, EXCERPT_LEN)
 }
 
 /// A minimal HTTP/1.1 server for the hook tests: one canned
@@ -742,6 +712,35 @@ pub(crate) mod testing {
       }
     });
     rx
+  }
+
+  /// [serve] over TLS, presenting the server certificate of
+  /// [crate::tests::util::tls]: its url is `https://127.0.0.1:<port>`.
+  /// A connection whose handshake fails (the client refusing the
+  /// certificate) takes no response, and sends no request.
+  pub(crate) async fn serve_tls(
+    responses: Vec<(u16, &'static str)>,
+  ) -> (String, mpsc::UnboundedReceiver<Captured>) {
+    let acceptor = tokio_rustls::TlsAcceptor::from(
+      crate::tests::util::tls::server_config(),
+    );
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+      let mut responses = responses.into_iter();
+      while let Ok((stream, _)) = listener.accept().await {
+        let Ok(stream) = acceptor.accept(stream).await else {
+          continue;
+        };
+        let Some((status, body)) = responses.next() else {
+          return;
+        };
+        handle(stream, status, body, Duration::ZERO, &tx).await;
+      }
+    });
+    (format!("https://{addr}"), rx)
   }
 
   /// Accepts connections and never answers them.
@@ -830,8 +829,11 @@ mod tests {
 
   use super::{
     super::{HookTrigger, MountRef, spec::HookParams},
-    testing::{serve, serve_silent, serve_unix},
+    testing::{serve, serve_silent, serve_tls, serve_unix},
     *,
+  };
+  use crate::tests::util::tls::{
+    PLATFORM_ROOT_B_CHILD, ROOT_A, run_trusting_root_b,
   };
 
   fn action(url: &str, rest: &str) -> HttpAction {
@@ -1237,5 +1239,45 @@ mod tests {
     // A url file is described by its path, read or not.
     let hook = action("file: /nonexistent/webhook.url", "method=put");
     assert_eq!(hook.describe(), "PUT file:/nonexistent/webhook.url");
+  }
+
+  /// `ca=` adds roots to the platform's, as documented ("extra
+  /// root certificates to trust"): a hook whose ca= holds root A
+  /// still reaches a server only the platform's root B vouches
+  /// for. Unlike kubernetes_ca_path, which is the only root of the
+  /// Kubernetes client (see kubernetes.rs). Runs in a process whose
+  /// platform trusts B, see [run_trusting_root_b].
+  #[test]
+  fn ca_adds_to_the_platform_roots() {
+    run_trusting_root_b(&format!(
+      "{}::ca_adds_to_the_platform_roots_child",
+      module_path!().split_once("::").unwrap().1
+    ));
+  }
+
+  /// See [ca_adds_to_the_platform_roots].
+  #[tokio::test]
+  #[ignore = "run by ca_adds_to_the_platform_roots"]
+  async fn ca_adds_to_the_platform_roots_child() {
+    let Some(dir) = std::env::var_os(PLATFORM_ROOT_B_CHILD) else {
+      return;
+    };
+    let root_a = PathBuf::from(dir).join("root-a.pem");
+    std::fs::write(&root_a, ROOT_A).unwrap();
+    let (base, mut requests) =
+      serve_tls(vec![(204, ""), (204, "")]).await;
+    action(&format!("{base}/reload"), "")
+      .run(&change(), &RunOutput::new())
+      .await
+      .unwrap();
+    assert_eq!(requests.recv().await.unwrap().path, "/reload");
+    action(
+      &format!("{base}/reload"),
+      &format!("ca={}", root_a.display()),
+    )
+    .run(&change(), &RunOutput::new())
+    .await
+    .unwrap();
+    assert_eq!(requests.recv().await.unwrap().path, "/reload");
   }
 }

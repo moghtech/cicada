@@ -122,7 +122,7 @@ pub fn mount(
     Some(options.filesystem.0.clone()),
     options.interpolated,
   );
-  let mut cache = Cache::default();
+  let cache = std::cell::RefCell::new(Cache::default());
   let mount_ref = crate::hooks::MountRef::filesystem(&options);
   crate::mount::run_sync_loop(
     crate::mount::SyncLabel {
@@ -136,8 +136,26 @@ pub fn mount(
     &trigger,
     ready,
     pending,
-    |changes| sync(&options, target, kubernetes, &mut cache, changes),
+    |changes| {
+      sync(
+        &options,
+        target,
+        kubernetes,
+        &mut cache.borrow_mut(),
+        changes,
+      )
+    },
     || {},
+    crate::mount::Revocation {
+      probe: || {
+        crate::filesystem::tmpfs::sync::fetch::probe(&options)
+      },
+      clear: |changes: &mut SyncChanges| {
+        // The contents read go with the object's.
+        *cache.borrow_mut() = Cache::default();
+        kubernetes::clear_revoked(kubernetes, target, changes)
+      },
+    },
   )?;
 
   info!("[K8S] Leaving the {target} in place");
@@ -310,6 +328,7 @@ mod tests {
 
   fn item(id: &str, updated_at: &str) -> NodeListItem {
     NodeListItem {
+      checkpoint_retention: None,
       id: NodeId(id.into()),
       filesystem: FilesystemId("test".into()),
       inode: 2,

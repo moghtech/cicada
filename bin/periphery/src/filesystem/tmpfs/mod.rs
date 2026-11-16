@@ -57,7 +57,10 @@ pub fn mount(
     options.interpolated,
   );
 
-  let mut syncer = sync::Syncer::new(&options, uid, gid);
+  // Shared by the sync and the revocation's clear, which run in
+  // turn on this thread.
+  let syncer =
+    std::cell::RefCell::new(sync::Syncer::new(&options, uid, gid));
   // With rw, local edits are watched so they push on the next
   // debounce instead of the next reconcile.
   let mut local_watch = watch::LocalWatch::new();
@@ -76,7 +79,7 @@ pub fn mount(
     ready,
     pending,
     |changes| {
-      let outcome = syncer.sync(changes)?;
+      let outcome = syncer.borrow_mut().sync(changes)?;
       // A local change that landed while the sync was running was
       // deliberately not pushed (the push planned from an earlier
       // scan). Sync again right away, rather than leaving the edit
@@ -94,6 +97,20 @@ pub fn mount(
       Ok(())
     },
     || local_watch.ensure(&options, &trigger),
+    crate::mount::Revocation {
+      probe: || sync::fetch::probe(&options),
+      clear: |changes: &mut crate::hooks::SyncChanges| {
+        // A fresh syncer, as after a restart over a cleared target:
+        // no base (the clear removes the persisted one), so the
+        // truncated files are never taken for local edits and
+        // pushed, and the refill pulls; the contents read go with
+        // it.
+        *syncer.borrow_mut() = sync::Syncer::new(&options, uid, gid);
+        clear::clear(&options.local_mountpoint);
+        changes.remove_entry(Path::new(""), true);
+        Ok(())
+      },
+    },
   )?;
 
   // Shutdown cleanup is owned by this thread, strictly after the last
@@ -118,7 +135,7 @@ pub fn mount(
         "[TMPFS] Pushing final local changes for {}",
         options.name
       );
-      if let Err(e) = syncer.flush() {
+      if let Err(e) = syncer.borrow_mut().flush() {
         error!(
           "[TMPFS] Failed to push final local changes for {} | {e:#}",
           options.name

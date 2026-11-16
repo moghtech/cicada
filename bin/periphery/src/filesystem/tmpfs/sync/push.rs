@@ -13,8 +13,51 @@ use cicada_client::{
   ws::MAX_MESSAGE_BYTES,
 };
 
+use zeroize::Zeroizing;
+
 use super::{RemoteTree, plan::Op};
-use crate::options::{FilesystemMountOptions, Transport};
+use crate::{
+  filesystem::safe::FileRead,
+  options::{FilesystemMountOptions, Transport},
+};
+
+/// How a push reads a local file again: the file at `rel` below the
+/// mount (`.` for a single file target), through
+/// [read_file](crate::filesystem::safe::read_file) from the
+/// directory the scan went through. A scan keeps digests only (see
+/// [super::plan::scan_local]), so the push reads just the files it
+/// sends, one at a time.
+pub(super) type ReadLocal<'a> =
+  &'a dyn Fn(&Path) -> anyhow::Result<Option<FileRead>>;
+
+/// The contents of the local file at `rel`, read again for the
+/// push: exactly what the scan hashed (`digest`), the bytes the plan
+/// was made from. None when the file changed since (or went, or
+/// grew too large, or got other names): it is not pushed this pass,
+/// and the change itself makes the sync run again (see
+/// [super::tree_changed_during_sync]), planning it anew.
+fn scanned_contents(
+  read: ReadLocal,
+  rel: &Path,
+  digest: &[u8; 32],
+) -> anyhow::Result<Option<Vec<u8>>> {
+  match read(rel)? {
+    Some(FileRead::Read { data, .. })
+      if super::digest(&data) == *digest =>
+    {
+      Ok(Some(data))
+    }
+    other => {
+      if let Some(FileRead::Read { data, .. }) = other {
+        drop(Zeroizing::new(data));
+      }
+      debug!(
+        "Not pushing {rel:?} this pass: it changed since the scan | the next pass pushes it"
+      );
+      Ok(None)
+    }
+  }
+}
 
 /// Room kept in a websocket message for the envelope around a
 /// request's params: the device frame (`{"msg":"Write","body":..}`),
@@ -74,18 +117,46 @@ fn refused_as_too_large(
   true
 }
 
+/// A create Core refused for the node itself (400: a name or
+/// contents it does not take; 409: a name already taken, say by a
+/// node created in Cicada since the fetch), the node then left
+/// where it is — local, unpushed — with a warning naming it, and
+/// the rest of the plan going through, like [refused_as_too_large]:
+/// it would be refused again on every retry, failing the whole
+/// pass, the pull included. Any other failure (Core unreachable, a
+/// refused grant) fails the push as before.
+fn refused_create(rel: &Path, e: &anyhow::Error) -> bool {
+  use cicada_client::reqwest::StatusCode;
+  let Some(status) = e.downcast_ref::<StatusCode>() else {
+    return false;
+  };
+  if !matches!(
+    *status,
+    StatusCode::BAD_REQUEST | StatusCode::CONFLICT
+  ) {
+    return false;
+  }
+  warn!(
+    "Not pushing {rel:?} to Cicada: Core refused to create it ({status}) | it stays on this device only, with everything below it | {e:#}"
+  );
+  true
+}
+
 /// The contents of the file at `rel` as text: Cicada stores files
 /// as UTF-8. Anything else (a database, a compiled file the app
 /// writes into the mount) is left where it is — local, unpushed —
 /// with a warning naming it, like an oversized file
 /// ([refused_as_too_large]): pushed, it would fail again on every
-/// retry, failing the whole pass, the pull included.
-fn text(rel: &Path, data: &[u8]) -> Option<String> {
-  match std::str::from_utf8(data) {
-    Ok(text) => Some(text.to_owned()),
+/// retry, failing the whole pass, the pull included. The bytes are
+/// wiped then: they may be a secret.
+fn text(rel: &Path, data: Vec<u8>) -> Option<String> {
+  match String::from_utf8(data) {
+    Ok(text) => Some(text),
     Err(e) => {
+      let reason = e.utf8_error();
+      drop(Zeroizing::new(e.into_bytes()));
       warn!(
-        "Not pushing {rel:?} to Cicada: its contents are not UTF-8 text ({e}), which Cicada cannot store | the file stays on this device only"
+        "Not pushing {rel:?} to Cicada: its contents are not UTF-8 text ({reason}), which Cicada cannot store | the file stays on this device only"
       );
       None
     }
@@ -120,11 +191,12 @@ pub(super) struct PushOutcome {
   /// Whether any change reached Cicada (the remote tree is then
   /// fetched again).
   pub(super) pushed: bool,
-  /// The new local files the push left where they are, unpushed
-  /// (too large for one request, or contents Cicada cannot store).
-  /// Not in Cicada, they must survive the prune that follows: they
-  /// stay on this device only, and are tried (and warned about)
-  /// again on every pass.
+  /// The new local files and folders the push left where they are,
+  /// unpushed (too large for one request, contents Cicada cannot
+  /// store, a create Core refused, see [refused_create]), a folder
+  /// with everything below it. Not in Cicada, they must survive the
+  /// prune that follows: they stay on this device only, and are
+  /// tried (and warned about) again on every pass.
   pub(super) left_local: HashSet<PathBuf>,
 }
 
@@ -137,6 +209,7 @@ pub(super) fn execute(
   options: &FilesystemMountOptions,
   remote: &RemoteTree,
   ops: Vec<Op>,
+  read: ReadLocal,
 ) -> anyhow::Result<PushOutcome> {
   let mut outcome = PushOutcome::default();
   // Inodes of folders created in this pass,
@@ -146,16 +219,34 @@ pub(super) fn execute(
   for op in ops {
     match op {
       Op::Create { rel, node } => {
+        // Below a folder left local (parents come first): it has
+        // no parent in Cicada, and stays local with it.
+        if rel
+          .ancestors()
+          .skip(1)
+          .any(|ancestor| outcome.left_local.contains(ancestor))
+        {
+          outcome.left_local.insert(rel);
+          continue;
+        }
         let parent = resolve_parent(&rel, remote, &created)?;
         let data = match node.kind {
           NodeKind::Folder => None,
-          NodeKind::File => match text(&rel, &node.data) {
-            Some(text) => Some(text),
-            None => {
+          NodeKind::File => {
+            // Changed since the scan, or not text: it stays local,
+            // and must survive the prune that follows.
+            let Some(contents) =
+              scanned_contents(read, &rel, &node.digest)?
+            else {
               outcome.left_local.insert(rel);
               continue;
-            }
-          },
+            };
+            let Some(text) = text(&rel, contents) else {
+              outcome.left_local.insert(rel);
+              continue;
+            };
+            Some(text)
+          }
         };
         let name = rel
           .file_name()
@@ -179,7 +270,8 @@ pub(super) fn execute(
         {
           Ok(entity) => entity,
           Err(e)
-            if refused_as_too_large(options.transport, &rel, &e) =>
+            if refused_as_too_large(options.transport, &rel, &e)
+              || refused_create(&rel, &e) =>
           {
             outcome.left_local.insert(rel);
             continue;
@@ -193,8 +285,14 @@ pub(super) fn execute(
         outcome.pushed = true;
         created.insert(rel, entity.inode);
       }
-      Op::UpdateData { rel, id, data } => {
-        let Some(data) = text(&rel, &data) else {
+      Op::UpdateData {
+        rel, id, digest, ..
+      } => {
+        let Some(contents) = scanned_contents(read, &rel, &digest)?
+        else {
+          continue;
+        };
+        let Some(data) = text(&rel, contents) else {
           continue;
         };
         let request = UpdateNodeData {
@@ -307,6 +405,31 @@ mod tests {
     assert!(!refused_as_too_large(Transport::Http, rel, &other));
   }
 
+  /// A create Core refuses for the node itself (400, 409) leaves it
+  /// local; any other failure fails the push as before.
+  #[test]
+  fn only_a_create_refused_for_the_node_is_left_local() {
+    use cicada_client::reqwest::StatusCode;
+    let rel = Path::new("*");
+    let refused = |status| {
+      anyhow::anyhow!("Core said no")
+        .context(status)
+        .context("Failed to write")
+    };
+    assert!(refused_create(rel, &refused(StatusCode::BAD_REQUEST)));
+    assert!(refused_create(rel, &refused(StatusCode::CONFLICT)));
+    for status in [
+      StatusCode::UNAUTHORIZED,
+      StatusCode::FORBIDDEN,
+      StatusCode::NOT_FOUND,
+      StatusCode::PAYLOAD_TOO_LARGE,
+      StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+      assert!(!refused_create(rel, &refused(status)), "{status}");
+    }
+    assert!(!refused_create(rel, &anyhow::anyhow!("unreachable")));
+  }
+
   /// Contents that are not UTF-8 (a sqlite database, a `.pyc` the
   /// app writes into an rw mount) cannot be stored in Cicada. Such a
   /// file is left local with a warning, like an oversized one, and
@@ -325,20 +448,33 @@ mod tests {
         remote(super::super::test_support::file(0o644, "text"), 2),
       )]),
     };
+    let local = |rel: &Path| match rel.to_str() {
+      Some("app.db") => vec![0xff, 0xfe],
+      Some("text.txt") => vec![0xff],
+      _ => unreachable!("{rel:?} is not in the plan"),
+    };
     let ops = vec![
       Op::Create {
         rel: PathBuf::from("app.db"),
-        node: super::super::Node::file(0o644, vec![0xff, 0xfe]),
+        node: super::super::Node::file(
+          0o644,
+          local(Path::new("app.db")),
+        ),
       },
       Op::UpdateData {
         rel: PathBuf::from("text.txt"),
         id: cicada_client::entities::node::NodeId("id-2".into()),
-        data: std::sync::Arc::new(zeroize::Zeroizing::new(vec![
-          0xff,
-        ])),
+        digest: super::super::digest(&local(Path::new("text.txt"))),
+        size: 1,
       },
     ];
-    let outcome = execute(&options, &remote, ops).unwrap();
+    let read = |rel: &Path| {
+      Ok(Some(FileRead::Read {
+        perm: 0o644,
+        data: local(rel),
+      }))
+    };
+    let outcome = execute(&options, &remote, ops, &read).unwrap();
     // Nothing reached Cicada: no need to fetch it again.
     assert!(!outcome.pushed);
     // The new file must survive the prune after the push. The edit
@@ -348,6 +484,62 @@ mod tests {
       outcome.left_local,
       HashSet::from([PathBuf::from("app.db")])
     );
+  }
+
+  /// A push sends what the scan hashed, read again: a file that
+  /// changed since (or went) is not sent this pass, the next one
+  /// planning it anew. A new one stays local through the prune
+  /// that follows; an edit of a file Cicada has waits. Nothing is
+  /// sent either way (no Core answers here).
+  #[test]
+  fn files_changed_since_the_scan_wait_for_the_next_pass() {
+    let options = super::super::test_support::options(PathBuf::from(
+      "/nonexistent",
+    ));
+    let remote = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([(
+        PathBuf::from("text.txt"),
+        remote(super::super::test_support::file(0o644, "v1"), 2),
+      )]),
+    };
+    let scanned = super::super::Node::file(0o644, b"v1".to_vec());
+    let ops = || {
+      vec![
+        Op::Create {
+          rel: PathBuf::from("new.txt"),
+          node: scanned.clone(),
+        },
+        Op::UpdateData {
+          rel: PathBuf::from("text.txt"),
+          id: cicada_client::entities::node::NodeId("id-2".into()),
+          digest: scanned.digest,
+          size: scanned.size,
+        },
+      ]
+    };
+    let changed = |_: &Path| {
+      Ok(Some(FileRead::Read {
+        perm: 0o644,
+        data: b"v2".to_vec(),
+      }))
+    };
+    let gone = |_: &Path| Ok(None);
+    let grown = |_: &Path| {
+      Ok(Some(FileRead::TooLarge {
+        perm: 0o644,
+        size: u64::MAX,
+      }))
+    };
+    let readers: [ReadLocal; 3] = [&changed, &gone, &grown];
+    for read in readers {
+      let outcome = execute(&options, &remote, ops(), read).unwrap();
+      assert!(!outcome.pushed);
+      assert_eq!(
+        outcome.left_local,
+        HashSet::from([PathBuf::from("new.txt")])
+      );
+    }
   }
 
   #[test]

@@ -15,8 +15,7 @@
 
 use std::{
   collections::HashSet,
-  fmt,
-  io::{self, Read as _},
+  fmt, io,
   path::{Path, PathBuf},
   time::Duration,
 };
@@ -475,22 +474,9 @@ fn pid_from_file(path: &Path, own: i32) -> Option<(i32, u32)> {
 /// blocking-pool thread with it) for good. The open does not wait
 /// on one either.
 fn read_pidfile(path: &Path) -> anyhow::Result<(i32, u32)> {
-  use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-  let file = std::fs::OpenOptions::new()
-    .read(true)
-    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-    .open(path)?;
-  let metadata = file.metadata()?;
-  if !metadata.is_file() {
-    return Err(anyhow!("not a regular file"));
-  }
-  let mut contents = Vec::with_capacity(PIDFILE_MAX);
-  file
-    .take(PIDFILE_MAX as u64 + 1)
-    .read_to_end(&mut contents)?;
-  if contents.len() > PIDFILE_MAX {
-    return Err(anyhow!("longer than {PIDFILE_MAX} bytes"));
-  }
+  use std::os::unix::fs::MetadataExt as _;
+  let (contents, metadata) =
+    crate::bounded::read_regular_file(path, PIDFILE_MAX, false)?;
   let pid = std::str::from_utf8(&contents)?.trim().parse::<i32>()?;
   Ok((pid, metadata.uid()))
 }

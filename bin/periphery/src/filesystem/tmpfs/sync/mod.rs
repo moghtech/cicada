@@ -32,7 +32,7 @@ mod plan;
 mod push;
 
 use crate::filesystem::{
-  safe::{Dir, Kind, MOVE_TMP_PREFIX},
+  safe::{Dir, Hashed, Kind, MOVE_TMP_PREFIX, read_file},
   target::Target,
 };
 pub use base::base_file_name;
@@ -67,18 +67,35 @@ type Contents = Arc<Zeroizing<Vec<u8>>>;
 struct Node {
   kind: NodeKind,
   perm: u32,
-  /// File contents. Empty for folders,
-  /// and for a base loaded from disk (only the digest is kept).
+  /// File contents. Empty for folders, for a base loaded from disk
+  /// and for a local file a scan found (only the digest is kept:
+  /// the push reads what it sends again, see [plan::scan_local]).
   data: Contents,
-  /// SHA-256 of `data`. Comparisons go through this, so a base
-  /// restored from disk (without contents) still compares.
+  /// SHA-256 of the contents. Comparisons go through this, so a
+  /// node without its contents still compares.
   digest: [u8; 32],
-  /// A local file larger than any Core request carries (see
-  /// [plan::scan_local]): its size, its contents left unread
-  /// (`data` is empty). The sync neither pushes it nor deletes it in
-  /// Cicada, and prune keeps it. Never set on a remote or base
-  /// node.
-  unread: Option<u64>,
+  /// The length of the contents, for logs. 0 for a folder, and for
+  /// a base loaded from disk.
+  size: u64,
+  /// A local file whose contents were left unread (`data` is
+  /// empty), and why (see [Unread]). The sync neither pushes it
+  /// nor deletes it in Cicada, and prune keeps it. Never set on a
+  /// remote or base node.
+  unread: Option<Unread>,
+}
+
+/// Why the scan left a local file's contents unread (see
+/// [Node::unread]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unread {
+  /// Larger than any Core request carries (see
+  /// [plan::scan_local]): its size.
+  TooLarge(u64),
+  /// It has other names, a hard link: maybe a file outside the
+  /// mount, never read as the mount's own (see
+  /// [crate::filesystem::safe::FileRead::Linked]). A write from
+  /// Cicada replaces the name, dropping the link.
+  Linked,
 }
 
 impl std::fmt::Debug for Node {
@@ -86,7 +103,7 @@ impl std::fmt::Debug for Node {
     f.debug_struct("Node")
       .field("kind", &self.kind)
       .field("perm", &format_args!("{:o}", self.perm))
-      .field("bytes", &self.data.len())
+      .field("bytes", &self.size)
       .field("unread", &self.unread)
       .finish_non_exhaustive()
   }
@@ -98,6 +115,7 @@ impl Node {
       kind: NodeKind::File,
       perm,
       digest: digest(&data),
+      size: data.len() as u64,
       data: Arc::new(Zeroizing::new(data)),
       unread: None,
     }
@@ -108,23 +126,42 @@ impl Node {
       kind: NodeKind::Folder,
       perm,
       digest: digest(&[]),
+      size: 0,
       data: Contents::default(),
       unread: None,
     }
   }
 
-  /// A local file of `size` bytes left unread, see [Node::unread].
-  fn unread(perm: u32, size: u64) -> Node {
+  /// A local file a scan hashed: its digest and size, its contents
+  /// not kept (see [Node::data]).
+  fn scanned(perm: u32, hashed: Hashed) -> Node {
     Node {
-      unread: Some(size),
+      kind: NodeKind::File,
+      perm,
+      digest: hashed.digest,
+      size: hashed.size,
+      data: Contents::default(),
+      unread: None,
+    }
+  }
+
+  /// A local file left unread, see [Node::unread].
+  fn unread(perm: u32, unread: Unread) -> Node {
+    Node {
+      unread: Some(unread),
+      size: match unread {
+        Unread::TooLarge(size) => size,
+        Unread::Linked => 0,
+      },
       ..Node::file(perm, Vec::new())
     }
   }
 
   /// Same kind, permissions and contents. Two unread files are the
-  /// same as far as anyone can tell, whatever their sizes (a log
-  /// growing during a sync is no change worth another pass: it is
-  /// never synced either way), and never the same as a read one.
+  /// same as far as anyone can tell, whatever their sizes or
+  /// reasons (a log growing during a sync is no change worth
+  /// another pass: it is never synced either way), and never the
+  /// same as a read one.
   fn same(&self, other: &Node) -> bool {
     self.kind == other.kind
       && self.perm == other.perm
@@ -224,6 +261,30 @@ pub struct Syncer<'a> {
   /// the persisted base from there (see [Syncer::restore_base]).
   reached: bool,
   cache: ContentCache,
+  /// The local paths left out of the push for a name Cicada cannot
+  /// hold (see [plan::is_pushable_name]), each warned about once
+  /// while it stays (see [warn_unpushable]).
+  unpushable: HashSet<PathBuf>,
+}
+
+/// Warns once about each local path a scan left out for its name
+/// (`found`, see [plan::is_pushable_name]): it stays on this device
+/// only. `warned` holds the ones warned about and still there, so
+/// one that comes back is warned about again.
+fn warn_unpushable(
+  warned: &mut HashSet<PathBuf>,
+  mount: &str,
+  found: Vec<PathBuf>,
+) {
+  let found = found.into_iter().collect::<HashSet<_>>();
+  for rel in &found {
+    if !warned.contains(rel) {
+      warn!(
+        "Filesystem {mount}: not pushing {rel:?} to Cicada: a node cannot be named so (not UTF-8, `*`, surrounding whitespace, ...) | it stays on this device only, with everything below it"
+      );
+    }
+  }
+  *warned = found;
 }
 
 /// The local state an rw sync planned its push from, carried into
@@ -340,6 +401,7 @@ impl<'a> Syncer<'a> {
       base: None,
       reached: false,
       cache: ContentCache::default(),
+      unpushable: HashSet::new(),
     }
   }
 
@@ -423,7 +485,18 @@ impl<'a> Syncer<'a> {
           _ => None,
         };
 
-        let scan = self.push_tree(&root, base, &tree)?;
+        let mut unpushable = None;
+        let scan =
+          self.push_tree(&root, base, &tree, &mut unpushable);
+        // Also when the push failed: they were never part of it.
+        if let Some(found) = unpushable {
+          warn_unpushable(
+            &mut self.unpushable,
+            &self.options.name,
+            found,
+          );
+        }
+        let scan = scan?;
 
         if scan.as_ref().is_some_and(|scan| scan.pushed) {
           // Re-fetch so server assigned ids / inodes
@@ -573,7 +646,12 @@ impl<'a> Syncer<'a> {
               self.options.local_mountpoint
             )
           })?;
-        self.push_tree(&root, Some(&base.nodes), &remote)?;
+        self.push_tree(
+          &root,
+          Some(&base.nodes),
+          &remote,
+          &mut None,
+        )?;
       }
       (Some(Remote::File(base)), Some(Remote::File(remote))) => {
         let target = super::resolve_target(self.options)?;
@@ -589,12 +667,15 @@ impl<'a> Syncer<'a> {
   /// or a base — then nothing local is consulted at all), which
   /// prune and apply are limited to. Any push failure aborts
   /// before prune/apply, so local edits survive and are retried
-  /// next cycle.
+  /// next cycle. The paths the scan left out for their names (see
+  /// [plan::is_pushable_name]) go into `unpushable` once scanned,
+  /// whatever the push does next.
   fn push_tree(
     &self,
     root: &Dir,
     base: Option<&HashMap<PathBuf, RemoteNode>>,
     remote: &RemoteTree,
+    unpushable: &mut Option<Vec<PathBuf>>,
   ) -> anyhow::Result<Option<TreeScan>> {
     if !self.options.rw {
       return Ok(None);
@@ -602,9 +683,15 @@ impl<'a> Syncer<'a> {
     let Some(base) = base else {
       return Ok(None);
     };
-    let local = plan::scan_local(root, self.scan_limit())?;
+    let mut found = Vec::new();
+    let local =
+      plan::scan_local_with(root, self.scan_limit(), &mut found)?;
+    *unpushable = Some(found);
     let ops = plan::plan(base, &local, remote);
-    let outcome = self.execute_ops(remote, ops)?;
+    let limit = self.scan_limit();
+    let outcome = self.execute_ops(remote, ops, &|rel: &Path| {
+      read_file(root, rel, limit)
+    })?;
     Ok(Some(TreeScan {
       local,
       pushed: outcome.pushed,
@@ -637,7 +724,10 @@ impl<'a> Syncer<'a> {
       root_inode: 0,
       nodes: HashMap::new(),
     };
-    let outcome = self.execute_ops(&tree, ops)?;
+    let limit = self.scan_limit();
+    let outcome = self.execute_ops(&tree, ops, &|_: &Path| {
+      read_file(&target.parent, Path::new(&target.name), limit)
+    })?;
     Ok(Some(FileScan {
       local,
       pushed: outcome.pushed,
@@ -651,10 +741,13 @@ impl<'a> Syncer<'a> {
     push::request_limit(self.options.transport) as u64
   }
 
+  /// Pushes `ops`, the contents of the files they send read again
+  /// through `read` (see [push::ReadLocal]).
   fn execute_ops(
     &self,
     remote: &RemoteTree,
     ops: Vec<plan::Op>,
+    read: push::ReadLocal,
   ) -> anyhow::Result<push::PushOutcome> {
     if ops.is_empty() {
       return Ok(push::PushOutcome::default());
@@ -664,7 +757,7 @@ impl<'a> Syncer<'a> {
       self.options.name,
       ops.len()
     );
-    push::execute(self.options, remote, ops)
+    push::execute(self.options, remote, ops, read)
   }
 }
 
@@ -693,13 +786,36 @@ pub(super) fn is_move_tmp(name: &OsStr) -> bool {
 /// `ends_with`, so `.cicada-base.tmp` left by a crash between write
 /// and rename is never pushed as a local file; the next
 /// [base::save_base] renames it away). Never pushed, and never
-/// pruned from an rw mount — which also means a node named with
-/// this substring in Cicada is synced down but local edits to it
-/// are ignored and its deletion never prunes: the name is
-/// effectively reserved. An ro mount keeps no base of its own, so
-/// prune clears one left behind by an earlier rw configuration.
+/// pruned from an rw mount. The name is reserved for the rw sync
+/// (see [is_reserved]): a node so named in Cicada is not delivered
+/// into an rw mount. An ro mount keeps no base of its own: it
+/// delivers such a node, and prune clears a base file left behind
+/// by an earlier rw configuration.
 pub(super) fn is_base_file(name: &OsStr) -> bool {
   name.to_string_lossy().contains(BASE_FILE_SUFFIX)
+}
+
+/// The names reserved for the rw sync: editor scratch files
+/// ([is_scratch], the syncer's own staging files included), an
+/// interrupted move's temporary names ([is_move_tmp]) and the
+/// persisted base ([is_base_file]). One rule for both sides of an
+/// rw mount: a local entry so named is never scanned, so never
+/// pushed (nor anything below it), and a Cicada node so named is
+/// never delivered into the mount (nor anything below it), so
+/// never planned as a deletion either. Were the two sides to
+/// disagree, a node delivered but never scanned would read as
+/// deleted locally on the next pass, and be deleted in Cicada. An
+/// ro mount pushes nothing: it delivers such nodes as any other.
+pub(crate) fn is_reserved(name: &OsStr) -> bool {
+  is_scratch(name) || is_move_tmp(name) || is_base_file(name)
+}
+
+/// Whether any component of `rel` is [is_reserved]: the path is
+/// neither delivered to an rw mount nor pushed from one.
+pub(super) fn is_reserved_path(rel: &Path) -> bool {
+  rel
+    .components()
+    .any(|component| is_reserved(component.as_os_str()))
 }
 
 #[cfg(test)]
@@ -708,11 +824,102 @@ mod tests {
     apply::{apply, prune},
     plan::{Op, plan, scan_local},
     test_support::{
-      LIMIT, file, file_target, ino, options, remote, scan,
+      LIMIT, file, file_target, folder, ino, options, remote, scan,
       temp_root, unfetched,
     },
     *,
   };
+
+  /// A node named like an editor scratch file or one of
+  /// Periphery's own (`a~`, a folder `d.swp`) is reserved for the
+  /// rw sync on both sides (see [is_reserved]): never delivered
+  /// into an rw mount, so never taken for a local deletion. It used
+  /// to be delivered, then never scanned: the second pass read it
+  /// as deleted locally and deleted it in Cicada, a folder with its
+  /// subtree. An ro mount delivers it as any other node. Driven
+  /// phase by phase, the fetch walk's filter applied to Cicada's
+  /// tree path by path.
+  #[test]
+  fn reserved_names_are_never_deleted_in_cicada() {
+    let root = temp_root("reserved");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let cicada = || RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("a~"), remote(file(0o644, "backup"), 2)),
+        (PathBuf::from("d.swp"), remote(folder(), 3)),
+        (PathBuf::from("d.swp/x"), remote(file(0o644, "x"), 4)),
+        (PathBuf::from("app.conf"), remote(file(0o644, "conf"), 5)),
+      ]),
+    };
+    let mut cache = fetch::ContentCache::default();
+    let mut deliver = |options: &FilesystemMountOptions| {
+      let mut tree = cicada();
+      let mut seen = HashSet::new();
+      tree.nodes.retain(|rel, _| {
+        !cache.skips_reserved(options, rel, &mut seen)
+      });
+      tree
+    };
+    let rw = options(root.clone());
+    let ro = FilesystemMountOptions {
+      rw: false,
+      ..options(root.clone())
+    };
+    assert_eq!(deliver(&ro).nodes.len(), 4);
+    let delivered = deliver(&rw);
+    assert_eq!(
+      delivered.nodes.keys().collect::<Vec<_>>(),
+      [Path::new("app.conf")]
+    );
+
+    // The first pass (no base) pulls what is delivered.
+    apply(&dir, &delivered.nodes, uid, gid, true, None).unwrap();
+    assert!(!root.join("a~").exists());
+    assert!(!root.join("d.swp").exists());
+    let base = next_base(None, delivered);
+
+    // The mount user's own scratch files, of the same names.
+    std::fs::write(root.join("a~"), "mine").unwrap();
+    std::fs::create_dir(root.join("d.swp")).unwrap();
+    std::fs::write(root.join("d.swp/y"), "mine").unwrap();
+
+    // The next passes push nothing, and leave them alone.
+    for _ in 0..2 {
+      let scanned = scan_local(&dir, LIMIT).unwrap();
+      let tree = deliver(&rw);
+      let ops = plan(&base.nodes, &scanned, &tree);
+      assert!(ops.is_empty(), "{ops:?}");
+      prune(
+        &dir,
+        Path::new(""),
+        &tree.nodes,
+        true,
+        Some(&scan(&scanned)),
+      )
+      .unwrap();
+      let keep = keep_local(Some(&base.nodes), &scanned, &tree);
+      apply(&dir, &tree.nodes, uid, gid, true, Some(&keep)).unwrap();
+      assert_eq!(std::fs::read(root.join("a~")).unwrap(), b"mine");
+      assert_eq!(
+        std::fs::read(root.join("d.swp/y")).unwrap(),
+        b"mine"
+      );
+    }
+
+    // A base holding them anyway (a base file the mount user
+    // rewrote) plans no deletion of them either.
+    let scanned = scan_local(&dir, LIMIT).unwrap();
+    let ops = plan(&cicada().nodes, &scanned, &cicada());
+    assert!(
+      !ops.iter().any(|op| matches!(op, Op::Delete { .. })),
+      "{ops:?}"
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
 
   /// The lost update window: an edit landing between the local
   /// scan the push plans from and the apply that mirrors Cicada
@@ -756,9 +963,9 @@ mod tests {
     assert!(
       matches!(
         ops.as_slice(),
-        [Op::UpdateData { rel, data, .. }]
+        [Op::UpdateData { rel, digest: d, .. }]
           if rel == Path::new("pushed.txt")
-            && data.as_slice() == b"local edit"
+            && *d == digest(b"local edit")
       ),
       "{ops:?}"
     );
@@ -907,9 +1114,9 @@ mod tests {
     };
     assert!(matches!(
       plan(&next.nodes, &after, &fetched).as_slice(),
-      [Op::UpdateData { rel, data, .. }]
+      [Op::UpdateData { rel, digest: d, .. }]
         if rel == Path::new("big.txt")
-          && data.as_slice() == b"local edit"
+          && *d == digest(b"local edit")
     ));
 
     // Moved in Cicada meanwhile: the entry follows the node id.
@@ -981,7 +1188,9 @@ mod tests {
     let push = |local: HashMap<PathBuf, Node>, base| {
       let ops = plan(base, &local, &tree);
       assert_eq!(ops.len(), 2, "{ops:?}");
-      let outcome = push::execute(&options, &tree, ops).unwrap();
+      let read = |rel: &Path| read_file(&dir, rel, LIMIT);
+      let outcome =
+        push::execute(&options, &tree, ops, &read).unwrap();
       // Nothing reached Cicada, so nothing to fetch again.
       assert!(!outcome.pushed);
       TreeScan {
@@ -1010,6 +1219,212 @@ mod tests {
     prune(&dir, Path::new(""), &tree.nodes, true, Some(&scan))
       .unwrap();
     assert_eq!(read("app.db"), [0xff, 0xfe, 0x00]);
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A local name Cicada cannot hold as it is (`*`, surrounding
+  /// whitespace, a control character, not UTF-8) used to be pushed:
+  /// refused (400), or
+  /// folded onto another node's name (409), failing every pass
+  /// before anything was pulled; or stored trimmed, the prune then
+  /// deleting the local file. Such a file or folder (with
+  /// everything below it) is left out of the scan, warned about
+  /// once, and stays local: the pull goes on around it.
+  #[test]
+  fn names_cicada_cannot_hold_stay_local_and_the_pull_goes_on() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let root = temp_root("unpushable-names");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let base = HashMap::from([(
+      PathBuf::from("x"),
+      remote(file(0o644, "v1"), 2),
+    )]);
+    apply(&dir, &base, uid, gid, true, None).unwrap();
+
+    // The app's own files, beside x.
+    let not_utf8 = OsStr::from_bytes(b"caf\xe9");
+    let control = OsStr::new("a\u{1b}[31mb");
+    for name in [OsStr::new("*"), OsStr::new(" x"), control, not_utf8]
+    {
+      std::fs::write(root.join(name), "mine").unwrap();
+    }
+    std::fs::create_dir(root.join("d ")).unwrap();
+    std::fs::write(root.join("d /a"), "mine").unwrap();
+
+    // Cicada changes x meanwhile.
+    let tree = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([(
+        PathBuf::from("x"),
+        remote(file(0o644, "v2"), 2),
+      )]),
+    };
+    let mut unpushable = Vec::new();
+    let scanned =
+      plan::scan_local_with(&dir, LIMIT, &mut unpushable).unwrap();
+    unpushable.sort();
+    assert_eq!(
+      unpushable,
+      [
+        PathBuf::from(" x"),
+        PathBuf::from("*"),
+        PathBuf::from(control),
+        PathBuf::from(not_utf8),
+        PathBuf::from("d "),
+      ]
+    );
+    // Nothing is pushed: x is pulled.
+    let ops = plan(&base, &scanned, &tree);
+    assert!(ops.is_empty(), "{ops:?}");
+    prune(
+      &dir,
+      Path::new(""),
+      &tree.nodes,
+      true,
+      Some(&scan(&scanned)),
+    )
+    .unwrap();
+    let keep = keep_local(Some(&base), &scanned, &tree);
+    apply(&dir, &tree.nodes, uid, gid, true, Some(&keep)).unwrap();
+    assert_eq!(std::fs::read(root.join("x")).unwrap(), b"v2");
+    for name in [OsStr::new("*"), OsStr::new(" x"), control, not_utf8]
+    {
+      assert_eq!(std::fs::read(root.join(name)).unwrap(), b"mine");
+    }
+    assert_eq!(std::fs::read(root.join("d /a")).unwrap(), b"mine");
+
+    // Warned about once while they stay, again once back.
+    let mut warned = HashSet::new();
+    warn_unpushable(&mut warned, "test", unpushable.clone());
+    assert_eq!(warned.len(), 5);
+    warn_unpushable(&mut warned, "test", vec![PathBuf::from("*")]);
+    assert_eq!(warned, HashSet::from([PathBuf::from("*")]));
+
+    // A folder whose create Core refused stays, with what it holds
+    // (the push leaves both local, see push::refused_create).
+    std::fs::create_dir(root.join("ok")).unwrap();
+    std::fs::write(root.join("ok/new"), "new").unwrap();
+    let mut local = scanned;
+    local.insert(PathBuf::from("ok"), Node::folder(0o700));
+    local.insert(PathBuf::from("ok/new"), file(0o600, "new"));
+    let left = TreeScan {
+      local,
+      pushed: false,
+      left_local: HashSet::from([
+        PathBuf::from("ok"),
+        PathBuf::from("ok/new"),
+      ]),
+    };
+    let pruned =
+      prune(&dir, Path::new(""), &tree.nodes, true, Some(&left))
+        .unwrap();
+    assert_eq!(pruned.removed, 0);
+    assert_eq!(std::fs::read(root.join("ok/new")).unwrap(), b"new");
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A node Cicada holds under a name it no longer takes (named
+  /// before a rule of Core's: a control character, say) is pulled
+  /// like any other, and its local file, which every scan leaves
+  /// out for that name, is no local deletion: the plan never
+  /// deletes it in Cicada, nor anything below such a folder.
+  #[test]
+  fn a_name_cicada_no_longer_takes_is_never_deleted_in_cicada() {
+    let root = temp_root("legacy-names");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let legacy = PathBuf::from("legacy\u{1b}[31m.txt");
+    let folder_path = PathBuf::from("dir\tname");
+    let below = folder_path.join("a");
+    let nodes = || {
+      HashMap::from([
+        (legacy.clone(), remote(file(0o644, "v1"), 2)),
+        (folder_path.clone(), remote(folder(), 3)),
+        (below.clone(), remote(file(0o644, "a"), 4)),
+        (PathBuf::from("x"), remote(file(0o644, "x"), 5)),
+      ])
+    };
+    apply(&dir, &nodes(), uid, gid, true, None).unwrap();
+    assert_eq!(std::fs::read(root.join(&legacy)).unwrap(), b"v1");
+    assert_eq!(std::fs::read(root.join(&below)).unwrap(), b"a");
+    let tree = RemoteTree {
+      root_inode: 1,
+      nodes: nodes(),
+    };
+    let mut unpushable = Vec::new();
+    let scanned =
+      plan::scan_local_with(&dir, LIMIT, &mut unpushable).unwrap();
+    unpushable.sort();
+    assert_eq!(unpushable, [folder_path.clone(), legacy.clone()]);
+    let ops = plan(&nodes(), &scanned, &tree);
+    assert!(ops.is_empty(), "{ops:?}");
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A scan used to hold every local file's contents (and the
+  /// end-of-pass rescan a second copy), bounded only by what the
+  /// mount user wrote: a tmpfs holding gigabytes took Periphery,
+  /// every other mount with it, down. A scan keeps digests only,
+  /// and the push reads again just the files it sends: here two
+  /// edits out of 64 files (left local, not text, so nothing is
+  /// sent without a Core), two reads.
+  #[test]
+  fn scans_hold_no_contents_and_the_push_reads_what_it_sends() {
+    use std::cell::RefCell;
+    let root = temp_root("digest-scan");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let contents =
+      |i: usize| format!("{i:02}{}", "x".repeat(64 << 10));
+    let tree = RemoteTree {
+      root_inode: 1,
+      nodes: (0..64)
+        .map(|i| {
+          (
+            PathBuf::from(format!("f{i:02}")),
+            remote(file(0o644, &contents(i)), i as u64 + 2),
+          )
+        })
+        .collect(),
+    };
+    apply(&dir, &tree.nodes, uid, gid, true, None).unwrap();
+    std::fs::write(root.join("f07"), [0xff, 0x07]).unwrap();
+    std::fs::write(root.join("f42"), [0xff, 0x42]).unwrap();
+
+    let scanned = scan_local(&dir, LIMIT).unwrap();
+    assert_eq!(scanned.len(), 64);
+    for (rel, node) in &scanned {
+      assert!(node.data.is_empty(), "{rel:?} held");
+    }
+    assert!(
+      scanned[Path::new("f00")].same(&file(0o644, &contents(0)))
+    );
+    assert_eq!(
+      scanned[Path::new("f07")].digest,
+      digest(&[0xff, 0x07])
+    );
+
+    let ops = plan(&tree.nodes, &scanned, &tree);
+    assert_eq!(ops.len(), 2, "{ops:?}");
+    let reads = RefCell::new(Vec::new());
+    let read = |rel: &Path| {
+      reads.borrow_mut().push(rel.to_path_buf());
+      read_file(&dir, rel, LIMIT)
+    };
+    let outcome =
+      push::execute(&options(root.clone()), &tree, ops, &read)
+        .unwrap();
+    assert!(!outcome.pushed);
+    let mut reads = reads.into_inner();
+    reads.sort();
+    assert_eq!(reads, [PathBuf::from("f07"), PathBuf::from("f42")]);
 
     std::fs::remove_dir_all(&root).unwrap();
   }
@@ -1055,8 +1470,14 @@ mod tests {
     grow("app.log", tib);
     grow("app.db", tib);
     let scanned = scan_local(&dir, LIMIT).unwrap();
-    assert_eq!(scanned[Path::new("app.log")].unread, Some(tib));
-    assert_eq!(scanned[Path::new("app.db")].unread, Some(tib));
+    assert_eq!(
+      scanned[Path::new("app.log")].unread,
+      Some(Unread::TooLarge(tib))
+    );
+    assert_eq!(
+      scanned[Path::new("app.db")].unread,
+      Some(Unread::TooLarge(tib))
+    );
     assert!(scanned[Path::new("app.log")].data.is_empty());
 
     // Cicada unchanged: nothing pushed, nothing pruned or written.
@@ -1089,7 +1510,7 @@ mod tests {
       plan::scan_local_file(&reached.parent, &reached.name, LIMIT)
         .unwrap()
         .unwrap();
-    assert_eq!(local.unread, Some(tib));
+    assert_eq!(local.unread, Some(Unread::TooLarge(tib)));
     let db = remote(file(0o644, "db"), 4);
     assert!(plan::plan_file(&db, Some(&local), &db).is_empty());
 
@@ -1108,6 +1529,77 @@ mod tests {
     apply(&dir, &changed.nodes, uid, gid, true, Some(&keep)).unwrap();
     assert_eq!(std::fs::read(root.join("app.log")).unwrap(), b"v2");
     assert_eq!(size("app.db"), tib);
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A file of an rw mount with other names (a hard link the mount
+  /// user made, maybe to a file outside the mount) is not the
+  /// mount's own, and never read: not pushed (it used to be, the
+  /// outside file's contents with it), nor taken for a deletion,
+  /// and left alone while Cicada's copy is as synced. Cicada
+  /// changing it replaces the name: the file it linked to keeps its
+  /// bytes.
+  #[test]
+  fn hard_linked_local_files_are_never_read_or_pushed() {
+    let root = temp_root("hard-linked");
+    let mount = root.join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    let dir = Dir::open(&mount).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let outside = root.join("outside");
+    std::fs::write(&outside, "outside").unwrap();
+    let tree = |conf: &str| RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([(
+        PathBuf::from("app.conf"),
+        remote(file(0o644, conf), 2),
+      )]),
+    };
+    let base = tree("v1").nodes;
+    apply(&dir, &base, uid, gid, true, None).unwrap();
+
+    // The mount user swaps app.conf for a link, and adds another.
+    std::fs::remove_file(mount.join("app.conf")).unwrap();
+    std::fs::hard_link(&outside, mount.join("app.conf")).unwrap();
+    std::fs::hard_link(&outside, mount.join("new.conf")).unwrap();
+    let scanned = scan_local(&dir, LIMIT).unwrap();
+    for rel in ["app.conf", "new.conf"] {
+      let node = &scanned[Path::new(rel)];
+      assert_eq!(node.unread, Some(Unread::Linked), "{rel}");
+      assert!(node.data.is_empty(), "{rel}");
+    }
+
+    // Cicada unchanged: nothing pushed, pruned or written.
+    let synced = tree("v1");
+    let ops = plan(&base, &scanned, &synced);
+    assert!(ops.is_empty(), "{ops:?}");
+    let pruned = prune(
+      &dir,
+      Path::new(""),
+      &synced.nodes,
+      true,
+      Some(&scan(&scanned)),
+    )
+    .unwrap();
+    assert_eq!(pruned.removed, 0);
+    let keep = keep_local(Some(&base), &scanned, &synced);
+    let applied =
+      apply(&dir, &synced.nodes, uid, gid, true, Some(&keep))
+        .unwrap();
+    assert_eq!(applied.written, 0);
+
+    // Cicada changes it: the name is replaced, the link dropped.
+    let changed = tree("v2");
+    let keep = keep_local(Some(&base), &scanned, &changed);
+    apply(&dir, &changed.nodes, uid, gid, true, Some(&keep)).unwrap();
+    assert_eq!(std::fs::read(mount.join("app.conf")).unwrap(), b"v2");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+    assert_eq!(
+      std::fs::read(mount.join("new.conf")).unwrap(),
+      b"outside"
+    );
 
     std::fs::remove_dir_all(&root).unwrap();
   }

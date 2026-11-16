@@ -662,7 +662,7 @@ impl Filesystem for FuseFs {
         // off with the rest, as by any truncate to 0.
         drop(self.take_held_of(ino));
       }
-      let fh = self.open_handle(ino, None, truncated, false);
+      let fh = self.open_handle(ino, None, truncated);
       reply.opened(fh, FopenFlags::empty());
       return;
     }
@@ -682,7 +682,7 @@ impl Filesystem for FuseFs {
         .map(|node| self.snapshot(node))
     }) {
       Ok(snapshot) => {
-        let fh = self.open_handle(ino, Some(snapshot), false, false);
+        let fh = self.open_handle(ino, Some(snapshot), false);
         reply.opened(fh, FopenFlags::empty());
       }
       Err(e) if contents_unavailable(&e) => {
@@ -799,12 +799,8 @@ impl Filesystem for FuseFs {
         // Created empty: the snapshot is exact until a write
         // drops it.
         let inode = node.inode;
-        let fh = self.open_handle(
-          inode,
-          Some(self.snapshot(node)),
-          true,
-          true,
-        );
+        let fh =
+          self.open_handle(inode, Some(self.snapshot(node)), true);
         reply.created(
           &FuseFs::TTL,
           &attr,
@@ -1321,9 +1317,10 @@ impl FuseFs {
   /// (see [super::OpenFile]): an `UpdateNodeDataBytes` writing no
   /// bytes leaves the contents as they are and checkpoints them
   /// the way any write does, by the node's checkpointing mode
-  /// (the writes of the save skipped theirs). A file the handle
-  /// created gets the "Create file" name `CreateNode` gives its
-  /// checkpoint.
+  /// (the writes of the save skipped theirs). Unnamed, a created
+  /// file's too: Core names a create's checkpoint only when the
+  /// request names it, so the retention prunes it like any other
+  /// (a name would keep it forever).
   fn checkpoint_save(&self, save: PendingSave) -> anyhow::Result<()> {
     self.api.write_discarding(UpdateNodeDataBytes {
       filesystem: self.filesystem.clone(),
@@ -1331,9 +1328,6 @@ impl FuseFs {
       data: Vec::new(),
       offset: 0,
       checkpoint: None,
-      checkpoint_name: save
-        .created
-        .then(|| String::from("Create file")),
       interpolated: self.interpolated,
       environments: self.environments.clone(),
       ..Default::default()
@@ -1710,6 +1704,7 @@ mod tests {
 
   fn item(id: &str, kind: NodeKind) -> NodeListItem {
     NodeListItem {
+      checkpoint_retention: None,
       id: NodeId(id.into()),
       filesystem: FilesystemId("fs".into()),
       inode: 2,

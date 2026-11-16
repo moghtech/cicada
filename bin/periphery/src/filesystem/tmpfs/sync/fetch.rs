@@ -43,6 +43,11 @@ pub(super) struct ContentCache {
   /// and not asked for again until that moves (or the scope
   /// changes), except under [Scope::Live], which asks every sync.
   too_large: HashMap<String, Iso8601Timestamp>,
+  /// The paths of an rw mount's tree not delivered for a reserved
+  /// name (see [ContentCache::skips_reserved]), each warned about
+  /// once while it stays in the tree. Kept across a scope change:
+  /// the name decides, not the contents.
+  reserved: HashSet<PathBuf>,
 }
 
 struct CachedFile {
@@ -145,6 +150,39 @@ impl ContentCache {
     self.too_large.insert(item.id.0.clone(), item.updated_at)
       != Some(item.updated_at)
   }
+
+  /// Whether the node at `rel` is left out of the mount's tree: on
+  /// an rw mount, a path with a name reserved for the rw sync (see
+  /// [super::is_reserved]), which the local scan never sees.
+  /// Delivered, it would read as deleted locally on the next pass
+  /// and be deleted in Cicada. A folder left out takes its subtree
+  /// with it (the walk never lists it). Warns once per path, until
+  /// it leaves the tree (see [ContentCache::retain_reserved]); `seen`
+  /// collects the paths left out by this fetch.
+  pub(super) fn skips_reserved(
+    &mut self,
+    options: &FilesystemMountOptions,
+    rel: &Path,
+    seen: &mut HashSet<PathBuf>,
+  ) -> bool {
+    if !options.rw || !super::is_reserved_path(rel) {
+      return false;
+    }
+    seen.insert(rel.to_path_buf());
+    if self.reserved.insert(rel.to_path_buf()) {
+      warn!(
+        "Filesystem {}: not delivering {rel:?} to this rw mount | the name is reserved by Periphery's rw sync (editor scratch and Periphery's own files), and is synced by read-only mounts only",
+        options.name
+      );
+    }
+    true
+  }
+
+  /// Forgets the reserved paths no longer in the tree, so one that
+  /// comes back is warned about again.
+  fn retain_reserved(&mut self, seen: &HashSet<PathBuf>) {
+    self.reserved.retain(|rel| seen.contains(rel));
+  }
 }
 
 /// Reads the interpolation inputs of the mount, metadata only.
@@ -170,6 +208,29 @@ pub(crate) fn scope(
     mode: filesystem.interpolation,
     fingerprint,
   })
+}
+
+/// Asks Core for what a filesystem mount delivers again, metadata
+/// only: the filesystem, and with `interpolated` its environments'
+/// fingerprint. The probe confirming a refusal (see
+/// [crate::mount::Revocation]): a pass also fails with a `404` for
+/// a file gone while it read the tree, which says nothing of the
+/// mount.
+pub(crate) fn probe(
+  options: &FilesystemMountOptions,
+) -> anyhow::Result<()> {
+  crate::api(options.transport)
+    .read(GetFilesystem {
+      id: options.filesystem.0.clone(),
+    })
+    .context("Failed to get filesystem")?;
+  if options.interpolated {
+    crate::secrets::fingerprint(
+      options.transport,
+      &options.environments,
+    )?;
+  }
+  Ok(())
 }
 
 /// A node's mode as the mount can hold it: Core takes any perm, but
@@ -319,6 +380,7 @@ pub(super) fn fetch(
   };
 
   let mut nodes = HashMap::new();
+  let mut reserved = HashSet::new();
   // With the depth of the folder's nodes below the mount.
   let mut stack = vec![(root_inode, PathBuf::new(), 1)];
 
@@ -348,6 +410,10 @@ pub(super) fn fetch(
         continue;
       }
       let rel = rel.join(&item.name);
+      // Before its contents are read, or its folder listed.
+      if cache.skips_reserved(options, &rel, &mut reserved) {
+        continue;
+      }
       let (node, unfetched) = match item.kind {
         NodeKind::Folder => {
           // No deeper than the local walks go (see MAX_DEPTH).
@@ -392,6 +458,7 @@ pub(super) fn fetch(
   }
 
   cache.retain(&seen);
+  cache.retain_reserved(&reserved);
   Ok(Some(Remote::Tree(RemoteTree { root_inode, nodes })))
 }
 
@@ -447,6 +514,7 @@ mod tests {
 
   fn item(id: &str, updated_at: &str) -> NodeListItem {
     NodeListItem {
+      checkpoint_retention: None,
       id: NodeId(id.into()),
       filesystem: FilesystemId("test".into()),
       inode: 2,
@@ -534,6 +602,52 @@ mod tests {
     let shown = format!("{served:?}");
     assert!(!shown.contains("hunter2"), "{shown}");
     assert!(shown.contains("19"), "{shown}");
+  }
+
+  /// An rw mount leaves out every path with a reserved name in it
+  /// (see [super::super::is_reserved]), an ro mount none; each is
+  /// warned about once while it stays in the tree.
+  #[test]
+  fn reserved_paths_are_left_out_of_rw_mounts_only() {
+    let rw = crate::tests::util::filesystem_options("/x".into());
+    let ro = FilesystemMountOptions {
+      rw: false,
+      ..rw.clone()
+    };
+    let mut cache = ContentCache::default();
+    let mut seen = HashSet::new();
+    for rel in [
+      "a~",
+      "d.swp/x",
+      ".#lock",
+      "x.swx",
+      ".cicada-move-1",
+      "dir/.cicada-base",
+      "f.cicada-sync",
+    ] {
+      assert!(
+        cache.skips_reserved(&rw, Path::new(rel), &mut seen),
+        "{rel}"
+      );
+      assert!(
+        !cache.skips_reserved(&ro, Path::new(rel), &mut seen),
+        "{rel}"
+      );
+    }
+    for rel in ["a", "d/x", "a~b", "swp", "x.swp.bak"] {
+      assert!(
+        !cache.skips_reserved(&rw, Path::new(rel), &mut seen),
+        "{rel}"
+      );
+    }
+    // Warned once each: a second fetch finds them known.
+    assert_eq!(cache.reserved.len(), 7);
+    assert!(!cache.reserved.insert(PathBuf::from("a~")));
+    // Gone from the tree, forgotten: back, warned again.
+    let mut next = HashSet::new();
+    cache.skips_reserved(&rw, Path::new("a~"), &mut next);
+    cache.retain_reserved(&next);
+    assert_eq!(cache.reserved, HashSet::from([PathBuf::from("a~")]));
   }
 
   /// A file Core refuses as too large (413) is warned about once

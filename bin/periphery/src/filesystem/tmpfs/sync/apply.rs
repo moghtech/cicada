@@ -309,22 +309,24 @@ fn prune_dir(
       (Some(NodeKind::File), Kind::File) => {
         changes.seen(&rel, stat.size)
       }
-      // Appeared after the push was planned (symlinks, special
-      // files and moves' temporary names aside — those are never in
-      // a scan, and never pushed).
+      // Appeared after the push was planned, or left out of its
+      // scan for a name Cicada cannot hold (plan::is_pushable_name,
+      // warned about by the sync) (symlinks, special files and
+      // moves' temporary names aside — those are never in a scan,
+      // and never pushed).
       _ if matches!(kind, Kind::Dir | Kind::File)
         && !is_move_tmp(&name)
         && scan
           .is_some_and(|scan| !scan.local.contains_key(&rel)) =>
       {
         debug!(
-          "Leaving {rel:?}, which appeared while syncing | it is pushed on the next sync"
+          "Leaving {rel:?}, which the push did not scan (it appeared while syncing, or its name cannot be pushed)"
         );
       }
-      // Left local by the push (warned about there), and still not
-      // in Cicada; or too large for any push, so never read (see
-      // Node::unread).
-      (None, Kind::File)
+      // Left local by the push (warned about there, a folder with
+      // everything below it), and still not in Cicada; or too large
+      // for any push, so never read (see Node::unread).
+      (None, Kind::File | Kind::Dir)
         if scan.is_some_and(|scan| {
           scan.left_local.contains(&rel)
             || scan
@@ -672,10 +674,10 @@ mod tests {
     // The local scan sees exactly the synced tree.
     let local = scan_local(&dir, LIMIT).unwrap();
     assert_eq!(local.len(), 4);
-    assert_eq!(
-      local[&PathBuf::from("stale.txt")],
-      file(0o600, "new")
-    );
+    // Hashed, not held (see plan::scan_local).
+    let stale = &local[&PathBuf::from("stale.txt")];
+    assert!(stale.same(&file(0o600, "new")), "{stale:?}");
+    assert!(stale.data.is_empty());
 
     std::fs::remove_dir_all(&root).unwrap();
   }
@@ -1438,7 +1440,8 @@ mod tests {
     let ops = plan_file(&v2, local.as_ref(), &v2);
     assert!(matches!(
       ops.as_slice(),
-      [Op::UpdateData { data, .. }] if data.as_slice() == b"a: 3"
+      [Op::UpdateData { digest, .. }]
+        if *digest == super::super::digest(b"a: 3")
     ));
 
     // Changed on both sides: Cicada wins, nothing pushed.

@@ -57,18 +57,30 @@ pub fn unmount(
   lazy: bool,
   suppress_output: bool,
 ) -> std::io::Result<std::process::ExitStatus> {
-  let mut child = std::process::Command::new("fusermount3");
-  if lazy {
-    child.arg("-uz").arg(mountpoint);
-  } else {
-    child.arg("-u").arg(mountpoint);
-  }
+  let mut child = fusermount_command(mountpoint, lazy);
   if suppress_output {
     child
       .stdout(std::process::Stdio::null())
       .stderr(std::process::Stdio::null());
   };
   wait_or_kill(child.spawn()?, Duration::from_secs(2))
+}
+
+/// The `fusermount3` call unmounting `mountpoint` (lazily: `-uz`).
+/// The mountpoint comes after `--`, as fuser passes its own: a
+/// default mountpoint is `<default_mount_root>/<filesystem name>`,
+/// the name chosen in Cicada, and must never be read as an option
+/// whatever it starts with.
+fn fusermount_command(
+  mountpoint: &Path,
+  lazy: bool,
+) -> std::process::Command {
+  let mut command = std::process::Command::new("fusermount3");
+  command
+    .arg(if lazy { "-uz" } else { "-u" })
+    .arg("--")
+    .arg(mountpoint);
+  command
 }
 
 /// Waits up to `timeout` for `child` to exit, then kills it and
@@ -101,6 +113,21 @@ fn wait_or_kill(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// The mountpoint follows `--` in both calls, so a path a
+  /// filesystem name could make start with `-` (`-z`, under an
+  /// empty or relative mount root) is never an option.
+  #[test]
+  fn the_mountpoint_follows_the_end_of_options() {
+    for (lazy, flag) in [(false, "-u"), (true, "-uz")] {
+      let command = fusermount_command(Path::new("-z"), lazy);
+      assert_eq!(command.get_program(), "fusermount3");
+      assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [flag, "--", "-z"],
+      );
+    }
+  }
 
   /// A timed out fusermount3 is killed, and reaped once gone: left
   /// unwaited, it stayed a zombie for the life of the process

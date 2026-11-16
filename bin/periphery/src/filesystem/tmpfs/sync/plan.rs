@@ -9,33 +9,50 @@ use std::{
 };
 
 use anyhow::Context as _;
-use cicada_client::entities::node::{NodeId, NodeKind};
+use cicada_client::entities::node::{NodeId, NodeKind, is_node_name};
 
 use super::{
-  Contents, Node, RemoteNode, RemoteTree, is_base_file, is_move_tmp,
-  is_scratch, same_opt,
+  Node, RemoteNode, RemoteTree, Unread, is_reserved,
+  is_reserved_path, same_opt,
 };
 use crate::filesystem::safe::{
-  Dir, FileRead, Kind, MAX_DEPTH, is_absent, read_file,
+  Dir, FileRead, Hashed, Kind, MAX_DEPTH, digest_file, is_absent,
 };
 
 /// The single file target `name` in `dir` (the directory the pass
 /// reached it through), if there is a regular file there (a
-/// symlink is never read through). Larger than `limit`, it is not
-/// read, see [Node::unread].
+/// symlink is never read through), hashed (see [scan_local]).
+/// Larger than `limit`, or with other names, it is not read, see
+/// [Node::unread].
 pub(super) fn scan_local_file(
   dir: &Dir,
   name: &OsStr,
   limit: u64,
 ) -> anyhow::Result<Option<Node>> {
-  Ok(read_file(dir, Path::new(name), limit)?.map(local_file))
+  Ok(digest_file(dir, Path::new(name), limit)?.map(local_file))
 }
 
-/// The node of a local file as [read_file] found it.
-fn local_file(read: FileRead) -> Node {
+/// The node of a local file as [digest_file] found it.
+fn local_file(read: FileRead<Hashed>) -> Node {
   match read {
-    FileRead::Read { perm, data } => Node::file(perm, data),
-    FileRead::TooLarge { perm, size } => Node::unread(perm, size),
+    FileRead::Read { perm, data } => Node::scanned(perm, data),
+    FileRead::TooLarge { perm, size } => {
+      Node::unread(perm, Unread::TooLarge(size))
+    }
+    FileRead::Linked { perm } => Node::unread(perm, Unread::Linked),
+  }
+}
+
+/// Why a local file left unread ([Node::unread]) is not pushed, for
+/// the warning naming it (`what`: the file, or its path).
+fn warn_unread(what: &str, unread: Unread) {
+  match unread {
+    Unread::TooLarge(size) => warn!(
+      "Not pushing {what} to Cicada: it is {size} bytes, more than a single Core request carries | it stays on this device only"
+    ),
+    Unread::Linked => warn!(
+      "Not pushing {what} to Cicada: it has other hard links, so it may be a file from outside the mount | it stays on this device only, until Cicada changes it (then replaced, the link dropped)"
+    ),
   }
 }
 
@@ -44,15 +61,48 @@ fn local_file(read: FileRead) -> Node {
 /// never followed — and so never pushed to Cicada as an "edit".
 /// Nothing below [MAX_DEPTH] levels is read, nor pushed.
 ///
+/// Each file is hashed, its contents never kept ([Node::scanned]):
+/// the mount user decides how much the tree holds (up to the
+/// tmpfs' size, half the RAM by default), and a scan holding it
+/// all, twice a pass with the end-of-pass rescan, could take the
+/// whole Periphery down, every other mount with it. Comparisons go
+/// by digest; the push reads again just the files it sends,
+/// checking they still hold what the scan hashed.
+///
 /// A file larger than `limit` (the most a Core request carries) is
 /// not read either: it could never be pushed, and the mount user
 /// decides how large their files are (a sparse 1 TiB file costs
 /// nothing to make). It is scanned as its size alone, see
 /// [Node::unread].
-#[instrument("TmpfsScanLocal", skip_all)]
 pub(super) fn scan_local(
   root: &Dir,
   limit: u64,
+) -> anyhow::Result<HashMap<PathBuf, Node>> {
+  scan_local_with(root, limit, &mut Vec::new())
+}
+
+/// Whether a local entry named `name` can become a node in Cicada
+/// under that very name: UTF-8 (Core names are text) and a node
+/// name as it is (cicada_client's [is_node_name], the rule Core
+/// stores names by: not `*`, no surrounding whitespace, ...).
+/// Pushed, any other would be refused (400), failing the pass
+/// before anything was pulled, on every pass; or be stored under
+/// another name (trimmed, or two non-UTF-8 names folded into one
+/// by the lossy conversion, 409 for the second), the next prune
+/// then deleting the local one.
+pub(super) fn is_pushable_name(name: &OsStr) -> bool {
+  name.to_str().is_some_and(is_node_name)
+}
+
+/// [scan_local], collecting into `unpushable` the paths left out
+/// for a name Cicada cannot hold ([is_pushable_name]), each with
+/// everything below it: they stay local, never planned, and prune
+/// leaves what a scan did not see.
+#[instrument("TmpfsScanLocal", skip_all)]
+pub(super) fn scan_local_with(
+  root: &Dir,
+  limit: u64,
+  unpushable: &mut Vec<PathBuf>,
 ) -> anyhow::Result<HashMap<PathBuf, Node>> {
   use std::os::unix::fs::MetadataExt as _;
   let mut local = HashMap::new();
@@ -99,32 +149,38 @@ pub(super) fn scan_local(
       format!("Failed to read directory {rel_dir:?}")
     })?;
     for name in entries {
-      if is_scratch(&name)
-        || is_move_tmp(&name)
-        || is_base_file(&name)
-      {
+      // Reserved for the rw sync, with everything below it: Cicada
+      // delivers no node so named into an rw mount either (see
+      // is_reserved).
+      if is_reserved(&name) {
         continue;
       }
       let rel = rel_dir.join(&name);
-      match dir.kind(&name) {
-        Ok(Kind::Dir) => pending.push((rel, depth + 1)),
-        Ok(Kind::File) => {
-          if let Some(read) =
-            read_file(&dir, Path::new(&name), limit)?
-          {
-            local.insert(rel, local_file(read));
-          }
-        }
+      let kind = match dir.kind(&name) {
         // Symlinks and special files cannot be represented
         // in Cicada. They are left to prune.
-        Ok(Kind::Other) => {}
+        Ok(Kind::Other) => continue,
+        Ok(kind) => kind,
         // Gone between listing and stat.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+          continue;
+        }
         Err(e) => {
           return Err(e).with_context(|| {
             format!("Failed to read metadata of {rel:?}")
           });
         }
+      };
+      if !is_pushable_name(&name) {
+        unpushable.push(rel);
+        continue;
+      }
+      if kind == Kind::Dir {
+        pending.push((rel, depth + 1));
+      } else if let Some(read) =
+        digest_file(&dir, Path::new(&name), limit)?
+      {
+        local.insert(rel, local_file(read));
       }
     }
   }
@@ -138,10 +194,13 @@ pub(super) enum Op {
     rel: PathBuf,
     node: Node,
   },
+  /// New contents for a file Cicada has: what the scan hashed
+  /// (`digest`, `size` bytes), read again by the push.
   UpdateData {
     rel: PathBuf,
     id: NodeId,
-    data: Contents,
+    digest: [u8; 32],
+    size: u64,
   },
   UpdatePerm {
     rel: PathBuf,
@@ -160,8 +219,8 @@ impl std::fmt::Debug for Op {
       Op::Create { rel, node } => {
         write!(f, "Create {rel:?} {node:?}")
       }
-      Op::UpdateData { rel, data, .. } => {
-        write!(f, "UpdateData {rel:?} ({} bytes)", data.len())
+      Op::UpdateData { rel, size, .. } => {
+        write!(f, "UpdateData {rel:?} ({size} bytes)")
       }
       Op::UpdatePerm { rel, perm, .. } => {
         write!(f, "UpdatePerm {rel:?} {perm:o}")
@@ -213,8 +272,27 @@ pub(super) fn plan(
   let mut new_folders = HashSet::<PathBuf>::new();
 
   for (_, rel) in paths {
-    let b = base.get(&rel).map(|b| &b.node);
+    // Reserved for the rw sync (see is_reserved): never scanned, so
+    // never pushed, and above all never taken for a local deletion.
+    // Neither the fetched tree nor a base it made holds such a
+    // path; a base file the mount user rewrote may.
+    if is_reserved_path(&rel) {
+      continue;
+    }
     let l = local.get(&rel);
+    // A name Cicada holds but no longer takes (a node named before
+    // a rule of Core's, eg. with a control character): the scan
+    // leaves it out with everything below it (is_pushable_name), so
+    // its absence here is no local deletion. Its changes in Cicada
+    // are still pulled; nothing of it is pushed.
+    if l.is_none()
+      && rel
+        .components()
+        .any(|component| !is_pushable_name(component.as_os_str()))
+    {
+      continue;
+    }
+    let b = base.get(&rel).map(|b| &b.node);
     let r = remote.nodes.get(&rel);
     if rel
       .ancestors()
@@ -235,13 +313,10 @@ pub(super) fn plan(
       // against the kept base, until they can be fetched.
       continue;
     }
-    if let Some(size) = l.and_then(|l| l.unread) {
-      // The local contents are unknown (see Node::unread), and no
-      // request could carry them: neither pushed, nor taken for a
-      // deletion.
-      warn!(
-        "Not pushing {rel:?} to Cicada: it is {size} bytes, more than a single Core request carries | the file stays on this device only"
-      );
+    if let Some(unread) = l.and_then(|l| l.unread) {
+      // The local contents are unknown (see Node::unread), and not
+      // to be pushed: neither pushed, nor taken for a deletion.
+      warn_unread(&format!("{rel:?}"), unread);
       continue;
     }
     let r_node = r.map(|r| &r.node);
@@ -298,7 +373,8 @@ pub(super) fn plan(
           ops.push(Op::UpdateData {
             rel: rel.clone(),
             id: r.id.clone(),
-            data: l.data.clone(),
+            digest: l.digest,
+            size: l.size,
           });
         }
         if l.perm != r.node.perm {
@@ -330,10 +406,8 @@ pub(super) fn plan_file(
   let Some(local) = local else {
     return Vec::new();
   };
-  if let Some(size) = local.unread {
-    warn!(
-      "Not pushing the file to Cicada: it is {size} bytes, more than a single Core request carries | it stays on this device only"
-    );
+  if let Some(unread) = local.unread {
+    warn_unread("the file", unread);
     return Vec::new();
   }
   if local.same(&base.node) {
@@ -352,7 +426,8 @@ pub(super) fn plan_file(
     ops.push(Op::UpdateData {
       rel: rel.clone(),
       id: remote.id.clone(),
-      data: local.data.clone(),
+      digest: local.digest,
+      size: local.size,
     });
   }
   if local.perm != remote.node.perm {
@@ -434,8 +509,8 @@ mod tests {
     // Each subdirectory, its inner one and the file in it.
     assert_eq!(local.len(), WIDTH * 3);
     assert_eq!(
-      local[Path::new("d123/inner/f.txt")].data.as_slice(),
-      b"123"
+      local[Path::new("d123/inner/f.txt")].digest,
+      super::super::digest(b"123")
     );
     std::fs::remove_dir_all(&root).unwrap();
   }
@@ -547,7 +622,8 @@ mod tests {
         Op::UpdateData {
           rel: PathBuf::from("b"),
           id: NodeId("id".into()),
-          data: local.data.clone(),
+          digest: local.digest,
+          size: local.size,
         },
       ]
     );

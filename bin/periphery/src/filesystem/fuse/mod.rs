@@ -135,12 +135,6 @@ struct OpenFile {
   /// last checkpoint it recorded: the contents are no longer just
   /// what `create` / `open(O_TRUNC)` left.
   written: bool,
-  /// The handle created the file (`create`): its checkpoint is
-  /// the "Create file" one [CreateNode] records for a file
-  /// created with its contents.
-  ///
-  /// [CreateNode]: cicada_client::api::write::CreateNode
-  created: bool,
 }
 
 /// The 1 to 3 bytes a write ended with that start a multi-byte
@@ -238,7 +232,6 @@ fn overlay_held(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingSave {
   ino: u64,
-  created: bool,
 }
 
 /// An open file's contents snapshot: the node's attributes and its
@@ -570,7 +563,6 @@ impl FuseFs {
     ino: u64,
     snapshot: Option<Arc<Snapshot>>,
     dirty: bool,
-    created: bool,
   ) -> fuser::FileHandle {
     let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);
     self.handles.lock().expect("handles lock poisoned").insert(
@@ -581,7 +573,6 @@ impl FuseFs {
         held: None,
         dirty,
         written: false,
-        created,
       },
     );
     fuser::FileHandle(fh)
@@ -636,15 +627,13 @@ impl FuseFs {
     }
     open.dirty = false;
     open.written = false;
-    Some(PendingSave {
-      ino: open.ino,
-      created: std::mem::take(&mut open.created),
-    })
+    Some(PendingSave { ino: open.ino })
   }
 
   /// Puts back a save [Self::take_save] took whose checkpoint
-  /// failed, so the handle's release tries again.
-  fn restore_save(&self, fh: fuser::FileHandle, save: PendingSave) {
+  /// failed, so the handle's release tries again (the handle holds
+  /// all it needs: `save` only says which one was taken).
+  fn restore_save(&self, fh: fuser::FileHandle, _save: PendingSave) {
     if let Some(open) = self
       .handles
       .lock()
@@ -652,7 +641,6 @@ impl FuseFs {
       .get_mut(&fh.0)
     {
       open.dirty = true;
-      open.created |= save.created;
     }
   }
 
@@ -1009,11 +997,11 @@ mod tests {
       Ok::<_, ()>(test_snapshot(5, "v1"))
     };
     let first = fs.shared_snapshot(5, fetch).unwrap();
-    let a = fs.open_handle(5, Some(first.clone()), false, false);
+    let a = fs.open_handle(5, Some(first.clone()), false);
     let second = fs.shared_snapshot(5, fetch).unwrap();
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(fetches.get(), 1);
-    let b = fs.open_handle(5, Some(second), false, false);
+    let b = fs.open_handle(5, Some(second), false);
     // Another file has its own.
     let other = fs
       .shared_snapshot(6, || Ok::<_, ()>(test_snapshot(6, "x")))
@@ -1049,7 +1037,7 @@ mod tests {
     let shared = fs
       .shared_snapshot(5, || Ok::<_, ()>(test_snapshot(5, "v1")))
       .unwrap();
-    let fh = fs.open_handle(5, Some(shared), false, false);
+    let fh = fs.open_handle(5, Some(shared), false);
     fs.invalidate(5);
     assert!(fs.handle_snapshot(fh).is_none());
     let fetched = std::cell::Cell::new(0);
@@ -1070,7 +1058,7 @@ mod tests {
         Ok::<_, ()>(test_snapshot(7, "maybe stale"))
       })
       .unwrap();
-    let held = fs.open_handle(7, Some(straddling), false, false);
+    let held = fs.open_handle(7, Some(straddling), false);
     assert!(fs.shared_snapshot(7, || Err(())).is_err());
     fs.close_handle(held);
     fs.close_handle(fh);
@@ -1087,7 +1075,7 @@ mod tests {
     let old = fs
       .shared_snapshot(5, || Ok::<_, ()>(test_snapshot(5, "v1")))
       .unwrap();
-    let fh = fs.open_handle(5, Some(old.clone()), false, false);
+    let fh = fs.open_handle(5, Some(old.clone()), false);
     fs.snapshots.changes.wake();
     let fetched = std::cell::Cell::new(0);
     let new = fs
@@ -1101,7 +1089,7 @@ mod tests {
     // The open handle reads on what it opened with.
     assert!(Arc::ptr_eq(&fs.handle_snapshot(fh).unwrap(), &old));
     // The fresh snapshot is the one shared now.
-    let reopened = fs.open_handle(5, Some(new.clone()), false, false);
+    let reopened = fs.open_handle(5, Some(new.clone()), false);
     assert!(Arc::ptr_eq(
       &fs.shared_snapshot(5, || Err(())).unwrap(),
       &new
@@ -1113,7 +1101,7 @@ mod tests {
         Ok::<_, ()>(test_snapshot(6, "maybe stale"))
       })
       .unwrap();
-    let held = fs.open_handle(6, Some(straddling), false, false);
+    let held = fs.open_handle(6, Some(straddling), false);
     assert!(fs.shared_snapshot(6, || Err(())).is_err());
     for handle in [fh, reopened, held] {
       fs.close_handle(handle);
@@ -1132,7 +1120,7 @@ mod tests {
     let first = fs
       .shared_snapshot(5, || Ok::<_, ()>(test_snapshot(5, "v1")))
       .unwrap();
-    let fh = fs.open_handle(5, Some(first.clone()), false, false);
+    let fh = fs.open_handle(5, Some(first.clone()), false);
     let fetched = std::cell::Cell::new(false);
     let second = fs
       .shared_snapshot(5, || {
@@ -1162,7 +1150,7 @@ mod tests {
       }
     };
     let young = fs.shared_snapshot(5, fetch(Duration::ZERO)).unwrap();
-    let fh = fs.open_handle(5, Some(young.clone()), false, false);
+    let fh = fs.open_handle(5, Some(young.clone()), false);
     assert!(Arc::ptr_eq(
       &fs.shared_snapshot(5, || Err(())).unwrap(),
       &young
@@ -1176,7 +1164,7 @@ mod tests {
         fetch(SharedSnapshots::MAX_AGE + Duration::from_secs(1)),
       )
       .unwrap();
-    let fh = fs.open_handle(5, Some(old.clone()), false, false);
+    let fh = fs.open_handle(5, Some(old.clone()), false);
     let fetched = std::cell::Cell::new(false);
     let fresh = fs
       .shared_snapshot(5, || {
@@ -1250,7 +1238,7 @@ mod tests {
     let release = false;
 
     // Opened for reading, or for writing without writing: no save.
-    let fh = fs.open_handle(5, None, false, false);
+    let fh = fs.open_handle(5, None, false);
     assert!(fs.is_open(fh));
     assert_eq!(fs.take_save(fh, flush), None);
     assert_eq!(fs.take_save(fh, release), None);
@@ -1258,10 +1246,7 @@ mod tests {
     // Any number of writes: one save, taken once.
     fs.mark_written(fh);
     fs.mark_written(fh);
-    let save = PendingSave {
-      ino: 5,
-      created: false,
-    };
+    let save = PendingSave { ino: 5 };
     assert_eq!(fs.take_save(fh, flush), Some(save));
     assert_eq!(fs.take_save(fh, flush), None);
     assert_eq!(fs.take_save(fh, release), None);
@@ -1285,16 +1270,13 @@ mod tests {
     let fs = fuse_fs(1);
     let flush = true;
     let release = false;
-    let save = PendingSave {
-      ino: 5,
-      created: false,
-    };
+    let save = PendingSave { ino: 5 };
 
     // `printf x > file`: the shell opens with O_TRUNC (the open
     // truncates), closes its duplicate of the descriptor, then the
     // command writes and exits. Only the last close checkpoints,
     // the written contents.
-    let fh = fs.open_handle(5, None, true, false);
+    let fh = fs.open_handle(5, None, true);
     assert_eq!(fs.take_save(fh, flush), None);
     fs.mark_written(fh);
     assert_eq!(fs.take_save(fh, flush), Some(save));
@@ -1302,7 +1284,7 @@ mod tests {
 
     // `: > file`: truncated, never written, the release records
     // the emptied file.
-    let fh = fs.open_handle(5, None, true, false);
+    let fh = fs.open_handle(5, None, true);
     assert_eq!(fs.take_save(fh, flush), None);
     assert_eq!(fs.take_save(fh, flush), None);
     assert_eq!(fs.take_save(fh, release), Some(save));
@@ -1314,38 +1296,23 @@ mod tests {
     let flush = true;
     let release = false;
     // `create` changed the contents already: closed without a
-    // write, the release still checkpoints it, as "Create file".
-    let fh = fs.open_handle(9, None, true, true);
-    let created = PendingSave {
-      ino: 9,
-      created: true,
-    };
+    // write, the release still checkpoints it, as a create would.
+    let fh = fs.open_handle(9, None, true);
+    let created = PendingSave { ino: 9 };
     assert_eq!(fs.take_save(fh, flush), None);
     assert_eq!(fs.take_save(fh, release), Some(created));
     fs.restore_save(fh, created);
     assert_eq!(fs.take_save(fh, release), Some(created));
-    // Only its first checkpoint is the creation.
-    fs.mark_written(fh);
-    assert_eq!(
-      fs.take_save(fh, flush),
-      Some(PendingSave {
-        ino: 9,
-        created: false,
-      })
-    );
 
-    // Created and written: the flush records the creation.
-    let fh = fs.open_handle(10, None, true, true);
+    // Created and written: the flush records it.
+    let fh = fs.open_handle(10, None, true);
     fs.mark_written(fh);
     assert_eq!(
       fs.take_save(fh, flush),
-      Some(PendingSave {
-        ino: 10,
-        created: true,
-      })
+      Some(PendingSave { ino: 10 })
     );
     // Other handles are untouched.
-    let other = fs.open_handle(9, None, false, false);
+    let other = fs.open_handle(9, None, false);
     assert_eq!(fs.take_save(other, release), None);
   }
 
@@ -1414,9 +1381,9 @@ mod tests {
       offset: 10,
       bytes: vec![0xC3],
     };
-    let fh = fs.open_handle(5, None, false, false);
-    let other = fs.open_handle(5, None, false, false);
-    let elsewhere = fs.open_handle(6, None, false, false);
+    let fh = fs.open_handle(5, None, false);
+    let other = fs.open_handle(5, None, false);
+    let elsewhere = fs.open_handle(6, None, false);
     assert_eq!(fs.take_held(fh), None);
 
     fs.hold(fh, tail.clone());
@@ -1477,7 +1444,7 @@ mod tests {
       offset: 3,
       bytes: vec![0xC3],
     };
-    let fh = fs.open_handle(5, None, false, false);
+    let fh = fs.open_handle(5, None, false);
     // Nothing held: nothing sent.
     assert_eq!(
       fs.flush_held(fh, |_, _| panic!("nothing to send")),

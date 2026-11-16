@@ -703,7 +703,9 @@ impl WriteOutcome {
 /// Never follows symlinks: a symlink at `name` is an error (the
 /// caller's prune removes it; a race after that loses), and the
 /// descriptor opened is the one that gets read, written, chowned
-/// and chmodded.
+/// and chmodded. Nor hard links: a regular file with other names
+/// is not the mount's own (see [is_linked]), and is replaced by
+/// rename, leaving the other names' inode as it was.
 pub(crate) fn write_preserving_inode(
   dir: &Dir,
   name: &OsStr,
@@ -714,7 +716,11 @@ pub(crate) fn write_preserving_inode(
 ) -> anyhow::Result<WriteOutcome> {
   match dir.open_file(Path::new(name), libc::O_RDWR, 0) {
     Ok(mut file) => {
-      let outcome = rewrite(&mut file, name, data)?;
+      let Some(current) = current(&mut file, name, data)? else {
+        drop(file);
+        return replace_linked(dir, name, data, uid, gid, perm);
+      };
+      let outcome = rewrite(&mut file, name, data, current)?;
       set_owner_perm(&file, uid, gid, perm).with_context(|| {
         format!("Failed to set owner / mode of {name:?}")
       })?;
@@ -758,20 +764,38 @@ struct Current {
   same: bool,
 }
 
-/// How much of a file [same_bytes] reads at a time.
+/// How much of a file [same_bytes] (and [digest_file]) reads at a
+/// time.
 const COMPARE_CHUNK: usize = 64 * 1024;
 
+/// Whether the regular file behind `metadata` has other names than
+/// the one it was opened by: a hard link. Periphery only ever
+/// creates a file by rename of a fresh one, so the mount's own
+/// files have one name; a mount user owning the directory can put
+/// a hard link to any file of the same filesystem under a wanted
+/// name (any at all with `fs.protected_hardlinks=0`), and root
+/// rewriting, chowning, truncating or pushing that inode would act
+/// on the file outside the mount. Such a file is never read,
+/// written, chowned or truncated: a write replaces the name, a
+/// clear unlinks it, a read for the rw push leaves it unread. A
+/// single file bind mounted onto a mountpoint has one name, and
+/// keeps its inode.
+fn is_linked(metadata: &std::fs::Metadata) -> bool {
+  metadata.is_file() && metadata.nlink() > 1
+}
+
 /// What the open regular file `name` holds, compared to `data`
-/// (see [Current]). The file is the mount user's, so its size is
-/// theirs to choose (a sparse 1 TiB file costs nothing to make):
-/// it is compared first, and only a file of `data`'s length is
-/// read, a chunk at a time against `data`. Nothing is ever sized
-/// by the file.
+/// (see [Current]), or None when it has other names ([is_linked]),
+/// before anything is read. The file is the mount user's, so its
+/// size is theirs to choose (a sparse 1 TiB file costs nothing to
+/// make): it is compared first, and only a file of `data`'s length
+/// is read, a chunk at a time against `data`. Nothing is ever
+/// sized by the file.
 fn current(
   file: &mut File,
   name: &OsStr,
   data: &[u8],
-) -> anyhow::Result<Current> {
+) -> anyhow::Result<Option<Current>> {
   let metadata = file
     .metadata()
     .with_context(|| format!("Failed to stat {name:?}"))?;
@@ -780,11 +804,14 @@ fn current(
       "{name:?} is not a regular file, refusing to write it"
     ));
   }
+  if is_linked(&metadata) {
+    return Ok(None);
+  }
   let size = metadata.len();
   let same = size == data.len() as u64
     && same_bytes(file, data)
       .with_context(|| format!("Failed to read {name:?}"))?;
-  Ok(Current { size, same })
+  Ok(Some(Current { size, same }))
 }
 
 /// Whether reading `file` on from its position yields exactly
@@ -817,14 +844,15 @@ fn same_bytes(file: &mut File, data: &[u8]) -> io::Result<bool> {
   }
 }
 
-/// Rewrites the open file `name` in place when its contents differ
-/// from `data`, and returns what it did.
+/// Rewrites the open file `name` in place when its contents
+/// (`current`, see [current]) differ from `data`, and returns what
+/// it did.
 fn rewrite(
   file: &mut File,
   name: &OsStr,
   data: &[u8],
+  current: Current,
 ) -> anyhow::Result<WriteOutcome> {
-  let current = current(file, name, data)?;
   if current.same {
     return Ok(WriteOutcome::Unchanged);
   }
@@ -846,7 +874,8 @@ fn rewrite(
 /// touched at all (see [set_owner_perm] on why that matters); the
 /// owner write bit is lifted only to rewrite one that differs, and
 /// the exact mode asserted right after. `None` when the file is not
-/// periphery's to chmod, or cannot even be read.
+/// periphery's to chmod, or cannot even be read. One with other
+/// names ([is_linked]) is replaced, never chmodded.
 fn rewrite_read_only(
   dir: &Dir,
   name: &OsStr,
@@ -859,7 +888,10 @@ fn rewrite_read_only(
   let Ok(mut file) = dir.open_file(rel, libc::O_RDONLY, 0) else {
     return Ok(None);
   };
-  let current = current(&mut file, name, data)?;
+  let Some(current) = current(&mut file, name, data)? else {
+    drop(file);
+    return replace_linked(dir, name, data, uid, gid, perm).map(Some);
+  };
   if current.same {
     set_owner_perm(&file, uid, gid, perm).with_context(|| {
       format!("Failed to set owner / mode of {name:?}")
@@ -882,6 +914,46 @@ fn rewrite_read_only(
   Ok(Some(WriteOutcome::Replaced {
     previous_empty: current.size == 0,
   }))
+}
+
+/// Says that `name` has other names ([is_linked]) and is `done`
+/// (replaced, unlinked) rather than written into or truncated.
+fn warn_linked(name: &OsStr, done: &str) {
+  warn!(
+    "{name:?} has other hard links, so it is not this mount's own file | it is {done}, and the file it links to left as it is"
+  );
+}
+
+/// [replace_existing] of a file with other names ([is_linked]):
+/// the rename drops this name's link, the inode keeps its contents,
+/// owner and mode under its other names. Unprivileged, with the
+/// directory's write bit held for the rename (a rewrite in place
+/// needs none, so the callers may not have lifted it).
+fn replace_linked(
+  dir: &Dir,
+  name: &OsStr,
+  data: &[u8],
+  uid: u32,
+  gid: u32,
+  perm: u32,
+) -> anyhow::Result<WriteOutcome> {
+  warn_linked(name, "replaced");
+  let hold = if is_root() {
+    None
+  } else {
+    Some(dir.hold_writable().with_context(|| {
+      format!("Failed to make the directory of {name:?} writable")
+    })?)
+  };
+  let outcome = replace_existing(dir, name, data, uid, gid, perm)?;
+  if let Some(hold) = hold {
+    hold.release().with_context(|| {
+      format!(
+        "Failed to put back the mode of the directory of {name:?}"
+      )
+    })?;
+  }
+  Ok(outcome)
 }
 
 /// [replace], reporting what it replaced: a regular file that was
@@ -952,28 +1024,107 @@ fn replace(
   Ok(WriteOutcome::Created)
 }
 
-/// What [read_file] found: a regular file, read or not.
+/// What [read_file] (or [digest_file]) found: a regular file, read
+/// (or hashed) or not.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FileRead {
+pub(crate) enum FileRead<T = Vec<u8>> {
   /// Its mode, with every permission bit (setuid, setgid and sticky
-  /// included, as [set_owner_perm] applies them), and its contents.
-  Read { perm: u32, data: Vec<u8> },
+  /// included, as [set_owner_perm] applies them), and its contents
+  /// (what [digest_file] keeps of them: [Hashed]).
+  Read { perm: u32, data: T },
   /// Larger than the limit asked for: its mode and size, its
   /// contents left unread.
   TooLarge { perm: u32, size: u64 },
+  /// With other names ([is_linked]): maybe a file outside the
+  /// mount, never read as the mount's own. Its mode only.
+  Linked { perm: u32 },
+}
+
+/// What [digest_file] keeps of a file's contents: their length and
+/// SHA-256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Hashed {
+  pub(crate) size: u64,
+  pub(crate) digest: [u8; 32],
 }
 
 /// Reads the regular file `name` in `dir` without following a
 /// symlink at any component, unless it is larger than `limit`
-/// bytes (see [FileRead]). The file is the mount user's, so its
-/// size is theirs to choose: nothing is sized by it beyond the
-/// limit, and at most `limit + 1` bytes are read, should it grow
-/// meanwhile. `Ok(None)` when there is no regular file there.
+/// bytes or has other names (see [FileRead]). The file is the
+/// mount user's, so its size is theirs to choose: nothing is sized
+/// by it beyond the limit, and at most `limit + 1` bytes are read,
+/// should it grow meanwhile. `Ok(None)` when there is no regular
+/// file there.
 pub(crate) fn read_file(
   dir: &Dir,
   name: &Path,
   limit: u64,
 ) -> anyhow::Result<Option<FileRead>> {
+  read_regular(dir, name, limit, |reader, size| {
+    let mut data = Vec::with_capacity(size.min(limit) as usize);
+    reader.read_to_end(&mut data)?;
+    let read = data.len() as u64;
+    Ok((data, read))
+  })
+}
+
+/// [read_file], keeping only the length and SHA-256 of the
+/// contents ([Hashed]): read a chunk at a time into a buffer wiped
+/// afterwards (the file may hold a secret), never held whole. What
+/// an rw sync's scans compare by, so a pass holds no local file's
+/// contents but those it pushes (read again then, see
+/// [crate::filesystem::tmpfs]'s push).
+pub(crate) fn digest_file(
+  dir: &Dir,
+  name: &Path,
+  limit: u64,
+) -> anyhow::Result<Option<FileRead<Hashed>>> {
+  use sha2::Digest as _;
+  read_regular(dir, name, limit, |reader, size| {
+    let mut hasher = sha2::Sha256::new();
+    // Sized by the file as stated, within bounds: a small file
+    // takes a small buffer, one that grows meanwhile is still read
+    // in sizable chunks.
+    let mut chunk = zeroize::Zeroizing::new(vec![
+      0u8;
+      size.saturating_add(1).clamp(4096, COMPARE_CHUNK as u64)
+        as usize
+    ]);
+    let mut read = 0u64;
+    loop {
+      let n = match reader.read(&mut chunk) {
+        Ok(n) => n,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+        Err(e) => return Err(e),
+      };
+      if n == 0 {
+        break;
+      }
+      hasher.update(&chunk[..n]);
+      read += n as u64;
+    }
+    Ok((
+      Hashed {
+        size: read,
+        digest: hasher.finalize().into(),
+      },
+      read,
+    ))
+  })
+}
+
+/// The body of [read_file] and [digest_file]: opens `name`, refuses
+/// what is no regular file, has other names or is over `limit`,
+/// then hands `consume` a reader of at most `limit + 1` bytes and
+/// the file's size as stated. `consume` returns what it keeps and
+/// how many bytes it read: over the limit (grown since the stat),
+/// the file is [FileRead::TooLarge] after all.
+fn read_regular<T>(
+  dir: &Dir,
+  name: &Path,
+  limit: u64,
+  consume: impl FnOnce(&mut dyn io::Read, u64) -> io::Result<(T, u64)>,
+) -> anyhow::Result<Option<FileRead<T>>> {
   let mut file = match dir.open_file(name, libc::O_RDONLY, 0) {
     Ok(file) => file,
     Err(e) if is_absent(&e) => return Ok(None),
@@ -989,59 +1140,89 @@ pub(crate) fn read_file(
     return Ok(None);
   }
   let perm = metadata.mode() & 0o7777;
+  if is_linked(&metadata) {
+    return Ok(Some(FileRead::Linked { perm }));
+  }
   if metadata.len() > limit {
     return Ok(Some(FileRead::TooLarge {
       perm,
       size: metadata.len(),
     }));
   }
-  let mut data = Vec::with_capacity(metadata.len() as usize);
-  (&mut file)
-    .take(limit.saturating_add(1))
-    .read_to_end(&mut data)
-    .with_context(|| format!("Failed to read {name:?}"))?;
-  if data.len() as u64 > limit {
+  let (data, read) = consume(
+    &mut (&mut file).take(limit.saturating_add(1)),
+    metadata.len(),
+  )
+  .with_context(|| format!("Failed to read {name:?}"))?;
+  if read > limit {
     // Grown past the limit since the stat.
-    return Ok(Some(FileRead::TooLarge {
-      perm,
-      size: data.len() as u64,
-    }));
+    return Ok(Some(FileRead::TooLarge { perm, size: read }));
   }
   Ok(Some(FileRead::Read { perm, data }))
 }
 
 /// Truncates the regular file `name` in `dir` to zero length,
 /// keeping its inode. A symlink, or anything else that is not a
-/// regular file, is left alone (and reported).
+/// regular file, is left alone (and reported). One with other
+/// names ([is_linked]) is unlinked instead: its other names keep
+/// the inode as it was. The checks look at the descriptor opened,
+/// before anything is truncated through it (never `O_TRUNC`, which
+/// would truncate at the open).
 pub(crate) fn truncate_file(
   dir: &Dir,
   name: &OsStr,
 ) -> anyhow::Result<()> {
   let rel = Path::new(name);
-  let flags = libc::O_WRONLY | libc::O_TRUNC;
-  match dir.open_file(rel, flags, 0) {
-    Ok(file) => match file.metadata() {
-      Ok(metadata) if !metadata.is_file() => Err(io::Error::other(
+  // The descriptor's inode, truncated when it is the mount's own.
+  let truncate = |file: &File| -> io::Result<bool> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+      return Err(io::Error::other(
         "not a regular file, refusing to truncate it",
-      )),
-      result => result.map(drop),
-    },
+      ));
+    }
+    if is_linked(&metadata) {
+      return Ok(false);
+    }
+    file.set_len(0)?;
+    Ok(true)
+  };
+  match dir.open_file(rel, libc::O_WRONLY, 0) {
+    Ok(file) => truncate(&file),
     // Unprivileged, a read-only file (an ro mount) is truncated
-    // with its owner write bit lifted, and put back after.
+    // with its owner write bit lifted, and put back after. One
+    // with other names is never chmodded.
     Err(e)
       if e.kind() == io::ErrorKind::PermissionDenied
         && !is_root() =>
     {
-      dir
-        .open_file(rel, libc::O_RDONLY, 0)
-        .and_then(|file| WriteHold::hold(&file))
-        .and_then(|hold| {
-          dir.open_file(rel, flags, 0)?;
-          hold.release()
-        })
+      dir.open_file(rel, libc::O_RDONLY, 0).and_then(|file| {
+        let metadata = file.metadata()?;
+        if is_linked(&metadata) {
+          return Ok(false);
+        }
+        let hold = WriteHold::hold(&file)?;
+        let truncated =
+          truncate(&dir.open_file(rel, libc::O_WRONLY, 0)?)?;
+        hold.release()?;
+        Ok(truncated)
+      })
     }
     Err(e) => Err(e),
   }
+  .and_then(|truncated| {
+    if truncated {
+      return Ok(());
+    }
+    warn_linked(name, "unlinked");
+    let hold = if is_root() {
+      None
+    } else {
+      Some(dir.hold_writable()?)
+    };
+    dir.unlink(name)?;
+    hold.map_or(Ok(()), WriteHold::release)
+  })
   .with_context(|| format!("Failed to truncate {name:?}"))
 }
 
@@ -1120,6 +1301,114 @@ mod tests {
     // Paths cannot step out of the anchor.
     assert!(dir.open_dir(Path::new("../outside")).is_err());
     assert!(dir.open_file(Path::new("/etc/hostname"), 0, 0).is_err());
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A hard link is a regular file, so `O_NOFOLLOW` does not tell
+  /// it from the mount's own: a mount user owning the directory
+  /// links a file from outside it (`/etc/shadow`, with
+  /// `fs.protected_hardlinks=0`) under a wanted name, and root
+  /// used to rewrite, chown and chmod that inode, push it (an rw
+  /// mount), or truncate it (the shutdown clear). A file with
+  /// other names is never the mount's own: a write replaces the
+  /// name, a read for the push leaves it unread, a truncate unlinks
+  /// the name. The outside file keeps its bytes, owner and mode.
+  #[test]
+  fn never_follows_hard_links() {
+    let root = temp_root("hard-links");
+    let outside = root.join("outside");
+    std::fs::write(&outside, "outside").unwrap();
+    std::fs::set_permissions(&outside, Permissions::from_mode(0o644))
+      .unwrap();
+    let before = outside.metadata().unwrap();
+    let mount = root.join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    let dir = Dir::open(&mount).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let link = |name: &str| {
+      std::fs::hard_link(&outside, mount.join(name)).unwrap()
+    };
+    let untouched = || {
+      let after = outside.metadata().unwrap();
+      assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+      assert_eq!(after.ino(), before.ino());
+      assert_eq!(after.mode(), before.mode());
+      assert_eq!(
+        (after.uid(), after.gid()),
+        (before.uid(), before.gid())
+      );
+    };
+
+    // A write replaces the name: the mount's file is a new inode.
+    link("secret");
+    assert_eq!(
+      write_preserving_inode(
+        &dir,
+        OsStr::new("secret"),
+        b"pw",
+        uid,
+        gid,
+        0o600
+      )
+      .unwrap(),
+      WriteOutcome::Replaced {
+        previous_empty: false
+      }
+    );
+    untouched();
+    assert_eq!(outside.metadata().unwrap().nlink(), 1);
+    let secret = mount.join("secret").metadata().unwrap();
+    assert_ne!(secret.ino(), before.ino());
+    assert_eq!(secret.mode() & 0o7777, 0o600);
+    assert_eq!(std::fs::read(mount.join("secret")).unwrap(), b"pw");
+    // Even with the same bytes: a linked file is never compared.
+    std::fs::remove_file(mount.join("secret")).unwrap();
+    link("secret");
+    assert!(matches!(
+      write_preserving_inode(
+        &dir,
+        OsStr::new("secret"),
+        b"outside",
+        uid,
+        gid,
+        0o600
+      )
+      .unwrap(),
+      WriteOutcome::Replaced { .. }
+    ));
+    untouched();
+
+    // A read leaves it unread, with its mode only.
+    link("pushed");
+    assert_eq!(
+      read_file(&dir, Path::new("pushed"), u64::MAX).unwrap(),
+      Some(FileRead::Linked { perm: 0o644 })
+    );
+
+    // A truncate unlinks the name.
+    truncate_file(&dir, OsStr::new("pushed")).unwrap();
+    assert!(!mount.join("pushed").exists());
+    untouched();
+
+    // A single name keeps the inode, as always.
+    let single = mount.join("secret").metadata().unwrap().ino();
+    write_preserving_inode(
+      &dir,
+      OsStr::new("secret"),
+      b"pw2",
+      uid,
+      gid,
+      0o600,
+    )
+    .unwrap();
+    assert_eq!(
+      mount.join("secret").metadata().unwrap().ino(),
+      single
+    );
+    truncate_file(&dir, OsStr::new("secret")).unwrap();
+    assert_eq!(mount.join("secret").metadata().unwrap().len(), 0);
 
     std::fs::remove_dir_all(&root).unwrap();
   }
@@ -1455,6 +1744,31 @@ mod tests {
       read_file(&dir, Path::new(name), 4).unwrap(),
       Some(FileRead::TooLarge { size: 5, .. })
     ));
+
+    // A digest scan reads the same way, a chunk at a time, and
+    // keeps the SHA-256 and length only.
+    use sha2::Digest as _;
+    for data in [&long[..], b"small", b""] {
+      std::fs::write(&path, data).unwrap();
+      assert_eq!(
+        digest_file(&dir, Path::new(name), 1 << 20).unwrap(),
+        Some(FileRead::Read {
+          perm: 0o600,
+          data: Hashed {
+            size: data.len() as u64,
+            digest: sha2::Sha256::digest(data).into(),
+          }
+        })
+      );
+    }
+    sparse(tib);
+    assert_eq!(
+      digest_file(&dir, Path::new(name), 1 << 20).unwrap(),
+      Some(FileRead::TooLarge {
+        perm: 0o600,
+        size: tib
+      })
+    );
 
     std::fs::remove_dir_all(&root).unwrap();
   }

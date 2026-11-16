@@ -289,6 +289,7 @@ fn from_persisted(
         perm: p.perm,
         data: Default::default(),
         digest,
+        size: 0,
         unread: None,
       },
       unfetched: false,
@@ -385,9 +386,9 @@ mod tests {
     let ops = plan(&base.nodes, &local, &remote_now);
     assert!(matches!(
       ops.as_slice(),
-      [Op::UpdateData { rel, data, .. }]
+      [Op::UpdateData { rel, digest, .. }]
         if rel == Path::new("a.txt")
-          && data.as_slice() == b"edited offline"
+          && *digest == super::super::digest(b"edited offline")
     ));
 
     // The base file survives an rw prune (only rw mounts keep

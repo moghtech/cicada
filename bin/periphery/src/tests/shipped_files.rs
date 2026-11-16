@@ -85,20 +85,32 @@ fn images_read_the_mounted_root_cas() {
         "{file} must set {env}"
       );
     }
-    // The bundle and the directory come with the package.
+    // The bundle and the directory come with the package. The
+    // script runs with bash, under `set -euo pipefail`: a failed
+    // install fails the build, never ships an image without the
+    // bundle `SSL_CERT_FILE` names.
     assert!(
-      runtime.contains("RUN sh ./debian-deps.sh"),
-      "{file} must install the dependencies"
+      runtime.contains("RUN bash ./debian-deps.sh"),
+      "{file} must install the dependencies with bash"
     );
     assert!(
       runtime.contains(r#"ENTRYPOINT [ "entrypoint.sh" ]"#),
       "{file} lost its entrypoint"
     );
   }
+  let deps = read("bin/periphery/debian-deps.sh");
   assert!(
-    read("bin/periphery/debian-deps.sh")
-      .contains("apt-get install -y ca-certificates"),
+    deps.contains("apt-get install -y ca-certificates"),
     "debian-deps.sh must install ca-certificates"
+  );
+  assert!(
+    deps.starts_with("#!/bin/bash\n")
+      && deps.lines().any(|line| line == "set -euo pipefail"),
+    "debian-deps.sh must stop at the first failing step"
+  );
+  assert!(
+    deps.contains(&format!("test -s {SYSTEM_BUNDLE}")),
+    "debian-deps.sh must fail without the bundle"
   );
   assert!(
     read("bin/entrypoint.sh").contains(

@@ -502,11 +502,7 @@ fn relevant(path: &Path, file: Option<&OsStr>) -> bool {
 /// never syncs, so waking on it is at best useless and — for the
 /// base snapshot rewritten after every sync — a feedback loop.
 fn ignored(path: &Path) -> bool {
-  path.file_name().is_some_and(|name| {
-    sync::is_scratch(name)
-      || sync::is_move_tmp(name)
-      || sync::is_base_file(name)
-  })
+  path.file_name().is_some_and(sync::is_reserved)
 }
 
 #[cfg(test)]

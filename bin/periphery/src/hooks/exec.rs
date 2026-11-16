@@ -229,15 +229,9 @@ pub(super) fn command_env(
 
 fn trimmed(bytes: &[u8]) -> String {
   let text = String::from_utf8_lossy(bytes);
-  let text = text.trim();
-  let mut end = text.len().min(OUTPUT_LIMIT);
-  while !text.is_char_boundary(end) {
-    end -= 1;
-  }
-  if end < text.len() {
-    format!("{}…", &text[..end])
-  } else {
-    text.to_string()
+  match crate::bounded::prefix(&text, OUTPUT_LIMIT) {
+    (start, true) => format!("{start}…"),
+    (start, false) => start.to_string(),
   }
 }
 
