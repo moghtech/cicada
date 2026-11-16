@@ -21,6 +21,7 @@ use sqlx::Row as _;
 use uuid::Uuid;
 
 use super::*;
+use crate::db::payload::{payload_bytes, payload_text};
 use crate::db::query::provider as sp;
 
 /// A Memory key using `cipher`, seeded into the process key map
@@ -57,11 +58,13 @@ async fn seeded_key_with_cipher(
   )
   .await
   .unwrap();
-  crate::encryption::encryption_keys().insert(
-    key.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [byte; 32]),
-    cipher,
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &key.id.0,
+      mogh_encryption::Key::from_bytes(&mut [byte; 32]),
+      cipher,
+    )
+    .unwrap();
   key
 }
 
@@ -101,12 +104,20 @@ impl Held {
       query = query.bind(id);
     }
     let row = query.fetch_one(crate::db::pool()).await.unwrap();
+    let data_nonce: String = row.get("data_nonce");
+    // The content tables keep the ciphertext as bytes.
+    let data = if matches!(table, "nodes" | "secrets" | "checkpoints")
+    {
+      payload_text(row.get::<&[u8], _>("data"), &data_nonce).unwrap()
+    } else {
+      row.get("data")
+    };
     (
       EncryptedData {
         key: row.get("key"),
         key_nonce: row.get("key_nonce"),
-        data: row.get("data"),
-        data_nonce: row.get("data_nonce"),
+        data,
+        data_nonce,
       },
       row.get("updated_at"),
     )
@@ -234,6 +245,7 @@ pub(super) async fn cipher_conversion_suite() {
   // ==== fixtures under k (XChaCha20-Poly1305) ====
 
   let env = CreateEnvironment {
+    checkpoint_retention: None,
     name: String::from("cc-env"),
     parent: None,
     description: String::new(),
@@ -245,6 +257,7 @@ pub(super) async fn cipher_conversion_suite() {
   let create_secret =
     async |env: &EnvironmentId, name: &str, value: &str| {
       CreateSecret {
+        checkpoint_retention: None,
         name: String::from(name),
         environment: env.clone(),
         description: String::new(),
@@ -291,6 +304,7 @@ pub(super) async fn cipher_conversion_suite() {
   // environment: the environment-wide rotation rewraps its data key
   // with k's cipher, the data stays AES.
   let env_aes = CreateEnvironment {
+    checkpoint_retention: None,
     name: String::from("cc-env-aes"),
     parent: None,
     description: String::new(),
@@ -302,6 +316,8 @@ pub(super) async fn cipher_conversion_suite() {
   let moved_in =
     create_secret(&env_aes.id, "CC_MOVED", "cc-moved").await;
   UpdateEnvironment {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: env_aes.id.clone(),
     name: None,
     parent: None,
@@ -525,7 +541,7 @@ pub(super) async fn cipher_conversion_suite() {
     });
   }
   // The checkpoints: the secret's two versions, the second secret's
-  // and the moved-in one's "Create secret", the file's.
+  // and the moved-in one's create, the file's.
   for (target, label) in [
     (
       CheckpointTarget::Secret(secret.id.clone()),
@@ -767,6 +783,7 @@ pub(super) async fn cipher_conversion_suite() {
   // finishes an unfinished re-encryption. The next change of k's
   // cipher (below) converts it with everything else.
   let env_other = CreateEnvironment {
+    checkpoint_retention: None,
     name: String::from("cc-env-other"),
     parent: None,
     description: String::new(),
@@ -777,6 +794,8 @@ pub(super) async fn cipher_conversion_suite() {
   .unwrap();
   let late = create_secret(&env_other.id, "CC_LATE", "cc-late").await;
   UpdateEnvironment {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: env_other.id.clone(),
     name: None,
     parent: None,
@@ -846,7 +865,9 @@ pub(super) async fn cipher_conversion_suite() {
     WHERE id = $1",
   )
   .bind(second_uuid)
-  .bind(&first_data.data)
+  .bind(
+    payload_bytes(&first_data.data, &first_data.data_nonce).unwrap(),
+  )
   .bind(&first_data.data_nonce)
   .execute(crate::db::pool())
   .await
@@ -890,7 +911,10 @@ pub(super) async fn cipher_conversion_suite() {
     WHERE id = $1",
   )
   .bind(second_uuid)
-  .bind(&second_data.data)
+  .bind(
+    payload_bytes(&second_data.data, &second_data.data_nonce)
+      .unwrap(),
+  )
   .bind(&second_data.data_nonce)
   .execute(crate::db::pool())
   .await
@@ -916,6 +940,7 @@ pub(super) async fn cipher_conversion_suite() {
   // everything under it as unconverted.
   let mismatched = seeded_memory_key("cc-mismatched", 85).await;
   let env_mismatched = CreateEnvironment {
+    checkpoint_retention: None,
     name: String::from("cc-env-mismatched"),
     parent: None,
     description: String::new(),
@@ -964,7 +989,7 @@ pub(super) async fn cipher_conversion_suite() {
   }
   .assert_on(&mismatched.id, "XChaCha20Poly1305")
   .await;
-  // The secret and its "Create secret" checkpoint.
+  // The secret and its create's checkpoint.
   let entity = GetEncryptionKey {
     id: mismatched.id.clone(),
   }

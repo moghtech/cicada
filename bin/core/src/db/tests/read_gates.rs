@@ -69,8 +69,10 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
   match method {
     // The capability catalog is as public as the version.
     M::GetVersion | M::GetCoreInfo | M::ListCapabilities => Other,
+    // Another user's name takes `user:list` before the lookup (the
+    // caller's own needs nothing: username_suite).
     M::GetUsername => {
-      Users(R::GetUsername(GetUsername { user_id: user() }))
+      Gated(R::GetUsername(GetUsername { user_id: user() }))
     }
     M::Search => Users(R::Search(Search {
       keyword: String::from("read-gate"),
@@ -222,6 +224,9 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
       page: None,
       sort_by: Default::default(),
       sort_desc: None,
+      // The stored secrets alone: a listing of every environment
+      // would read the other suites' secret mappings too.
+      local_only: true,
     })),
     M::GetSecretInfo => {
       Users(R::GetSecretInfo(GetSecretInfo { id: secret() }))
@@ -463,9 +468,91 @@ pub(super) async fn read_gate_suite() {
   }
   // The walk covered the whole gated surface (update the counts
   // along with [read_gate]).
-  assert_eq!(capability_gated, 22);
+  assert_eq!(capability_gated, 23);
   assert_eq!(root_gated, 2);
-  assert_eq!(users_gated, 21);
+  assert_eq!(users_gated, 20);
+
+  // ==== the base role's reads, for a user without it ====
+  // Search, GetCounts, GetHealth and ListArchive refuse what is no
+  // user, then require the base role's capability, which every
+  // suite user holds through the base policy. With it disabled the
+  // suite user (its policy grants secret and file capabilities) is
+  // refused each, and passes each once a policy grants it that one
+  // capability. Run as a task: the base policy is enabled again
+  // whatever the checks found.
+  let set_base = async |enabled: bool| {
+    sqlx::query("UPDATE policies SET enabled = $1 WHERE name = $2")
+      .bind(enabled)
+      .bind(crate::base_policy::BASE_POLICY_NAME)
+      .execute(crate::db::pool())
+      .await
+      .unwrap()
+      .rows_affected()
+  };
+  assert_eq!(set_base(false).await, 1, "the base policy");
+  let checks = tokio::spawn({
+    let user = user.clone();
+    async move {
+      let status = async |request: &ReadRequest| {
+        request
+          .clone()
+          .resolve(&read_args(user.clone()))
+          .await
+          .err()
+          .map(|e| e.status)
+      };
+      for (request, capability) in [
+        (
+          ReadRequest::Search(Search {
+            keyword: String::from("read-gate"),
+          }),
+          Capability::SearchRead,
+        ),
+        (ReadRequest::GetCounts(GetCounts {}), Capability::CountRead),
+        (
+          ReadRequest::GetHealth(GetHealth {}),
+          Capability::HealthRead,
+        ),
+        (
+          ReadRequest::ListArchive(ListArchive {}),
+          Capability::ArchiveList,
+        ),
+      ] {
+        let method = ReadRequestMethod::from(&request);
+        assert_eq!(
+          status(&request).await,
+          Some(StatusCode::FORBIDDEN),
+          "{method} must refuse a user without {capability}"
+        );
+        let grant = query::policy::create_policy(CreatePolicy {
+          name: format!("read-gate-base-{method}"),
+          enabled: true,
+          groups: Some(vec![String::from("read-gate-group")]),
+          roles: None,
+          capabilities: Some(vec![capability]),
+          environments: None,
+          filesystems: None,
+          encryption_keys: None,
+          providers: None,
+          managed_groups: None,
+        })
+        .await
+        .unwrap();
+        let passed = status(&request).await;
+        query::policy::delete_policy(grant.id).await.unwrap();
+        assert_ne!(
+          passed,
+          Some(StatusCode::FORBIDDEN),
+          "{method} must let a user holding {capability} through"
+        );
+      }
+    }
+  })
+  .await;
+  set_base(true).await;
+  if let Err(e) = checks {
+    std::panic::resume_unwind(e.into_panic());
+  }
 
   query::policy::delete_policy(policy.id).await.unwrap();
 }
@@ -481,7 +568,10 @@ fn requirements_match_the_gates() {
   for method in ReadRequestMethod::iter() {
     match read_gate(method) {
       ReadGate::Gated(request) => match request.requirement() {
-        Requirement::Capability(capability) => assert!(
+        // The gated request names another user's id: the
+        // capability applies (GetUsername).
+        Requirement::Capability(capability)
+        | Requirement::OwnOr(capability) => assert!(
           !capability.applies_to_devices(),
           "{method} needs {capability}"
         ),
@@ -514,4 +604,164 @@ fn requirements_match_the_gates() {
     ReadRequest::ListCapabilities(ListCapabilities {}).requirement(),
     Requirement::Open
   );
+}
+
+/// FindNodeMetadata with `interpolated` sizes a file by its
+/// interpolated contents: a content read, `file:read` on the file
+/// (403 for a client listing it only, whose answer would otherwise
+/// carry the size the secrets give it, or through an interpolation
+/// error the placeholder names and `:?` messages of a file it may
+/// not read). The plain size stays a `file:list` read, and a folder
+/// (no contents) is listed either way.
+pub(super) async fn interpolated_metadata_gate_suite() {
+  use cicada_client::{
+    api::write::{CreateNode, CreateSecret},
+    entities::{InterpolationMode, node::NodeKind},
+  };
+
+  let admin = admin_client("imd-admin").await;
+  let key = seeded_memory_key("imd-key", 221).await;
+  let fs = keyed_filesystem("imd-fs", &key.id).await;
+  let env =
+    query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
+      parent: None,
+      name: String::from("imd-env"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap()
+    .id;
+  CreateSecret {
+    checkpoint_retention: None,
+    name: String::from("PORT"),
+    environment: env.clone(),
+    description: String::new(),
+    data: Some(String::from("5432")),
+    checkpoint_name: None,
+    checkpoint_description: None,
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  let create = |name: &str, kind: NodeKind, data: Option<&str>| {
+    let request = CreateNode {
+      filesystem: fs.id.clone(),
+      parent: 1,
+      name: String::from(name),
+      kind,
+      interpolation: Some(InterpolationMode::Brackets),
+      data: data.map(String::from),
+      ..Default::default()
+    };
+    let args = write_args(admin.clone());
+    async move { request.resolve(&args).await.unwrap() }
+  };
+  create("ok.env", NodeKind::File, Some("port=[[PORT]]")).await;
+  create(
+    "missing.env",
+    NodeKind::File,
+    Some("pw=[[DB_PASSWORD:?the imd password]]"),
+  )
+  .await;
+  create("imd-folder", NodeKind::Folder, None).await;
+  let policy = |name: &str, capabilities: Vec<Capability>| {
+    query::policy::create_policy(CreatePolicy {
+      name: String::from(name),
+      enabled: true,
+      groups: Some(vec![String::from(name)]),
+      roles: None,
+      capabilities: Some(capabilities),
+      environments: scope(Some(vec![env.clone()])),
+      filesystems: scope(Some(vec![fs.id.clone()])),
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
+    })
+  };
+  let listers = policy(
+    "imd-listers",
+    vec![Capability::FileList, Capability::SecretRead],
+  )
+  .await
+  .unwrap();
+  let readers = policy(
+    "imd-readers",
+    vec![
+      Capability::FileList,
+      Capability::FileRead,
+      Capability::SecretRead,
+    ],
+  )
+  .await
+  .unwrap();
+  let lister = user_client(
+    "imd-lister",
+    false,
+    vec![String::from("imd-listers")],
+  )
+  .await;
+  let reader = user_client(
+    "imd-reader",
+    false,
+    vec![String::from("imd-readers")],
+  )
+  .await;
+  let metadata = |client: &Client, name: &str, interpolated: bool| {
+    let request = FindNodeMetadata {
+      filesystem: fs.id.clone(),
+      inode: None,
+      parent: Some(1),
+      name: Some(String::from(name)),
+      interpolated,
+      environments: if interpolated {
+        vec![String::from("imd-env")]
+      } else {
+        Vec::new()
+      },
+    };
+    let args = read_args(client.clone());
+    async move { request.resolve(&args).await }
+  };
+
+  // The plain size: a listing.
+  assert_eq!(
+    metadata(&lister, "ok.env", false).await.unwrap().size,
+    "port=[[PORT]]".len() as u64
+  );
+  // Interpolated: the reader gets the size the secret gives it, the
+  // lister a 403 telling nothing of the file.
+  assert_eq!(
+    metadata(&reader, "ok.env", true).await.unwrap().size,
+    "port=5432".len() as u64
+  );
+  for name in ["ok.env", "missing.env"] {
+    let err = metadata(&lister, name, true).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "{name}");
+    let message = format!("{:#}", err.error);
+    assert!(
+      !message.contains("DB_PASSWORD")
+        && !message.contains("imd password"),
+      "{name}: {message}"
+    );
+  }
+  // The reader's failed interpolation is its own to see (400: the
+  // file does not resolve with the environments named).
+  let err = metadata(&reader, "missing.env", true).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(format!("{:#}", err.error).contains("DB_PASSWORD"));
+  // A folder holds no contents: listed, interpolated or not.
+  for interpolated in [false, true] {
+    let folder =
+      metadata(&lister, "imd-folder", interpolated).await.unwrap();
+    assert_eq!(folder.kind, NodeKind::Folder);
+  }
+
+  for policy in [listers.id, readers.id] {
+    query::policy::delete_policy(policy).await.unwrap();
+  }
+  purge_fs(&fs.id).await;
+  purge_env(&env).await;
+  purge_key(&key.id).await;
 }

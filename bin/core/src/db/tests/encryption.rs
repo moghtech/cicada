@@ -137,11 +137,13 @@ pub(super) async fn encryption_suite() {
   .await
   .unwrap();
   assert_eq!(aes.cipher, EncryptionKeyCipher::Aes256Gcm);
-  encryption_keys().insert(
-    aes.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [33; 32]),
-    EncryptionKeyCipher::Aes256Gcm,
-  );
+  encryption_keys()
+    .insert(
+      &aes.id.0,
+      mogh_encryption::Key::from_bytes(&mut [33; 32]),
+      EncryptionKeyCipher::Aes256Gcm,
+    )
+    .unwrap();
   assert!(data.data.starts_with("$xchacha20poly1305$"));
   let aes_data = encrypt_data(&aes.id.0, b"enc-suite-aes", &ad)
     .await
@@ -257,6 +259,7 @@ pub(super) async fn secret_move_rotation_suite() {
   // `/` cannot appear in environment names: they address secrets
   // as `<environment>/<name>` over the Vault compatible api.
   let err = CreateEnvironment {
+    checkpoint_retention: None,
     parent: None,
     name: String::from("rot/a"),
     description: String::new(),
@@ -269,6 +272,7 @@ pub(super) async fn secret_move_rotation_suite() {
 
   let create_env = async |name: &str, key| {
     CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from(name),
       description: String::new(),
@@ -283,6 +287,8 @@ pub(super) async fn secret_move_rotation_suite() {
 
   // Renames reject `/` the same way.
   let err = UpdateEnvironment {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     parent: None,
     id: env_a.id.clone(),
     name: Some(String::from("rot/a")),
@@ -297,6 +303,7 @@ pub(super) async fn secret_move_rotation_suite() {
   // A secret created in A encrypts (data and checkpoint) under K1.
   let create_secret = async |name: &str, environment, data: &str| {
     CreateSecret {
+      checkpoint_retention: None,
       name: String::from(name),
       environment,
       description: String::new(),
@@ -319,6 +326,8 @@ pub(super) async fn secret_move_rotation_suite() {
 
   // Moving it to B rotates the whole chain onto K2...
   let moved = UpdateSecret {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: secret.id.clone(),
     name: None,
     environment: Some(env_b.id.clone()),
@@ -368,6 +377,8 @@ pub(super) async fn secret_move_rotation_suite() {
     );
   }
   let rekeyed = UpdateEnvironment {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     parent: None,
     id: env_c.id.clone(),
     name: None,
@@ -534,7 +545,7 @@ pub(super) async fn secret_rechecks_suite() {
   let k1 = seeded_memory_key("recheck-k1", 35).await;
   let k2 = seeded_memory_key("recheck-k2", 36).await;
   let create_env = async |name: &str, key: &cicada_client::entities::encryption_key::EncryptionKeyRecord| {
-    query::environment::create_environment(CreateEnvironment {
+    query::environment::create_environment(CreateEnvironment { checkpoint_retention: None,
       parent: None,
       name: String::from(name),
       description: String::new(),
@@ -547,6 +558,7 @@ pub(super) async fn secret_rechecks_suite() {
   let env_a = create_env("recheck-a", &k1).await;
   let env_b = create_env("recheck-b", &k2).await;
   let secret = CreateSecret {
+    checkpoint_retention: None,
     name: String::from("RECHECK"),
     environment: env_a.clone(),
     description: String::new(),
@@ -607,6 +619,8 @@ pub(super) async fn secret_rechecks_suite() {
   // The handlers' reads: the secret in A, under K1. Then the move
   // to B lands first, rotating it onto K2.
   UpdateSecret {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: secret.id.clone(),
     name: None,
     environment: Some(env_b.clone()),
@@ -628,6 +642,8 @@ pub(super) async fn secret_rechecks_suite() {
     "update",
     query::secret::update_secret(
       UpdateSecret {
+        checkpoint_retention: None,
+        clear_checkpoint_retention: None,
         id: secret.id.clone(),
         name: Some(String::from("RECHECK_RENAMED")),
         environment: None,
@@ -666,6 +682,8 @@ pub(super) async fn secret_rechecks_suite() {
   conflict("stale key", write(&env_b, &k1, "stale").await.map(drop));
   // So does one sealed before an environment re-key of B onto K1.
   UpdateEnvironment {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: env_b.clone(),
     parent: None,
     name: None,
@@ -721,6 +739,7 @@ pub(super) async fn secret_rechecks_suite() {
   // its removal, waits for the row, then finds it archived and
   // leaves it there, where the two-stage delete would purge it.
   let raced = CreateSecret {
+    checkpoint_retention: None,
     name: String::from("RECHECK_RACED"),
     environment: env_a.clone(),
     description: String::new(),
@@ -749,7 +768,12 @@ pub(super) async fn secret_rechecks_suite() {
       .await
     }
   });
-  assert_blocked(&importing, "the import").await;
+  assert_blocked(
+    &importing,
+    &[backend_pid(&mut archive).await],
+    "the import",
+  )
+  .await;
   archive.commit().await.unwrap();
   let res = importing.await.unwrap().unwrap();
   assert!(res.deleted.is_empty(), "{:?}", res.deleted);
@@ -802,6 +826,7 @@ pub(super) async fn fingerprint_suite(
   // Creating a secret moves it.
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("FP_SECRET"),
       environment: a_id.clone(),
       description: String::new(),
@@ -826,6 +851,7 @@ pub(super) async fn fingerprint_suite(
   // A secret in another environment does not move it.
   query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("FP_OTHER"),
       environment: b_id.clone(),
       description: String::new(),
@@ -849,6 +875,7 @@ pub(super) async fn fingerprint_suite(
   let admin = user_client("fp-admin", true, Vec::new()).await;
   let child =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(a_id.clone()),
       name: String::from("child"),
       description: String::new(),
@@ -889,6 +916,7 @@ pub(super) async fn fingerprint_suite(
   assert_eq!(before, child_fp(scoped.clone()).await);
   query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("FP_INHERITED"),
       environment: a_id.clone(),
       description: String::new(),
@@ -953,6 +981,7 @@ pub(super) async fn env_file_suite() {
   let key = seeded_memory_key("envfile-key", 71).await;
   let env =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("envfile-env"),
       description: String::new(),
@@ -1054,6 +1083,7 @@ pub(super) async fn env_file_suite() {
     use cicada_client::api::write::{CreateSecret, UpdateSecret};
     let described =
       query::environment::create_environment(CreateEnvironment {
+        checkpoint_retention: None,
         parent: None,
         name: String::from("envfile-described"),
         description: String::new(),
@@ -1062,6 +1092,7 @@ pub(super) async fn env_file_suite() {
       .await
       .unwrap();
     let created = CreateSecret {
+      checkpoint_retention: None,
       name: String::from("DESCRIBED"),
       environment: described.id.clone(),
       description: String::from(
@@ -1080,6 +1111,8 @@ pub(super) async fn env_file_suite() {
     );
     query::secret::update_secret(
       UpdateSecret {
+        checkpoint_retention: None,
+        clear_checkpoint_retention: None,
         id: created.id.clone(),
         name: None,
         environment: None,
@@ -1180,6 +1213,7 @@ pub(super) async fn env_file_suite() {
   // secret overrides the inherited one, unannotated.
   let child =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(env.id.clone()),
       name: String::from("child"),
       description: String::new(),
@@ -1490,9 +1524,8 @@ pub(super) async fn env_file_suite() {
 
   // Several environments merge in request order (their secrets read
   // in one query), a later one winning a name they share. One
-  // listed twice wins again at its second place under `local_only`,
-  // while the inheriting export expands each environment once, at
-  // its first place.
+  // listed twice counts once, at its first place, under
+  // `local_only` as in the inheriting export.
   let mut merged = Vec::new();
   for (name, env_file) in [
     ("envfile-x", "SHARED=x\nONLY_X=1\n"),
@@ -1500,6 +1533,7 @@ pub(super) async fn env_file_suite() {
   ] {
     let id =
       query::environment::create_environment(CreateEnvironment {
+        checkpoint_retention: None,
         parent: None,
         name: String::from(name),
         description: String::new(),
@@ -1514,7 +1548,7 @@ pub(super) async fn env_file_suite() {
   for (environments, local_only, shared) in [
     (&["envfile-x", "envfile-y"][..], true, "y"),
     (&["envfile-y", "envfile-x"][..], true, "x"),
-    (&["envfile-x", "envfile-y", "envfile-x"][..], true, "x"),
+    (&["envfile-x", "envfile-y", "envfile-x"][..], true, "y"),
     (&["envfile-x", "envfile-y", "envfile-x"][..], false, "y"),
   ] {
     let entries = GetEnvironmentSecrets {
@@ -1570,6 +1604,7 @@ pub(super) async fn env_file_suite() {
   // dropping it would corrupt a later import.
   let odd = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("ODD=NAME"),
       environment: env.id.clone(),
       description: String::new(),
@@ -1595,6 +1630,8 @@ pub(super) async fn env_file_suite() {
     .unwrap();
   query::secret::update_secret(
     cicada_client::api::write::UpdateSecret {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: legacy.id.clone(),
       name: Some(String::from("legacy:name")),
       environment: None,
@@ -1628,11 +1665,13 @@ pub(super) async fn env_file_suite() {
   assert_eq!(err.status, StatusCode::CONFLICT);
   let err = export_secrets(admin.clone()).await.unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT);
-  crate::encryption::encryption_keys().insert(
-    key.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [71; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &key.id.0,
+      mogh_encryption::Key::from_bytes(&mut [71; 32]),
+      Default::default(),
+    )
+    .unwrap();
   let file = export(admin.clone()).await.unwrap().env_file;
   assert_eq!(
     entries(&file),
@@ -1655,6 +1694,7 @@ pub(super) async fn env_file_suite() {
     let client = admin.clone();
     async move {
       CreateSecret {
+        checkpoint_retention: None,
         name,
         environment,
         description: String::new(),
@@ -1674,6 +1714,8 @@ pub(super) async fn env_file_suite() {
   assert_eq!(spaced.name, "A");
   for name in ["", "   ", "A=B", "#A", "export A", "A\nB"] {
     let err = UpdateSecret {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: spaced.id.clone(),
       name: Some(String::from(name)),
       environment: None,
@@ -1686,6 +1728,8 @@ pub(super) async fn env_file_suite() {
   }
   // The export still round trips: nothing unrepresentable landed.
   let renamed = UpdateSecret {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: spaced.id.clone(),
     name: Some(String::from("  RENAMED  ")),
     environment: None,
@@ -1699,7 +1743,7 @@ pub(super) async fn env_file_suite() {
   assert!(entries(&file).iter().any(|(name, ..)| name == "RENAMED"));
 
   // A secret is created with its value: the row, its data and the
-  // "Create secret" checkpoint commit together, so the strict
+  // create's checkpoint commit together, so the strict
   // export never meets it without a value (a 409). Held on its
   // checkpoint insert (the table locked), the create is not
   // visible at all; the export goes on without it.

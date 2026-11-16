@@ -875,7 +875,12 @@ pub(super) async fn endpoint_reentry_suite() {
     };
     tokio::spawn(async move { update.resolve(&args).await })
   };
-  assert_blocked(&task, "the filesystem provider move").await;
+  assert_blocked(
+    &task,
+    &[backend_pid(&mut holder).await],
+    "the filesystem provider move",
+  )
+  .await;
   holder.commit().await.unwrap();
   refused(task.await.unwrap(), "a move racing a stored credential");
   assert_eq!(
@@ -909,7 +914,12 @@ pub(super) async fn endpoint_reentry_suite() {
     };
     tokio::spawn(async move { update.resolve(&args).await })
   };
-  assert_blocked(&task, "the token file re-send").await;
+  assert_blocked(
+    &task,
+    &[backend_pid(&mut holder).await],
+    "the token file re-send",
+  )
+  .await;
   holder.commit().await.unwrap();
   let err = task.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
@@ -949,7 +959,12 @@ pub(super) async fn endpoint_reentry_suite() {
     };
     tokio::spawn(async move { update.resolve(&args).await })
   };
-  assert_blocked(&task, "the OvhKms token update").await;
+  assert_blocked(
+    &task,
+    &[backend_pid(&mut holder).await],
+    "the OvhKms token update",
+  )
+  .await;
   holder.commit().await.unwrap();
   let err = task.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
@@ -983,7 +998,12 @@ pub(super) async fn endpoint_reentry_suite() {
     };
     tokio::spawn(async move { update.resolve(&args).await })
   };
-  assert_blocked(&task, "the fresh credential update").await;
+  assert_blocked(
+    &task,
+    &[backend_pid(&mut holder).await],
+    "the fresh credential update",
+  )
+  .await;
   holder.commit().await.unwrap();
   let err = task.await.unwrap().unwrap_err();
   let message = format!("{:#}", err.error);
@@ -1339,7 +1359,12 @@ async fn cicada_reentry(
     };
     tokio::spawn(async move { update.resolve(&args).await })
   };
-  assert_blocked(&task, "the Cicada credential update").await;
+  assert_blocked(
+    &task,
+    &[backend_pid(&mut holder).await],
+    "the Cicada credential update",
+  )
+  .await;
   holder.commit().await.unwrap();
   let err = task.await.unwrap().unwrap_err();
   let message = format!("{:#}", err.error);

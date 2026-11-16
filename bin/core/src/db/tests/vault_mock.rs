@@ -1,7 +1,7 @@
 //! A Vault / OpenBao KV v2 stand-in for the Vault key and mapping
 //! suites: `GET` / `POST /v1/{mount}/data/{path}`, the write
 //! honouring check-and-set (`options.cas`) as Vault does, every
-//! write recorded, the metadata of a secret (`GET
+//! write and every data read recorded, the metadata of a secret (`GET
 //! /v1/{mount}/metadata/{path}`, its version) and the listing of a
 //! folder (the same with `?list=true`: the names right under it,
 //! folders with a trailing `/`), and the auth probe (`GET
@@ -42,6 +42,8 @@ struct MockState {
   races: Mutex<HashMap<String, Map<String, Value>>>,
   /// Every write: the location and the request body.
   writes: Mutex<Vec<(String, Value)>>,
+  /// Every KV data read: the location.
+  reads: Mutex<Vec<String>>,
   /// The `X-Vault-Namespace` every request must carry, when set.
   namespace: Mutex<Option<String>>,
 }
@@ -113,6 +115,11 @@ impl MockVault {
   /// The writes received so far: location and request body.
   pub fn writes(&self) -> Vec<(String, Value)> {
     self.state.writes.lock().unwrap().clone()
+  }
+
+  /// The KV data reads received so far: their locations.
+  pub fn reads(&self) -> Vec<String> {
+    self.state.reads.lock().unwrap().clone()
   }
 
   /// Refuse (403) every request not sent in `namespace`.
@@ -203,6 +210,7 @@ async fn handle(
   let location = format!("{mount}/{location}");
   match method {
     Method::GET => {
+      state.reads.lock().unwrap().push(location.clone());
       if let Some(planted) =
         state.races.lock().unwrap().remove(&location)
       {

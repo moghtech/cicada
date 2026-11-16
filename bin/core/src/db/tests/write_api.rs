@@ -794,13 +794,15 @@ pub(super) async fn partial_commit_events_suite() {
   registry::remove(&listener);
 
   // ==== a secret moved across environments ====
-  crate::encryption::encryption_keys().insert(
-    cold_key.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [57; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &cold_key.id.0,
+      mogh_encryption::Key::from_bytes(&mut [57; 32]),
+      Default::default(),
+    )
+    .unwrap();
   let env = async |name: &str, key: &cicada_client::entities::encryption_key::EncryptionKeyId| {
-    query::environment::create_environment(CreateEnvironment {
+    query::environment::create_environment(CreateEnvironment { checkpoint_retention: None,
       parent: None,
       name: String::from(name),
       description: String::new(),
@@ -814,6 +816,7 @@ pub(super) async fn partial_commit_events_suite() {
   let env_destination =
     env("pce-env-destination", &cold_key.id).await;
   let secret = CreateSecret {
+    checkpoint_retention: None,
     name: String::from("PCE_SECRET"),
     environment: env_source.clone(),
     description: String::new(),
@@ -835,6 +838,8 @@ pub(super) async fn partial_commit_events_suite() {
   );
   dispatch(
     WriteRequest::UpdateSecret(UpdateSecret {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: secret.id.clone(),
       name: None,
       environment: Some(env_destination.clone()),
@@ -877,6 +882,252 @@ pub(super) async fn partial_commit_events_suite() {
   purge_env(&env_destination).await;
   purge_key(&source_key.id).await;
   purge_key(&cold_key.id).await;
+}
+
+/// A node write asked for an interpolated answer it cannot produce
+/// (a placeholder naming a secret the environments do not hold)
+/// still succeeds: the write committed, so the answer carries the
+/// node without its contents (as for a key awaiting
+/// initialization), the change events go out and the audit row
+/// records a success. As a failure, devices kept the old contents,
+/// and a retry wrote a second checkpoint, or for a create conflicted
+/// with the node it had made.
+pub(super) async fn interpolated_write_answer_suite() {
+  use cicada_client::{
+    api::{read::FindNode, ws::ChangeEvent},
+    entities::{
+      InterpolationMode,
+      node::{NodeEntity, NodeKind},
+    },
+  };
+
+  use crate::{
+    api::write::{WriteRequest, dispatch},
+    ws::registry,
+  };
+
+  let admin = user_client("iwa-admin", true, Vec::new()).await;
+  let admin_id =
+    crate::db::sql::id_uuid(&admin.as_user().unwrap().id).unwrap();
+  let key = seeded_memory_key("iwa-key", 222).await;
+  let fs = query::filesystem::create_filesystem(CreateFilesystem {
+    interpolation: Some(InterpolationMode::Brackets),
+    encryption_key: Some(key.id.clone()),
+    ..filesystem_body("iwa-fs")
+  })
+  .await
+  .unwrap();
+  let env =
+    query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
+      parent: None,
+      name: String::from("iwa-env"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap()
+    .id;
+  let listener = event_listener("iwa-device", &[&fs.id], &[]).await;
+  let write = async |request: WriteRequest| {
+    let response = dispatch(
+      request,
+      admin.clone(),
+      TEST_IP,
+      None,
+      None,
+      None,
+      None,
+    )
+    .await?;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+      .await
+      .unwrap();
+    Ok::<_, mogh_error::Error>(
+      serde_json::from_slice::<NodeEntity>(&body).unwrap(),
+    )
+  };
+  let stored = async |inode: u64| {
+    FindNode::with_inode(fs.id.clone(), inode, false, Vec::new())
+      .resolve(&read_args(admin.clone()))
+      .await
+      .unwrap()
+      .data
+      .unwrap()
+  };
+  let announced = || {
+    registry::lock(&listener.pending_events)
+      .drain()
+      .contains(&ChangeEvent::FilesystemChanged { id: fs.id.clone() })
+  };
+  let recorded = async |method: &str, failed: bool| {
+    // The rows are recorded on a spawned task: give it the time.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    query::log::list_logs(
+      query::log::LogFilters {
+        actors: vec![admin_id],
+        methods: vec![String::from(method)],
+        failed: Some(failed),
+        ..Default::default()
+      },
+      &[],
+      Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap()
+    .len()
+  };
+  let environments = || vec![String::from("iwa-env")];
+
+  // A create: answered without the contents it cannot interpolate.
+  let created = write(WriteRequest::CreateNode(CreateNode {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("iwa.env"),
+    kind: NodeKind::File,
+    data: Some(String::from("pw=[[IWA_MISSING]]")),
+    interpolated: true,
+    environments: environments(),
+    ..Default::default()
+  }))
+  .await
+  .unwrap();
+  assert_eq!(created.name, "iwa.env");
+  assert!(created.data.is_none(), "{:?}", created.data);
+  assert_eq!(stored(created.inode).await, "pw=[[IWA_MISSING]]");
+  assert!(announced(), "the create is announced");
+  assert_eq!(recorded("CreateNode", false).await, 1);
+  assert_eq!(recorded("CreateNode", true).await, 0);
+
+  // A data write, likewise.
+  let updated = write(WriteRequest::UpdateNodeData(UpdateNodeData {
+    id: created.id.clone(),
+    data: String::from("pw=[[IWA_MISSING]]\nport=[[IWA_PORT]]"),
+    checkpoint: None,
+    checkpoint_name: None,
+    checkpoint_description: None,
+    interpolated: true,
+    environments: environments(),
+  }))
+  .await
+  .unwrap();
+  assert!(updated.data.is_none(), "{:?}", updated.data);
+  assert_eq!(
+    stored(created.inode).await,
+    "pw=[[IWA_MISSING]]\nport=[[IWA_PORT]]"
+  );
+  assert!(announced(), "the data write is announced");
+  assert_eq!(recorded("UpdateNodeData", false).await, 1);
+  assert_eq!(recorded("UpdateNodeData", true).await, 0);
+
+  // Once the secrets resolve, the answer interpolates.
+  for (name, value) in [("IWA_MISSING", "pw"), ("IWA_PORT", "5432")] {
+    CreateSecret {
+      checkpoint_retention: None,
+      name: String::from(name),
+      environment: env.clone(),
+      description: String::new(),
+      data: Some(String::from(value)),
+      checkpoint_name: None,
+      checkpoint_description: None,
+    }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  }
+  let updated = write(WriteRequest::UpdateNodeData(UpdateNodeData {
+    id: created.id.clone(),
+    data: String::from("pw=[[IWA_MISSING]]\nport=[[IWA_PORT]]"),
+    checkpoint: None,
+    checkpoint_name: None,
+    checkpoint_description: None,
+    interpolated: true,
+    environments: environments(),
+  }))
+  .await
+  .unwrap();
+  assert_eq!(updated.data.as_deref(), Some("pw=pw\nport=5432"));
+
+  // A delete and a restore answer every node they touched: a file
+  // whose contents do not interpolate is listed without them, like
+  // the single node answers above (it was left out of the list).
+  let write_list = async |request: WriteRequest| {
+    let response = dispatch(
+      request,
+      admin.clone(),
+      TEST_IP,
+      None,
+      None,
+      None,
+      None,
+    )
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+      .await
+      .unwrap();
+    let mut nodes =
+      serde_json::from_slice::<Vec<NodeEntity>>(&body).unwrap();
+    nodes.sort_by(|a, b| a.name.cmp(&b.name));
+    nodes
+      .into_iter()
+      .map(|node| (node.name, node.data))
+      .collect::<Vec<_>>()
+  };
+  let folder = write(WriteRequest::CreateNode(CreateNode {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("iwa-dir"),
+    kind: NodeKind::Folder,
+    ..Default::default()
+  }))
+  .await
+  .unwrap();
+  for (name, data) in [
+    ("gone.env", "pw=[[IWA_GONE]]"),
+    ("fine.env", "pw=[[IWA_MISSING]]"),
+  ] {
+    write(WriteRequest::CreateNode(CreateNode {
+      filesystem: fs.id.clone(),
+      parent: folder.inode,
+      name: String::from(name),
+      kind: NodeKind::File,
+      data: Some(String::from(data)),
+      ..Default::default()
+    }))
+    .await
+    .unwrap();
+  }
+  let expected = vec![
+    (String::from("fine.env"), Some(String::from("pw=pw"))),
+    (String::from("gone.env"), None),
+    (String::from("iwa-dir"), None),
+  ];
+  assert_eq!(
+    write_list(WriteRequest::DeleteNode(DeleteNode {
+      id: folder.id.clone(),
+      move_children: None,
+      interpolated: true,
+      environments: environments(),
+    }))
+    .await,
+    expected
+  );
+  assert_eq!(
+    write_list(WriteRequest::RestoreNode(RestoreNode {
+      id: folder.id.clone(),
+      interpolated: true,
+      environments: environments(),
+    }))
+    .await,
+    expected
+  );
+  registry::remove(&listener);
+
+  purge_fs(&fs.id).await;
+  purge_env(&env).await;
+  purge_key(&key.id).await;
 }
 
 /// Counts the statements sqlx runs whose SQL holds each needle (its
@@ -1002,6 +1253,7 @@ pub(super) async fn batch_gate_queries_suite() {
   let key = seeded_memory_key("bgq-key", 58).await;
   let keyed_environment = async |name: &str| {
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from(name),
       description: String::new(),
@@ -1095,6 +1347,7 @@ pub(super) async fn batch_gate_queries_suite() {
     for i in 0..count {
       secrets.push(
         CreateSecret {
+          checkpoint_retention: None,
           name: format!("BGQ_{}_{i}", environment.0.len() + i),
           environment: environment.clone(),
           description: String::new(),
@@ -1203,6 +1456,385 @@ pub(super) async fn batch_gate_queries_suite() {
   purge_env(&env_granted).await;
   purge_env(&env_denied).await;
   purge_key(&key.id).await;
+}
+
+/// The name snapshot's lookup of devices.
+const DEVICE_NAMES: &str = "name FROM devices WHERE id";
+/// An audit record.
+const RECORDS: &str = "INSERT INTO logs";
+
+/// C1-3: the dispatcher names a batch's targets before the request
+/// resolves, so before its gate, in one query per kind of target
+/// however many ids the batch names; a batch refused before it
+/// changed anything is one audit record, its error saying how many
+/// ids the batch named, not one per id. A caller holding no
+/// capability at all sends 10,000 ids. A batch that ran keeps one
+/// record per resource it names, named from the rows it removed.
+pub(super) async fn batch_audit_suite() {
+  use cicada_client::entities::{
+    device::DeviceId, log::LogOperation,
+  };
+
+  use crate::api::write::{WriteRequest, dispatch};
+
+  let mut devices = Vec::new();
+  for i in 0..3 {
+    let name = format!("bau-device-{i}");
+    devices.push(
+      query::device::create_device(CreateDevice {
+        public_keys: vec![test_public_key(&name)],
+        name,
+        enabled: true,
+        groups: Vec::new(),
+        cidr_whitelist: Vec::new(),
+        key_max_age_secs: 0,
+        delete_after_disconnect_secs: 0,
+      })
+      .await
+      .unwrap(),
+    );
+  }
+  let recased = |id: &DeviceId| {
+    DeviceId(format!("dev_{}", id.0["dev_".len()..].to_uppercase()))
+  };
+  let batch_delete = |ids: Vec<DeviceId>, client: Client| {
+    dispatch(
+      WriteRequest::BatchDeleteDevices(BatchDeleteDevices { ids }),
+      client,
+      TEST_IP,
+      None,
+      None,
+      None,
+      None,
+    )
+  };
+
+  // ==== refused ====
+  let nobody = user_client("bau-nobody", false, Vec::new()).await;
+  let actor =
+    crate::db::sql::id_uuid(&nobody.as_user().unwrap().id).unwrap();
+  // The three devices and 4,997 ids naming none, each twice.
+  let mut ids = devices
+    .iter()
+    .map(|device| device.id.clone())
+    .chain((3..5_000).map(|_| {
+      DeviceId::from_u128(crate::db::sql::new_id().as_u128())
+    }))
+    .collect::<Vec<_>>();
+  ids.extend(ids.clone());
+  assert_eq!(ids.len(), 10_000);
+  let (logs, counts) = statements(&[DEVICE_NAMES, RECORDS], async {
+    let err =
+      batch_delete(ids.clone(), nobody.clone()).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+    actor_logs(actor, 1).await
+  })
+  .await;
+  assert_eq!(counts, [1, 1], "name lookups, records");
+  assert_eq!(logs.len(), 1);
+  let log = &logs[0];
+  assert_eq!(log.method, "BatchDeleteDevices");
+  assert_eq!(log.operation, LogOperation::Delete);
+  assert!(log.target.is_none(), "{:?}", log.target);
+  assert!(
+    log
+      .error
+      .as_deref()
+      .is_some_and(|error| error.starts_with("Batch of 10000 ids: ")),
+    "{:?}",
+    log.error
+  );
+  // A refused batch naming one resource (in any spelling) keeps it
+  // as the record's target.
+  let first = &devices[0];
+  batch_delete(
+    vec![first.id.clone(), recased(&first.id), first.id.clone()],
+    nobody.clone(),
+  )
+  .await
+  .unwrap_err();
+  let logs = actor_logs(actor, 2).await;
+  let log = logs
+    .iter()
+    .find(|log| log.target.is_some())
+    .expect("the one resource's record");
+  let target = log.target.as_ref().unwrap();
+  assert_eq!(target.id.as_deref(), Some(first.id.0.as_str()));
+  assert_eq!(target.name.as_deref(), Some(first.name.as_str()));
+  assert!(
+    log
+      .error
+      .as_deref()
+      .is_some_and(|error| error.starts_with("Batch of 3 ids: ")),
+    "{:?}",
+    log.error
+  );
+  for device in &devices {
+    assert!(
+      query::device::find_device(&device.id)
+        .await
+        .unwrap()
+        .is_some()
+    );
+  }
+
+  // ==== ran ====
+  let admin = user_client("bau-admin", true, Vec::new()).await;
+  let actor =
+    crate::db::sql::id_uuid(&admin.as_user().unwrap().id).unwrap();
+  let ids = vec![
+    devices[0].id.clone(),
+    devices[1].id.clone(),
+    devices[0].id.clone(),
+    devices[2].id.clone(),
+    recased(&devices[1].id),
+    recased(&devices[2].id),
+  ];
+  let (logs, counts) = statements(&[DEVICE_NAMES, RECORDS], async {
+    batch_delete(ids, admin.clone()).await.unwrap();
+    actor_logs(actor, 3).await
+  })
+  .await;
+  assert_eq!(counts, [1, 3], "name lookups, records");
+  let mut named = logs
+    .iter()
+    .map(|log| {
+      assert_eq!(log.method, "BatchDeleteDevices");
+      assert_eq!(log.operation, LogOperation::Delete);
+      assert_eq!(log.error, None);
+      let target = log.target.as_ref().unwrap();
+      (
+        target.id.clone().unwrap(),
+        target.name.clone().unwrap_or_default(),
+      )
+    })
+    .collect::<Vec<_>>();
+  named.sort();
+  let mut expected = devices
+    .iter()
+    .map(|device| (device.id.0.clone(), device.name.clone()))
+    .collect::<Vec<_>>();
+  expected.sort();
+  assert_eq!(named, expected);
+  for device in &devices {
+    assert!(
+      query::device::find_device(&device.id)
+        .await
+        .unwrap()
+        .is_none()
+    );
+  }
+
+  // ==== the record task of a batch that ran ====
+  // Which deletes archived, and the environment of each secret, are
+  // read in one query per kind however many ids the batch names.
+  let key = seeded_memory_key("bau-key", 241).await;
+  let environment = query::environment::create_environment(
+    cicada_client::api::write::CreateEnvironment {
+      checkpoint_retention: None,
+      parent: None,
+      name: String::from("bau-env"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    },
+  )
+  .await
+  .unwrap();
+  let admin_args = write_args(admin.clone());
+  let mut secrets = Vec::new();
+  for i in 0..5 {
+    secrets.push(
+      CreateSecret {
+        checkpoint_retention: None,
+        name: format!("BAU_{i}"),
+        environment: environment.id.clone(),
+        description: String::new(),
+        data: Some(String::from("value")),
+        checkpoint_name: None,
+        checkpoint_description: None,
+      }
+      .resolve(&admin_args)
+      .await
+      .unwrap()
+      .id,
+    );
+  }
+  let (logs, counts) = statements(
+    &[ARCHIVED_ONE, ARCHIVED_BATCH, ENVIRONMENT_NAMES, RECORDS],
+    async {
+      dispatch(
+        WriteRequest::BatchDeleteSecrets(BatchDeleteSecrets {
+          ids: secrets.clone(),
+        }),
+        admin.clone(),
+        TEST_IP,
+        None,
+        None,
+        None,
+        None,
+      )
+      .await
+      .unwrap();
+      actor_logs(actor, 8).await
+    },
+  )
+  .await;
+  assert_eq!(
+    counts,
+    [0, 1, 1, 5],
+    "archived per id, archived per batch, environment names, records"
+  );
+  let records = logs
+    .iter()
+    .filter(|log| log.method == "BatchDeleteSecrets")
+    .collect::<Vec<_>>();
+  assert_eq!(records.len(), 5);
+  for log in records {
+    // The first delete archived them.
+    assert_eq!(log.operation, LogOperation::Archive);
+    let target = log.target.as_ref().unwrap();
+    assert_eq!(
+      target
+        .environments
+        .iter()
+        .map(|environment| environment.name.as_str())
+        .collect::<Vec<_>>(),
+      ["bau-env"]
+    );
+  }
+  purge_env(&environment.id).await;
+  purge_key(&key.id).await;
+}
+
+/// The archived state lookup of a Delete record's target, one id.
+const ARCHIVED_ONE: &str = "SELECT archived IS NOT NULL FROM";
+/// The archived state lookup of a Delete record's targets, a batch.
+const ARCHIVED_BATCH: &str =
+  "SELECT id FROM secrets WHERE id = ANY($1) AND archived";
+/// The environment name snapshot of the records.
+const ENVIRONMENT_NAMES: &str = "path FROM environments WHERE id";
+
+/// The provider lookups of the change events.
+const PROVIDER_LOOKUPS: &str = "FROM providers WHERE id";
+/// The change events' lookup of the provider kinds.
+const PROVIDER_KINDS: &str = "kind FROM providers";
+
+/// The change events of the provider writes, computed before the
+/// write resolves (so before its gate) whenever a device is
+/// connected, look the providers' kinds up in one query over the
+/// distinct ids, however many a batch names (one lookup per id,
+/// one after the other, before). The events stay as they were:
+/// none for providers serving no secrets, the coarse one when one
+/// does or an id names no provider.
+pub(super) async fn provider_events_suite() {
+  use cicada_client::{
+    api::ws::ChangeEvent,
+    entities::provider::{ProviderId, ProviderKind},
+  };
+
+  use crate::api::write::{WriteRequest, dispatch};
+
+  let provider = async |name: &str, kind: ProviderKind| {
+    query::provider::create_provider(
+      query::provider::CreateProviderQuery {
+        auth_endpoint: None,
+        kms_id: None,
+        namespace: None,
+        kv_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        cache_ttl_secs: 120,
+        credential_id: None,
+        id: crate::db::sql::new_id(),
+        name: String::from(name),
+        kind,
+        endpoint: String::from("https://pev.example.com"),
+        poll_interval_secs: 60,
+        token_path: Some(String::from("/run/secrets/pev-token")),
+        encryption_key: None,
+        credential: None,
+        jwt_path: None,
+      },
+    )
+    .await
+    .unwrap()
+    .id
+  };
+  let mut git = Vec::new();
+  for i in 0..3 {
+    git.push(
+      provider(&format!("pev-git-{i}"), ProviderKind::Git).await,
+    );
+  }
+  let vault = provider("pev-vault", ProviderKind::Vault).await;
+  let batch = |ids: Vec<ProviderId>| {
+    WriteRequest::BatchDeleteProviders(BatchDeleteProviders { ids })
+  };
+  let coarse =
+    vec![ChangeEvent::EnvironmentsChanged { ids: Vec::new() }];
+
+  // The events, from one lookup each.
+  let many =
+    git.iter().cycle().take(3_000).cloned().collect::<Vec<_>>();
+  for (what, request, events) in [
+    (
+      "git providers, each named a thousand times",
+      batch(many.clone()),
+      Vec::new(),
+    ),
+    (
+      "a secret provider among them",
+      batch(vec![git[0].clone(), vault.clone(), git[1].clone()]),
+      coarse.clone(),
+    ),
+    (
+      "an id of no provider",
+      batch(vec![git[0].clone(), ProviderId::from_u128(0xfeed)]),
+      coarse.clone(),
+    ),
+    (
+      "one git provider",
+      WriteRequest::DeleteProvider(DeleteProvider {
+        id: git[2].clone(),
+      }),
+      Vec::new(),
+    ),
+  ] {
+    let (computed, counts) =
+      statements(&[PROVIDER_KINDS], request.change_events()).await;
+    assert_eq!(computed, events, "{what}");
+    assert_eq!(counts, [1], "{what}");
+  }
+
+  // A refused batch of many ids with a device connected: the events,
+  // computed before the gate, take one lookup, and the audit's name
+  // snapshot another, however many ids it names.
+  let watcher = connected_device("pev-watcher", &[]).await;
+  let nobody = user_client("pev-nobody", false, Vec::new()).await;
+  let (result, counts) = statements(&[PROVIDER_LOOKUPS], async {
+    dispatch(batch(many), nobody, TEST_IP, None, None, None, None)
+      .await
+  })
+  .await;
+  assert_eq!(result.unwrap_err().status, StatusCode::FORBIDDEN);
+  assert_eq!(counts, [2], "kinds, names");
+  crate::ws::registry::remove(&watcher);
+  query::device::delete_device(watcher.device.id.0.clone())
+    .await
+    .unwrap();
+  for id in git.iter().chain([&vault]) {
+    query::provider::batch_delete_providers(vec![id.clone()])
+      .await
+      .unwrap();
+    query::provider::batch_delete_providers(vec![id.clone()])
+      .await
+      .unwrap();
+  }
 }
 
 /// BatchDeleteNodes answers in request order: the nodes the request
@@ -1859,6 +2491,7 @@ pub(super) async fn batch_answer_order_suite() {
     secrets.push(
       query::secret::create_secret_without_data(
         query::secret::CreateSecretQuery {
+          checkpoint_retention: None,
           name: String::from(name),
           environment: env.clone(),
           description: String::new(),
@@ -2058,7 +2691,7 @@ pub(super) async fn batch_answer_order_suite() {
     .unwrap();
     checkpoints.push(
       query::checkpoint::create_checkpoint_on(
-        crate::db::pool(),
+        &mut crate::db::pool().acquire().await.unwrap(),
         checkpoint,
       )
       .await
@@ -2265,4 +2898,130 @@ pub(super) async fn batch_answer_order_suite() {
   purge_fs(&fs.id).await;
   purge_env(&env).await;
   purge_key(&key.id).await;
+}
+
+/// A span field: the span's name, the field's and its value.
+type SpanField = (&'static str, String, String);
+
+/// The fields of the spans opened while set as this thread's default
+/// subscriber (see [span_fields]).
+struct SpanFields(std::sync::Arc<std::sync::Mutex<Vec<SpanField>>>);
+
+impl tracing::Subscriber for SpanFields {
+  fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.is_span()
+  }
+  fn new_span(
+    &self,
+    attributes: &tracing::span::Attributes<'_>,
+  ) -> tracing::span::Id {
+    struct Fields<'a>(&'static str, &'a mut Vec<SpanField>);
+    impl tracing::field::Visit for Fields<'_> {
+      fn record_debug(
+        &mut self,
+        field: &tracing::field::Field,
+        value: &dyn std::fmt::Debug,
+      ) {
+        self.1.push((
+          self.0,
+          field.name().into(),
+          format!("{value:?}"),
+        ));
+      }
+    }
+    let mut fields = self.0.lock().unwrap();
+    attributes
+      .record(&mut Fields(attributes.metadata().name(), &mut fields));
+    tracing::span::Id::from_u64(1)
+  }
+  fn record(
+    &self,
+    _: &tracing::span::Id,
+    _: &tracing::span::Record<'_>,
+  ) {
+  }
+  fn record_follows_from(
+    &self,
+    _: &tracing::span::Id,
+    _: &tracing::span::Id,
+  ) {
+  }
+  fn event(&self, _: &tracing::Event<'_>) {}
+  fn enter(&self, _: &tracing::span::Id) {}
+  fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The fields the spans `f` opens record, see [SpanFields].
+async fn span_fields(f: impl Future) -> Vec<SpanField> {
+  let fields = std::sync::Arc::default();
+  let guard = tracing::subscriber::set_default(SpanFields(
+    std::sync::Arc::clone(&fields),
+  ));
+  f.await;
+  drop(guard);
+  std::mem::take(&mut fields.lock().unwrap())
+}
+
+/// C4a-also-2: a handler span records what the client chose (an id,
+/// a batch of them, a name, a list) bounded: a 2 MiB junk id makes a
+/// field of under a hundred bytes, not a 2 MiB one in every log line
+/// and trace export of the request.
+pub(super) async fn span_bounds_suite() {
+  use cicada_client::entities::{
+    encryption_key::EncryptionKeyId, environment::EnvironmentId,
+  };
+  let admin =
+    write_args(user_client("spb-admin", true, Vec::new()).await);
+  let junk = "x".repeat(2 * 1024 * 1024);
+  let shown = format!("{}… (2097152 bytes)", "x".repeat(64));
+  let fields = span_fields(async {
+    // Refused (onto itself, ids that do not exist): only the spans
+    // matter here.
+    let _ = RotateEncryptionKey {
+      from: EncryptionKeyId(junk.clone()),
+      to: EncryptionKeyId(junk.clone()),
+    }
+    .resolve(&admin)
+    .await;
+    let _ = BatchDeleteEnvironments {
+      ids: vec![
+        EnvironmentId(junk.clone()),
+        EnvironmentId(junk.clone()),
+      ],
+    }
+    .resolve(&admin)
+    .await;
+    let _ = AssignUserGroups {
+      user: junk.clone(),
+      add: vec![junk.clone()],
+      remove: Vec::new(),
+    }
+    .resolve(&admin)
+    .await;
+  })
+  .await;
+  let field = |span: &str, name: &str| {
+    fields
+      .iter()
+      .find(|(s, n, _)| *s == span && n == name)
+      .map(|(_, _, value)| value.as_str())
+      .unwrap_or_else(|| panic!("no {span} span field {name}"))
+  };
+  // Strings are recorded as `str`, shown quoted by `{:?}` here.
+  let quoted = format!("{shown:?}");
+  assert_eq!(field("RotateEncryptionKey", "from"), quoted);
+  assert_eq!(field("RotateEncryptionKey", "to"), quoted);
+  assert_eq!(
+    field("BatchDeleteEnvironments", "ids"),
+    format!("{:?}", format!("{}… (4194305 bytes)", "x".repeat(64)))
+  );
+  assert_eq!(field("AssignUserGroups", "user"), quoted);
+  // A list keeps its debug form, cut the same way.
+  assert_eq!(
+    field("AssignUserGroups", "add"),
+    format!("[\"{}… (2097156 bytes)", "x".repeat(62))
+  );
+  for (span, name, value) in &fields {
+    assert!(value.len() < 200, "{span} records {name} unbounded");
+  }
 }

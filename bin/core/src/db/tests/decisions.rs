@@ -455,6 +455,184 @@ pub(super) async fn uninitialized_key_node_read_suite() {
   purge_key(&created.id).await;
 }
 
+/// D-C6 (C3-7): the reads serving a secret's value (GetSecret,
+/// FindSecret) answer 409 for a secret whose encryption key awaits
+/// initialization, naming the key and the secret (the cause
+/// `is_not_initialized` sees), as GetNode / FindNode answer a file
+/// (D28) and the exports refuse it: `data: null` with a 200 could be
+/// taken for an empty secret (a secret created without a value
+/// holds the empty one, refused alike). The metadata reads
+/// (GetSecretInfo, ListSecrets) and a write's answer stay lenient;
+/// once the key is initialized the value reads again.
+pub(super) async fn uninitialized_key_secret_read_suite() {
+  use cicada_client::{
+    api::read::{FindSecret, GetSecret, GetSecretInfo, ListSecrets},
+    entities::encryption_key::EncryptionKeyKind,
+  };
+
+  let admin =
+    user_client("cold-secret-admin", true, Vec::new()).await;
+  let writes = || write_args(admin.clone());
+  let created = CreateEncryptionKey {
+    kms: false,
+    cipher: None,
+    name: String::from("cold-secret-key"),
+    kind: EncryptionKeyKind::Memory,
+    key: None,
+    path: None,
+    provider: None,
+    key_id: None,
+    default: false,
+    app: false,
+    parts: Vec::new(),
+  }
+  .resolve(&writes())
+  .await
+  .unwrap();
+  let material = created.key.clone().unwrap();
+  let env = CreateEnvironment {
+    name: String::from("cold-secret-env"),
+    parent: None,
+    description: String::new(),
+    encryption_key: Some(created.id.clone()),
+    checkpoint_retention: None,
+  }
+  .resolve(&writes())
+  .await
+  .unwrap();
+  let create = |name: &str, data: Option<&str>| CreateSecret {
+    name: String::from(name),
+    environment: env.id.clone(),
+    description: String::new(),
+    data: data.map(String::from),
+    checkpoint_name: None,
+    checkpoint_description: None,
+    checkpoint_retention: None,
+  };
+  let secret = create("DB_PASSWORD", Some("hunter2"))
+    .resolve(&writes())
+    .await
+    .unwrap();
+  let blank =
+    create("NOT_SET", None).resolve(&writes()).await.unwrap();
+  assert_eq!(blank.data.as_deref(), Some(""));
+  UninitializeEncryptionKey {
+    id: created.id.clone(),
+  }
+  .resolve(&writes())
+  .await
+  .unwrap();
+
+  let reads = read_args(admin.clone());
+  let refused = |case: &str, err: mogh_error::Error| {
+    assert_eq!(err.status, StatusCode::CONFLICT, "{case}");
+    assert!(
+      crate::encryption::is_not_initialized(&err),
+      "{case}: {:#}",
+      err.error
+    );
+    assert_eq!(
+      err.error.to_string(),
+      "Encryption key 'cold-secret-key' awaits initialization: the \
+       value of secret 'DB_PASSWORD' cannot be read until it is \
+       initialized",
+      "{case}"
+    );
+  };
+  refused(
+    "GetSecret",
+    GetSecret {
+      id: secret.id.clone(),
+    }
+    .resolve(&reads)
+    .await
+    .expect_err("GetSecret served the secret"),
+  );
+  let blank_refused = GetSecret {
+    id: blank.id.clone(),
+  }
+  .resolve(&reads)
+  .await
+  .expect_err("GetSecret served the empty value as known");
+  assert_eq!(blank_refused.status, StatusCode::CONFLICT);
+  for environment in
+    [env.id.0.clone(), String::from("cold-secret-env")]
+  {
+    refused(
+      &format!("FindSecret in {environment}"),
+      FindSecret {
+        name: String::from("DB_PASSWORD"),
+        environment,
+      }
+      .resolve(&reads)
+      .await
+      .expect_err("FindSecret served the secret"),
+    );
+  }
+
+  // The metadata reads and a write's answer: as before.
+  GetSecretInfo {
+    id: secret.id.clone(),
+  }
+  .resolve(&reads)
+  .await
+  .unwrap();
+  assert_eq!(
+    ListSecrets {
+      environments: vec![env.id.clone()],
+      terms: Vec::new(),
+      limit: None,
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+      local_only: false,
+    }
+    .resolve(&reads)
+    .await
+    .unwrap()
+    .secrets
+    .len(),
+    2
+  );
+  let updated = UpdateSecret {
+    id: secret.id.clone(),
+    name: None,
+    environment: None,
+    description: Some(String::from("the database's")),
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
+  }
+  .resolve(&writes())
+  .await
+  .unwrap();
+  assert_eq!(
+    (updated.description.as_str(), updated.data),
+    ("the database's", None)
+  );
+
+  InitializeEncryptionKey {
+    id: created.id.clone(),
+    key: material,
+  }
+  .resolve(&writes())
+  .await
+  .unwrap();
+  assert_eq!(
+    GetSecret {
+      id: secret.id.clone(),
+    }
+    .resolve(&reads)
+    .await
+    .unwrap()
+    .data
+    .as_deref(),
+    Some("hunter2")
+  );
+
+  purge_env(&env.id).await;
+  purge_key(&created.id).await;
+}
+
 /// D18 (C5-6): Vault providers take a `namespace` (sent as
 /// `X-Vault-Namespace` with every request: the mock refuses one
 /// without it), a `kv_mount` (a nested one here: the mapping's and
@@ -1289,6 +1467,41 @@ pub(super) async fn recent_login_suite() {
     }
     .resolve(&fresh)
     .await,
+  );
+  // Whitelists read as requests are checked against them
+  // (mogh_request_ip's whitelist_widened): an IPv4-mapped entry is
+  // the IPv4 network it lets in, which an IPv6 only whitelist
+  // doesn't hold, and a stored whitelist with an entry which doesn't
+  // parse lets nothing in, so any new one widens it.
+  let whitelist = |entries: &[&str]| UpdateUser {
+    cidr_whitelist: Some(
+      entries.iter().map(|entry| entry.to_string()).collect(),
+    ),
+    ..update_user()
+  };
+  passes(
+    "UpdateUser IPv6 only, fresh",
+    whitelist(&["::/0"]).resolve(&fresh).await,
+  );
+  reauthenticate(
+    "UpdateUser IPv4-mapped over IPv6 only",
+    whitelist(&["::ffff:10.0.0.0/104"]).resolve(&stale).await,
+  );
+  sqlx::query(
+    "UPDATE users SET cidr_whitelist = ARRAY['10.0.0.0/8', 'nope'] \
+     WHERE id = $1",
+  )
+  .bind(crate::db::sql::parse_id::<UserId>(&target.id.0).unwrap())
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  reauthenticate(
+    "UpdateUser over a whitelist which doesn't parse",
+    whitelist(&["10.1.0.0/16"]).resolve(&stale).await,
+  );
+  passes(
+    "UpdateUser over a whitelist which doesn't parse, fresh",
+    whitelist(&["10.1.0.0/16"]).resolve(&fresh).await,
   );
   // The caller's own whitelist: narrowing, then widening it back.
   let own_whitelist = |list: Vec<String>| UpdateUser {

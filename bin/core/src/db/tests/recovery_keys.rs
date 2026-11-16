@@ -526,13 +526,15 @@ pub(super) async fn recovery_keys_suite() {
   // A disabled device: refused at authentication, and by the
   // transaction for a client admitted before the disable.
   set_enabled(&device, false).await.unwrap();
-  assert_eq!(
-    resolve_recovery(&recovery.public_key)
-      .await
-      .err()
-      .unwrap()
-      .status,
-    StatusCode::FORBIDDEN
+  let err =
+    resolve_recovery(&recovery.public_key).await.err().unwrap();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // In the device's own text, which its client tells it by.
+  assert!(
+    format!("{:#}", err.error)
+      .contains(cicada_client::entities::device::DEVICE_DISABLED),
+    "{:#}",
+    err.error
   );
   let err = RecoverDevice {
     public_key: new_key.clone(),

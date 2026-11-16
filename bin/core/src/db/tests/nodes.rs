@@ -8,6 +8,7 @@ pub(super) async fn nodes_suite()
   // Inode allocation starts at 2 under the root inode 1
   let folder =
     query::node::create_node(query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs.id.clone(),
       parent: 1,
       name: String::from("folder"),
@@ -21,6 +22,7 @@ pub(super) async fn nodes_suite()
   assert_eq!(folder.inode, 2);
 
   let file = query::node::create_node(query::node::CreateNodeQuery {
+    checkpoint_retention: None,
     filesystem: fs.id.clone(),
     parent: folder.inode,
     name: String::from("file.txt"),
@@ -37,6 +39,7 @@ pub(super) async fn nodes_suite()
   // Duplicate name under the same parent is rejected
   let duplicate =
     query::node::create_node(query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs.id.clone(),
       parent: folder.inode,
       name: String::from("file.txt"),
@@ -67,6 +70,7 @@ pub(super) async fn nodes_suite()
 
   // Children listing: folders before files, then by name
   let sub = query::node::create_node(query::node::CreateNodeQuery {
+    checkpoint_retention: None,
     filesystem: fs.id.clone(),
     parent: folder.inode,
     name: String::from("a-sub"),
@@ -131,14 +135,10 @@ pub(super) async fn nodes_suite()
 
   // Cross-filesystem move re-homes the whole subtree with new inodes
   let moved = query::node::move_node(
-    cicada_client::api::write::MoveNode {
-      id: folder.id.clone(),
-      filesystem: Some(fs2.id.clone()),
-      parent: None,
-      interpolated: None,
-      environments: Vec::new(),
-    },
+    &folder.id,
     &fs.id,
+    &fs2.id,
+    query::node::ROOT_INODE,
   )
   .await
   .unwrap();
@@ -180,14 +180,10 @@ pub(super) async fn nodes_suite()
   // Move validation: a folder cannot move into its own subtree
   // (would detach it from the root as an unreachable cycle).
   let err = query::node::move_node(
-    cicada_client::api::write::MoveNode {
-      id: moved.id.clone(),
-      filesystem: Some(fs2.id.clone()),
-      parent: Some(moved_sub.inode),
-      interpolated: None,
-      environments: Vec::new(),
-    },
+    &moved.id,
     &fs2.id,
+    &fs2.id,
+    moved_sub.inode,
   )
   .await
   .unwrap_err();
@@ -195,45 +191,29 @@ pub(super) async fn nodes_suite()
 
   // The destination must be a folder...
   let err = query::node::move_node(
-    cicada_client::api::write::MoveNode {
-      id: moved_sub.id.clone(),
-      filesystem: None,
-      parent: Some(moved_file.inode),
-      interpolated: None,
-      environments: Vec::new(),
-    },
+    &moved_sub.id,
     &fs2.id,
+    &fs2.id,
+    moved_file.inode,
   )
   .await
   .unwrap_err();
   assert!(format!("{err:?}").contains("not a folder"), "{err:?}");
 
   // ...and must exist.
-  let err = query::node::move_node(
-    cicada_client::api::write::MoveNode {
-      id: moved_sub.id.clone(),
-      filesystem: None,
-      parent: Some(999_999),
-      interpolated: None,
-      environments: Vec::new(),
-    },
-    &fs2.id,
-  )
-  .await
-  .unwrap_err();
+  let err =
+    query::node::move_node(&moved_sub.id, &fs2.id, &fs2.id, 999_999)
+      .await
+      .unwrap_err();
   assert!(format!("{err:?}").contains("not found"), "{err:?}");
 
   // Passing the node's own filesystem is normalized to a simple
   // reparent: the subtree keeps its inodes.
   let refiled = query::node::move_node(
-    cicada_client::api::write::MoveNode {
-      id: moved_file.id.clone(),
-      filesystem: Some(fs2.id.clone()),
-      parent: Some(moved_sub.inode),
-      interpolated: None,
-      environments: Vec::new(),
-    },
+    &moved_file.id,
     &fs2.id,
+    &fs2.id,
+    moved_sub.inode,
   )
   .await
   .unwrap();
@@ -317,6 +297,7 @@ pub(super) async fn inode_allocation_suite() {
     let filesystem = fs.id.clone();
     async move {
       query::node::create_node(query::node::CreateNodeQuery {
+        checkpoint_retention: None,
         filesystem,
         parent: 1,
         name: format!("inode-{i}"),
@@ -354,6 +335,7 @@ pub(super) async fn inode_allocation_suite() {
   .await
   .unwrap();
   let next = query::node::create_node(query::node::CreateNodeQuery {
+    checkpoint_retention: None,
     filesystem: fs.id.clone(),
     parent: 1,
     name: String::from("inode-after-purge"),
@@ -402,8 +384,9 @@ pub(super) async fn node_writes_suite() {
     encryption::{Interpolation, decrypt_node, encrypt_data},
   };
 
-  let admin =
-    write_args(user_client("copy-admin", true, Vec::new()).await);
+  let admin_client =
+    user_client("copy-admin", true, Vec::new()).await;
+  let admin = write_args(admin_client.clone());
   let user =
     write_args(user_client("copy-user", false, Vec::new()).await);
   let key = seeded_memory_key("copy-key", 61).await;
@@ -567,6 +550,8 @@ pub(super) async fn node_writes_suite() {
       "CreateFilesystem {name:?}"
     );
     let err = UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: fs.id.clone(),
       name: Some(String::from(name)),
@@ -898,11 +883,11 @@ pub(super) async fn node_writes_suite() {
   // `FOR KEY SHARE` waits on the `FOR UPDATE`); a reader looking
   // meanwhile must find no row at all. A create committing the row
   // first and writing the data second shows the row without data.
-  async fn write_while_key_locked<T>(
+  async fn write_while_key_locked<T: Send + 'static>(
     key: &cicada_client::entities::encryption_key::EncryptionKeyId,
     fs: &FilesystemId,
     name: &str,
-    write: impl std::future::Future<Output = T>,
+    write: impl std::future::Future<Output = T> + Send + 'static,
   ) -> (T, Option<bool>) {
     let mut blocker = crate::db::pool().begin().await.unwrap();
     sqlx::query(
@@ -912,56 +897,42 @@ pub(super) async fn node_writes_suite() {
     .execute(&mut *blocker)
     .await
     .unwrap();
-    let fs = crate::db::sql::id_uuid(fs).unwrap();
-    let name = name.to_string();
-    let observe = async move {
-      let mut waiting = false;
-      for _ in 0..250 {
-        waiting = sqlx::query_scalar::<_, bool>(
-          "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
-           WHERE datname = current_database()
-             AND wait_event_type = 'Lock')",
-        )
-        .fetch_one(crate::db::pool())
-        .await
-        .unwrap();
-        if waiting {
-          break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20))
-          .await;
-      }
-      assert!(waiting, "the write never waited on the key's lock");
-      // Some(false): the row without its data.
-      let seen = sqlx::query_scalar::<_, bool>(
-        "SELECT data_data IS NOT NULL FROM nodes
-         WHERE filesystem = $1 AND name = $2 AND archived IS NULL",
-      )
-      .bind(fs)
-      .bind(name)
-      .fetch_optional(crate::db::pool())
-      .await
-      .unwrap();
-      blocker.rollback().await.unwrap();
-      seen
-    };
-    tokio::join!(write, observe)
+    let write = tokio::spawn(write);
+    assert_blocked(
+      &write,
+      &[backend_pid(&mut blocker).await],
+      "the write under the locked key",
+    )
+    .await;
+    // Some(false): the row without its data.
+    let seen = sqlx::query_scalar::<_, bool>(
+      "SELECT data_data IS NOT NULL FROM nodes
+       WHERE filesystem = $1 AND name = $2 AND archived IS NULL",
+    )
+    .bind(crate::db::sql::id_uuid(fs).unwrap())
+    .bind(name)
+    .fetch_optional(crate::db::pool())
+    .await
+    .unwrap();
+    blocker.rollback().await.unwrap();
+    (write.await.unwrap(), seen)
   }
-  let (created, seen) = write_while_key_locked(
-    &key.id,
-    &fs.id,
-    "atomic.txt",
-    CreateNode {
-      filesystem: fs.id.clone(),
-      parent: 1,
-      name: String::from("atomic.txt"),
-      kind: NodeKind::File,
-      data: Some(String::from("all at once")),
-      ..Default::default()
-    }
-    .resolve(&admin),
-  )
-  .await;
+  let (created, seen) =
+    write_while_key_locked(&key.id, &fs.id, "atomic.txt", {
+      let (create, args) = (
+        CreateNode {
+          filesystem: fs.id.clone(),
+          parent: 1,
+          name: String::from("atomic.txt"),
+          kind: NodeKind::File,
+          data: Some(String::from("all at once")),
+          ..Default::default()
+        },
+        write_args(admin_client.clone()),
+      );
+      async move { create.resolve(&args).await }
+    })
+    .await;
   assert_eq!(seen, None, "the file was visible before its data");
   let created = created.unwrap();
   assert_eq!(created.data.as_deref(), Some("all at once"));
@@ -978,18 +949,19 @@ pub(super) async fn node_writes_suite() {
     .0,
     1
   );
-  let (copied, seen) = write_while_key_locked(
-    &key.id,
-    &fs.id,
-    "atomic-copy.txt",
-    CopyNode {
-      id: created.id.clone(),
-      name: String::from("atomic-copy.txt"),
-      parent: None,
-    }
-    .resolve(&admin),
-  )
-  .await;
+  let (copied, seen) =
+    write_while_key_locked(&key.id, &fs.id, "atomic-copy.txt", {
+      let (copy, args) = (
+        CopyNode {
+          id: created.id.clone(),
+          name: String::from("atomic-copy.txt"),
+          parent: None,
+        },
+        write_args(admin_client.clone()),
+      );
+      async move { copy.resolve(&args).await }
+    })
+    .await;
   assert_eq!(seen, None, "the copy was visible before its data");
   assert_eq!(copied.unwrap().data.as_deref(), Some("all at once"));
 
@@ -1030,11 +1002,13 @@ pub(super) async fn node_writes_suite() {
   );
   // Initialized again, the contents are as they were, and the
   // byte write lands on them.
-  crate::encryption::encryption_keys().insert(
-    key.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [61; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &key.id.0,
+      mogh_encryption::Key::from_bytes(&mut [61; 32]),
+      Default::default(),
+    )
+    .unwrap();
   let read = || async {
     decrypt_node(
       query::node::get_node(&kept.id.0).await.unwrap(),
@@ -1071,50 +1045,39 @@ pub(super) async fn node_writes_suite() {
     .execute(&mut *blocker)
     .await
     .unwrap();
-  let write = UpdateNodeDataBytes {
-    filesystem: fs.id.clone(),
-    inode: kept.inode,
-    data: b"J".to_vec(),
-    offset: 0,
-    ..Default::default()
-  }
-  .resolve(&admin);
-  let interleave = {
-    let (key, kept) = (key.id.clone(), kept.id.clone());
-    async move {
-      let mut waiting = false;
-      for _ in 0..250 {
-        waiting = sqlx::query_scalar::<_, bool>(
-          "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
-           WHERE datname = current_database()
-             AND wait_event_type = 'Lock')",
-        )
-        .fetch_one(crate::db::pool())
-        .await
-        .unwrap();
-        if waiting {
-          break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20))
-          .await;
-      }
-      assert!(waiting, "the byte write never waited on the node");
-      let appended = encrypt_data(&key.0, b"hello world!", &kept.0)
-        .await
-        .unwrap();
-      query::node::update_node_data_on(
-        &mut *blocker,
-        kept,
-        key,
-        appended,
-        12,
-      )
-      .await
-      .unwrap();
-      blocker.commit().await.unwrap();
-    }
+  let write = {
+    let (write, args) = (
+      UpdateNodeDataBytes {
+        filesystem: fs.id.clone(),
+        inode: kept.inode,
+        data: b"J".to_vec(),
+        offset: 0,
+        ..Default::default()
+      },
+      write_args(admin_client.clone()),
+    );
+    tokio::spawn(async move { write.resolve(&args).await })
   };
-  let (written, ()) = tokio::join!(write, interleave);
+  assert_blocked(
+    &write,
+    &[backend_pid(&mut blocker).await],
+    "the byte write",
+  )
+  .await;
+  let appended = encrypt_data(&key.id.0, b"hello world!", &kept.id.0)
+    .await
+    .unwrap();
+  query::node::update_node_data_on(
+    &mut *blocker,
+    kept.id.clone(),
+    key.id.clone(),
+    appended,
+    12,
+  )
+  .await
+  .unwrap();
+  blocker.commit().await.unwrap();
+  let written = write.await.unwrap();
   assert_eq!(written.unwrap().data.as_deref(), Some("Jello world!"));
   assert_eq!(read().await.as_deref(), Some("Jello world!"));
 
@@ -1351,6 +1314,7 @@ pub(super) async fn node_size_suite() {
   let env = environment("size-env").await;
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("size-secret"),
       environment: env.clone(),
       description: String::new(),
@@ -1444,6 +1408,7 @@ pub(super) async fn interpolation_delimiters_suite() {
   .unwrap();
   let env =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("delim-env"),
       description: String::new(),
@@ -1453,6 +1418,7 @@ pub(super) async fn interpolation_delimiters_suite() {
     .unwrap()
     .id;
   CreateSecret {
+    checkpoint_retention: None,
     name: String::from("PORT"),
     environment: env.clone(),
     description: String::new(),
@@ -1513,6 +1479,59 @@ pub(super) async fn interpolation_delimiters_suite() {
     "ports = [1, 5432]\nlit = \"[[PORT]]\"\n"
   );
 
+  // Contents that do not interpolate with the environments named
+  // are the request's problem (400), never a server fault (500): a
+  // missing secret, with or without a `:?` message, an invalid
+  // missing behavior, a nested placeholder.
+  for (name, data, expected) in [
+    (
+      "missing.toml",
+      "a = [[DELIM_MISSING]]",
+      "Missing secret 'DELIM_MISSING'",
+    ),
+    (
+      "message.toml",
+      "a = [[DELIM_MISSING:?set it]]",
+      "with message: set it",
+    ),
+    (
+      "behavior.toml",
+      "a = [[DELIM_MISSING:!x]]",
+      "invalid missing behavior",
+    ),
+    ("nested.toml", "a = [[x [[PORT]]]]", "Nested placeholder"),
+  ] {
+    let file = CreateNode {
+      filesystem: fs.id.clone(),
+      parent: 1,
+      name: String::from(name),
+      kind: NodeKind::File,
+      interpolation: Some(InterpolationMode::Brackets),
+      data: Some(String::from(data)),
+      ..Default::default()
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+    let err = FindNode::with_inode(
+      fs.id.clone(),
+      file.inode,
+      true,
+      vec![String::from("delim-env")],
+    )
+    .resolve(&reader)
+    .await
+    .unwrap_err();
+    assert_eq!(
+      err.status,
+      mogh_error::StatusCode::BAD_REQUEST,
+      "{name}: {:#}",
+      err.error
+    );
+    let message = format!("{:#}", err.error);
+    assert!(message.contains(expected), "{name}: {message}");
+  }
+
   purge_fs(&fs.id).await;
   purge_env(&env).await;
   purge_key(&key.id).await;
@@ -1552,6 +1571,7 @@ pub(super) async fn interpolation_uninitialized_key_suite() {
       let name = name.to_string();
       async move {
         query::environment::create_environment(CreateEnvironment {
+          checkpoint_retention: None,
           parent,
           name,
           description: String::new(),
@@ -1577,6 +1597,7 @@ pub(super) async fn interpolation_uninitialized_key_suite() {
     (&other, "OUTRANKED", "from-other"),
   ] {
     CreateSecret {
+      checkpoint_retention: None,
       name: String::from(name),
       environment: environment.clone(),
       description: String::new(),
@@ -1691,14 +1712,10 @@ pub(super) async fn cross_filesystem_move_suite() {
     .unwrap();
 
   let moved = query::node::move_node(
-    cicada_client::api::write::MoveNode {
-      id: top.id.clone(),
-      filesystem: Some(target.id.clone()),
-      parent: None,
-      interpolated: None,
-      environments: Vec::new(),
-    },
+    &top.id,
     &source.id,
+    &target.id,
+    query::node::ROOT_INODE,
   )
   .await
   .unwrap();
@@ -1761,4 +1778,351 @@ pub(super) async fn cross_filesystem_move_suite() {
 
   purge_fs(&source.id).await;
   purge_fs(&target.id).await;
+}
+
+/// A node's path is at most `MAX_NODE_PATH_BYTES` (4096) bytes: a
+/// create, a rename, a move (MoveNode and an UpdateNode reparent), a
+/// copy, `move_children` and a restore landing a node beyond it are
+/// refused (400, naming the limit), a folder by the deepest path of
+/// its active subtree, and nothing lands; at the limit is fine. A
+/// node stored beyond it before the rule keeps working: read,
+/// written, moved to a shorter path, deleted. The folder sync
+/// refuses a created path beyond it.
+pub(super) async fn node_path_limit_suite() {
+  use axum::http::StatusCode;
+  use cicada_client::{
+    api::{
+      read::GetNode,
+      write::{
+        CopyNode, CreateNode, DeleteNode, MoveNode, RestoreNode,
+        SyncFilesystemFile, SyncFilesystemFiles, UpdateNode,
+        UpdateNodeData,
+      },
+    },
+    entities::node::MAX_NODE_PATH_BYTES,
+  };
+  use mogh_resolver::Resolve as _;
+
+  fn beyond<T>(result: mogh_error::Result<T>, what: &str) {
+    match result {
+      Ok(_) => panic!("{what} must be refused"),
+      Err(e) => {
+        assert_eq!(
+          e.status,
+          StatusCode::BAD_REQUEST,
+          "{what}: {:#}",
+          e.error
+        );
+        assert!(
+          format!("{:#}", e.error).contains("at most 4096 allowed"),
+          "{what} names the limit: {:#}",
+          e.error
+        );
+      }
+    }
+  }
+
+  assert_eq!(MAX_NODE_PATH_BYTES, 4096);
+  let admin =
+    write_args(user_client("plim-admin", true, Vec::new()).await);
+  let reader =
+    read_args(user_client("plim-reader", true, Vec::new()).await);
+  let key = seeded_memory_key("plim-key", 93).await;
+  let fs = keyed_filesystem("plim-fs", &key.id).await;
+  let name = |c: char, len: usize| c.to_string().repeat(len);
+  // `deep`: 16 nested folders of 250 bytes each, its path 4015
+  // bytes long. A name of 80 bytes below it is at the limit.
+  let mut deep =
+    node(&fs.id, 1, &name('a', 250), NodeKind::Folder).await;
+  for _ in 1..16 {
+    deep =
+      node(&fs.id, deep.inode, &name('a', 250), NodeKind::Folder)
+        .await;
+  }
+  assert_eq!(
+    query::node::node_path(&fs.id, deep.inode)
+      .await
+      .unwrap()
+      .len(),
+    4015
+  );
+  let create =
+    |parent: u64, name: String, kind: NodeKind| CreateNode {
+      filesystem: fs.id.clone(),
+      parent,
+      name,
+      kind,
+      ..Default::default()
+    };
+  let children = |parent: u64| {
+    let fs = fs.id.clone();
+    async move {
+      query::node::list_child_nodes(
+        fs,
+        parent,
+        &[],
+        Page::ALL,
+        Default::default(),
+      )
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|node| node.name)
+      .collect::<Vec<_>>()
+    }
+  };
+
+  // ==== create and rename ====
+  let at_limit = create(deep.inode, name('f', 80), NodeKind::File)
+    .resolve(&admin)
+    .await
+    .unwrap();
+  beyond(
+    create(deep.inode, name('g', 81), NodeKind::File)
+      .resolve(&admin)
+      .await,
+    "a file created one byte beyond the limit",
+  );
+  beyond(
+    create(deep.inode, name('g', 81), NodeKind::Folder)
+      .resolve(&admin)
+      .await,
+    "a folder created one byte beyond the limit",
+  );
+  let rename = |id: &NodeId, name: String| UpdateNode {
+    id: id.clone(),
+    name: Some(name),
+    ..Default::default()
+  };
+  beyond(
+    rename(&at_limit.id, name('f', 81)).resolve(&admin).await,
+    "a rename one byte beyond the limit",
+  );
+  rename(&at_limit.id, name('e', 80))
+    .resolve(&admin)
+    .await
+    .unwrap();
+  // A folder renamed: its deepest path counts. `g/<70>` below
+  // `deep` is 4088 bytes; `g` may grow by 8 bytes, not 9.
+  let g = node(&fs.id, deep.inode, "g", NodeKind::Folder).await;
+  node(&fs.id, g.inode, &name('h', 70), NodeKind::File).await;
+  beyond(
+    rename(&g.id, name('g', 10)).resolve(&admin).await,
+    "a folder's rename taking a path below it beyond the limit",
+  );
+  rename(&g.id, name('g', 9)).resolve(&admin).await.unwrap();
+
+  // ==== a folder landing with its subtree ====
+  // `src` holds `x/<250>`: 252 bytes below it. Landed in `deep` it
+  // is 4019 bytes, its deepest path 4272.
+  let src = node(&fs.id, 1, "src", NodeKind::Folder).await;
+  let x = node(&fs.id, src.inode, "x", NodeKind::Folder).await;
+  node(&fs.id, x.inode, &name('y', 250), NodeKind::File).await;
+  assert_eq!(
+    query::node::deepest_below(&fs.id, src.inode).await.unwrap(),
+    252
+  );
+  beyond(
+    MoveNode {
+      id: src.id.clone(),
+      filesystem: None,
+      parent: Some(deep.inode),
+      interpolated: None,
+      environments: Vec::new(),
+    }
+    .resolve(&admin)
+    .await,
+    "a folder moved where its subtree goes beyond the limit",
+  );
+  beyond(
+    UpdateNode {
+      id: src.id.clone(),
+      parent: Some(deep.inode),
+      ..Default::default()
+    }
+    .resolve(&admin)
+    .await,
+    "a folder reparented where its subtree goes beyond the limit",
+  );
+  beyond(
+    CopyNode {
+      id: src.id.clone(),
+      name: String::from("src"),
+      parent: Some(deep.inode),
+    }
+    .resolve(&admin)
+    .await,
+    "a folder copied where its subtree goes beyond the limit",
+  );
+  // `move_children`: `holder`'s child `src2` lands in `deep` with
+  // the same 252 bytes below it.
+  let holder = node(&fs.id, 1, "holder", NodeKind::Folder).await;
+  let src2 = node(&fs.id, holder.inode, "s2", NodeKind::Folder).await;
+  node(&fs.id, src2.inode, &name('z', 250), NodeKind::File).await;
+  beyond(
+    DeleteNode {
+      id: holder.id.clone(),
+      move_children: Some(deep.inode),
+      interpolated: false,
+      environments: Vec::new(),
+    }
+    .resolve(&admin)
+    .await,
+    "move_children landing a subtree beyond the limit",
+  );
+  let mut held = children(deep.inode).await;
+  held.sort();
+  assert_eq!(held, [name('e', 80), name('g', 9)], "nothing landed");
+  assert!(
+    query::node::get_node(&holder.id.0)
+      .await
+      .unwrap()
+      .archived
+      .is_none()
+  );
+  // The same subtree fits one level up: the deepest path counts,
+  // not the folder's own.
+  let parent_of_deep =
+    query::node::get_node(&deep.id.0).await.unwrap().parent;
+  MoveNode {
+    id: src.id.clone(),
+    filesystem: None,
+    parent: Some(parent_of_deep),
+    interpolated: None,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+
+  // ==== restore ====
+  // The restored file takes a ` (restored)` name next to an active
+  // sibling holding its own: 4107 bytes, refused, still archived.
+  DeleteNode {
+    id: at_limit.id.clone(),
+    move_children: None,
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  create(deep.inode, name('e', 80), NodeKind::File)
+    .resolve(&admin)
+    .await
+    .unwrap();
+  let restore = || RestoreNode {
+    id: at_limit.id.clone(),
+    interpolated: false,
+    environments: Vec::new(),
+  };
+  beyond(
+    restore().resolve(&admin).await,
+    "a restore under a ` (restored)` name beyond the limit",
+  );
+  let stored = query::node::get_node(&at_limit.id.0).await.unwrap();
+  assert!(stored.archived.is_some(), "rolled back: still archived");
+  assert_eq!(stored.name, name('e', 80));
+  // Once the sibling is gone it comes back under its own name.
+  let sibling = query::node::list_child_nodes(
+    fs.id.clone(),
+    deep.inode,
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap()
+  .into_iter()
+  .find(|node| node.name == name('e', 80))
+  .unwrap();
+  DeleteNode {
+    id: sibling.id.clone(),
+    move_children: None,
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  restore().resolve(&admin).await.unwrap();
+
+  // ==== a node stored beyond the limit before the rule ====
+  let legacy =
+    node(&fs.id, deep.inode, &name('l', 200), NodeKind::File).await;
+  UpdateNodeData {
+    id: legacy.id.clone(),
+    data: String::from("still written"),
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  let read = GetNode {
+    id: legacy.id.clone(),
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&reader)
+  .await
+  .unwrap();
+  assert_eq!(read.data.as_deref(), Some("still written"));
+  beyond(
+    rename(&legacy.id, name('l', 199)).resolve(&admin).await,
+    "a rename of a node beyond the limit still beyond it",
+  );
+  let moved = MoveNode {
+    id: legacy.id.clone(),
+    filesystem: None,
+    parent: Some(1),
+    interpolated: None,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(moved.parent, 1, "moved to a shorter path");
+  let legacy_too =
+    node(&fs.id, deep.inode, &name('m', 200), NodeKind::File).await;
+  DeleteNode {
+    id: legacy_too.id.clone(),
+    move_children: None,
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+
+  // ==== the folder sync ====
+  let deep_path =
+    query::node::node_path(&fs.id, deep.inode).await.unwrap();
+  let sync = |files: &[&str]| SyncFilesystemFiles {
+    filesystem: fs.id.clone(),
+    path: deep_path.clone(),
+    files: files
+      .iter()
+      .map(|path| SyncFilesystemFile {
+        path: path.to_string(),
+        data: String::from("synced"),
+        perm: None,
+        interpolation: None,
+      })
+      .collect(),
+    delete_unlisted: false,
+  };
+  let at = format!("s/{}", name('s', 78));
+  let past = format!("s/{}", name('t', 79));
+  beyond(
+    sync(&[&at, &past]).resolve(&admin).await,
+    "a folder sync creating a path beyond the limit",
+  );
+  assert!(
+    !children(deep.inode).await.contains(&String::from("s")),
+    "nothing created"
+  );
+  let synced = sync(&[&at]).resolve(&admin).await.unwrap();
+  assert_eq!(synced.created.len(), 1);
+
+  purge_fs(&fs.id).await;
 }

@@ -288,6 +288,8 @@ pub(super) async fn provider_kinds_suite() {
   let fs = filesystem("pk-fs").await;
   refused(
     UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: fs.id.clone(),
       name: None,
       checkpointing: None,

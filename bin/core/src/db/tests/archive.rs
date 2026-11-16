@@ -24,6 +24,7 @@ pub(super) async fn batch_restore_suite() {
   let fs = filesystem("batch-restore-fs").await;
   let create = |parent: u64, name: &str, kind: NodeKind| {
     query::node::create_node(query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs.id.clone(),
       parent,
       name: String::from(name),
@@ -202,6 +203,7 @@ pub(super) async fn batch_restore_suite() {
   // Environments: admin only.
   let env =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("batch-restore-env"),
       description: String::new(),
@@ -246,6 +248,7 @@ pub(super) async fn archive_suite() {
 
   let create_node = |filesystem, parent, name: &str, kind| {
     query::node::create_node(query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem,
       parent,
       name: name.to_string(),
@@ -490,6 +493,7 @@ pub(super) async fn archive_suite() {
   let unrelated_env = environment("unrelated-env").await;
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("api-key"),
       environment: archive_env.clone(),
       description: String::new(),
@@ -538,6 +542,7 @@ pub(super) async fn archive_suite() {
   // The (name, environment) is free again, so restore renames
   query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("api-key"),
       environment: archive_env.clone(),
       description: String::new(),
@@ -571,6 +576,7 @@ pub(super) async fn archive_suite() {
     let create = || {
       query::secret::create_secret_without_data(
         query::secret::CreateSecretQuery {
+          checkpoint_retention: None,
           name: String::from(name),
           environment: archive_env.clone(),
           description: String::new(),
@@ -831,6 +837,7 @@ pub(super) async fn environments_suite(
 
   let env =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("env-suite"),
       description: String::from("environment suite"),
@@ -840,6 +847,7 @@ pub(super) async fn environments_suite(
     .unwrap();
   let duplicate =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("env-suite"),
       description: String::new(),
@@ -867,6 +875,7 @@ pub(super) async fn environments_suite(
   // carry counts as unrotated.
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("env-suite-secret"),
       environment: env.id.clone(),
       description: String::new(),
@@ -901,6 +910,8 @@ pub(super) async fn environments_suite(
   );
   // Adopting the key clears the count.
   query::environment::update_environment(&UpdateEnvironment {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     parent: None,
     id: env.id.clone(),
     name: None,
@@ -956,6 +967,7 @@ pub(super) async fn environments_suite(
   // renames.
   let usurper =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("env-suite"),
       description: String::new(),
@@ -1060,6 +1072,7 @@ pub(super) async fn batch_restore_families_suite() {
   let key = seeded_memory_key("brf-key", 31).await;
   let env =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("brf-env"),
       description: String::new(),
@@ -1071,6 +1084,7 @@ pub(super) async fn batch_restore_families_suite() {
   for (name, value) in [("brf-a", "alpha"), ("brf-b", "beta")] {
     let secret = query::secret::create_secret_without_data(
       query::secret::CreateSecretQuery {
+        checkpoint_retention: None,
         name: String::from(name),
         environment: env.id.clone(),
         description: String::new(),
@@ -1211,6 +1225,7 @@ pub(super) async fn batch_restore_families_suite() {
   for _ in 0..2 {
     let twin = query::secret::create_secret_without_data(
       query::secret::CreateSecretQuery {
+        checkpoint_retention: None,
         name: String::from("brf-twin"),
         environment: env.id.clone(),
         description: String::new(),
@@ -1545,9 +1560,10 @@ pub(super) async fn batch_permission_filter_suite() {
     name: String::from("bpf-policy"),
     enabled: true,
     groups: Some(vec![String::from("bpf-group")]),
-    roles: None,
+    // The reader role: what the naming rule takes for a
+    // filesystem restore.
+    roles: Some(vec![String::from("reader")]),
     capabilities: Some(vec![
-      Capability::FileRead,
       Capability::FileCreate,
       Capability::FileUpdate,
       Capability::FileMove,
@@ -1958,10 +1974,13 @@ pub(super) async fn batch_delete_suite() {
     .await
     .unwrap();
     checkpoints.push(
-      cp::create_checkpoint_on(crate::db::pool(), checkpoint)
-        .await
-        .unwrap()
-        .id,
+      cp::create_checkpoint_on(
+        &mut crate::db::pool().acquire().await.unwrap(),
+        checkpoint,
+      )
+      .await
+      .unwrap()
+      .id,
     );
   }
   let err = BatchDeleteCheckpoints {
@@ -2472,6 +2491,7 @@ pub(super) async fn archive_visibility_suite() {
     secrets.push(
       query::secret::create_secret_without_data(
         query::secret::CreateSecretQuery {
+          checkpoint_retention: None,
           name: String::from(name),
           environment: env.clone(),
           description: String::new(),
@@ -2789,6 +2809,82 @@ pub(super) async fn archive_visibility_suite() {
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+  // The archived containers follow the container lists, in
+  // ListArchive as in the per-kind reads: a holder of
+  // `environment:list` / `filesystem:list` alone (an
+  // `environment-manager` restoring what it archived) sees them, a
+  // holder of the content lists alone does not.
+  for (group, capabilities) in [
+    (
+      "av-containers",
+      [Capability::EnvironmentList, Capability::FilesystemList],
+    ),
+    (
+      "av-contents",
+      [Capability::SecretList, Capability::FileList],
+    ),
+  ] {
+    query::policy::create_policy(CreatePolicy {
+      name: format!("{group}-policy"),
+      enabled: true,
+      groups: Some(vec![String::from(group)]),
+      roles: None,
+      capabilities: Some(capabilities.to_vec()),
+      environments: scope(Some(vec![env_x.clone()])),
+      filesystems: scope(Some(vec![fs_xg.id.clone()])),
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
+    })
+    .await
+    .unwrap();
+  }
+  for (group, sees) in
+    [("av-containers", true), ("av-contents", false)]
+  {
+    let client = read_args(
+      user_client(
+        &format!("{group}-user"),
+        false,
+        vec![group.into()],
+      )
+      .await,
+    );
+    let items = list(client.client.clone()).await;
+    assert_eq!(has(&items, "fs", &fs_xg.id.0), sees, "{group}");
+    assert_eq!(has(&items, "env", &env_x.0), sees, "{group}");
+    let filesystems = ListArchivedFilesystems {
+      terms: vec![String::from("av-fs")],
+      limit: Some(0),
+      page: None,
+    }
+    .resolve(&client)
+    .await
+    .unwrap();
+    assert_eq!(
+      filesystems
+        .iter()
+        .any(|item| item.filesystem.id.0 == fs_xg.id.0),
+      sees,
+      "{group}"
+    );
+    let environments = ListArchivedEnvironments {
+      terms: vec![String::from("av-env")],
+      limit: Some(0),
+      page: None,
+    }
+    .resolve(&client)
+    .await
+    .unwrap();
+    assert_eq!(
+      environments
+        .iter()
+        .any(|item| item.environment.id.0 == env_x.0),
+      sees,
+      "{group}"
+    );
+  }
 
   // Unscoped non-admin: every content section (granted and
   // "ungranted" alike — there is no list to be absent from), and
@@ -3219,6 +3315,7 @@ pub(super) async fn archived_write_suite() {
     write_args(user_client("awrite-admin", true, Vec::new()).await);
   let environment = async |name: &str| {
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from(name),
       description: String::new(),
@@ -3244,6 +3341,7 @@ pub(super) async fn archived_write_suite() {
   };
   let secret = async |name: &str, environment: &EnvironmentId| {
     CreateSecret {
+      checkpoint_retention: None,
       name: String::from(name),
       environment: environment.clone(),
       description: String::new(),
@@ -3366,6 +3464,8 @@ pub(super) async fn archived_write_suite() {
     refused(
       "UpdateSecret (rename)",
       UpdateSecret {
+        checkpoint_retention: None,
+        clear_checkpoint_retention: None,
         id: secret.id.clone(),
         name: Some(String::from("awrite-renamed")),
         environment: None,
@@ -3378,6 +3478,8 @@ pub(super) async fn archived_write_suite() {
     refused(
       "UpdateSecret (description)",
       UpdateSecret {
+        checkpoint_retention: None,
+        clear_checkpoint_retention: None,
         id: secret.id.clone(),
         name: None,
         environment: None,
@@ -3462,6 +3564,8 @@ pub(super) async fn archived_write_suite() {
       "update_secret",
       query::secret::update_secret(
         UpdateSecret {
+          checkpoint_retention: None,
+          clear_checkpoint_retention: None,
           id: secret.id.clone(),
           name: None,
           environment: None,
@@ -3770,6 +3874,7 @@ pub(super) async fn purge_gate_suite() {
   let secret = async |name: &str| {
     query::secret::create_secret_without_data(
       query::secret::CreateSecretQuery {
+        checkpoint_retention: None,
         name: String::from(name),
         environment: env.clone(),
         description: String::new(),

@@ -578,6 +578,7 @@ pub(super) async fn permissions_suite() {
   // the parent alone, the child stays FORBIDDEN.
   let tree =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("perm-tree"),
       description: String::new(),
@@ -587,6 +588,7 @@ pub(super) async fn permissions_suite() {
     .unwrap();
   let tree_prod =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(tree.id.clone()),
       name: String::from("prod"),
       description: String::new(),
@@ -799,6 +801,7 @@ pub(super) async fn permissions_suite() {
   use mogh_resolver::Resolve as _;
   let tree_dev =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(tree.id.clone()),
       name: String::from("dev"),
       description: String::new(),
@@ -889,6 +892,7 @@ pub(super) async fn permissions_suite() {
   };
   let tree_secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("PERM_TREE_SECRET"),
       environment: tree_prod.id.clone(),
       description: String::new(),
@@ -941,6 +945,7 @@ pub(super) async fn permissions_suite() {
   // environment's secret.
   let impostor =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: tree_prod.id.0.clone(),
       description: String::new(),
@@ -968,6 +973,7 @@ pub(super) async fn permissions_suite() {
   // row a lookup matching id or path would have met first.
   query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("PERM_IMPOSTOR"),
       environment: impostor.id.clone(),
       description: String::new(),
@@ -996,6 +1002,7 @@ pub(super) async fn permissions_suite() {
   // nothing below it.
   let other_secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("PERM_OTHER_SECRET"),
       environment: tree_dev.id.clone(),
       description: String::new(),
@@ -1007,6 +1014,8 @@ pub(super) async fn permissions_suite() {
     |id: &cicada_client::entities::secret::SecretId,
      to: &EnvironmentId| {
       let body = UpdateSecret {
+        checkpoint_retention: None,
+        clear_checkpoint_retention: None,
         id: id.clone(),
         name: None,
         environment: Some(to.clone()),
@@ -1054,6 +1063,8 @@ pub(super) async fn permissions_suite() {
     "missing destination"
   );
   let err = UpdateSecret {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: tree_secret.id.clone(),
     name: None,
     environment: Some(nowhere),
@@ -1141,6 +1152,8 @@ pub(super) async fn permissions_suite() {
   // requires the destination active under its own lock.
   let err = query::secret::update_secret(
     UpdateSecret {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: tree_secret.id.clone(),
       name: None,
       environment: Some(tree_prod.id.clone()),
@@ -1280,6 +1293,8 @@ pub(super) async fn permissions_suite() {
   .unwrap();
   query::filesystem::update_filesystem(
     &UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: fs_b.id.clone(),
       name: None,
@@ -1479,6 +1494,8 @@ pub(super) async fn filesystem_write_flag_suite() {
   // filesystem capabilities: refused to the member's file
   // capabilities, and the admin's writes answer every capability.
   let update = UpdateFilesystem {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: writable.id.clone(),
     name: None,
     checkpointing: Some(CheckpointingMode::Disabled),
@@ -1640,6 +1657,7 @@ pub(super) async fn implied_access_suite() {
   let env = environment("imp-app").await;
   let prod =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(env.clone()),
       name: String::from("prod"),
       description: String::new(),
@@ -1779,6 +1797,8 @@ pub(super) async fn implied_access_suite() {
   // The access follows the names: renamed away, the group loses
   // it; renamed back, it has it again.
   let rename_env = |name: &str| UpdateEnvironment {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: env.clone(),
     name: Some(String::from(name)),
     parent: None,
@@ -1786,6 +1806,8 @@ pub(super) async fn implied_access_suite() {
     encryption_key: None,
   };
   let rename_fs = |name: &str| UpdateFilesystem {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     source_environments: None,
     id: fs.id.clone(),
     name: Some(String::from(name)),
@@ -2254,6 +2276,7 @@ pub(super) async fn write_only_suite() {
   let key = seeded_memory_key("wo-key", 131).await;
   let env =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("wo-env"),
       description: String::new(),
@@ -2287,6 +2310,7 @@ pub(super) async fn write_only_suite() {
 
   // Secrets: written, answered without the value.
   let created = CreateSecret {
+    checkpoint_retention: None,
     name: String::from("WO_SECRET"),
     environment: env.clone(),
     description: String::new(),
@@ -2317,11 +2341,12 @@ pub(super) async fn write_only_suite() {
     page: None,
     sort_by: Default::default(),
     sort_desc: None,
+    local_only: false,
   }
   .resolve(&read_args(writer.clone()))
   .await
   .unwrap();
-  assert!(listed.is_empty());
+  assert!(listed.secrets.is_empty());
   // Never the value, read or diffed.
   let err = GetSecret {
     id: created.id.clone(),

@@ -1,4 +1,5 @@
 use cicada_client::entities::{ClientType, log::LogOperation};
+use mogh_auth_server::jsonwebtoken;
 use mogh_error::StatusCode;
 
 use super::*;

@@ -40,6 +40,7 @@ pub(super) async fn subtree_scopes_suite() {
   let aargs = || write_args(admin.clone());
   let child = |name: &str, parent: &EnvironmentId| {
     let body = CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(parent.clone()),
       name: String::from(name),
       description: String::new(),
@@ -186,6 +187,8 @@ pub(super) async fn subtree_scopes_suite() {
   // ==== the tree ====
 
   let update = |id: &EnvironmentId| UpdateEnvironment {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: id.clone(),
     name: None,
     parent: None,
@@ -266,11 +269,13 @@ pub(super) async fn subtree_scopes_suite() {
       && !message.contains("a group of this name"),
     "the move rule refuses it: {message}"
   );
+  // The read, and the rest of the reader role, which the naming
+  // rule takes on the moved path.
   let read_moved = super::delegation::grant(
     "sub-mover-readers",
     &["sub-mover"],
+    &["reader"],
     &[],
-    &[Capability::SecretRead],
     &[&later],
     &[],
     &[],
@@ -303,15 +308,16 @@ pub(super) async fn subtree_scopes_suite() {
 
   // ==== archived descendants ====
 
-  // Still covered: a restorer of the subtree brings one back.
+  // Still covered: a restorer of the subtree (holding the reader
+  // role there, which the naming rule takes) brings one back.
   query::environment::delete_environment(eu.clone())
     .await
     .unwrap();
   let restorers = super::delegation::grant(
     "sub-restorers",
     &["sub-restorer"],
-    &[],
-    &[Capability::EnvironmentRestore, Capability::SecretRead],
+    &["reader"],
+    &[Capability::EnvironmentRestore],
     &[&EnvironmentId(subtree(&anchor))],
     &[],
     &[],

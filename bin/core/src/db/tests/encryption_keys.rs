@@ -245,19 +245,33 @@ pub(super) async fn encryption_keys_suite()
     assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
   }
 
-  ek::create_encryption_key(key_query(
-    "main-key",
-    EncryptionKeyKind::Memory,
-    None,
-    None,
-  ))
-  .await
-  .unwrap()
+  // The instance default the later suites take: flagged, since the
+  // fallback (the oldest active key) is the unreachable kms-key, and
+  // loaded, as a running instance's default is, so a keyless
+  // environment or filesystem created through the api lands under a
+  // usable key. (Before D-C5 the newest key was the default, which
+  // the suites creating seeded keys kept loaded by chance.)
+  let main =
+    ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+      default: true,
+      ..key_query("main-key", EncryptionKeyKind::Memory, None, None)
+    })
+    .await
+    .unwrap();
+  crate::encryption::encryption_keys()
+    .insert(
+      &main.id.0,
+      mogh_encryption::Key::from_bytes(&mut [17; 32]),
+      Default::default(),
+    )
+    .unwrap();
+  main
 }
 
 /// The default flag: only one key can hold it, creates / updates
 /// move it, archiving clears it, and selection falls back to the
-/// most recently created active key when no key holds it.
+/// OLDEST active key when no key holds it (D-C5): creating or
+/// restoring a key never moves the effective default.
 pub(super) async fn default_encryption_key_suite(
   latest: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
 ) {
@@ -273,11 +287,26 @@ pub(super) async fn default_encryption_key_suite(
     }
   }
 
-  // No explicit default: the most recently created active key.
+  // The instance default (flagged by encryption_keys_suite).
+  assert!(latest.default);
   assert_eq!(
     ek::default_encryption_key().await.unwrap().id.0,
     latest.id.0
   );
+  // The oldest active key, as an independent query reads it.
+  let oldest = || async {
+    sqlx::query_scalar::<_, uuid::Uuid>(
+      "SELECT id FROM encryption_keys WHERE archived IS NULL \
+      AND created_at = (SELECT min(created_at) FROM encryption_keys \
+      WHERE archived IS NULL) ORDER BY id LIMIT 1",
+    )
+    .fetch_one(crate::db::pool())
+    .await
+    .unwrap()
+  };
+  let id_of = |id: &cicada_client::entities::encryption_key::EncryptionKeyId| {
+    crate::db::sql::id_uuid(id).unwrap()
+  };
 
   // Creating a key as default makes it win over later creates.
   let a = ek::create_encryption_key(key_query("default-a", true))
@@ -312,26 +341,36 @@ pub(super) async fn default_encryption_key_suite(
   assert!(!ek::get_encryption_key(&b.id.0).await.unwrap().default);
 
   // Archiving the default clears the flag, falling back to the
-  // most recently created active key (c was it; now b).
+  // oldest active key: neither b nor the newest.
   let archived =
     ek::delete_encryption_key(c.id.0.clone()).await.unwrap();
   assert!(archived.archived.is_some());
   assert!(!archived.default);
-  assert_eq!(
-    ek::default_encryption_key().await.unwrap().id.0,
-    b.id.0
-  );
+  let fallback = ek::default_encryption_key().await.unwrap();
+  assert_eq!(id_of(&fallback.id), oldest().await);
+  assert_ne!(fallback.id.0, b.id.0);
+  assert!(fallback.created_at < a.created_at);
 
-  // A restored key comes back non-default — but as the most
-  // recently created active key it wins the fallback again.
+  // A restored key comes back non-default, and a created one
+  // unflagged: neither moves the effective default.
   let c = ek::restore_encryption_key(c.id.clone()).await.unwrap();
   assert!(!c.default);
   assert_eq!(
     ek::default_encryption_key().await.unwrap().id.0,
-    c.id.0
+    fallback.id.0
   );
+  let newest =
+    ek::create_encryption_key(key_query("default-newest", false))
+      .await
+      .unwrap();
+  assert_eq!(
+    ek::default_encryption_key().await.unwrap().id.0,
+    fallback.id.0,
+    "a new key takes the default from nobody"
+  );
+  purge_key(&newest.id).await;
 
-  // Unsetting the flag falls back to the most recently created.
+  // Unsetting the flag falls back to the oldest again.
   let b = ek::update_encryption_key(set_default_key(&b.id, true))
     .await
     .unwrap();
@@ -346,7 +385,7 @@ pub(super) async fn default_encryption_key_suite(
   assert!(!b.default);
   assert_eq!(
     ek::default_encryption_key().await.unwrap().id.0,
-    c.id.0
+    fallback.id.0
   );
 
   // The app flag works the same way: one holder, creates /
@@ -415,10 +454,25 @@ pub(super) async fn default_encryption_key_suite(
   assert!(!b.default && !b.app);
 
   // Without an app key, the fallback only picks a key which loads
-  // by itself: never a Memory default (c, the newest, wins over
-  // it), nor an External key whose provider chain ends at a Memory
-  // key, default or newest. An External key on a provider with a
-  // credential file loads by itself, and is picked.
+  // by itself: never a Memory default (the oldest self-loading key
+  // wins over it), nor an External key whose provider chain ends
+  // at a Memory key, default or not. An External key on a provider
+  // with a credential file loads by itself: picked as the default.
+  // Creating a key never moves the pick.
+  let oldest_loading = || async {
+    let id = sqlx::query_scalar::<_, uuid::Uuid>(
+      "SELECT id FROM encryption_keys WHERE archived IS NULL \
+      AND encryption_key_self_loading(id) \
+      ORDER BY created_at, id LIMIT 1",
+    )
+    .fetch_one(crate::db::pool())
+    .await
+    .unwrap();
+    cicada_client::entities::encryption_key::EncryptionKeyId::from_u128(
+      id.as_u128(),
+    )
+    .0
+  };
   {
     use crate::db::{query::provider as kp, sql::new_id};
     use cicada_client::entities::{
@@ -478,7 +532,9 @@ pub(super) async fn default_encryption_key_suite(
       })
       .await
       .unwrap();
-    assert_eq!(app_pick().await, c.id.0);
+    let fallback = oldest_loading().await;
+    assert_eq!(app_pick().await, fallback);
+    assert_ne!(fallback, c.id.0, "the oldest, not the newest");
     let chained = kp::create_provider(provider_query(
       "default-app-chained",
       Some(crate::db::sql::id_uuid(&memory.id).unwrap()),
@@ -491,13 +547,13 @@ pub(super) async fn default_encryption_key_suite(
     ))
     .await
     .unwrap();
-    assert_eq!(app_pick().await, c.id.0);
+    assert_eq!(app_pick().await, fallback);
     let external =
       ek::update_encryption_key(set_default_key(&external.id, true))
         .await
         .unwrap();
     assert!(external.default);
-    assert_eq!(app_pick().await, c.id.0);
+    assert_eq!(app_pick().await, fallback);
     // The chain, not the kind, decides: on a provider holding its
     // credential in a file the External key loads by itself.
     let standalone = kp::create_provider(provider_query(
@@ -512,6 +568,10 @@ pub(super) async fn default_encryption_key_suite(
     ))
     .await
     .unwrap();
+    assert_eq!(app_pick().await, fallback, "a new key moves nothing");
+    ek::update_encryption_key(set_default_key(&loads.id, true))
+      .await
+      .unwrap();
     assert_eq!(app_pick().await, loads.id.0);
     // A chosen app key is picked whatever its chain.
     ek::update_encryption_key(set_app_key(&external.id, true))
@@ -527,14 +587,195 @@ pub(super) async fn default_encryption_key_suite(
       kp::delete_provider(provider.id.0).await.unwrap();
     }
     purge_key(&memory.id).await;
-    assert_eq!(app_pick().await, c.id.0);
+    assert_eq!(app_pick().await, fallback);
   }
 
-  // Purge the suite's keys, restoring the pre-suite selection.
+  // Who moves the flag: the default key is the instance's (every
+  // container created without a key lands under it, with no
+  // attach), so setting it at create, setting it on another key or
+  // taking it off its holder takes `encryption_key:update` on every
+  // key, like the kms flag at create takes custody on every key. A
+  // key manager scoped to its team's keys is refused (403, naming
+  // the rule); `true` re-sent on the holder and `false` on another
+  // key change nothing, and its other fields still apply.
+  {
+    use cicada_client::{
+      api::write::{
+        CreateEncryptionKey, CreatePolicy, UpdateEncryptionKey,
+      },
+      entities::{
+        capability::Capability, encryption_key::EncryptionKeyKind,
+      },
+    };
+    use mogh_resolver::Resolve as _;
+
+    let team_a =
+      ek::create_encryption_key(key_query("default-team-a", false))
+        .await
+        .unwrap();
+    let team_b =
+      ek::create_encryption_key(key_query("default-team-b", false))
+        .await
+        .unwrap();
+    for (name, roles, capabilities, keys) in [
+      (
+        "ek-default-team",
+        Some(vec![String::from("key-manager")]),
+        None,
+        scope(Some(vec![team_a.id.clone(), team_b.id.clone()])),
+      ),
+      (
+        "ek-default-everywhere",
+        None,
+        Some(vec![
+          Capability::EncryptionKeyCreate,
+          Capability::EncryptionKeyUpdate,
+        ]),
+        scope_all(),
+      ),
+    ] {
+      query::policy::create_policy(CreatePolicy {
+        name: String::from(name),
+        enabled: true,
+        groups: Some(vec![String::from(name)]),
+        roles,
+        capabilities,
+        environments: None,
+        filesystems: None,
+        encryption_keys: keys,
+        providers: None,
+        managed_groups: None,
+      })
+      .await
+      .unwrap();
+    }
+    let team = write_args(
+      user_client(
+        "ek-default-team-manager",
+        false,
+        vec![String::from("ek-default-team")],
+      )
+      .await,
+    );
+    let everywhere = write_args(
+      user_client(
+        "ek-default-updater",
+        false,
+        vec![String::from("ek-default-everywhere")],
+      )
+      .await,
+    );
+    let create = |name: &str| CreateEncryptionKey {
+      kms: false,
+      name: String::from(name),
+      kind: EncryptionKeyKind::Memory,
+      key: None,
+      path: None,
+      provider: None,
+      key_id: None,
+      default: true,
+      app: false,
+      cipher: None,
+      parts: Vec::new(),
+    };
+    let refused = |e: mogh_error::Error, case: &str| {
+      assert_eq!(
+        e.status,
+        axum::http::StatusCode::FORBIDDEN,
+        "{case}"
+      );
+      assert!(
+        format!("{:#}", e.error)
+          .contains("needs 'encryption_key:update' on every key"),
+        "{case}: {:#}",
+        e.error
+      );
+    };
+    let holder =
+      || async { ek::default_encryption_key().await.unwrap().id.0 };
+    let named = |name: &'static str| async move {
+      sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM encryption_keys WHERE name = $1",
+      )
+      .bind(name)
+      .fetch_one(crate::db::pool())
+      .await
+      .unwrap()
+    };
+
+    refused(
+      create("default-team-new")
+        .resolve(&team)
+        .await
+        .map(|_| ())
+        .unwrap_err(),
+      "a key created with the default flag",
+    );
+    assert_eq!(named("default-team-new").await, 0);
+    refused(
+      set_default_key(&team_a.id, true)
+        .resolve(&team)
+        .await
+        .unwrap_err(),
+      "a team key made the default",
+    );
+    set_default_key(&team_a.id, true)
+      .resolve(&everywhere)
+      .await
+      .unwrap();
+    assert_eq!(holder().await, team_a.id.0);
+    refused(
+      set_default_key(&team_a.id, false)
+        .resolve(&team)
+        .await
+        .unwrap_err(),
+      "the default flag taken off its holder",
+    );
+    assert_eq!(holder().await, team_a.id.0);
+    // No move: `true` re-sent on the holder (with a rename, which
+    // applies) and `false` on another key.
+    let renamed = UpdateEncryptionKey {
+      name: Some(String::from("default-team-a-renamed")),
+      ..set_default_key(&team_a.id, true)
+    }
+    .resolve(&team)
+    .await
+    .unwrap();
+    assert_eq!(renamed.name, "default-team-a-renamed");
+    assert!(renamed.default);
+    let unchanged = set_default_key(&team_b.id, false)
+      .resolve(&team)
+      .await
+      .unwrap();
+    assert!(!unchanged.default);
+    assert_eq!(holder().await, team_a.id.0);
+    // On every key, each move is allowed.
+    let created = create("default-everywhere-new")
+      .resolve(&everywhere)
+      .await
+      .unwrap();
+    assert!(created.default);
+    assert_eq!(holder().await, created.id.0);
+    let unset = set_default_key(&created.id, false)
+      .resolve(&everywhere)
+      .await
+      .unwrap();
+    assert!(!unset.default);
+
+    for key in [&team_a.id, &team_b.id, &created.id] {
+      purge_key(key).await;
+    }
+  }
+
+  // Purge the suite's keys, restoring the pre-suite selection (the
+  // flag back on the instance default).
   for id in [a.id, b.id, c.id] {
     ek::delete_encryption_key(id.0.clone()).await.unwrap();
     ek::delete_encryption_key(id.0).await.unwrap();
   }
+  ek::update_encryption_key(set_default_key(&latest.id, true))
+    .await
+    .unwrap();
   assert_eq!(
     ek::default_encryption_key().await.unwrap().id.0,
     latest.id.0
@@ -575,6 +816,7 @@ pub(super) async fn encryption_key_usage_suite(
   let fs = keyed_filesystem("usage-fs", &encryption_key.id).await;
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("usage-secret"),
       environment: environment("base").await,
       description: String::new(),
@@ -590,7 +832,7 @@ pub(super) async fn encryption_key_usage_suite(
   .await
   .unwrap();
   query::checkpoint::create_checkpoint_on(
-    crate::db::pool(),
+    &mut crate::db::pool().acquire().await.unwrap(),
     query::checkpoint::CreateCheckpointQuery {
       id: checkpoint_id(),
       target: CheckpointTarget::Secret(secret.id.clone()),
@@ -738,6 +980,7 @@ pub(super) async fn filesystem_key_rotation_suite(
   // key counts as unrotated. Folders / empty files never count.
   let on_key =
     query::node::create_node(query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs.id.clone(),
       parent: 1,
       name: String::from("on-key.txt"),
@@ -759,6 +1002,7 @@ pub(super) async fn filesystem_key_rotation_suite(
   .unwrap();
   let stray =
     query::node::create_node(query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs.id.clone(),
       parent: 1,
       name: String::from("stray.txt"),
@@ -779,6 +1023,7 @@ pub(super) async fn filesystem_key_rotation_suite(
   .await
   .unwrap();
   query::node::create_node(query::node::CreateNodeQuery {
+    checkpoint_retention: None,
     filesystem: fs.id.clone(),
     parent: 1,
     name: String::from("empty-folder"),
@@ -863,8 +1108,8 @@ pub(super) async fn filesystem_key_rotation_suite(
     use cicada_client::{
       api::write::{
         CreateEnvironment, CreateFilesystem, CreateNode,
-        CreateSecret, RotateEncryptionKey, UpdateEnvironment,
-        UpdateFilesystem,
+        CreateSecret, RotateEncryptionKey, UninitializeEncryptionKey,
+        UpdateEnvironment, UpdateFilesystem,
       },
       entities::{
         encryption_key::{EncryptionKeyId, EncryptionKeyKind},
@@ -952,6 +1197,7 @@ pub(super) async fn filesystem_key_rotation_suite(
     // updates setting another one.
     let env =
       query::environment::create_environment(CreateEnvironment {
+        checkpoint_retention: None,
         parent: None,
         name: String::from("env-usable-target"),
         description: String::new(),
@@ -961,6 +1207,8 @@ pub(super) async fn filesystem_key_rotation_suite(
       .unwrap();
     let fs = keyed_filesystem("fs-usable-target", &usable.id).await;
     let unknown = EncryptionKeyId::from_u128(7);
+    // A client's id is a string up to the body limit.
+    let malformed = EncryptionKeyId("x".repeat(64 << 10));
     fn refused<T>(
       result: mogh_error::Result<T>,
       status: StatusCode,
@@ -991,7 +1239,12 @@ pub(super) async fn filesystem_key_rotation_suite(
         StatusCode::SERVICE_UNAVAILABLE,
       ),
       ("unknown", &unknown, StatusCode::BAD_REQUEST),
+      ("malformed", &malformed, StatusCode::BAD_REQUEST),
     ] {
+      // A key that does not exist leaves the key map as it was:
+      // nothing (a load lock, a removal count) stays behind for an
+      // id a client named.
+      let entries = crate::encryption::encryption_keys().entries();
       let name = format!("fs-create-{label}");
       refused(
         CreateFilesystem {
@@ -1013,6 +1266,7 @@ pub(super) async fn filesystem_key_rotation_suite(
       );
       refused(
         CreateEnvironment {
+          checkpoint_retention: None,
           parent: None,
           name: format!("env-create-{label}"),
           description: String::new(),
@@ -1025,6 +1279,8 @@ pub(super) async fn filesystem_key_rotation_suite(
       );
       refused(
         UpdateEnvironment {
+          checkpoint_retention: None,
+          clear_checkpoint_retention: None,
           id: env.id.clone(),
           name: None,
           parent: None,
@@ -1038,6 +1294,8 @@ pub(super) async fn filesystem_key_rotation_suite(
       );
       refused(
         UpdateFilesystem {
+          checkpoint_retention: None,
+          clear_checkpoint_retention: None,
           id: fs.id.clone(),
           name: None,
           checkpointing: None,
@@ -1056,7 +1314,7 @@ pub(super) async fn filesystem_key_rotation_suite(
         &format!("UpdateFilesystem onto the {label} key"),
       );
       // A rotation's target, once it exists and is active.
-      if !matches!(label, "archived" | "unknown") {
+      if !matches!(label, "archived" | "unknown" | "malformed") {
         refused(
           RotateEncryptionKey {
             from: usable.id.clone(),
@@ -1067,6 +1325,23 @@ pub(super) async fn filesystem_key_rotation_suite(
           status,
           &format!("RotateEncryptionKey onto the {label} key"),
         );
+      }
+      if matches!(label, "unknown" | "malformed") {
+        // Nor does unloading it: 404 for an id naming no key, 400
+        // for a malformed one, not `removed: false`.
+        let err = UninitializeEncryptionKey { id: key.clone() }
+          .resolve(&admin)
+          .await
+          .unwrap_err();
+        let expected = if label == "unknown" {
+          StatusCode::NOT_FOUND
+        } else {
+          StatusCode::BAD_REQUEST
+        };
+        assert_eq!(err.status, expected, "{label}");
+        let keys = crate::encryption::encryption_keys();
+        assert_eq!(keys.entries(), entries, "{label}");
+        assert!(!keys.tracks(&key.0), "{label}");
       }
     }
     // Nothing moved off the usable key.
@@ -1091,6 +1366,7 @@ pub(super) async fn filesystem_key_rotation_suite(
     ] {
       let env =
         query::environment::create_environment(CreateEnvironment {
+          checkpoint_retention: None,
           parent: None,
           name: format!("env-data-{label}"),
           description: String::new(),
@@ -1104,6 +1380,7 @@ pub(super) async fn filesystem_key_rotation_suite(
       crate::encryption::encryption_keys().remove(&cold.id.0);
       refused(
         CreateSecret {
+          checkpoint_retention: None,
           name: String::from("SECRET"),
           environment: env.id.clone(),
           description: String::new(),
@@ -1193,7 +1470,7 @@ pub(super) async fn key_initialization_suite() {
       CreateEncryptionKey, InitializeEncryptionKey,
       UninitializeEncryptionKey,
     },
-    entities::encryption_key::EncryptionKeyKind,
+    entities::encryption_key::{EncryptionKeyId, EncryptionKeyKind},
   };
   use mogh_encryption::BASE64URL;
   use mogh_resolver::Resolve as _;
@@ -1327,7 +1604,45 @@ pub(super) async fn key_initialization_suite() {
     "{:#}",
     err.error
   );
-  encryption_keys().remove(&supplied.id.0);
+
+  // Ids decode case-insensitively, and the key map is keyed by the
+  // decoded id: a key loaded under an upper-case spelling of its id
+  // (a client's, through any write loading the key it names) is
+  // one entry, the one Uninitialize removes under either spelling,
+  // no copy of the material left behind under the alias.
+  let upper = EncryptionKeyId(format!(
+    "enckey_{}",
+    supplied
+      .id
+      .0
+      .strip_prefix("enckey_")
+      .unwrap()
+      .to_uppercase()
+  ));
+  assert_ne!(upper.0, supplied.id.0);
+  for (loaded_as, removed_as) in
+    [(&upper, &supplied.id), (&supplied.id, &upper)]
+  {
+    encryption_keys().remove(&supplied.id.0);
+    encryption_keys().get_or_insert(&loaded_as.0).await.unwrap();
+    assert!(encryption_keys().contains(&supplied.id.0));
+    assert!(encryption_keys().contains(&upper.0));
+    // The other spelling is served from the same entry.
+    let entries = encryption_keys().entries();
+    for spelling in [&upper, &supplied.id] {
+      encryption_keys().get_or_insert(&spelling.0).await.unwrap();
+    }
+    assert_eq!(encryption_keys().entries(), entries);
+    let res = UninitializeEncryptionKey {
+      id: removed_as.clone(),
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+    assert!(res.removed);
+    assert!(!encryption_keys().contains(&supplied.id.0));
+    assert!(!encryption_keys().contains(&upper.0));
+  }
   purge_key(&supplied.id).await;
 
   // A Disk key is loaded from its file, never initialized by hand;
@@ -1396,6 +1711,7 @@ pub(super) async fn encryption_key_delete_suite() {
   let free = disk_key("delete-free").await;
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("delete-key-secret"),
       environment: environment("base").await,
       description: String::new(),
@@ -1673,7 +1989,7 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
     .unwrap();
   }
   query::checkpoint::create_checkpoint_on(
-    crate::db::pool(),
+    &mut crate::db::pool().acquire().await.unwrap(),
     query::checkpoint::CreateCheckpointQuery {
       id: checkpoint_id(),
       target: CheckpointTarget::Node(stray.id.clone()),
@@ -1687,6 +2003,7 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
   .unwrap();
   let env =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("ar-env"),
       description: String::new(),
@@ -1696,6 +2013,7 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
     .unwrap();
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("ar-secret"),
       environment: env.id.clone(),
       description: String::new(),
@@ -1711,7 +2029,7 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
   .await
   .unwrap();
   query::checkpoint::create_checkpoint_on(
-    crate::db::pool(),
+    &mut crate::db::pool().acquire().await.unwrap(),
     query::checkpoint::CreateCheckpointQuery {
       id: checkpoint_id(),
       target: CheckpointTarget::Secret(secret.id.clone()),
@@ -1950,6 +2268,7 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
   // one stays archived too.
   let free = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("ar-free-secret"),
       environment: environment("base").await,
       description: String::new(),
@@ -2457,6 +2776,7 @@ pub(super) async fn encryption_key_usage_scope_suite() {
   let fs = keyed_filesystem("usage-scope-fs", &key.id).await;
   let env =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("usage-scope-env"),
       description: String::new(),

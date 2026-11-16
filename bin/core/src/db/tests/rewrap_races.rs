@@ -45,6 +45,7 @@ async fn envelope_write_in_flight(
 ) -> sqlx::Transaction<'static, sqlx::Postgres> {
   let mut tx = pool().begin().await.unwrap();
   encrypted_data_update(table, id_uuid(key).unwrap(), data)
+    .unwrap()
     .fetch_updated(id, &mut *tx)
     .await
     .unwrap()
@@ -116,7 +117,7 @@ pub(super) async fn rewrap_races_suite() {
   // v2 holds; written anyway, it would put v1 back.
   let v2 = encrypt_data(&key.id.0, b"v2", &file.id.0).await.unwrap();
   let v2_key = v2.key.clone();
-  let holder =
+  let mut holder =
     envelope_write_in_flight("nodes", file_uuid, &key.id, v2).await;
   let task = {
     let args = write_args(admin_user.clone());
@@ -127,7 +128,12 @@ pub(super) async fn rewrap_races_suite() {
     };
     tokio::spawn(async move { rotate.resolve(&args).await })
   };
-  assert_blocked(&task, "the node envelope rotation").await;
+  assert_blocked(
+    &task,
+    &[backend_pid(&mut holder).await],
+    "the node envelope rotation",
+  )
+  .await;
   holder.commit().await.unwrap();
   conflict(task.await.unwrap(), "a node rotation racing a write");
   assert_eq!(envelope_of("nodes", file_uuid).await.1, v2_key);
@@ -148,6 +154,7 @@ pub(super) async fn rewrap_races_suite() {
   let env = environment("rr-env").await;
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("rr-secret"),
       environment: env.clone(),
       description: String::new(),
@@ -166,7 +173,7 @@ pub(super) async fn rewrap_races_suite() {
   let s2 =
     encrypt_data(&key.id.0, b"s2", &secret.id.0).await.unwrap();
   let s2_key = s2.key.clone();
-  let holder =
+  let mut holder =
     envelope_write_in_flight("secrets", secret_uuid, &key.id, s2)
       .await;
   let task = {
@@ -176,7 +183,12 @@ pub(super) async fn rewrap_races_suite() {
     };
     tokio::spawn(async move { rotate.resolve(&args).await })
   };
-  assert_blocked(&task, "the secret envelope rotation").await;
+  assert_blocked(
+    &task,
+    &[backend_pid(&mut holder).await],
+    "the secret envelope rotation",
+  )
+  .await;
   holder.commit().await.unwrap();
   conflict(task.await.unwrap(), "a secret rotation racing a write");
   assert_eq!(envelope_of("secrets", secret_uuid).await.1, s2_key);
@@ -192,7 +204,7 @@ pub(super) async fn rewrap_races_suite() {
 
   let target = CheckpointTarget::Secret(secret.id.clone());
   let checkpoint = query::checkpoint::create_checkpoint_on(
-    pool(),
+    &mut crate::db::pool().acquire().await.unwrap(),
     crate::encryption::encrypt_checkpoint(
       target.clone(),
       None,
@@ -227,7 +239,7 @@ pub(super) async fn rewrap_races_suite() {
     .await
     .unwrap();
     let moved_key = moved.key.clone();
-    let holder = envelope_write_in_flight(
+    let mut holder = envelope_write_in_flight(
       "checkpoints",
       checkpoint_uuid,
       to,
@@ -252,7 +264,12 @@ pub(super) async fn rewrap_races_suite() {
         }
       })
     };
-    assert_blocked(&task, "the checkpoint rotation").await;
+    assert_blocked(
+      &task,
+      &[backend_pid(&mut holder).await],
+      "the checkpoint rotation",
+    )
+    .await;
     holder.commit().await.unwrap();
     conflict(
       task.await.unwrap(),
@@ -289,7 +306,12 @@ pub(super) async fn rewrap_races_suite() {
       async move { query::node::restore_node(id, &tree).await },
     )
   };
-  assert_blocked(&task, "the restore").await;
+  assert_blocked(
+    &task,
+    &[backend_pid(&mut holder).await],
+    "the restore",
+  )
+  .await;
   holder.commit().await.unwrap();
   conflict(task.await.unwrap(), "a restore racing a purge");
   assert!(
@@ -384,7 +406,12 @@ pub(super) async fn rewrap_races_suite() {
     };
     tokio::spawn(async move { update.resolve(&args).await })
   };
-  assert_blocked(&task, "the key provider file switch").await;
+  assert_blocked(
+    &task,
+    &[backend_pid(&mut holder).await],
+    "the key provider file switch",
+  )
+  .await;
   holder.commit().await.unwrap();
   let updated = task.await.unwrap().unwrap();
   assert_eq!(updated.endpoint, "https://rr-kp-2.invalid");
@@ -546,7 +573,12 @@ async fn provider_credential_moves(
     };
     tokio::spawn(async move { request.resolve(&args).await })
   };
-  assert_blocked(&task, "the credential move").await;
+  assert_blocked(
+    &task,
+    &[backend_pid(&mut holder).await],
+    "the credential move",
+  )
+  .await;
   holder.commit().await.unwrap();
   conflict(task.await.unwrap(), "a move racing another move");
   assert_eq!(plaintext().await.0, key.0);
@@ -558,11 +590,13 @@ async fn provider_credential_moves(
   )
   .await
   .unwrap();
-  crate::encryption::encryption_keys().insert(
-    archived.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [174; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &archived.id.0,
+      mogh_encryption::Key::from_bytes(&mut [174; 32]),
+      Default::default(),
+    )
+    .unwrap();
   let refused = UpdateProviderEncryptionKey {
     id: provider.id.clone(),
     encryption_key: archived.id.clone(),

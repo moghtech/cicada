@@ -910,16 +910,10 @@ pub(super) async fn signing_keys_suite() {
   let admin_private =
     body["private_key"].as_str().unwrap().to_string();
   let issuer = serde_json::json!({
-    "issuer": mogh_auth_client::config::TrustedIssuer {
-      id: String::new(),
-      name: String::from("Signed CI"),
-      enabled: true,
-      issuer: String::from("https://signed-ci.example.com"),
-      keys: mogh_auth_client::config::TrustedIssuerKeys::Discovery {},
-      audiences: vec![String::from("cicada")],
-      max_token_age_secs: 0,
-      rules: Vec::new(),
-    }
+    "name": "Signed CI",
+    "enabled": true,
+    "issuer": "https://signed-ci.example.com",
+    "audiences": ["cicada"],
   });
   let (status, body) = send(
     &app,

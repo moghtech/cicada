@@ -188,6 +188,43 @@ async fn purge(id: &EncryptionKeyId) {
   encryption_keys().remove(&id.0);
 }
 
+/// Split keys nested over Memory keys, created through the api:
+/// T = Split{S, X} and S = Split{P, Q}, as [T, S, P, Q, X].
+async fn nested_split_keys(
+  admin: &crate::api::write::WriteArgs,
+  prefix: &str,
+) -> [EncryptionKeyId; 5] {
+  let memory = |name: &str| {
+    create(
+      &format!("{prefix}-{name}"),
+      EncryptionKeyKind::Memory,
+      &[],
+    )
+  };
+  let p = memory("p").resolve(admin).await.unwrap().id;
+  let q = memory("q").resolve(admin).await.unwrap().id;
+  let x = memory("x").resolve(admin).await.unwrap().id;
+  let s = create(
+    &format!("{prefix}-s"),
+    EncryptionKeyKind::Split,
+    &[&p, &q],
+  )
+  .resolve(admin)
+  .await
+  .unwrap()
+  .id;
+  let t = create(
+    &format!("{prefix}-t"),
+    EncryptionKeyKind::Split,
+    &[&s, &x],
+  )
+  .resolve(admin)
+  .await
+  .unwrap()
+  .id;
+  [t, s, p, q, x]
+}
+
 pub(super) async fn split_keys_suite() {
   let admin = admin_client("split-admin").await;
   let custodian = manager_client("split-custodian").await;
@@ -214,20 +251,49 @@ pub(super) async fn split_keys_suite() {
 
   // ==== CREATE ====
 
-  // Refused before anything is written.
+  // Refused before anything is written, each by its own rule (the
+  // message says which). Nine distinct loaded parts: only the count
+  // refuses them.
   let split_kind = EncryptionKeyKind::Split;
   let unknown = EncryptionKeyId::from_u128(Uuid::now_v7().as_u128());
-  let nine = vec![&a.id; 9];
-  for (request, what) in [
-    (create("split-refused", split_kind, &[&a.id]), "one part"),
-    (create("split-refused", split_kind, &nine), "nine parts"),
+  let mut many = Vec::new();
+  for n in 0..5 {
+    many.push(
+      create(
+        &format!("split-many-{n}"),
+        EncryptionKeyKind::Database,
+        &[],
+      )
+      .resolve(&as_admin())
+      .await
+      .unwrap(),
+    );
+  }
+  let nine = [&a.id, &b.id, &c.id, &d.id]
+    .into_iter()
+    .chain(many.iter().map(|key| &key.id))
+    .collect::<Vec<_>>();
+  assert_eq!(nine.len(), 9);
+  for (request, what, needle) in [
+    (
+      create("split-refused", split_kind, &[&a.id]),
+      "one part",
+      "takes 2 to 8 parts, not 1",
+    ),
+    (
+      create("split-refused", split_kind, &nine),
+      "nine parts",
+      "takes 2 to 8 parts, not 9",
+    ),
     (
       create("split-refused", split_kind, &[&a.id, &a.id]),
       "a part named twice",
+      "is named twice",
     ),
     (
       create("split-refused", split_kind, &[&a.id, &unknown]),
       "an unknown part",
+      "is not an encryption key",
     ),
     (
       create(
@@ -236,6 +302,7 @@ pub(super) async fn split_keys_suite() {
         &[&a.id, &b.id],
       ),
       "parts on a Memory key",
+      "'parts' only applies to Split kind keys",
     ),
     (
       CreateEncryptionKey {
@@ -243,6 +310,7 @@ pub(super) async fn split_keys_suite() {
         ..create("split-refused", split_kind, &[&a.id, &b.id])
       },
       "a path",
+      "'path' only applies to",
     ),
     (
       CreateEncryptionKey {
@@ -250,6 +318,7 @@ pub(super) async fn split_keys_suite() {
         ..create("split-refused", split_kind, &[&a.id, &b.id])
       },
       "a key_id",
+      "'key_id' only applies to",
     ),
     (
       CreateEncryptionKey {
@@ -259,6 +328,7 @@ pub(super) async fn split_keys_suite() {
         ..create("split-refused", split_kind, &[&a.id, &b.id])
       },
       "a provider",
+      "'provider' only applies to External kind keys",
     ),
   ] {
     let e = refused(request.resolve(&as_admin()).await, what);
@@ -268,6 +338,22 @@ pub(super) async fn split_keys_suite() {
       "{what}: {:#}",
       e.error
     );
+    assert!(
+      format!("{:#}", e.error).contains(needle),
+      "{what}: {:#}",
+      e.error
+    );
+  }
+  // The documented maximum is accepted: eight distinct parts.
+  let eight = create("split-eight", split_kind, &nine[..8])
+    .resolve(&as_admin())
+    .await
+    .unwrap();
+  assert_eq!(strs(&eight.parts), strs(&ids(&nine[..8])));
+  assert_eq!(share_ids(&eight.id).await.len(), 8);
+  purge(&eight.id).await;
+  for key in &many {
+    purge(&key.id).await;
   }
   // A part awaiting initialization cannot seal a share.
   encryption_keys().remove(&b.id.0);
@@ -1095,6 +1181,84 @@ pub(super) async fn split_keys_suite() {
     );
   }
 
+  // Nested Split keys likewise, at any depth of nesting and in any
+  // order of the request: T = Split{S, X}, S = Split{P, Q}. The
+  // archive takes T before S before S's parts (S's in-use check
+  // would see T's share), the restore the other way round (T's
+  // restore needs S active).
+  let nest = nested_split_keys(&as_admin(), "split-nest").await;
+  let [t, s, p, q, x] = &nest;
+  let outer_first = ids(&[t, s, p, q, x]);
+  let parts_first = ids(&[x, q, p, s, t]);
+  for (archive, restore) in [
+    (&outer_first, &outer_first),
+    (&parts_first, &parts_first),
+    (&outer_first, &parts_first),
+    (&parts_first, &outer_first),
+  ] {
+    let archived = BatchDeleteEncryptionKeys {
+      ids: archive.clone(),
+    }
+    .resolve(&as_admin())
+    .await
+    .unwrap();
+    assert_eq!(archived.len(), 5);
+    assert!(archived.iter().all(|key| key.archived.is_some()));
+    let restored = BatchRestoreEncryptionKeys {
+      ids: restore.clone(),
+    }
+    .resolve(&as_admin())
+    .await
+    .unwrap();
+    assert_eq!(
+      strs(
+        &restored
+          .iter()
+          .map(|key| key.id.clone())
+          .collect::<Vec<_>>()
+      ),
+      strs(restore)
+    );
+    assert!(restored.iter().all(|key| key.archived.is_none()));
+  }
+  // And purges with them in one batch, in either order of the
+  // request: T (its shares, the one under S among them, on which the
+  // database restricts S's delete) goes before S, whatever the order
+  // the database meets the rows in. T's row is rewritten after the
+  // archive, which put a single DELETE over T and S onto S's row
+  // first: the RESTRICT check then failed the purge.
+  let other = nested_split_keys(&as_admin(), "split-nest-2").await;
+  let [t2, s2, p2, q2, x2] = &other;
+  for (keys, request) in
+    [(&nest, &outer_first), (&other, &ids(&[x2, q2, p2, s2, t2]))]
+  {
+    let delete = || async {
+      BatchDeleteEncryptionKeys {
+        ids: request.clone(),
+      }
+      .resolve(&as_admin())
+      .await
+      .map_err(crate::db::sql::conflict_on_unique_violation)
+      .unwrap()
+    };
+    delete().await;
+    sqlx::query(
+      "UPDATE encryption_keys SET name = name WHERE id = $1",
+    )
+    .bind(id_uuid(&keys[0]).unwrap())
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+    delete().await;
+    for key in keys {
+      assert!(
+        query::encryption_key::get_encryption_key(&key.0)
+          .await
+          .is_err()
+      );
+    }
+  }
+
   // ==== CLEAN UP ====
 
   // The Split keys first: their shares hold back their parts' purge.
@@ -1104,4 +1268,218 @@ pub(super) async fn split_keys_suite() {
   for key in [&a.id, &b.id, &c.id, &d.id, &e_part.id, &g.id] {
     purge(key).await;
   }
+}
+
+/// A ladder of nested Split keys sharing their parts, written below
+/// the api: K(i) = Split{K(i-1), M(i)} and M(i) = Split{K(i-1), D(i)}
+/// over Disk keys. Each level adds three keys and doubles the load
+/// paths from the top: 121 keys and 2^40 paths at 40 levels. The
+/// load chain walks each key once, so the chain, the pre-check
+/// walks, the self-loading check of every key, and the loop trigger
+/// stay well under a second; walking the paths did not end. A loop
+/// written past the trigger (a corrupt row) still makes the keys
+/// loading through it not self-loading, and every walk still ends.
+/// Purges its rows.
+pub(super) async fn split_key_ladder_suite() {
+  use std::time::{Duration, Instant};
+
+  const LEVELS: usize = 40;
+  let fast = Duration::from_secs(1);
+  let pool = crate::db::pool();
+
+  async fn insert_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    name: String,
+    kind: &str,
+  ) -> Uuid {
+    let id = new_id();
+    sqlx::query(
+      "INSERT INTO encryption_keys (id, name, kind, verification, \
+      verification_encrypted, verification_nonce, created_at, \
+      updated_at) VALUES ($1, $2, $3, 'v', 'v', 'v', now(), now())",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(kind)
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+    id
+  }
+  async fn insert_part(
+    executor: impl sqlx::PgExecutor<'_>,
+    split: Uuid,
+    position: i16,
+    part: Uuid,
+  ) -> Result<(), sqlx::Error> {
+    sqlx::query(
+      "INSERT INTO encryption_key_parts (id, split_key, position, \
+      encryption_key, share_key, share_key_nonce, share_data, \
+      share_data_nonce) VALUES ($1, $2, $3, $4, 'k', 'n', 'd', 'dn')",
+    )
+    .bind(new_id())
+    .bind(split)
+    .bind(position)
+    .bind(part)
+    .execute(executor)
+    .await
+    .map(|_| ())
+  }
+
+  // Built in one transaction, each share insert running the loop
+  // trigger over the chain below it. The statement timeout stops a
+  // walk that grows with the paths.
+  let start = Instant::now();
+  let mut tx = pool.begin().await.unwrap();
+  sqlx::query("SET LOCAL statement_timeout = '10s'")
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+  let bottom =
+    insert_key(&mut tx, String::from("ladder-k0"), "Disk").await;
+  let mut ids = vec![bottom];
+  let mut below = bottom;
+  let mut m1 = None;
+  for level in 1..=LEVELS {
+    let d =
+      insert_key(&mut tx, format!("ladder-d{level}"), "Disk").await;
+    let m =
+      insert_key(&mut tx, format!("ladder-m{level}"), "Split").await;
+    let k =
+      insert_key(&mut tx, format!("ladder-k{level}"), "Split").await;
+    for (split, position, part) in
+      [(m, 0, below), (m, 1, d), (k, 0, below), (k, 1, m)]
+    {
+      insert_part(&mut *tx, split, position, part)
+        .await
+        .unwrap_or_else(|e| panic!("level {level}: {e}"));
+    }
+    m1.get_or_insert(m);
+    ids.extend([d, m, k]);
+    below = k;
+  }
+  tx.commit().await.unwrap();
+  let (top, m1) = (below, m1.unwrap());
+  assert_eq!(ids.len(), 3 * LEVELS + 1);
+  assert!(start.elapsed() < 10 * fast, "{:?}", start.elapsed());
+  let top_id = EncryptionKeyId::from_u128(top.as_u128());
+  let bottom_id = EncryptionKeyId::from_u128(bottom.as_u128());
+
+  // The chain of the top key lists every key of the ladder, once.
+  let start = Instant::now();
+  let mut chain = sqlx::query_scalar::<_, Uuid>(
+    "SELECT key_id FROM encryption_key_chain($1)",
+  )
+  .bind(top)
+  .fetch_all(pool)
+  .await
+  .unwrap();
+  assert!(start.elapsed() < fast, "{:?}", start.elapsed());
+  chain.sort();
+  let mut expected = ids.clone();
+  expected.sort();
+  assert_eq!(chain, expected);
+
+  // The handlers' pre-check walks.
+  let start = Instant::now();
+  assert_eq!(
+    shares::key_chain_reaches_key(&top_id, &[bottom])
+      .await
+      .unwrap()
+      .as_deref(),
+    Some("ladder-k0")
+  );
+  assert_eq!(
+    shares::key_chain_reaches_key(&bottom_id, &[top])
+      .await
+      .unwrap(),
+    None
+  );
+  assert!(start.elapsed() < fast, "{:?}", start.elapsed());
+
+  // Every key loads by itself: Disk keys at the bottom of each
+  // chain, no loop. One query for all, as a listing runs it.
+  let all = ids
+    .iter()
+    .map(|id| EncryptionKeyId::from_u128(id.as_u128()))
+    .collect::<Vec<_>>();
+  let start = Instant::now();
+  let self_loading =
+    query::encryption_key::self_loading_encryption_keys(&all)
+      .await
+      .unwrap();
+  assert!(start.elapsed() < fast, "{:?}", start.elapsed());
+  assert_eq!(self_loading.len(), ids.len());
+
+  // The trigger refuses the share closing a loop from the first
+  // level back to the top, naming the Split key of the write.
+  let start = Instant::now();
+  let mut tx = pool.begin().await.unwrap();
+  sqlx::query("SET LOCAL statement_timeout = '10s'")
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+  let err = insert_part(&mut *tx, m1, 2, top).await.unwrap_err();
+  tx.rollback().await.unwrap();
+  assert!(start.elapsed() < fast, "{:?}", start.elapsed());
+  let db = err.as_database_error().expect("a database error");
+  assert_eq!(db.code().as_deref(), Some("23514"), "{err}");
+  assert_eq!(db.constraint(), Some("encryption_key_chain_acyclic"));
+  assert!(
+    db.message()
+      .contains("Encryption key 'ladder-m1' would load"),
+    "{err}"
+  );
+
+  // The same share written past the trigger, as a corrupt row: the
+  // walks end, and only the keys below the loop load by themselves.
+  let mut tx = pool.begin().await.unwrap();
+  sqlx::query("SET LOCAL session_replication_role = replica")
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+  insert_part(&mut *tx, m1, 2, top).await.unwrap();
+  tx.commit().await.unwrap();
+  let mut tx = pool.begin().await.unwrap();
+  sqlx::query("SET LOCAL statement_timeout = '30s'")
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+  let chain = sqlx::query_scalar::<_, i64>(
+    "SELECT count(*) FROM encryption_key_chain($1)",
+  )
+  .bind(m1)
+  .fetch_one(&mut *tx)
+  .await
+  .unwrap();
+  assert_eq!(chain, ids.len() as i64);
+  let mut loading = sqlx::query_scalar::<_, String>(
+    "SELECT name FROM encryption_keys \
+    WHERE id = ANY($1) AND encryption_key_self_loading(id)",
+  )
+  .bind(&ids)
+  .fetch_all(&mut *tx)
+  .await
+  .unwrap();
+  tx.commit().await.unwrap();
+  loading.sort();
+  let mut leaves = std::iter::once(String::from("ladder-k0"))
+    .chain((1..=LEVELS).map(|level| format!("ladder-d{level}")))
+    .collect::<Vec<_>>();
+  leaves.sort();
+  assert_eq!(loading, leaves);
+
+  // Clean up: the shares first, which hold back their parts.
+  sqlx::query(
+    "DELETE FROM encryption_key_parts WHERE split_key = ANY($1)",
+  )
+  .bind(&ids)
+  .execute(pool)
+  .await
+  .unwrap();
+  sqlx::query("DELETE FROM encryption_keys WHERE id = ANY($1)")
+    .bind(&ids)
+    .execute(pool)
+    .await
+    .unwrap();
 }

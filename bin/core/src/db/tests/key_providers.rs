@@ -125,7 +125,7 @@ pub(super) async fn key_providers_suite() {
     .unwrap()
     .unwrap();
   assert_eq!(stored.key, "kms-key");
-  assert_eq!(stored.data, "kms-data");
+  assert_eq!(stored.data, encrypted_data("kms").data);
 
   // The bootstrap key is pinned by the wrapped credential.
   assert!(
@@ -168,7 +168,7 @@ pub(super) async fn key_providers_suite() {
     .await
     .unwrap()
     .unwrap();
-  assert_eq!(stored.data, "moved-data");
+  assert_eq!(stored.data, encrypted_data("moved").data);
 
   // Switching back to a credential file clears the envelope...
   let cleared = kp::update_provider(
@@ -249,7 +249,7 @@ pub(super) async fn key_providers_suite() {
       .unwrap()
       .unwrap()
       .data,
-    "switched-data"
+    encrypted_data("switched").data
   );
   let merged = kp::update_provider(
     renamed,
@@ -271,7 +271,7 @@ pub(super) async fn key_providers_suite() {
       .unwrap()
       .unwrap()
       .data,
-    "merged-data"
+    encrypted_data("merged").data
   );
 
   // A remote key on the provider pins it: an active key blocks the
@@ -539,7 +539,8 @@ pub(super) async fn key_providers_suite() {
   let current =
     kp::get_provider_credential(&cas.id).await.unwrap().unwrap();
   assert_eq!(
-    current.data, "kms-cas-new-data",
+    current.data,
+    encrypted_data("kms-cas-new").data,
     "the concurrent credential survives the refused move"
   );
   assert_eq!(
@@ -568,7 +569,7 @@ pub(super) async fn key_providers_suite() {
       .unwrap()
       .unwrap()
       .data,
-    "kms-cas-moved-data"
+    encrypted_data("kms-cas-moved").data
   );
   kp::delete_provider(cas.id.0.clone()).await.unwrap();
   kp::delete_provider(cas.id.0).await.unwrap();
@@ -1079,11 +1080,13 @@ pub(super) async fn key_chain_suite() {
       })
       .await
       .unwrap();
-    encryption_keys().insert(
-      key.id.0.clone(),
-      mogh_encryption::Key::from_bytes(&mut [byte; 32]),
-      Default::default(),
-    );
+    encryption_keys()
+      .insert(
+        &key.id.0,
+        mogh_encryption::Key::from_bytes(&mut [byte; 32]),
+        Default::default(),
+      )
+      .unwrap();
     key
   }
 
@@ -1263,7 +1266,7 @@ pub(super) async fn key_chain_suite() {
   );
   let untouched =
     kp::get_provider_credential(&p1.id).await.unwrap().unwrap();
-  assert_eq!(untouched.data, "chain-p1-data");
+  assert_eq!(untouched.data, encrypted_data("chain-p1").data);
 
   // Any kind bootstraps through the handlers: a Database key on
   // create (refused before), then an External key (K2, at the end
@@ -1277,11 +1280,13 @@ pub(super) async fn key_chain_suite() {
     })
     .await
     .unwrap();
-  encryption_keys().insert(
-    database.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [94; 32]),
-    Default::default(),
-  );
+  encryption_keys()
+    .insert(
+      &database.id.0,
+      mogh_encryption::Key::from_bytes(&mut [94; 32]),
+      Default::default(),
+    )
+    .unwrap();
   let okms = CreateProvider {
     cache_ttl_secs: None,
     poll_interval_secs: None,
@@ -1332,6 +1337,141 @@ pub(super) async fn key_chain_suite() {
       "chain-token"
     );
   }
+
+  // ==== Two writers, each closing one half of a loop ====
+  //
+  // Each write alone keeps the chain open; the two together close
+  // it. The trigger's advisory lock makes the second wait for the
+  // first's commit, and its check, a statement after the lock, reads
+  // a snapshot with that commit: the second is refused. (Without the
+  // lock, with the check before it, or with one snapshot for the
+  // whole function, both would commit the loop.) Shown with one
+  // side's transaction held open while the other runs into the lock.
+
+  // Two providers, each to be moved under the other's key: P3 under
+  // K4 (K3 -> P3 -> K4 -> P4 -> root) is open, P4 under K3 (K4 ->
+  // P4 -> K3 -> P3 -> root) is open, both close K3 -> P3 -> K4 ->
+  // P4 -> K3.
+  let p3 = provider("chain-p3", &root).await;
+  let k3 = external_key("chain-k3", &p3, 95).await;
+  let p4 = provider("chain-p4", &root).await;
+  let k4 = external_key("chain-k4", &p4, 96).await;
+  let mut first = crate::db::pool().begin().await.unwrap();
+  sqlx::query(
+    "UPDATE providers SET encryption_key = $1 WHERE id = $2",
+  )
+  .bind(id_uuid(&k4.id).unwrap())
+  .bind(id_uuid(&p3.id).unwrap())
+  .execute(&mut *first)
+  .await
+  .unwrap();
+  let second = tokio::spawn({
+    let (p4, k3) = (p4.id.clone(), k3.id.clone());
+    async move {
+      kp::update_provider_credential_if(
+        &p4,
+        &k3,
+        encrypted_data("chain-p4-loop"),
+        "chain-p4-key",
+      )
+      .await
+    }
+  });
+  assert_blocked(
+    &second,
+    &[backend_pid(&mut first).await],
+    "the second half of a provider loop",
+  )
+  .await;
+  first.commit().await.unwrap();
+  loop_refused(
+    second.await.unwrap().expect_err("the loop's second half"),
+    "chain-k3",
+  );
+  assert_eq!(
+    kp::get_provider(&p4.id.0)
+      .await
+      .unwrap()
+      .encryption_key
+      .unwrap()
+      .0,
+    root.id.0,
+    "the second half did not land"
+  );
+
+  // A share row (a re-split's INSERT) closing the other half: P5
+  // moved under the Split key S (X -> P5 -> S, S has no part yet)
+  // is open, S split onto X (S -> X -> P5 -> root) is open, both
+  // close S -> X -> P5 -> S.
+  let p5 = provider("chain-p5", &root).await;
+  let x = external_key("chain-x", &p5, 97).await;
+  let split =
+    ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+      kind: EncryptionKeyKind::Split,
+      path: None,
+      ..disk_key_query("chain-split")
+    })
+    .await
+    .unwrap();
+  let mut first = crate::db::pool().begin().await.unwrap();
+  sqlx::query(
+    "UPDATE providers SET encryption_key = $1 WHERE id = $2",
+  )
+  .bind(id_uuid(&split.id).unwrap())
+  .bind(id_uuid(&p5.id).unwrap())
+  .execute(&mut *first)
+  .await
+  .unwrap();
+  let second = tokio::spawn({
+    let (split, x) = (split.id.clone(), x.id.clone());
+    async move {
+      use crate::db::query::encryption_key_part as ekp;
+      let mut tx = crate::db::pool().begin().await?;
+      ekp::insert_shares(
+        &mut tx,
+        id_uuid(&split)?,
+        &[ekp::NewShare {
+          id: new_id(),
+          encryption_key: x,
+          envelope: encrypted_data("chain-split-share"),
+        }],
+      )
+      .await?;
+      Ok::<_, mogh_error::Error>(tx.commit().await?)
+    }
+  });
+  assert_blocked(
+    &second,
+    &[backend_pid(&mut first).await],
+    "the second half of a share loop",
+  )
+  .await;
+  first.commit().await.unwrap();
+  loop_refused(
+    second.await.unwrap().expect_err("the share's loop half"),
+    "chain-split",
+  );
+  let shares: i64 = sqlx::query_scalar(
+    "SELECT COUNT(*) FROM encryption_key_parts WHERE split_key = $1",
+  )
+  .bind(id_uuid(&split.id).unwrap())
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(shares, 0, "the share did not land");
+
+  // Front of each chain first: K3 (nothing loads through it), P3,
+  // then K4 under it; X, P5, then S.
+  purge_key(&k3.id).await;
+  kp::delete_provider(p3.id.0.clone()).await.unwrap();
+  kp::delete_provider(p3.id.0).await.unwrap();
+  purge_key(&k4.id).await;
+  kp::delete_provider(p4.id.0.clone()).await.unwrap();
+  kp::delete_provider(p4.id.0).await.unwrap();
+  purge_key(&x.id).await;
+  kp::delete_provider(p5.id.0.clone()).await.unwrap();
+  kp::delete_provider(p5.id.0).await.unwrap();
+  purge_key(&split.id).await;
 
   // Cleanup, front of the chain first (the RESTRICT references
   // hold each purge until what points at it is gone).

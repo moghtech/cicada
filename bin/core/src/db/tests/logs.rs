@@ -763,46 +763,60 @@ pub(super) async fn logs_suite() {
     assert!(on_node.len() > on_prod.len());
   }
 
-  // target_archived drives the Delete → Archive refinement in
+  // targets_archived drives the Delete → Archive refinement in
   // api/audit: true only between the archiving delete and the
-  // permanent one.
+  // permanent one, one query for a batch.
   {
     let fs = super::filesystem("logs-archive-fs").await;
     let fs_uuid =
       uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
+    let other = super::filesystem("logs-archive-fs-2").await;
+    let other_uuid =
+      uuid::Uuid::from_u128(decode_any(&other.id.0).unwrap());
+    let archived = async |kind, ids: &[uuid::Uuid]| {
+      let mut archived = query::log::targets_archived(kind, ids)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>();
+      archived.sort();
+      archived
+    };
+    let both = [fs_uuid, other_uuid];
     assert!(
-      !query::log::target_archived(
-        LogTargetKind::Filesystem,
-        fs_uuid
-      )
-      .await
-      .unwrap()
+      archived(LogTargetKind::Filesystem, &both).await.is_empty()
     );
     // First delete archives.
     query::filesystem::delete_filesystem(fs.id.clone())
       .await
       .unwrap();
-    assert!(
-      query::log::target_archived(LogTargetKind::Filesystem, fs_uuid)
-        .await
-        .unwrap()
+    assert_eq!(
+      archived(LogTargetKind::Filesystem, &both).await,
+      [fs_uuid]
+    );
+    query::filesystem::delete_filesystem(other.id.clone())
+      .await
+      .unwrap();
+    let mut expected = both.to_vec();
+    expected.sort();
+    assert_eq!(
+      archived(LogTargetKind::Filesystem, &both).await,
+      expected
     );
     // Second delete removes for real; a gone row is not archived.
     query::filesystem::delete_filesystem(fs.id).await.unwrap();
-    assert!(
-      !query::log::target_archived(
-        LogTargetKind::Filesystem,
-        fs_uuid
-      )
+    assert_eq!(
+      archived(LogTargetKind::Filesystem, &both).await,
+      [other_uuid]
+    );
+    query::filesystem::delete_filesystem(other.id)
       .await
-      .unwrap()
+      .unwrap();
+    assert!(
+      archived(LogTargetKind::Filesystem, &both).await.is_empty()
     );
     // Kinds without an archive stage are never archived.
-    assert!(
-      !query::log::target_archived(LogTargetKind::User, alice)
-        .await
-        .unwrap()
-    );
+    assert!(archived(LogTargetKind::User, &[alice]).await.is_empty());
   }
 
   // node_audit_info carries the name, owning filesystem and the
@@ -812,6 +826,7 @@ pub(super) async fn logs_suite() {
 
     let fs = super::filesystem("logs-node-fs").await;
     let folder = query::node::create_node(CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs.id.clone(),
       parent: 1,
       name: String::from("docs"),
@@ -823,6 +838,7 @@ pub(super) async fn logs_suite() {
     .await
     .unwrap();
     let file = query::node::create_node(CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs.id.clone(),
       parent: folder.inode,
       name: String::from("readme.md"),
@@ -1542,6 +1558,7 @@ pub(super) async fn audit_enrich_suite() {
     let env = super::environment("audit-enrich-purge-env").await;
     let secret = query::secret::create_secret_without_data(
       query::secret::CreateSecretQuery {
+        checkpoint_retention: None,
         name: String::from("audit-enrich-purge-secret"),
         environment: env.clone(),
         description: String::new(),
@@ -1663,6 +1680,7 @@ pub(super) async fn audit_enrich_suite() {
   let fs = filesystem("audit-enrich-node-fs").await;
   let fs_uuid = uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
   let folder = query::node::create_node(CreateNodeQuery {
+    checkpoint_retention: None,
     filesystem: fs.id.clone(),
     parent: 1,
     name: String::from("audit-enrich-docs"),
@@ -1674,6 +1692,7 @@ pub(super) async fn audit_enrich_suite() {
   .await
   .unwrap();
   let file = query::node::create_node(CreateNodeQuery {
+    checkpoint_retention: None,
     filesystem: fs.id.clone(),
     parent: folder.inode,
     name: String::from("audit-enrich-readme.md"),
@@ -1745,6 +1764,7 @@ pub(super) async fn audit_enrich_suite() {
   // snapshot keeps the path (the id resolved where one exists).
   let tree =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("audit-tree"),
       description: String::new(),
@@ -1754,6 +1774,7 @@ pub(super) async fn audit_enrich_suite() {
     .unwrap();
   let tree_prod =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(tree.id.clone()),
       name: String::from("prod"),
       description: String::new(),
@@ -1996,7 +2017,7 @@ pub(super) async fn audit_enrich_suite() {
         ids: vec![fs.id.clone(), fs_b.id.clone()],
       },
     );
-  let targets = batch.audit_targets();
+  let targets = batch.audit_targets().targets;
   assert_eq!(targets.len(), 2);
   audit::record(
     LogOperation::Update,
@@ -2392,7 +2413,7 @@ pub(super) async fn audit_enrich_suite() {
       ..Default::default()
     },
   );
-  let targets = bytes.audit_targets();
+  let targets = bytes.audit_targets().targets;
   assert_eq!(targets.len(), 1);
   audit::record(
     LogOperation::Update,
@@ -2426,9 +2447,10 @@ pub(super) async fn audit_enrich_suite() {
       parent: None,
     },
   );
-  let mut targets = copy.audit_targets();
+  let mut targets = copy.audit_targets().targets;
   assert_eq!(targets.len(), 2);
   let made = query::node::create_node(CreateNodeQuery {
+    checkpoint_retention: None,
     filesystem: fs.id.clone(),
     parent: folder.inode,
     name: String::from("audit-enrich-copy-2.md"),
@@ -2496,6 +2518,7 @@ pub(super) async fn audit_enrich_suite() {
     let env_u128 = decode_any(&env.0).unwrap();
     let secret = query::secret::create_secret_without_data(
       query::secret::CreateSecretQuery {
+        checkpoint_retention: None,
         name: String::from("audit-enrich-secret"),
         environment: env.clone(),
         description: String::new(),
@@ -3517,6 +3540,12 @@ pub(super) async fn logs_visibility_suite() {
     expect(&["LvSecretA", "LvUserTeam", "LvLoginTeam", "LvOwn"]);
   assert_eq!(listed(&viewer).await, narrow_view);
   assert_eq!(charted(&viewer).await, narrow_view);
+  // The gate and the visibility from one resolution of the
+  // viewer's grants per request.
+  let (_, listing) =
+    counting_grant_resolutions(listed(&viewer)).await;
+  let (_, chart) = counting_grant_resolutions(charted(&viewer)).await;
+  assert_eq!((listing, chart), (1, 1));
   // The admin: everything.
   let mut all = methods.clone();
   all.sort();

@@ -127,6 +127,7 @@ async fn keyed_environment(
   key: &EncryptionKeyId,
 ) -> EnvironmentId {
   query::environment::create_environment(CreateEnvironment {
+    checkpoint_retention: None,
     parent: parent.cloned(),
     name: String::from(name),
     description: String::new(),
@@ -356,6 +357,7 @@ async fn create_node(
   data: Option<&str>,
 ) -> NodeEntity {
   CreateNode {
+    checkpoint_retention: None,
     filesystem: filesystem.clone(),
     parent,
     name: String::from(name),
@@ -526,6 +528,8 @@ fn assert_stamp(
 
 fn update_fs(id: &FilesystemId) -> UpdateFilesystem {
   UpdateFilesystem {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     source_environments: None,
     id: id.clone(),
     name: None,
@@ -1485,8 +1489,7 @@ async fn remote_secrets(
     .expect_err("the failure, cached");
   let message = format!("{:#}", error.error);
   assert!(message.contains("(cached failure)"), "{message}");
-  crate::secret_providers::invalidate_provider_mappings(&cached.id)
-    .await;
+  crate::secret_providers::invalidate_provider(&cached.id).await;
   assert_eq!(
     secrets(admin_client, "crs-negative", false).await.unwrap(),
     pairs(&[("LATE", "l")])
@@ -1770,6 +1773,7 @@ async fn remote_filesystems(
   // per-node interpolation modes (the remote sets them).
   bad_request(
     CreateNode {
+      checkpoint_retention: None,
       filesystem: mirror.id.clone(),
       parent: 1,
       name: String::from("local.txt"),

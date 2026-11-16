@@ -491,11 +491,13 @@ pub(super) async fn login_providers_suite() {
       .app
   );
   assert_eq!(unrotated(k2.id.clone()).await, 2);
-  crate::encryption::encryption_keys().insert(
-    k1.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [71; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &k1.id.0,
+      mogh_encryption::Key::from_bytes(&mut [71; 32]),
+      Default::default(),
+    )
+    .unwrap();
   let finished = set_app(&k2.id, &admin).await.unwrap();
   assert_eq!(finished.unrotated_app_secrets, 0);
   assert_eq!(key_of(created.id.clone()).await, Some(k2.id.0.clone()));
@@ -620,11 +622,13 @@ pub(super) async fn login_providers_suite() {
       .unwrap()
       .is_none()
   );
-  crate::encryption::encryption_keys().insert(
-    k1.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [71; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &k1.id.0,
+      mogh_encryption::Key::from_bytes(&mut [71; 32]),
+      Default::default(),
+    )
+    .unwrap();
   lp::invalidate_cache();
 
   // A key awaiting initialization: its providers are handed out
@@ -691,11 +695,13 @@ pub(super) async fn login_providers_suite() {
   assert_eq!(usable.config.client_secret(), "re-entered");
   // An unusable provider can be deleted too (end of the suite
   // deletes one under a usable key; the path is the same query).
-  crate::encryption::encryption_keys().insert(
-    k2.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [72; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &k2.id.0,
+      mogh_encryption::Key::from_bytes(&mut [72; 32]),
+      Default::default(),
+    )
+    .unwrap();
   lp::invalidate_cache();
   // The TOTP secret left on k2 moves home with the flag.
   set_app(&k1.id, &admin).await.unwrap();
@@ -1146,11 +1152,13 @@ pub(super) async fn app_key_remainder_suite() {
   assert_eq!(totp_key().await, Some(source.id.0.clone()));
 
   // The source loads again: setting the flag again finishes it.
-  crate::encryption::encryption_keys().insert(
-    source.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [121; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &source.id.0,
+      mogh_encryption::Key::from_bytes(&mut [121; 32]),
+      Default::default(),
+    )
+    .unwrap();
   let finished = set_app_key(&created.id, true)
     .resolve(&write_args(admin.clone()))
     .await

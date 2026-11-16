@@ -744,15 +744,12 @@ pub(super) async fn auth_audit_suite() {
   };
   let issuer = |keys: serde_json::Value| {
     serde_json::json!({
-      "issuer": {
-        "id": "",
-        "name": "Credentials CI",
-        "enabled": true,
-        "issuer": "https://ci.example.com",
-        "keys": keys,
-        "audiences": ["cicada"],
-        "rules": [],
-      }
+      "name": "Credentials CI",
+      "enabled": true,
+      "issuer": "https://ci.example.com",
+      "keys": keys,
+      "audiences": ["cicada"],
+      "rules": [],
     })
   };
   let provider = |url: &str| {
@@ -780,13 +777,10 @@ pub(super) async fn auth_audit_suite() {
     (
       "CreateTrustedIssuer",
       serde_json::json!({
-        "issuer": {
-          "id": "",
-          "name": "Credentials CI",
-          "enabled": true,
-          "issuer": "https://ci:hunter2@ci.example.com",
-          "audiences": ["cicada"],
-        }
+        "name": "Credentials CI",
+        "enabled": true,
+        "issuer": "https://ci:hunter2@ci.example.com",
+        "audiences": ["cicada"],
       }),
       "'issuer'",
     ),
@@ -811,7 +805,7 @@ pub(super) async fn auth_audit_suite() {
     .unwrap();
     assert!(
       body.contains(&format!("{field} must not carry credentials"))
-        && body.contains("used without authentication"),
+        && body.contains("Configure them apart from the url"),
       "{variant}: {body}"
     );
     assert!(!body.contains("hunter2"), "{variant}: {body}");

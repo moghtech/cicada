@@ -65,29 +65,88 @@ pub(super) async fn roles_suite() {
       .unwrap()
       .updated_at
   );
-  // A built-in row the table no longer defines (a role dropped or
-  // renamed since) becomes a custom role at the next startup write,
-  // which can then be deleted.
+  // A built-in row the table does not define is a newer version's,
+  // left by a downgrade within the compatibility level: the startup
+  // write leaves it as it is, built in and granted by its name.
   sqlx::query(
     "INSERT INTO roles (id, name, description, capabilities,
        builtin, auto_update, created_at, updated_at)
-     VALUES ($1, 'roles-retired', '', ARRAY['secret:read'],
-       TRUE, TRUE, now(), now())",
+     VALUES ($1, 'roles-newer', 'Newer.', ARRAY['secret:read'],
+       TRUE, TRUE, now() - interval '1 day',
+       now() - interval '1 day')",
   )
   .bind(crate::db::sql::new_id())
   .execute(crate::db::pool())
   .await
   .unwrap();
+  let newer = roles::get_role("roles-newer").await.unwrap();
   roles::sync_builtin_roles().await.unwrap();
+  let left = roles::get_role("roles-newer").await.unwrap();
+  assert!(left.builtin && left.auto_update);
+  assert_eq!(left.id.0, newer.id.0);
+  assert_eq!(left.description, "Newer.");
+  assert_eq!(left.capabilities, [Capability::SecretRead]);
+  assert_eq!(left.updated_at, newer.updated_at);
+  // This version has no definition to reset it to.
+  let err = ResetRole {
+    id: cicada_client::entities::role::RoleId(String::from(
+      "roles-newer",
+    )),
+  }
+  .resolve(&wargs())
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", err.error).contains("newer Cicada version"),
+    "{:#}",
+    err.error
+  );
+  // The upgrade back, to a version that defines it, still keeps it
+  // at its definition.
+  let definitions = || {
+    BUILTIN_ROLES
+      .iter()
+      .map(|role| roles::BuiltinDefinition {
+        name: role.name,
+        description: role.description,
+        capabilities: role.flattened(),
+      })
+      .collect::<Vec<_>>()
+  };
+  let mut upgraded = definitions();
+  upgraded.push(roles::BuiltinDefinition {
+    name: "roles-newer",
+    description: "Newer, changed.",
+    capabilities: &[Capability::SecretRead, Capability::SecretList],
+  });
+  roles::sync_roles(&upgraded, &[]).await.unwrap();
+  let kept = roles::get_role("roles-newer").await.unwrap();
+  assert!(kept.builtin && kept.auto_update);
+  assert_eq!(kept.id.0, newer.id.0);
+  assert_eq!(kept.description, "Newer, changed.");
+  assert_eq!(
+    kept.capabilities,
+    [Capability::SecretList, Capability::SecretRead]
+  );
+  // A version that dropped or renamed it lists it as retired: its
+  // row becomes a custom role with what it holds, which can then be
+  // deleted.
+  roles::sync_roles(&definitions(), &["roles-newer"])
+    .await
+    .unwrap();
   let retired = ListRoles {}
     .resolve(&rargs())
     .await
     .unwrap()
     .into_iter()
-    .find(|role| role.name == "roles-retired")
+    .find(|role| role.name == "roles-newer")
     .unwrap();
   assert!(!retired.builtin && !retired.auto_update);
-  assert_eq!(retired.capabilities, [Capability::SecretRead]);
+  assert_eq!(
+    retired.capabilities,
+    [Capability::SecretList, Capability::SecretRead]
+  );
   roles::delete_role(retired.id).await.unwrap();
   // By id too, and an unknown reference is a 404.
   let by_id = GetRole {
@@ -457,14 +516,17 @@ pub(super) async fn roles_suite() {
       .resolve(&write_args(editor.clone()))
       .await
       .unwrap_err();
-  assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
-  assert!(
-    format!("{:#}", err.error).contains("roles-elsewhere"),
-    "names the policy: {:#}",
-    err.error
+  // Refused on the other policy's reach first (its group is not
+  // managed): an out of reach policy is named neither by its name
+  // nor by its groups.
+  let message = format!("{:#}", err.error);
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "{message}");
+  assert_eq!(
+    message,
+    "Through a policy granting this role: Permission denied: \
+    outside your managed groups"
   );
-  // The other policy is out of the editor's reach (its group is not
-  // managed), so any edit of the role is refused, one adding nothing
+  // So any edit of the role is refused, one adding nothing
   // included: a narrowing would strip that policy. Reached, the edit
   // goes through.
   let err = edit(vec![Capability::SecretRead])
@@ -474,10 +536,28 @@ pub(super) async fn roles_suite() {
   let message = format!("{:#}", err.error);
   assert_eq!(err.status, StatusCode::FORBIDDEN, "{message}");
   assert!(
-    message.contains("roles-elsewhere")
-      && message.contains("roles-elsewhere-group"),
-    "names the policy and its groups: {message}"
+    !message.contains("roles-elsewhere")
+      && message.contains("outside your managed groups"),
+    "names neither the policy nor its groups: {message}"
   );
+  // Refused before the access change resolves the devices of the
+  // policies granting the role: the editor's grants alone.
+  let watcher = connected_device(
+    "roles-elsewhere-watcher",
+    &["roles-elsewhere-group"],
+  )
+  .await;
+  let (result, resolutions) = counting_grant_resolutions(
+    edit(vec![Capability::SecretRead])
+      .resolve(&write_args(editor.clone())),
+  )
+  .await;
+  assert_eq!(result.unwrap_err().status, StatusCode::FORBIDDEN);
+  assert_eq!(resolutions, 1);
+  crate::ws::registry::remove(&watcher);
+  query::device::delete_device(watcher.device.id.0.clone())
+    .await
+    .unwrap();
   let reaching = grant(
     "roles-reaching",
     &["roles-editor"],
@@ -575,8 +655,11 @@ pub(super) async fn roles_suite() {
     "UPDATE roles SET capabilities = ARRAY['secret:purge', 'secret:read']
      WHERE id = $1",
     crate::db::sql::id_uuid(&spare.id).unwrap(),
-    update_policy(vec![String::from("reader"), spare.id.0.clone()])
-      .resolve(&write_args(editor)),
+    {
+      let update =
+        update_policy(vec![String::from("reader"), spare.id.0.clone()]);
+      async move { update.resolve(&write_args(editor)).await }
+    },
   )
   .await;
   let err = result.unwrap_err();

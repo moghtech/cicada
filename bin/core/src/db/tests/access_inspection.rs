@@ -401,6 +401,71 @@ pub(super) async fn access_inspection_suite() {
     ),
     Some(StatusCode::NOT_FOUND)
   );
+  // To a caller of limited scope, a username naming nobody is the
+  // same 403 as a user outside its managed groups (a principal, and
+  // an identity capability's target), and a policy name naming
+  // nothing the same 403 as a policy out of reach: no name probe.
+  fn refusal<T>(
+    result: mogh_error::Result<T>,
+  ) -> (StatusCode, String) {
+    let e = result.map(|_| ()).unwrap_err();
+    (e.status, format!("{:#}", e.error))
+  }
+  let outside = (
+    StatusCode::FORBIDDEN,
+    String::from("Permission denied: outside your managed groups"),
+  );
+  for reference in ["ai-developer", "ai-nobody"] {
+    assert_eq!(
+      refusal(
+        effective(&limited, AccessPrincipal::User(reference.into()))
+          .await
+      ),
+      outside,
+      "{reference}"
+    );
+    assert_eq!(
+      refusal(
+        explain(
+          &limited,
+          user(&limited),
+          Capability::UserRead,
+          Some(AccessTarget::User(reference.into())),
+        )
+        .await
+      ),
+      outside,
+      "{reference}"
+    );
+  }
+  for reference in ["ai-readers", "ai-no-such-policy"] {
+    assert_eq!(
+      refusal(
+        explain(
+          &limited,
+          user(&limited),
+          Capability::PolicyRead,
+          Some(AccessTarget::Policy(reference.into())),
+        )
+        .await
+      ),
+      outside,
+      "{reference}"
+    );
+  }
+  // A `*` holder sees every name anyway: the real 404.
+  assert_eq!(
+    status(
+      explain(
+        &auditor,
+        user(&auditor),
+        Capability::PolicyRead,
+        Some(AccessTarget::Policy(String::from("ai-no-such-policy"))),
+      )
+      .await
+    ),
+    Some(StatusCode::NOT_FOUND)
+  );
 
   // `policy:read` is scoped like the policy writes: the limited
   // caller, managing `ai-leads`, lists and reads the leads' policy
@@ -461,6 +526,55 @@ pub(super) async fn access_inspection_suite() {
     status(get_policy(&policy_only, "ai-readers").await),
     Some(StatusCode::FORBIDDEN)
   );
+  // To a reader of limited scope, a missing policy and an existing
+  // one out of reach (of named groups, for everyone, of no group)
+  // answer the same body, which names none of their groups.
+  let everyone = create(CreatePolicy {
+    name: String::from("ai-everyone"),
+    enabled: true,
+    groups: all(),
+    roles: None,
+    capabilities: None,
+    environments: Default::default(),
+    filesystems: Default::default(),
+    encryption_keys: Default::default(),
+    providers: Default::default(),
+    managed_groups: Default::default(),
+  })
+  .await;
+  let groupless = create(CreatePolicy {
+    name: String::from("ai-groupless"),
+    enabled: true,
+    groups: None,
+    roles: None,
+    capabilities: None,
+    environments: Default::default(),
+    filesystems: Default::default(),
+    encryption_keys: Default::default(),
+    providers: Default::default(),
+    managed_groups: Default::default(),
+  })
+  .await;
+  let body = async |name: &str| {
+    let e = get_policy(&limited, name).await.unwrap_err();
+    (e.status, format!("{:#}", e.error))
+  };
+  let missing = body("ai-no-such-policy").await;
+  assert_eq!(
+    missing,
+    (
+      StatusCode::FORBIDDEN,
+      String::from("Permission denied: outside your managed groups")
+    )
+  );
+  for name in [
+    "ai-readers",
+    "ai-auditors",
+    everyone.name.as_str(),
+    groupless.id.0.as_str(),
+  ] {
+    assert_eq!(body(name).await, missing, "{name}");
+  }
   let managed = ListGroups {
     terms: Vec::new(),
     names: Vec::new(),
@@ -652,6 +766,98 @@ pub(super) async fn access_inspection_suite() {
   assert!(!answer.allowed && !answer.enabled);
   assert_eq!(answer.denial, Some(AccessDenial::Disabled));
   assert!(!answer.matched.is_empty());
+
+  // A workload user: the grants give it, every write minting a
+  // credential refuses it, as ExplainAccess says; what mints none
+  // stays allowed.
+  create(CreatePolicy {
+    name: String::from("ai-ci-deployers"),
+    enabled: true,
+    groups: Some(vec![String::from("ai-ci")]),
+    roles: None,
+    capabilities: Some(vec![
+      Capability::DeviceCreate,
+      Capability::DeviceCredential,
+      Capability::DeviceUpdate,
+      Capability::OnboardingKeyCreate,
+    ]),
+    environments: Default::default(),
+    filesystems: Default::default(),
+    encryption_keys: Default::default(),
+    providers: Default::default(),
+    managed_groups: Some(vec![String::from("ai-devs")]),
+  })
+  .await;
+  let (ci, _) = orphan_workload_user(
+    "aiInspectIssuer1",
+    "aiInspectRule001",
+    "ai-ci rule",
+    &["ai-ci"],
+    "repo:org/app",
+  )
+  .await;
+  let ci_principal = || AccessPrincipal::User(ci.id.0.clone());
+  for (capability, target, allowed) in [
+    (
+      Capability::DeviceCreate,
+      Some(AccessTarget::Device(device.id.0.clone())),
+      false,
+    ),
+    (
+      Capability::DeviceCredential,
+      Some(AccessTarget::Device(device.id.0.clone())),
+      false,
+    ),
+    (
+      Capability::OnboardingKeyCreate,
+      Some(AccessTarget::Device(device.id.0.clone())),
+      false,
+    ),
+    (
+      Capability::DeviceUpdate,
+      Some(AccessTarget::Device(device.id.0.clone())),
+      true,
+    ),
+  ] {
+    let answer =
+      explain(&auditor, ci_principal(), capability, target)
+        .await
+        .unwrap();
+    assert_eq!(answer.allowed, allowed, "{capability}");
+    assert!(!answer.matched.is_empty(), "{capability}");
+    assert_eq!(
+      answer.denial,
+      (!allowed).then_some(AccessDenial::WorkloadCredential),
+      "{capability}"
+    );
+  }
+  // The real gate agrees.
+  let workload_client = Client::User(
+    query::user::get_user_entity(ci.id.0.clone()).await.unwrap(),
+  );
+  let err = CreateDevice {
+    name: String::from("ai-ci-device"),
+    public_keys: vec![test_public_key("ai-ci-device")],
+    enabled: true,
+    groups: vec![String::from("ai-devs")],
+    cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
+  }
+  .resolve(&write_args(workload_client))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  assert!(
+    format!("{:#}", err.error).contains("Workload users"),
+    "{:#}",
+    err.error
+  );
+  sqlx::query("DELETE FROM users WHERE workload_issuer = $1")
+    .bind("aiInspectIssuer1")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
 
   // A target of the capability's scope kind, or none for a global
   // one (400).

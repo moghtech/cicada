@@ -91,6 +91,7 @@ pub(super) async fn key_status_suite() {
   let secret_under = async |key: &EncryptionKeyId, name: &str| {
     let env =
       query::environment::create_environment(CreateEnvironment {
+        checkpoint_retention: None,
         parent: None,
         name: format!("{name}-env"),
         description: String::new(),
@@ -99,6 +100,7 @@ pub(super) async fn key_status_suite() {
       .await
       .unwrap();
     let secret = CreateSecret {
+      checkpoint_retention: None,
       name: name.to_uppercase().replace('-', "_"),
       environment: env.id.clone(),
       description: String::new(),

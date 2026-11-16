@@ -129,6 +129,7 @@ pub(super) async fn key_archive_races_suite() {
   let file_id = NodeId::from_u128(new_id().as_u128());
   let file = query::node::create_file_node(
     CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs.id.clone(),
       parent: 1,
       name: String::from("kar-file"),
@@ -287,6 +288,7 @@ pub(super) async fn key_archive_races_suite() {
   let (status, message) = answered(
     query::secret::create_secret(
       CreateSecretQuery {
+        checkpoint_retention: None,
         name: String::from("KAR_SECRET"),
         environment: env.clone(),
         description: String::new(),
@@ -311,7 +313,7 @@ pub(super) async fn key_archive_races_suite() {
     .unwrap();
   // And an environment adopting it as its key.
   let keyless_env = environment("kar-keyless-env").await;
-  let holder = archive_in_flight(&racing.id).await;
+  let mut holder = archive_in_flight(&racing.id).await;
   let copy = {
     let fs = fs.id.clone();
     let racing = racing.id.clone();
@@ -319,6 +321,7 @@ pub(super) async fn key_archive_races_suite() {
     tokio::spawn(async move {
       query::node::create_file_node(
         CreateNodeQuery {
+          checkpoint_retention: None,
           filesystem: fs,
           parent: 1,
           name: String::from("kar-copy"),
@@ -349,6 +352,7 @@ pub(super) async fn key_archive_races_suite() {
   };
   assert_all_blocked(
     &[copy.abort_handle(), pin.abort_handle()],
+    &[backend_pid(&mut holder).await],
     "the writes under the key being archived",
   )
   .await;
@@ -401,7 +405,12 @@ pub(super) async fn key_archive_races_suite() {
       .await
     })
   };
-  assert_all_blocked(&[archive.abort_handle()], "the archive").await;
+  assert_all_blocked(
+    &[archive.abort_handle()],
+    &[backend_pid(&mut writer).await],
+    "the archive",
+  )
+  .await;
   writer.commit().await.unwrap();
   let (status, message) =
     answered(archive.await.unwrap(), "the archive of a key in use");

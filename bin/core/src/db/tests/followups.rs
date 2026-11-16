@@ -29,25 +29,43 @@ use crate::db::{
 /// test fails.
 const BLOCKED_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// `task` must be waiting on a lock: see [assert_all_blocked].
-pub(crate) async fn assert_blocked<T>(
-  task: &tokio::task::JoinHandle<T>,
-  what: &str,
-) {
-  assert_all_blocked(&[task.abort_handle()], what).await;
+/// The backend (its pid) a case's holding transaction runs on, for
+/// [assert_blocked]: `backend_pid(&mut tx).await`.
+pub(crate) async fn backend_pid(
+  holder: &mut sqlx::PgConnection,
+) -> i32 {
+  sqlx::query_scalar("SELECT pg_backend_pid()")
+    .fetch_one(holder)
+    .await
+    .unwrap()
 }
 
-/// Every one of `tasks` must be waiting on a lock (held by the
-/// case's holding transaction, or by another of the tasks queued
-/// behind it) before the case goes on: polls until that many
-/// backends of the test database wait on a lock (row, transaction
-/// or advisory). Fails when one of the tasks finishes first (it
-/// did not wait), or when they are not all waiting within
+/// `task` must be waiting on a lock of the `holders`: see
+/// [assert_all_blocked].
+pub(crate) async fn assert_blocked<T>(
+  task: &tokio::task::JoinHandle<T>,
+  holders: &[i32],
+  what: &str,
+) {
+  assert_all_blocked(&[task.abort_handle()], holders, what).await;
+}
+
+/// Every one of `tasks` must be waiting on a lock (row, transaction
+/// or advisory) held by the case's `holders` (the backends of its
+/// holding transactions, see [backend_pid]), or by another of the
+/// tasks queued behind them, before the case goes on: polls until
+/// that many backends wait behind the holders (`pg_blocking_pids`,
+/// followed from the holders through the waiters). A waiter behind
+/// anything else (a spawned task an earlier case left blocked) never
+/// counts, so the holder never commits before the case's own writes
+/// queue. Fails when one of the tasks finishes first (it did not
+/// wait), or when they are not all waiting within
 /// [BLOCKED_TIMEOUT]. Deterministic, unlike a sleep: the holder
 /// commits only once the interleaving the case describes is in
 /// place.
 pub(super) async fn assert_all_blocked(
   tasks: &[tokio::task::AbortHandle],
+  holders: &[i32],
   what: &str,
 ) {
   let deadline = tokio::time::Instant::now() + BLOCKED_TIMEOUT;
@@ -56,24 +74,70 @@ pub(super) async fn assert_all_blocked(
       tasks.iter().all(|task| !task.is_finished()),
       "{what} must wait for the lock"
     );
-    let waiting: i64 = sqlx::query_scalar(
-      "SELECT COUNT(*) FROM pg_stat_activity
-       WHERE datname = current_database()
-         AND wait_event_type = 'Lock'",
-    )
-    .fetch_one(pool())
-    .await
-    .unwrap();
+    let waiting = waiting_behind(holders).await;
     if waiting >= tasks.len() as i64 {
       return;
     }
     assert!(
       tokio::time::Instant::now() < deadline,
-      "{what} never waited for the lock ({waiting} of {} waiting)",
+      "{what} never waited for the lock ({waiting} of {} waiting \
+      behind the holder)",
       tasks.len()
     );
     tokio::time::sleep(Duration::from_millis(5)).await;
   }
+}
+
+/// How many backends wait on a lock behind the `holders`: blocked
+/// by one of them, or by a backend counted already.
+async fn waiting_behind(holders: &[i32]) -> i64 {
+  sqlx::query_scalar(
+    "WITH RECURSIVE behind (pid) AS (
+       SELECT pid FROM pg_stat_activity
+       WHERE pg_blocking_pids(pid) && $1
+       UNION
+       SELECT waiter.pid FROM pg_stat_activity waiter, behind
+       WHERE behind.pid = ANY (pg_blocking_pids(waiter.pid))
+     )
+     SELECT COUNT(*) FROM behind",
+  )
+  .bind(holders)
+  .fetch_one(pool())
+  .await
+  .unwrap()
+}
+
+/// [assert_all_blocked] counts the waiters behind its own holder
+/// only: a task left waiting behind another holder (an earlier
+/// case's) does not count, the case's own task does. (Five
+/// connections, the test pool's size, with the poll's.)
+async fn blocked_counts_its_own_waiters() {
+  let lock = async |key: i64| {
+    let mut tx = pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+      .bind(key)
+      .execute(&mut *tx)
+      .await
+      .unwrap();
+    tx
+  };
+  let queue = |key: i64| tokio::spawn(lock(key));
+  // Keys of their own: no other case takes them.
+  let (stray_key, own_key) = (0x6c6f_636b_0001, 0x6c6f_636b_0002);
+  let mut other = lock(stray_key).await;
+  let other_pid = backend_pid(&mut other).await;
+  let stray = queue(stray_key);
+  assert_blocked(&stray, &[other_pid], "the stray").await;
+  let mut holder = lock(own_key).await;
+  let holder_pid = backend_pid(&mut holder).await;
+  assert_eq!(waiting_behind(&[holder_pid]).await, 0, "the stray");
+  let own = queue(own_key);
+  assert_blocked(&own, &[holder_pid], "the case's task").await;
+  assert_eq!(waiting_behind(&[holder_pid]).await, 1);
+  holder.commit().await.unwrap();
+  own.await.unwrap().commit().await.unwrap();
+  other.commit().await.unwrap();
+  stray.await.unwrap().commit().await.unwrap();
 }
 
 fn forbidden(err: mogh_error::Error, field: &str) {
@@ -672,6 +736,8 @@ pub(super) async fn lookup_and_validation_suite() {
     );
     assert!(format!("{:#}", err.error).contains(field));
     let err = UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: fs.id.clone(),
       name: None,
@@ -932,7 +998,12 @@ async fn node_archive_races() {
     sqlx::Row::try_get(&child, "id").unwrap();
   // The archive of the folder waits for the create...
   let archive = spawn_delete(&folder.id, &fs.id, None);
-  assert_blocked(&archive, "the folder archive").await;
+  assert_blocked(
+    &archive,
+    &[backend_pid(&mut create).await],
+    "the folder archive",
+  )
+  .await;
   create.commit().await.unwrap();
   // ...and then takes the new child along.
   let archived = archive.await.unwrap().unwrap();
@@ -966,6 +1037,7 @@ async fn node_archive_races() {
     .unwrap();
   let create = tokio::spawn(query::node::create_node(
     query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs.id.clone(),
       parent: folder.inode,
       name: String::from("fu-race-late"),
@@ -975,7 +1047,12 @@ async fn node_archive_races() {
       interpolation: None,
     },
   ));
-  assert_blocked(&create, "the child create").await;
+  assert_blocked(
+    &create,
+    &[backend_pid(&mut archive).await],
+    "the child create",
+  )
+  .await;
   archive.commit().await.unwrap();
   let err = create.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
@@ -995,7 +1072,7 @@ async fn node_archive_races() {
     node(&fs.id, 1, "fu-race-moving", NodeKind::Folder).await;
   let child =
     node(&fs.id, folder.inode, "fu-race-moved", NodeKind::File).await;
-  let (moving, _) = cross_move_in_flight(
+  let (mut moving, _) = cross_move_in_flight(
     &folder.id,
     &[&child.id],
     &fs.id,
@@ -1003,7 +1080,12 @@ async fn node_archive_races() {
   )
   .await;
   let archive = spawn_delete(&folder.id, &fs.id, None);
-  assert_blocked(&archive, "the folder archive").await;
+  assert_blocked(
+    &archive,
+    &[backend_pid(&mut moving).await],
+    "the folder archive",
+  )
+  .await;
   moving.commit().await.unwrap();
   let err = archive.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
@@ -1046,7 +1128,12 @@ async fn node_archive_races() {
     .await
     .unwrap();
   let delete = spawn_delete(&folder.id, &other_fs.id, None);
-  assert_blocked(&delete, "the folder delete").await;
+  assert_blocked(
+    &delete,
+    &[backend_pid(&mut restore).await],
+    "the folder delete",
+  )
+  .await;
   restore.commit().await.unwrap();
   let archived = delete.await.unwrap().unwrap();
   assert_eq!(archived.len(), 2);
@@ -1076,6 +1163,7 @@ pub(super) async fn lock_races_suite() {
     user::{ExternalLoginLink, ExternalUserReport},
   };
 
+  blocked_counts_its_own_waiters().await;
   node_archive_races().await;
 
   // ==== 6.6: key provider archive vs key create / move / restore ====
@@ -1140,7 +1228,12 @@ pub(super) async fn lock_races_suite() {
     sqlx::Row::try_get(&key_row, "id").unwrap();
   let archive =
     tokio::spawn(kp::delete_provider(provider.id.0.clone()));
-  assert_blocked(&archive, "the provider archive").await;
+  assert_blocked(
+    &archive,
+    &[backend_pid(&mut create).await],
+    "the provider archive",
+  )
+  .await;
   create.commit().await.unwrap();
   let err = archive.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
@@ -1248,6 +1341,7 @@ pub(super) async fn lock_races_suite() {
       moved.abort_handle(),
       restored.abort_handle(),
     ],
+    &[backend_pid(&mut archive).await],
     "the key create, move and restore",
   )
   .await;
@@ -1393,7 +1487,12 @@ pub(super) async fn lock_races_suite() {
     .unwrap();
     let pending =
       tokio::spawn(get_or_create_workload_user(exchange()));
-    assert_blocked(&pending, "the token exchange").await;
+    assert_blocked(
+      &pending,
+      &[backend_pid(&mut update).await],
+      "the token exchange",
+    )
+    .await;
     update.commit().await.unwrap();
     let (user, _) = pending.await.unwrap().unwrap();
     assert_eq!(user.groups, ["fu-newer"]);
@@ -1413,7 +1512,12 @@ pub(super) async fn lock_races_suite() {
       .unwrap();
     let pending =
       tokio::spawn(get_or_create_workload_user(exchange()));
-    assert_blocked(&pending, "the token exchange").await;
+    assert_blocked(
+      &pending,
+      &[backend_pid(&mut delete).await],
+      "the token exchange",
+    )
+    .await;
     delete.commit().await.unwrap();
     let err = pending.await.unwrap().unwrap_err();
     assert_eq!(
@@ -1502,7 +1606,12 @@ pub(super) async fn lock_races_suite() {
     Some(link("fu-race-oidc", "fu-sub-1")),
     false,
   ));
-  assert_blocked(&sign_up, "the sign up").await;
+  assert_blocked(
+    &sign_up,
+    &[backend_pid(&mut delete).await],
+    "the sign up",
+  )
+  .await;
   delete.commit().await.unwrap();
   let err = sign_up.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::UNAUTHORIZED, "{:#}", err.error);
@@ -1676,7 +1785,12 @@ pub(super) async fn lock_races_suite() {
     true,
     granting_report(),
   ));
-  assert_blocked(&sync, "the login's sync").await;
+  assert_blocked(
+    &sync,
+    &[backend_pid(&mut delete).await],
+    "the login's sync",
+  )
+  .await;
   query::user::remove_link_grants(
     &mut delete,
     None,
@@ -1699,11 +1813,16 @@ pub(super) async fn lock_races_suite() {
   // revokes what it granted (its grant removal alone matched
   // nothing, so did not wait, and the grants outlived the link).
   let user_id = linked_user("fu-race-oidc-4", "fu-race-sync-4").await;
-  let sync = sync_in_flight(&user_id, "fu-race-oidc-4").await;
+  let mut sync = sync_in_flight(&user_id, "fu-race-oidc-4").await;
   let delete = tokio::spawn(
     query::login_provider::delete_login_provider("fu-race-oidc-4"),
   );
-  assert_blocked(&delete, "the provider delete").await;
+  assert_blocked(
+    &delete,
+    &[backend_pid(&mut sync).await],
+    "the provider delete",
+  )
+  .await;
   sync.commit().await.unwrap();
   delete.await.unwrap().unwrap();
   assert_revoked(&user_id).await;
@@ -1721,12 +1840,17 @@ pub(super) async fn lock_races_suite() {
     .execute(pool())
     .await
     .unwrap();
-  let sync = sync_in_flight(&user_id, "fu-race-oidc-5").await;
+  let mut sync = sync_in_flight(&user_id, "fu-race-oidc-5").await;
   let unlink = tokio::spawn(query::user::unlink_external_login(
     user_id.clone(),
     String::from("fu-race-oidc-5"),
   ));
-  assert_blocked(&unlink, "the unlink").await;
+  assert_blocked(
+    &unlink,
+    &[backend_pid(&mut sync).await],
+    "the unlink",
+  )
+  .await;
   sync.commit().await.unwrap();
   unlink.await.unwrap().unwrap();
   assert_revoked(&user_id).await;
@@ -1776,17 +1900,12 @@ fn spawn_move(
   parent: u64,
   source: &FilesystemId,
 ) -> tokio::task::JoinHandle<mogh_error::Result<NodeRecord>> {
-  let body = MoveNode {
-    id: node.clone(),
-    filesystem: filesystem.cloned(),
-    parent: Some(parent),
-    interpolated: None,
-    environments: Vec::new(),
-  };
+  let node = node.clone();
+  let destination = filesystem.unwrap_or(source).clone();
   let source = source.clone();
-  tokio::spawn(
-    async move { query::node::move_node(body, &source).await },
-  )
+  tokio::spawn(async move {
+    query::node::move_node(&node, &source, &destination, parent).await
+  })
 }
 
 /// An UpdateNode reparent as the api runs it (see [spawn_move]).
@@ -1994,7 +2113,12 @@ async fn move_vs_folder_archive() {
     .await
     .unwrap();
   let moving = spawn_move(&file.id, None, dest.inode, &fs.id);
-  assert_blocked(&moving, "the move").await;
+  assert_blocked(
+    &moving,
+    &[backend_pid(&mut archive).await],
+    "the move",
+  )
+  .await;
   archive.commit().await.unwrap();
   let err = moving.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
@@ -2017,10 +2141,15 @@ async fn move_vs_folder_archive() {
   let from = node(&fs.id, 1, "mv-from-2", NodeKind::Folder).await;
   let file =
     node(&fs.id, from.inode, "mv-file-2", NodeKind::File).await;
-  let moving =
+  let mut moving =
     reparent_in_flight(&file.id, &fs.id, &dest, true).await;
   let archive = spawn_delete(&from.id, &fs.id, None);
-  assert_blocked(&archive, "the folder archive").await;
+  assert_blocked(
+    &archive,
+    &[backend_pid(&mut moving).await],
+    "the folder archive",
+  )
+  .await;
   moving.commit().await.unwrap();
   let archived = archive.await.unwrap().unwrap();
   assert_eq!(
@@ -2048,13 +2177,14 @@ async fn moves_vs_cross_filesystem_move() {
   let folder = node(&fs.id, 1, "mv-leaving", NodeKind::Folder).await;
   let child =
     node(&fs.id, folder.inode, "mv-left", NodeKind::File).await;
-  let (leaving, folder_inode) =
+  let (mut leaving, folder_inode) =
     cross_move_in_flight(&folder.id, &[&child.id], &fs.id, &other.id)
       .await;
   let moving = spawn_move(&folder.id, None, dest.inode, &fs.id);
   let updating = spawn_reparent(&folder.id, dest.inode, &fs.id);
   assert_all_blocked(
     &[moving.abort_handle(), updating.abort_handle()],
+    &[backend_pid(&mut leaving).await],
     "the move and the update",
   )
   .await;
@@ -2091,10 +2221,15 @@ async fn moves_vs_cross_filesystem_move() {
     node(&fs.id, folder.inode, "mv-staying", NodeKind::File).await;
   let going =
     node(&fs.id, folder.inode, "mv-going", NodeKind::File).await;
-  let out =
+  let mut out =
     reparent_in_flight(&staying.id, &fs.id, &dest, true).await;
   let moving = spawn_move(&folder.id, Some(&other.id), 1, &fs.id);
-  assert_blocked(&moving, "the cross filesystem move").await;
+  assert_blocked(
+    &moving,
+    &[backend_pid(&mut out).await],
+    "the cross filesystem move",
+  )
+  .await;
   out.commit().await.unwrap();
   let moved = moving.await.unwrap().unwrap();
   assert_eq!(moved.filesystem.0, other.id.0);
@@ -2133,7 +2268,7 @@ async fn reparents_into_moving_folder() {
   let x = node(&fs.id, 1, "mv-orphan-x", NodeKind::Folder).await;
   let xc =
     node(&fs.id, x.inode, "mv-orphan-xc", NodeKind::File).await;
-  let (leaving, _) =
+  let (mut leaving, _) =
     cross_move_in_flight(&n.id, &[&g.id], &fs.id, &other.id).await;
   let moving = spawn_move(&q.id, None, g.inode, &fs.id);
   let updating = spawn_reparent(&r.id, g.inode, &fs.id);
@@ -2144,6 +2279,7 @@ async fn reparents_into_moving_folder() {
       updating.abort_handle(),
       relocating.abort_handle(),
     ],
+    &[backend_pid(&mut leaving).await],
     "the reparents into the moving folder",
   )
   .await;
@@ -2183,9 +2319,15 @@ async fn crossing_moves() {
   let y = node(&fs.id, 1, "mv-y", NodeKind::Folder).await;
   let c = node(&fs.id, y.inode, "mv-c", NodeKind::Folder).await;
   let d = node(&fs.id, x.inode, "mv-d", NodeKind::Folder).await;
-  let crossing = reparent_in_flight(&y.id, &fs.id, &d, true).await;
+  let mut crossing =
+    reparent_in_flight(&y.id, &fs.id, &d, true).await;
   let moving = spawn_move(&x.id, None, c.inode, &fs.id);
-  assert_blocked(&moving, "the crossing move").await;
+  assert_blocked(
+    &moving,
+    &[backend_pid(&mut crossing).await],
+    "the crossing move",
+  )
+  .await;
   crossing.commit().await.unwrap();
   let err = moving.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
@@ -2233,9 +2375,14 @@ async fn crossing_moves() {
     .await
     .unwrap()
     .unwrap();
-  let into = reparent_in_flight(&p.id, &fs.id, &d, true).await;
+  let mut into = reparent_in_flight(&p.id, &fs.id, &d, true).await;
   let delete = spawn_delete(&x.id, &fs.id, Some(y.inode));
-  assert_blocked(&delete, "the relocating delete").await;
+  assert_blocked(
+    &delete,
+    &[backend_pid(&mut into).await],
+    "the relocating delete",
+  )
+  .await;
   into.commit().await.unwrap();
   let err = delete.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
@@ -2285,12 +2432,13 @@ async fn three_moves() {
   let b = node(&fs.id, x1.inode, "mv-3-b", NodeKind::Folder).await;
   let x2 = node(&fs.id, 1, "mv-3-x2", NodeKind::Folder).await;
   let e = node(&fs.id, x2.inode, "mv-3-e", NodeKind::Folder).await;
-  let h1 = reparent_in_flight(&x1.id, &fs.id, &c, false).await;
-  let h2 = reparent_in_flight(&x2.id, &fs.id, &a, false).await;
+  let mut h1 = reparent_in_flight(&x1.id, &fs.id, &c, false).await;
+  let mut h2 = reparent_in_flight(&x2.id, &fs.id, &a, false).await;
   let t = spawn_move(&a.id, None, b.inode, &fs.id);
   let t2 = spawn_move(&c.id, None, e.inode, &fs.id);
   assert_all_blocked(
     &[t.abort_handle(), t2.abort_handle()],
+    &[backend_pid(&mut h1).await, backend_pid(&mut h2).await],
     "the two moves",
   )
   .await;
@@ -2334,10 +2482,16 @@ async fn batch_archive_vs_reparent() {
     (g.id.clone(), fs.id.clone()),
     (p.id.clone(), fs.id.clone()),
   ]));
-  assert_blocked(&batch, "the batch archive").await;
+  assert_blocked(
+    &batch,
+    &[backend_pid(&mut create).await],
+    "the batch archive",
+  )
+  .await;
   let moving = spawn_move(&f.id, None, p.inode, &fs.id);
   assert_all_blocked(
     &[batch.abort_handle(), moving.abort_handle()],
+    &[backend_pid(&mut create).await],
     "the batch archive and the move",
   )
   .await;
@@ -2394,7 +2548,7 @@ async fn rechecks_vs_cross_filesystem_move() {
   };
   write(&fs.id, &key.id, "mv-first").await.unwrap().unwrap();
   spawn_delete(&gone.id, &fs.id, None).await.unwrap().unwrap();
-  let (leaving, _) = cross_move_in_flight(
+  let (mut leaving, _) = cross_move_in_flight(
     &m.id,
     &[&gone.id, &data.id],
     &fs.id,
@@ -2413,6 +2567,7 @@ async fn rechecks_vs_cross_filesystem_move() {
       deleting.abort_handle(),
       writing.abort_handle(),
     ],
+    &[backend_pid(&mut leaving).await],
     "the restore, delete and data write",
   )
   .await;
@@ -2431,11 +2586,11 @@ async fn rechecks_vs_cross_filesystem_move() {
   let data_row = query::node::get_node(&data.id.0).await.unwrap();
   assert_eq!(
     data_row.data.unwrap().data,
-    "mv-first-data",
+    encrypted_data("mv-first").data,
     "the stale write did not land"
   );
   // The batch delete, racing m's move back.
-  let (returning, _) = cross_move_in_flight(
+  let (mut returning, _) = cross_move_in_flight(
     &m.id,
     &[&gone.id, &data.id],
     &other.id,
@@ -2446,7 +2601,12 @@ async fn rechecks_vs_cross_filesystem_move() {
     data.id.clone(),
     other.id.clone(),
   )]));
-  assert_blocked(&batch, "the batch delete").await;
+  assert_blocked(
+    &batch,
+    &[backend_pid(&mut returning).await],
+    "the batch delete",
+  )
+  .await;
   returning.commit().await.unwrap();
   let err = batch.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
@@ -2466,7 +2626,12 @@ async fn rechecks_vs_cross_filesystem_move() {
     .await
     .unwrap();
   let writing = write(&fs.id, &key.id, "mv-old-key");
-  assert_blocked(&writing, "the data write").await;
+  assert_blocked(
+    &writing,
+    &[backend_pid(&mut rotating).await],
+    "the data write",
+  )
+  .await;
   rotating.commit().await.unwrap();
   let err = writing.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);

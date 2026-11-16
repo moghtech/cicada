@@ -41,6 +41,8 @@ pub(super) async fn filesystem_providers_suite() {
     }
   };
   let empty_update = |filesystem: &FilesystemId| UpdateFilesystem {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     source_environments: None,
     id: filesystem.clone(),
     name: None,
@@ -476,7 +478,7 @@ pub(super) async fn filesystem_providers_suite() {
     .await
     .unwrap()
     .unwrap();
-  assert_eq!(stored.data, "fp-data");
+  assert_eq!(stored.data, encrypted_data("fp").data);
   assert!(
     query::encryption_key::encryption_key_in_use(
       crate::db::pool(),
@@ -533,6 +535,7 @@ pub(super) async fn filesystem_providers_suite() {
   // A node with a synced marker, to verify releases clear it.
   let node = query::node::create_node(
     crate::db::query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs_a.id.clone(),
       parent: 1,
       name: String::from("synced.txt"),
@@ -563,6 +566,7 @@ pub(super) async fn filesystem_providers_suite() {
   // A folder beside it, which never holds a marker.
   let folder = query::node::create_node(
     crate::db::query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs_a.id.clone(),
       parent: 1,
       name: String::from("synced-dir"),
@@ -748,7 +752,8 @@ pub(super) async fn filesystem_providers_suite() {
   let current =
     fp::get_provider_credential(&cas.id).await.unwrap().unwrap();
   assert_eq!(
-    current.data, "fp-cas-new-data",
+    current.data,
+    encrypted_data("fp-cas-new").data,
     "the concurrent credential survives the refused move"
   );
   // Guarded on the envelope the row actually holds, it lands.
@@ -766,7 +771,7 @@ pub(super) async fn filesystem_providers_suite() {
       .unwrap()
       .unwrap()
       .data,
-    "fp-cas-moved-data"
+    encrypted_data("fp-cas-moved").data
   );
 
   // Endpoints never carry URL userinfo: the GitHub / GitLab
@@ -1159,6 +1164,7 @@ pub(super) async fn managed_archive_purge_suite() {
   // file, plus two loose files.
   let create = |parent: u64, name: &str, kind: NodeKind| {
     query::node::create_node(query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs.id.clone(),
       parent,
       name: String::from(name),
@@ -1228,6 +1234,8 @@ pub(super) async fn managed_archive_purge_suite() {
   .unwrap();
   query::filesystem::update_filesystem(
     &cicada_client::api::write::UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: fs.id.clone(),
       name: None,
@@ -1255,6 +1263,7 @@ pub(super) async fn managed_archive_purge_suite() {
 
   // Active-tree mutations are locked.
   let err = CreateNode {
+    checkpoint_retention: None,
     filesystem: fs.id.clone(),
     parent: 1,
     name: String::from("new-folder"),
@@ -1465,6 +1474,8 @@ pub(super) async fn git_partial_sync_suite() {
   .unwrap();
   query::filesystem::update_filesystem(
     &cicada_client::api::write::UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: fs.id.clone(),
       name: None,
@@ -1650,6 +1661,8 @@ pub(super) async fn filesystem_provider_delete_races_suite() {
                           provider: &ProviderId| {
     query::filesystem::update_filesystem(
       &UpdateFilesystem {
+        checkpoint_retention: None,
+        clear_checkpoint_retention: None,
         source_environments: None,
         id: filesystem.clone(),
         name: None,
@@ -1772,25 +1785,8 @@ pub(super) async fn filesystem_provider_delete_races_suite() {
   let purge =
     tokio::spawn(fp::delete_provider(restored.id.0.clone()));
   // Until the purge waits on the restore's row lock.
-  let waiting = async {
-    loop {
-      let waiting: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-        WHERE datname = current_database() \
-          AND wait_event_type = 'Lock')",
-      )
-      .fetch_one(crate::db::pool())
-      .await
-      .unwrap();
-      if waiting {
-        break;
-      }
-      tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-  };
-  tokio::time::timeout(within, waiting)
-    .await
-    .expect("the purge never reached the row lock");
+  assert_blocked(&purge, &[backend_pid(&mut tx).await], "the purge")
+    .await;
   tx.commit().await.unwrap();
   let archived = purge.await.unwrap().unwrap();
   assert!(archived.archived.is_some());
@@ -1904,6 +1900,8 @@ pub(super) async fn sync_key_rotation_suite() {
   .await
   .unwrap();
   let update = |encryption_key| UpdateFilesystem {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     source_environments: None,
     id: fs.id.clone(),
     name: None,
@@ -2091,6 +2089,8 @@ pub(super) async fn repo_cache_gc_suite() {
   // fetching into its repo's cache.
   let source = async |filesystem: &FilesystemId, repo: &str| {
     UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: filesystem.clone(),
       name: None,
@@ -2455,6 +2455,8 @@ pub(super) async fn batched_sync_writes_suite() {
   .unwrap();
   query::filesystem::update_filesystem(
     &cicada_client::api::write::UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: fs.id.clone(),
       name: None,

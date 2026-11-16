@@ -158,12 +158,15 @@ mod logs;
 mod nodes;
 mod onboarding_tokens;
 mod paths;
+mod payloads;
 mod policies;
+mod provider_cache;
 mod provider_credentials;
 mod provider_identity;
 mod provider_kinds;
 mod read_gates;
 mod recovery_keys;
+mod retention;
 mod rewrap_races;
 mod roles;
 mod rotation_sync;
@@ -206,7 +209,7 @@ use first_key::*;
 use folder_sync::*;
 use followups::*;
 // For the Vault suites, which live in `api::vault`.
-pub(crate) use followups::assert_blocked;
+pub(crate) use followups::{assert_blocked, backend_pid};
 use guards::*;
 use health::*;
 use hook_runs::*;
@@ -222,12 +225,15 @@ use logs::*;
 use nodes::*;
 use onboarding_tokens::*;
 use paths::*;
+use payloads::*;
 use policies::*;
+use provider_cache::*;
 use provider_credentials::*;
 use provider_identity::*;
 use provider_kinds::*;
 use read_gates::*;
 use recovery_keys::*;
+use retention::*;
 use rewrap_races::*;
 use roles::*;
 use rotation_sync::*;
@@ -255,12 +261,24 @@ fn inline_token(token: &str) -> Vec<u8> {
   .unwrap()
 }
 
+/// A placeholder envelope, which opens under no key. Its data layer
+/// has the shape of mogh_encryption's text form (the marker, base64url
+/// of `<tag>-data`, a nonce of 24 bytes taken from the tag), as the
+/// content tables store their ciphertext as bytes (db::payload) and
+/// refuse other text. A distinct tag gives a distinct nonce: the
+/// envelope trigger reads an unchanged nonce as a rewrap.
 fn encrypted_data(tag: &str) -> EncryptedData {
+  use data_encoding::BASE64URL;
+  use sha2::Digest as _;
+  let nonce = sha2::Sha256::digest(format!("{tag}-data-nonce"));
   EncryptedData {
     key: format!("{tag}-key"),
     key_nonce: format!("{tag}-key-nonce"),
-    data: format!("{tag}-data"),
-    data_nonce: format!("{tag}-data-nonce"),
+    data: format!(
+      "$xchacha20poly1305${}",
+      BASE64URL.encode(format!("{tag}-data").as_bytes())
+    ),
+    data_nonce: BASE64URL.encode(&nonce[..24]),
   }
 }
 
@@ -330,6 +348,7 @@ async fn environment(name: &str) -> EnvironmentId {
     Some(environment) => environment.id,
     None => {
       query::environment::create_environment(CreateEnvironment {
+        checkpoint_retention: None,
         parent: None,
         name: String::from(name),
         description: String::new(),
@@ -356,6 +375,7 @@ fn filesystem_body(
   name: &str,
 ) -> cicada_client::api::write::CreateFilesystem {
   cicada_client::api::write::CreateFilesystem {
+    checkpoint_retention: None,
     source_environments: None,
     name: String::from(name),
     checkpointing: None,
@@ -401,6 +421,7 @@ async fn node(
   kind: NodeKind,
 ) -> crate::db::records::NodeRecord {
   query::node::create_node(query::node::CreateNodeQuery {
+    checkpoint_retention: None,
     filesystem: filesystem.clone(),
     parent,
     name: String::from(name),
@@ -649,8 +670,15 @@ macro_rules! suite {
 ///   run right after it: they purge their fixtures but leave their
 ///   users and devices behind, and `read_audit_suite` counts audit
 ///   rows by its own actor only.
-/// - `vault_kv_suite` last, from the vault module (it purges its
-///   own fixtures).
+/// - `vault_kv_suite` (from the vault module, it purges its own
+///   fixtures), then the Vault, workload and auth suites, in the
+///   order the comments at their registration give:
+///   `signing_keys_suite` and `workload_sync_audit_suite` after
+///   `workload_identity_suite` (whose prune takes every workload
+///   user without a rule), and `login_providers_suite` then
+///   `app_key_remainder_suite` late, as they leave more admins
+///   behind (the remainder suite needs an instance holding no other
+///   app secret, which the login providers suite leaves).
 /// - `cicada_remote_suite` after everything: it serves this Core's
 ///   api on a loopback port as the remote of its Cicada providers
 ///   and leaves those rows behind (the earlier suites keep row
@@ -668,6 +696,7 @@ async fn full_db_suite(pool: PgPool) {
       node_info_suite, node_lookup_suite, read_bounds_suite,
     },
     vault_auth_suite, vault_capability_suite, vault_kv_suite,
+    vault_retention_suite,
   };
 
   crate::db::set_pool(pool);
@@ -704,6 +733,8 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, checkpoints_suite(&encryption_key));
   suite!(suites, checkpoint_versions_suite(&encryption_key));
   suite!(suites, checkpoint_aad_suite());
+  suite!(suites, content_payload_suite());
+  suite!(suites, checkpoint_retention_suite());
   suite!(suites, api_tokens_suite());
   suite!(suites, list_api_tokens_suite());
   suite!(suites, pagination_suite());
@@ -733,6 +764,7 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, key_initialization_suite());
   suite!(suites, encryption_key_delete_suite());
   suite!(suites, split_keys_suite());
+  suite!(suites, split_key_ladder_suite());
   suite!(suites, encryption_key_usage_suite(&encryption_key));
   suite!(suites, filesystem_key_rotation_suite(&encryption_key));
   suite!(suites, environments_suite(&encryption_key));
@@ -785,9 +817,13 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, env_file_suite());
   suite!(suites, folder_sync_suite());
   suite!(suites, batched_folder_sync_suite());
+  // After the folder sync suites: it syncs too, and they count
+  // every SyncFilesystemFiles audit row.
+  suite!(suites, node_path_limit_suite());
   suite!(suites, sorting_suite());
   suite!(suites, admin_gate_suite());
   suite!(suites, read_gate_suite());
+  suite!(suites, interpolated_metadata_gate_suite());
   suite!(suites, app_key_gate_suite());
   suite!(suites, kms_flag_gate_suite());
   suite!(suites, kms_grant_suite());
@@ -818,6 +854,8 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, unreadable_data_rotation_suite());
   suite!(suites, cipher_conversion_suite());
   suite!(suites, secret_mapping_update_suite());
+  suite!(suites, mapped_secret_list_suite());
+  suite!(suites, provider_cache_suite());
   suite!(suites, schema_checks_suite());
   // After the schema checks, whose plans read the statistics
   // of the tables these suites add rows to.
@@ -848,22 +886,28 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, copy_node_rules_suite());
   suite!(suites, create_user_password_suite());
   suite!(suites, partial_commit_events_suite());
+  suite!(suites, interpolated_write_answer_suite());
   suite!(suites, batch_gate_queries_suite());
+  suite!(suites, batch_audit_suite());
+  suite!(suites, provider_events_suite());
   suite!(suites, batch_delete_order_suite());
   suite!(suites, referenced_provider_rules_suite());
   suite!(suites, refresh_status_suite());
   suite!(suites, test_action_status_suite());
   suite!(suites, batch_answer_order_suite());
+  suite!(suites, span_bounds_suite());
   // The rules decided after the audit (FX-C-D1).
   suite!(suites, chosen_onboarding_key_suite());
   suite!(suites, node_perm_range_suite());
   suite!(suites, uninitialized_key_node_read_suite());
+  suite!(suites, uninitialized_key_secret_read_suite());
   suite!(suites, vault_settings_suite());
   suite!(suites, nested_path_state_suite());
   suite!(suites, recent_login_http_suite());
   suite!(suites, recent_login_suite());
   suite!(suites, vault_kv_suite());
   suite!(suites, vault_capability_suite());
+  suite!(suites, vault_retention_suite());
   suite!(suites, vault_auth_suite());
   suite!(suites, workload_identity_suite());
   suite!(suites, token_review_suite());
@@ -923,6 +967,61 @@ async fn ensure_listers() {
       if format!("{:#}", e.error).contains("policies_name_key") => {}
     Err(e) => panic!("listers policy: {:#}", e.error),
   }
+}
+
+/// A device of `groups` connected to the registry, mounting
+/// nothing, so the access changes of the policy and role writes
+/// ([AccessChange](crate::ws::events::AccessChange)) find it and
+/// resolve its interest. Its events are left pending. The caller
+/// removes it ([crate::ws::registry::remove]) and deletes the device.
+pub(crate) async fn connected_device(
+  name: &str,
+  groups: &[&str],
+) -> std::sync::Arc<crate::ws::registry::DeviceConnection> {
+  use crate::ws::registry::{DeviceConnection, insert};
+  let device = query::device::create_device(
+    cicada_client::api::write::CreateDevice {
+      name: String::from(name),
+      public_keys: vec![test_public_key(name)],
+      enabled: true,
+      groups: groups.iter().map(|group| group.to_string()).collect(),
+      cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
+    },
+  )
+  .await
+  .unwrap();
+  let (outbound, _) = tokio::sync::mpsc::channel(8);
+  let conn = DeviceConnection::new(
+    device,
+    test_public_key(name),
+    None,
+    TEST_IP,
+    String::from("test"),
+    None,
+    Vec::new(),
+    Default::default(),
+    outbound,
+  );
+  insert(conn.clone());
+  conn
+}
+
+/// What `future` gives, with the grant resolutions its task made
+/// meanwhile ([GRANT_RESOLUTIONS](crate::permission::GRANT_RESOLUTIONS):
+/// the client's own, and one per connected device an access change
+/// resolves).
+pub(crate) async fn counting_grant_resolutions<T>(
+  future: impl Future<Output = T>,
+) -> (T, usize) {
+  use crate::permission::GRANT_RESOLUTIONS;
+  GRANT_RESOLUTIONS
+    .scope(std::cell::Cell::new(0), async {
+      let value = future.await;
+      (value, GRANT_RESOLUTIONS.with(|count| count.get()))
+    })
+    .await
 }
 
 /// A [user_client] without admin, in `groups` and the [LISTERS]
@@ -1144,10 +1243,12 @@ pub(crate) async fn seeded_memory_key(
   )
   .await
   .unwrap();
-  crate::encryption::encryption_keys().insert(
-    key.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [byte; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &key.id.0,
+      mogh_encryption::Key::from_bytes(&mut [byte; 32]),
+      Default::default(),
+    )
+    .unwrap();
   key
 }

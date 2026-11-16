@@ -57,6 +57,46 @@ async fn refused_check(
 pub(super) async fn schema_checks_suite() {
   let admin = write_args(admin_client("sc-admin").await);
 
+  // The content tables keep their ciphertext as bytes, every other
+  // envelope column stays text (db::payload): `data_data` of the
+  // supporter key, and each envelope column but these three.
+  let types: Vec<(String, String, String)> = sqlx::query_as(
+    "SELECT table_name::text, column_name::text, data_type::text \
+    FROM information_schema.columns \
+    WHERE table_schema = current_schema() \
+      AND column_name ~ '_(key|key_nonce|data|data_nonce)$' \
+      AND table_name IN ('nodes', 'secrets', 'checkpoints', \
+        'supporter_key', 'providers', 'login_providers', \
+        'trusted_issuers', 'users', 'encryption_key_parts') \
+      AND column_name NOT IN ('encryption_key', 'totp_encryption_key', \
+        'split_key') \
+    ORDER BY 1, 2",
+  )
+  .fetch_all(crate::db::pool())
+  .await
+  .unwrap();
+  let bytea = types
+    .iter()
+    .filter(|(_, _, ty)| ty == "bytea")
+    .map(|(table, column, _)| format!("{table}.{column}"))
+    .collect::<Vec<_>>();
+  assert_eq!(
+    bytea,
+    [
+      "checkpoints.data_data",
+      "nodes.data_data",
+      "secrets.data_data"
+    ]
+  );
+  assert!(
+    types
+      .iter()
+      .filter(|(_, _, ty)| ty != "bytea")
+      .all(|(_, _, ty)| ty == "text"),
+    "{types:?}"
+  );
+  assert!(types.len() > 3 * 4, "{types:?}");
+
   // 1.1: filesystem provider poll intervals stay within 100 years,
   // so the poller's interval arithmetic stays in range.
   let refused = CreateProvider {
@@ -551,6 +591,7 @@ pub(super) async fn schema_checks_suite() {
   .await;
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("sc-secret"),
       environment: env.clone(),
       description: String::new(),
@@ -600,7 +641,7 @@ pub(super) async fn schema_checks_suite() {
   // A live checkpoint holds its whole envelope and key, a destroyed
   // version's tombstone none of it.
   let checkpoint = query::checkpoint::create_checkpoint_on(
-    crate::db::pool(),
+    &mut crate::db::pool().acquire().await.unwrap(),
     query::checkpoint::CreateCheckpointQuery {
       id: checkpoint_id(),
       target: CheckpointTarget::Secret(secret.id.clone()),
@@ -856,51 +897,18 @@ pub(super) async fn schema_checks_suite() {
 
   cicada_checks().await;
   config_column_checks().await;
+  checkpoint_retention_checks().await;
   archived_key_guard_coverage().await;
   bump_trigger_coverage().await;
   log_target_kinds_and_node_perms().await;
 
-  // A NUL in a text value (Postgres text cannot hold U+0000; only
-  // names refuse it up front) is the client's mistake on both
-  // dispatch paths: 400, not a 500.
-  let err = crate::api::read::dispatch(
-    crate::api::read::ReadRequest::ListSecrets(
-      cicada_client::api::read::ListSecrets {
-        environments: Vec::new(),
-        terms: vec![String::from("a\0b")],
-        limit: None,
-        page: None,
-        sort_by: Default::default(),
-        sort_desc: None,
-      },
-    ),
-    admin.client.clone(),
-    TEST_IP,
-    None,
-    None,
-  )
-  .await
-  .unwrap_err();
-  assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
-  let err = crate::api::write::dispatch(
-    crate::api::write::WriteRequest::CreateEnvironment(
-      cicada_client::api::write::CreateEnvironment {
-        name: String::from("sc-nul-env"),
-        parent: None,
-        description: String::from("a\0b"),
-        encryption_key: None,
-      },
-    ),
-    admin.client.clone(),
-    TEST_IP,
-    None,
-    None,
-    None,
-    None,
-  )
-  .await
-  .unwrap_err();
-  assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
+  // A NUL in a text value (Postgres text cannot hold U+0000) is
+  // the client's mistake on both dispatch paths: 400, refused up
+  // front naming the field (names, group tags, descriptions,
+  // checkpoint labels, search terms), never with the database's
+  // error as the message (the central 22021 mapping is the
+  // fallback for what nothing checks).
+  nul_refusals(&admin.client).await;
 
   // 2.2: a token's user is its key's user; the table no longer
   // repeats it.
@@ -1220,6 +1228,85 @@ async fn config_column_checks() {
   ] {
     refused_check(sql, new_id(), constraint).await;
   }
+}
+
+/// `checkpoint_retention` is a column (a setting of every row, not
+/// a config field): a nullable INTEGER on the four tables that hold
+/// it, from 0 (every checkpoint kept) to
+/// [MAX_CHECKPOINT_RETENTION](cicada_client::entities::checkpoint::MAX_CHECKPOINT_RETENTION).
+async fn checkpoint_retention_checks() {
+  use cicada_client::entities::checkpoint::MAX_CHECKPOINT_RETENTION;
+  const TABLES: [&str; 4] =
+    ["environments", "filesystems", "nodes", "secrets"];
+  let columns: Vec<(String, String, bool, Option<String>)> =
+    sqlx::query_as(
+      "SELECT table_name::text, data_type::text, \
+        is_nullable = 'YES', column_default::text \
+      FROM information_schema.columns \
+      WHERE table_schema = current_schema() \
+        AND column_name = 'checkpoint_retention' \
+      ORDER BY 1",
+    )
+    .fetch_all(crate::db::pool())
+    .await
+    .unwrap();
+  assert_eq!(
+    columns,
+    TABLES.map(|table| (
+      String::from(table),
+      String::from("integer"),
+      true,
+      None,
+    ))
+  );
+  // The bounds of each table's range check, as Core validates them.
+  for table in TABLES {
+    let refused = |value: i64| {
+      let table = table.to_string();
+      async move {
+        let e = query_dyn(format!(
+          "UPDATE {table} SET checkpoint_retention = $1 \
+          WHERE id = (SELECT id FROM {table} LIMIT 1)"
+        ))
+        .bind(value)
+        .execute(crate::db::pool())
+        .await;
+        match e {
+          Err(e) => e
+            .as_database_error()
+            .and_then(|e| e.constraint().map(String::from)),
+          Ok(_) => None,
+        }
+      }
+    };
+    let constraint = format!("{table}_checkpoint_retention_range");
+    assert_eq!(
+      refused(-1).await.as_deref(),
+      Some(constraint.as_str())
+    );
+    assert_eq!(
+      refused(i64::from(MAX_CHECKPOINT_RETENTION) + 1)
+        .await
+        .as_deref(),
+      Some(constraint.as_str())
+    );
+  }
+  // The bounds themselves are accepted (rolled back).
+  let mut tx = crate::db::pool().begin().await.unwrap();
+  for table in TABLES {
+    for value in [0, i64::from(MAX_CHECKPOINT_RETENTION)] {
+      let updated = query_dyn(format!(
+        "UPDATE {table} SET checkpoint_retention = $1 \
+        WHERE id = (SELECT id FROM {table} LIMIT 1)"
+      ))
+      .bind(value)
+      .execute(&mut *tx)
+      .await
+      .unwrap();
+      assert_eq!(updated.rows_affected(), 1, "{table}");
+    }
+  }
+  tx.rollback().await.unwrap();
 }
 
 /// Every table with an `updated_at` column carries a BEFORE UPDATE
@@ -1682,6 +1769,8 @@ async fn cicada_checks() {
   );
   let released = query::filesystem::update_filesystem(
     &UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: fs.id.clone(),
       name: None,
@@ -1977,4 +2066,195 @@ fn plan_nodes<'a>(
     }
     _ => {}
   }
+}
+
+/// The NUL refusals of [schema_checks_suite]: each request carries a
+/// NUL in one field, and is refused with a 400 naming that field.
+async fn nul_refusals(admin: &crate::auth::middleware::Client) {
+  use cicada_client::{
+    api::{read::*, write::*},
+    entities::{
+      checkpoint::CheckpointId, environment::EnvironmentId,
+      node::NodeKind,
+    },
+  };
+
+  use crate::api::{read::ReadRequest, write::WriteRequest};
+
+  let key = seeded_memory_key("sc-nul-key", 231).await;
+  let fs = keyed_filesystem("sc-nul-fs", &key.id).await;
+  let reads = [
+    (
+      ReadRequest::ListSecrets(ListSecrets {
+        environments: Vec::new(),
+        terms: vec![String::from("a\0b")],
+        limit: None,
+        page: None,
+        sort_by: Default::default(),
+        sort_desc: None,
+        // The stored secrets alone: a listing of every environment
+        // would read the other suites' secret mappings too.
+        local_only: true,
+      }),
+      "'terms'",
+    ),
+    (
+      ReadRequest::ListUsers(ListUsers {
+        terms: Vec::new(),
+        groups: vec![String::from("o\0ps")],
+        limit: None,
+        page: None,
+        sort_by: Default::default(),
+        sort_desc: None,
+      }),
+      "'groups'",
+    ),
+  ];
+  let mut refused = Vec::new();
+  for (request, field) in reads {
+    let err = crate::api::read::dispatch(
+      request,
+      admin.clone(),
+      TEST_IP,
+      None,
+      None,
+    )
+    .await
+    .unwrap_err();
+    refused.push((err, field));
+  }
+  let writes = [
+    (
+      WriteRequest::CreateEnvironment(CreateEnvironment {
+        checkpoint_retention: None,
+        name: String::from("sc-nul-env"),
+        parent: None,
+        description: String::from("a\0b"),
+        encryption_key: None,
+      }),
+      "'description'",
+    ),
+    (
+      WriteRequest::CreateUser(CreateUser {
+        username: String::from("sc-nul-user"),
+        password: None,
+        avatar: None,
+        enabled: true,
+        groups: Some(vec![
+          String::from("ops"),
+          String::from("o\0ps"),
+        ]),
+        admin: None,
+        cidr_whitelist: None,
+      }),
+      "'groups'",
+    ),
+    (
+      WriteRequest::AssignUserGroups(AssignUserGroups {
+        user: String::from("sc-nul-user"),
+        add: Vec::new(),
+        remove: vec![String::from("o\0ps")],
+      }),
+      "'remove'",
+    ),
+    (
+      WriteRequest::CreatePolicy(CreatePolicy {
+        name: String::from("sc-nul-policy"),
+        enabled: true,
+        groups: None,
+        roles: None,
+        capabilities: None,
+        environments: None,
+        filesystems: None,
+        encryption_keys: None,
+        providers: None,
+        managed_groups: Some(vec![String::from("team\0/*")]),
+      }),
+      "'managed_groups'",
+    ),
+    (
+      WriteRequest::CreateRole(CreateRole {
+        name: String::from("sc-nul-role"),
+        description: String::from("a\0b"),
+        capabilities: Vec::new(),
+      }),
+      "'description'",
+    ),
+    (
+      WriteRequest::UpdateCheckpoint(UpdateCheckpoint {
+        id: CheckpointId::from_u128(1),
+        name: Some(String::from("a\0b")),
+        description: None,
+      }),
+      "'name'",
+    ),
+    (
+      WriteRequest::CreateNode(CreateNode {
+        filesystem: fs.id.clone(),
+        parent: 1,
+        name: String::from("sc-nul-file"),
+        kind: NodeKind::File,
+        checkpoint: Some(true),
+        checkpoint_name: Some(String::from("a\0b")),
+        ..Default::default()
+      }),
+      "'checkpoint_name'",
+    ),
+    (
+      WriteRequest::UpdateEnvironmentEnvFile(
+        UpdateEnvironmentEnvFile {
+          environment: EnvironmentId::from_u128(1),
+          env_file: String::from("# a\0b\nA=1\n"),
+          delete_unlisted: false,
+        },
+      ),
+      "line 2",
+    ),
+  ];
+  for (request, field) in writes {
+    let err = crate::api::write::dispatch(
+      request,
+      admin.clone(),
+      TEST_IP,
+      None,
+      None,
+      None,
+      None,
+    )
+    .await
+    .unwrap_err();
+    refused.push((err, field));
+  }
+  for (err, field) in refused {
+    let message = format!("{:#}", err.error);
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{message}");
+    assert!(
+      message.contains(field) && message.contains("NUL"),
+      "{field}: {message}"
+    );
+    assert!(!message.contains("database"), "{field}: {message}");
+  }
+  // Nothing was written.
+  assert!(
+    query::user::find_user_with_username(String::from("sc-nul-user"))
+      .await
+      .unwrap()
+      .is_none(),
+    "the user with a NUL group was created"
+  );
+  assert!(
+    query::node::list_child_nodes(
+      fs.id.clone(),
+      1,
+      &[],
+      crate::db::sql::Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap()
+    .is_empty(),
+    "the file with a NUL checkpoint name was created"
+  );
+  purge_fs(&fs.id).await;
+  purge_key(&key.id).await;
 }

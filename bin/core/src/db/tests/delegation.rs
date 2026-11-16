@@ -142,60 +142,33 @@ pub(super) async fn grant(
 }
 
 /// Holds a row lock (`lock`, a `SELECT ... FOR UPDATE` on the row a
-/// guarded write locks), waits until `write` queues behind it, then
-/// runs `change` (binding `id`) in the same transaction and lets the
-/// write go: the write's checks see the changed row, not the one
-/// its early read did. Like guards' `promoted_meanwhile`, on a row
-/// lock.
-pub(super) async fn changed_meanwhile<T>(
+/// guarded write locks), waits until `write` (spawned) queues behind
+/// it, then runs `change` (binding `id`) in the same transaction and
+/// lets the write go: the write's checks see the changed row, not
+/// the one its early read did. Like guards' `promoted_meanwhile`, on
+/// a row lock.
+pub(super) async fn changed_meanwhile<T: Send + 'static>(
   lock: &str,
   change: &str,
   id: uuid::Uuid,
-  write: impl std::future::Future<Output = T>,
+  write: impl std::future::Future<Output = T> + Send + 'static,
 ) -> T {
-  let pool = crate::db::pool();
-  let mut tx = pool.begin().await.unwrap();
+  let mut tx = crate::db::pool().begin().await.unwrap();
   sqlx::query(sqlx::AssertSqlSafe(lock.to_string()))
     .bind(id)
     .execute(&mut *tx)
     .await
     .unwrap();
-  let done = std::sync::atomic::AtomicBool::new(false);
-  let write = async {
-    let result = write.await;
-    done.store(true, std::sync::atomic::Ordering::SeqCst);
-    result
-  };
-  let change = async {
-    let mut polls = 0;
-    // A row lock's waiter waits on the holder's transaction id,
-    // which pg_locks lists without a database: ask the sessions.
-    while sqlx::query_scalar::<_, i64>(
-      "SELECT COUNT(*) FROM pg_stat_activity
-       WHERE datname = current_database()
-       AND wait_event_type = 'Lock'",
-    )
-    .fetch_one(pool)
+  let write = tokio::spawn(write);
+  assert_blocked(&write, &[backend_pid(&mut tx).await], "the write")
+    .await;
+  sqlx::query(sqlx::AssertSqlSafe(change.to_string()))
+    .bind(id)
+    .execute(&mut *tx)
     .await
-    .unwrap()
-      == 0
-    {
-      assert!(
-        !done.load(std::sync::atomic::Ordering::SeqCst),
-        "the write finished without queueing for the lock"
-      );
-      polls += 1;
-      assert!(polls < 500, "the write never queued for the lock");
-      tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    sqlx::query(sqlx::AssertSqlSafe(change.to_string()))
-      .bind(id)
-      .execute(&mut *tx)
-      .await
-      .unwrap();
-    tx.commit().await.unwrap();
-  };
-  tokio::join!(write, change).0
+    .unwrap();
+  tx.commit().await.unwrap();
+  write.await.unwrap()
 }
 
 /// The delegation rules turned into tests, one escalation each:
@@ -392,6 +365,66 @@ pub(super) async fn delegation_suite() {
   assert!(
     !listed.iter().any(|device| device.id.0 == dev_device.id.0)
   );
+  // A refusal about a device out of reach names neither its groups
+  // nor what they grant: one fixed text, the reach checked before
+  // the subset rule a new key runs over the device's groups (here
+  // `dlg-readers` grants what the manager lacks).
+  let mixed_device = query::device::create_device(device_body(
+    "dlg-device-mixed",
+    &["dlg-dev", "dlg-readers"],
+  ))
+  .await
+  .unwrap();
+  let refusal = |result: mogh_error::Result<_>, what: &str| {
+    let e = result
+      .map(|_: cicada_client::entities::device::DeviceRecord| ())
+      .unwrap_err();
+    assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}");
+    format!("{:#}", e.error)
+  };
+  let outside = "Permission denied: outside your managed groups";
+  assert_eq!(
+    refusal(
+      UpdateDevice {
+        public_keys: Some(vec![test_public_key(
+          "dlg-device-mixed-2"
+        )]),
+        ..update_device(&mixed_device.id)
+      }
+      .resolve(&margs())
+      .await,
+      "new keys on a device out of reach",
+    ),
+    outside
+  );
+  for device in [&mixed_device, &dev_device] {
+    assert_eq!(
+      refusal(
+        UpdateDevice {
+          enabled: Some(false),
+          ..update_device(&device.id)
+        }
+        .resolve(&margs())
+        .await,
+        "a device out of reach updated",
+      ),
+      outside
+    );
+    assert_eq!(
+      refusal(
+        GetDevice {
+          id: device.id.clone(),
+        }
+        .resolve(&read_args(manager.clone()))
+        .await,
+        "a device out of reach read",
+      ),
+      outside
+    );
+  }
+  query::device::delete_device(mixed_device.id.0.clone())
+    .await
+    .unwrap();
 
   // ==== credential takeovers ====
 
@@ -1403,45 +1436,92 @@ pub(super) async fn delegation_suite() {
   .await;
   let rargs = || write_args(renamer.clone());
   let update_env = |id: &EnvironmentId| UpdateEnvironment {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: id.clone(),
     name: None,
     parent: None,
     description: None,
     encryption_key: None,
   };
+  let rename_fs = |name: &str| UpdateFilesystem {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
+    source_environments: None,
+    id: fs.id.clone(),
+    name: Some(String::from(name)),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: None,
+    provider: None,
+    repo: None,
+    git_ref: None,
+    subpath: None,
+    clear_source: None,
+  };
+  let rename_env = |name: &str| UpdateEnvironment {
+    name: Some(String::from(name)),
+    ..update_env(&renamed)
+  };
   // Renaming something into your own group's name: implied access
   // would hand the renamer its secrets.
   forbidden(
-    UpdateEnvironment {
-      name: Some(String::from("dlg-renamer")),
-      ..update_env(&renamed)
-    }
-    .resolve(&rargs())
-    .await,
+    rename_env("dlg-renamer").resolve(&rargs()).await,
     "an environment renamed into a group's name",
   );
   forbidden(
-    UpdateFilesystem {
-      source_environments: None,
-      id: fs.id.clone(),
-      name: Some(String::from("dlg-renamer")),
-      checkpointing: None,
-      interpolation: None,
-      encryption_key: None,
-      provider: None,
-      repo: None,
-      git_ref: None,
-      subpath: None,
-      clear_source: None,
-    }
-    .resolve(&rargs())
-    .await,
+    rename_fs("dlg-renamer").resolve(&rargs()).await,
     "a filesystem renamed into a group's name",
   );
+  // The value read alone is not enough: implied access hands a
+  // group of the new name the whole reader role there (the lists,
+  // the mappings), so the name takes every capability of it.
+  let value_readers = grant(
+    "dlg-value-readers",
+    &["dlg-renamer"],
+    &[],
+    &[Capability::SecretRead, Capability::FileRead],
+    &[&renamed],
+    &[&fs.id],
+    &[],
+    &[],
+  )
+  .await;
+  forbidden_for(
+    rename_env("dlg-renamer").resolve(&rargs()).await,
+    "an environment renamed with secret:read alone on it",
+    "You lack 'secret:list', 'environment:list', 'mapping:list'",
+  );
+  forbidden_for(
+    rename_fs("dlg-renamer").resolve(&rargs()).await,
+    "a filesystem renamed with file:read alone on it",
+    "You lack 'file:list', 'filesystem:list'",
+  );
+  let reader_role = grant(
+    "dlg-reader-role",
+    &["dlg-renamer"],
+    &["reader"],
+    &[],
+    &[&renamed],
+    &[&fs.id],
+    &[],
+    &[],
+  )
+  .await;
+  for name in ["dlg-renamed-twice", "dlg-renamed"] {
+    rename_env(name).resolve(&rargs()).await.unwrap();
+  }
+  for name in ["dlg-fs-twice", "dlg-fs"] {
+    rename_fs(name).resolve(&rargs()).await.unwrap();
+  }
+  for policy in [value_readers, reader_role] {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
   // A new root environment holds nothing a name could grant: its
   // create needs `environment:create` alone, even named like the
   // creator's own group.
   let named_root = CreateEnvironment {
+    checkpoint_retention: None,
     parent: None,
     name: String::from("dlg-renamer"),
     description: String::new(),
@@ -1469,11 +1549,13 @@ pub(super) async fn delegation_suite() {
   .await
   .unwrap();
   // A child serves its parent's secrets. Nesting one takes
-  // `environment:attach` on the parent, and `secret:read` on it too:
-  // on a create while implied access is on (a group named like the
-  // new path reads the child), on a move always (the moved
-  // environment's readers read the parent).
+  // `environment:attach` on the parent, and reading it too: on a
+  // create while implied access is on, the reader role (a group
+  // named like the new path reads the child), on a move
+  // `secret:read` always (the moved environment's readers read the
+  // parent).
   let child = |name: &str| CreateEnvironment {
+    checkpoint_retention: None,
     parent: Some(parent.clone()),
     name: String::from(name),
     description: String::new(),
@@ -1539,11 +1621,30 @@ pub(super) async fn delegation_suite() {
     "an environment moved under a parent it does not read",
     "'secret:read'",
   );
-  let parent_readers = grant(
-    "dlg-parent-readers",
+  let parent_value_readers = grant(
+    "dlg-parent-value-readers",
     &["dlg-renamer"],
     &[],
     &[Capability::SecretRead],
+    &[&parent],
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  // A group named like the child's path gets the reader role on the
+  // child through implied access, and with it the parent's secrets:
+  // the value read on the parent is not enough.
+  forbidden_for(
+    child("dlg-child").resolve(&rargs()).await,
+    "a child created under a parent it reads the values of alone",
+    "You lack 'secret:list', 'environment:list', 'mapping:list'",
+  );
+  let parent_readers = grant(
+    "dlg-parent-readers",
+    &["dlg-renamer"],
+    &["reader"],
+    &[],
     &[&parent],
     &[],
     &[],
@@ -1560,7 +1661,51 @@ pub(super) async fn delegation_suite() {
     "an environment moved without secret:read on it",
     "this needs the 'secret:read' capability",
   );
-  for policy in [attachers, parent_readers] {
+  // A moved path is a name as much as a renamed one: with the value
+  // read alone on what moves, the naming rule refuses the move.
+  let moved_value_readers = grant(
+    "dlg-moved-value-readers",
+    &["dlg-renamer"],
+    &[],
+    &[Capability::SecretRead],
+    &[&renamed],
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  forbidden_for(
+    move_under_parent().resolve(&rargs()).await,
+    "an environment moved with secret:read alone on it",
+    "You lack 'secret:list', 'environment:list', 'mapping:list'",
+  );
+  let moved_readers = grant(
+    "dlg-moved-readers",
+    &["dlg-renamer"],
+    &["reader"],
+    &[],
+    &[&renamed],
+    &[],
+    &[],
+    &[],
+  )
+  .await;
+  let moved = move_under_parent().resolve(&rargs()).await.unwrap();
+  assert_eq!(moved.path, "dlg-parent/dlg-renamed");
+  UpdateEnvironment {
+    parent: Some(EnvironmentId(String::new())),
+    ..update_env(&renamed)
+  }
+  .resolve(&rargs())
+  .await
+  .unwrap();
+  for policy in [
+    attachers,
+    parent_value_readers,
+    parent_readers,
+    moved_value_readers,
+    moved_readers,
+  ] {
     query::policy::delete_policy(policy.id).await.unwrap();
   }
   for id in [nested.id, named_root.id] {
@@ -1569,7 +1714,7 @@ pub(super) async fn delegation_suite() {
 
   // A restore gives a name back, which a group could have joined
   // while the resource sat in the archive: while implied access is
-  // on, it takes the read that name grants.
+  // on, it takes what that name grants (the reader role).
   let archived_env = environment("dlg-archived").await;
   query::environment::delete_environment(archived_env.clone())
     .await
@@ -1636,11 +1781,42 @@ pub(super) async fn delegation_suite() {
     .unwrap()
     .is_empty()
   );
-  let restore_readers = grant(
-    "dlg-restore-readers",
+  // The value reads alone are not enough: the name hands a group of
+  // it the whole reader role there.
+  let restore_value_readers = grant(
+    "dlg-restore-value-readers",
     &["dlg-restorer"],
     &[],
     &[Capability::SecretRead, Capability::FileRead],
+    &[&archived_env],
+    &[&archived_fs.id],
+    &[],
+    &[],
+  )
+  .await;
+  forbidden_for(
+    RestoreEnvironment {
+      id: archived_env.clone(),
+    }
+    .resolve(&stargs())
+    .await,
+    "an environment restored with secret:read alone on it",
+    "You lack 'secret:list', 'environment:list', 'mapping:list'",
+  );
+  assert!(
+    BatchRestoreFilesystems {
+      ids: vec![archived_fs.id.clone()],
+    }
+    .resolve(&stargs())
+    .await
+    .unwrap()
+    .is_empty()
+  );
+  let restore_readers = grant(
+    "dlg-restore-readers",
+    &["dlg-restorer"],
+    &["reader"],
+    &[],
     &[&archived_env],
     &[&archived_fs.id],
     &[],
@@ -1660,7 +1836,7 @@ pub(super) async fn delegation_suite() {
   .await
   .unwrap();
   assert_eq!(restored.len(), 1);
-  for policy in [restorers, restore_readers] {
+  for policy in [restorers, restore_value_readers, restore_readers] {
     query::policy::delete_policy(policy.id).await.unwrap();
   }
   purge_env(&archived_env).await;
@@ -1883,6 +2059,7 @@ pub(super) async fn delegation_suite() {
     counted.push(
       query::secret::create_secret_without_data(
         query::secret::CreateSecretQuery {
+          checkpoint_retention: None,
           name: String::from(name),
           environment: env.clone(),
           description: String::new(),
@@ -1953,6 +2130,7 @@ pub(super) async fn delegation_suite() {
   // Moving a secret into an environment without `secret:create`.
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("dlg-secret"),
       environment: ops_env.clone(),
       description: String::new(),
@@ -1984,6 +2162,8 @@ pub(super) async fn delegation_suite() {
   .await;
   forbidden(
     UpdateSecret {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: secret.id.clone(),
       name: None,
       environment: Some(readers_env.clone()),
@@ -2032,6 +2212,8 @@ pub(super) async fn delegation_suite() {
   )
   .await;
   let err = UpdateSecret {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: secret.id.clone(),
     name: None,
     environment: Some(readers_env.clone()),
@@ -2069,6 +2251,7 @@ pub(super) async fn delegation_suite() {
   let tree = environment("dlg-tree").await;
   let tree_child = query::environment::create_environment(
     cicada_client::api::write::CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(tree.clone()),
       name: String::from("child"),
       description: String::new(),
@@ -2084,6 +2267,7 @@ pub(super) async fn delegation_suite() {
     node(&tree_fs.id, 1, "folder", NodeKind::Folder).await;
   let tree_secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("DLG_TREE"),
       environment: tree.clone(),
       description: String::new(),
@@ -2092,10 +2276,12 @@ pub(super) async fn delegation_suite() {
   .await
   .unwrap();
   let tree_key = seeded_memory_key("dlg-tree-key", 74).await;
+  // The reader role too: the naming rule of the renames below takes
+  // it on what they name.
   let tree_editors = grant(
     "dlg-tree-editors",
     &["dlg-tree-editor"],
-    &[],
+    &["reader"],
     &[
       Capability::EnvironmentUpdate,
       Capability::FilesystemUpdate,
@@ -2123,6 +2309,8 @@ pub(super) async fn delegation_suite() {
     ..update_env(&tree)
   };
   let rename_fs = || UpdateFilesystem {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     source_environments: None,
     id: tree_fs.id.clone(),
     name: Some(String::from("dlg-tree-fs-renamed")),
@@ -2137,6 +2325,8 @@ pub(super) async fn delegation_suite() {
   };
   let update_node = |parent: Option<u64>, name: Option<&str>| {
     cicada_client::api::write::UpdateNode {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: tree_file.id.clone(),
       parent,
       name: name.map(String::from),
@@ -2150,6 +2340,8 @@ pub(super) async fn delegation_suite() {
   let update_secret =
     |name: Option<&str>, environment: Option<&EnvironmentId>| {
       UpdateSecret {
+        checkpoint_retention: None,
+        clear_checkpoint_retention: None,
         id: tree_secret.id.clone(),
         name: name.map(String::from),
         environment: environment.cloned(),
@@ -2580,6 +2772,76 @@ pub(super) async fn delegation_suite() {
     "another team's policy deleted",
     "your managed groups",
   );
+  // The reach comes before the access change resolves the connected
+  // devices a policy write concerns (every device, for a policy for
+  // everyone): a refused write resolves the caller's grants alone.
+  let watcher =
+    connected_device("dlg-policy-watcher", &["dlg-other"]).await;
+  let (result, resolutions) = counting_grant_resolutions(
+    team_policy("dlg-everyone-policy", &["*"]).resolve(&largs()),
+  )
+  .await;
+  assert_eq!(result.unwrap_err().status, StatusCode::FORBIDDEN);
+  assert_eq!(resolutions, 1, "a policy for everyone refused");
+  let (result, resolutions) = counting_grant_resolutions(
+    team_policy("dlg-other-policy", &["dlg-other"]).resolve(&largs()),
+  )
+  .await;
+  assert_eq!(result.unwrap_err().status, StatusCode::FORBIDDEN);
+  assert_eq!(resolutions, 1, "a policy for another team refused");
+  let (result, resolutions) = counting_grant_resolutions(
+    UpdatePolicy {
+      enabled: Some(false),
+      ..policy_update(&other_team.id)
+    }
+    .resolve(&largs()),
+  )
+  .await;
+  assert_eq!(result.unwrap_err().status, StatusCode::FORBIDDEN);
+  assert_eq!(resolutions, 1, "another team's policy updated");
+  let (result, resolutions) = counting_grant_resolutions(
+    UpdatePolicy {
+      groups: Some(vec![String::from("*")]),
+      ..policy_update(&own.id)
+    }
+    .resolve(&largs()),
+  )
+  .await;
+  assert_eq!(result.unwrap_err().status, StatusCode::FORBIDDEN);
+  assert_eq!(resolutions, 1, "a policy given to everyone");
+  let (result, resolutions) = counting_grant_resolutions(
+    DeletePolicy {
+      id: other_team.id.clone(),
+    }
+    .resolve(&largs()),
+  )
+  .await;
+  assert_eq!(result.unwrap_err().status, StatusCode::FORBIDDEN);
+  assert_eq!(resolutions, 1, "another team's policy deleted");
+  let (result, resolutions) = counting_grant_resolutions(
+    BatchDeletePolicies {
+      ids: vec![other_team.id.clone()],
+    }
+    .resolve(&largs()),
+  )
+  .await;
+  assert!(result.unwrap().is_empty());
+  assert_eq!(resolutions, 1, "another team's policy batch deleted");
+  // A write that may pass still resolves the device (the counter
+  // sees it): an admin's policy for its group.
+  let admin = admin_client("dlg-policy-admin").await;
+  let (result, resolutions) = counting_grant_resolutions(
+    team_policy("dlg-watched-policy", &["dlg-other"])
+      .resolve(&write_args(admin.clone())),
+  )
+  .await;
+  let watched = result.unwrap();
+  assert!(resolutions >= 1, "the watcher resolved");
+  query::policy::delete_policy(watched.id).await.unwrap();
+  crate::ws::registry::remove(&watcher);
+  query::device::delete_device(watcher.device.id.0.clone())
+    .await
+    .unwrap();
   // Moved out of reach between the early read and the write:
   // refused on the locked row.
   let raced = team_policy("dlg-raced-policy", &["dlg-team"])
@@ -2590,11 +2852,16 @@ pub(super) async fn delegation_suite() {
     "SELECT 1 FROM policies WHERE id = $1 FOR UPDATE",
     "UPDATE policies SET groups = ARRAY['dlg-other'] WHERE id = $1",
     crate::db::sql::id_uuid(&raced.id).unwrap(),
-    UpdatePolicy {
-      enabled: Some(false),
-      ..policy_update(&raced.id)
-    }
-    .resolve(&largs()),
+    {
+      let (update, args) = (
+        UpdatePolicy {
+          enabled: Some(false),
+          ..policy_update(&raced.id)
+        },
+        largs(),
+      );
+      async move { update.resolve(&args).await }
+    },
   )
   .await;
   assert_eq!(result.unwrap_err().status, StatusCode::FORBIDDEN);
@@ -2632,11 +2899,16 @@ pub(super) async fn delegation_suite() {
     "SELECT 1 FROM devices WHERE id = $1 FOR UPDATE",
     "UPDATE devices SET groups = ARRAY['dlg-dev'] WHERE id = $1",
     crate::db::sql::id_uuid(&raced_device.id).unwrap(),
-    UpdateDevice {
-      enabled: Some(false),
-      ..update_device(&raced_device.id)
-    }
-    .resolve(&margs()),
+    {
+      let (update, args) = (
+        UpdateDevice {
+          enabled: Some(false),
+          ..update_device(&raced_device.id)
+        },
+        margs(),
+      );
+      async move { update.resolve(&args).await }
+    },
   )
   .await;
   let err = result.unwrap_err();
@@ -2669,11 +2941,16 @@ pub(super) async fn delegation_suite() {
     "SELECT 1 FROM users WHERE id = $1 FOR UPDATE",
     "UPDATE users SET groups = ARRAY['dlg-dev'] WHERE id = $1",
     crate::db::sql::id_uuid(&raced_user_id).unwrap(),
-    UpdateUser {
-      enabled: Some(false),
-      ..update_user(&raced_user_id)
-    }
-    .resolve(&margs()),
+    {
+      let (update, args) = (
+        UpdateUser {
+          enabled: Some(false),
+          ..update_user(&raced_user_id)
+        },
+        margs(),
+      );
+      async move { update.resolve(&args).await }
+    },
   )
   .await;
   let err = result.unwrap_err();

@@ -19,6 +19,7 @@ pub(super) async fn environment_tree_suite() {
   let admin = user_client("tree-admin", true, Vec::new()).await;
   let create = |name: &str, parent: Option<&EnvironmentId>| {
     let body = CreateEnvironment {
+      checkpoint_retention: None,
       parent: parent.cloned(),
       name: String::from(name),
       description: String::new(),
@@ -30,6 +31,8 @@ pub(super) async fn environment_tree_suite() {
                 name: Option<&str>,
                 parent: Option<&str>| {
     let body = UpdateEnvironment {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: id.clone(),
       name: name.map(String::from),
       parent: parent
@@ -303,6 +306,7 @@ pub(super) async fn environment_tree_suite() {
     "a?b", "a=b", "a\nb", "a\rb",
   ] {
     let err = CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from(name),
       description: String::new(),
@@ -313,6 +317,8 @@ pub(super) async fn environment_tree_suite() {
     .unwrap_err();
     assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
     let err = UpdateEnvironment {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: root.id.clone(),
       name: Some(String::from(name)),
       parent: None,
@@ -460,6 +466,7 @@ pub(super) async fn environment_tree_suite() {
   // in the parent, and no such secret once the child exists.
   let folder = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("db/password"),
       environment: dev.id.clone(),
       description: String::new(),
@@ -484,6 +491,7 @@ pub(super) async fn environment_tree_suite() {
   // (400), while names without the folder pass.
   let create_secret = |name: &str| {
     let body = CreateSecret {
+      checkpoint_retention: None,
       name: String::from(name),
       environment: dev.id.clone(),
       description: String::new(),
@@ -622,6 +630,7 @@ pub(super) async fn environment_tree_suite() {
   let racing =
     tokio::spawn(query::secret::create_secret_without_data(
       query::secret::CreateSecretQuery {
+        checkpoint_retention: None,
         name: String::from("race/password"),
         environment: dev.id.clone(),
         description: String::new(),
@@ -653,6 +662,7 @@ pub(super) async fn environment_tree_suite() {
   .unwrap();
   let racing = tokio::spawn(query::environment::create_environment(
     CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(dev.id.clone()),
       name: String::from("race2"),
       description: String::new(),
@@ -884,6 +894,33 @@ pub(super) async fn environment_tree_suite() {
       .unwrap(),
     [cycle_child_uuid]
   );
+  // The subtree entries' walk (`<cycle>/*`) too: the anchor shows
+  // up below itself once, and the walk ends. A walk that does not
+  // end is cancelled on the server, so a regression fails here
+  // rather than leaving a query running on the test database.
+  let walked = tokio::time::timeout(
+    std::time::Duration::from_secs(10),
+    query::environment::descendants_of(&[cycle_uuid]),
+  )
+  .await;
+  let Ok(walked) = walked else {
+    sqlx::query(
+      "SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+       WHERE datname = current_database()
+         AND pid <> pg_backend_pid()
+         AND query LIKE '%WITH RECURSIVE below%'",
+    )
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+    panic!("descendants_of did not end on a parent cycle");
+  };
+  let mut walked = walked.unwrap();
+  walked.sort();
+  let mut expected =
+    vec![(cycle_uuid, cycle_child_uuid), (cycle_uuid, cycle_uuid)];
+  expected.sort();
+  assert_eq!(walked, expected);
   set_parent(None).await;
 
   // Purge the whole tree, leaf first, so nothing leaks out of the

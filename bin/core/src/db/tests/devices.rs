@@ -243,6 +243,7 @@ pub(super) async fn devices_suite() {
 
   let fs = filesystem("device-events-fs").await;
   let node = query::node::create_node(query::node::CreateNodeQuery {
+    checkpoint_retention: None,
     filesystem: fs.id.clone(),
     parent: 1,
     name: String::from("config.yaml"),
@@ -275,6 +276,7 @@ pub(super) async fn devices_suite() {
   // write fails on it too), like filesystem references.
   let create_secret = |environment| {
     WriteRequest::CreateSecret(CreateSecret {
+      checkpoint_retention: None,
       name: String::from("device-events-secret"),
       environment,
       description: String::new(),
@@ -364,6 +366,7 @@ pub(super) async fn devices_suite() {
   // computed pre-resolve).
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("device-events-delete-secret"),
       environment: env.clone(),
       description: String::new(),
@@ -390,6 +393,7 @@ pub(super) async fn devices_suite() {
   // coarse: nothing subscribes to an archived filesystem.
   let node2 =
     query::node::create_node(query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: fs.id.clone(),
       parent: 1,
       name: String::from("config2.yaml"),

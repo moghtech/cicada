@@ -109,6 +109,7 @@ pub(super) async fn health_suite() {
   let environment_id = environment("health-env").await;
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("HEALTH_SECRET"),
       environment: environment_id.clone(),
       description: String::new(),

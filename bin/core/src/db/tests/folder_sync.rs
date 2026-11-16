@@ -384,7 +384,12 @@ pub(super) async fn folder_sync_suite() {
     vec![file("keep.txt", "K", None)],
     true,
   ));
-  assert_blocked(&syncing, "the sync").await;
+  assert_blocked(
+    &syncing,
+    &[backend_pid(&mut archive).await],
+    "the sync",
+  )
+  .await;
   archive.commit().await.unwrap();
   let res = syncing.await.unwrap().unwrap();
   assert!(res.deleted.is_empty(), "{:?}", res.deleted);

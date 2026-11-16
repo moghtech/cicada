@@ -7,6 +7,7 @@ pub(super) async fn checkpoints_suite(
   let prod_env = environment("prod").await;
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("db-password"),
       environment: base_env.clone(),
       description: String::new(),
@@ -18,6 +19,7 @@ pub(super) async fn checkpoints_suite(
   // Same name in another environment is fine...
   let prod = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("db-password"),
       environment: prod_env.clone(),
       description: String::new(),
@@ -28,6 +30,7 @@ pub(super) async fn checkpoints_suite(
   // ...but not twice in the same environment
   let err = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("db-password"),
       environment: prod_env.clone(),
       description: String::new(),
@@ -108,7 +111,10 @@ pub(super) async fn checkpoints_suite(
   .unwrap();
   let envelope = with_data.data.expect("secret data should be set");
   assert_eq!(envelope.key, "secret-key");
-  assert_eq!(envelope.data_nonce, "secret-data-nonce");
+  assert_eq!(
+    envelope.data_nonce,
+    encrypted_data("secret").data_nonce
+  );
   assert_eq!(
     with_data.encryption_key.as_ref().map(|k| k.0.as_str()),
     Some(encryption_key.id.0.as_str()),
@@ -116,7 +122,7 @@ pub(super) async fn checkpoints_suite(
   assert!(with_data.updated_at > secret.updated_at);
 
   let checkpoint = query::checkpoint::create_checkpoint_on(
-    crate::db::pool(),
+    &mut crate::db::pool().acquire().await.unwrap(),
     query::checkpoint::CreateCheckpointQuery {
       id: checkpoint_id(),
       target: CheckpointTarget::Secret(secret.id.clone()),
@@ -162,7 +168,7 @@ pub(super) async fn checkpoints_suite(
   // against the uuid column and always errored).
   let doomed = checkpoint;
   let checkpoint = query::checkpoint::create_checkpoint_on(
-    crate::db::pool(),
+    &mut crate::db::pool().acquire().await.unwrap(),
     query::checkpoint::CreateCheckpointQuery {
       id: checkpoint_id(),
       target: CheckpointTarget::Secret(secret.id.clone()),
@@ -286,6 +292,7 @@ pub(super) async fn checkpoint_versions_suite(
 ) {
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("versioned"),
       environment: environment("base").await,
       description: String::new(),
@@ -297,7 +304,7 @@ pub(super) async fn checkpoint_versions_suite(
 
   for tag in ["one", "two", "three"] {
     query::checkpoint::create_checkpoint_on(
-      crate::db::pool(),
+      &mut crate::db::pool().acquire().await.unwrap(),
       query::checkpoint::CreateCheckpointQuery {
         id: checkpoint_id(),
         target: CheckpointTarget::Secret(secret.id.clone()),
@@ -336,7 +343,7 @@ pub(super) async fn checkpoint_versions_suite(
   // ...and the next checkpoint keeps counting up from the MAX,
   // never reusing the gap.
   query::checkpoint::create_checkpoint_on(
-    crate::db::pool(),
+    &mut crate::db::pool().acquire().await.unwrap(),
     query::checkpoint::CreateCheckpointQuery {
       id: checkpoint_id(),
       target: CheckpointTarget::Secret(secret.id.clone()),
@@ -375,7 +382,7 @@ pub(super) async fn checkpoint_versions_suite(
       .collect::<Vec<_>>(),
     vec![(1, true), (3, false), (4, false)]
   );
-  let tombstone: (Option<uuid::Uuid>, Option<String>) =
+  let tombstone: (Option<uuid::Uuid>, Option<Vec<u8>>) =
     sqlx::query_as(
       "SELECT encryption_key, data_data FROM checkpoints
        WHERE secret_id = $1 AND version = 1",
@@ -462,7 +469,7 @@ pub(super) async fn checkpoint_versions_suite(
   assert_eq!(versions(secret_uuid).await, vec![1, 3, 4]);
   // The chain keeps counting up from the MAX.
   query::checkpoint::create_checkpoint_on(
-    crate::db::pool(),
+    &mut crate::db::pool().acquire().await.unwrap(),
     query::checkpoint::CreateCheckpointQuery {
       id: checkpoint_id(),
       target: CheckpointTarget::Secret(secret.id.clone()),
@@ -500,7 +507,10 @@ async fn plant_envelope(
   .bind(id)
   .bind(&data.key)
   .bind(&data.key_nonce)
-  .bind(&data.data)
+  .bind(
+    crate::db::payload::payload_bytes(&data.data, &data.data_nonce)
+      .unwrap(),
+  )
   .bind(&data.data_nonce)
   .execute(crate::db::pool())
   .await
@@ -529,6 +539,7 @@ pub(super) async fn checkpoint_aad_suite() {
   // ==== SECRETS ====
   let env =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("aad-env"),
       description: String::new(),
@@ -537,6 +548,7 @@ pub(super) async fn checkpoint_aad_suite() {
     .await
     .unwrap();
   let secret = CreateSecret {
+    checkpoint_retention: None,
     name: String::from("AAD_SECRET"),
     environment: env.id.clone(),
     description: String::new(),

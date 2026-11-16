@@ -423,7 +423,7 @@ pub(super) async fn secret_providers_suite() {
       .unwrap()
       .unwrap()
       .data,
-    "sp-data"
+    encrypted_data("sp").data
   );
   assert!(
     query::encryption_key::encryption_key_in_use(
@@ -745,7 +745,8 @@ pub(super) async fn secret_providers_suite() {
   let current =
     sp::get_provider_credential(&cas.id).await.unwrap().unwrap();
   assert_eq!(
-    current.data, "sp-cas-new-data",
+    current.data,
+    encrypted_data("sp-cas-new").data,
     "the concurrent credential survives the refused move"
   );
   // Guarded on the envelope the row actually holds, it lands.
@@ -763,7 +764,7 @@ pub(super) async fn secret_providers_suite() {
       .unwrap()
       .unwrap()
       .data,
-    "sp-cas-moved-data"
+    encrypted_data("sp-cas-moved").data
   );
   sp::delete_provider(cas.id.0.clone()).await.unwrap();
   sp::delete_provider(cas.id.0.clone()).await.unwrap();

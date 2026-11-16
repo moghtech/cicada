@@ -12,8 +12,9 @@ use cicada_client::{
       ListArchivedNodes, ListNodes,
     },
     write::{
-      CopyNode, CreateNode, CreatePolicy, DeleteNode, MoveNode,
-      UpdateFilesystem, UpdateNode,
+      BatchRestoreNodes, CopyNode, CreateNode, CreatePolicy,
+      DeleteNode, MoveNode, RestoreNode, UpdateFilesystem,
+      UpdateNode,
     },
   },
   entities::{
@@ -279,6 +280,142 @@ pub(super) async fn path_scopes_suite() {
     find("certs").resolve(&rargs()).await,
     "the folder's contents",
   );
+  // By inode, or by parent and name, a node of no node is the same
+  // 403 as one outside the entries (contents and metadata alike):
+  // the inodes and names outside them are not mapped. A path the
+  // entries cover keeps the lookup's 404, and so does every lookup
+  // of a client holding the filesystem whole.
+  let missing = 1_000_000;
+  let by = |inode: Option<u64>, parent: Option<u64>, name: &str| {
+    cicada_client::api::read::FindNode {
+      filesystem: fs.id.clone(),
+      inode,
+      parent,
+      name: (!name.is_empty()).then(|| String::from(name)),
+      interpolated: false,
+      environments: Vec::new(),
+    }
+  };
+  let metadata = |request: cicada_client::api::read::FindNode| {
+    cicada_client::api::read::FindNodeMetadata {
+      filesystem: request.filesystem,
+      inode: request.inode,
+      parent: request.parent,
+      name: request.name,
+      interpolated: false,
+      environments: Vec::new(),
+    }
+  };
+  let status = |result: mogh_error::Result<_>| match result {
+    Ok(_) => StatusCode::OK,
+    Err(e) => e.status,
+  };
+  for (what, request, contents, listed) in [
+    (
+      "an uncovered inode",
+      by(Some(key.inode), None, ""),
+      StatusCode::FORBIDDEN,
+      StatusCode::FORBIDDEN,
+    ),
+    (
+      "an inode of no node",
+      by(Some(missing), None, ""),
+      StatusCode::FORBIDDEN,
+      StatusCode::FORBIDDEN,
+    ),
+    (
+      "an uncovered name",
+      by(None, None, "creds"),
+      StatusCode::FORBIDDEN,
+      StatusCode::FORBIDDEN,
+    ),
+    (
+      "a name of no node",
+      by(None, None, "none"),
+      StatusCode::FORBIDDEN,
+      StatusCode::FORBIDDEN,
+    ),
+    (
+      "a name in an uncovered folder",
+      by(None, Some(creds.inode), "key.pem"),
+      StatusCode::FORBIDDEN,
+      StatusCode::FORBIDDEN,
+    ),
+    (
+      "a name under a parent of no node",
+      by(None, Some(missing), "key.pem"),
+      StatusCode::FORBIDDEN,
+      StatusCode::FORBIDDEN,
+    ),
+    (
+      "a covered name of no node",
+      by(None, Some(certs.inode), "none.pem"),
+      StatusCode::NOT_FOUND,
+      StatusCode::NOT_FOUND,
+    ),
+    (
+      "the folder on the way, by name",
+      by(None, None, "certs"),
+      StatusCode::FORBIDDEN,
+      StatusCode::OK,
+    ),
+    (
+      "a covered file, by inode",
+      by(Some(ca.inode), None, ""),
+      StatusCode::OK,
+      StatusCode::OK,
+    ),
+  ] {
+    assert_eq!(
+      status(request.clone().resolve(&rargs()).await.map(|_| ())),
+      contents,
+      "FindNode: {what}"
+    );
+    assert_eq!(
+      status(metadata(request).resolve(&rargs()).await.map(|_| ())),
+      listed,
+      "FindNodeMetadata: {what}"
+    );
+  }
+  assert_eq!(
+    status(
+      by(Some(missing), None, "")
+        .resolve(&read_args(admin.clone()))
+        .await
+        .map(|_| ())
+    ),
+    StatusCode::NOT_FOUND,
+    "an inode of no node, to an admin"
+  );
+  // Listing under a parent of no node: the 403 of a folder nothing
+  // is held in (an empty listing to a client holding the filesystem
+  // whole).
+  forbidden(listed(missing).await, "listing a parent of no node");
+  assert!(
+    ListNodes::all(fs.id.clone(), missing)
+      .resolve(&read_args(admin.clone()))
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  // The folder read: a folder held, or on the way down to one, is
+  // read whether or not it exists; any other is a 403, existing or
+  // not, a folder or a file.
+  let folder = |path: &str| {
+    let request = GetFilesystemFiles {
+      filesystem: fs.id.clone(),
+      path: String::from(path),
+    };
+    let args = rargs();
+    async move { status(request.resolve(&args).await.map(|_| ())) }
+  };
+  for path in ["creds", "none", "readme", "certs2"] {
+    assert_eq!(folder(path).await, StatusCode::FORBIDDEN, "{path}");
+  }
+  assert_eq!(folder("certs").await, StatusCode::OK);
+  assert_eq!(folder("certs/sub").await, StatusCode::OK);
+  assert_eq!(folder("certs/none").await, StatusCode::NOT_FOUND);
+  assert_eq!(folder("certs/ca.pem").await, StatusCode::NOT_FOUND);
   // Metadata: the folder on the way down is seen, its sibling not.
   GetNodeInfo {
     id: certs.id.clone(),
@@ -405,6 +542,8 @@ pub(super) async fn path_scopes_suite() {
   );
   let update =
     |id: &cicada_client::entities::node::NodeId| UpdateNode {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: id.clone(),
       parent: None,
       name: None,
@@ -458,6 +597,64 @@ pub(super) async fn path_scopes_suite() {
     moved(&key.id, certs.inode).resolve(&wargs()).await,
     "a move of an uncovered file in",
   );
+  // A move naming no parent lands at the root: the create is checked
+  // there, where the writer holds none, not at the node's folder.
+  forbidden(
+    MoveNode {
+      parent: None,
+      ..moved(&ca.id, certs.inode)
+    }
+    .resolve(&wargs())
+    .await,
+    "a move to the root (no parent named)",
+  );
+  // Across filesystems too: the node lands at the other filesystem's
+  // root, whatever folder there has the inode of its own folder here.
+  let fs2 = keyed_filesystem("pth-fs2", &enc_key.id).await;
+  let inbox = node(&fs2.id, 1, "inbox", NodeKind::Folder).await;
+  assert_eq!(
+    inbox.inode, certs.inode,
+    "the setup: the source folder's inode names a folder the writer \
+     may create in on the other filesystem"
+  );
+  let inbox_writers = policy(
+    "pth-inbox-writers",
+    &["pth-writers"],
+    &[Capability::FileCreate, Capability::FileRead],
+    vec![format!("{}/inbox/*", fs2.id.0)],
+  )
+  .resolve(&aargs())
+  .await
+  .unwrap();
+  let across = |id: &cicada_client::entities::node::NodeId,
+                parent: Option<u64>| MoveNode {
+    id: id.clone(),
+    filesystem: Some(fs2.id.clone()),
+    parent,
+    interpolated: None,
+    environments: Vec::new(),
+  };
+  forbidden(
+    across(&ca.id, None).resolve(&wargs()).await,
+    "a move to the other filesystem's root (no parent named)",
+  );
+  let landed = across(&created.id, Some(inbox.inode))
+    .resolve(&wargs())
+    .await
+    .unwrap();
+  assert_eq!(
+    (landed.filesystem.0.as_str(), landed.parent),
+    (fs2.id.0.as_str(), inbox.inode)
+  );
+  assert_eq!(
+    landed.data.as_deref(),
+    Some("x"),
+    "answered with the contents it reads where it landed"
+  );
+  query::policy::delete_policy(inbox_writers.id)
+    .await
+    .unwrap();
+  purge_fs(&fs2.id).await;
   moved(&ca.id, sub.inode).resolve(&wargs()).await.unwrap();
   assert!(reads("certs/sub/ca2.pem").await);
   // A copy reads its source.
@@ -611,6 +808,352 @@ pub(super) async fn path_scopes_suite() {
     .unwrap();
   query::policy::delete_policy(movers.id).await.unwrap();
 
+  // A parent of no node is refused before anything is checked on its
+  // path: the 403 of a parent outside the entries to a holder of path
+  // entries alone (read as the root's path, a root-level entry let
+  // the write go on to its own 404, telling a missing parent apart),
+  // a 404 to a holder of the filesystem whole. Nothing changes.
+  {
+    let fs3 = keyed_filesystem("pth-fs3", &enc_key.id).await;
+    let at = |path: &str| format!("{}/{path}", fs3.id.0);
+    let rooted = node(&fs3.id, 1, "rooted", NodeKind::File).await;
+    let lone = node(&fs3.id, 1, "lone", NodeKind::Folder).await;
+    let child =
+      node(&fs3.id, lone.inode, "child", NodeKind::File).await;
+    let rooters = policy(
+      "pth-rooters",
+      &["pth-rooters"],
+      &[
+        Capability::FileRead,
+        Capability::FileCreate,
+        Capability::FileMove,
+        Capability::FileDelete,
+      ],
+      vec![
+        at("rooted"),
+        at("lone"),
+        at("lone/*"),
+        at("child"),
+        at("fresh"),
+      ],
+    )
+    .resolve(&aargs())
+    .await
+    .unwrap();
+    let rooter = user_client(
+      "pth-rooter",
+      false,
+      vec![String::from("pth-rooters")],
+    )
+    .await;
+    // Where a missing parent's nodes used to be checked, the rooter
+    // is covered: only the parent refuses.
+    let access = Access::of(&rooter).await.unwrap();
+    for path in ["rooted", "child", "fresh"] {
+      assert!(
+        access.allows_path(Capability::FileCreate, &fs3.id, path),
+        "the setup: {path} at the root is the rooter's to create"
+      );
+    }
+    let missing = 999_999;
+    let writes = |args: crate::api::write::WriteArgs| {
+      let fs3 = fs3.id.clone();
+      let (rooted, lone) = (rooted.id.clone(), lone.id.clone());
+      async move {
+        [
+          (
+            "CreateNode",
+            CreateNode {
+              filesystem: fs3,
+              parent: missing,
+              name: String::from("fresh"),
+              kind: NodeKind::File,
+              ..Default::default()
+            }
+            .resolve(&args)
+            .await
+            .map(drop),
+          ),
+          (
+            "UpdateNode",
+            UpdateNode {
+              checkpoint_retention: None,
+              clear_checkpoint_retention: None,
+              id: rooted.clone(),
+              parent: Some(missing),
+              name: None,
+              perm: None,
+              checkpointing: None,
+              interpolation: None,
+              interpolated: None,
+              environments: Vec::new(),
+            }
+            .resolve(&args)
+            .await
+            .map(drop),
+          ),
+          (
+            "MoveNode",
+            MoveNode {
+              id: rooted.clone(),
+              filesystem: None,
+              parent: Some(missing),
+              interpolated: None,
+              environments: Vec::new(),
+            }
+            .resolve(&args)
+            .await
+            .map(drop),
+          ),
+          (
+            "CopyNode",
+            CopyNode {
+              id: rooted,
+              name: String::from("fresh"),
+              parent: Some(missing),
+            }
+            .resolve(&args)
+            .await
+            .map(drop),
+          ),
+          (
+            "DeleteNode move_children",
+            DeleteNode {
+              id: lone,
+              move_children: Some(missing),
+              interpolated: false,
+              environments: Vec::new(),
+            }
+            .resolve(&args)
+            .await
+            .map(drop),
+          ),
+        ]
+      }
+    };
+    for (write, result) in writes(write_args(rooter.clone())).await {
+      forbidden(result, &format!("{write} to a parent of no node"));
+    }
+    for (write, result) in writes(aargs()).await {
+      match result {
+        Ok(()) => panic!("{write} to a parent of no node must fail"),
+        Err(e) => assert_eq!(
+          e.status,
+          StatusCode::NOT_FOUND,
+          "{write} to a parent of no node, to an admin: {:#}",
+          e.error
+        ),
+      }
+    }
+    for (node, parent) in
+      [(&rooted, 1), (&lone, 1), (&child, lone.inode)]
+    {
+      let stored = query::node::get_node(&node.id.0).await.unwrap();
+      assert_eq!(
+        (stored.parent, stored.archived.is_none()),
+        (parent, true),
+        "{} stays where it was",
+        node.name
+      );
+    }
+    assert!(
+      query::node::list_child_nodes(
+        fs3.id.clone(),
+        1,
+        &[],
+        Page::ALL,
+        Default::default(),
+      )
+      .await
+      .unwrap()
+      .iter()
+      .all(|node| node.name != "fresh"),
+      "nothing created or copied"
+    );
+    query::policy::delete_policy(rooters.id).await.unwrap();
+    purge_fs(&fs3.id).await;
+  }
+
+  // A folder lands with its subtree: a copy, a move, a reparent, a
+  // rename and `move_children` take `file:create` on the whole tree
+  // they bring, as the source side is checked. An entry naming the
+  // landing folder alone (no `/*`) covers that folder created empty
+  // and nothing below it: refused, and nothing lands. A file is all
+  // it brings, so the entry naming its landing path takes it.
+  {
+    let fs4 = keyed_filesystem("pth-fs4", &enc_key.id).await;
+    let at = |path: &str| format!("{}/{path}", fs4.id.0);
+    let src = node(&fs4.id, 1, "src", NodeKind::Folder).await;
+    node(&fs4.id, src.inode, "inner", NodeKind::File).await;
+    let shared = node(&fs4.id, 1, "shared", NodeKind::Folder).await;
+    let holder = node(&fs4.id, 1, "holder", NodeKind::Folder).await;
+    let kid =
+      node(&fs4.id, holder.inode, "kid", NodeKind::Folder).await;
+    node(&fs4.id, kid.inode, "deep", NodeKind::File).await;
+    let lone = node(&fs4.id, 1, "lone", NodeKind::File).await;
+    let movers = policy(
+      "pth-landers-tree",
+      &["pth-landers"],
+      &[
+        Capability::FileRead,
+        Capability::FileMove,
+        Capability::FileRename,
+        Capability::FileDelete,
+      ],
+      vec![fs4.id.0.clone()],
+    )
+    .resolve(&aargs())
+    .await
+    .unwrap();
+    let creators = policy(
+      "pth-landers-create",
+      &["pth-landers"],
+      &[Capability::FileCreate],
+      vec![
+        at("shared/inbox"),
+        at("shared/src"),
+        at("renamed"),
+        at("shared/kid"),
+        at("shared/lone"),
+      ],
+    )
+    .resolve(&aargs())
+    .await
+    .unwrap();
+    let lander = user_client(
+      "pth-lander",
+      false,
+      vec![String::from("pth-landers")],
+    )
+    .await;
+    let largs = || write_args(lander.clone());
+    let reparent = |parent: u64| UpdateNode {
+      parent: Some(parent),
+      ..update(&src.id)
+    };
+    forbidden(
+      CopyNode {
+        id: src.id.clone(),
+        name: String::from("inbox"),
+        parent: Some(shared.inode),
+      }
+      .resolve(&largs())
+      .await,
+      "a folder's copy onto an entry naming the landing folder alone",
+    );
+    forbidden(
+      moved(&src.id, shared.inode).resolve(&largs()).await,
+      "a folder's move onto an entry naming the landing folder alone",
+    );
+    forbidden(
+      reparent(shared.inode).resolve(&largs()).await,
+      "a folder's reparent onto an entry naming the landing folder \
+       alone",
+    );
+    forbidden(
+      UpdateNode {
+        name: Some(String::from("renamed")),
+        ..update(&src.id)
+      }
+      .resolve(&largs())
+      .await,
+      "a folder's rename onto an entry naming the new path alone",
+    );
+    forbidden(
+      DeleteNode {
+        move_children: Some(shared.inode),
+        ..delete(&holder.id)
+      }
+      .resolve(&largs())
+      .await,
+      "move_children landing a child folder on an entry naming it \
+       alone",
+    );
+    let in_shared = || async {
+      query::node::list_child_nodes(
+        fs4.id.clone(),
+        shared.inode,
+        &[],
+        Page::ALL,
+        Default::default(),
+      )
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|node| node.name)
+      .collect::<Vec<_>>()
+    };
+    assert!(in_shared().await.is_empty(), "nothing landed");
+    let stored = query::node::get_node(&src.id.0).await.unwrap();
+    assert_eq!((stored.parent, stored.name.as_str()), (1, "src"));
+    let stored = query::node::get_node(&kid.id.0).await.unwrap();
+    assert_eq!(
+      (stored.parent, stored.archived.is_none()),
+      (holder.inode, true),
+      "the child folder stays where it was"
+    );
+    // A file lands alone: the entry naming its landing path covers it.
+    moved(&lone.id, shared.inode)
+      .resolve(&largs())
+      .await
+      .unwrap();
+    // With the folder entries covering what lands below them, the
+    // same writes go through.
+    query::policy::update_policy(
+      cicada_client::api::write::UpdatePolicy {
+        id: creators.id.clone(),
+        name: None,
+        enabled: None,
+        groups: None,
+        roles: None,
+        capabilities: None,
+        environments: None,
+        filesystems: Some(vec![
+          at("shared/*"),
+          at("renamed"),
+          at("renamed/*"),
+        ]),
+        encryption_keys: None,
+        providers: None,
+        managed_groups: None,
+      },
+    )
+    .await
+    .unwrap();
+    CopyNode {
+      id: src.id.clone(),
+      name: String::from("inbox"),
+      parent: Some(shared.inode),
+    }
+    .resolve(&largs())
+    .await
+    .unwrap();
+    UpdateNode {
+      name: Some(String::from("renamed")),
+      ..update(&src.id)
+    }
+    .resolve(&largs())
+    .await
+    .unwrap();
+    moved(&src.id, shared.inode)
+      .resolve(&largs())
+      .await
+      .unwrap();
+    DeleteNode {
+      move_children: Some(shared.inode),
+      ..delete(&holder.id)
+    }
+    .resolve(&largs())
+    .await
+    .unwrap();
+    let mut landed = in_shared().await;
+    landed.sort();
+    assert_eq!(landed, ["inbox", "kid", "lone", "renamed"]);
+    query::policy::delete_policy(movers.id).await.unwrap();
+    query::policy::delete_policy(creators.id).await.unwrap();
+    purge_fs(&fs4.id).await;
+  }
+
   // ==== the path follows nothing: the folder does ====
 
   // Renamed, the folder leaves the entry; a new folder at the path
@@ -629,6 +1172,8 @@ pub(super) async fn path_scopes_suite() {
       .await;
   assert!(reads("certs/fresh.pem").await);
   UpdateFilesystem {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     source_environments: None,
     id: fs.id.clone(),
     name: Some(String::from("pth-fs-renamed")),
@@ -777,6 +1322,214 @@ pub(super) async fn path_scopes_suite() {
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+
+  // ==== restores: checked where the node comes back ====
+
+  // `rst/x` archived, then its folder (whose archive takes it
+  // along): restored alone, `x` comes back at the root.
+  let rst = node(&fs.id, 1, "rst", NodeKind::Folder).await;
+  let rx = node(&fs.id, rst.inode, "x", NodeKind::File).await;
+  delete(&rx.id).resolve(&aargs()).await.unwrap();
+  delete(&rst.id).resolve(&aargs()).await.unwrap();
+  let restorers = policy(
+    "pth-restorers",
+    &["pth-restorers"],
+    &[Capability::FileRead, Capability::FileRestore],
+    vec![entry("rst/*")],
+  )
+  .resolve(&aargs())
+  .await
+  .unwrap();
+  let restorer = user_client(
+    "pth-restorer",
+    false,
+    vec![String::from("pth-restorers")],
+  )
+  .await;
+  let sargs = || write_args(restorer.clone());
+  let restore =
+    |id: &cicada_client::entities::node::NodeId| RestoreNode {
+      id: id.clone(),
+      interpolated: false,
+      environments: Vec::new(),
+    };
+  let batch_restore =
+    |id: &cicada_client::entities::node::NodeId| BatchRestoreNodes {
+      ids: vec![id.clone()],
+      interpolated: false,
+      environments: Vec::new(),
+    };
+  let archived =
+    async |id: &cicada_client::entities::node::NodeId| {
+      query::node::get_node(&id.0)
+        .await
+        .unwrap()
+        .archived
+        .is_some()
+    };
+  forbidden(
+    restore(&rx.id).resolve(&sargs()).await,
+    "a restore landing at the root (its folder archived)",
+  );
+  assert!(archived(&rx.id).await);
+  let restored =
+    batch_restore(&rx.id).resolve(&sargs()).await.unwrap();
+  assert!(restored.is_empty(), "left out of the batch: {restored:?}");
+  assert!(archived(&rx.id).await);
+  // A node that is not archived is checked where it is: 403 off the
+  // entry, the 400 on it.
+  forbidden(
+    restore(&readme.id).resolve(&sargs()).await,
+    "restoring an active node off the entry",
+  );
+  // With its folder back, it comes back in it.
+  restore(&rst.id).resolve(&aargs()).await.unwrap();
+  bad_request(
+    restore(&rx.id).resolve(&sargs()).await,
+    "restoring an active node on the entry",
+  );
+  delete(&rx.id).resolve(&aargs()).await.unwrap();
+  let restored = restore(&rx.id).resolve(&sargs()).await.unwrap();
+  assert_eq!(restored.len(), 1);
+  assert_eq!(restored[0].parent, rst.inode);
+  delete(&rx.id).resolve(&aargs()).await.unwrap();
+  let restored =
+    batch_restore(&rx.id).resolve(&sargs()).await.unwrap();
+  assert_eq!(restored.len(), 1);
+  assert_eq!(restored[0].parent, rst.inode);
+  // A sibling took its name: it comes back as `y (restored)`, which
+  // an exact entry on `rst/y` does not cover, the folder entry does.
+  let ry = node(&fs.id, rst.inode, "y", NodeKind::File).await;
+  delete(&ry.id).resolve(&aargs()).await.unwrap();
+  node(&fs.id, rst.inode, "y", NodeKind::File).await;
+  let exact = policy(
+    "pth-exact-restorers",
+    &["pth-exact-restorers"],
+    &[Capability::FileRead, Capability::FileRestore],
+    vec![entry("rst/y")],
+  )
+  .resolve(&aargs())
+  .await
+  .unwrap();
+  let exact_restorer = user_client(
+    "pth-exact-restorer",
+    false,
+    vec![String::from("pth-exact-restorers")],
+  )
+  .await;
+  forbidden(
+    restore(&ry.id)
+      .resolve(&write_args(exact_restorer.clone()))
+      .await,
+    "a restore renamed off its exact entry",
+  );
+  assert!(
+    batch_restore(&ry.id)
+      .resolve(&write_args(exact_restorer.clone()))
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  let restored = restore(&ry.id).resolve(&sargs()).await.unwrap();
+  assert_eq!(restored[0].name, "y (restored)");
+  for policy in [restorers.id, exact.id] {
+    query::policy::delete_policy(policy).await.unwrap();
+  }
+
+  // ==== the walk below the entries ====
+
+  // The listings (Search, GetCounts, the archive) take the nodes
+  // path entries cover from a walk that descends only where the
+  // entries lead: the way down, the entry, what is below a folder
+  // entry (archived nodes included), never a large tree beside it.
+  let walk_fs = filesystem("pth-walk-fs").await;
+  let folder = async |parent: u64, name: &str| {
+    node(&walk_fs.id, parent, name, NodeKind::Folder).await
+  };
+  let leaf = async |parent: u64, name: &str| {
+    node(&walk_fs.id, parent, name, NodeKind::File).await
+  };
+  let certs = folder(1, "certs").await;
+  let ca = leaf(certs.inode, "ca.pem").await;
+  let sub = folder(certs.inode, "sub").await;
+  let deep = leaf(sub.inode, "leaf.pem").await;
+  let old = leaf(certs.inode, "old.pem").await;
+  query::node::delete_node(old.id.clone(), &walk_fs.id, None)
+    .await
+    .unwrap();
+  let creds = folder(1, "creds").await;
+  leaf(creds.inode, "key.pem").await;
+  let certs2 = folder(1, "certs2").await;
+  leaf(certs2.inode, "x.pem").await;
+  let bulk = folder(1, "bulk").await;
+  for i in 0..50 {
+    let inner = folder(bulk.inode, &format!("d{i}")).await;
+    leaf(inner.inode, "f.txt").await;
+  }
+  let walked = async |entries: &[(&str, bool)]| {
+    let entries = entries
+      .iter()
+      .map(|(path, descendants)| (path.to_string(), *descendants))
+      .collect::<Vec<_>>();
+    let mut paths =
+      query::node::node_paths_under(&walk_fs.id, &entries)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
+  };
+  assert_eq!(
+    walked(&[("certs", true)]).await,
+    [
+      "certs",
+      "certs/ca.pem",
+      "certs/old.pem",
+      "certs/sub",
+      "certs/sub/leaf.pem"
+    ]
+  );
+  assert_eq!(
+    walked(&[("certs/sub/leaf.pem", false), ("creds/none", false)])
+      .await,
+    ["certs", "certs/sub", "certs/sub/leaf.pem", "creds"]
+  );
+  assert!(walked(&[("nothing", true)]).await.is_empty());
+  // What a reader of `certs/*` and of `creds/key.pem` covers.
+  let scope = crate::permission::FileScope {
+    filesystems: Some(Vec::new()),
+    paths: std::collections::HashMap::from([(
+      walk_fs.id.clone(),
+      vec![
+        (String::from("certs"), true),
+        (String::from("creds/key.pem"), false),
+      ],
+    )]),
+  };
+  let mut covered = scope.covered_nodes().await.unwrap();
+  covered.sort();
+  let key_pem = query::node::find_node_list_item(
+    cicada_client::api::read::FindNode {
+      filesystem: walk_fs.id.clone(),
+      inode: None,
+      parent: Some(creds.inode),
+      name: Some(String::from("key.pem")),
+      interpolated: false,
+      environments: Vec::new(),
+    },
+  )
+  .await
+  .unwrap();
+  let mut expected =
+    [&ca.id, &sub.id, &deep.id, &old.id, &key_pem.id]
+      .into_iter()
+      .map(|id| crate::db::sql::id_uuid(id).unwrap())
+      .collect::<Vec<_>>();
+  expected.sort();
+  assert_eq!(covered, expected);
+  purge_fs(&walk_fs.id).await;
 
   // ==== cleanup ====
 

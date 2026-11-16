@@ -190,10 +190,10 @@ pub(super) async fn users_suite() {
     let seed = |key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
                 byte: u8| {
       encryption_keys().insert(
-        key.id.0.clone(),
+        &key.id.0,
         mogh_encryption::Key::from_bytes(&mut [byte; 32]),
         Default::default(),
-      )
+      ).unwrap()
     };
     let totp_key = || async {
       query::user::get_user(&id)
@@ -586,8 +586,14 @@ pub(super) async fn users_suite() {
       id
     );
     // Through the untyped root as well.
-    let (status, body) = totp_login(next_code(), true).await;
+    let code = next_code();
+    let (status, body) = totp_login(code.clone(), true).await;
     assert_eq!(status, StatusCode::OK, "root form: {body}");
+    // The same code again, after a new first factor: refused, a
+    // code logs in once.
+    let (status, body) = totp_login(code, false).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.contains("already used"), "{body}");
     // Recorded as the user's logins. The rows go again: the logs
     // suite counts the rows from an empty table.
     let logins = wait_logs("CompleteTotpLogin", 2).await;
@@ -602,6 +608,95 @@ pub(super) async fn users_suite() {
     .execute(crate::db::pool())
     .await
     .unwrap();
+
+    // The step a login accepted stays on the user's row (RFC 6238
+    // §5.2, across Core restarts): its code is refused again, also
+    // by a fresh auth impl with nothing of it in the process (a
+    // Core started since), and so is an earlier step. Only a later
+    // step passes. The write is no change of the user: `updated_at`
+    // stays.
+    let last_step = || async {
+      sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT totp_last_step FROM users WHERE id = $1",
+      )
+      .bind(crate::db::sql::parse_id::<UserId>(&id).unwrap())
+      .fetch_one(crate::db::pool())
+      .await
+      .unwrap()
+    };
+    let updated_at = || async {
+      query::user::get_user(&id).await.unwrap().updated_at
+    };
+    let before = updated_at().await;
+    let now_step = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_secs()
+      / 30;
+    // The root form login's step: the next one, read after it.
+    let login_step =
+      last_step().await.expect("a login stores its step");
+    assert!(
+      (now_step as i64..=now_step as i64 + 1).contains(&login_step),
+      "{login_step} for {now_step}"
+    );
+    let login_step = login_step as u64;
+    let restarted = CicadaAuthImpl::new();
+    for auth in [&CicadaAuthImpl, &restarted] {
+      for step in [login_step, login_step - 1] {
+        assert!(
+          !auth.consume_totp_step(id.clone(), step).await.unwrap(),
+          "{step}"
+        );
+      }
+    }
+    // Nothing of it is in the process: the auth server's own store
+    // (the default Cicada replaces) would take the step. The
+    // refusals above came from the row.
+    assert!(
+      mogh_auth_server::api::login::totp::consume_totp_step_in_process(
+        &id, login_step
+      )
+    );
+    // A step a previous Core left on the row: refused, as is one
+    // before it, and the next one passes.
+    sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1")
+      .bind(crate::db::sql::parse_id::<UserId>(&id).unwrap())
+      .bind(login_step as i64 + 10)
+      .execute(crate::db::pool())
+      .await
+      .unwrap();
+    for (step, fresh) in [(10, false), (5, false), (11, true)] {
+      assert_eq!(
+        restarted
+          .consume_totp_step(id.clone(), login_step + step)
+          .await
+          .unwrap(),
+        fresh,
+        "+{step}"
+      );
+    }
+    assert_eq!(last_step().await, Some(login_step as i64 + 11));
+    // Two logins racing with one code: exactly one passes.
+    let (first, second) = tokio::join!(
+      CicadaAuthImpl.consume_totp_step(id.clone(), login_step + 12),
+      CicadaAuthImpl.consume_totp_step(id.clone(), login_step + 12),
+    );
+    assert!(
+      first.unwrap() != second.unwrap(),
+      "one of the two passes"
+    );
+    // No such user: no step is taken.
+    assert!(
+      !CicadaAuthImpl
+        .consume_totp_step(
+          String::from("user_01h455vb4pex5vsknk084sn02q"),
+          login_step + 13,
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(updated_at().await, before);
 
     // The key can't be loaded (the Disk key file is missing): the
     // code check is refused with the reason, the user stays
@@ -731,19 +826,29 @@ pub(super) async fn users_suite() {
     );
 
     // Re-enrolling replaces the secret and the codes: the old codes
-    // stop working.
+    // stop working. The new secret starts without a used step: a
+    // step at or before the last one of the previous secret passes.
     let replaced = vec![bcrypt::hash("recovery-code-d", 4).unwrap()];
     enroll("KRSXG5CTMVRXEZLU", replaced.clone()).await.unwrap();
     let reenrolled = stored().await;
     assert_eq!(reenrolled.totp_secret(), Some("KRSXG5CTMVRXEZLU"));
     assert_eq!(reenrolled.hashed_totp_recovery_codes(), replaced);
+    assert_eq!(last_step().await, None);
+    assert!(
+      CicadaAuthImpl
+        .consume_totp_step(id.clone(), login_step)
+        .await
+        .unwrap()
+    );
+    assert_eq!(last_step().await, Some(login_step as i64));
     let err = CicadaAuthImpl
       .remove_totp_recovery_code(id.clone(), hashes[2].clone())
       .await
       .unwrap_err();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED);
 
-    // Unenrolling clears them with the secret, and frees the key.
+    // Unenrolling clears them with the secret and the used step,
+    // and frees the key.
     CicadaAuthImpl
       .remove_user_stored_totp(id.clone())
       .await
@@ -752,6 +857,7 @@ pub(super) async fn users_suite() {
     assert_eq!(unenrolled.totp_secret(), None);
     assert!(unenrolled.hashed_totp_recovery_codes().is_empty());
     assert_eq!(totp_key().await, None);
+    assert_eq!(last_step().await, None);
     let err = CicadaAuthImpl
       .remove_totp_recovery_code(id.clone(), replaced[0].clone())
       .await
@@ -841,11 +947,15 @@ pub(super) async fn groups_suite() {
 /// with the user's avatar (null when the user has none): the UI's
 /// account menu shows both for each signed in account, read with
 /// that account's own token. Another user's name requires
-/// `user:list` reaching it.
+/// `user:list` reaching it, an admin's included (ExplainAccess
+/// agrees), checked before the lookup.
 pub(super) async fn username_suite() {
   use cicada_client::{
     api::{read::GetUsername, write::CreatePolicy},
-    entities::{capability::Capability, policy::SCOPE_ALL},
+    entities::{
+      capability::Capability, policy::SCOPE_ALL,
+      typeid::ResourceId as _,
+    },
   };
   use mogh_error::StatusCode;
   use mogh_resolver::Resolve as _;
@@ -931,6 +1041,87 @@ pub(super) async fn username_suite() {
   .unwrap();
   assert_eq!(read.username, "uname-plain");
   assert_eq!(read.avatar, None);
+
+  // An admin's name too: admins show as the actors of the audit
+  // log, which `user:list` reads. ExplainAccess says what the read
+  // says: allowed, no AdminTarget denial.
+  let admin = query::user::create_user(CreateUser {
+    username: String::from("uname-admin"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: Some(vec![String::from("uname-admins")]),
+    admin: Some(true),
+    cidr_whitelist: None,
+  })
+  .await
+  .unwrap();
+  let read = GetUsername {
+    user_id: admin.id.0.clone(),
+  }
+  .resolve(&lister)
+  .await
+  .unwrap();
+  assert_eq!(read.username, "uname-admin");
+  {
+    use cicada_client::{
+      api::read::ExplainAccess,
+      entities::access::{
+        AccessDenial, AccessPrincipal, AccessTarget,
+      },
+    };
+    let asked_by =
+      read_args(admin_client("uname-explaining-admin").await);
+    let explain = |principal: &str| ExplainAccess {
+      principal: AccessPrincipal::User(String::from(principal)),
+      capability: Capability::UserList,
+      target: Some(AccessTarget::User(admin.id.0.clone())),
+    };
+    let answer =
+      explain("uname-lister").resolve(&asked_by).await.unwrap();
+    assert!(answer.allowed, "{answer:?}");
+    assert_eq!(answer.denial, None);
+    // Without `user:list` reaching it: not granted, like the read.
+    let answer =
+      explain("uname-reader").resolve(&asked_by).await.unwrap();
+    assert!(!answer.allowed);
+    assert_eq!(answer.denial, Some(AccessDenial::NotGranted));
+  }
+  let err = GetUsername {
+    user_id: admin.id.0.clone(),
+  }
+  .resolve(&reader)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // `user:list` is required before the lookup: without it, an id no
+  // user has and a malformed one answer the same 403 as a real
+  // user's, so the read tells nothing of which ids exist.
+  let unknown =
+    cicada_client::entities::user::UserId::from_u128(4242).0;
+  for user_id in [unknown.clone(), String::from("not-an-id")] {
+    let err = GetUsername {
+      user_id: user_id.clone(),
+    }
+    .resolve(&reader)
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "{user_id}");
+  }
+  // With it, they are the 404 and the 400 they are.
+  let err = GetUsername { user_id: unknown }
+    .resolve(&lister)
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  let err = GetUsername {
+    user_id: String::from("not-an-id"),
+  }
+  .resolve(&lister)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  query::user::delete_user(admin.id.clone()).await.unwrap();
   query::policy::delete_policy(policy.id.clone())
     .await
     .unwrap();

@@ -320,6 +320,47 @@ pub(super) async fn cidr_whitelist_suite() {
     "{said}"
   );
   assert!(said.contains("CIDR whitelist"), "{said}");
+  // A recovery key acts as its device: refused outside the device's
+  // whitelist in the same text, so the device's client tells it from
+  // a disabled device.
+  let recovery = query::recovery_key::create_recovery_key(
+    query::recovery_key::CreateRecoveryKeyQuery {
+      device_id: crate::db::sql::id_uuid(&device.id).unwrap(),
+      public_key: test_public_key("cidr-device-recovery-pk"),
+      expires_at: None,
+    },
+  )
+  .await
+  .unwrap();
+  let mut recovery_headers = HeaderMap::new();
+  recovery_headers
+    .insert("x-api-type", HeaderValue::from_static("RecoveryKey"));
+  let resolve_recovery = |ip| {
+    get_client_from_auth(
+      RequestAuthentication::PublicKey(recovery.public_key.clone()),
+      ip,
+      true,
+      &recovery_headers,
+    )
+  };
+  let client = resolve_recovery(lan).await.unwrap().client;
+  assert!(matches!(client, Client::RecoveryKey(..)));
+  let Err(err) = resolve_recovery(INSIDE).await else {
+    panic!("recovery key of a whitelisted device, outside");
+  };
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let said = format!("{:#}", err.error);
+  assert!(
+    said.contains(
+      cicada_client::entities::device::DEVICE_ADDRESS_NOT_ALLOWED
+    ),
+    "{said}"
+  );
+  assert!(said.contains("CIDR whitelist"), "{said}");
+  assert!(
+    !said.contains(cicada_client::entities::device::DEVICE_DISABLED),
+    "{said}"
+  );
   query::device::update_device(UpdateDevice {
     id: device.id.clone(),
     name: None,

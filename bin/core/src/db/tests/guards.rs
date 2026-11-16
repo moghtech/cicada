@@ -394,49 +394,36 @@ pub(super) async fn resolver_guards_suite() {
   // the write, rather than edited on the strength of the read
   // before it.
 
-  /// Holds the guard's lock (as a concurrent guarded write would),
-  /// waits until `write` queues behind it, then promotes `target`
-  /// to admin and lets the write go.
-  async fn promoted_meanwhile<T>(
+  /// Promotes `target` to admin in a transaction it keeps open,
+  /// holding the guard's lock too (as a concurrent guarded write
+  /// would), waits until `write` (spawned) queues behind it (for the
+  /// guard's lock, or for the target's row, which the write of a key
+  /// the target owns locks), then commits and lets the write go.
+  async fn promoted_meanwhile<T: Send + 'static>(
     target: &UserId,
-    write: impl std::future::Future<Output = T>,
+    write: impl std::future::Future<Output = T> + Send + 'static,
   ) -> T {
-    let pool = crate::db::pool();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::db::pool().begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
       .bind(query::user::ADMIN_LOCK)
       .execute(&mut *tx)
       .await
       .unwrap();
     let target = crate::db::sql::id_uuid(target).unwrap();
-    let promote = async move {
-      let mut polls = 0;
-      while sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM pg_locks
-         WHERE locktype = 'advisory' AND NOT granted
-         AND database = (
-           SELECT oid FROM pg_database
-           WHERE datname = current_database()
-         )",
-      )
-      .fetch_one(pool)
+    sqlx::query("UPDATE users SET admin = TRUE WHERE id = $1")
+      .bind(target)
+      .execute(&mut *tx)
       .await
-      .unwrap()
-        == 0
-      {
-        polls += 1;
-        assert!(polls < 500, "the write never queued for the lock");
-        tokio::time::sleep(std::time::Duration::from_millis(10))
-          .await;
-      }
-      sqlx::query("UPDATE users SET admin = TRUE WHERE id = $1")
-        .bind(target)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-      tx.commit().await.unwrap();
-    };
-    tokio::join!(write, promote).0
+      .unwrap();
+    let write = tokio::spawn(write);
+    assert_blocked(
+      &write,
+      &[backend_pid(&mut tx).await],
+      "the write",
+    )
+    .await;
+    tx.commit().await.unwrap();
+    write.await.unwrap()
   }
   let raced = async |username: &str| {
     query::user::create_user(CreateUser {
@@ -452,18 +439,20 @@ pub(super) async fn resolver_guards_suite() {
     .unwrap()
   };
   let raced_update = raced("guard-raced-update").await;
-  let err = promoted_meanwhile(
-    &raced_update.id,
-    UpdateUser {
-      id: raced_update.id.clone(),
-      username: None,
-      enabled: Some(false),
-      groups: None,
-      admin: None,
-      cidr_whitelist: None,
-    }
-    .resolve(&wargs(&manager)),
-  )
+  let err = promoted_meanwhile(&raced_update.id, {
+    let (request, args) = (
+      UpdateUser {
+        id: raced_update.id.clone(),
+        username: None,
+        enabled: Some(false),
+        groups: None,
+        admin: None,
+        cidr_whitelist: None,
+      },
+      wargs(&manager),
+    );
+    async move { request.resolve(&args).await }
+  })
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
@@ -474,29 +463,171 @@ pub(super) async fn resolver_guards_suite() {
       .enabled
   );
   let raced_delete = raced("guard-raced-delete").await;
-  let err = promoted_meanwhile(
-    &raced_delete.id,
-    DeleteUser {
-      id: raced_delete.id.clone(),
-    }
-    .resolve(&wargs(&manager)),
-  )
+  let err = promoted_meanwhile(&raced_delete.id, {
+    let (request, args) = (
+      DeleteUser {
+        id: raced_delete.id.clone(),
+      },
+      wargs(&manager),
+    );
+    async move { request.resolve(&args).await }
+  })
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   query::user::get_user(&raced_delete.id.0).await.unwrap();
   let raced_batch = raced("guard-raced-batch").await;
-  let deleted = promoted_meanwhile(
-    &raced_batch.id,
-    BatchDeleteUsers {
-      ids: vec![raced_batch.id.clone()],
-    }
-    .resolve(&wargs(&manager)),
-  )
+  let deleted = promoted_meanwhile(&raced_batch.id, {
+    let (request, args) = (
+      BatchDeleteUsers {
+        ids: vec![raced_batch.id.clone()],
+      },
+      wargs(&manager),
+    );
+    async move { request.resolve(&args).await }
+  })
   .await
   .unwrap();
   assert!(deleted.is_empty(), "{deleted:?}");
   query::user::get_user(&raced_batch.id.0).await.unwrap();
+
+  // The keys a user owns follow the same rule, decided again on the
+  // owner's row as the key's write locks it: a manager's update or
+  // batch delete of a key whose owner is promoted to admin meanwhile
+  // is refused (403), or spares the key, rather than run on the
+  // strength of the read before it.
+  {
+    use cicada_client::api::write::{
+      BatchDeleteApiKeys, BatchDeleteSigningKeys, UpdateApiKey,
+      UpdateSigningKey,
+    };
+
+    let owner = raced("guard-raced-keys").await;
+    let demote = async || {
+      sqlx::query("UPDATE users SET admin = FALSE WHERE id = $1")
+        .bind(crate::db::sql::id_uuid(&owner.id).unwrap())
+        .execute(crate::db::pool())
+        .await
+        .unwrap();
+    };
+    let api_key = query::api_key::create_api_key(
+      query::api_key::CreateApiKeyQuery {
+        user: owner.id.clone(),
+        name: String::from("guard-raced-api-key"),
+        key: String::from("K_guard_raced_api_key_K"),
+        secret: String::from("not-a-hash"),
+        enabled: true,
+        expires_at: None,
+        cidr_whitelist: Vec::new(),
+      },
+    )
+    .await
+    .unwrap();
+    let signing_key = query::signing_key::create_signing_key(
+      query::signing_key::CreateSigningKeyQuery {
+        user: owner.id.clone(),
+        name: String::from("guard-raced-signing-key"),
+        public_key: test_public_key("guard-raced-signing-key"),
+        enabled: true,
+        expires_at: None,
+        cidr_whitelist: Vec::new(),
+      },
+    )
+    .await
+    .unwrap();
+
+    let err = promoted_meanwhile(&owner.id, {
+      let (request, args) = (
+        UpdateApiKey {
+          id: api_key.id.clone(),
+          name: None,
+          enabled: Some(false),
+          cidr_whitelist: None,
+        },
+        wargs(&manager),
+      );
+      async move { request.resolve(&args).await }
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "UpdateApiKey");
+    demote().await;
+    let deleted = promoted_meanwhile(&owner.id, {
+      let (request, args) = (
+        BatchDeleteApiKeys {
+          ids: vec![api_key.id.clone()],
+        },
+        wargs(&manager),
+      );
+      async move { request.resolve(&args).await }
+    })
+    .await
+    .unwrap();
+    assert!(deleted.is_empty(), "{deleted:?}");
+    assert!(
+      query::api_key::find_api_key(api_key.key.clone())
+        .await
+        .unwrap()
+        .enabled
+    );
+    demote().await;
+
+    let err = promoted_meanwhile(&owner.id, {
+      let (request, args) = (
+        UpdateSigningKey {
+          id: signing_key.id.clone(),
+          name: None,
+          enabled: Some(false),
+          cidr_whitelist: None,
+        },
+        wargs(&manager),
+      );
+      async move { request.resolve(&args).await }
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "UpdateSigningKey");
+    demote().await;
+    let deleted = promoted_meanwhile(&owner.id, {
+      let (request, args) = (
+        BatchDeleteSigningKeys {
+          ids: vec![signing_key.id.clone()],
+        },
+        wargs(&manager),
+      );
+      async move { request.resolve(&args).await }
+    })
+    .await
+    .unwrap();
+    assert!(deleted.is_empty(), "{deleted:?}");
+    assert!(
+      query::signing_key::find_signing_key(&signing_key.public_key)
+        .await
+        .unwrap()
+        .is_some_and(|key| key.enabled)
+    );
+    demote().await;
+
+    // Without the race, the same writes are the manager's to make.
+    UpdateApiKey {
+      id: api_key.id.clone(),
+      name: None,
+      enabled: Some(false),
+      cidr_whitelist: None,
+    }
+    .resolve(&wargs(&manager))
+    .await
+    .unwrap();
+    let deleted = BatchDeleteSigningKeys {
+      ids: vec![signing_key.id.clone()],
+    }
+    .resolve(&wargs(&manager))
+    .await
+    .unwrap();
+    assert_eq!(deleted.len(), 1);
+    query::user::delete_user(owner.id).await.unwrap();
+  }
+
   for user in [raced_update, raced_delete, raced_batch] {
     query::user::delete_user(user.id).await.unwrap();
   }
@@ -777,6 +908,7 @@ pub(super) async fn resolver_guards_suite() {
   let file = node(&fs.id, 1, "guard.txt", NodeKind::File).await;
   let env_granted =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("guard-env-granted"),
       description: String::new(),
@@ -787,6 +919,7 @@ pub(super) async fn resolver_guards_suite() {
     .id;
   let env_other =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("guard-env-other"),
       description: String::new(),
@@ -837,6 +970,8 @@ pub(super) async fn resolver_guards_suite() {
     })
   };
   let update_node = |id: &NodeId| UpdateNode {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: id.clone(),
     parent: None,
     name: None,
@@ -926,6 +1061,8 @@ pub(super) async fn resolver_guards_suite() {
   .unwrap();
   query::filesystem::update_filesystem(
     &UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: fs.id.clone(),
       name: None,
@@ -996,6 +1133,7 @@ pub(super) async fn resolver_guards_suite() {
   let create_secret = |name: &str, environment: &EnvironmentId| {
     query::secret::create_secret_without_data(
       query::secret::CreateSecretQuery {
+        checkpoint_retention: None,
         name: String::from(name),
         environment: environment.clone(),
         description: String::new(),
@@ -1296,6 +1434,7 @@ pub(super) async fn resolver_guards_suite() {
   // already, the rest rely on the dispatcher).
   let err =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("guard-env-granted"),
       description: String::new(),

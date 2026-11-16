@@ -1076,6 +1076,9 @@ pub(super) async fn workload_credentials_suite() {
 /// everything else — the device offline or dead, an application
 /// loader, a periphery answering 404 (too old), a failed review, an
 /// answer that does not parse — leaves the issuer unavailable (503).
+/// While an issuer names a device, only an admin changes who can
+/// connect as it: new public keys, a recovery key (one minted before
+/// recovers it no more), its delete (a batch leaves it out).
 pub(super) async fn token_review_suite() {
   use std::sync::{Arc, Mutex};
 
@@ -1283,39 +1286,97 @@ pub(super) async fn token_review_suite() {
 
   // ==== one enabled TokenReview issuer per issuer url ====
 
-  // A second enabled one on the same url is refused (409): the
-  // exchange would post each cluster's live tokens to the other
-  // cluster's verifier. Disabled it stores (and is refused the
-  // same way when enabled again); verified by its keys it may
-  // share the url (the Kubernetes default's point).
-  let err = ti::create_issuer(review_issuer(
-    "tiRev00000000002",
-    &address,
-    "rev-secret-2",
-  ))
-  .await
-  .unwrap_err();
-  assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
-  assert!(
-    format!("{:#}", err.error).contains("already uses the issuer"),
-    "{:#}",
-    err.error
+  // The auth server's manage api refuses (409) an issuer which
+  // would leave an enabled TokenReview issuer sharing its issuer url
+  // with any other enabled issuer, keys-based ones included: the
+  // exchange tries every enabled issuer of a token's `iss`, and
+  // trying a TokenReview candidate posts the whole bearer token to
+  // that candidate's cluster, so each cluster would get the other's
+  // live tokens. Disabled ones collide with nothing until enabled.
+  let issuer_admin = crate::auth::AuthUser::from(
+    query::user::get_user(
+      &admin_client("token-review-issuers")
+        .await
+        .as_user()
+        .unwrap()
+        .id
+        .0,
+    )
+    .await
+    .unwrap(),
+  );
+  let manage_create = |issuer: TrustedIssuer| {
+    mogh_auth_server::api::manage::issuer::create_issuer(
+      &crate::auth::CicadaAuthImpl,
+      &issuer_admin,
+      issuer,
+    )
+  };
+  let shares_the_url = |err: mogh_error::Error, case: &str| {
+    assert_eq!(err.status, StatusCode::CONFLICT, "{case}");
+    assert!(
+      format!("{:#}", err.error)
+        .contains("already uses this issuer url"),
+      "{case}: {:#}",
+      err.error
+    );
+  };
+  shares_the_url(
+    manage_create(review_issuer(
+      "tiRev00000000002",
+      &address,
+      "rev-secret-2",
+    ))
+    .await
+    .unwrap_err(),
+    "another TokenReview issuer",
+  );
+  // Verified by its keys, an issuer of the url would still have its
+  // tokens posted to the TokenReview issuer's cluster.
+  let mut by_keys = review_issuer("tiRev00000000003", &address, "");
+  by_keys.keys = TrustedIssuerKeys::Discovery {};
+  shares_the_url(
+    manage_create(by_keys).await.unwrap_err(),
+    "a keys issuer",
   );
   let mut disabled =
     review_issuer("tiRev00000000002", &address, "rev-secret-2");
   disabled.enabled = false;
-  ti::create_issuer(disabled.clone()).await.unwrap();
+  let mut disabled =
+    manage_create(disabled.clone()).await.unwrap().issuer;
   disabled.enabled = true;
-  let err = ti::update_issuer(disabled).await.unwrap_err();
-  assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
-  let mut by_keys = review_issuer("tiRev00000000003", &address, "");
-  by_keys.keys = TrustedIssuerKeys::Static(String::from("{}"));
-  ti::create_issuer(by_keys).await.unwrap();
-  for gone in ["tiRev00000000002", "tiRev00000000003"] {
-    query::trusted_issuer::delete_trusted_issuer(gone)
-      .await
-      .unwrap();
-  }
+  shares_the_url(
+    mogh_auth_server::api::manage::issuer::update_issuer(
+      Arc::new(crate::auth::CicadaAuthImpl),
+      &issuer_admin,
+      disabled.clone(),
+    )
+    .await
+    .unwrap_err(),
+    "enabled again",
+  );
+  ti::delete_issuer(disabled.id.clone()).await.unwrap();
+  // An issuer stored past the rule (a row from before it) shares
+  // the url: the TokenReview issuer is never reviewed then, the
+  // exchange is unavailable (503) and the cluster gets no token.
+  let mut stored_past =
+    review_issuer("tiRev00000000003", &address, "");
+  stored_past.keys = TrustedIssuerKeys::Static(String::from("{}"));
+  ti::create_issuer(stored_past).await.unwrap();
+  let reviews_before = requests.lock().unwrap().len();
+  let unavailable = verify_workload_token(
+    &crate::auth::CicadaAuthImpl,
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1)),
+    &pod_jwt(),
+    |_, _| true,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+  assert_eq!(requests.lock().unwrap().len(), reviews_before);
+  ti::delete_issuer(String::from("tiRev00000000003"))
+    .await
+    .unwrap();
   crate::auth::trusted_issuer::invalidate_cache();
 
   // The auth server gets it back decrypted; the record stays
@@ -1339,10 +1400,13 @@ pub(super) async fn token_review_suite() {
   // ==== the exchange asks the cluster ====
 
   let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+  // One token for the exchange and the comparison below: `pod_jwt`
+  // stamps the current second, and two calls can straddle one.
+  let presented = pod_jwt();
   let verified = verify_workload_token(
     &crate::auth::CicadaAuthImpl,
     ip,
-    &pod_jwt(),
+    &presented,
     |_, _| true,
   )
   .await
@@ -1360,7 +1424,7 @@ pub(super) async fn token_review_suite() {
       body["spec"]["audiences"],
       serde_json::json!([AUDIENCE])
     );
-    assert_eq!(body["spec"]["token"], pod_jwt());
+    assert_eq!(body["spec"]["token"], presented);
   }
 
   // A cluster that rejects the token: 400 naming its error. An
@@ -1770,11 +1834,18 @@ pub(super) async fn token_review_suite() {
   .unwrap_err();
   assert_eq!(refused.status, StatusCode::BAD_REQUEST);
 
-  // The device exists but is not connected: the issuer is
-  // unavailable (503), like an unreachable cluster, until the
-  // periphery returns.
-  let offline = verify_from(1).await.unwrap_err();
-  assert_eq!(offline.status, StatusCode::SERVICE_UNAVAILABLE);
+  // A review which failed for another reason than the token makes
+  // the auth server leave the issuer alone for 30 seconds (503
+  // without a review: Core's device review is behind its gate like
+  // a cluster's). Saving the issuer through the manage api starts
+  // afresh, as this does, and so does the reviewing periphery
+  // connecting (below); the cases below each start so, to reach
+  // Core's own answer.
+  let start_afresh = || {
+    mogh_auth_server::provider::workload::evict_verification_keys(
+      "tiRevDev00000001",
+    )
+  };
 
   /// A periphery's answer to a review, as
   /// [ReviewedKubernetesToken](cicada_client::api::ws::ReviewedKubernetesToken)
@@ -1792,18 +1863,30 @@ pub(super) async fn token_review_suite() {
   // An application loader on the device is no reviewer: refused
   // without asking it (503), even with an authenticated answer
   // scripted.
-  let (_, loader_seen) = connect_fake_device(
+  let (loader, loader_seen) = connect_fake_device(
     reviewer.clone(),
     Some("cicada_loader"),
     vec![(200, reviewed(true, ""))],
   );
+  start_afresh();
   let refused = verify_from(2).await.unwrap_err();
   assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
   assert!(loader_seen.lock().unwrap().is_empty(), "never asked");
+  crate::ws::registry::remove(&loader);
 
-  // A connected periphery reviews: Core sends the token and the
-  // issuer's audiences, and an authenticated answer completes the
-  // exchange like a direct cluster's.
+  // The device exists but is not connected: the issuer is
+  // unavailable (503), like an unreachable cluster, and then left
+  // alone for 30 seconds...
+  start_afresh();
+  let offline = verify_from(1).await.unwrap_err();
+  assert_eq!(offline.status, StatusCode::SERVICE_UNAVAILABLE);
+
+  // ...until the periphery connects: its connection starts the
+  // issuers reviewing through it afresh, so the next exchange is
+  // reviewed at once, not 503 for the rest of the 30 seconds. Core
+  // sends the token and the issuer's audiences, and an
+  // authenticated answer completes the exchange like a direct
+  // cluster's.
   let (_, seen) = connect_fake_device(
     reviewer.clone(),
     None,
@@ -1859,6 +1942,7 @@ pub(super) async fn token_review_suite() {
   for (case, last) in
     [("too old", 5), ("failed review", 6), ("unparsable", 7)]
   {
+    start_afresh();
     let unavailable = verify_from(last).await.unwrap_err();
     assert_eq!(
       unavailable.status,
@@ -1866,6 +1950,20 @@ pub(super) async fn token_review_suite() {
       "{case}"
     );
   }
+
+  // Another device connecting starts nothing afresh: the issuer
+  // stays left alone after the failed review, its periphery not
+  // asked.
+  let other = cicada_client::entities::device::DeviceRecord {
+    id: DeviceId::from_u128(4243),
+    ..reviewer.clone()
+  };
+  let (other, _) = connect_fake_device(other, None, Vec::new());
+  let asked = seen.lock().unwrap().len();
+  let gated = verify_from(10).await.unwrap_err();
+  assert_eq!(gated.status, StatusCode::SERVICE_UNAVAILABLE);
+  assert_eq!(seen.lock().unwrap().len(), asked, "left alone");
+  crate::ws::registry::remove(&other);
 
   // A registered connection that can take no request (its channel
   // gone) is unavailable at once, not after the answer timeout.
@@ -1883,14 +1981,377 @@ pub(super) async fn token_review_suite() {
     outbound,
   );
   crate::ws::registry::insert(dead.clone());
+  start_afresh();
   let unavailable = verify_from(8).await.unwrap_err();
   assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
-
   crate::ws::registry::remove(&dead);
+
+  // An id decodes in any letter case. An issuer naming the device
+  // so is stored with the device's own id, under which its
+  // connection is registered, and reviews through it; a review
+  // through an id spelled otherwise (an issuer of the Core config)
+  // finds the connection all the same.
+  let recased =
+    format!("dev_{}", reviewer.id.0["dev_".len()..].to_uppercase());
+  assert_ne!(recased, reviewer.id.0);
+  ti::update_issuer(device_issuer("tiRevDev00000001", &recased))
+    .await
+    .unwrap();
+  let stored = tiq::find_stored_trusted_issuer("tiRevDev00000001")
+    .await
+    .unwrap()
+    .unwrap();
+  let TrustedIssuerKeys::TokenReview(config) = stored.issuer.keys
+  else {
+    panic!("the issuer reviews tokens");
+  };
+  assert_eq!(config.device, reviewer.id.0);
+  let (connected, seen) = connect_fake_device(
+    reviewer.clone(),
+    None,
+    vec![(200, reviewed(true, "")), (200, reviewed(true, ""))],
+  );
+  start_afresh();
+  verify_from(9).await.unwrap();
+  ti::review_through_device(
+    &device_issuer("tiRevDev00000001", &recased),
+    &recased,
+    &pod_jwt(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(seen.lock().unwrap().len(), 2);
+  crate::ws::registry::remove(&connected);
+
   ti::delete_issuer(String::from("tiRevDev00000001"))
     .await
     .unwrap();
+
+  // Core reviews through devices, so the auth server's manage api
+  // takes an issuer naming one (it refuses it, 400, for an app
+  // without review devices).
+  let created = mogh_auth_server::api::manage::issuer::create_issuer(
+    &crate::auth::CicadaAuthImpl,
+    &issuer_admin,
+    device_issuer("tiRevDev00000002", &reviewer.id.0),
+  )
+  .await
+  .unwrap();
+  ti::delete_issuer(created.issuer.id).await.unwrap();
+
   query::device::delete_device(reviewer.id.0.clone())
     .await
     .unwrap();
+
+  // ==== a review device's keys are an admin's ====
+
+  // Whoever connects as a review device answers the reviews of
+  // every token of its issuer, and so vouches for every rule of it,
+  // whatever the device's own groups grant: a non-admin's write
+  // changing who can connect as it is refused (403, saying why),
+  // while the same holder still manages any other device, an admin
+  // the review device, and the device rotates its own keys.
+  {
+    use cicada_client::{
+      api::write::{
+        AddDevicePublicKey, BatchDeleteDevices, CreateRecoveryKey,
+        DeleteDevice, RecoverDevice, UpdateDevice,
+      },
+      entities::capability::Capability,
+    };
+
+    use crate::auth::middleware::Client;
+
+    let device_in = |name: &str| CreateDevice {
+      name: String::from(name),
+      public_keys: vec![test_public_key(name)],
+      enabled: true,
+      groups: vec![String::from("tr-reviewers")],
+      cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
+    };
+    let new_keys = |id: &DeviceId, key: &str| UpdateDevice {
+      id: id.clone(),
+      name: None,
+      public_keys: Some(vec![test_public_key(key)]),
+      enabled: None,
+      groups: None,
+      cidr_whitelist: None,
+      key_max_age_secs: None,
+      delete_after_disconnect_secs: None,
+    };
+    let recovery_key = |id: &DeviceId| CreateRecoveryKey {
+      device: id.clone(),
+      expires: 0,
+    };
+    let refused = |result: mogh_error::Result<()>, case: &str| {
+      let e = result.unwrap_err();
+      assert_eq!(e.status, StatusCode::FORBIDDEN, "{case}");
+      assert!(
+        format!("{:#}", e.error)
+          .contains("vouches for every rule of that issuer"),
+        "{case}: {:#}",
+        e.error
+      );
+    };
+    let keys_of =
+      |device: &cicada_client::entities::device::DeviceRecord| {
+        device
+          .public_keys
+          .iter()
+          .map(|key| key.public_key.clone())
+          .collect::<Vec<_>>()
+      };
+
+    let guarded =
+      query::device::create_device(device_in("tr-guarded-reviewer"))
+        .await
+        .unwrap();
+    let bystander =
+      query::device::create_device(device_in("tr-guarded-bystander"))
+        .await
+        .unwrap();
+    // `device:credential`, `device:delete` and `device:update` on the
+    // devices' group, which grants nothing (the subset rule passes).
+    grant(
+      "tr-device-keys",
+      &["tr-device-keys"],
+      &[],
+      &[
+        Capability::DeviceCredential,
+        Capability::DeviceDelete,
+        Capability::DeviceUpdate,
+      ],
+      &[],
+      &[],
+      &[],
+      &["tr-reviewers"],
+    )
+    .await;
+    let manager = write_args(
+      user_client(
+        "tr-device-manager",
+        false,
+        vec![String::from("tr-device-keys")],
+      )
+      .await,
+    );
+    let admin = write_args(admin_client("tr-device-admin").await);
+
+    // Minted by the manager while the device reviews nothing yet.
+    let early = recovery_key(&guarded.id)
+      .resolve(&manager)
+      .await
+      .unwrap()
+      .created;
+    // Unchanged from here on: the recovery key the admin mints below
+    // is younger than the issuer's row.
+    ti::create_issuer(device_issuer(
+      "tiRevDev00000003",
+      &guarded.id.0,
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    refused(
+      new_keys(&guarded.id, "tr-guarded-taken")
+        .resolve(&manager)
+        .await
+        .map(|_| ()),
+      "new public keys",
+    );
+    refused(
+      recovery_key(&guarded.id)
+        .resolve(&manager)
+        .await
+        .map(|_| ()),
+      "a recovery key",
+    );
+    refused(
+      DeleteDevice {
+        id: guarded.id.clone(),
+      }
+      .resolve(&manager)
+      .await
+      .map(|_| ()),
+      "a delete",
+    );
+    // The recovery key from before the device became a review
+    // device recovers it no more, and stays unused.
+    refused(
+      RecoverDevice {
+        public_key: test_public_key("tr-guarded-taken"),
+      }
+      .resolve(&write_args(Client::RecoveryKey(
+        early.clone(),
+        Box::new(guarded.clone()),
+      )))
+      .await
+      .map(|_| ()),
+      "a recovery with a key from before",
+    );
+    let listed = query::recovery_key::list_recovery_keys(&guarded.id)
+      .await
+      .unwrap();
+    assert!(listed.iter().any(|key| {
+      key.id.0 == early.id.0 && key.consumed_at.is_none()
+    }));
+    // The batch leaves it out, like whatever else a caller may not
+    // delete, and deletes the rest.
+    let other =
+      query::device::create_device(device_in("tr-guarded-other"))
+        .await
+        .unwrap();
+    let deleted = BatchDeleteDevices {
+      ids: vec![guarded.id.clone(), other.id.clone()],
+    }
+    .resolve(&manager)
+    .await
+    .unwrap();
+    assert_eq!(
+      deleted
+        .iter()
+        .map(|device| device.id.0.as_str())
+        .collect::<Vec<_>>(),
+      [other.id.0.as_str()]
+    );
+    let guarded_now =
+      query::device::get_device(&guarded.id.0).await.unwrap();
+    assert_eq!(
+      keys_of(&guarded_now),
+      [test_public_key("tr-guarded-reviewer")]
+    );
+
+    // The same holder still manages another device.
+    new_keys(&bystander.id, "tr-guarded-bystander-2")
+      .resolve(&manager)
+      .await
+      .unwrap();
+    recovery_key(&bystander.id).resolve(&manager).await.unwrap();
+
+    // Having Core delete the review device once it is gone a while
+    // is a delete by proxy (D-C2): an admin's too. The value re-sent
+    // unchanged and the other settings stay the holder's; another
+    // device's is.
+    let settings = |id: &DeviceId| UpdateDevice {
+      public_keys: None,
+      ..new_keys(id, "unused")
+    };
+    refused(
+      UpdateDevice {
+        delete_after_disconnect_secs: Some(600),
+        ..settings(&guarded.id)
+      }
+      .resolve(&manager)
+      .await
+      .map(|_| ()),
+      "delete_after_disconnect_secs",
+    );
+    let kept = UpdateDevice {
+      delete_after_disconnect_secs: Some(0),
+      key_max_age_secs: Some(3600),
+      ..settings(&guarded.id)
+    }
+    .resolve(&manager)
+    .await
+    .unwrap();
+    assert_eq!(
+      (kept.delete_after_disconnect_secs, kept.key_max_age_secs),
+      (0, 3600)
+    );
+    UpdateDevice {
+      delete_after_disconnect_secs: Some(600),
+      ..settings(&bystander.id)
+    }
+    .resolve(&manager)
+    .await
+    .unwrap();
+    let set = UpdateDevice {
+      delete_after_disconnect_secs: Some(600),
+      ..settings(&guarded.id)
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+    assert_eq!(set.delete_after_disconnect_secs, 600);
+    UpdateDevice {
+      delete_after_disconnect_secs: Some(0),
+      ..settings(&guarded.id)
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+
+    // The device rotates its own keys.
+    AddDevicePublicKey {
+      public_key: test_public_key("tr-guarded-rotated"),
+    }
+    .resolve(&write_args(Client::Device(guarded_now.clone())))
+    .await
+    .unwrap();
+
+    // An admin sets its keys, and mints a recovery key which
+    // recovers it.
+    new_keys(&guarded.id, "tr-guarded-admin")
+      .resolve(&admin)
+      .await
+      .unwrap();
+    let minted = recovery_key(&guarded.id)
+      .resolve(&admin)
+      .await
+      .unwrap()
+      .created;
+    let recovered = RecoverDevice {
+      public_key: test_public_key("tr-guarded-recovered"),
+    }
+    .resolve(&write_args(Client::RecoveryKey(
+      minted,
+      Box::new(guarded.clone()),
+    )))
+    .await
+    .unwrap();
+    assert_eq!(
+      keys_of(&recovered),
+      [test_public_key("tr-guarded-recovered")]
+    );
+
+    // No issuer names it any more: the device is the manager's
+    // again, like any other.
+    ti::delete_issuer(String::from("tiRevDev00000003"))
+      .await
+      .unwrap();
+    DeleteDevice {
+      id: guarded.id.clone(),
+    }
+    .resolve(&manager)
+    .await
+    .unwrap();
+    // Once the other device reviews, its delete is the admin's.
+    ti::create_issuer(device_issuer(
+      "tiRevDev00000004",
+      &bystander.id.0,
+    ))
+    .await
+    .unwrap();
+    refused(
+      DeleteDevice {
+        id: bystander.id.clone(),
+      }
+      .resolve(&manager)
+      .await
+      .map(|_| ()),
+      "a delete of the other device once it reviews",
+    );
+    DeleteDevice {
+      id: bystander.id.clone(),
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+    ti::delete_issuer(String::from("tiRevDev00000004"))
+      .await
+      .unwrap();
+  }
 }

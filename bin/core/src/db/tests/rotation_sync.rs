@@ -102,6 +102,8 @@ pub(super) async fn key_rotation_sync_suite() {
   .unwrap();
   query::filesystem::update_filesystem(
     &UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: fs.id.clone(),
       name: None,
@@ -249,6 +251,8 @@ pub(super) async fn key_archive_sync_suite() {
     let fs = keyed_filesystem(name, key).await;
     query::filesystem::update_filesystem(
       &UpdateFilesystem {
+        checkpoint_retention: None,
+        clear_checkpoint_retention: None,
         source_environments: None,
         id: fs.id.clone(),
         name: None,

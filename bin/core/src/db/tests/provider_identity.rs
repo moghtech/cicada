@@ -498,6 +498,152 @@ pub(super) async fn provider_identity_suite() {
     "cannot be combined",
     "an identity with a credential on update",
   );
+  // The bodies the UI and Terraform send for a switch: the source
+  // left is cleared ("") next to the new inline credential. The
+  // row never passes through a state without a credential source
+  // (the CHECKs hold per statement).
+  let inline = UpdateProvider {
+    credential: s("hvs.inline-2"),
+    encryption_key: Some(key.clone()),
+    jwt_path: s(""),
+    ..update_sp(&vault.id)
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert!(inline.credential_set, "{inline:?}");
+  assert!(inline.jwt_path.is_none(), "{inline:?}");
+  assert!(inline.role.is_none(), "{inline:?}");
+  UpdateProvider {
+    token_path: s(&vault_token_file),
+    ..update_sp(&vault.id)
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  let inline = UpdateProvider {
+    credential: s("hvs.inline-3"),
+    encryption_key: Some(key.clone()),
+    token_path: s(""),
+    ..update_sp(&vault.id)
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert!(inline.credential_set, "{inline:?}");
+  assert!(inline.token_path.is_none(), "{inline:?}");
+  // An OvhKms provider on its certificate files: both cleared next
+  // to an inline token.
+  let ovh = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: crate::db::sql::new_id(),
+    name: String::from("pi-ovh-files"),
+    kind: ProviderKind::OvhKms,
+    endpoint: String::from("https://ovh.pi.invalid"),
+    auth_endpoint: None,
+    kms_id: s("pi-kms"),
+    credential_id: None,
+    token_path: None,
+    certificate_path: s("/run/secrets/pi-ovh.pem"),
+    certificate_key_path: s("/run/secrets/pi-ovh.key"),
+    encryption_key: None,
+    credential: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
+  let inline = UpdateProvider {
+    credential: s("ovh-inline-token"),
+    encryption_key: Some(key.clone()),
+    certificate_path: s(""),
+    certificate_key_path: s(""),
+    ..update_kp(&ovh.id)
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert!(inline.credential_set, "{inline:?}");
+  assert!(
+    inline.certificate_path.is_none()
+      && inline.certificate_key_path.is_none(),
+    "{inline:?}"
+  );
+  // A credential keeping parts of a stored envelope lands only
+  // while the row still holds that envelope: the whole update is
+  // refused otherwise, nothing of it written.
+  let sealed = || async {
+    crate::encryption::encrypt_data(
+      &key.0,
+      &inline_token("ovh-merged-token"),
+      &ovh.id.0,
+    )
+    .await
+    .unwrap()
+  };
+  let stale = kp::update_provider(
+    UpdateProvider {
+      name: s("pi-ovh-stale"),
+      ..update_kp(&ovh.id)
+    },
+    kp::UpdateCredential::Inline(
+      key.clone(),
+      sealed().await,
+      s("not-the-stored-dek"),
+    ),
+    kp::ClearFields::default(),
+    |_, _| Ok(()),
+    |_| Ok(()),
+  )
+  .await;
+  refused(
+    stale,
+    StatusCode::CONFLICT,
+    "changed concurrently",
+    "a credential merged with an envelope replaced since",
+  );
+  assert_eq!(
+    kp::get_provider(&ovh.id.0).await.unwrap().name,
+    "pi-ovh-files"
+  );
+  let stored_dek = kp::get_provider_credential(&ovh.id)
+    .await
+    .unwrap()
+    .unwrap()
+    .key;
+  let merged = kp::update_provider(
+    UpdateProvider {
+      name: s("pi-ovh-merged"),
+      ..update_kp(&ovh.id)
+    },
+    kp::UpdateCredential::Inline(
+      key.clone(),
+      sealed().await,
+      Some(stored_dek.clone()),
+    ),
+    kp::ClearFields::default(),
+    |_, _| Ok(()),
+    |_| Ok(()),
+  )
+  .await
+  .unwrap();
+  assert_eq!(merged.name, "pi-ovh-merged");
+  assert_ne!(
+    kp::get_provider_credential(&ovh.id)
+      .await
+      .unwrap()
+      .unwrap()
+      .key,
+    stored_dek,
+    "the new envelope landed"
+  );
 
   // ==== KEY PROVIDERS ====
 
@@ -594,6 +740,26 @@ pub(super) async fn provider_identity_suite() {
   let back = stored_kp().await;
   assert!(!back.credential_set && back.encryption_key.is_none());
   assert_eq!(back.jwt_path.as_deref(), Some(jwt_file.as_str()));
+  // The client body of the switch: `jwt_path: ""` next to the
+  // credential.
+  let inline = UpdateProvider {
+    credential: s("hvs.inline-2"),
+    encryption_key: Some(key.clone()),
+    jwt_path: s(""),
+    ..update_kp(&kp.id)
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert!(inline.credential_set && inline.jwt_path.is_none());
+  UpdateProvider {
+    jwt_path: s(&jwt_file),
+    role: s("cicada"),
+    ..update_kp(&kp.id)
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
   refused(
     UpdateProvider {
       jwt_path: s(""),
@@ -700,6 +866,27 @@ pub(super) async fn provider_identity_suite() {
     .await
     .unwrap();
   assert_eq!(mock.seen_at("/auth/token").len(), 2, "Test exchanged");
+  // The client body of the switch to api key auth: `jwt_path: ""`
+  // next to the credential.
+  let on_key = UpdateProvider {
+    credential_id: s(MOCK_API_KEY),
+    credential: s(MOCK_API_SECRET),
+    encryption_key: Some(key.clone()),
+    jwt_path: s(""),
+    ..update_fp(&fs.id)
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert!(on_key.credential_set, "{on_key:?}");
+  assert!(on_key.jwt_path.is_none(), "{on_key:?}");
+  UpdateProvider {
+    jwt_path: s(&jwt_file),
+    ..update_fp(&fs.id)
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
   refused(
     UpdateProvider {
       jwt_path: s(""),

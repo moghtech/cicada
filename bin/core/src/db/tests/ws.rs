@@ -283,6 +283,7 @@ pub(super) async fn ws_interest_suite() {
   set_all(Some(true), None).await.unwrap();
   let child =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(env_a.clone()),
       name: String::from("child"),
       description: String::new(),
@@ -910,6 +911,8 @@ async fn ws_policy_change_suite() {
   // included)...
   for request in [
     WriteRequest::UpdateFilesystem(UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: fs_b.id.clone(),
       name: None,
@@ -1077,6 +1080,7 @@ async fn ws_implied_access_suite() {
   // Creating the environment: device a reads its mount's
   // environment now, device b still does not.
   dispatch(WriteRequest::CreateEnvironment(CreateEnvironment {
+    checkpoint_retention: None,
     parent: None,
     name: String::from("ws-imp"),
     description: String::new(),
@@ -1119,6 +1123,8 @@ async fn ws_implied_access_suite() {
   // the same (nothing), device a loses the environment.
   let rename_env = |name: &str| {
     WriteRequest::UpdateEnvironment(UpdateEnvironment {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: env.clone(),
       name: Some(String::from(name)),
       parent: None,
@@ -1149,6 +1155,8 @@ async fn ws_implied_access_suite() {
   // Renaming the filesystem away and back: device a each time.
   let rename_fs = |name: &str| {
     WriteRequest::UpdateFilesystem(UpdateFilesystem {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       source_environments: None,
       id: fs.id.clone(),
       name: Some(String::from(name)),
@@ -1233,6 +1241,7 @@ async fn ws_implied_access_suite() {
   )
   .await;
   dispatch(WriteRequest::CreateEnvironment(CreateEnvironment {
+    checkpoint_retention: None,
     parent: Some(env.clone()),
     name: String::from("child"),
     description: String::new(),

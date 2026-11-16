@@ -661,9 +661,11 @@ pub(super) async fn auth_client_suite() {
         .unwrap(),
       owner.as_user().unwrap().id.0
     );
-    // The key authenticates with its secret; disabled or expired it
-    // never does (401), and keeps its owner all the same (the auth
-    // server's ownership check finds it: it stays deletable).
+    // The key authenticates with its secret (the auth server's
+    // default `get_api_key` over Core's `find_api_key`); disabled or
+    // expired it never does (401, uncounted: the secret verified),
+    // and keeps its owner all the same (the auth server's ownership
+    // check finds it: it stays deletable).
     let authenticates = async || {
       CicadaAuthImpl
         .get_api_key(
@@ -689,11 +691,13 @@ pub(super) async fn auth_client_suite() {
         .execute(crate::db::pool())
         .await
         .unwrap();
+      let refused = authenticates().await.unwrap_err();
       assert_eq!(
-        authenticates().await.unwrap_err().status,
+        refused.status,
         StatusCode::UNAUTHORIZED,
         "{unusable}"
       );
+      assert!(refused.is_uncounted(), "{unusable}");
       assert_eq!(
         CicadaAuthImpl
           .get_api_key_owner_id(manage.key.clone())
@@ -1390,6 +1394,7 @@ pub(super) async fn metadata_read_suite() {
 
   let secret_granted = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("meta-secret-granted"),
       environment: env_granted.clone(),
       description: String::new(),
@@ -1399,6 +1404,7 @@ pub(super) async fn metadata_read_suite() {
   .unwrap();
   let secret_other = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("meta-secret-other"),
       environment: env_other.clone(),
       description: String::new(),
@@ -1413,12 +1419,16 @@ pub(super) async fn metadata_read_suite() {
     page: None,
     sort_by: Default::default(),
     sort_desc: None,
+    // The stored secrets alone: a listing of every environment
+    // would read the other suites' secret mappings too.
+    local_only: true,
   };
   // No environments named: the granted ones, never every one.
   let secrets = list_secrets(Vec::new())
     .resolve(&args(&user))
     .await
-    .unwrap();
+    .unwrap()
+    .secrets;
   assert_eq!(
     secrets.iter().map(|s| s.id.0.as_str()).collect::<Vec<_>>(),
     vec![secret_granted.id.0.as_str()]
@@ -1428,18 +1438,21 @@ pub(super) async fn metadata_read_suite() {
   let secrets = list_secrets(vec![env_other.clone()])
     .resolve(&args(&user))
     .await
-    .unwrap();
+    .unwrap()
+    .secrets;
   assert!(secrets.is_empty());
   let secrets =
     list_secrets(vec![env_other.clone(), env_granted.clone()])
       .resolve(&args(&user))
       .await
-      .unwrap();
+      .unwrap()
+      .secrets;
   assert_eq!(secrets.len(), 1);
   let secrets = list_secrets(Vec::new())
     .resolve(&args(&admin))
     .await
-    .unwrap();
+    .unwrap()
+    .secrets;
   assert!(secrets.iter().any(|s| s.id.0 == secret_other.id.0));
   GetSecretInfo {
     id: secret_granted.id.clone(),
@@ -1583,6 +1596,7 @@ pub(super) async fn metadata_read_suite() {
   .await
   .unwrap();
   query::node::create_node(query::node::CreateNodeQuery {
+    checkpoint_retention: None,
     filesystem: fs_granted.id.clone(),
     parent: 1,
     name: String::from("meta-node-file"),
@@ -2321,7 +2335,7 @@ pub(super) async fn expired_session_suite() {
     routing::post,
   };
   use mogh_auth_server::{
-    AuthImpl as _,
+    AuthImpl as _, jsonwebtoken,
     provider::jwt::{DEFAULT_ISS_AUD, JwtClaims, JwtProvider},
   };
   use tower::ServiceExt as _;
@@ -2366,7 +2380,7 @@ pub(super) async fn expired_session_suite() {
       exp: now - 3_600,
       auth_time: None,
     },
-    &jsonwebtoken::EncodingKey::from_secret(OTHER_SECRET),
+    &jsonwebtoken::EncodingKey::from_secret(OTHER_SECRET).unwrap(),
   )
   .unwrap();
   const MALFORMED: &str = "not-a-jwt";
@@ -2596,6 +2610,37 @@ pub(super) async fn end_user_sessions_suite() {
   manage_api(&current).await.unwrap();
   let after = sign_session_jwt(&id(&alice), now + 2, now + 3_600);
   request_api(&after).await.unwrap();
+
+  // The 2FA skip of external logins turned on ends no session;
+  // turned off (a provider login alone no longer enough), it ends
+  // the others like a password change. From sessions not ended yet:
+  // `older` stands again.
+  sqlx::query(
+    "UPDATE users SET sessions_valid_after = NULL, sessions_kept = '' \
+     WHERE id = $1",
+  )
+  .bind(crate::db::sql::parse_id::<UserId>(&id(&alice)).unwrap())
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let skip_2fa = async |external_skip_2fa| {
+    CicadaAuthImpl
+      .credentials_changed(
+        id(&alice),
+        CredentialChange::ExternalSkip2faChanged {
+          external_skip_2fa,
+        },
+        Some(current.clone()),
+      )
+      .await
+      .unwrap()
+  };
+  skip_2fa(true).await;
+  request_api(&older).await.unwrap();
+  manage_api(&older).await.unwrap();
+  skip_2fa(false).await;
+  assert_ended(request_api(&older).await, "older, skip 2fa off");
+  request_api(&current).await.unwrap();
 
   // Log out everywhere: alice ends her own, the one making the
   // request included.

@@ -252,6 +252,7 @@ pub(super) async fn provider_credentials_suite() {
   // mapping's error losing its status), naming the mapping.
   let env = query::environment::create_environment(
     cicada_client::api::write::CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("pc-env"),
       description: String::new(),

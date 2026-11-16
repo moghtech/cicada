@@ -85,6 +85,7 @@ pub(super) async fn key_wide_rotation_suite() {
   // ==== fixtures, all under k1 ====
 
   let env = CreateEnvironment {
+    checkpoint_retention: None,
     name: String::from("kw-env"),
     parent: None,
     description: String::new(),
@@ -95,6 +96,7 @@ pub(super) async fn key_wide_rotation_suite() {
   .unwrap();
   let create_secret = async |name: &str, data: Option<&str>| {
     CreateSecret {
+      checkpoint_retention: None,
       name: String::from(name),
       environment: env.id.clone(),
       description: String::new(),
@@ -117,7 +119,7 @@ pub(super) async fn key_wide_rotation_suite() {
   .await
   .unwrap();
   // Without data the secret still gets an envelope (and its
-  // "Create secret" checkpoint): of the empty string.
+  // create's checkpoint): of the empty string.
   let empty = create_secret("kw-empty", None).await;
   assert_eq!(key_of(&empty.encryption_key), Some(k1.id.0.clone()));
   assert_eq!(empty.data.as_deref(), Some(""));
@@ -349,11 +351,13 @@ pub(super) async fn key_wide_rotation_suite() {
   ek::delete_encryption_key(archived.id.0.clone())
     .await
     .unwrap();
-  crate::encryption::encryption_keys().insert(
-    archived.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [44; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &archived.id.0,
+      mogh_encryption::Key::from_bytes(&mut [44; 32]),
+      Default::default(),
+    )
+    .unwrap();
   let err = RotateEncryptionKey {
     from: k2.id.clone(),
     to: archived.id.clone(),
@@ -453,6 +457,7 @@ pub(super) async fn key_wide_rotation_suite() {
   // ...and a secret row with no envelope at all is a no-op.
   let bare = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("kw-bare"),
       environment: env.id.clone(),
       description: String::new(),
@@ -571,6 +576,7 @@ pub(super) async fn chunked_rotation_suite() {
   crate::encryption::set_test_page_size(2);
 
   let env = CreateEnvironment {
+    checkpoint_retention: None,
     name: String::from("cr-env"),
     parent: None,
     description: String::new(),
@@ -583,6 +589,7 @@ pub(super) async fn chunked_rotation_suite() {
   for i in 0..5 {
     secrets.push(
       CreateSecret {
+        checkpoint_retention: None,
         name: format!("CR_{i}"),
         environment: env.id.clone(),
         description: String::new(),
@@ -625,7 +632,7 @@ pub(super) async fn chunked_rotation_suite() {
     .await
     .unwrap()
   };
-  let data_half = async |id: &SecretId| -> (String, String) {
+  let data_half = async |id: &SecretId| -> (Vec<u8>, String) {
     sqlx::query_as(
       "SELECT data_data, data_data_nonce FROM secrets WHERE id = $1",
     )
@@ -676,6 +683,8 @@ pub(super) async fn chunked_rotation_suite() {
 
   // ==== filesystem / environment wide ====
   UpdateFilesystem {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     source_environments: None,
     id: fs.id.clone(),
     name: None,
@@ -692,6 +701,8 @@ pub(super) async fn chunked_rotation_suite() {
   .await
   .unwrap();
   UpdateEnvironment {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     id: env.id.clone(),
     name: None,
     parent: None,
@@ -719,6 +730,8 @@ pub(super) async fn chunked_rotation_suite() {
   let err = tokio::time::timeout(
     std::time::Duration::from_secs(10),
     UpdateEnvironment {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
       id: env.id.clone(),
       name: None,
       parent: None,
@@ -761,6 +774,7 @@ pub(super) async fn rewrap_updated_at_suite() {
   let k3 = seeded_memory_key("ru-k3", 73).await;
 
   let env = CreateEnvironment {
+    checkpoint_retention: None,
     name: String::from("ru-env"),
     parent: None,
     description: String::new(),
@@ -770,6 +784,7 @@ pub(super) async fn rewrap_updated_at_suite() {
   .await
   .unwrap();
   let secret = CreateSecret {
+    checkpoint_retention: None,
     name: String::from("RU_SECRET"),
     environment: env.id.clone(),
     description: String::new(),
@@ -933,6 +948,8 @@ pub(super) async fn rewrap_updated_at_suite() {
 
   // Environment-wide and filesystem-wide: k1 -> k2.
   UpdateEnvironment {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     parent: None,
     id: env.id.clone(),
     name: None,
@@ -943,6 +960,8 @@ pub(super) async fn rewrap_updated_at_suite() {
   .await
   .unwrap();
   UpdateFilesystem {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     source_environments: None,
     id: fs.id.clone(),
     name: None,
@@ -1094,7 +1113,7 @@ pub(super) async fn rewrap_updated_at_suite() {
   let start = stamp().await;
   raw(
     "UPDATE secrets SET data_key = 'ru-moved-thrice', \
-    data_data_nonce = 'ru-nonce' WHERE id = $1",
+    data_data_nonce = 'ru-nonce-ru-nonce-ru-nonce-ru-no' WHERE id = $1",
   )
   .await;
   assert!(stamp().await > start, "a new ciphertext nonce bumps");
@@ -1249,6 +1268,7 @@ pub(super) async fn unreadable_data_rotation_suite() {
   let k1 = seeded_memory_key("ud-k1", 61).await;
   let k2 = seeded_memory_key("ud-k2", 62).await;
   let env = CreateEnvironment {
+    checkpoint_retention: None,
     name: String::from("ud-env"),
     parent: None,
     description: String::new(),
@@ -1259,6 +1279,7 @@ pub(super) async fn unreadable_data_rotation_suite() {
   .unwrap();
   let create = async |name: &str| {
     CreateSecret {
+      checkpoint_retention: None,
       name: String::from(name),
       environment: env.id.clone(),
       description: String::new(),
@@ -1311,6 +1332,7 @@ pub(super) async fn unreadable_data_rotation_suite() {
     id_uuid(&k1.id).unwrap(),
     spliced,
   )
+  .unwrap()
   .fetch_updated(
     id_uuid(&broken_checkpoint.id).unwrap(),
     crate::db::pool(),

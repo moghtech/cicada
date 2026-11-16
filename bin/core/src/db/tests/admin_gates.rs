@@ -7,6 +7,7 @@ use cicada_client::{
     encryption_key::{EncryptionKeyId, EncryptionKeyKind},
     filesystem::FilesystemId,
     login_provider::LoginProviderId,
+    node::NodeId,
     onboarding_key::OnboardingKeyId,
     policy::PolicyId,
     provider::{ProviderId, ProviderKind},
@@ -289,7 +290,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
 
     // ==== ENVIRONMENT ====
     M::CreateEnvironment => {
-      Gated(R::CreateEnvironment(CreateEnvironment {
+      Gated(R::CreateEnvironment(CreateEnvironment { checkpoint_retention: None,
         name: name("env"),
         parent: None,
         description: String::new(),
@@ -297,7 +298,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       }))
     }
     M::UpdateEnvironment => {
-      Gated(R::UpdateEnvironment(UpdateEnvironment {
+      Gated(R::UpdateEnvironment(UpdateEnvironment { checkpoint_retention: None, clear_checkpoint_retention: None,
         id: environment(),
         name: Some(name("renamed-env")),
         parent: None,
@@ -619,13 +620,77 @@ fn gate(method: WriteRequestMethod) -> Gate {
   }
 }
 
+/// The request [admin_gate_suite] sends the holder of a gated
+/// write's capability: the walk's request, a create's name emptied.
+/// The holder passes the gate and the create is refused by the name
+/// rule right after it (400, with a `true` here), so the walk writes
+/// no row whatever the instance holds (a usable default key, say).
+/// A user create also leaves out the admin flag, which only an admin
+/// grants (its own rule, see the guards suite).
+fn holder_request(request: WriteRequest) -> (WriteRequest, bool) {
+  use WriteRequest as R;
+  let request = match request {
+    R::CreateUser(create) => R::CreateUser(CreateUser {
+      username: String::new(),
+      admin: None,
+      ..create
+    }),
+    R::CreateDevice(create) => R::CreateDevice(CreateDevice {
+      name: String::new(),
+      ..create
+    }),
+    R::CreateOnboardingKey(create) => {
+      R::CreateOnboardingKey(CreateOnboardingKey {
+        name: String::new(),
+        ..create
+      })
+    }
+    R::CreateFilesystem(create) => {
+      R::CreateFilesystem(CreateFilesystem {
+        name: String::new(),
+        ..create
+      })
+    }
+    R::CreateEnvironment(create) => {
+      R::CreateEnvironment(CreateEnvironment {
+        name: String::new(),
+        ..create
+      })
+    }
+    R::CreateProvider(create) => R::CreateProvider(CreateProvider {
+      name: String::new(),
+      ..create
+    }),
+    R::CreateEncryptionKey(create) => {
+      R::CreateEncryptionKey(CreateEncryptionKey {
+        name: String::new(),
+        ..create
+      })
+    }
+    R::CreatePolicy(create) => R::CreatePolicy(CreatePolicy {
+      name: String::new(),
+      ..create
+    }),
+    R::CreateRole(create) => R::CreateRole(CreateRole {
+      name: String::new(),
+      ..create
+    }),
+    // The other creates name an id that does not exist (a device,
+    // an environment): refused after the gate, nothing written.
+    other => return (other, false),
+  };
+  (request, true)
+}
+
 /// Every gated write, walked from [WriteRequestMethod] and
 /// classified by [gate]: refused (403) for a user without the
 /// capability and for a device — even when a policy grants their
 /// group every filesystem and environment with write — and, for the
 /// root ones, for a manager. The refusal comes before any lookup
 /// (none of the ids exist, a 404 would be an existence oracle), and
-/// none of the create bodies left a row behind.
+/// none of the create bodies left a row behind. The other side of
+/// each gate: a manager (every capability, on every scope) passes
+/// the capability gates ([holder_request]), an admin the root ones.
 pub(super) async fn admin_gate_suite() {
   // Scope must not stand in for admin: the refused clients hold a
   // policy granting everything, with write.
@@ -662,6 +727,7 @@ pub(super) async fn admin_gate_suite() {
   )
   .await;
   let manager = manager_client("admin-gate-manager").await;
+  let admin = admin_client("admin-gate-admin").await;
   let device = Client::Device(
     query::device::create_device(CreateDevice {
       name: String::from("admin-gate-device"),
@@ -692,6 +758,17 @@ pub(super) async fn admin_gate_suite() {
     }
   };
 
+  // What the holder gets: never the gate's 403 (the ids do not
+  // exist, so a lookup's 404, a validation's 400, or an empty batch).
+  let status = async |request: &WriteRequest, client: &Client| {
+    request
+      .clone()
+      .resolve(&write_args(client.clone()))
+      .await
+      .err()
+      .map(|e| e.status)
+  };
+
   let (mut capability_gated, mut root_gated) = (0, 0);
   for method in WriteRequestMethod::iter() {
     match gate(method) {
@@ -699,12 +776,33 @@ pub(super) async fn admin_gate_suite() {
         capability_gated += 1;
         refuse(&request, "user", &user).await;
         refuse(&request, "device", &device).await;
+        let (request, create) = holder_request(request);
+        let status = status(&request, &manager).await;
+        if create {
+          assert_eq!(
+            status,
+            Some(StatusCode::BAD_REQUEST),
+            "{method} must let a manager through its gate, to the \
+            name rule"
+          );
+        } else {
+          assert_ne!(
+            status,
+            Some(StatusCode::FORBIDDEN),
+            "{method} must let a manager through its gate"
+          );
+        }
       }
       Gate::Admin(request) => {
         root_gated += 1;
         refuse(&request, "user", &user).await;
         refuse(&request, "device", &device).await;
         refuse(&request, "manager", &manager).await;
+        assert_ne!(
+          status(&request, &admin).await,
+          Some(StatusCode::FORBIDDEN),
+          "{method} must let an admin through its gate"
+        );
       }
       Gate::Other => {}
     }
@@ -713,6 +811,39 @@ pub(super) async fn admin_gate_suite() {
   // along with [gate]).
   assert_eq!(capability_gated, 68);
   assert_eq!(root_gated, 2);
+
+  // The node writes by id are scoped by path ([Gate::Other]), but
+  // a client holding their capability nowhere is refused before
+  // the lookup all the same: an unknown id is a 403, never a 404
+  // telling ids apart (nor a read of the file's ciphertext).
+  let nobody =
+    user_client("admin-gate-nobody", false, Vec::new()).await;
+  let unknown = || NodeId::from_u128(0xdead_beef);
+  for request in [
+    WriteRequest::RotateNodeEnvelopeKey(RotateNodeEnvelopeKey {
+      id: unknown(),
+      interpolated: false,
+      environments: Vec::new(),
+    }),
+    WriteRequest::UpdateNodeData(UpdateNodeData {
+      id: unknown(),
+      ..Default::default()
+    }),
+    WriteRequest::CopyNode(CopyNode {
+      id: unknown(),
+      name: String::from("gatecheck-copy"),
+      parent: None,
+    }),
+    WriteRequest::DeleteNode(DeleteNode {
+      id: unknown(),
+      move_children: None,
+      interpolated: false,
+      environments: Vec::new(),
+    }),
+  ] {
+    refuse(&request, "client holding no file capability", &nobody)
+      .await;
+  }
 
   // Nothing any create body names came into being.
   let found = query::search::search(
@@ -904,8 +1035,9 @@ pub(super) async fn app_key_gate_suite() {
   .unwrap();
 
   // Uninitializing the app key (its app secrets go with it, for
-  // everyone): an admin's; other keys stay a manager's, and
-  // an unknown id still answers `removed: false`.
+  // everyone): an admin's; other keys stay a manager's, and an id
+  // naming no key is a 404 (a malformed one a 400), not
+  // `removed: false`.
   use cicada_client::api::write::UninitializeEncryptionKey;
   forbidden(
     UninitializeEncryptionKey { id: k1.id.clone() }
@@ -919,13 +1051,19 @@ pub(super) async fn app_key_gate_suite() {
     .await
     .unwrap();
   assert!(other.removed);
-  let unknown = UninitializeEncryptionKey {
-    id: EncryptionKeyId(String::from("not-a-key")),
+  for (id, status) in [
+    (EncryptionKeyId::from_u128(u128::MAX), StatusCode::NOT_FOUND),
+    (
+      EncryptionKeyId(String::from("not-a-key")),
+      StatusCode::BAD_REQUEST,
+    ),
+  ] {
+    let e = UninitializeEncryptionKey { id }
+      .resolve(&write_args(manager.clone()))
+      .await
+      .unwrap_err();
+    assert_eq!(e.status, status);
   }
-  .resolve(&write_args(manager.clone()))
-  .await
-  .unwrap();
-  assert!(!unknown.removed);
   let app = UninitializeEncryptionKey { id: k1.id.clone() }
     .resolve(&write_args(admin.clone()))
     .await
@@ -1133,11 +1271,13 @@ pub(super) async fn kms_flag_gate_suite() {
     .await
     .unwrap();
   assert!(restored.archived.is_none() && restored.kms);
-  crate::encryption::encryption_keys().insert(
-    k1.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [111; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &k1.id.0,
+      mogh_encryption::Key::from_bytes(&mut [111; 32]),
+      Default::default(),
+    )
+    .unwrap();
   let unloaded = UninitializeEncryptionKey { id: k1.id.clone() }
     .resolve(&write_args(custodian.clone()))
     .await
@@ -1242,6 +1382,8 @@ pub(super) async fn filesystem_update_gate_suite() {
     })
   };
   let update_fs = || UpdateFilesystem {
+    checkpoint_retention: None,
+    clear_checkpoint_retention: None,
     source_environments: None,
     id: fs.id.clone(),
     name: None,
@@ -1409,9 +1551,9 @@ pub(super) async fn filesystem_update_gate_suite() {
   }
 
   // `filesystem:source` and `filesystem:rename` stand alone: a
-  // member holding them (and `file:read`, the naming rule's) clears
-  // a source (none here, so nothing changes) and renames, while
-  // the settings stay refused, sent alone or along.
+  // member holding them (and the reader role, the naming rule's)
+  // clears a source (none here, so nothing changes) and renames,
+  // while the settings stay refused, sent alone or along.
   let sourcer = user_client(
     "fs-gate-sourcer",
     false,
@@ -1422,9 +1564,8 @@ pub(super) async fn filesystem_update_gate_suite() {
     name: String::from("fs-gate-sourcer-policy"),
     enabled: true,
     groups: Some(vec![String::from("fs-gate-sourcers")]),
-    roles: None,
+    roles: Some(vec![String::from("reader")]),
     capabilities: Some(vec![
-      Capability::FileRead,
       Capability::FilesystemSource,
       Capability::FilesystemRename,
     ]),
@@ -1687,11 +1828,13 @@ pub(super) async fn login_secret_gate_suite() {
   })
   .await
   .unwrap();
-  encryption_keys().insert(
-    app.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [132; 32]),
-    Default::default(),
-  );
+  encryption_keys()
+    .insert(
+      &app.id.0,
+      mogh_encryption::Key::from_bytes(&mut [132; 32]),
+      Default::default(),
+    )
+    .unwrap();
   let other = seeded_memory_key("lsg-other", 133).await;
   let to = seeded_memory_key("lsg-to", 134).await;
 
@@ -1878,7 +2021,12 @@ pub(super) async fn login_secret_gate_suite() {
       };
       tokio::spawn(async move { update.resolve(&args).await })
     };
-    assert_blocked(&task, "the unchanged-endpoint rename").await;
+    assert_blocked(
+      &task,
+      &[backend_pid(&mut holder).await],
+      "the unchanged-endpoint rename",
+    )
+    .await;
     holder.commit().await.unwrap();
     let err = task.await.unwrap().unwrap_err();
     assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
@@ -1922,11 +2070,13 @@ pub(super) async fn login_secret_gate_suite() {
       .unwrap()
       .removed
   );
-  encryption_keys().insert(
-    to.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [134; 32]),
-    Default::default(),
-  );
+  encryption_keys()
+    .insert(
+      &to.id.0,
+      mogh_encryption::Key::from_bytes(&mut [134; 32]),
+      Default::default(),
+    )
+    .unwrap();
 
   // ==== a key still holding a client secret ====
 
@@ -2429,7 +2579,12 @@ pub(super) async fn key_provider_gate_suite() {
       let update = resend(&used.id);
       tokio::spawn(async move { update.resolve(&args).await })
     };
-    assert_blocked(&task, "the re-sent provider").await;
+    assert_blocked(
+      &task,
+      &[backend_pid(&mut holder).await],
+      "the re-sent provider",
+    )
+    .await;
     holder.commit().await.unwrap();
     forbidden(
       task.await.unwrap(),
@@ -2662,8 +2817,12 @@ pub(super) async fn key_provider_gate_suite() {
       };
       tokio::spawn(async move { update.resolve(&args).await })
     };
-    assert_blocked(&task, "the repoint of a provider gaining a key")
-      .await;
+    assert_blocked(
+      &task,
+      &[backend_pid(&mut holder).await],
+      "the repoint of a provider gaining a key",
+    )
+    .await;
     holder.commit().await.unwrap();
     forbidden(
       task.await.unwrap(),

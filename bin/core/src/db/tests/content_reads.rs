@@ -48,6 +48,7 @@ impl Fixtures {
     parent: Option<&EnvironmentId>,
   ) -> EnvironmentId {
     CreateEnvironment {
+      checkpoint_retention: None,
       name: String::from(name),
       parent: parent.cloned(),
       description: String::new(),
@@ -69,6 +70,7 @@ impl Fixtures {
     data: &str,
   ) -> SecretEntity {
     let secret = CreateSecret {
+      checkpoint_retention: None,
       name: String::from(name),
       environment: environment.clone(),
       description: String::new(),
@@ -840,6 +842,7 @@ pub(super) async fn read_audit_suite() {
       page: None,
       sort_by: Default::default(),
       sort_desc: None,
+      local_only: false,
     }),
     ReadRequest::GetCheckpointInfo(GetCheckpointInfo {
       id: checkpoint.clone(),

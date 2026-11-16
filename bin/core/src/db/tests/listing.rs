@@ -16,6 +16,7 @@ pub(super) async fn pagination_suite() {
     created.push(
       query::secret::create_secret_without_data(
         query::secret::CreateSecretQuery {
+          checkpoint_retention: None,
           name: String::from(name),
           environment: environment.clone(),
           description: String::new(),
@@ -303,6 +304,7 @@ pub(super) async fn search_suite() {
   let fs_b = filesystem("srch-fs-beta").await;
   let create_node = async |fs: &str, name: String| {
     query::node::create_node(query::node::CreateNodeQuery {
+      checkpoint_retention: None,
       filesystem: cicada_client::entities::filesystem::FilesystemId(
         String::from(fs),
       ),
@@ -326,6 +328,7 @@ pub(super) async fn search_suite() {
 
   let secret = query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("alpha-config"),
       environment: environment("srch-env").await,
       description: String::new(),
@@ -395,6 +398,7 @@ pub(super) async fn search_suite() {
   for i in 1..=6 {
     let root =
       query::environment::create_environment(CreateEnvironment {
+        checkpoint_retention: None,
         parent: None,
         name: format!("srchapp{i}"),
         description: String::new(),
@@ -404,6 +408,7 @@ pub(super) async fn search_suite() {
       .unwrap();
     let prod =
       query::environment::create_environment(CreateEnvironment {
+        checkpoint_retention: None,
         parent: Some(root.id.clone()),
         name: String::from("prod"),
         description: String::new(),
@@ -591,6 +596,7 @@ pub(super) async fn search_suite() {
   let hidden_env = environment("srch-hidden-env").await;
   query::secret::create_secret_without_data(
     query::secret::CreateSecretQuery {
+      checkpoint_retention: None,
       name: String::from("srch-hidden-secret"),
       environment: hidden_env.clone(),
       description: String::new(),
@@ -829,6 +835,7 @@ pub(super) async fn sorting_suite() {
   ] {
     query::secret::create_secret_without_data(
       query::secret::CreateSecretQuery {
+        checkpoint_retention: None,
         name: String::from(name),
         environment: env.clone(),
         description: String::new(),
@@ -850,7 +857,7 @@ pub(super) async fn sorting_suite() {
     ("sort-cp-c", "other"),
   ] {
     cp::create_checkpoint_on(
-      crate::db::pool(),
+      &mut crate::db::pool().acquire().await.unwrap(),
       cp::CreateCheckpointQuery {
         id: checkpoint_id(),
         target: CheckpointTarget::Node(file.id.clone()),
