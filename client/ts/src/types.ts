@@ -433,8 +433,8 @@ export interface EncryptionKeyEntity {
 	/**
 	 * Whether this key is the explicit default for newly encrypted
 	 * data when no key is picked. At most one key can be the
-	 * default; when none is, the most recently created active key
-	 * is used.
+	 * default; when none is, the oldest active key is used (so
+	 * creating or restoring a key never moves the default).
 	 */
 	default?: boolean;
 	/**
@@ -445,7 +445,7 @@ export interface EncryptionKeyEntity {
 	 * initialized). At most one key holds the flag; choosing a key
 	 * moves every app secret onto it. When none holds it, new app
 	 * secrets go under the default key if it loads by itself, else
-	 * the most recently created key which does.
+	 * the oldest active key which does.
 	 */
 	app?: boolean;
 	/**
@@ -647,7 +647,10 @@ export enum Capability {
 	EncryptionKeyRead = "encryption_key:read",
 	/** Create encryption keys. */
 	EncryptionKeyCreate = "encryption_key:create",
-	/** Change a key's default flag, cipher, and relative Disk path. */
+	/**
+	 * Change a key's cipher and relative Disk path. Held on every
+	 * key: also move the instance's default key flag.
+	 */
 	EncryptionKeyUpdate = "encryption_key:update",
 	/** Rename encryption keys. */
 	EncryptionKeyRename = "encryption_key:rename",
@@ -665,7 +668,7 @@ export enum Capability {
 	/**
 	 * Take custody of the key, which covers moving it to another
 	 * provider, changing the connection of the provider it lives on,
-	 * changing its parts, and its kms flag.
+	 * changing a split key's parts, and its kms flag.
 	 */
 	EncryptionKeyCustody = "encryption_key:custody",
 	/**
@@ -863,6 +866,14 @@ export interface EnvironmentRecord {
 	 */
 	encryption_key_name?: string;
 	/**
+	 * How many unnamed checkpoints each secret of the environment
+	 * keeps where the secret sets none of its own (see
+	 * [crate::entities::secret::SecretEntity::checkpoint_retention]).
+	 * Null takes Cicada's `default_checkpoint_retention` (a parent
+	 * environment's is not inherited). `0` keeps every checkpoint.
+	 */
+	checkpoint_retention?: number;
+	/**
 	 * The number of secrets (archived included) whose data is still
 	 * encrypted under a key other than `encryption_key`. Nonzero
 	 * marks an unhealthy environment: an unfinished / failed key
@@ -959,6 +970,15 @@ export interface FilesystemRecord {
 	name: string;
 	/** The default checkpointing mode for the filesystem */
 	checkpointing: CheckpointingMode;
+	/**
+	 * How many unnamed checkpoints each file of the filesystem keeps
+	 * where neither the file nor a folder above it sets a value (see
+	 * [crate::entities::node::NodeListItem::checkpoint_retention]).
+	 * Null takes Cicada's `default_checkpoint_retention`. `0` keeps
+	 * every checkpoint. A filesystem with a source writes no
+	 * checkpoints: the value applies after its source is cleared.
+	 */
+	checkpoint_retention?: number;
 	/** The default interpolation mode for the filesystem */
 	interpolation: InterpolationMode;
 	/**
@@ -1118,6 +1138,18 @@ export interface NodeEntity {
 	 * - `"Disabled"`
 	 */
 	checkpointing: CheckpointingMode;
+	/**
+	 * How many unnamed checkpoints the file keeps: writing a new
+	 * checkpoint of it removes its older unnamed ones beyond this
+	 * many (each as DeleteCheckpoint would, so the others keep their
+	 * version numbers). On a folder, the value of the files below it
+	 * that set none. Null inherits the nearest folder above with a
+	 * value, else the filesystem's, else Cicada's
+	 * `default_checkpoint_retention`. `0` keeps every checkpoint.
+	 * Named checkpoints are never removed this way and do not count,
+	 * and the newest checkpoint always stays.
+	 */
+	checkpoint_retention?: number;
 	/** The interpolation mode */
 	interpolation: InterpolationMode;
 	/**
@@ -1249,8 +1281,8 @@ export type PolicyId = string;
  * [ScopeKind]: crate::entities::capability::ScopeKind
  * 
  * A group also reads the environment whose path is its name and
- * the filesystem of its name, and uses the kms key of its name,
- * without a policy (implied group access, unless the Core config
+ * the filesystem of its name, without a policy (implied group
+ * access, unless the Core config
  * sets `disable_implied_group_access`, for users or devices alone
  * `disable_user_implied_group_access` /
  * `disable_device_implied_group_access`).
@@ -1263,8 +1295,8 @@ export interface PolicyRecord {
 	/** Whether the policy is enabled. */
 	enabled: boolean;
 	/**
-	 * The groups to which this policy applies, or `["*"]` for every
-	 * user.
+	 * The groups to which this policy applies, or `["*"]` for
+	 * everyone: every user and every device, current and future.
 	 */
 	groups: string[];
 	/**
@@ -1902,12 +1934,24 @@ export interface SecretEntity {
 	 */
 	encryption_key_name?: string;
 	/**
-	 * Data associated with the secret. Null when the encryption key
-	 * is not initialized, and in a write's answer to a client that
-	 * does not hold `secret:read` in the environment (writing does
-	 * not grant reading).
+	 * Data associated with the secret. A read serving the value
+	 * ([GetSecret](crate::api::read::GetSecret), `FindSecret`)
+	 * answers 409 for a secret whose encryption key awaits
+	 * initialization; a write's answer carries null then, and to a
+	 * client that does not hold `secret:read` in the environment
+	 * (writing does not grant reading).
 	 */
 	data?: string;
+	/**
+	 * How many unnamed checkpoints the secret keeps: writing a new
+	 * checkpoint of it removes its older unnamed ones beyond this
+	 * many (each as DeleteCheckpoint would, so the others keep their
+	 * version numbers). Null inherits the environment's, else
+	 * Cicada's `default_checkpoint_retention`. `0` keeps every
+	 * checkpoint. Named checkpoints are never removed this way and do
+	 * not count, and the newest checkpoint always stays.
+	 */
+	checkpoint_retention?: number;
 	/**
 	 * When the secret was archived (moved to the archive by a
 	 * delete), as ISO8601 timestamp. Null for active secrets.
@@ -2230,8 +2274,8 @@ export interface EncryptionKeyRecord {
 	/**
 	 * Whether this key is the explicit default for newly encrypted
 	 * data when no key is picked. At most one key can be the
-	 * default; when none is, the most recently created active key
-	 * is used.
+	 * default; when none is, the oldest active key is used (so
+	 * creating or restoring a key never moves the default).
 	 */
 	default?: boolean;
 	/**
@@ -2242,7 +2286,7 @@ export interface EncryptionKeyRecord {
 	 * initialized). At most one key holds the flag; choosing a key
 	 * moves every app secret onto it. When none holds it, new app
 	 * secrets go under the default key if it loads by itself, else
-	 * the most recently created key which does.
+	 * the oldest active key which does.
 	 */
 	app?: boolean;
 	/**
@@ -2377,6 +2421,18 @@ export interface NodeListItem {
 	 * - `"Disabled"`
 	 */
 	checkpointing: CheckpointingMode;
+	/**
+	 * How many unnamed checkpoints the file keeps: writing a new
+	 * checkpoint of it removes its older unnamed ones beyond this
+	 * many (each as DeleteCheckpoint would, so the others keep their
+	 * version numbers). On a folder, the value of the files below it
+	 * that set none. Null inherits the nearest folder above with a
+	 * value, else the filesystem's, else Cicada's
+	 * `default_checkpoint_retention`. `0` keeps every checkpoint.
+	 * Named checkpoints are never removed this way and do not count,
+	 * and the newest checkpoint always stays.
+	 */
+	checkpoint_retention?: number;
 	/** The interpolation mode */
 	interpolation: InterpolationMode;
 	/**
@@ -2612,8 +2668,18 @@ export type GetProviderResponse = ProviderRecord;
 /** Response for [GetRole]. */
 export type GetRoleResponse = RoleEntity;
 
+/**
+ * A secret as the listings show it: a stored secret, or (in
+ * [ListSecrets](crate::api::read::ListSecrets) only) a name one of
+ * the environment's secret mappings serves (`mapped`).
+ */
 export interface SecretListItem {
-	/** The unique secret id */
+	/**
+	 * The unique secret id. Empty for a mapped name, which is no
+	 * stored secret: no id to address it by (GetSecret and
+	 * GetSecretInfo address stored secrets only), no description,
+	 * key, retention or archive of its own.
+	 */
 	id: SecretId;
 	/** The name of the secret */
 	name: string;
@@ -2643,6 +2709,16 @@ export interface SecretListItem {
 	 */
 	encryption_key_name?: string;
 	/**
+	 * How many unnamed checkpoints the secret keeps: writing a new
+	 * checkpoint of it removes its older unnamed ones beyond this
+	 * many (each as DeleteCheckpoint would, so the others keep their
+	 * version numbers). Null inherits the environment's, else
+	 * Cicada's `default_checkpoint_retention`. `0` keeps every
+	 * checkpoint. Named checkpoints are never removed this way and do
+	 * not count, and the newest checkpoint always stays.
+	 */
+	checkpoint_retention?: number;
+	/**
 	 * When the secret was archived (moved to the archive by a
 	 * delete), as ISO8601 timestamp. Null for active secrets.
 	 */
@@ -2651,6 +2727,23 @@ export interface SecretListItem {
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
 	updated_at: Iso8601Timestamp;
+	/**
+	 * Whether the row is a name one of the environment's secret
+	 * mappings serves (read-only here: the value lives in the
+	 * remote store) rather than a stored secret. Its timestamps are
+	 * the mapping's. A stored secret of the same name outranks it,
+	 * as in the env file export, so such a name is listed once, as
+	 * the stored secret.
+	 */
+	mapped?: boolean;
+	/**
+	 * The secret mapping serving a mapped name (the lowest position
+	 * holding it, as in the env file export). Null for a stored
+	 * secret.
+	 */
+	mapping?: SecretMappingId;
+	/** The name of `mapping`. Null for a stored secret. */
+	mapping_name?: string;
 }
 
 /** Response for [GetSecretInfo]. */
@@ -3332,9 +3425,6 @@ export type ListRolesResponse = RoleEntity[];
 /** Response for [ListSecretMappings]. */
 export type ListSecretMappingsResponse = SecretMappingRecord[];
 
-/** Response for [ListSecrets]. */
-export type ListSecretsResponse = SecretListItem[];
-
 /** Response for [ListSigningKeys]. */
 export type ListSigningKeysResponse = SigningKeyRecord[];
 
@@ -3823,9 +3913,9 @@ export interface BatchDeleteDevices {
  * every key in it untouched, and so does a key the client may not
  * delete (403: the app key without an admin, a key holding the
  * `kms` flag without `encryption_key:custody` on it).
- * Archived items do not count: they cannot be restored until
- * their key is (409), and they block its permanent deletion (400)
- * until purged.
+ * Archived items do not count: their restores are refused until
+ * their key is restored, and they block its permanent deletion
+ * (400) until purged.
  */
 export interface BatchDeleteEncryptionKeys {
 	/** The encryption key IDs */
@@ -4061,9 +4151,11 @@ export interface BatchRestoreFilesystems {
  * Batch restore archived nodes, each along with all its archived
  * descendants. Response: [BatchRestoreNodesResponse].
  * 
- * Needs `file:restore` (403 when it is held nowhere). Ids on
- * filesystems the client holds no `file:restore` on are left out
- * (check the response for what actually restored). An
+ * Needs `file:restore` (403 when it is held nowhere). Ids the
+ * client may not restore are left out: on filesystems it holds no
+ * `file:restore` on, or coming back (see [RestoreNode]) at a path
+ * it holds none at (check the response for what actually
+ * restored). An
  * unknown id, or one on a provider-managed
  * filesystem, refuses the whole request before anything is
  * restored. Restores then apply per id in order (see
@@ -4163,9 +4255,13 @@ export interface CapabilityGrant {
 }
 
 /**
- * Copy a node. Needs `file:read` on the source (a folder's subtree
- * included) and `file:create` covering where the copy lands (403):
- * a copy hands the source's contents to the destination's readers.
+ * Copy a node. Needs `file:read` on the source and `file:create`
+ * covering where the copy lands, a folder's subtree included on
+ * both sides (403; a path entry naming the landing path alone,
+ * without `/*`, does not cover a folder's copy): a copy hands the
+ * source's contents to the destination's readers. The copy's path
+ * is at most 4096 bytes ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES)),
+ * a folder's deepest path below it included (400).
  * Folders copy recursively with everything under
  * them, entirely server side, from a snapshot of the source tree
  * (a copy landing inside the tree is not picked up again). File
@@ -4403,8 +4499,10 @@ export interface CreateEncryptionKey {
 	/**
 	 * Create the key as the explicit default for newly encrypted
 	 * data when no key is picked, taking the flag off any key
-	 * currently holding it. When no key is marked default, the most
-	 * recently created active key is used.
+	 * currently holding it. When no key is marked default, the
+	 * oldest active key is used (creating a key never moves it). Needs
+	 * `encryption_key:update` on every key: the default key is the
+	 * instance's.
 	 */
 	default?: boolean;
 	/**
@@ -4462,6 +4560,14 @@ export interface CreateEnvironment {
 	 * for a key that does not exist.
 	 */
 	encryption_key?: EncryptionKeyId;
+	/**
+	 * How many unnamed checkpoints each secret of the
+	 * environment keeps (see
+	 * [crate::entities::environment::EnvironmentRecord::checkpoint_retention]). Unset
+	 * inherits Cicada's `default_checkpoint_retention`. `0` keeps every checkpoint. At most
+	 * `100000` (400).
+	 */
+	checkpoint_retention?: number;
 }
 
 /**
@@ -4551,6 +4657,14 @@ export interface CreateFilesystem {
 	 * defaults to the remote filesystem's.
 	 */
 	source_environments?: string[];
+	/**
+	 * How many unnamed checkpoints each file of the
+	 * filesystem keeps (see
+	 * [crate::entities::filesystem::FilesystemRecord::checkpoint_retention]). Unset
+	 * inherits Cicada's `default_checkpoint_retention`. `0` keeps every checkpoint. At most
+	 * `100000` (400).
+	 */
+	checkpoint_retention?: number;
 }
 
 /**
@@ -4560,7 +4674,9 @@ export interface CreateFilesystem {
  * filesystem's key, which must be usable first, so no file is
  * left without data: 409 for an archived key or one awaiting
  * initialization, 503 for one failing to load (its KMS / key
- * provider cannot be reached), the reason in the message.
+ * provider cannot be reached), the reason in the message. The
+ * node's path in the filesystem is at most 4096 bytes
+ * ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES); 400).
  * Response: [CreateNodeResponse].
  */
 export interface CreateNode {
@@ -4631,11 +4747,21 @@ export interface CreateNode {
 	 * `false` skips it either way.
 	 */
 	checkpoint?: boolean;
-	/** Save the checkpoint with this name. */
+	/**
+	 * Save the create's checkpoint (a file's, when it checkpoints)
+	 * with this name: a named checkpoint is kept beyond the retention
+	 * and does not count. Unset, it is unnamed, and the retention
+	 * removes it like any other once newer ones replace it.
+	 */
 	checkpoint_name?: string;
 	/** Save the checkpoint with this description */
 	checkpoint_description?: string;
-	/** Whether to interpolate secrets into returned file contents */
+	/**
+	 * Whether to interpolate secrets into returned file contents.
+	 * Contents that do not interpolate (eg. a placeholder naming a
+	 * secret the environments do not hold) leave the answer
+	 * without them (`data` null): the write itself succeeded.
+	 */
 	interpolated?: boolean;
 	/**
 	 * The secret environments to interpolate, applied in order:
@@ -4646,6 +4772,15 @@ export interface CreateNode {
 	 * The client must be granted every environment.
 	 */
 	environments?: string[];
+	/**
+	 * How many unnamed checkpoints the file (a folder: the
+	 * files below it) keeps (see
+	 * [crate::entities::node::NodeEntity::checkpoint_retention]). Unset
+	 * inherits the nearest folder's above, else the
+	 * filesystem's, else Cicada's `default_checkpoint_retention`. `0` keeps every checkpoint. At most
+	 * `100000` (400).
+	 */
+	checkpoint_retention?: number;
 }
 
 /**
@@ -5158,10 +5293,23 @@ export interface CreateSecret {
 	description?: string;
 	/** The secret data. */
 	data?: string;
-	/** Save the checkpoint with this name. */
+	/**
+	 * Save the create's checkpoint with this name: a named
+	 * checkpoint is kept beyond the retention and does not count.
+	 * Unset, it is unnamed, and the retention removes it like any
+	 * other once newer ones replace it.
+	 */
 	checkpoint_name?: string;
 	/** Save the checkpoint with this description */
 	checkpoint_description?: string;
+	/**
+	 * How many unnamed checkpoints the secret keeps (see
+	 * [crate::entities::secret::SecretEntity::checkpoint_retention]). Unset
+	 * inherits the environment's, else Cicada's
+	 * `default_checkpoint_retention`. `0` keeps every checkpoint. At most
+	 * `100000` (400).
+	 */
+	checkpoint_retention?: number;
 }
 
 /**
@@ -5300,8 +5448,8 @@ export interface DeleteDevice {
  * references it (400 otherwise), an active Split key using it as a
  * part included; move them off of it ([RotateEncryptionKey])
  * first. Archived items keep referencing
- * it: they cannot be restored until the key is (409), and they
- * block its permanent deletion (400) until purged. Archived keys
+ * it: their restores are refused until the key is restored, and
+ * they block its permanent deletion (400) until purged. Archived keys
  * are hidden from listings and not loaded until restored.
  * The check and the archive share one transaction with the key
  * row locked, so a write pinning the key cannot slip between
@@ -5367,7 +5515,8 @@ export interface DeleteFilesystem {
  * An active node is moved to the archive (folders take their whole
  * subtree along, unless `move_children` is passed, which is a move
  * of each child: `file:move` and `file:read` on them, and
- * `file:create` covering where they land), from which it
+ * `file:create` covering where they land, a child folder's
+ * subtree included), from which it
  * can be restored ([RestoreNode]) or deleted again. Deleting an
  * already archived node removes it (and its subtree) permanently,
  * which needs `file:purge` on it (403 otherwise).
@@ -5382,8 +5531,10 @@ export interface DeleteNode {
 	 * children will be recursively deleted (archived along with
 	 * it). Checked like a [MoveNode]: a parent inside the folder
 	 * being deleted is a 400, and a race with a move of the folder
-	 * may be a conflict (409, retry). Ignored when the node is
-	 * already archived: its permanent delete takes the subtree.
+	 * may be a conflict (409, retry). The children land within the
+	 * path limit, their deepest paths below them included (400, see
+	 * [MoveNode]). Ignored when the node is already archived: its
+	 * permanent delete takes the subtree.
 	 */
 	move_children?: U64;
 	/** Whether to interpolate secrets into returned file contents */
@@ -5650,8 +5801,10 @@ export type AccessTarget =
  * grants that give it there, or why it is denied, with the grants
  * giving it elsewhere. An identity capability reaches a principal
  * whose groups all fall within the managed groups of its grants
- * (never an admin, and one of no group from every group alone),
- * and a policy capability a policy the same way (one for everyone,
+ * (never an admin, but for `user:list`, which names admins in
+ * [GetUsername](crate::api::read::GetUsername); and one of no group
+ * from every group alone), and a policy capability a policy the
+ * same way (one for everyone,
  * or of no group, from every group alone): the groups no grant
  * covers are named.
  * 
@@ -5690,7 +5843,8 @@ export enum AccessDenial {
 	DeviceCapability = "DeviceCapability",
 	/**
 	 * The target is an admin. The identity capabilities never reach
-	 * an admin user.
+	 * an admin user, but for `user:list`, which names one (admins
+	 * show as the actors of the audit log).
 	 */
 	AdminTarget = "AdminTarget",
 	/** No grant gives the capability on the target. */
@@ -5700,6 +5854,15 @@ export enum AccessDenial {
 	 * refuses it before any capability counts.
 	 */
 	Disabled = "Disabled",
+	/**
+	 * The grants give it, but the principal is a workload user, and
+	 * the capability mints credentials, which no workload user may
+	 * do: `device:create`, `device:credential` and
+	 * `onboarding_key:create`. (Of `onboarding_key:update` a new
+	 * public key or rule is refused it too, and of `user:create` a
+	 * password, while the rest of those writes stays open to it.)
+	 */
+	WorkloadCredential = "WorkloadCredential",
 }
 
 /** Response for [ExplainAccess]. */
@@ -5778,9 +5941,12 @@ export interface FindNode {
  * byte length of its contents *after* secret interpolation: the
  * server decrypts and interpolates to measure, and returns only
  * the length — so a mount serving interpolated contents reports
- * truthful sizes. Otherwise `size` is the stored plaintext length,
- * read without decrypting. Reveals no contents, so it is not
- * audited like the content reads are.
+ * truthful sizes. That size depends on the contents, so it needs
+ * `file:read` on the file (403); a folder, or a read without
+ * `interpolated`, needs `file:list` on the node (or on the way to
+ * a path the client holds). Otherwise `size` is the stored
+ * plaintext length, read without decrypting. Reveals no contents,
+ * so it is not audited like the content reads are.
  */
 export interface FindNodeMetadata {
 	/** Filesystem id */
@@ -5840,7 +6006,12 @@ export interface FindNodeWithPath {
 	environments?: string[];
 }
 
-/** Find a secret by name and environment. Response: [SecretEntity]. */
+/**
+ * Find a secret by name and environment. Like [GetSecret], a
+ * secret whose encryption key awaits initialization is a 409
+ * naming the key and the secret, never `data: null`.
+ * Response: [SecretEntity].
+ */
 export interface FindSecret {
 	/** secret name */
 	name: string;
@@ -6051,6 +6222,14 @@ export interface GetCoreInfoResponse {
 	 * overrides that for devices (`true` off, `false` on).
 	 */
 	device_implied_group_access: boolean;
+	/**
+	 * The checkpoint retention a secret or file keeps when nothing
+	 * on its way sets one (secret -> environment, file -> folders ->
+	 * filesystem): the Core config's `default_checkpoint_retention`.
+	 * How many unnamed checkpoints of each are kept; `0` keeps every
+	 * checkpoint.
+	 */
+	default_checkpoint_retention?: number;
 }
 
 /**
@@ -6588,8 +6767,11 @@ export interface GetRole {
  * Get a secret, with its decrypted data. FORBIDDEN without
  * `secret:read` on the secret's environment. An archived
  * secret, or one in an archived environment, is served to admins
- * only: to anyone else it is the 404 of a missing one.
- * Response: [SecretEntity].
+ * only: to anyone else it is the 404 of a missing one. A secret
+ * whose encryption key awaits initialization is a 409 naming the
+ * key and the secret, never `data: null`, which a client could
+ * take for an empty value (as [GetNode](super::GetNode) answers
+ * a file). Response: [SecretEntity].
  */
 export interface GetSecret {
 	/** The secret id */
@@ -6602,7 +6784,11 @@ export interface GetSecret {
  * references cheaply. Users only (devices are refused), like
  * [ListSecrets]; FORBIDDEN without `secret:list` on the secret's
  * environment. Archived secrets are admins only, as on
- * [GetSecret]. Response: [GetSecretInfoResponse].
+ * [GetSecret]. A stored secret only, never `mapped`: a name a
+ * secret mapping serves has no id ([ListSecrets] lists it with an
+ * empty one, and an empty or unknown id is the 400 / 404 of any
+ * other); its value is read through the env file exports or the
+ * Vault API. Response: [GetSecretInfoResponse].
  */
 export interface GetSecretInfo {
 	/** The secret id */
@@ -6634,9 +6820,11 @@ export interface GetUser {
 /**
  * Gets the username and avatar of a user, for user clients
  * (devices are refused, 403). The caller's own needs nothing,
- * another user's `user:list` on its groups (a new install's base
- * policy grants it over every group). A malformed id is a 400, an
- * id matching no user a 404.
+ * another user's `user:list` on its groups, an admin's included:
+ * admins show as the actors of the audit log. `user:list` is required
+ * before the lookup: a caller holding it nowhere gets 403 for any
+ * other id. Else a malformed id is a 400, an id matching no user a
+ * 404.
  * Response: [GetUsernameResponse].
  */
 export interface GetUsername {
@@ -7835,6 +8023,25 @@ export enum SecretSortBy {
  * Users only (devices are refused). Clients only see the
  * environments they hold `secret:list` on: `environments` is
  * narrowed to those, and an empty `environments` lists them all.
+ * 
+ * Besides the stored secrets, each environment lists the names its
+ * own secret mappings serve (`mapped`, read-only, with the mapping
+ * serving each), as the env file export and the Vault API's LIST
+ * carry them: `secret:list` material like the stored names. They
+ * are read as the Vault API's LIST reads them (the provider
+ * cache, else the remote store: a Map mode mapping fetches its
+ * whole map, values included; a Path mode one its enumeration),
+ * with the names an env file cannot carry left out. A stored
+ * secret outranks a mapped name it shares (listed once, stored),
+ * and the lowest mapping position holding a name serves it. Mapped
+ * names are rows like the others: `terms` filter them by name,
+ * every sort orders them with the stored ones (by the environment
+ * path; by created / updated time the mapping's), and the page
+ * counts them. A mapping that cannot be read (its provider down or
+ * refusing, a key awaiting initialization) fails nothing: its
+ * names are missing and `unread_mappings` names it. Inherited
+ * names are not listed, as for stored secrets. `local_only` lists
+ * the stored secrets alone, reading no provider.
  */
 export interface ListSecrets {
 	/**
@@ -7867,6 +8074,51 @@ export interface ListSecrets {
 	 * (see [SecretSortBy]).
 	 */
 	sort_desc?: boolean;
+	/**
+	 * Only the stored secrets: leave out the names the
+	 * environments' secret mappings serve, and read no provider (as
+	 * the env file export's `local_only`). Default: `false`, mapped
+	 * names included.
+	 */
+	local_only?: boolean;
+}
+
+/** A secret mapping [ListSecrets] could not read, and why. */
+export interface UnreadSecretMapping {
+	/** The mapping. */
+	mapping: SecretMappingId;
+	/** The mapping's name. */
+	mapping_name: string;
+	/** The environment it serves. */
+	environment: EnvironmentId;
+	/** The environment's path (`app/prod`). */
+	environment_name: string;
+	/**
+	 * The status the failure carries, as the Vault API's LIST
+	 * answers it: 409 for a provider credential under a key awaiting
+	 * initialization, 503 for a key's KMS out of reach, 400 for a
+	 * refusal of the remote store, 508 for the Cicada provider hop
+	 * limit, 500 otherwise.
+	 */
+	status: number;
+	/** The failure, as the Vault API's LIST reports it. */
+	error: string;
+}
+
+/** Response for [ListSecrets]. */
+export interface ListSecretsResponse {
+	/**
+	 * The page: stored secrets, and the names the environments'
+	 * secret mappings serve (`mapped`), in one order.
+	 */
+	secrets: SecretListItem[];
+	/**
+	 * The secret mappings of the listed environments that could not
+	 * be read: their names are missing from `secrets` (on every
+	 * page). Empty when every mapping was read, and with
+	 * `local_only`.
+	 */
+	unread_mappings?: UnreadSecretMapping[];
 }
 
 /**
@@ -8014,9 +8266,13 @@ export interface ListUsers {
  * Move a filesystem node, including between filesystems. Response: [MoveNodeResponse].
  * 
  * Move a node to another folder, or another filesystem. Needs
- * `file:move` and `file:read` on the node (a folder's subtree
- * included), and `file:create` covering the destination (403):
- * the move hands the node to the destination's readers.
+ * `file:move` and `file:read` on the node, and `file:create`
+ * covering where it lands, a folder's subtree included on both
+ * sides (403): the move hands the node to the destination's
+ * readers. A path entry naming the landing path alone, without
+ * `/*`, does not cover a folder landing there. The landing path is
+ * at most 4096 bytes ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES)),
+ * a folder's deepest path below it included (400).
  * 
  * A move into another filesystem re-homes the whole subtree
  * (fresh inodes there) and re-wraps its file data under the
@@ -8046,11 +8302,19 @@ export interface MoveNode {
 	 */
 	filesystem?: FilesystemId;
 	/**
-	 * parent inode number, or 1 for filesystem root. Must be an
-	 * active folder on the destination filesystem (404).
+	 * The inode of the folder to move the node into, on the
+	 * destination filesystem: unset, its root (inode 1), whatever
+	 * folder the node is in now. Must be an active folder (404).
+	 * `file:create` must cover the node's path under it (a folder's
+	 * subtree included).
 	 */
 	parent?: U64;
-	/** Whether to interpolate secrets into returned file contents */
+	/**
+	 * Whether to interpolate secrets into returned file contents.
+	 * Contents that do not interpolate (eg. a placeholder naming a
+	 * secret the environments do not hold) leave the answer
+	 * without them (`data` null): the write itself succeeded.
+	 */
 	interpolated?: boolean;
 	/**
 	 * The secret environments to interpolate, applied in order:
@@ -8254,8 +8518,12 @@ export interface RestoreFilesystem {
  * the restored node is renamed with a ` (restored)` suffix (before
  * the file extension). If the parent folder no longer exists (or is
  * itself archived), the node is restored to the filesystem root.
- * A descendant purged, or the node moved to another filesystem,
- * while the restore runs makes it fail with 409; retry.
+ * The path checked is that one: the root, the ` (restored)` name.
+ * Every node it brings back lands within 4096 bytes of path
+ * ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES)), under the names they
+ * take back (400, nothing restored). A descendant purged, or the
+ * node moved to another filesystem, while the restore runs makes
+ * it fail with 409; retry.
  */
 export interface RestoreNode {
 	/** The node id */
@@ -8477,7 +8745,12 @@ export interface RotateLoginProviderEnvelopeKey {
 export interface RotateNodeEnvelopeKey {
 	/** The node id */
 	id: NodeId;
-	/** Whether to interpolate secrets into returned file contents */
+	/**
+	 * Whether to interpolate secrets into returned file contents.
+	 * Contents that do not interpolate (eg. a placeholder naming a
+	 * secret the environments do not hold) leave the answer
+	 * without them (`data` null): the write itself succeeded.
+	 */
 	interpolated?: boolean;
 	/**
 	 * The secret environments to interpolate, applied in order:
@@ -8740,7 +9013,11 @@ export interface SyncFilesystemFiles {
 	path?: string;
 	/**
 	 * The files the folder should hold. Paths must be unique, and
-	 * no path may double as a folder of another (400).
+	 * no path may double as a folder of another (400). A path the
+	 * sync creates, the folder's included, is at most 4096 bytes
+	 * from the filesystem root
+	 * ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES); 400, nothing synced); a
+	 * file stored beyond it before the limit is still updated.
 	 */
 	files: SyncFilesystemFile[];
 	/**
@@ -8872,7 +9149,8 @@ export interface TestSecretMappingResponse {
  * providers show as disabled until it loads again. A key holding
  * the `kms` flag, or one such a key loads through, takes
  * `encryption_key:custody` on the flagged key: the Cores wrapped
- * under it cannot load their keys until it loads again.
+ * under it cannot load their keys until it loads again. An id
+ * naming no key is a 404.
  * Response: [UninitializeEncryptionKeyResponse].
  */
 export interface UninitializeEncryptionKey {
@@ -8883,11 +9161,9 @@ export interface UninitializeEncryptionKey {
 /** Response for [UninitializeEncryptionKey]. */
 export interface UninitializeEncryptionKeyResponse {
 	/**
-	 * Whether loaded key material was removed.
-	 * It is `false` because:
-	 * - The encryption key was not loaded (a Memory key awaiting
+	 * Whether loaded key material was removed. It is `false` when
+	 * the encryption key was not loaded (a Memory key awaiting
 	 * initialization, or any key not used since startup).
-	 * - There is no encryption key at id.
 	 */
 	removed: boolean;
 	/**
@@ -9046,7 +9322,10 @@ export interface UpdateDevice {
 	/**
 	 * Delete the device once it has been gone this long, in seconds:
 	 * 0 (kept) or at least 600, see
-	 * [DeviceRecord::delete_after_disconnect_secs].
+	 * [DeviceRecord::delete_after_disconnect_secs]. On a device a
+	 * trusted issuer reviews its tokens through, a change is an
+	 * admin's (403 otherwise), like its deletion: the value it holds
+	 * re-sent changes nothing.
 	 */
 	delete_after_disconnect_secs?: U64;
 }
@@ -9130,7 +9409,10 @@ export interface UpdateEncryptionKey {
 	 * `true` makes this key the explicit default for newly
 	 * encrypted data when no key is picked, taking the flag off any
 	 * key currently holding it. `false` unsets it, going back to
-	 * the most-recently-created fallback.
+	 * the most-recently-created fallback. Either move of the flag
+	 * needs `encryption_key:update` on every key (the default key is
+	 * the instance's); `true` on the key holding it and `false` on
+	 * any other key change nothing.
 	 */
 	default?: boolean;
 	/**
@@ -9153,10 +9435,10 @@ export interface UpdateEncryptionKey {
 	 * 
 	 * `false` unsets it and moves nothing: new TOTP secrets then go
 	 * under the default key if it loads by itself (no Memory key on
-	 * its provider chain), else the most recently created key which
-	 * does. A login provider's client secret never takes that
-	 * fallback: storing one is refused (409) until an app key is
-	 * chosen again.
+	 * its provider chain), else the oldest active key which does. A
+	 * login provider's client secret never takes that fallback: a
+	 * login provider write storing one is refused until an app key
+	 * is chosen again.
 	 * 
 	 * Admin only whenever it changes the flag or moves
 	 * secrets (`true`, or `false` on the app key).
@@ -9258,6 +9540,22 @@ export interface UpdateEnvironment {
 	 * at [CreateEnvironment] (409 / 503).
 	 */
 	encryption_key?: EncryptionKeyId;
+	/**
+	 * Set how many unnamed checkpoints each secret of the
+	 * environment keeps (see
+	 * [crate::entities::environment::EnvironmentRecord::checkpoint_retention]). `0`
+	 * keeps every checkpoint. At most `100000` (400). A lowered value
+	 * removes checkpoints at the next checkpoint of each secret or
+	 * file it applies to, not at once. Needs `environment:update`.
+	 */
+	checkpoint_retention?: number;
+	/**
+	 * Clear the own `checkpoint_retention`, back to inheriting
+	 * Cicada's
+	 * `default_checkpoint_retention`. Cannot be combined with
+	 * `checkpoint_retention` (400). Needs `environment:update`.
+	 */
+	clear_checkpoint_retention?: boolean;
 }
 
 /**
@@ -9417,6 +9715,22 @@ export interface UpdateFilesystem {
 	 * `filesystem:source`.
 	 */
 	clear_source?: boolean;
+	/**
+	 * Set how many unnamed checkpoints each file of the
+	 * filesystem keeps (see
+	 * [crate::entities::filesystem::FilesystemRecord::checkpoint_retention]). `0`
+	 * keeps every checkpoint. At most `100000` (400). A lowered value
+	 * removes checkpoints at the next checkpoint of each secret or
+	 * file it applies to, not at once. Needs `filesystem:update`.
+	 */
+	checkpoint_retention?: number;
+	/**
+	 * Clear the own `checkpoint_retention`, back to inheriting
+	 * Cicada's
+	 * `default_checkpoint_retention`. Cannot be combined with
+	 * `checkpoint_retention` (400). Needs `filesystem:update`.
+	 */
+	clear_checkpoint_retention?: boolean;
 }
 
 /**
@@ -9428,10 +9742,15 @@ export interface UpdateFilesystem {
  * `interpolation` `file:update`, a new name `file:rename`, a new
  * parent `file:move`. A rename or a move lands the node at a new
  * path, which hands it to that path's readers: it also takes
- * `file:read` on the node (a folder's subtree included) and
- * `file:create` covering the new path. The request needs one of
+ * `file:read` on the node and `file:create` covering the new path,
+ * a folder's subtree included on both sides (a path entry naming
+ * the new path alone, without `/*`, does not cover a folder
+ * landing there). The request needs one of
  * its parts' capabilities (403 otherwise); a name or parent sent
- * unchanged needs nothing more.
+ * unchanged needs nothing more. The new path is at most 4096
+ * bytes ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES)), a folder's
+ * deepest path below it included (400): a node already beyond it
+ * moves to a shorter path.
  * 
  * An archived node, or a node on an archived filesystem, is a 400:
  * restore it first.
@@ -9481,7 +9800,12 @@ export interface UpdateNode {
 	 * - `"Disabled"` (Interpolation disabled for this file)
 	 */
 	interpolation?: InterpolationMode;
-	/** Whether to interpolate secrets into returned file contents */
+	/**
+	 * Whether to interpolate secrets into returned file contents.
+	 * Contents that do not interpolate (eg. a placeholder naming a
+	 * secret the environments do not hold) leave the answer
+	 * without them (`data` null): the write itself succeeded.
+	 */
 	interpolated?: boolean;
 	/**
 	 * The secret environments to interpolate, applied in order:
@@ -9492,6 +9816,22 @@ export interface UpdateNode {
 	 * The client must be granted every environment.
 	 */
 	environments?: string[];
+	/**
+	 * Set how many unnamed checkpoints the file (a folder: the
+	 * files below it) keeps (see
+	 * [crate::entities::node::NodeEntity::checkpoint_retention]). `0`
+	 * keeps every checkpoint. At most `100000` (400). A lowered value
+	 * removes checkpoints at the next checkpoint of each secret or
+	 * file it applies to, not at once. Needs `file:update`.
+	 */
+	checkpoint_retention?: number;
+	/**
+	 * Clear the own `checkpoint_retention`, back to inheriting
+	 * the nearest folder's above, else the filesystem's,
+	 * else Cicada's `default_checkpoint_retention`. Cannot be combined with
+	 * `checkpoint_retention` (400). Needs `file:update`.
+	 */
+	clear_checkpoint_retention?: boolean;
 }
 
 /**
@@ -9517,7 +9857,12 @@ export interface UpdateNodeData {
 	checkpoint_name?: string;
 	/** Save the checkpoint with this description */
 	checkpoint_description?: string;
-	/** Whether to interpolate secrets into returned file contents */
+	/**
+	 * Whether to interpolate secrets into returned file contents.
+	 * Contents that do not interpolate (eg. a placeholder naming a
+	 * secret the environments do not hold) leave the answer
+	 * without them (`data` null): the write itself succeeded.
+	 */
 	interpolated?: boolean;
 	/**
 	 * The secret environments to interpolate, applied in order:
@@ -9556,9 +9901,8 @@ export interface UpdateNodeDataBytes {
 	/** The inode number. */
 	inode: U64;
 	/**
-	 * The bytes to write at `offset`, as standard base64 text on the
-	 * wire (padded). A number per byte, which this field was before
-	 * (and older peripheries still send), is read too.
+	 * The bytes to write at `offset`, as standard base64 text
+	 * (padded).
 	 */
 	data: string;
 	/** The update offset */
@@ -9574,7 +9918,12 @@ export interface UpdateNodeDataBytes {
 	checkpoint_name?: string;
 	/** Save the checkpoint with this description */
 	checkpoint_description?: string;
-	/** Whether to interpolate secrets into returned file contents */
+	/**
+	 * Whether to interpolate secrets into returned file contents.
+	 * Contents that do not interpolate (eg. a placeholder naming a
+	 * secret the environments do not hold) leave the answer
+	 * without them (`data` null): the write itself succeeded.
+	 */
 	interpolated?: boolean;
 	/**
 	 * The secret environments to interpolate, applied in order:
@@ -9817,10 +10166,8 @@ export interface UpdateProvider {
 	 * Cicada, switching to signing key auth — Barbican requires
 	 * one); an absent field leaves it unchanged. On a Cicada
 	 * provider any change (set, changed or cleared) needs the
-	 * credential again in the same request, like an endpoint move,
-	 * and the provider is verified against the remote before the
-	 * update is stored. 400 on Git (where only `""` is accepted, as
-	 * a no-op).
+	 * credential again in the same request, like an endpoint move.
+	 * 400 on Git (where only `""` is accepted, as a no-op).
 	 */
 	credential_id?: string;
 	/**
@@ -10062,6 +10409,21 @@ export interface UpdateSecret {
 	environment?: EnvironmentId;
 	/** A description for the secret */
 	description?: string;
+	/**
+	 * Set how many unnamed checkpoints the secret keeps (see
+	 * [crate::entities::secret::SecretEntity::checkpoint_retention]). `0`
+	 * keeps every checkpoint. At most `100000` (400). A lowered value
+	 * removes checkpoints at the next checkpoint of each secret or
+	 * file it applies to, not at once. Needs `secret:update`.
+	 */
+	checkpoint_retention?: number;
+	/**
+	 * Clear the own `checkpoint_retention`, back to inheriting
+	 * the environment's, else Cicada's
+	 * `default_checkpoint_retention`. Cannot be combined with
+	 * `checkpoint_retention` (400). Needs `secret:update`.
+	 */
+	clear_checkpoint_retention?: boolean;
 }
 
 /**
@@ -10099,6 +10461,10 @@ export interface UpdateSecretData {
  * where it serves it (its provider, mode, path, field or
  * environment) references the provider anew, which needs
  * `provider:attach` on it (the new one, for a new provider).
+ * The update applies only while the mapping is as checked: moved
+ * to another environment meanwhile (or, for such a change, given
+ * another provider, mode, path or field), it is a 409 and changes
+ * nothing; read it again and retry.
  * Response: [UpdateSecretMappingResponse].
  */
 export interface UpdateSecretMapping {

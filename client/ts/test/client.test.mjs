@@ -306,17 +306,19 @@ describe("request shape", () => {
     }
   });
 
-  it("follows no redirect with an api key or a token", async () => {
+  it("follows no redirect, whatever the credential", async () => {
     // Outside a browser, `fetch` sends every header but
-    // `Authorization` on to wherever a redirect points.
+    // `Authorization` on to wherever a redirect points, and a 307 /
+    // 308 sends the body again with any credential.
     for (const [call, redirect] of [
       [() => keyClient.read("GetVersion", {}), "error"],
       [() => keyClient.write("UpdateSigningKey", { id: "k" }), "error"],
       [() => jwtClient.tokenInfo("T_token_T"), "error"],
       [() => jwtClient.renewToken("T_token_T"), "error"],
       [() => jwtClient.revokeToken("T_token_T"), "error"],
-      // A jwt rides `Authorization`, which isn't sent on.
-      [() => jwtClient.read("GetVersion", {}), undefined],
+      // A jwt rides `Authorization`, which isn't sent on: the body
+      // would be.
+      [() => jwtClient.read("GetVersion", {}), "error"],
     ]) {
       mockFetch(() => Response.json({}));
       await call();
@@ -346,6 +348,32 @@ describe("request shape", () => {
         ...headers,
         "content-type": "application/json",
       });
+    }
+  });
+
+  it("sends read / write like the auth api, by the same helper", async () => {
+    const userClient = CicadaClient(URL, {
+      type: "signing-key",
+      params: {
+        privateKey:
+          "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC",
+      },
+    });
+    // The parts the credential decides: which headers carry it and the
+    // cookie. (The auth api follows no redirect with any credential,
+    // for the passwords and tokens in its bodies.)
+    const shape = ({ init }) => ({
+      headers: Object.keys(init.headers).sort(),
+      credentials: init.credentials,
+    });
+    for (const client of [jwtClient, keyClient, userClient]) {
+      mockFetch(() => Response.json({}));
+      await client.read("GetVersion", {});
+      const read = sent[0];
+      mockFetch(() => Response.json({}));
+      await client.auth.manage("GetUserId", {});
+      assert.deepEqual(shape(read), shape(sent[0]));
+      if (client !== jwtClient) assert.equal(read.init.redirect, "error");
     }
   });
 

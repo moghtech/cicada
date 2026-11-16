@@ -1,11 +1,12 @@
 import {
   MoghAuthClient,
-  credentialHeaders,
   fetchJson,
+  fetchJsonWithCredential,
   fetchSignedJson,
   requestFailed,
   requestSigner,
   signingKeys,
+  type ClientCredential,
   type RequestError,
   type RequestSigner,
   type SigningKeys,
@@ -122,12 +123,13 @@ export type RecoverOptions = {
 /**
  * A failed request, as the promises of `CicadaClient` reject:
  * `MoghAuth.RequestError`, as the auth client's (`auth`) reject too.
- * Every request is sent with `MoghAuth.fetchJson`, a signed one with
- * `MoghAuth.fetchSignedJson`.
+ * Every request is sent by a `MoghAuth` fetch helper: read / write
+ * with `fetchJsonWithCredential`, like the auth client's.
  *
  * - `status`: the http status, `1` when Core wasn't reached
- *   (network / CORS failure), or answered a request carrying an api
- *   key, a token or a signature with a redirect, which isn't followed.
+ *   (network / CORS failure), or answered a request carrying a
+ *   credential (a jwt, an api key, a token or a signature) with a
+ *   redirect, which isn't followed.
  *   Also a signed request which wasn't sent: its key doesn't parse,
  *   or it carries other credentials.
  * - `result`: `{ error, trace }`, `error` always a string and
@@ -176,36 +178,36 @@ export function CicadaClient(url: string, options: InitOptions) {
   const signer =
     state.keys && clientType ? signerAs(state.keys, clientType) : undefined;
 
+  /**
+   * What the client's requests are sent with: the signer of a signed
+   * client, otherwise the jwt or the api key of `state`.
+   */
+  const credential: ClientCredential = signer ? { sign: signer } : state;
+
   // The client's own credential, an api key included: the requests
   // of `auth.manage` open to api keys work with an api key client,
   // and a signed client signs them.
-  const auth = MoghAuthClient(url + "/auth", signer ? { sign: signer } : state);
+  const auth = MoghAuthClient(url + "/auth", credential);
 
+  // Sent like the auth client's requests, by the helper holding the
+  // policy for every client (`fetchJsonWithCredential`): signed
+  // without cookies or redirects, or with the jwt / api key headers
+  // and the session cookie, following no redirect either.
   const request = async <Params, Res>(
     path: "/user" | "/read" | "/write",
     type: string,
     params: Params,
     method = "POST",
-  ): Promise<Res> => {
-    const input = `${url}${path}${type ? "/" + type : ""}`;
-    const body = JSON.stringify(params);
-    const headers = { "content-type": "application/json" };
-    if (signer) {
-      return await fetchSignedJson<Res>(
-        input,
-        { method, body, headers },
-        signer,
-      );
-    }
-    // A request carrying an api key doesn't follow redirects (see
-    // `MoghAuth.fetchResponse`).
-    return await fetchJson<Res>(input, {
-      method,
-      body,
-      headers: { ...credentialHeaders(state), ...headers },
-      credentials: "include",
-    });
-  };
+  ): Promise<Res> =>
+    await fetchJsonWithCredential<Res>(
+      `${url}${path}${type ? "/" + type : ""}`,
+      {
+        method,
+        body: JSON.stringify(params),
+        headers: { "content-type": "application/json" },
+      },
+      credential,
+    );
 
   const getUser = async () =>
     await request<undefined, UserEntity>("/user", "", undefined, "GET");
