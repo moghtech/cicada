@@ -12,11 +12,47 @@ use cicada_client::entities::EncryptedData;
 use mogh_encryption::{
   AssociatedData, Cipher, EnvelopeEncryptedData, Key, Zeroizing, aead,
 };
-use mogh_error::{AddStatusCodeError as _, anyhow::Context as _};
+use mogh_error::AddStatusCodeError as _;
 
 use super::keys::{
   encryption_keys, is_not_initialized, usable_encryption_key,
 };
+
+/// A row's stored envelope ([EncryptedData]: its `*_key`,
+/// `*_key_nonce`, `*_data` and `*_data_nonce` columns) as
+/// mogh_encryption's. The one mapping between the two, with [stored]:
+/// a field swapped in a copy of it (a key nonce for the data nonce)
+/// would only show as a decrypt failure on that one path. Both types
+/// are foreign to this crate, so these are functions rather than
+/// `From` impls. By value: the data layer (a file's contents) moves
+/// across, never copied.
+pub(crate) fn envelope_of(
+  data: EncryptedData,
+) -> EnvelopeEncryptedData {
+  EnvelopeEncryptedData {
+    key: mogh_encryption::EncryptedData {
+      data: data.key,
+      nonce: data.key_nonce,
+    },
+    data: mogh_encryption::EncryptedData {
+      data: data.data,
+      nonce: data.data_nonce,
+    },
+  }
+}
+
+/// mogh_encryption's envelope as a row stores it, see [envelope_of].
+pub(crate) fn stored(
+  envelope: EnvelopeEncryptedData,
+) -> EncryptedData {
+  let EnvelopeEncryptedData { key, data } = envelope;
+  EncryptedData {
+    key: key.data,
+    key_nonce: key.nonce,
+    data: data.data,
+    data_nonce: data.nonce,
+  }
+}
 
 pub async fn encrypt_data<A: AssociatedData>(
   encryption_key_id: &str,
@@ -25,18 +61,13 @@ pub async fn encrypt_data<A: AssociatedData>(
 ) -> mogh_error::Result<EncryptedData> {
   let master =
     encryption_keys().get_or_insert(encryption_key_id).await?;
-  let EnvelopeEncryptedData { key, data } = aead::envelope_encrypt(
+  let envelope = aead::envelope_encrypt(
     data,
     &master.key,
     associated_data,
     master.cipher,
   )?;
-  Ok(EncryptedData {
-    key: key.data,
-    key_nonce: key.nonce,
-    data: data.data,
-    data_nonce: data.nonce,
-  })
+  Ok(stored(envelope))
 }
 
 /// The master key `encryption_key_id` names, for a decrypt. `None`
@@ -57,20 +88,6 @@ async fn master_for_decrypt(
         .context("Failed to load encryption key")
         .status_code(e.status),
     ),
-  }
-}
-
-/// The stored envelope as mogh_encryption's.
-fn envelope_of(data: EncryptedData) -> EnvelopeEncryptedData {
-  EnvelopeEncryptedData {
-    key: mogh_encryption::EncryptedData {
-      data: data.key,
-      nonce: data.key_nonce,
-    },
-    data: mogh_encryption::EncryptedData {
-      data: data.data,
-      nonce: data.data_nonce,
-    },
   }
 }
 
@@ -143,26 +160,22 @@ pub async fn rotate_encryption_key<A: AssociatedData>(
   let old_master = usable_encryption_key(encryption_key_id).await?;
   let new_master =
     usable_encryption_key(new_encryption_key_id).await?;
-  let EnvelopeEncryptedData { key, data } = aead::envelope_rewrap(
+  let envelope = aead::envelope_rewrap(
     &envelope_of(data),
     &old_master.key,
     &new_master.key,
     associated_data,
     new_master.cipher,
   )?;
-  Ok(EncryptedData {
-    key: key.data,
-    key_nonce: key.nonce,
-    data: data.data,
-    data_nonce: data.nonce,
-  })
+  Ok(stored(envelope))
 }
 
 /// [rotate_encryption_key] for the key half of an envelope alone,
 /// its data layer left empty ([DataKeyRow::envelope]): the data key
 /// is unwrapped with the old master (32 bytes, or an error) and
 /// wrapped again with the new master's cipher, the data passed
-/// through untouched. The paged rotations of a key's / container's
+/// through untouched (mogh_encryption's
+/// [rewrap_key_layer](aead::rewrap_key_layer)). The paged rotations of a key's / container's
 /// rows move envelopes so, the data never leaving its row (a file's
 /// contents can be large): they can't authenticate the data layer,
 /// so a row whose data no longer opens moves like the others, and
@@ -178,32 +191,15 @@ pub async fn rewrap_data_key<A: AssociatedData>(
   let old_master = usable_encryption_key(encryption_key_id).await?;
   let new_master =
     usable_encryption_key(new_encryption_key_id).await?;
-  let data_key = aead::decrypt(
-    &mogh_encryption::EncryptedData {
-      data: data.key,
-      nonce: data.key_nonce,
-    },
+  let EnvelopeEncryptedData { key, data } = envelope_of(data);
+  let key = aead::rewrap_key_layer(
+    &key,
     &old_master.key,
-    associated_data,
-  )?;
-  let data_key = Key::from_slice(&data_key).context(
-    "The envelope's data key is not 32 bytes after decryption",
-  )?;
-  let mogh_encryption::EncryptedData {
-    data: key,
-    nonce: key_nonce,
-  } = aead::encrypt(
-    data_key.as_bytes(),
     &new_master.key,
     associated_data,
     new_master.cipher,
   )?;
-  Ok(EncryptedData {
-    key,
-    key_nonce,
-    data: data.data,
-    data_nonce: data.data_nonce,
-  })
+  Ok(stored(EnvelopeEncryptedData { key, data }))
 }
 
 /// Decrypts the data and encrypts it again under a fresh data key,
@@ -246,22 +242,18 @@ fn reencrypt<A: AssociatedData>(
     master,
     associated_data,
   )?;
-  let EnvelopeEncryptedData { key, data } =
+  let envelope =
     aead::envelope_encrypt(&data, master, associated_data, cipher)?;
-  Ok(EncryptedData {
-    key: key.data,
-    key_nonce: key.nonce,
-    data: data.data,
-    data_nonce: data.nonce,
-  })
+  Ok(stored(envelope))
 }
 
 /// The data key of an envelope wrapped again with `cipher`, on the
 /// master key it rests under: the conversion of an envelope whose
 /// data is on `cipher` already (moved onto the key from one using
 /// it), so its data is passed through untouched, as for
-/// [rewrap_data_key]. The data key must unwrap (32 bytes) with the
-/// master, or it is an error.
+/// [rewrap_data_key] ([rewrap_key_layer](aead::rewrap_key_layer)
+/// with the master on both sides). The data key must unwrap (32
+/// bytes) with the master, or it is an error.
 pub async fn rewrap_key_half<A: AssociatedData>(
   encryption_key_id: &str,
   data: EncryptedData,
@@ -269,30 +261,55 @@ pub async fn rewrap_key_half<A: AssociatedData>(
   cipher: Cipher,
 ) -> mogh_error::Result<EncryptedData> {
   let master = usable_encryption_key(encryption_key_id).await?;
-  let data_key = aead::decrypt(
-    &mogh_encryption::EncryptedData {
-      data: data.key,
-      nonce: data.key_nonce,
-    },
+  let EnvelopeEncryptedData { key, data } = envelope_of(data);
+  // The same master on both sides: only the cipher changes.
+  let key = aead::rewrap_key_layer(
+    &key,
     &master.key,
-    associated_data,
-  )?;
-  let data_key = Key::from_slice(&data_key).context(
-    "The envelope's data key is not 32 bytes after decryption",
-  )?;
-  let mogh_encryption::EncryptedData {
-    data: key,
-    nonce: key_nonce,
-  } = aead::encrypt(
-    data_key.as_bytes(),
     &master.key,
     associated_data,
     cipher,
   )?;
-  Ok(EncryptedData {
-    key,
-    key_nonce,
-    data: data.data,
-    data_nonce: data.data_nonce,
-  })
+  Ok(stored(EnvelopeEncryptedData { key, data }))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The one mapping puts every stored column in its own place, both
+  /// ways (a key nonce never lands on the data layer), and an
+  /// envelope sealed, stored and read back opens, on either cipher.
+  #[test]
+  fn stored_envelopes_map_field_for_field() {
+    let row = || EncryptedData {
+      key: String::from("wrapped data key"),
+      key_nonce: String::from("key nonce"),
+      data: String::from("ciphertext"),
+      data_nonce: String::from("data nonce"),
+    };
+    let envelope = envelope_of(row());
+    assert_eq!(envelope.key.data, row().key);
+    assert_eq!(envelope.key.nonce, row().key_nonce);
+    assert_eq!(envelope.data.data, row().data);
+    assert_eq!(envelope.data.nonce, row().data_nonce);
+    let back = stored(envelope);
+    assert_eq!(
+      [back.key, back.key_nonce, back.data, back.data_nonce],
+      [row().key, row().key_nonce, row().data, row().data_nonce]
+    );
+
+    let master = Key::generate();
+    let aad = String::from("envelope-mapping");
+    for cipher in [Cipher::XChaCha20Poly1305, Cipher::Aes256Gcm] {
+      let sealed = stored(
+        aead::envelope_encrypt(b"payload", &master, &aad, cipher)
+          .unwrap(),
+      );
+      let opened =
+        aead::envelope_decrypt(&envelope_of(sealed), &master, &aad)
+          .unwrap();
+      assert_eq!(opened.as_slice(), b"payload");
+    }
+  }
 }

@@ -268,7 +268,7 @@ async fn convert_row(
       row.holder,
       row.id,
       key,
-      &data,
+      data,
       &expected_data_key,
     )
     .await?

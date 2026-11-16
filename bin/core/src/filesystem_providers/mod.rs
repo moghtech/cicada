@@ -520,7 +520,7 @@ pub(crate) async fn prepare(
 pub(crate) async fn apply_tree(
   source: &Source,
   prepared: Prepared,
-  desired: Vec<SyncFile>,
+  mut desired: Vec<SyncFile>,
   contents: &mut Contents<'_>,
 ) -> mogh_error::Result<Vec<String>> {
   let filesystem_id = &source.filesystem;
@@ -541,6 +541,7 @@ pub(crate) async fn apply_tree(
     })
     .collect();
   let actual = reconcile::paths_by_node(&nodes);
+  reconcile::drop_beyond_path_limit(&actual, &mut desired);
   let plan = reconcile::plan(&actual, &desired)
     .map_err(mogh_error::Error::from)?;
   if plan.is_empty() {

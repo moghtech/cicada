@@ -85,7 +85,9 @@ const SOURCE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// listed size. Past it, files are fetched as they are written.
 const PREFETCH_BUDGET: u64 = 64 << 20;
 
-/// Concurrent content fetches.
+/// Concurrent content fetches of one sync. Each also waits for its
+/// answer cap within what every sync may hold in flight at once
+/// (see [RemoteCicada::node_contents]).
 const FETCH_CONCURRENCY: usize = 4;
 
 /// The perm bits mirrored from a remote file: no setuid / setgid /

@@ -52,9 +52,9 @@ pub async fn seal_app_secret<A: AssociatedData>(
 /// [seal_app_secret] for a login provider's client secret, which
 /// rests only under an explicitly chosen app key, never the
 /// fallback: choosing the app key takes an admin, like managing the
-/// providers, while the fallback (the default key, or the newest
+/// providers, while the fallback (the default key, or the oldest
 /// self-loading one) is the choice of anyone holding
-/// `encryption_key:update`. 409 while no app key is chosen, with the
+/// `encryption_key:update` on every key. 409 while no app key is chosen, with the
 /// other refusals of [seal_app_secret].
 pub async fn seal_login_provider_secret<A: AssociatedData>(
   plaintext: &[u8],

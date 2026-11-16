@@ -494,7 +494,8 @@ async fn affected_groups(
   }
   match query::policy::groups_of(&ids).await {
     Ok(current) => {
-      affected.extend(current.into_iter().flatten());
+      affected
+        .extend(current.into_iter().flat_map(|(_, groups)| groups));
       Some(affected)
     }
     Err(e) => {

@@ -58,16 +58,17 @@ fn inherits_filesystem_mode(
     && matches!(node.interpolation, InterpolationMode::Inherit)
 }
 
-/// How a node decrypt serves a file whose own encryption key awaits
-/// initialization.
+/// How a node or secret decrypt serves a file or secret whose own
+/// encryption key awaits initialization.
 #[derive(Clone, Copy)]
 enum AwaitingKey {
   /// Without its contents (`data: None`): the answers of writes
   /// (the write committed, its answer must not fail over the
   /// contents) and the lossy lists.
   NoData,
-  /// A 409 naming the key and the file ([awaiting_key_conflict]):
-  /// the reads serving the contents, see [read_node].
+  /// A 409 naming the key and the file or secret
+  /// ([awaiting_key_conflict]): the reads serving the contents, see
+  /// [read_node] and [read_secret].
   Conflict,
 }
 
@@ -114,13 +115,14 @@ async fn decrypt_node_as(
     .await
 }
 
-/// The 409 of a file read while its encryption key awaits
+/// The 409 of a file or secret read while its encryption key awaits
 /// initialization: the key named (not just its id: the admin's to
-/// initialize), the cause [KEY_NOT_INITIALIZED] so
-/// `is_not_initialized` sees it.
+/// initialize), then `what` cannot be read (`the contents of file
+/// '<name>'`, `the value of secret '<name>'`), the cause
+/// [KEY_NOT_INITIALIZED] so `is_not_initialized` sees it.
 async fn awaiting_key_conflict(
   encryption_key: &EncryptionKeyId,
-  file: &str,
+  what: &str,
 ) -> mogh_error::Error {
   let name =
     query::encryption_key::get_encryption_key(&encryption_key.0)
@@ -129,8 +131,8 @@ async fn awaiting_key_conflict(
       .unwrap_or_else(|_| encryption_key.0.clone());
   anyhow!(KEY_NOT_INITIALIZED)
     .context(format!(
-      "Encryption key '{name}' awaits initialization: the contents \
-      of file '{file}' cannot be read until it is initialized"
+      "Encryption key '{name}' awaits initialization: {what} \
+      cannot be read until it is initialized"
     ))
     .status_code(StatusCode::CONFLICT)
 }
@@ -177,7 +179,11 @@ async fn decrypt_node_with(
         AwaitingKey::NoData => None,
         AwaitingKey::Conflict => {
           return Err(
-            awaiting_key_conflict(encryption_key, &node.name).await,
+            awaiting_key_conflict(
+              encryption_key,
+              &format!("the contents of file '{}'", node.name),
+            )
+            .await,
           );
         }
       },
@@ -342,11 +348,53 @@ pub async fn decrypt_secret_value(
   decrypt_string(&encryption_key.0, data, &secret.id.0).await
 }
 
+/// The secret as its api entity, its value decrypted: `data: None`
+/// for a secret whose key awaits initialization. For the answers of
+/// writes and the lossy lists; a read serving the value takes
+/// [read_secret].
 pub async fn decrypt_secret(
-  mut secret: SecretRecord,
+  secret: SecretRecord,
 ) -> mogh_error::Result<SecretEntity> {
-  let data = decrypt_secret_value(&mut secret).await?.map(into_plain);
-  Ok(secret.into_entity(data))
+  decrypt_secret_as(secret, AwaitingKey::NoData).await
+}
+
+/// [decrypt_secret] for the reads serving a secret's value
+/// (GetSecret, FindSecret): a secret whose key awaits
+/// initialization is a 409 naming the key and the secret, its cause
+/// [KEY_NOT_INITIALIZED] (decision D-C6), as [read_node] answers a
+/// file (D28) and the exports and the Vault API answer a secret
+/// ([strict_secret_value]). A 200 with `data: null` could be taken
+/// for an empty secret by a client which does not look at the key.
+/// A secret holding no data is served as it is.
+pub async fn read_secret(
+  secret: SecretRecord,
+) -> mogh_error::Result<SecretEntity> {
+  decrypt_secret_as(secret, AwaitingKey::Conflict).await
+}
+
+async fn decrypt_secret_as(
+  mut secret: SecretRecord,
+  awaiting: AwaitingKey,
+) -> mogh_error::Result<SecretEntity> {
+  let holds_data = secret.data.is_some();
+  let data = decrypt_secret_value(&mut secret).await?;
+  if holds_data
+    && data.is_none()
+    && matches!(awaiting, AwaitingKey::Conflict)
+  {
+    let encryption_key = secret
+      .encryption_key
+      .as_ref()
+      .context("Secret with data missing encryption key")?;
+    return Err(
+      awaiting_key_conflict(
+        encryption_key,
+        &format!("the value of secret '{}'", secret.name),
+      )
+      .await,
+    );
+  }
+  Ok(secret.into_entity(data.map(into_plain)))
 }
 
 /// The value of a decrypted secret (or of one of its checkpoints),

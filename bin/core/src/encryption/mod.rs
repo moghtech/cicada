@@ -29,7 +29,7 @@ pub use entities::decrypt_secret_value;
 pub use entities::{
   Interpolation, decrypt_checkpoint, decrypt_checkpoints_lossy,
   decrypt_node, decrypt_nodes_lossy, decrypt_secret,
-  decrypt_secrets_lossy, encrypt_checkpoint, read_node,
+  decrypt_secrets_lossy, encrypt_checkpoint, read_node, read_secret,
   strict_secret_value,
 };
 #[cfg(test)]
@@ -38,6 +38,7 @@ pub use envelope::{
   decrypt_data, decrypt_string, encrypt_data, into_plain,
   rotate_encryption_key, rotate_envelope_key,
 };
+pub(crate) use envelope::{envelope_of, stored};
 pub use first_key::create_first_key_on_startup;
 #[cfg(test)]
 pub(crate) use first_key::{FIRST_KEY_NAME, create_first_key};

@@ -9,10 +9,11 @@ use std::{
 
 use cicada_client::entities::{
   encryption_key::{
-    EncryptionKeyCipher, EncryptionKeyEntity, EncryptionKeyKind,
-    EncryptionKeyRecord,
+    EncryptionKeyCipher, EncryptionKeyEntity, EncryptionKeyId,
+    EncryptionKeyKind, EncryptionKeyRecord,
   },
   provider::ProviderKind,
+  typeid::ResourceId as _,
 };
 use dashmap::DashMap;
 use mogh_encryption::{BASE64URL, Cipher, Key, Zeroizing, aead};
@@ -21,8 +22,12 @@ use mogh_error::{
   anyhow::{Context as _, anyhow},
 };
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
-use crate::db::{query, sql::Page};
+use crate::db::{
+  query,
+  sql::{Page, parse_id},
+};
 
 use crate::providers::{provider_for_key, resolve_key_credential};
 
@@ -276,29 +281,43 @@ pub struct LoadedKey {
   pub cipher: Cipher,
 }
 
+/// The maps' key for an encryption key id: the id decoded, a 400
+/// for a malformed one. Ids decode case-insensitively, so keying by
+/// the decoded id makes every spelling of an id one entry: a key
+/// loaded under another spelling of its id is still the entry
+/// [EncryptionKeys::remove] drops, never a copy of its material left
+/// behind. And the maps, which live as long as the process, never
+/// hold a string a client sent: a malformed id is refused before
+/// anything goes into them.
+fn map_key(id: &str) -> mogh_error::Result<Uuid> {
+  parse_id::<EncryptionKeyId>(id)
+}
+
+/// The process-wide map of loaded keys, every map in it keyed by the
+/// decoded key id ([map_key]).
 #[derive(Default)]
 pub struct EncryptionKeys {
   /// The loaded keys, shared out by reference: one buffer per
   /// key in the process, wiped when the last user drops it after
   /// [EncryptionKeys::remove]. `None` marks a Memory key known to
   /// await initialization, so its lookups skip the database.
-  keys: DashMap<String, Option<Arc<Key>>>,
+  keys: DashMap<Uuid, Option<Arc<Key>>>,
   /// The cipher of each key in `keys`, refreshed by
   /// [EncryptionKeys::set_cipher] when the record changes.
-  ciphers: DashMap<String, Cipher>,
+  ciphers: DashMap<Uuid, Cipher>,
   /// Per-key load locks: concurrent users of a cold key await one
   /// load (single flight) instead of each fetching and unwrapping
-  /// it.
-  loads: DashMap<String, Arc<Mutex<()>>>,
+  /// it. A load finding no such key drops its lock again.
+  loads: DashMap<Uuid, Arc<Mutex<()>>>,
   /// Recent remote load failures (when, message, status), see
   /// [FAILURE_TTL].
-  failures: DashMap<String, (Instant, String, StatusCode)>,
+  failures: DashMap<Uuid, (Instant, String, StatusCode)>,
   /// How many times each key was removed ([EncryptionKeys::remove]).
   /// A load publishes its key only while the count is the one it
   /// started with ([EncryptionKeys::publish]): a key unloaded during
   /// its load (a Split key unloaded with its part while it was
   /// combining its shares) stays unloaded.
-  removals: DashMap<String, u64>,
+  removals: DashMap<Uuid, u64>,
 }
 
 impl EncryptionKeys {
@@ -320,10 +339,13 @@ impl EncryptionKeys {
     &self,
     id: &str,
   ) -> mogh_error::Result<LoadedKey> {
+    // Before anything goes into the maps: a malformed id is a 400
+    // that leaves nothing behind.
+    let id = map_key(id)?;
     if let Some(key) = self.cached(id)? {
       return Ok(key);
     }
-    let lock = self.loads.entry(id.to_string()).or_default().clone();
+    let lock = self.loads.entry(id).or_default().clone();
     // A forwarded request (another Core loading a key through this
     // one, hops > 0) never queues behind a load in flight: that
     // load may itself be awaiting a remote, and a KMS loop between
@@ -350,7 +372,7 @@ impl EncryptionKeys {
     if let Some(key) = self.cached(id)? {
       return Ok(key);
     }
-    if let Some(failure) = self.failures.get(id) {
+    if let Some(failure) = self.failures.get(&id) {
       let (at, message, status) = failure.value();
       if at.elapsed() < FAILURE_TTL {
         return Err(
@@ -365,16 +387,29 @@ impl EncryptionKeys {
         );
       }
     }
-    self.load(id).await
+    let loaded = self.load(id).await;
+    // A key that does not exist leaves no lock behind: every id a
+    // client names would otherwise stay in `loads` for the life of
+    // the process. Only the lock this load took goes, not one a
+    // remove put in its place meanwhile.
+    if loaded
+      .as_ref()
+      .is_err_and(|e| e.status == StatusCode::NOT_FOUND)
+    {
+      self
+        .loads
+        .remove_if(&id, |_, current| Arc::ptr_eq(current, &lock));
+    }
+    loaded
   }
 
   /// The key if already loaded (or known to await initialization,
   /// an error without a db query).
   fn cached(
     &self,
-    id: &str,
+    id: Uuid,
   ) -> mogh_error::Result<Option<LoadedKey>> {
-    match self.keys.get(id) {
+    match self.keys.get(&id) {
       Some(entry) => match entry.value() {
         Some(key) => Ok(Some(LoadedKey {
           key: key.clone(),
@@ -388,18 +423,21 @@ impl EncryptionKeys {
 
   /// The cipher recorded for the key (XChaCha20-Poly1305 for a
   /// key never loaded, which cannot encrypt anyway).
-  fn cipher(&self, id: &str) -> Cipher {
+  fn cipher(&self, id: Uuid) -> Cipher {
     self
       .ciphers
-      .get(id)
+      .get(&id)
       .map(|cipher| *cipher)
       .unwrap_or_default()
   }
 
   /// Follow a record's cipher change for a loaded key: new data
-  /// under it uses the new cipher from here on.
+  /// under it uses the new cipher from here on. A malformed id names
+  /// no key, so there is nothing to follow.
   pub fn set_cipher(&self, id: &str, cipher: EncryptionKeyCipher) {
-    self.ciphers.insert(id.to_string(), cipher_of(cipher));
+    if let Ok(id) = map_key(id) {
+      self.ciphers.insert(id, cipher_of(cipher));
+    }
   }
 
   /// Mark a Memory key as awaiting initialization, without
@@ -409,16 +447,22 @@ impl EncryptionKeys {
   /// afterwards. Since the map is the only place a Memory key's
   /// material lives, overwriting it with `None` would undo the
   /// initialization for good (until the admin repeats it).
-  fn mark_uninitialized(&self, id: &str) {
-    self.keys.entry(id.to_string()).or_insert(None);
+  fn mark_uninitialized(&self, id: Uuid) {
+    self.keys.entry(id).or_insert(None);
   }
 
-  async fn load(&self, id: &str) -> mogh_error::Result<LoadedKey> {
-    // Keeping the status: an unknown key is a 404 (a malformed id
-    // a 400), which [load_error_status] tells apart from a key
-    // failing to load.
-    let encryption_key =
-      query::encryption_key::get_encryption_key(id).await?;
+  async fn load(&self, id: Uuid) -> mogh_error::Result<LoadedKey> {
+    // Counted before the record is read: a remove landing while it
+    // is read (an archive committing meanwhile) changes the count
+    // too, and [EncryptionKeys::publish] then keeps this load's key
+    // out of the map.
+    let removals = self.removals(id);
+    // Keeping the status: an unknown key is a 404, which
+    // [load_error_status] tells apart from a key failing to load.
+    let encryption_key = query::encryption_key::get_encryption_key(
+      &EncryptionKeyId::from_u128(id.as_u128()).0,
+    )
+    .await?;
 
     // Only archived items may reference an archived key (their
     // restore waits for the key's), so never load one; restore it
@@ -434,8 +478,7 @@ impl EncryptionKeys {
       );
     }
 
-    self.set_cipher(id, encryption_key.cipher);
-    let removals = self.removals(id);
+    self.ciphers.insert(id, cipher_of(encryption_key.cipher));
     if let EncryptionKeyKind::Memory = encryption_key.kind {
       // Mark the key as awaiting initialization on the map: it
       // needs an InitializeEncryptionKey call after every app
@@ -471,7 +514,7 @@ impl EncryptionKeys {
           && crate::clients::cicada::current_hops() == 0
         {
           self.failures.insert(
-            id.to_string(),
+            id,
             (Instant::now(), format!("{:#}", e.error), e.status),
           );
         }
@@ -480,48 +523,81 @@ impl EncryptionKeys {
     }
   }
 
+  /// Whether the key's material is loaded (not merely known to
+  /// await initialization), under any spelling of its id.
   pub fn contains(&self, encryption_key_id: &str) -> bool {
-    // The key must exist in map and be non null
-    self
-      .keys
-      .get(encryption_key_id)
-      .map(|e| e.value().is_some())
-      .unwrap_or_default()
+    map_key(encryption_key_id).is_ok_and(|id| {
+      self.keys.get(&id).is_some_and(|key| key.value().is_some())
+    })
   }
 
+  /// Puts verified material in the map (a create, an Initialize),
+  /// over whatever is there. A 400 for a malformed id, before
+  /// anything goes in.
   pub fn insert(
     &self,
-    id: String,
+    id: &str,
     key: Key,
     cipher: EncryptionKeyCipher,
-  ) {
+  ) -> mogh_error::Result<()> {
+    let id = map_key(id)?;
     self.failures.remove(&id);
-    self.set_cipher(&id, cipher);
+    self.ciphers.insert(id, cipher_of(cipher));
     self.keys.insert(id, Some(Arc::new(key)));
+    Ok(())
   }
 
-  /// Drops the key from the map. True when its material was
-  /// loaded: not for a Memory key only known to await
-  /// initialization, nor an unknown key. A load of the key in flight
-  /// does not put it back ([EncryptionKeys::publish]).
+  /// Drops the key from the map, whichever spelling of its id it
+  /// was loaded under. True when its material was loaded: not for a
+  /// Memory key only known to await initialization, nor an unknown
+  /// key. A load of the key in flight does not put it back
+  /// ([EncryptionKeys::publish]). A malformed id names no key: there
+  /// is nothing to remove, and nothing is counted.
   pub fn remove(&self, id: &str) -> bool {
+    let Ok(id) = map_key(id) else {
+      return false;
+    };
     // Counted before the key goes: a load publishing after this
     // count sees it changed, one publishing before it is undone by
     // the remove below.
-    *self.removals.entry(id.to_string()).or_default() += 1;
-    self.failures.remove(id);
-    self.loads.remove(id);
-    self.ciphers.remove(id);
-    self.keys.remove(id).is_some_and(|(_, key)| key.is_some())
+    *self.removals.entry(id).or_default() += 1;
+    self.failures.remove(&id);
+    self.loads.remove(&id);
+    self.ciphers.remove(&id);
+    self.keys.remove(&id).is_some_and(|(_, key)| key.is_some())
   }
 
   /// How many times the key was removed, see `removals`.
-  fn removals(&self, id: &str) -> u64 {
+  fn removals(&self, id: Uuid) -> u64 {
     self
       .removals
-      .get(id)
+      .get(&id)
       .map(|count| *count)
       .unwrap_or_default()
+  }
+
+  /// How many entries the five maps hold together: a request naming
+  /// a malformed or unknown id must leave it as it was.
+  #[cfg(test)]
+  pub fn entries(&self) -> usize {
+    self.keys.len()
+      + self.ciphers.len()
+      + self.loads.len()
+      + self.failures.len()
+      + self.removals.len()
+  }
+
+  /// Whether any of the five maps holds an entry for the key, under
+  /// any spelling of its id.
+  #[cfg(test)]
+  pub fn tracks(&self, id: &str) -> bool {
+    map_key(id).is_ok_and(|id| {
+      self.keys.contains_key(&id)
+        || self.ciphers.contains_key(&id)
+        || self.loads.contains_key(&id)
+        || self.failures.contains_key(&id)
+        || self.removals.contains_key(&id)
+    })
   }
 
   /// Puts a loaded key in the map, unless the key was removed since
@@ -531,9 +607,9 @@ impl EncryptionKeys {
   /// first and checked after, so a remove racing this either changed
   /// the count already (seen here, and this load's key taken back) or
   /// removes the key after the insert. True when the key is loaded.
-  fn publish(&self, id: &str, key: Arc<Key>, removals: u64) -> bool {
+  fn publish(&self, id: Uuid, key: Arc<Key>, removals: u64) -> bool {
     let inserted = {
-      let mut entry = self.keys.entry(id.to_string()).or_insert(None);
+      let mut entry = self.keys.entry(id).or_insert(None);
       if entry.is_none() {
         *entry = Some(key.clone());
         true
@@ -545,10 +621,10 @@ impl EncryptionKeys {
       return true;
     }
     if self.removals(id) == removals {
-      self.failures.remove(id);
+      self.failures.remove(&id);
       return true;
     }
-    self.keys.remove_if(id, |_, current| {
+    self.keys.remove_if(&id, |_, current| {
       current
         .as_ref()
         .is_some_and(|current| Arc::ptr_eq(current, &key))
@@ -971,29 +1047,39 @@ pub fn verify_master_key(
 mod tests {
   use super::*;
 
+  /// A well-formed key id (the maps refuse anything else) and its
+  /// decoded form, the maps' key.
+  fn key_id(n: u128) -> (String, Uuid) {
+    (EncryptionKeyId::from_u128(n).0, Uuid::from_u128(n))
+  }
+
   #[test]
   fn initialization_survives_a_concurrent_first_load() {
     let keys = EncryptionKeys::default();
+    let (cold, cold_id) = key_id(1);
+    let (hot, hot_id) = key_id(2);
     // A key nobody initialized reads as awaiting initialization.
-    keys.mark_uninitialized("cold");
-    assert!(!keys.contains("cold"));
-    assert!(keys.cached("cold").is_err());
+    keys.mark_uninitialized(cold_id);
+    assert!(!keys.contains(&cold));
+    assert!(keys.cached(cold_id).is_err());
 
     // InitializeEncryptionKey lands while a first load of the same
     // key is still in flight; the load's marking must not erase
     // the material it just put there.
-    keys.insert(
-      String::from("hot"),
-      Key::from_bytes(&mut [7; 32]),
-      EncryptionKeyCipher::default(),
-    );
-    keys.mark_uninitialized("hot");
-    assert!(keys.contains("hot"));
-    assert!(keys.cached("hot").unwrap().is_some());
+    keys
+      .insert(
+        &hot,
+        Key::from_bytes(&mut [7; 32]),
+        EncryptionKeyCipher::default(),
+      )
+      .unwrap();
+    keys.mark_uninitialized(hot_id);
+    assert!(keys.contains(&hot));
+    assert!(keys.cached(hot_id).unwrap().is_some());
 
     // Uninitialize still clears it.
-    assert!(keys.remove("hot"));
-    assert!(!keys.contains("hot"));
+    assert!(keys.remove(&hot));
+    assert!(!keys.contains(&hot));
   }
 
   /// A load publishes its key unless the key was removed while it
@@ -1005,32 +1091,107 @@ mod tests {
     let loaded = || Arc::new(Key::from_bytes(&mut [9; 32]));
 
     // A load finishing undisturbed.
-    let removals = keys.removals("plain");
-    assert!(keys.publish("plain", loaded(), removals));
-    assert!(keys.contains("plain"));
+    let (plain, plain_id) = key_id(1);
+    let removals = keys.removals(plain_id);
+    assert!(keys.publish(plain_id, loaded(), removals));
+    assert!(keys.contains(&plain));
 
     // Removed while loading: the load's key is not kept.
-    let removals = keys.removals("raced");
-    assert!(!keys.remove("raced"));
-    assert!(!keys.publish("raced", loaded(), removals));
-    assert!(!keys.contains("raced"));
+    let (raced, raced_id) = key_id(2);
+    let removals = keys.removals(raced_id);
+    assert!(!keys.remove(&raced));
+    assert!(!keys.publish(raced_id, loaded(), removals));
+    assert!(!keys.contains(&raced));
     // The next load, started after the remove, publishes.
-    let removals = keys.removals("raced");
-    assert!(keys.publish("raced", loaded(), removals));
-    assert!(keys.contains("raced"));
+    let removals = keys.removals(raced_id);
+    assert!(keys.publish(raced_id, loaded(), removals));
+    assert!(keys.contains(&raced));
 
     // Removed while loading, then initialized: the initialized key
     // stays, the stale load leaves it alone.
-    let removals = keys.removals("initialized");
-    keys.remove("initialized");
-    keys.insert(
-      String::from("initialized"),
-      Key::from_bytes(&mut [5; 32]),
-      EncryptionKeyCipher::default(),
-    );
-    assert!(keys.publish("initialized", loaded(), removals));
-    let kept = keys.cached("initialized").unwrap().unwrap();
+    let (initialized, initialized_id) = key_id(3);
+    let removals = keys.removals(initialized_id);
+    keys.remove(&initialized);
+    keys
+      .insert(
+        &initialized,
+        Key::from_bytes(&mut [5; 32]),
+        EncryptionKeyCipher::default(),
+      )
+      .unwrap();
+    assert!(keys.publish(initialized_id, loaded(), removals));
+    let kept = keys.cached(initialized_id).unwrap().unwrap();
     assert!(*kept.key == Key::from_bytes(&mut [5; 32]));
+  }
+
+  /// A malformed id (a client's, as long as the body limit allows)
+  /// never makes an entry: a load answers 400 before the maps are
+  /// touched (before any database query too, so no database is
+  /// needed here), an insert is refused, and a remove, a cipher
+  /// change or a lookup finds nothing and leaves nothing behind.
+  #[tokio::test]
+  async fn malformed_ids_leave_the_maps_untouched() {
+    let keys = EncryptionKeys::default();
+    let junk = "x".repeat(1 << 20);
+    let (canonical, _) = key_id(7);
+    let other_kind = canonical.replace("enckey_", "node_");
+    let too_long = format!("{canonical}0");
+    for id in [
+      junk.as_str(),
+      "not-a-key",
+      "enckey_",
+      other_kind.as_str(),
+      too_long.as_str(),
+    ] {
+      let e = keys.get_or_insert(id).await.err().unwrap();
+      assert_eq!(e.status, StatusCode::BAD_REQUEST);
+      let e = keys
+        .insert(
+          id,
+          Key::from_bytes(&mut [3; 32]),
+          EncryptionKeyCipher::default(),
+        )
+        .unwrap_err();
+      assert_eq!(e.status, StatusCode::BAD_REQUEST);
+      assert!(!keys.remove(id));
+      keys.set_cipher(id, EncryptionKeyCipher::Aes256Gcm);
+      assert!(!keys.contains(id));
+      assert!(!keys.tracks(id));
+      assert_eq!(keys.entries(), 0);
+    }
+  }
+
+  /// Ids decode case-insensitively, so every spelling of an id is
+  /// one entry: material put in under an upper-case spelling of the
+  /// id is the entry a remove under the canonical spelling drops,
+  /// no copy of it left behind under the alias.
+  #[test]
+  fn every_spelling_of_an_id_is_one_entry() {
+    let keys = EncryptionKeys::default();
+    let (canonical, id) =
+      key_id(0x0190_1234_5678_7abc_9def_0123_4567_89ab);
+    let suffix = canonical.strip_prefix("enckey_").unwrap();
+    let upper = format!("enckey_{}", suffix.to_uppercase());
+    assert_ne!(upper, canonical);
+    assert_eq!(map_key(&upper).unwrap(), id);
+
+    keys
+      .insert(
+        &upper,
+        Key::from_bytes(&mut [8; 32]),
+        EncryptionKeyCipher::Aes256Gcm,
+      )
+      .unwrap();
+    assert!(keys.contains(&canonical));
+    assert_eq!(keys.cipher(id), Cipher::Aes256Gcm);
+    // The material and its cipher: one entry each.
+    assert_eq!(keys.entries(), 2);
+
+    assert!(keys.remove(&canonical));
+    assert!(!keys.contains(&upper));
+    assert!(keys.cached(id).unwrap().is_none());
+    // Only the removal count stays.
+    assert_eq!(keys.entries(), 1);
   }
 
   /// The one mapping of a failed key load: initialization and
@@ -1076,16 +1237,21 @@ mod tests {
   #[test]
   fn only_loaded_keys_count_as_removed() {
     let keys = EncryptionKeys::default();
-    keys.mark_uninitialized("cold");
-    assert!(!keys.remove("cold"));
-    assert!(!keys.remove("unknown"));
-    keys.insert(
-      String::from("hot"),
-      Key::from_bytes(&mut [7; 32]),
-      EncryptionKeyCipher::default(),
-    );
-    assert!(keys.remove("hot"));
-    assert!(!keys.remove("hot"));
+    let (cold, cold_id) = key_id(1);
+    let (unknown, _) = key_id(2);
+    let (hot, _) = key_id(3);
+    keys.mark_uninitialized(cold_id);
+    assert!(!keys.remove(&cold));
+    assert!(!keys.remove(&unknown));
+    keys
+      .insert(
+        &hot,
+        Key::from_bytes(&mut [7; 32]),
+        EncryptionKeyCipher::default(),
+      )
+      .unwrap();
+    assert!(keys.remove(&hot));
+    assert!(!keys.remove(&hot));
   }
 
   /// Keys decode from both base64url forms: the padded one Cicada

@@ -175,11 +175,7 @@ pub async fn create_first_key(
       }
       Err(e) => return Err(e),
     };
-    encryption_keys().insert(
-      encryption_key.id.0.clone(),
-      key,
-      cipher,
-    );
+    encryption_keys().insert(&encryption_key.id.0, key, cipher)?;
     if let Some(target) = AuditTarget::id(
       LogTargetKind::EncryptionKey,
       &encryption_key.id,

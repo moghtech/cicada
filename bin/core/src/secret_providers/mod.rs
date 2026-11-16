@@ -5,11 +5,12 @@
 //! provider's connection (endpoint + credential), with a TTL
 //! memory cache per mapping.
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cicada_client::entities::{
+  Iso8601Timestamp,
   provider::{ProviderKind, ProviderRecord},
   secret_mapping::{SecretMappingMode, SecretMappingRecord},
 };
@@ -64,62 +65,163 @@ const MAX_FAILURE_TTL: Duration = Duration::from_secs(30);
 /// from the resolution maps when the interpolation is done).
 pub type SecretValue = Zeroizing<String>;
 
-/// When a cache entry was fetched, and for how long it is served:
-/// the provider's TTL at the fetch (a provider write drops its
-/// mappings' entries, see [invalidate_provider_mappings]). Kept as
+/// The most names a Path mode mapping keeps cached as missing (the
+/// store does not hold them), the oldest dropped first. The names
+/// come from placeholders and from the Vault surface's reads, any
+/// of which a client picks: without a bound, distinct names would
+/// grow the cache for as long as they are requested. A name is up
+/// to 4 KiB (the Vault surface's path cap), so this holds a few MiB
+/// per mapping at most; a miss dropped early is only fetched again.
+pub(crate) const MAX_PATH_MISSES: usize = 1024;
+
+/// The provider and mapping records a cache entry was fetched
+/// under: their `updated_at`, which every change of what a fetch
+/// depends on moves (both tables bump it on any change of the row;
+/// a rewrap of the credential envelope keeps it, the credential
+/// being the same). An entry answers only a reader holding those
+/// same records ([Fresh::serves]).
+///
+/// The readers pass the records they read before the fetch (an
+/// interpolation, an export walking its chain one remote call after
+/// another), so a fetch can run under a record a write replaced
+/// meanwhile. Its entry then carries the replaced record's stamp:
+/// served to readers still holding that record (what they would
+/// have fetched anyway), and a miss for every reader holding the
+/// new one, which fetches again. The invalidation a write runs
+/// ([ProviderCache::invalidate]) cannot do this alone: a fetch
+/// started before it and cached after it would be served as fresh.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Stamp {
+  provider: Iso8601Timestamp,
+  mapping: Iso8601Timestamp,
+}
+
+impl Stamp {
+  fn of(
+    mapping: &SecretMappingRecord,
+    provider: &ProviderRecord,
+  ) -> Stamp {
+    Stamp {
+      provider: provider.updated_at,
+      mapping: mapping.updated_at,
+    }
+  }
+}
+
+/// When a cache entry was fetched, under which records, and for
+/// how long it is served: the provider's TTL at the fetch. Kept as
 /// the pair rather than an expiry instant, since a TTL is any i64
 /// of seconds and the clock cannot hold every sum.
 #[derive(Clone, Copy)]
 struct Fresh {
   at: Instant,
   ttl: Duration,
+  stamp: Stamp,
 }
 
 impl Fresh {
-  /// Fetched now, served for `ttl`.
-  fn now(ttl: Duration) -> Fresh {
+  /// Fetched now under the records of `stamp`, served for `ttl`.
+  fn now(ttl: Duration, stamp: Stamp) -> Fresh {
     Fresh {
       at: Instant::now(),
       ttl,
+      stamp,
     }
   }
 
+  /// Within its TTL (the eviction's test).
   fn fresh(&self) -> bool {
     self.at.elapsed() < self.ttl
+  }
+
+  /// Whether the entry answers a reader holding the records of
+  /// `stamp`: within its TTL, and fetched under those records.
+  fn serves(&self, stamp: Stamp) -> bool {
+    self.fresh() && self.stamp == stamp
+  }
+}
+
+/// A Path mode mapping's fetched names.
+#[derive(Default)]
+struct PathValues {
+  /// By name: the value, or None for a name the store does not
+  /// hold (a miss).
+  entries: HashMap<String, (Option<SecretValue>, Fresh)>,
+  /// The misses in the order they were cached, with when: at most
+  /// [MAX_PATH_MISSES], the oldest dropped first. One replaced
+  /// since (found, or fetched again) is passed over when its turn
+  /// comes, so `entries` holds at most this many misses.
+  misses: VecDeque<(String, Instant)>,
+}
+
+impl PathValues {
+  fn insert(
+    &mut self,
+    name: String,
+    value: Option<SecretValue>,
+    fetched: Fresh,
+  ) {
+    if value.is_none() {
+      while self.misses.len() >= MAX_PATH_MISSES {
+        let Some((oldest, at)) = self.misses.pop_front() else {
+          break;
+        };
+        if self.is_miss(&oldest, at) {
+          self.entries.remove(&oldest);
+        }
+      }
+      self.misses.push_back((name.clone(), fetched.at));
+    }
+    self.entries.insert(name, (value, fetched));
+  }
+
+  /// Whether `name` is still the miss cached at `at`.
+  fn is_miss(&self, name: &str, at: Instant) -> bool {
+    self.entries.get(name).is_some_and(|(value, fetched)| {
+      value.is_none() && fetched.at == at
+    })
+  }
+
+  fn evict_expired(&mut self) {
+    self.entries.retain(|_, (_, fetched)| fetched.fresh());
+    let misses = std::mem::take(&mut self.misses);
+    self.misses = misses
+      .into_iter()
+      .filter(|(name, at)| self.is_miss(name, *at))
+      .collect();
   }
 }
 
 /// TTL cache of mapping fetches: whole maps for Map mode
 /// mappings, per-name values for Path mode ones. Path mode also
-/// caches misses (None), so a file referencing a missing name
-/// does not hit the store on every read.
+/// caches misses (None, at most [MAX_PATH_MISSES] per mapping), so
+/// a file referencing a missing name does not hit the store on
+/// every read. Every entry carries the records it was fetched
+/// under ([Stamp]).
 #[derive(Default)]
 pub struct ProviderCache {
   maps: DashMap<String, (HashMap<String, SecretValue>, Fresh)>,
-  /// Path mode values by mapping id, then name.
-  values:
-    DashMap<String, HashMap<String, (Option<SecretValue>, Fresh)>>,
-  /// Path mode name enumerations (env file export).
-  listings: DashMap<String, (Vec<String>, Fresh)>,
+  /// Path mode values by mapping id.
+  values: DashMap<String, PathValues>,
+  /// Path mode name enumerations (env file export, the Vault
+  /// surface's LIST), sorted.
+  listings: DashMap<String, (Arc<Vec<String>>, Fresh)>,
   /// Remote state descriptions (change detection), see
   /// [mapping_remote_state].
   remote_states: DashMap<String, (Vec<(String, String)>, Fresh)>,
   /// Cicada mapping failures (by mapping id, then which call:
   /// "map" / "state"), see [MAX_FAILURE_TTL].
   failures: DashMap<(String, &'static str), (String, Fresh)>,
-  /// Bumped by [ProviderCache::invalidate]. A fetch started under
-  /// the old config checks its generation before caching, so an
-  /// in-flight result cannot repopulate the cache with values the
-  /// invalidation was meant to drop.
-  generations: DashMap<String, u64>,
 }
 
 impl ProviderCache {
-  /// Drop everything cached for the mapping. Call on mapping
-  /// update / delete — and for every mapping of a provider on
-  /// provider-level writes — so config changes apply immediately.
+  /// Drop everything cached for the mapping, so a write frees what
+  /// no reader holding the new records is served anyway (the
+  /// [Stamp]s keep those readers off the old entries, including the
+  /// ones an in-flight fetch caches after this). Call on mapping
+  /// update / delete, and for every mapping of a provider on
+  /// provider-level writes.
   pub fn invalidate(&self, mapping_id: &str) {
-    *self.generations.entry(mapping_id.to_string()).or_insert(0) += 1;
     self.maps.remove(mapping_id);
     self.values.remove(mapping_id);
     self.listings.remove(mapping_id);
@@ -133,7 +235,8 @@ impl ProviderCache {
   /// nothing may serve them past the TTL, the operator's bound on
   /// how long fetched values are held. The poll loop runs it every
   /// tick ([crate::filesystem_providers::poll_loop]), so a value
-  /// outlives its TTL by a tick at most.
+  /// outlives its TTL by a tick at most. This is the only prune of
+  /// the Path mode values: a read never scans a mapping's entries.
   ///
   /// The remote states stay: metadata only (no value is ever read
   /// for them), they are the baseline the next state read compares
@@ -142,36 +245,65 @@ impl ProviderCache {
   pub fn evict_expired(&self) {
     self.maps.retain(|_, (_, fetched)| fetched.fresh());
     self.values.retain(|_, values| {
-      values.retain(|_, (_, fetched)| fetched.fresh());
-      !values.is_empty()
+      values.evict_expired();
+      !values.entries.is_empty()
     });
     self.listings.retain(|_, (_, fetched)| fetched.fresh());
     self.failures.retain(|_, (_, fetched)| fetched.fresh());
   }
 
-  /// A cached Cicada failure of the call, still fresh.
+  /// The Path mode names cached for the mapping: (found, missing).
+  #[cfg(test)]
+  pub(crate) fn path_entries(
+    &self,
+    mapping_id: &str,
+  ) -> (usize, usize) {
+    self.values.get(mapping_id).map_or((0, 0), |values| {
+      let missing = values
+        .entries
+        .values()
+        .filter(|(value, _)| value.is_none())
+        .count();
+      (values.entries.len() - missing, missing)
+    })
+  }
+
+  /// The mapping's Path mode enumeration, when one fetched under
+  /// the records of `stamp` is fresh.
+  fn listing(
+    &self,
+    mapping_id: &str,
+    stamp: Stamp,
+  ) -> Option<Arc<Vec<String>>> {
+    let entry = self.listings.get(mapping_id)?;
+    let (names, fetched) = entry.value();
+    fetched.serves(stamp).then(|| names.clone())
+  }
+
+  /// A cached Cicada failure of the call, fetched under the records
+  /// of `stamp` and still fresh.
   fn failure(
     &self,
     mapping_id: &str,
     call: &'static str,
+    stamp: Stamp,
   ) -> Option<mogh_error::Error> {
     let entry = self.failures.get(&(mapping_id.to_string(), call))?;
     let (message, fetched) = entry.value();
     fetched
-      .fresh()
+      .serves(stamp)
       .then(|| anyhow!("{message} (cached failure)").into())
   }
 
   /// Cache a Cicada call's failure for the mapping's TTL (at most
   /// [MAX_FAILURE_TTL]), unless it is a hop limit refusal or seen
   /// while serving a forwarded request (both depend on the request,
-  /// not the remote), or the mapping was invalidated meanwhile.
+  /// not the remote).
   fn remember_failure(
     &self,
     mapping_id: &str,
     call: &'static str,
-    generation: u64,
-    ttl: Duration,
+    fetched: Fresh,
     error: &mogh_error::Error,
   ) {
     // A failure seen while serving a request that came through
@@ -179,7 +311,6 @@ impl ProviderCache {
     // the caller's to set), never the remote's own.
     if cicada::is_hop_limit(&error.error)
       || cicada::current_hops() > 0
-      || generation != self.generation(mapping_id)
     {
       return;
     }
@@ -187,18 +318,24 @@ impl ProviderCache {
       (mapping_id.to_string(), call),
       (
         format!("{:#}", error.error),
-        Fresh::now(ttl.min(MAX_FAILURE_TTL)),
+        Fresh {
+          ttl: fetched.ttl.min(MAX_FAILURE_TTL),
+          ..fetched
+        },
       ),
     );
   }
+}
 
-  fn generation(&self, mapping_id: &str) -> u64 {
-    self
-      .generations
-      .get(mapping_id)
-      .map(|generation| *generation)
-      .unwrap_or(0)
-  }
+/// Whether the mapping's Path mode enumeration answers for the
+/// name, so a name it does not list is not in the store: a Vault
+/// location's listing names its direct secrets (a nested name such
+/// as `db/password` is read, never listed). Barbican's listing
+/// rests on its server-side name filter matching substrings, which
+/// nothing here proves for every deployment: its names are always
+/// fetched.
+fn enumeration_covers(kind: ProviderKind, name: &str) -> bool {
+  matches!(kind, ProviderKind::Vault) && !name.contains('/')
 }
 
 pub fn provider_cache() -> &'static ProviderCache {
@@ -206,11 +343,25 @@ pub fn provider_cache() -> &'static ProviderCache {
   PROVIDER_CACHE.get_or_init(Default::default)
 }
 
-/// Drop the cached values of every mapping on the provider, and
-/// its reused AppRole / Cicada api / OVH service-account tokens
-/// (provider-level config / credential changes, archive, purge,
-/// restore).
-pub async fn invalidate_provider_mappings(
+/// The one hook of a provider write: every update (whatever it
+/// changed), archive, purge (before the mappings cascade away) and
+/// restore runs it, and a new kind with a token or value cache
+/// drops it here, not in the handlers. It drops, for the provider:
+/// - the Vault login tokens (AppRole, JWT login) of every endpoint
+///   and login ([vault::forget_token]);
+/// - the remote Cicada api tokens and exchanged workload tokens,
+///   with the auth backoffs ([cicada::forget_tokens]);
+/// - the OVH KMS service account tokens
+///   ([crate::clients::okms::forget_tokens]);
+/// - everything cached for each of its secret mappings: maps,
+///   values, enumerations, remote states and failures
+///   ([ProviderCache::invalidate]).
+///
+/// Tokens are forgotten, not revoked (each expires within its
+/// lease). Barbican keeps no token across calls (a Keystone session
+/// per client). The cache entries would not be served to readers
+/// of the new records anyway ([Stamp]): dropping them frees them.
+pub async fn invalidate_provider(
   provider: &cicada_client::entities::provider::ProviderId,
 ) {
   vault::forget_token(&provider.0);
@@ -257,12 +408,28 @@ pub async fn resolve_mapping_names(
     }
     SecretMappingMode::Path => {
       let cache = provider_cache();
+      let stamp = Stamp::of(mapping, provider);
+      // A fresh enumeration answers for the names it covers: one it
+      // does not list is missing, with no fetch and no cache entry,
+      // so names nothing holds cost the store nothing while it is
+      // fresh (the export and the Vault surface's LIST fill it).
+      let listing = cache.listing(&mapping.id.0, stamp);
       let mut resolved = HashMap::new();
       let mut missing = Vec::new();
-      if let Some(values) = cache.values.get(&mapping.id.0) {
+      {
+        let values = cache.values.get(&mapping.id.0);
         for name in names {
-          match values.get(name) {
-            Some((value, fetched)) if fetched.fresh() => {
+          if let Some(listing) = &listing
+            && enumeration_covers(provider.kind, name)
+            && listing.binary_search(name).is_err()
+          {
+            continue;
+          }
+          match values
+            .as_ref()
+            .and_then(|values| values.entries.get(name))
+          {
+            Some((value, fetched)) if fetched.serves(stamp) => {
               if let Some(value) = value {
                 resolved.insert(name.clone(), value.clone());
               }
@@ -270,33 +437,17 @@ pub async fn resolve_mapping_names(
             _ => missing.push(name.clone()),
           }
         }
-      } else {
-        missing.extend(names.iter().cloned());
       }
       if !missing.is_empty() {
-        // Names that stopped being referenced would otherwise
-        // linger forever (only live keys are overwritten).
-        if let Some(mut values) = cache.values.get_mut(&mapping.id.0)
-        {
-          values.retain(|_, (_, fetched)| fetched.fresh());
-        }
-        let generation = cache.generation(&mapping.id.0);
         let credential = require_credential(provider).await?;
         let values =
           fetch_values(mapping, provider, &missing, credential)
             .await?;
-        // A concurrent invalidate means this fetch ran under the
-        // old config: serve the values but do not cache them.
-        let cache_results =
-          generation == cache.generation(&mapping.id.0);
+        let fetched = Fresh::now(ttl, stamp);
+        let mut cached =
+          cache.values.entry(mapping.id.0.clone()).or_default();
         for (name, value) in values {
-          if cache_results {
-            cache
-              .values
-              .entry(mapping.id.0.clone())
-              .or_default()
-              .insert(name.clone(), (value.clone(), Fresh::now(ttl)));
-          }
+          cached.insert(name.clone(), value.clone(), fetched);
           if let Some(value) = value {
             resolved.insert(name, value);
           }
@@ -323,7 +474,7 @@ pub async fn fetch_mapping_entries(
     }
     SecretMappingMode::Path => {
       let names = cached_names(mapping, provider, ttl).await?;
-      resolve_mapping_names(mapping, provider, &names).await
+      resolve_mapping_names(mapping, provider, names.as_slice()).await
     }
   }
 }
@@ -346,28 +497,62 @@ pub async fn mapping_names(
         .into_keys()
         .collect(),
     ),
-    SecretMappingMode::Path => {
-      cached_names(mapping, provider, ttl).await
-    }
+    SecretMappingMode::Path => Ok(Arc::unwrap_or_clone(
+      cached_names(mapping, provider, ttl).await?,
+    )),
   }
 }
 
-/// The mapping's Path mode name enumeration, from cache or listed
-/// fresh.
+/// A secret mapping's failure as the surfaces reading it report it
+/// (the Vault API, ListSecrets' `unread_mappings`), naming the
+/// mapping and keeping the failure's status, as the env file export
+/// does: a provider credential under a key awaiting initialization
+/// is the 409 a stored secret under that key gets, an unreachable
+/// key's KMS a 503, a refusal of the remote store a 400, and the
+/// Cicada provider hop limit a 508.
+pub fn mapping_failure(
+  e: mogh_error::Error,
+  mapping: &SecretMappingRecord,
+  what: &str,
+) -> mogh_error::Error {
+  use mogh_error::AddStatusCodeError as _;
+  e.error
+    .context(format!(
+      "Secret mapping '{}' failed to {what}",
+      mapping.name
+    ))
+    .status_code(e.status)
+}
+
+/// The names a mapping serves its environment's readers:
+/// [mapping_names] (the cache, else the remote store, under the
+/// provider's TTL and every bound and timeout of its client) that
+/// an env file can carry (`representable_env_name`), as the export
+/// carries them. What every listing of mapped names lists (the
+/// Vault surface's LIST, ListSecrets): one rule for both.
+pub async fn served_names(
+  mapping: &SecretMappingRecord,
+  provider: &ProviderRecord,
+) -> mogh_error::Result<Vec<String>> {
+  let mut names = mapping_names(mapping, provider).await?;
+  names.retain(|name| crate::env_file::representable_env_name(name));
+  Ok(names)
+}
+
+/// The mapping's Path mode name enumeration (sorted), from cache or
+/// listed fresh.
 async fn cached_names(
   mapping: &SecretMappingRecord,
   provider: &ProviderRecord,
   ttl: Duration,
-) -> mogh_error::Result<Vec<String>> {
+) -> mogh_error::Result<Arc<Vec<String>>> {
   let cache = provider_cache();
-  if let Some(entry) = cache.listings.get(&mapping.id.0)
-    && entry.value().1.fresh()
-  {
-    return Ok(entry.value().0.clone());
+  let stamp = Stamp::of(mapping, provider);
+  if let Some(names) = cache.listing(&mapping.id.0, stamp) {
+    return Ok(names);
   }
-  let generation = cache.generation(&mapping.id.0);
   let credential = require_credential(provider).await?;
-  let names = match provider.kind {
+  let mut names = match provider.kind {
     ProviderKind::Vault => {
       vault::Vault::from_provider(
         provider,
@@ -389,13 +574,14 @@ async fn cached_names(
       return Err(serves_no_secrets(provider));
     }
   };
-  // A concurrent invalidate means this listing ran under the old
-  // config: serve the names but do not cache them.
-  if generation == cache.generation(&mapping.id.0) {
-    cache
-      .listings
-      .insert(mapping.id.0.clone(), (names.clone(), Fresh::now(ttl)));
-  }
+  // Sorted, so a read looks a name up without a scan.
+  names.sort();
+  names.dedup();
+  let names = Arc::new(names);
+  cache.listings.insert(
+    mapping.id.0.clone(),
+    (names.clone(), Fresh::now(ttl, stamp)),
+  );
   Ok(names)
 }
 
@@ -412,17 +598,18 @@ pub async fn mapping_remote_state(
 ) -> mogh_error::Result<Vec<(String, String)>> {
   let ttl = Duration::from_secs(provider.cache_ttl_secs);
   let cache = provider_cache();
+  let stamp = Stamp::of(mapping, provider);
   if let Some(entry) = cache.remote_states.get(&mapping.id.0)
-    && entry.value().1.fresh()
+    && entry.value().1.serves(stamp)
   {
     return Ok(entry.value().0.clone());
   }
   if provider.kind == ProviderKind::Cicada
-    && let Some(failure) = cache.failure(&mapping.id.0, "state")
+    && let Some(failure) =
+      cache.failure(&mapping.id.0, "state", stamp)
   {
     return Err(failure);
   }
-  let generation = cache.generation(&mapping.id.0);
   let state = remote_state(mapping, provider).await;
   if provider.kind == ProviderKind::Cicada
     && let Err(e) = &state
@@ -430,8 +617,7 @@ pub async fn mapping_remote_state(
     cache.remember_failure(
       &mapping.id.0,
       "state",
-      generation,
-      ttl,
+      Fresh::now(ttl, stamp),
       e,
     );
   }
@@ -443,24 +629,25 @@ pub async fn mapping_remote_state(
   // fingerprint triggers would then cache-hit that stale content
   // and pin it under the new fingerprint, until the next remote
   // change. Drop them, so a moved state guarantees the next
-  // content read is fresh.
+  // content read is fresh. A baseline taken under other records
+  // tells nothing about this state: as good as none.
   let changed = cache
     .remote_states
     .get(&mapping.id.0)
-    .map(|entry| entry.value().0 != state)
+    .map(|entry| {
+      let (cached, fetched) = entry.value();
+      fetched.stamp != stamp || *cached != state
+    })
     .unwrap_or(true);
   if changed {
     cache.maps.remove(&mapping.id.0);
     cache.listings.remove(&mapping.id.0);
     cache.values.remove(&mapping.id.0);
   }
-  // A concurrent invalidate means this ran under the old config:
-  // serve the state but do not cache it.
-  if generation == cache.generation(&mapping.id.0) {
-    cache
-      .remote_states
-      .insert(mapping.id.0.clone(), (state.clone(), Fresh::now(ttl)));
-  }
+  cache.remote_states.insert(
+    mapping.id.0.clone(),
+    (state.clone(), Fresh::now(ttl, stamp)),
+  );
   Ok(state)
 }
 
@@ -540,17 +727,17 @@ async fn cached_map(
   ttl: Duration,
 ) -> mogh_error::Result<HashMap<String, SecretValue>> {
   let cache = provider_cache();
+  let stamp = Stamp::of(mapping, provider);
   if let Some(entry) = cache.maps.get(&mapping.id.0)
-    && entry.value().1.fresh()
+    && entry.value().1.serves(stamp)
   {
     return Ok(entry.value().0.clone());
   }
   if provider.kind == ProviderKind::Cicada
-    && let Some(failure) = cache.failure(&mapping.id.0, "map")
+    && let Some(failure) = cache.failure(&mapping.id.0, "map", stamp)
   {
     return Err(failure);
   }
-  let generation = cache.generation(&mapping.id.0);
   let map = match require_credential(provider).await {
     Ok(credential) => fetch_map(mapping, provider, credential).await,
     Err(e) => Err(e),
@@ -558,16 +745,18 @@ async fn cached_map(
   if provider.kind == ProviderKind::Cicada
     && let Err(e) = &map
   {
-    cache.remember_failure(&mapping.id.0, "map", generation, ttl, e);
+    cache.remember_failure(
+      &mapping.id.0,
+      "map",
+      Fresh::now(ttl, stamp),
+      e,
+    );
   }
   let map = map?;
-  // A concurrent invalidate means this fetch ran under the old
-  // config: serve the map but do not cache it.
-  if generation == cache.generation(&mapping.id.0) {
-    cache
-      .maps
-      .insert(mapping.id.0.clone(), (map.clone(), Fresh::now(ttl)));
-  }
+  cache.maps.insert(
+    mapping.id.0.clone(),
+    (map.clone(), Fresh::now(ttl, stamp)),
+  );
   Ok(map)
 }
 
@@ -727,23 +916,44 @@ mod tests {
 
   const HOUR: Duration = Duration::from_secs(3600);
 
+  /// The stamp of records last updated `seconds` after the epoch.
+  fn stamp(seconds: i64) -> Stamp {
+    let at = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+    Stamp {
+      provider: at,
+      mapping: at,
+    }
+  }
+
+  fn path_values(
+    entries: impl IntoIterator<
+      Item = (&'static str, Option<SecretValue>, Fresh),
+    >,
+  ) -> PathValues {
+    let mut values = PathValues::default();
+    for (name, value, fetched) in entries {
+      values.insert(name.to_string(), value, fetched);
+    }
+    values
+  }
+
   #[test]
-  fn invalidate_clears_all_caches_and_bumps_generation() {
+  fn invalidate_clears_all_caches() {
     let cache = ProviderCache::default();
+    let fresh = || Fresh::now(HOUR, stamp(1));
+    cache.maps.insert("m".into(), (HashMap::new(), fresh()));
     cache
-      .maps
-      .insert("m".into(), (HashMap::new(), Fresh::now(HOUR)));
-    cache.values.insert(
-      "m".into(),
-      HashMap::from([("a".to_string(), (None, Fresh::now(HOUR)))]),
-    );
+      .values
+      .insert("m".into(), path_values([("a", None, fresh())]));
     cache
       .listings
-      .insert("m".into(), (Vec::new(), Fresh::now(HOUR)));
+      .insert("m".into(), (Arc::new(Vec::new()), fresh()));
     cache
       .remote_states
-      .insert("m".into(), (Vec::new(), Fresh::now(HOUR)));
-    let generation = cache.generation("m");
+      .insert("m".into(), (Vec::new(), fresh()));
+    cache
+      .failures
+      .insert(("m".into(), "map"), (String::from("failed"), fresh()));
 
     cache.invalidate("m");
 
@@ -751,7 +961,78 @@ mod tests {
     assert!(cache.values.get("m").is_none());
     assert!(cache.listings.get("m").is_none());
     assert!(cache.remote_states.get("m").is_none());
-    assert_eq!(cache.generation("m"), generation + 1);
+    assert!(cache.failures.is_empty());
+  }
+
+  /// An entry answers only a reader holding the records it was
+  /// fetched under: one fetched under records replaced since (a
+  /// read that started before the write) is a miss for the new
+  /// ones, however fresh, and a miss once expired for anyone.
+  #[test]
+  fn entries_serve_the_records_they_were_fetched_under() {
+    let fetched = Fresh::now(HOUR, stamp(1));
+    assert!(fetched.serves(stamp(1)));
+    assert!(!fetched.serves(stamp(2)));
+    let moved_provider = Stamp {
+      provider: stamp(2).provider,
+      ..stamp(1)
+    };
+    assert!(!fetched.serves(moved_provider));
+    let moved_mapping = Stamp {
+      mapping: stamp(2).mapping,
+      ..stamp(1)
+    };
+    assert!(!fetched.serves(moved_mapping));
+    assert!(!Fresh::now(Duration::ZERO, stamp(1)).serves(stamp(1)));
+
+    let cache = ProviderCache::default();
+    cache.listings.insert(
+      "m".into(),
+      (Arc::new(vec![String::from("A")]), fetched),
+    );
+    assert!(cache.listing("m", stamp(1)).is_some());
+    assert!(cache.listing("m", stamp(2)).is_none());
+    cache
+      .failures
+      .insert(("m".into(), "map"), (String::from("failed"), fetched));
+    assert!(cache.failure("m", "map", stamp(1)).is_some());
+    assert!(cache.failure("m", "map", stamp(2)).is_none());
+  }
+
+  /// Misses are kept per mapping up to [MAX_PATH_MISSES], the
+  /// oldest dropped first, whatever the number of distinct names
+  /// asked; found values are never dropped for them, and a miss
+  /// found (or fetched again) since is passed over when its turn
+  /// comes.
+  #[test]
+  fn path_misses_are_bounded() {
+    let fresh = || Fresh::now(HOUR, stamp(1));
+    let value = || Some(Zeroizing::new(String::from("v")));
+    let mut values = PathValues::default();
+    values.insert(String::from("FOUND"), value(), fresh());
+    values.insert(String::from("miss-0"), None, fresh());
+    // Found since: no longer a miss.
+    values.insert(String::from("miss-0"), value(), fresh());
+    for i in 1..(3 * MAX_PATH_MISSES) {
+      values.insert(format!("miss-{i}"), None, fresh());
+    }
+    let misses = values
+      .entries
+      .values()
+      .filter(|(value, _)| value.is_none())
+      .count();
+    assert_eq!(misses, MAX_PATH_MISSES);
+    assert!(values.misses.len() <= MAX_PATH_MISSES);
+    assert!(values.entries["FOUND"].0.is_some());
+    assert!(values.entries["miss-0"].0.is_some());
+    // The newest misses are the ones kept.
+    assert!(
+      values
+        .entries
+        .contains_key(&format!("miss-{}", 3 * MAX_PATH_MISSES - 1))
+    );
+    assert!(!values.entries.contains_key("miss-1"));
+    assert_eq!(values.entries.len(), MAX_PATH_MISSES + 2);
   }
 
   /// Expired entries are dropped (their values wiped) by the
@@ -761,32 +1042,41 @@ mod tests {
   #[test]
   fn expired_entries_are_evicted() {
     let cache = ProviderCache::default();
-    let value = || Zeroizing::new(String::from("secret"));
-    let expired = || Fresh::now(Duration::ZERO);
-    let forever = Fresh::now(Duration::from_secs(i64::MAX as u64));
+    let value = || Some(Zeroizing::new(String::from("secret")));
+    let expired = || Fresh::now(Duration::ZERO, stamp(1));
+    let forever =
+      Fresh::now(Duration::from_secs(i64::MAX as u64), stamp(1));
     assert!(forever.fresh());
     cache.maps.insert(
       "old".into(),
-      (HashMap::from([("A".into(), value())]), expired()),
+      (
+        HashMap::from([("A".into(), Zeroizing::new("v".into()))]),
+        expired(),
+      ),
     );
     cache.maps.insert(
       "new".into(),
-      (HashMap::from([("A".into(), value())]), forever),
-    );
-    cache.values.insert(
-      "old".into(),
-      HashMap::from([("a".into(), (Some(value()), expired()))]),
-    );
-    cache.values.insert(
-      "mixed".into(),
-      HashMap::from([
-        ("a".into(), (Some(value()), expired())),
-        ("b".into(), (Some(value()), Fresh::now(HOUR))),
-      ]),
+      (
+        HashMap::from([("A".into(), Zeroizing::new("v".into()))]),
+        forever,
+      ),
     );
     cache
-      .listings
-      .insert("old".into(), (vec![String::from("a")], expired()));
+      .values
+      .insert("old".into(), path_values([("a", value(), expired())]));
+    cache.values.insert(
+      "mixed".into(),
+      path_values([
+        ("a", value(), expired()),
+        ("b", value(), Fresh::now(HOUR, stamp(1))),
+        ("gone", None, expired()),
+        ("kept", None, Fresh::now(HOUR, stamp(1))),
+      ]),
+    );
+    cache.listings.insert(
+      "old".into(),
+      (Arc::new(vec![String::from("a")]), expired()),
+    );
     cache.failures.insert(
       ("old".into(), "map"),
       (String::from("failed"), expired()),
@@ -800,15 +1090,19 @@ mod tests {
     assert!(cache.maps.get("old").is_none());
     assert!(cache.maps.get("new").is_some());
     assert!(cache.values.get("old").is_none());
+    let mixed = cache.values.get("mixed").unwrap();
+    let mut kept = mixed.entries.keys().collect::<Vec<_>>();
+    kept.sort();
+    assert_eq!(kept, ["b", "kept"]);
     assert_eq!(
-      cache
-        .values
-        .get("mixed")
-        .unwrap()
-        .keys()
+      mixed
+        .misses
+        .iter()
+        .map(|(name, _)| name)
         .collect::<Vec<_>>(),
-      ["b"]
+      ["kept"]
     );
+    drop(mixed);
     assert!(cache.listings.get("old").is_none());
     assert!(cache.failures.is_empty());
     assert!(cache.remote_states.get("old").is_some());

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use cicada_client::entities::{
   InterpolationMode,
-  node::{NodeKind, NodeListItem},
+  node::{MAX_NODE_PATH_BYTES, NodeKind, NodeListItem},
 };
 use mogh_error::anyhow::anyhow;
 
@@ -134,6 +134,23 @@ pub fn implied_folders<'a>(
     }
   }
   folders
+}
+
+/// Leaves out of `desired` the files whose path is beyond
+/// [MAX_NODE_PATH_BYTES] (a device addresses no longer path), as
+/// the source walks leave out names Cicada would not store: the
+/// sync creates no node there, and goes on without it. A file the
+/// filesystem already holds at its path (stored before the limit)
+/// stays desired, so it keeps syncing rather than being archived.
+/// The folders a file implies are shorter than its path.
+pub fn drop_beyond_path_limit(
+  actual: &HashMap<String, ActualNode>,
+  desired: &mut Vec<SyncFile>,
+) {
+  desired.retain(|file| {
+    file.path.len() <= MAX_NODE_PATH_BYTES
+      || actual.contains_key(&file.path)
+  });
 }
 
 /// Plan the sync. A desired tree naming one path twice is refused:
@@ -269,6 +286,35 @@ mod tests {
     )
   }
 
+  /// A file beyond the path limit is not created; one the
+  /// filesystem holds already keeps syncing; at the limit is in.
+  #[test]
+  fn files_beyond_the_path_limit_are_left_out_unless_held() {
+    let deep = |len: usize| {
+      let name = "a".repeat(len - "d/".len());
+      format!("d/{name}")
+    };
+    let held = deep(MAX_NODE_PATH_BYTES + 10);
+    let actual = HashMap::from([
+      node("d", NodeKind::Folder, None, None),
+      node(&held, NodeKind::File, Some("h"), None),
+    ]);
+    let mut desired = vec![
+      file(&deep(MAX_NODE_PATH_BYTES), "at", false),
+      file(&deep(MAX_NODE_PATH_BYTES + 1), "beyond", false),
+      file(&held, "h2", false),
+    ];
+    drop_beyond_path_limit(&actual, &mut desired);
+    let oids: Vec<&str> =
+      desired.iter().map(|file| file.oid.as_str()).collect();
+    assert_eq!(oids, ["at", "h2"]);
+    let plan = plan(&actual, &desired).unwrap();
+    assert!(plan.archive.is_empty(), "the held file is kept");
+    assert_eq!(plan.create_files.len(), 1);
+    assert_eq!(plan.create_files[0].oid, "at");
+    assert_eq!(plan.update_files.len(), 1);
+  }
+
   #[test]
   fn plans_creates_updates_and_topmost_archives() {
     let actual = HashMap::from([
@@ -398,6 +444,7 @@ mod tests {
     use cicada_client::entities::node::NodeListItem;
     let item =
       |inode: u64, parent: u64, name: &str, kind| NodeListItem {
+        checkpoint_retention: None,
         id: NodeId(format!("node_{inode}")),
         encryption_key_name: None,
         filesystem: cicada_client::entities::filesystem::FilesystemId(

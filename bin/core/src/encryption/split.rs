@@ -13,7 +13,7 @@ use cicada_client::entities::{
   EncryptedData,
   encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
 };
-use mogh_encryption::{EnvelopeEncryptedData, Key, Zeroizing, aead};
+use mogh_encryption::{Key, Zeroizing, aead};
 use mogh_error::{
   AddStatusCodeError as _,
   anyhow::{self, Context as _, anyhow},
@@ -24,8 +24,12 @@ use crate::db::query::encryption_key_part::{
   NewShare, ShareRow, list_shares, share_associated_data,
 };
 
-use super::keys::{
-  KEY_NOT_INITIALIZED, LoadedKey, encryption_keys, is_not_initialized,
+use super::{
+  envelope::{envelope_of, stored},
+  keys::{
+    KEY_NOT_INITIALIZED, LoadedKey, encryption_keys,
+    is_not_initialized,
+  },
 };
 
 /// The fewest parts a Split key takes: one part would hold the
@@ -70,19 +74,6 @@ pub fn combine<'a>(shares: impl IntoIterator<Item = &'a Key>) -> Key {
   Key::from_bytes(&mut master)
 }
 
-fn envelope_of(data: &EncryptedData) -> EnvelopeEncryptedData {
-  EnvelopeEncryptedData {
-    key: mogh_encryption::EncryptedData {
-      data: data.key.clone(),
-      nonce: data.key_nonce.clone(),
-    },
-    data: mogh_encryption::EncryptedData {
-      data: data.data.clone(),
-      nonce: data.data_nonce.clone(),
-    },
-  }
-}
-
 /// Opens the share stored at row `id` with its part.
 fn open_share(
   id: Uuid,
@@ -90,7 +81,7 @@ fn open_share(
   part: &Key,
 ) -> anyhow::Result<Key> {
   let plain = aead::envelope_decrypt(
-    &envelope_of(envelope),
+    &envelope_of(envelope.clone()),
     part,
     &share_associated_data(id),
   )?;
@@ -113,22 +104,16 @@ pub fn seal(
     .zip(&shares)
     .map(|((id, part), share)| -> anyhow::Result<NewShare> {
       let row = Uuid::now_v7();
-      let EnvelopeEncryptedData { key, data } =
-        aead::envelope_encrypt(
-          share.as_bytes(),
-          &part.key,
-          &share_associated_data(row),
-          part.cipher,
-        )?;
+      let envelope = aead::envelope_encrypt(
+        share.as_bytes(),
+        &part.key,
+        &share_associated_data(row),
+        part.cipher,
+      )?;
       Ok(NewShare {
         id: row,
         encryption_key: id.clone(),
-        envelope: EncryptedData {
-          key: key.data,
-          key_nonce: key.nonce,
-          data: data.data,
-          data_nonce: data.nonce,
-        },
+        envelope: stored(envelope),
       })
     })
     .collect::<anyhow::Result<Vec<_>>>()

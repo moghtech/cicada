@@ -413,10 +413,20 @@ impl DeviceConnection {
 
 /// Registers the connection, kicking any previous connection for
 /// the same device (newest wins: a restarted periphery must get in
-/// past its own half-dead old session).
+/// past its own half-dead old session). A periphery's connection
+/// then starts the trusted issuers reviewing tokens through it
+/// afresh, so a review which failed while it was away does not keep
+/// them unavailable (see
+/// [reviewer_connected](crate::auth::trusted_issuer::reviewer_connected)).
+/// After the insert: a review asking right away finds the
+/// connection. An application loader reviews nothing.
 pub fn insert(conn: Arc<DeviceConnection>) {
+  let reviewer = conn.agent.is_none().then(|| conn.device.id.clone());
   if let Some(old) = REGISTRY.insert(conn.device.id.0.clone(), conn) {
     old.cancel(Some(KICK_SUPERSEDED));
+  }
+  if let Some(device) = reviewer {
+    crate::auth::trusted_issuer::reviewer_connected(&device);
   }
 }
 
@@ -567,8 +577,21 @@ pub async fn persist_last_seen_all(conns: &[Arc<DeviceConnection>]) {
 
 /// Last persisted-at (unix seconds) per device for requests
 /// arriving OUTSIDE a websocket session — see [note_device_seen].
+/// An entry only matters within its throttle window: the flush loop
+/// drops the older ones ([forget_stale_http_last_seen]).
 static HTTP_LAST_SEEN: LazyLock<DashMap<String, i64>> =
   LazyLock::new(DashMap::new);
+
+/// Drops the [HTTP_LAST_SEEN] entries whose throttle window passed
+/// by `now` (unix seconds). They hold nothing: the device's next
+/// request persists its last_seen either way, as for a device never
+/// seen. Kept, every device that ever made a request stayed in the
+/// map until Core restarted, deleted ones included (an ephemeral
+/// device for each short lived job).
+fn forget_stale_http_last_seen(now: i64) {
+  let window = LAST_SEEN_FLUSH_INTERVAL.as_secs() as i64;
+  HTTP_LAST_SEEN.retain(|_, last| now - *last < window);
+}
 
 /// Records device liveness from an authenticated plain-HTTP
 /// request, so devices syncing over the http transport still
@@ -612,11 +635,14 @@ pub fn note_device_seen(device: &DeviceRecord) -> bool {
 }
 
 /// Periodically flushes connected devices' in-memory last_seen to
-/// the database. Spawned once at startup.
+/// the database, and forgets the plain-http sightings past their
+/// throttle window ([forget_stale_http_last_seen]). Spawned once at
+/// startup.
 pub async fn flush_last_seen_loop() {
   loop {
     tokio::time::sleep(LAST_SEEN_FLUSH_INTERVAL).await;
     persist_last_seen_all(&connections()).await;
+    forget_stale_http_last_seen(Utc::now().timestamp());
   }
 }
 
@@ -780,6 +806,27 @@ mod tests {
         .map(|id| EnvironmentId(id.to_string()))
         .collect(),
     }
+  }
+
+  /// The flush loop forgets the plain-http sightings past their
+  /// throttle window (a deleted device's among them) and keeps the
+  /// ones still throttling. The real clock: other tests' fresh
+  /// sightings stay as they are.
+  #[test]
+  fn http_last_seen_forgets_entries_past_their_window() {
+    let now = Utc::now().timestamp();
+    let window = LAST_SEEN_FLUSH_INTERVAL.as_secs() as i64;
+    let stale = String::from("dev_http_last_seen_test_stale");
+    let fresh = String::from("dev_http_last_seen_test_fresh");
+    HTTP_LAST_SEEN.insert(stale.clone(), now - window);
+    HTTP_LAST_SEEN.insert(fresh.clone(), now - window + 5);
+    forget_stale_http_last_seen(now);
+    assert!(!HTTP_LAST_SEEN.contains_key(&stale));
+    assert_eq!(
+      HTTP_LAST_SEEN.get(&fresh).map(|last| *last),
+      Some(now - window + 5)
+    );
+    HTTP_LAST_SEEN.remove(&fresh);
   }
 
   #[test]
