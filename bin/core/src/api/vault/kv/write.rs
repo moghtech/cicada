@@ -244,6 +244,7 @@ pub(super) async fn write_secret(
         data: Some(value),
         checkpoint_name: None,
         checkpoint_description: None,
+        checkpoint_retention: None,
       }
       .resolve(&write_args(&client, ip))
       .await;
@@ -271,17 +272,25 @@ pub(super) async fn write_secret(
     }
     Some(secret) => {
       let secret_id = secret.id.clone();
-      let res = crate::api::write::secret::update_secret_data(
-        &client,
-        UpdateSecretData {
-          id: secret.id,
-          data: value,
-          checkpoint_name: None,
-          checkpoint_description: None,
-        },
-        expected_version,
+      let (res, pruned) = query::checkpoint::collect_pruned(
+        crate::api::write::secret::update_secret_data(
+          &client,
+          UpdateSecretData {
+            id: secret.id,
+            data: value,
+            checkpoint_name: None,
+            checkpoint_description: None,
+          },
+          expected_version,
+        ),
       )
       .await;
+      audit::record_pruned_checkpoints(
+        "VaultKvWrite",
+        &client,
+        ip,
+        pruned,
+      );
       // The target id is known before the call: record it whether
       // or not the update succeeded.
       audit::record(

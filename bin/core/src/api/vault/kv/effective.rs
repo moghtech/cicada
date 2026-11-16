@@ -17,7 +17,6 @@ use cicada_client::entities::{
   provider::ProviderRecord,
   secret_mapping::SecretMappingRecord,
 };
-use mogh_error::AddStatusCodeError as _;
 use tracing::debug;
 
 use crate::{
@@ -115,24 +114,9 @@ pub(super) async fn find_effective(
   Ok(stored.map(|secret| Effective::Stored(Box::new(secret))))
 }
 
-/// A secret mapping's failure as the KV surface reports it, naming
-/// the mapping and keeping the failure's status, as the env file
-/// export does: a provider credential under a key awaiting
-/// initialization is the 409 a stored secret under that key gets,
-/// an unreachable key's KMS a 503, a refusal of the remote store a
-/// 400, and the Cicada provider hop limit a 508.
-pub(super) fn mapping_failure(
-  e: mogh_error::Error,
-  mapping: &SecretMappingRecord,
-  what: &str,
-) -> mogh_error::Error {
-  e.error
-    .context(format!(
-      "Secret mapping '{}' failed to {what}",
-      mapping.name
-    ))
-    .status_code(e.status)
-}
+/// A secret mapping's failure as the KV surface reports it (see
+/// [crate::secret_providers::mapping_failure]).
+pub(super) use crate::secret_providers::mapping_failure;
 
 /// The version a mapped value is served as: derived from the
 /// mapping's remote state, the metadata the environments'

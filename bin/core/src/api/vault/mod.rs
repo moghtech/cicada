@@ -50,8 +50,7 @@ use axum::{
   routing::get,
 };
 use mogh_auth_server::{
-  AuthImpl as _, RequestAuthentication,
-  middleware::check_cidr_whitelist, request_ip::RequestIp,
+  AuthImpl as _, RequestAuthentication, request_ip::RequestIp,
 };
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_error::{AddStatusCode as _, AddStatusCodeError as _};
@@ -84,7 +83,9 @@ mod kv;
 /// The db-backed KV handler suite, run from `crate::db::tests`'
 /// `full_db_suite` (the `kv` module is private to this one).
 #[cfg(test)]
-pub(crate) use kv::{vault_capability_suite, vault_kv_suite};
+pub(crate) use kv::{
+  vault_capability_suite, vault_kv_suite, vault_retention_suite,
+};
 #[cfg(test)]
 pub(crate) use test_suite::vault_auth_suite;
 
@@ -467,31 +468,51 @@ async fn authenticate(
       req.extensions_mut().insert(session);
       next.run(req).await
     }
-    Err(e) => {
-      debug!("VAULT AUTH FAILED | {:#}", e.error);
-      // Back off on rate limit instead of retrying.
-      if e.status == StatusCode::TOO_MANY_REQUESTS {
-        return VaultError::new(
-          StatusCode::TOO_MANY_REQUESTS,
-          "too many failed authentication attempts",
-        )
-        .into_response();
-      }
-      VaultError::new(StatusCode::FORBIDDEN, "permission denied")
-        .into_response()
-    }
+    Err(e) => token_refusal(e).into_response(),
   }
+}
+
+/// The token middleware's answer to a failed authentication: Vault's
+/// bare 403 "permission denied" for a refused token (the reason stays
+/// in Core's log), a 429 for the rate limiter's refusal (the client
+/// backs off rather than log in again). Core's own failure (a 5xx
+/// from the token, key or user lookups, say the database restarting)
+/// is no verdict on the token: answered as a server error, so a
+/// client does not discard a token that works again a minute later.
+/// The token routes have no layer hiding a server error's causes, so
+/// that answer is a fixed text and the causes go to the log. A
+/// database error the central mapping puts on the client (a value
+/// Postgres cannot store, say) is a refusal like any other.
+fn token_refusal(e: mogh_error::Error) -> VaultError {
+  let e = crate::db::sql::conflict_on_unique_violation(e);
+  if e.status.is_server_error() {
+    warn!("VAULT AUTH FAILED on Core's side | {:#}", e.error);
+    return VaultError::new(e.status, "internal error");
+  }
+  debug!("VAULT AUTH FAILED | {:#}", e.error);
+  // Back off on rate limit instead of retrying.
+  if e.status == StatusCode::TOO_MANY_REQUESTS {
+    return VaultError::new(
+      StatusCode::TOO_MANY_REQUESTS,
+      "too many failed authentication attempts",
+    );
+  }
+  VaultError::new(StatusCode::FORBIDDEN, "permission denied")
 }
 
 async fn client_for_request(
   headers: &HeaderMap,
   ip: IpAddr,
 ) -> mogh_error::Result<(Client, VaultSession)> {
+  // The client's to fix, not Core's failure (a 500 would be
+  // answered as one, see [token_refusal]).
   let token = headers
     .get("x-vault-token")
-    .context("Missing X-Vault-Token")?
+    .context("Missing X-Vault-Token")
+    .status_code(StatusCode::UNAUTHORIZED)?
     .to_str()
-    .context("X-Vault-Token is not valid UTF-8")?
+    .context("X-Vault-Token is not valid UTF-8")
+    .status_code(StatusCode::UNAUTHORIZED)?
     .trim();
 
   // A short lived token from AppRole login (or the write api's
@@ -573,18 +594,13 @@ async fn static_credential_client(
   };
   if cached {
     // Everything [get_client_from_auth] checks except the bcrypt
-    // compare, against the current rows.
+    // compare, against the current rows, through the same function
+    // as its api key path: a disabled or expired key is an authentic
+    // credential the cache entry vouches for, refused uncounted.
     let key = crate::db::query::api_key::find_api_key(key).await?;
-    crate::auth::api_key::verify_status(&key)?;
-    check_cidr_whitelist(ip, &key.cidr_whitelist)?;
-    let user =
-      crate::auth::middleware::authenticated_user(&key.user.0)
-        .await?;
-    check_cidr_whitelist(ip, &user.cidr_whitelist)?;
-    if !user.enabled {
-      return Err(crate::auth::middleware::user_not_enabled());
-    }
-    return Ok(Client::User(user));
+    return crate::auth::api_key::api_key_client(key, ip, true)
+      .await
+      .map(|authenticated| authenticated.client);
   }
 
   let Authenticated { client, .. } = get_client_from_auth(
@@ -769,20 +785,7 @@ async fn approle_login(
     &ip,
   )
   .await
-  .map_err(|e| {
-    debug!("VAULT APPROLE LOGIN FAILED | {:#}", e.error);
-    // The rate limiter's refusal is not a verdict on the
-    // credentials: pass the 429 through so the client backs off
-    // instead of treating its (possibly valid) role as invalid.
-    if e.status == StatusCode::TOO_MANY_REQUESTS {
-      VaultError::new(
-        StatusCode::TOO_MANY_REQUESTS,
-        "too many failed authentication attempts",
-      )
-    } else {
-      VaultError::bad_request("invalid role or secret ID")
-    }
-  })?;
+  .map_err(approle_refusal)?;
   record_approle_login(ip, &minted);
   let lease = lease_seconds(minted.expires);
   Ok(respond_auth(json!({
@@ -801,14 +804,32 @@ async fn approle_login(
   })))
 }
 
-/// Records a granted AppRole login like every other login (one
-/// `Login` per session or token granted): by the key's user,
-/// targeting the api key it came through (as a provider or issuer
-/// login targets those), stamped with when the token expires. The
-/// native `CreateApiToken` is recorded too (a `Create`, by the
-/// write dispatch), so the moment and ip a key minted a credential
-/// reach the trail either way. Refused logins are not recorded
-/// (Core's logs and rate limiting cover them), like the others.
+/// The AppRole login's answer to a failed mint: Vault's 400
+/// "invalid role or secret ID" for refused credentials, a 429 for
+/// the rate limiter's refusal (not a verdict on the credentials: the
+/// client backs off instead of treating its, possibly valid, role as
+/// invalid). Core's own failure (a 5xx from the key, user or token
+/// queries) is answered as itself: the role may be fine, and the
+/// route's [hiding_server_errors] layer keeps the causes out of the
+/// answer. A database error the central mapping puts on the client
+/// (a NUL in the role id, which Postgres cannot store) stays a
+/// refused credential. The limiter counted (or not) before this
+/// mapping runs.
+fn approle_refusal(e: mogh_error::Error) -> VaultError {
+  debug!("VAULT APPROLE LOGIN FAILED | {:#}", e.error);
+  let e = crate::db::sql::conflict_on_unique_violation(e);
+  if e.status.is_server_error() {
+    return VaultError::from(e);
+  }
+  if e.status == StatusCode::TOO_MANY_REQUESTS {
+    return VaultError::new(
+      StatusCode::TOO_MANY_REQUESTS,
+      "too many failed authentication attempts",
+    );
+  }
+  VaultError::bad_request("invalid role or secret ID")
+}
+
 /// The lease a login or renewal hands out: the seconds until the
 /// token expires, rounded up, so a token minted for an hour reports
 /// `3600` as Vault does, not the `3599` the milliseconds since the
@@ -819,6 +840,14 @@ fn lease_seconds(expires: chrono::DateTime<chrono::Utc>) -> i64 {
   (remaining + 999) / 1000
 }
 
+/// Records a granted AppRole login like every other login (one
+/// `Login` per session or token granted): by the key's user,
+/// targeting the api key it came through (as a provider or issuer
+/// login targets those), stamped with when the token expires. The
+/// native `CreateApiToken` is recorded too (a `Create`, by the
+/// write dispatch), so the moment and ip a key minted a credential
+/// reach the trail either way. Refused logins are not recorded
+/// (Core's logs and rate limiting cover them), like the others.
 fn record_approle_login(ip: IpAddr, minted: &MintedToken) {
   let Ok(id) = minted.user.id.to_u128() else {
     // An authenticated user always carries a well formed id.
@@ -1170,21 +1199,30 @@ mod tests {
   /// The hop count layer on the token routes refuses in the Vault
   /// dialect (a chain past the limit 508, a garbage header 400),
   /// and a read failing on the limit converts to 508, as the
-  /// native reads answer it.
+  /// native reads answer it. The requests carry what a calling
+  /// Core sends: the count with the chain of Core ids, one per Core
+  /// passed.
   #[tokio::test]
   async fn hop_limit_refusals_in_vault_dialect() {
     use axum::{body::Body, routing::get};
     use tower::ServiceExt as _;
+
+    use crate::clients::cicada::{HOPS_HEADER, MAX_HOPS, VIA_HEADER};
     let app = Router::new()
       .route("/secret/data/{*path}", get(|| async { StatusCode::OK }))
       .layer(axum::middleware::from_fn(hops));
-    let answer = async |hops: &str| {
+    let answer = async |hops: &str, cores: u8| {
+      let via = (0..cores)
+        .map(|i| format!("core{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
       let response = app
         .clone()
         .oneshot(
           axum::http::Request::builder()
             .uri("/secret/data/app/x")
-            .header(crate::clients::cicada::HOPS_HEADER, hops)
+            .header(HOPS_HEADER, hops)
+            .header(VIA_HEADER, via)
             .body(Body::empty())
             .unwrap(),
         )
@@ -1199,9 +1237,12 @@ mod tests {
         serde_json::from_slice::<serde_json::Value>(&body).ok(),
       )
     };
-    use crate::clients::cicada::MAX_HOPS;
-    assert_eq!(answer(&MAX_HOPS.to_string()).await.0, StatusCode::OK);
-    let (status, body) = answer(&(MAX_HOPS + 1).to_string()).await;
+    assert_eq!(
+      answer(&MAX_HOPS.to_string(), MAX_HOPS).await.0,
+      StatusCode::OK
+    );
+    let (status, body) =
+      answer(&(MAX_HOPS + 1).to_string(), MAX_HOPS + 1).await;
     assert_eq!(status, StatusCode::LOOP_DETECTED);
     let message =
       body.unwrap()["errors"][0].as_str().unwrap().to_string();
@@ -1209,7 +1250,7 @@ mod tests {
       message.contains(&format!("exceeds {MAX_HOPS} hops")),
       "{message}"
     );
-    let (status, body) = answer("many").await;
+    let (status, body) = answer("many", 1).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
       body.unwrap()["errors"],
@@ -1304,6 +1345,90 @@ mod tests {
     let (status, body) = answer("GET", "/secret/data/app/x").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(body.to_string().contains("db.internal"), "{body}");
+  }
+
+  /// Core's own failure under the AppRole login or the token
+  /// middleware (a 5xx from the key, user or token lookups) is a
+  /// server error, never "invalid role or secret ID" / "permission
+  /// denied": the credentials may be fine. Refusals keep Vault's
+  /// answers. The login's hiding layer trims the server error to its
+  /// top-level message; the token routes have none, so the middleware
+  /// answers a fixed text.
+  #[tokio::test]
+  async fn core_failures_are_no_credential_refusals() {
+    use axum::{body::Body, routing::post};
+    use tower::ServiceExt as _;
+    fn failed(status: StatusCode) -> mogh_error::Error {
+      anyhow!("db.internal:5432 refused the connection")
+        .context("Failed to query database for api key")
+        .status_code(status)
+    }
+    let answer = |e: VaultError| (e.status, e.errors);
+    let refused = |message: &str| vec![String::from(message)];
+
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+      assert_eq!(
+        answer(approle_refusal(failed(status))),
+        (
+          StatusCode::BAD_REQUEST,
+          refused("invalid role or secret ID")
+        )
+      );
+      assert_eq!(
+        answer(token_refusal(failed(status))),
+        (StatusCode::FORBIDDEN, refused("permission denied"))
+      );
+    }
+    let backoff = (
+      StatusCode::TOO_MANY_REQUESTS,
+      refused("too many failed authentication attempts"),
+    );
+    assert_eq!(
+      answer(approle_refusal(failed(StatusCode::TOO_MANY_REQUESTS))),
+      backoff
+    );
+    assert_eq!(
+      answer(token_refusal(failed(StatusCode::TOO_MANY_REQUESTS))),
+      backoff
+    );
+    for status in [
+      StatusCode::INTERNAL_SERVER_ERROR,
+      StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+      assert_eq!(approle_refusal(failed(status)).status, status);
+      assert_eq!(
+        answer(token_refusal(failed(status))),
+        (status, refused("internal error"))
+      );
+    }
+
+    // Through the login's layer: the top-level message only.
+    let app = hiding_server_errors(Router::new().route(
+      "/auth/approle/login",
+      post(async || -> Result<Response, VaultError> {
+        Err(approle_refusal(failed(
+          StatusCode::INTERNAL_SERVER_ERROR,
+        )))
+      }),
+    ));
+    let response = app
+      .oneshot(
+        axum::http::Request::post("/auth/approle/login")
+          .body(Body::empty())
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+      .await
+      .unwrap();
+    let body: serde_json::Value =
+      serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+      body,
+      json!({ "errors": ["Failed to query database for api key"] })
+    );
   }
 
   #[test]
@@ -1531,14 +1656,97 @@ mod test_suite {
       StatusCode::UNAUTHORIZED,
       "cached, key disabled",
     );
+    // The cache entry vouches for the secret, so the refusals of the
+    // disabled and of the expired key are of an authentic
+    // credential: uncounted, like on the bcrypt path. Past the
+    // attempt limit from one ip, a valid static token from that ip
+    // still passes (a pod polling with its revoked key does not
+    // lock out its node's other clients). From an ip of its own in
+    // the key's whitelist.
+    let config = crate::config::core_config();
+    if !config.auth_rate_limit_disabled {
+      const POLLER: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 212));
+      let attempts = config.auth_rate_limit_max_attempts as usize;
+      for attempt in 0..=attempts {
+        assert!(cached());
+        refused(
+          resolve(POLLER).await,
+          StatusCode::UNAUTHORIZED,
+          &format!("cached, key disabled, attempt {attempt}"),
+        );
+      }
+      query::api_key::update_api_key(UpdateApiKey {
+        id: key.id.clone(),
+        name: None,
+        enabled: Some(true),
+        cidr_whitelist: None,
+      })
+      .await
+      .unwrap();
+      let expire =
+        |expires_at: Option<chrono::DateTime<chrono::Utc>>| {
+          sqlx::query(
+            "UPDATE api_keys SET expires_at = $2 WHERE key = $1",
+          )
+          .bind(key.key.clone())
+          .bind(expires_at)
+          .execute(crate::db::pool())
+        };
+      expire(Some(chrono::Utc::now() - chrono::Duration::seconds(1)))
+        .await
+        .unwrap();
+      for attempt in 0..=attempts {
+        assert!(cached());
+        refused(
+          resolve(POLLER).await,
+          StatusCode::UNAUTHORIZED,
+          &format!("cached, key expired, attempt {attempt}"),
+        );
+      }
+      expire(None).await.unwrap();
+      assert!(resolve(POLLER).await.is_ok());
+      query::api_key::update_api_key(UpdateApiKey {
+        id: key.id.clone(),
+        name: None,
+        enabled: Some(false),
+        cidr_whitelist: None,
+      })
+      .await
+      .unwrap();
+    }
 
-    // The wrong secret is a different token string: never cached,
-    // always the bcrypt refusal.
+    // The wrong secret is a different token string: never cached.
     let mut wrong = HeaderMap::new();
     wrong.insert(
       "x-vault-token",
       HeaderValue::from_str(&format!("{}:nope", key.key)).unwrap(),
     );
+    // Guesses at a key that cannot authenticate (disabled here) are
+    // refused before any bcrypt, uncounted whatever the secret
+    // (mogh_auth_server 10, D-L2): never past the attempt limit, from
+    // an ip of their own.
+    let config = crate::config::core_config();
+    if !config.auth_rate_limit_disabled {
+      const DISABLED_GUESSER: IpAddr =
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
+      let attempts = config.auth_rate_limit_max_attempts as usize;
+      for attempt in 0..=attempts {
+        refused(
+          client_for_request(&wrong, DISABLED_GUESSER).await,
+          StatusCode::UNAUTHORIZED,
+          &format!("disabled key, wrong secret, attempt {attempt}"),
+        );
+      }
+    }
+    // The guesses below are at the usable key: the bcrypt refusal.
+    query::api_key::update_api_key(UpdateApiKey {
+      id: key.id.clone(),
+      name: None,
+      enabled: Some(true),
+      cidr_whitelist: None,
+    })
+    .await
+    .unwrap();
     refused(
       client_for_request(&wrong, TEST_IP).await,
       StatusCode::UNAUTHORIZED,

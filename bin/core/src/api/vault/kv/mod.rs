@@ -64,7 +64,9 @@ pub use list::metadata_root;
 
 /// Db-backed handler suite, see [tests].
 #[cfg(test)]
-pub(crate) use tests::{vault_capability_suite, vault_kv_suite};
+pub(crate) use tests::{
+  vault_capability_suite, vault_kv_suite, vault_retention_suite,
+};
 
 /// The checkpoint version queries are keyed by [CheckpointTarget].
 fn target(secret: &SecretId) -> CheckpointTarget {
@@ -88,12 +90,21 @@ const MAX_PATH_BYTES: usize = 4096;
 
 /// The `/`-separated segments of the path under `data/` etc.,
 /// which must name at least an environment. A path longer than
-/// [MAX_PATH_BYTES] is a 400 before it is split or looked up.
+/// [MAX_PATH_BYTES] is a 400 before it is split or looked up, and so
+/// is one holding a NUL (`%00` decodes to one): no environment or
+/// secret name has one, and Postgres text cannot hold it, so the
+/// prefix lookup would only fail in the database (whose error the
+/// answer would then carry).
 fn path_segments(path: &str) -> Result<Vec<&str>, VaultError> {
   if path.len() > MAX_PATH_BYTES {
     return Err(VaultError::bad_request(format!(
       "path too long: at most {MAX_PATH_BYTES} bytes"
     )));
+  }
+  if path.contains('\0') {
+    return Err(VaultError::bad_request(
+      "invalid path: NUL is not allowed",
+    ));
   }
   let path = path.trim_matches('/');
   if path.is_empty() {

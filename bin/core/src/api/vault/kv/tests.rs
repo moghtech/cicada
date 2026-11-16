@@ -268,13 +268,16 @@ pub(crate) async fn vault_kv_suite() {
   )
   .await
   .unwrap();
-  crate::encryption::encryption_keys().insert(
-    key.id.0.clone(),
-    mogh_encryption::Key::from_bytes(&mut [77; 32]),
-    Default::default(),
-  );
+  crate::encryption::encryption_keys()
+    .insert(
+      &key.id.0,
+      mogh_encryption::Key::from_bytes(&mut [77; 32]),
+      Default::default(),
+    )
+    .unwrap();
   let env =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("kv-env"),
       description: String::new(),
@@ -525,6 +528,37 @@ pub(crate) async fn vault_kv_suite() {
       assert!(error.contains(named), "{uri}: {body}");
       assert!(!error.contains("abc") && !error.contains("nope"));
     }
+    // A `%00` decodes to a NUL, which no text column holds: a Vault
+    // 400 for every method, before the path is looked up. (The
+    // lookup's failure mapped to a 400 too, but it carried the
+    // database's error and left one in the server's log.)
+    for (method, uri) in [
+      ("GET", "/secret/data/kv-env/app/a%00b"),
+      ("PUT", "/secret/data/kv-env/app/a%00b"),
+      ("DELETE", "/secret/data/kv-env%00/db"),
+      ("GET", "/secret/metadata/%00?list=true"),
+      ("LIST", "/secret/metadata/kv-env/%00"),
+    ] {
+      let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(r#"{"data": {"value": "x"}}"#))
+        .unwrap();
+      request.extensions_mut().insert(axum::extract::ConnectInfo(
+        std::net::SocketAddr::new(TEST_IP, 12345),
+      ));
+      let response = app.clone().oneshot(request).await.unwrap();
+      assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "{method} {uri}"
+      );
+      let body = response_json(response).await;
+      let error = body["errors"][0].as_str().unwrap_or_default();
+      assert!(error.contains("NUL"), "{method} {uri}: {body}");
+      assert!(!error.contains("database"), "{method} {uri}: {body}");
+    }
   }
 
   // LIST folds names at '/' the way Vault lists folders, both as
@@ -569,6 +603,7 @@ pub(crate) async fn vault_kv_suite() {
   // never reaches the parent's secret.
   let child =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(env.id.clone()),
       name: String::from("child"),
       description: String::new(),
@@ -792,11 +827,65 @@ pub(crate) async fn vault_kv_suite() {
     body_json(get(&nested, "kv-env/child/shared", None).await).await;
   assert_eq!(body["data"]["data"]["value"], "parent");
   // The child's own override is soft deleted meanwhile: the active
-  // ancestor beats it, versions and metadata included.
+  // ancestor beats it, versions and metadata included. To a client
+  // granted the child alone that is the current version only, the
+  // native rule: an inherited secret's history is the ancestor's,
+  // which GetCheckpoint / ListCheckpoints gate on the secret's own
+  // environment. Version 1 is the parent secret's current one.
   let body =
     body_json(get(&nested, "kv-env/child/shared", Some(1)).await)
       .await;
   assert_eq!(body["data"]["data"]["value"], "parent");
+  // A two version parent secret: through the child, the child-only
+  // reader gets the current value, by version too, and Vault's 404
+  // for the old one (a mapped value's answer); the metadata shows
+  // the one current version.
+  ok(put(&admin, "kv-env/rotated", write_body("leaked")).await);
+  ok(put(&admin, "kv-env/rotated", write_body("current")).await);
+  let body =
+    body_json(get(&nested, "kv-env/child/rotated", None).await).await;
+  assert_eq!(body["data"]["data"]["value"], "current");
+  assert_eq!(body["data"]["metadata"]["version"], 2);
+  let body =
+    body_json(get(&nested, "kv-env/child/rotated", Some(2)).await)
+      .await;
+  assert_eq!(body["data"]["data"]["value"], "current");
+  assert_eq!(
+    err_status(get(&nested, "kv-env/child/rotated", Some(1)).await),
+    StatusCode::NOT_FOUND
+  );
+  let body =
+    body_json(get_metadata(&nested, "kv-env/child/rotated").await)
+      .await;
+  assert_eq!(body["data"]["current_version"], 2);
+  assert_eq!(body["data"]["oldest_version"], 2);
+  assert_eq!(
+    body["data"]["versions"]
+      .as_object()
+      .unwrap()
+      .keys()
+      .collect::<Vec<_>>(),
+    ["2"]
+  );
+  // The holder of the read (and the list) on the parent itself gets
+  // the history through the child too, as it would natively.
+  let both = grouped_client("kv-both", "kv-both").await;
+  let both_policy =
+    policy("kv-both", vec![env.id.clone(), child.id.clone()], false)
+      .await
+      .unwrap();
+  let body =
+    body_json(get(&both, "kv-env/child/rotated", Some(1)).await)
+      .await;
+  assert_eq!(body["data"]["data"]["value"], "leaked");
+  let body =
+    body_json(get_metadata(&both, "kv-env/child/rotated").await)
+      .await;
+  assert_eq!(body["data"]["current_version"], 2);
+  assert_eq!(body["data"]["oldest_version"], 1);
+  query::policy::delete_policy(both_policy.id).await.unwrap();
+  ok(delete_metadata(&admin, "kv-env/rotated").await);
+  ok(delete_metadata(&admin, "kv-env/rotated").await);
   // Only active secrets are inherited: a secret soft deleted in
   // the parent (`gone`, two versions) shows neither its versions
   // nor its metadata through the child, to the child-only client
@@ -944,8 +1033,9 @@ pub(crate) async fn vault_kv_suite() {
       .unwrap()
       .is_none(),
   );
-  // Destroying a version removes its data for good, which takes an
-  // admin: the scoped writer gets Vault's 403 and the data stays,
+  // Destroying a version removes its data for good, which takes
+  // `checkpoint:delete` (the native gate), which the `writer` role
+  // lacks: the scoped writer gets Vault's 403 and the data stays,
   // while its soft delete and undelete work as before.
   for value in ["d1", "d2"] {
     body_json(
@@ -1011,6 +1101,7 @@ pub(crate) async fn vault_kv_suite() {
   // grandchild.
   let leaf =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(child.id.clone()),
       name: String::from("leaf"),
       description: String::new(),
@@ -1115,6 +1206,7 @@ pub(crate) async fn vault_kv_suite() {
   // `child/x` in the parent could never be addressed, since the
   // path `kv-env/child/x` resolves to the child.
   let err = CreateSecret {
+    checkpoint_retention: None,
     name: String::from("child/x"),
     environment: env.id.clone(),
     description: String::new(),
@@ -1515,7 +1607,7 @@ pub(crate) async fn vault_kv_suite() {
   .await
   .unwrap();
   query::checkpoint::create_checkpoint_on(
-    &mut *native,
+    &mut native,
     crate::encryption::encrypt_checkpoint(
       cicada_client::entities::checkpoint::CheckpointTarget::Secret(
         secret.id.clone(),
@@ -1536,8 +1628,12 @@ pub(crate) async fn vault_kv_suite() {
       put(&admin, "kv-env/app/cas-native", cas_body("vault", 1)).await
     })
   };
-  crate::db::tests::assert_blocked(&vault, "the Vault cas write")
-    .await;
+  crate::db::tests::assert_blocked(
+    &vault,
+    &[crate::db::tests::backend_pid(&mut native).await],
+    "the Vault cas write",
+  )
+  .await;
   native.commit().await.unwrap();
   let refused = match vault.await.unwrap() {
     Ok(res) => panic!("the cas write landed: {}", res.status()),
@@ -1830,6 +1926,7 @@ pub(crate) async fn vault_kv_suite() {
   let vault_provider = provider("kv-vault", vault.endpoint()).await;
   let map_root =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("kv-map"),
       description: String::new(),
@@ -1839,6 +1936,7 @@ pub(crate) async fn vault_kv_suite() {
     .unwrap();
   let map_child =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(map_root.id.clone()),
       name: String::from("child"),
       description: String::new(),
@@ -2142,6 +2240,7 @@ pub(crate) async fn vault_kv_suite() {
   let looping = provider("kv-looping", core.endpoint()).await;
   let loop_env =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: Some(map_root.id.clone()),
       name: String::from("loop"),
       description: String::new(),
@@ -2280,6 +2379,13 @@ fn paths_split_into_segments() {
       Err(e) => assert_eq!(e.status, StatusCode::BAD_REQUEST),
     }
   }
+  // A NUL anywhere (no text column can hold one).
+  for path in ["app/a\0b", "\0", "app\0/db", "/app/db\0/"] {
+    match path_segments(path) {
+      Ok(_) => panic!("{path:?} must be refused"),
+      Err(e) => assert_eq!(e.status, StatusCode::BAD_REQUEST),
+    }
+  }
 }
 
 #[test]
@@ -2325,7 +2431,8 @@ fn folders_lead_down_to_granted_environments() {
 /// and the metadata reads need `secret:list`, the reads
 /// `secret:read`, a write of a new name `secret:create` and of an
 /// existing one `secret:update`, delete `secret:delete`, undelete
-/// `secret:restore`, destroy `secret:purge`.
+/// `secret:restore`, destroy `checkpoint:delete` (the native removal
+/// of checkpoints, refused on an archived secret like it).
 pub(crate) async fn vault_capability_suite() {
   let admin = client("kv-cap-admin", true).await;
   // A group named otherwise than the environment: implied access
@@ -2335,6 +2442,7 @@ pub(crate) async fn vault_capability_suite() {
     crate::db::tests::seeded_memory_key("kv-cap-key", 132).await;
   let environment =
     query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
       parent: None,
       name: String::from("kv-cap"),
       description: String::new(),
@@ -2420,12 +2528,15 @@ pub(crate) async fn vault_capability_suite() {
   set(&[Capability::SecretRestore]).await;
   ok(undelete_path(&user, "kv-cap/a").await);
 
-  // Destroying versions removes their data for good:
-  // `secret:purge` alone does it.
-  let destroy_v1 = async || {
+  // Destroying versions removes their data for good, as the native
+  // DeleteCheckpoint does: `checkpoint:delete` does it (with the
+  // secret capability every Vault path takes to be seen, here
+  // `secret:list`, as the built-in `checkpoint-manager` holds).
+  // `secret:purge` (purging archived secrets) is not it.
+  let destroy_v1 = async |client: &Client| {
     super::delete::destroy(
       Method::POST,
-      Extension(user.clone()),
+      Extension(client.clone()),
       RequestIp(TEST_IP),
       VaultPath(String::from("kv-cap/a")),
       Bytes::from(json!({"versions": [1]}).to_string()),
@@ -2433,11 +2544,154 @@ pub(crate) async fn vault_capability_suite() {
     .await
   };
   set(&[Capability::SecretDelete, Capability::SecretRestore]).await;
-  assert_eq!(err_status(destroy_v1().await), forbidden);
+  assert_eq!(err_status(destroy_v1(&user).await), forbidden);
   set(&[Capability::SecretPurge]).await;
-  ok(destroy_v1().await);
+  assert_eq!(err_status(destroy_v1(&user).await), forbidden);
+  set(&[Capability::SecretList, Capability::CheckpointDelete]).await;
+  ok(destroy_v1(&user).await);
+  // An archived secret's checkpoints are the archive's, as natively:
+  // Vault's 404 to the holder, and "restore it first" (400) to an
+  // admin.
+  set(&[
+    Capability::SecretList,
+    Capability::CheckpointDelete,
+    Capability::SecretDelete,
+  ])
+  .await;
+  ok(delete(&user, "kv-cap/a").await);
+  assert_eq!(
+    err_status(destroy_v1(&user).await),
+    StatusCode::NOT_FOUND
+  );
+  assert_eq!(
+    err_status(destroy_v1(&admin).await),
+    StatusCode::BAD_REQUEST
+  );
 
   query::policy::delete_policy(policy.id).await.unwrap();
+  for _ in 0..2 {
+    query::environment::delete_environment(environment.id.clone())
+      .await
+      .unwrap();
+  }
+  crate::db::tests::purge_key(&key.id).await;
+}
+
+/// Checkpoint retention on the Vault surface (D-C10): the metadata
+/// reports the secret's resolved retention as `max_versions` (the
+/// secret's own, else its environment's, else Cicada's default, 0
+/// for every version kept); a write prunes the versions beyond it,
+/// and a pruned version reads as a version deleted through the
+/// native API. The environment level keeps its fixed 0.
+pub(crate) async fn vault_retention_suite() {
+  use cicada_client::api::write::{UpdateEnvironment, UpdateSecret};
+
+  let key =
+    crate::db::tests::seeded_memory_key("kv-ret-key", 133).await;
+  let environment =
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: String::from("kv-ret"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+      checkpoint_retention: Some(3),
+    })
+    .await
+    .unwrap();
+  let admin = client("kv-keep-operator", true).await;
+  for value in ["one", "two", "three", "four", "five", "six"] {
+    ok(put(&admin, "kv-ret/db", write_body(value)).await);
+  }
+  let metadata =
+    async || body_json(get_metadata(&admin, "kv-ret/db").await).await;
+  let body = metadata().await;
+  assert_eq!(body["data"]["max_versions"], 3);
+  assert_eq!(body["data"]["current_version"], 6);
+  // The create's checkpoint is unnamed (a Vault write names none):
+  // it counts, and went with the others beyond the newest 3.
+  let listed = body["data"]["versions"]
+    .as_object()
+    .unwrap()
+    .keys()
+    .cloned()
+    .collect::<Vec<_>>();
+  assert_eq!(listed, ["4", "5", "6"]);
+
+  // A pruned version (2) answers as one deleted through the native
+  // API (5).
+  let deleted = sqlx::query_scalar::<_, uuid::Uuid>(
+    "SELECT c.id FROM checkpoints c JOIN secrets s \
+    ON s.id = c.secret_id \
+    WHERE s.environment = $1 AND s.name = 'db' AND c.version = 5",
+  )
+  .bind(crate::db::sql::id_uuid(&environment.id).unwrap())
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  query::checkpoint::delete_checkpoint(
+    <cicada_client::entities::checkpoint::CheckpointId as
+      cicada_client::entities::typeid::ResourceId>::from_u128(
+      deleted.as_u128(),
+    )
+    .0,
+  )
+  .await
+  .unwrap();
+  let answer = |res: Result<Response, VaultError>| match res {
+    Ok(res) => panic!("expected an error, got {}", res.status()),
+    Err(e) => (e.status, e.errors),
+  };
+  let pruned = answer(get(&admin, "kv-ret/db", Some(2)).await);
+  assert_eq!(pruned.0, StatusCode::NOT_FOUND);
+  assert_eq!(pruned, answer(get(&admin, "kv-ret/db", Some(5)).await));
+
+  // The secret's own value wins, cleared it falls back to the
+  // environment's, then to Cicada's default.
+  let secret = query::secret::find_secret("db", &environment.id)
+    .await
+    .unwrap();
+  let update =
+    |retention: Option<u32>, clear: Option<bool>| UpdateSecret {
+      id: secret.id.clone(),
+      name: None,
+      environment: None,
+      description: None,
+      checkpoint_retention: retention,
+      clear_checkpoint_retention: clear,
+    };
+  query::secret::update_secret(
+    update(Some(0), None),
+    &environment.id,
+  )
+  .await
+  .unwrap();
+  assert_eq!(metadata().await["data"]["max_versions"], 0);
+  query::secret::update_secret(
+    update(None, Some(true)),
+    &environment.id,
+  )
+  .await
+  .unwrap();
+  assert_eq!(metadata().await["data"]["max_versions"], 3);
+  query::environment::update_environment(&UpdateEnvironment {
+    id: environment.id.clone(),
+    name: None,
+    parent: None,
+    description: None,
+    encryption_key: None,
+    checkpoint_retention: None,
+    clear_checkpoint_retention: Some(true),
+  })
+  .await
+  .unwrap();
+  assert_eq!(
+    metadata().await["data"]["max_versions"],
+    crate::config::core_config().default_checkpoint_retention
+  );
+  // The environment level is no secret: its fixed 0.
+  let body = body_json(get_metadata(&admin, "kv-ret").await).await;
+  assert_eq!(body["data"]["max_versions"], 0);
+
   for _ in 0..2 {
     query::environment::delete_environment(environment.id.clone())
       .await

@@ -14,6 +14,7 @@ use cicada_client::{
   api::write::{DeleteSecret, RestoreSecret},
   entities::{
     capability::Capability,
+    checkpoint::CheckpointTarget,
     environment::{EnvironmentId, EnvironmentRecord},
     log::{LogOperation, LogTargetKind},
   },
@@ -258,10 +259,14 @@ pub async fn undelete(
 /// an undelete restores the secret, never destroyed data. The
 /// current version is refused — the current value lives on the
 /// secret itself, so destroying its checkpoint would not remove
-/// it; delete the secret instead. Like the purge of an archived
-/// secret it takes `secret:purge` on the environment: a secret
-/// writer without it gets Vault's 403, and soft deletes /
-/// undeletes instead.
+/// it; delete the secret instead. It removes checkpoints' data,
+/// so it takes what the native removal (DeleteCheckpoint) takes,
+/// through the same gate (`ensure_on_container`):
+/// `checkpoint:delete` on the secret's environment (a secret writer
+/// without it gets Vault's 403, and soft deletes / undeletes
+/// instead), and an archived secret's checkpoints are the
+/// archive's (Vault's 404 to a non-admin, 400 "restore it first"
+/// to an admin).
 pub async fn destroy(
   method: Method,
   Extension(client): Extension<Client>,
@@ -284,17 +289,27 @@ pub async fn destroy(
     ));
   };
   let body = versions_body(&body)?;
-  if !access.allows(Capability::SecretPurge, &environment.id) {
+  // Before the lookup, like every Vault gate: a client without it
+  // cannot tell which names exist.
+  if !access.allows(Capability::CheckpointDelete, &environment.id) {
     return Err(VaultError::new(
       StatusCode::FORBIDDEN,
       "permission denied: destroying versions removes their data \
-       for good, which takes secret:purge (delete/ archives the \
+       for good, which takes checkpoint:delete (delete/ archives the \
        secret instead)",
     ));
   }
   let secret = query::secret::find_secret_any(&environment.id, &name)
     .await?
     .ok_or_else(VaultError::not_found)?;
+  crate::api::write::checkpoint::ensure_on_container(
+    &client,
+    &access,
+    &CheckpointTarget::Secret(secret.id.clone()),
+    Capability::CheckpointDelete,
+  )
+  .await
+  .map_err(kv_err)?;
   let (current, _) =
     query::checkpoint::current_version(&target(&secret.id)).await?;
   if body

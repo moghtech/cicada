@@ -243,9 +243,57 @@ async fn resolve_read(
   let id = secret.id.clone();
   let res = match version {
     None => read_current(secret).await,
-    Some(version) => read_version(secret, version).await,
+    Some(version) => {
+      match inherited_current(
+        access,
+        environment,
+        &secret,
+        Capability::SecretRead,
+      )
+      .await
+      {
+        Err(e) => Err(e),
+        // Any other version than the current one is Vault's 404,
+        // as for a mapped value.
+        Ok(Some((current, _))) if i64::from(current) != version => {
+          Err(
+            anyhow!("No such version")
+              .status_code(StatusCode::NOT_FOUND),
+          )
+        }
+        Ok(_) => read_version(secret, version).await,
+      }
+    }
   };
   (Some(id), res)
+}
+
+/// The inheritance rule of the version reads. A stored secret the
+/// path serves from an ancestor of the addressed environment is an
+/// inherited value: a client granted the child alone reads what the
+/// child serves, the current value, as the native export does. The
+/// secret's history is the ancestor's, which the native checkpoint
+/// reads gate on the secret's own environment (`secret:read` for a
+/// version, GetCheckpoint; `secret:list` for the version list,
+/// ListCheckpoints): without `capability` there, the current
+/// version (and when it was written) is all the path serves,
+/// Some. None: the secret is the addressed environment's own, or
+/// the client holds `capability` on its environment, and the whole
+/// chain is served.
+async fn inherited_current(
+  access: &Access,
+  environment: &EnvironmentRecord,
+  secret: &SecretRecord,
+  capability: Capability,
+) -> mogh_error::Result<Option<(i32, Option<Iso8601Timestamp>)>> {
+  if secret.environment.0 == environment.id.0
+    || access.allows(capability, &secret.environment)
+  {
+    return Ok(None);
+  }
+  Ok(Some(
+    query::checkpoint::current_version(&target(&secret.id)).await?,
+  ))
 }
 
 /// A mapped value at the version asked for: the one it has (or the
@@ -455,7 +503,9 @@ pub(super) async fn read_environment_metadata(
 /// archived secret, its current version reported deleted (never an
 /// ancestor's archived one). An archived secret's metadata is the
 /// archive's, like its versions: admins only, everyone else gets
-/// the 404 of a missing secret (see [read_secret]).
+/// the 404 of a missing secret (see [read_secret]). An ancestor's
+/// secret is reported as its one current version to a client
+/// without `secret:list` on the ancestor ([inherited_current]).
 pub(super) async fn read_metadata(
   client: &Client,
   access: &Access,
@@ -479,6 +529,19 @@ pub(super) async fn read_metadata(
     };
   hide_archived(client, secret.archived.is_some(), MISSING)
     .map_err(kv_err)?;
+  if let Some((current, written)) = inherited_current(
+    access,
+    environment,
+    &secret,
+    Capability::SecretList,
+  )
+  .await?
+  {
+    return Ok(respond(one_version_metadata(
+      current,
+      &written.unwrap_or(secret.updated_at),
+    )));
+  }
   // Destroyed versions stay listed, `destroyed: true`, like on
   // Vault.
   let versions =
@@ -487,6 +550,12 @@ pub(super) async fn read_metadata(
     versions.last().map(|(version, ..)| *version).unwrap_or(0);
   let oldest =
     versions.first().map(|(version, ..)| *version).unwrap_or(0);
+  // Vault's `max_versions`: the retention the secret's next write
+  // applies (0 keeps every version, as on Vault).
+  let max_versions =
+    query::checkpoint::resolved_retention(&target(&secret.id))
+      .await?
+      .unwrap_or_default();
   let versions = versions
     .into_iter()
     .map(|(version, created_at, destroyed)| {
@@ -512,7 +581,7 @@ pub(super) async fn read_metadata(
     "current_version": current,
     "custom_metadata": null,
     "delete_version_after": "0s",
-    "max_versions": 0,
+    "max_versions": max_versions,
     "oldest_version": oldest,
     "updated_time": ts(&secret.updated_at),
     "versions": versions,

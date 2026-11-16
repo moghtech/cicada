@@ -11,11 +11,13 @@
 //! Operator's `kubernetes` auth, Vault Agent's and the Vault CSI
 //! provider's `kubernetes` auto-auth) post a pod's service account
 //! token to as `{jwt, role}`, the body of the JWT login. The token
-//! is verified against the trusted issuer built from the cluster's
-//! keys, where Vault asks the cluster's TokenReview API: a token
-//! stays valid until it expires, however its pod fares, so the
-//! projected token and the rule's ttl should stay short. `role`
-//! names the issuer's rule, as it names a role on Vault.
+//! is verified by the trusted issuer of the cluster: by its keys
+//! (discovery or static keys), or by the cluster's TokenReview API
+//! for a token review issuer, exactly as `POST /auth/token`
+//! verifies it. The Cicada token the login returns lives for the
+//! rule's ttl, however the pod fares, so the projected token and
+//! the rule's ttl should stay short. `role` names the issuer's
+//! rule, as it names a role on Vault.
 //!
 //! The login is the RFC 8693 exchange of the auth server's
 //! `POST /auth/token` (which verifies the token against the

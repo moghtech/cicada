@@ -102,7 +102,8 @@ pub(super) async fn list_names(
       .filter_map(&fold),
   );
   // The environment's own mappings' names: the ones the env file
-  // export carries (`representable_env_name`), like its reads.
+  // export carries, like its reads (`served_names`, the rule
+  // ListSecrets lists them by too).
   let chains = query::secret_mapping::mappings_for_environments(
     std::slice::from_ref(&environment.id),
   )
@@ -110,16 +111,15 @@ pub(super) async fn list_names(
   if let Some(mappings) = chains.get(&environment.id.0) {
     for (mapping, provider) in mappings {
       let names =
-        crate::secret_providers::mapping_names(mapping, provider)
+        crate::secret_providers::served_names(mapping, provider)
           .await
           .map_err(|e| mapping_failure(e, mapping, "enumerate"))?;
       keys.extend(
         names
           .into_iter()
           .filter(|name| {
-            crate::env_file::representable_env_name(name)
-              && !shadowing
-                .contains(name.split('/').next().unwrap_or(name))
+            !shadowing
+              .contains(name.split('/').next().unwrap_or(name))
           })
           .filter_map(&fold),
       );
