@@ -1,12 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fakeLoginTokens } from "@/test/login-tokens";
-import {
-  draftStorageKey,
-  purgeDrafts,
-  purgeLegacyDrafts,
-  useDraft,
-} from "./drafts";
+import { draftStorageKey, purgeDrafts, useDraft } from "./drafts";
 
 const mocks = vi.hoisted(() => ({
   /** What the mocked auth client exposes as `LOGIN_TOKENS`. */
@@ -151,25 +146,5 @@ describe("purgeDrafts", () => {
       ),
     ).toEqual([]);
     expect(localStorage.getItem("data-table-users-table-v2")).toBe("[]");
-  });
-
-  it("removes the drafts older versions kept for every account", () => {
-    const legacy = [
-      "create-policy-draft-v1",
-      "create-encryption-key-draft-v4-kp_1",
-      "policy_1-update-v1",
-      "node-n_1-config-v1",
-      "filesystem-fs_1-config-v1",
-      "node-n_1-environments-v1",
-      "secret_1-edit-v1",
-    ];
-    for (const key of legacy) localStorage.setItem(key, "{}");
-    localStorage.setItem("u1-notifications-seen-v1", "x");
-    localStorage.setItem("omnisearch.clearOnClose", "true");
-    purgeLegacyDrafts();
-    expect(Object.keys(localStorage).sort()).toEqual([
-      "omnisearch.clearOnClose",
-      "u1-notifications-seen-v1",
-    ]);
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DISK_PATH_ADMIN,
   HOST_PATH_ADMIN,
+  diskKeyNameError,
   diskPathError,
   hostFileOption,
   hostPathDescription,
@@ -60,6 +61,38 @@ describe("diskPathError", () => {
 
   it("lets an admin use an absolute path", () => {
     expect(diskPathError("/var/lib/cicada/disk.key", true)).toBeNull();
+  });
+
+  // Core's `ensure_relative_key_path`: a relative path stays in the
+  // key directory (`Path::components` on Linux: `/` separates).
+  it.each(["../other.ec", "team/../../other.ec", "team/..", " .. "])(
+    "refuses the relative path %j, which leaves the key directory",
+    (path) => {
+      for (const admin of [false, true]) {
+        expect(diskPathError(path, admin)).toMatch(/cannot hold '\.\.'/);
+      }
+    },
+  );
+
+  it.each(["...", "team/..prod.ec", "a\\..\\b.ec"])(
+    "takes the relative path %j, one Core takes",
+    (path) => expect(diskPathError(path, false)).toBeNull(),
+  );
+});
+
+describe("diskKeyNameError", () => {
+  it.each(["team/prod", ".", "..", " .. ", "/abs"])(
+    "refuses the name %j without a path",
+    (name) => {
+      expect(diskKeyNameError(name, "")).toMatch(/single path component/);
+      expect(diskKeyNameError(name, "  ")).toMatch(/single path component/);
+    },
+  );
+
+  it("takes any name with a path, and a single component without", () => {
+    expect(diskKeyNameError("team/prod", "team/prod.ec")).toBeNull();
+    expect(diskKeyNameError(" prod ", "")).toBeNull();
+    expect(diskKeyNameError("...", "")).toBeNull();
   });
 });
 

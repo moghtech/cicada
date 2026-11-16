@@ -28,15 +28,6 @@ export function draftStorageKey(userId: string, name: string): string {
   return `${DRAFT_PREFIX}${userId}:${name}`;
 }
 
-/** The keys under which older versions kept their drafts for whoever
- * used the browser: never read now, removed on sight. */
-const LEGACY_DRAFT_KEYS = [
-  /^create-[a-z-]+-draft-v\d+(-.+)?$/,
-  /-update-v1$/,
-  /^(node|filesystem)-.+-(config|environments)-v1$/,
-  /-edit-v1$/,
-];
-
 /** The stored keys (this tab's own while localStorage is blocked). */
 function storageKeys(): string[] {
   try {
@@ -48,16 +39,6 @@ function storageKeys(): string[] {
 
 function removeKeys(keys: string[]) {
   for (const key of keys) writeRaw(key, null);
-}
-
-/** Removes the drafts older versions kept unscoped (by every account
- * of the browser). */
-export function purgeLegacyDrafts() {
-  removeKeys(
-    storageKeys().filter((key) =>
-      LEGACY_DRAFT_KEYS.some((legacy) => legacy.test(key)),
-    ),
-  );
 }
 
 /**
@@ -76,7 +57,6 @@ export function purgeDrafts(userIds: string[]) {
         : prefixes.some((prefix) => key.startsWith(prefix)),
     ),
   );
-  purgeLegacyDrafts();
 }
 
 // The drafts' store: localStorage, followed in this tab (the setter

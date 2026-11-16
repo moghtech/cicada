@@ -16,8 +16,13 @@ const EXPIRES_HOURS = {
 export type ExpiresOption = keyof typeof EXPIRES_HOURS;
 
 /** The unix millisecond timestamp `option` means, counted from now;
- * 0 for `Never`. */
+ * 0 for `Never`. Throws on anything but a preset (a blanked select's
+ * `null`, a stale draft's preset): 0 is the api's "no expiry", so an
+ * unknown value read as 0 would create a key that never expires. */
 export function expiresTimestamp(option: ExpiresOption): number {
+  if (typeof option !== "string" || !Object.hasOwn(EXPIRES_HOURS, option)) {
+    throw new Error(`Unknown expiry preset: ${String(option)}`);
+  }
   const hours = EXPIRES_HOURS[option];
   return hours ? Date.now() + hours * 60 * 60 * 1000 : 0;
 }

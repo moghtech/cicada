@@ -34,18 +34,36 @@ export function nameLengthError(trimmed: string, max: number): string | null {
  * line break, a tab, a terminal escape. */
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
+/** What Core trims off a name: Rust's `str::trim`, Unicode
+ * White_Space. Unlike JavaScript's `trim` it takes NEL (U+0085, a
+ * control character) and keeps the byte order mark. */
+const CORE_TRIM =
+  /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+
+/**
+ * Core's refusal of a control character in a name
+ * (`refuse_control_characters`): the names reach log lines, where a
+ * line break or a terminal escape would forge or garble them. A plain
+ * name, a label, a node's, a secret's, an environment's and a
+ * filesystem's take it (the last four after their own line break
+ * refusal). Looks at the name as Core trims it, so a NEL around it is
+ * no refusal.
+ */
+export function controlCharacterError(name: string): string | null {
+  return CONTROL.test(name.replace(CORE_TRIM, ""))
+    ? "Name cannot contain control characters (line breaks, tabs, escapes)"
+    : null;
+}
+
 /**
  * The name of what no grammar addresses by path, an encryption key or
  * a provider (`validate_plain_name`): not
- * empty, and no control character (the name reaches log lines).
+ * empty, and no control character ({@link controlCharacterError}).
  */
 export function plainNameError(name: string): string | null {
   const trimmed = name.trim();
   if (!trimmed) return "Name cannot be empty";
-  if (CONTROL.test(trimmed)) {
-    return "Name cannot contain control characters (line breaks, tabs, escapes)";
-  }
-  return null;
+  return controlCharacterError(name);
 }
 
 /**
@@ -99,13 +117,14 @@ export function pathComponentError(name: string): string | null {
 
 /**
  * A node's name, a file's or a folder's (`validate_node_name`): a
- * path component ({@link pathComponentError}) other than `*`. In a
+ * path component ({@link pathComponentError}) without a control
+ * character ({@link controlCharacterError}), other than `*`. In a
  * policy's path entry (`<filesystem id>/<path>/*`) a trailing `*` is
  * everything below the folder, so no node is named it. A filesystem
  * or an environment may still be.
  */
 export function nodeNameError(name: string): string | null {
-  const component = pathComponentError(name);
+  const component = pathComponentError(name) ?? controlCharacterError(name);
   if (component) return component;
   if (name.trim() === "*") {
     return "Name cannot be '*' (in a policy's path entry a trailing '*' is everything below the folder)";
@@ -149,8 +168,10 @@ export const ENVIRONMENT_NAME_RESERVED = ["+", ",", "&", "|", ";", "?", "="];
 /**
  * Core's rule for an environment's leaf name, one path segment
  * ({@link pathComponentError}: at most 255 bytes too), without a line
- * break or a {@link ENVIRONMENT_NAME_RESERVED} separator. Returns the
- * error message to show, or null when the name is valid.
+ * break, a {@link ENVIRONMENT_NAME_RESERVED} separator or another
+ * control character ({@link controlCharacterError}). Returns the
+ * error message to show, or null when the name is valid. Like Core,
+ * for new names: a rename re-sending the name is no rename.
  */
 export function validateEnvironmentName(name: string): string | null {
   const component = pathComponentError(name);
@@ -161,7 +182,7 @@ export function validateEnvironmentName(name: string): string | null {
   if (reserved) {
     return `Name cannot contain '${reserved}' (${ENVIRONMENT_NAME_RESERVED.join(" ")} separate environment lists)`;
   }
-  return null;
+  return controlCharacterError(name);
 }
 
 /** The characters Core refuses in a filesystem name: they separate
@@ -173,9 +194,11 @@ export const FILESYSTEM_NAME_RESERVED = [",", "|", ";", "?"];
 /**
  * Core's filesystem name rule, the mount directory's single path
  * component ({@link pathComponentError}: at most 255 bytes too),
- * without a line break or a {@link FILESYSTEM_NAME_RESERVED}
- * separator. Returns the error message to show, or null when the name
- * is valid.
+ * without a line break, a {@link FILESYSTEM_NAME_RESERVED} separator
+ * or another control character ({@link controlCharacterError}).
+ * Returns the error message to show, or null when the name is valid.
+ * Like Core, for new names: a rename re-sending the name is no
+ * rename.
  */
 export function validateFilesystemName(name: string): string | null {
   const component = pathComponentError(name);
@@ -186,14 +209,15 @@ export function validateFilesystemName(name: string): string | null {
   if (reserved) {
     return `Name cannot contain '${reserved}' (${FILESYSTEM_NAME_RESERVED.join(" ")} separate mount specs)`;
   }
-  return null;
+  return controlCharacterError(name);
 }
 
 /**
  * Core's secret name rule: what an env file can carry (trimmed, not
  * empty, no `=` or line breaks, not starting with `#`, `export ` or a
- * byte order mark), and no `:`, which every interpolation mode reads
- * as the start of the missing value behaviour (`[[NAME:-default]]`).
+ * byte order mark), no `:`, which every interpolation mode reads
+ * as the start of the missing value behaviour (`[[NAME:-default]]`),
+ * and no other control character ({@link controlCharacterError}).
  * At most 1024 bytes (a Vault style path holds several components).
  * Returns the error message to show, or null when the name is valid.
  */
@@ -216,6 +240,31 @@ export function validateSecretName(name: string): string | null {
   }
   if (trimmed.includes(":")) {
     return "Name cannot contain ':' (it separates the name from the missing value behaviour in templates)";
+  }
+  return controlCharacterError(name);
+}
+
+/** The longest username Core takes, in characters. */
+export const MAX_USERNAME_LENGTH = 100;
+
+/**
+ * Core's username rule (the auth server's `validate_username`, which
+ * Cicada's CreateUser and UpdateUsername apply): 1 to 100 characters
+ * of `[a-zA-Z0-9._@-]`, and not 24 hex digits (an id's shape: a
+ * lookup by id or name must not take one for the other). Unlike the
+ * other names it is not trimmed: a space is refused like any other
+ * character. Returns the message to show, or null when Core takes it.
+ */
+export function usernameError(username: string): string | null {
+  if (!username) return "Username cannot be empty";
+  if ([...username].length > MAX_USERNAME_LENGTH) {
+    return `Username can be at most ${MAX_USERNAME_LENGTH} characters`;
+  }
+  if (!/^[a-zA-Z0-9._@-]+$/.test(username)) {
+    return "Only alphanumeric characters, underscores, hyphens, dots, and @ are allowed";
+  }
+  if (/^[0-9a-fA-F]{24}$/.test(username)) {
+    return "Username cannot be 24 hex digits, the shape of an id";
   }
   return null;
 }

@@ -4,7 +4,8 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CapabilityName } from "./capabilities";
+import { CAPABILITIES, ROLES } from "@/test/catalog";
+import { type CapabilityName, impliedCapabilities } from "./capabilities";
 import {
   allows,
   allowsBelow,
@@ -21,6 +22,8 @@ import {
   type MyAccess,
   nodePath,
   reachesPolicy,
+  renameNamingRule,
+  restoreNamingRule,
   touches,
   useMyAccess,
 } from "./access";
@@ -492,26 +495,98 @@ describe("nodes by path", () => {
 
 describe("the naming rule", () => {
   const ON = { users: true, devices: true };
+  const DEVICES = { users: false, devices: true };
   const OFF = { users: false, devices: false };
+  /** The reader role on `environment` and on `filesystem`: what
+   * implied group access hands a group's users there. */
+  const readerOn = (environment: string, filesystem: string) => [
+    grant("secret:list", [environment]),
+    grant("secret:read", [environment]),
+    grant("environment:list", [environment]),
+    grant("mapping:list", [environment]),
+    grant("file:list", [filesystem]),
+    grant("file:read", [filesystem]),
+    grant("filesystem:list", [filesystem]),
+  ];
 
-  it("takes the read a name gives while implied group access is on", () => {
-    const access = member(
+  /** A name hands a group of it every capability implied access
+   * gives there, not the value read alone (Core's `may_name`). */
+  it("takes every capability a name gives while implied group access is on", () => {
+    const access = member(...readerOn("env_named", "fs_named"));
+    expect(mayName(access, "secret:read", "env_named", ON)).toBe(true);
+    expect(mayName(access, "file:read", "fs_named", ON)).toBe(true);
+    expect(mayName(access, "secret:read", "env_other", ON)).toBe(false);
+    expect(mayName(access, "file:read", "fs_other", ON)).toBe(false);
+
+    // The value read alone no longer names.
+    const reads = member(
       grant("secret:read", ["env_named"]),
       grant("file:read", ["fs_named"]),
     );
-    expect(mayName(access, "secret:read", "env_named", ON)).toBe(true);
-    expect(mayName(access, "secret:read", "env_other", ON)).toBe(false);
-    expect(mayName(access, "file:read", "fs_other", ON)).toBe(false);
-    // On for devices alone, a group still reads by name.
-    expect(
-      mayName(access, "file:read", "fs_other", {
-        users: false,
-        devices: true,
-      }),
-    ).toBe(false);
+    expect(mayName(reads, "secret:read", "env_named", ON)).toBe(false);
+    expect(mayName(reads, "file:read", "fs_named", ON)).toBe(false);
+
     // Off, a name gives nothing.
-    expect(mayName(access, "secret:read", "env_other", OFF)).toBe(true);
-    expect(mayName(access, "file:read", "fs_other", OFF)).toBe(true);
+    expect(mayName(reads, "secret:read", "env_other", OFF)).toBe(true);
+    expect(mayName(reads, "file:read", "fs_other", OFF)).toBe(true);
+  });
+
+  /** On for devices alone, a group's devices get the capabilities a
+   * device can hold: the secret and file ones, and filesystem:list. */
+  it("takes the device capabilities while implied access is on for devices alone", () => {
+    const devices = member(
+      grant("secret:list", ["env_named"]),
+      grant("secret:read", ["env_named"]),
+      grant("file:list", ["fs_named"]),
+      grant("file:read", ["fs_named"]),
+      grant("filesystem:list", ["fs_named"]),
+    );
+    expect(mayName(devices, "secret:read", "env_named", DEVICES)).toBe(true);
+    expect(mayName(devices, "file:read", "fs_named", DEVICES)).toBe(true);
+    // The users' share needs the lists a device cannot hold.
+    expect(mayName(devices, "secret:read", "env_named", ON)).toBe(false);
+    expect(
+      mayName(
+        member(
+          grant("file:list", ["fs_named"]),
+          grant("file:read", ["fs_named"]),
+        ),
+        "file:read",
+        "fs_named",
+        DEVICES,
+      ),
+    ).toBe(false);
+  });
+
+  it("names what a rename and a restore take", () => {
+    expect(renameNamingRule("secret:read", ON)).toBe(
+      "A group named like the environment's path reads it without a policy: renaming it takes secret:list, secret:read, environment:list and mapping:list on it and on every environment below it.",
+    );
+    expect(renameNamingRule("file:read", DEVICES)).toBe(
+      "A group named like the filesystem reads it without a policy: renaming it takes file:list, file:read and filesystem:list on it.",
+    );
+    expect(restoreNamingRule("secret:read", DEVICES)).toBe(
+      "A group named like the environment's path reads it without a policy: restoring it takes secret:list and secret:read on it.",
+    );
+  });
+
+  /** Core takes the `reader` role's capabilities of the resource's
+   * kind: the UI's list follows the role's definition. */
+  it("takes the reader role's capabilities of each kind", () => {
+    const reader = ROLES.find((role) => role.name === "reader")!;
+    const kindOf = (capability: string) =>
+      CAPABILITIES.find((entry) => entry.capability === capability)?.scope_kind;
+    expect(impliedCapabilities("secret:read", ON)).toEqual(
+      reader.capabilities.filter(
+        (capability) => kindOf(capability) === Types.ScopeKind.Environment,
+      ),
+    );
+    expect(impliedCapabilities("file:read", ON)).toEqual(
+      reader.capabilities.filter(
+        (capability) => kindOf(capability) === Types.ScopeKind.Filesystem,
+      ),
+    );
+    expect(impliedCapabilities("file:read", OFF)).toEqual([]);
   });
 
   it("lets an admin name anything", () => {

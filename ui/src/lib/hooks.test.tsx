@@ -582,6 +582,29 @@ describe("useNodeAncestors", () => {
       expect(result.current.data?.[1]).toEqual({ inode: 3, name: "services" }),
     );
   });
+
+  /** The files below a folder inherit its checkpoint retention: the
+   * walk carries it, so no other read finds it. */
+  it("carries each folder's own checkpoint retention", async () => {
+    mocks.read.mockImplementation(async (type, params) => {
+      if (type !== "FindNodeMetadata") {
+        throw new Error(`unexpected read ${type}`);
+      }
+      const { inode } = params as { inode: number };
+      return inode === 3
+        ? { inode: 3, name: "apps", parent: 2, checkpoint_retention: 0 }
+        : { inode: 2, name: "config", parent: 1, checkpoint_retention: 4 };
+    });
+    const { wrapper } = queryWrapper();
+    const node = { filesystem: "fs-1", inode: 4, parent: 3 } as never;
+    const { result } = renderHook(() => useNodeAncestors(node), { wrapper });
+    await waitFor(() =>
+      expect(result.current.data).toEqual([
+        { inode: 2, name: "config", checkpoint_retention: 4 },
+        { inode: 3, name: "apps", checkpoint_retention: 0 },
+      ]),
+    );
+  });
 });
 
 describe("useResetOnUserChange", () => {
@@ -679,6 +702,25 @@ describe("secret material in the query client (C8-2)", () => {
       expect(client.getMutationCache().getAll()).toHaveLength(0),
     );
     expect(result.current.variables).toBeUndefined();
+  });
+
+  // The hooks are mogh_ui's `useSecretMutation`: a settled write
+  // leaves the cache at once under any query client, not only under
+  // the app's `gcTime: 0` default.
+  it("forgets a settled write under a query client of its own defaults", async () => {
+    mocks.write.mockResolvedValue({ id: "s1", data: "hunter2" });
+    const { client, wrapper } = queryWrapper();
+    const { result } = renderHook(
+      () => ({ one: useWrite("UpdateSecretData"), any: useWriteAny() }),
+      { wrapper },
+    );
+    await act(() => result.current.one.mutateAsync({ id: "s1", data: "x" }));
+    await act(() =>
+      result.current.any.write("UpdateSecretData", { id: "s1", data: "y" }),
+    );
+    await waitFor(() =>
+      expect(client.getMutationCache().getAll()).toHaveLength(0),
+    );
   });
 
   it("keeps overlapping and following writes until they settle", async () => {
@@ -817,6 +859,16 @@ describe("awaitsKeyInitialization", () => {
         refusal(
           409,
           "Encryption key 'k' awaits initialization: the contents of file 'a' cannot be read until it is initialized",
+          ["Encryption key not initialized"],
+        ),
+      ),
+    ).toBe(true);
+    // A secret's value (GetSecret, FindSecret) as Core words it.
+    expect(
+      awaitsKeyInitialization(
+        refusal(
+          409,
+          "Encryption key 'k' awaits initialization: the value of secret 'DB_URL' cannot be read until it is initialized",
           ["Encryption key not initialized"],
         ),
       ),

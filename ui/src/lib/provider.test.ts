@@ -132,6 +132,31 @@ describe("endpointError", () => {
     expect(endpointError(Cicada, "file:///srv/cicada", true)).toMatch(/https/);
     expect(endpointError(Cicada, "http://cicada.internal", false)).toBeNull();
   });
+
+  // Core's `ensure_kind_endpoint`: the ssh rule comes before the
+  // userinfo rule, which would steer `ssh://git@host` at the
+  // credential fields.
+  it.each(["ssh://git@github.com/org/repo", " SSH://github.com/org/repo"])(
+    "refuses the ssh endpoint %j on Git, for an admin too",
+    (endpoint) => {
+      for (const admin of [false, true]) {
+        expect(endpointError(Git, endpoint, admin)).toMatch(
+          /^'ssh:\/\/' endpoints are not supported on Git providers/,
+        );
+      }
+    },
+  );
+
+  it.each(["http://git.internal", "HTTP://git.internal/org/repo"])(
+    "refuses the cleartext endpoint %j on Git, for an admin too",
+    (endpoint) => {
+      for (const admin of [false, true]) {
+        expect(endpointError(Git, endpoint, admin)).toMatch(
+          /^Cleartext 'http:\/\/' endpoints are not supported on Git providers/,
+        );
+      }
+    },
+  );
 });
 
 describe("providerHttpWarning", () => {

@@ -10,7 +10,9 @@ import { QueryClient } from "@tanstack/react-query";
  * once. React Query keeps a finished mutation for 5 minutes by
  * default, so an unobserved one is dropped at once instead: nothing
  * reads a finished write later, and `useWrite` lets go of a settled
- * one as soon as its callbacks ran (`useForgetSettled`).
+ * one as soon as its callbacks ran (mogh_ui's `useSecretMutation`,
+ * which sets the same `gcTime` on its own mutations; the default
+ * here covers any other mutation too).
  */
 export function newQueryClient(): QueryClient {
   return new QueryClient({

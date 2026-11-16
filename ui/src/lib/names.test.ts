@@ -9,7 +9,12 @@ import {
   pathComponentError,
   plainNameError,
   roleNameError,
+  usernameError,
+  validateEnvironmentName,
+  validateFilesystemName,
+  validateSecretName,
 } from "./names";
+import { validateRemoteEnvironmentRef } from "./environment";
 
 describe("node names and path entries", () => {
   /** In a policy's path entry a trailing `*` is everything below
@@ -60,7 +65,63 @@ describe("name rules (Core's names.rs)", () => {
       expect(rule("a\u001bb")).toMatch(/control characters/);
       // Any printable character is fine.
       expect(rule("a/b, c|d;e")).toBeNull();
+      // Core trims a NEL around the name (Rust's trim): no refusal.
+      expect(rule("ops\u0085")).toBeNull();
     }
+  });
+
+  /** A node's and a secret's name reach log lines raw: Core refuses
+   * a control character in a new one (`refuse_control_characters`). */
+  it("refuses control characters in node and secret names", () => {
+    for (const name of [
+      "a\tb",
+      "a\u001bb",
+      "a\u007fb",
+      "a\u0085b",
+      "a\u009bb",
+    ]) {
+      expect(nodeNameError(name)).toBe(
+        "Name cannot contain control characters (line breaks, tabs, escapes)",
+      );
+      expect(validateSecretName(name.toUpperCase())).toBe(
+        "Name cannot contain control characters (line breaks, tabs, escapes)",
+      );
+    }
+    // Inside a path entry's component too.
+    expect(entryPathError("certs/a\u001bb")).toMatch(/control characters/);
+    // A secret's line breaks keep their env file refusal.
+    expect(validateSecretName("A\nB")).toBe("Name cannot contain line breaks");
+    // Trimmed as Core trims, around the name.
+    expect(nodeNameError(" app.env\t")).toBeNull();
+    expect(nodeNameError("app.env\u0085")).toBeNull();
+    expect(validateSecretName("\tDB_URL ")).toBeNull();
+  });
+
+  /** Core refuses a control character in a new environment or
+   * filesystem name too, line breaks with their separator message. */
+  it("refuses control characters in environment and filesystem names", () => {
+    for (const rule of [validateEnvironmentName, validateFilesystemName]) {
+      for (const name of [
+        "a\tb",
+        "a\u001bb",
+        "a\u007fb",
+        "a\u0085b",
+        "a\u009bb",
+      ]) {
+        expect(rule(name)).toBe(
+          "Name cannot contain control characters (line breaks, tabs, escapes)",
+        );
+      }
+      expect(rule("a\nb")).toBe("Name cannot contain line breaks");
+      expect(rule("a\rb")).toBe("Name cannot contain line breaks");
+      // Trimmed as Core trims, around the name.
+      expect(rule(" prod\t")).toBeNull();
+      expect(rule("prod\u0085")).toBeNull();
+    }
+    // A remote environment reference's segments too.
+    expect(validateRemoteEnvironmentRef("app/pr\u001bod")).toMatch(
+      /control characters/,
+    );
   });
 
   it("caps labels and path components at 255 bytes, not plain names", () => {
@@ -101,4 +162,31 @@ describe("name rules (Core's names.rs)", () => {
       expect(pathComponentError(name)).toBeNull();
     }
   });
+});
+
+describe("usernameError (the auth server's validate_username)", () => {
+  it.each([
+    "alice",
+    "a",
+    "ops.bot-1_x@example.com",
+    "x".repeat(100),
+    // 23 and 25 hex digits: no id's shape.
+    "0123456789abcdef0123456",
+    "0123456789abcdef012345678",
+  ])("takes %j", (username) => expect(usernameError(username)).toBeNull());
+
+  it.each([
+    ["", /cannot be empty/],
+    ["x".repeat(101), /at most 100 characters/],
+    // Not trimmed: a space is a refused character like any other.
+    [" alice", /Only alphanumeric/],
+    ["alice ", /Only alphanumeric/],
+    ["john smith", /Only alphanumeric/],
+    ["josé", /Only alphanumeric/],
+    ["a/b", /Only alphanumeric/],
+    ["0123456789abcdef01234567", /24 hex digits/],
+    ["0123456789ABCDEF01234567", /24 hex digits/],
+  ])("refuses %j", (username, error) =>
+    expect(usernameError(username)).toMatch(error),
+  );
 });

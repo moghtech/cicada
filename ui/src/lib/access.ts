@@ -11,7 +11,10 @@ import {
   below,
   type CapabilityHolder,
   type CapabilityName,
+  capabilityList,
   has,
+  impliedCapabilities,
+  type NamedRead,
   type PathEntry,
   pathEntry,
   reachesGroup,
@@ -456,19 +459,18 @@ export function reachesPolicy(
   );
 }
 
-/** The read a name gives a group through implied group access: an
- * environment's secrets, a filesystem's files, a kms key's WrapKey /
- * UnwrapKey (for users alone). */
-export type NamedRead = "secret:read" | "file:read";
+export type { NamedRead } from "@/lib/capabilities";
 
 /**
  * Core's naming rule: a group reads the environment and the
- * filesystem named like it without a policy (implied group access).
- * So a new name (a rename) or a name coming back (a restore) takes
- * `read` on the entity `id`, while implied access is on for users
- * or devices. Core checks an environment's descendants too, whose
- * paths change with it. An environment's move takes the read
- * whatever the implied access ([mayMove]).
+ * filesystem named like it without a policy (implied group access),
+ * which hands its principals the `reader` role's capabilities there
+ * ([impliedCapabilities]). So a new name (a rename, a move) or a name
+ * coming back (a restore) takes each of them on the entity `id`, as
+ * a name must not grant more than its writer holds there: none while
+ * implied access is off, the device subset while it is on for devices
+ * alone. Core checks an environment's descendants too, whose paths
+ * change with it.
  */
 export function mayName(
   access: MyAccess,
@@ -476,23 +478,31 @@ export function mayName(
   id: string,
   implied: ImpliedGroupAccess,
 ) {
-  return !(implied.users || implied.devices) || allows(access, read, id);
+  return impliedCapabilities(read, implied).every((capability) =>
+    allows(access, capability, id),
+  );
 }
 
 /** Why the naming rule ([mayName]) refuses a rename, by the read
- * the name gives. */
-export const RENAME_NAMING_RULE: Record<NamedRead, string> = {
-  "secret:read":
-    "A group named like the environment's path reads it without a policy: renaming it takes secret:read on it and on every environment below it.",
-  "file:read":
-    "A group named like the filesystem reads it without a policy: renaming it takes file:read on it.",
-};
+ * the name gives and the implied access. */
+export function renameNamingRule(
+  read: NamedRead,
+  implied: ImpliedGroupAccess,
+): string {
+  const needs = capabilityList(impliedCapabilities(read, implied));
+  return read === "secret:read"
+    ? `A group named like the environment's path reads it without a policy: renaming it takes ${needs} on it and on every environment below it.`
+    : `A group named like the filesystem reads it without a policy: renaming it takes ${needs} on it.`;
+}
 
 /** Why the naming rule ([mayName]) refuses a restore, by the read
- * the name gives. */
-export const RESTORE_NAMING_RULE: Record<NamedRead, string> = {
-  "secret:read":
-    "A group named like the environment's path reads it without a policy: restoring it takes secret:read on it.",
-  "file:read":
-    "A group named like the filesystem reads it without a policy: restoring it takes file:read on it.",
-};
+ * the name gives and the implied access. */
+export function restoreNamingRule(
+  read: NamedRead,
+  implied: ImpliedGroupAccess,
+): string {
+  const needs = capabilityList(impliedCapabilities(read, implied));
+  return read === "secret:read"
+    ? `A group named like the environment's path reads it without a policy: restoring it takes ${needs} on it.`
+    : `A group named like the filesystem reads it without a policy: restoring it takes ${needs} on it.`;
+}

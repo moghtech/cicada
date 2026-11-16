@@ -1,6 +1,5 @@
 import { CICADA_BASE_URL } from "@/lib/base-url";
 import {
-  useMutation,
   useQuery,
   useQueryClient,
   type UseMutationOptions,
@@ -13,7 +12,7 @@ import {
   type ReadResponses,
   type WriteResponses,
 } from "cicada_client";
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { sendWithJwt, subscribeRefusals } from "@/lib/session";
 import { searchTerms } from "@/lib/search";
 import { useDebouncedValue } from "@mantine/hooks";
@@ -21,6 +20,7 @@ import { notifications } from "@mantine/notifications";
 import {
   errorNotificationMessage,
   handleReauthenticationRequired,
+  useSecretMutation,
 } from "mogh_ui";
 
 /**
@@ -207,6 +207,17 @@ export function useInvalidate() {
  */
 export type RequestError = Partial<MoghAuth.RequestError>;
 
+/**
+ * A write request of `type`, notifying its failure. Every write is a
+ * mogh_ui `useSecretMutation`: its params and response can be a
+ * credential, a secret's value or a private key shown once (which the
+ * form showing it keeps in its own state), so the hook lets go of a
+ * write once it settled and the caller's callbacks ran (the last one
+ * in flight, when several overlap), and the mutation cache drops it at
+ * once. Nothing reads a finished write's `data`, `error` or
+ * `variables`; a per call callback (`mutate(params, { onSuccess })`)
+ * would not run either, so the callbacks go in the hook's options.
+ */
 export function useWrite<
   T extends Types.WriteRequest["type"],
   R extends Extract<Types.WriteRequest, { type: T }>,
@@ -216,50 +227,17 @@ export function useWrite<
     "mutationKey" | "mutationFn"
   >,
 >(type: T, config?: C) {
-  const forget = useRef<Forget>({ inFlight: 0, reset: () => {} });
-  const mutation = useMutation({
+  return useSecretMutation({
     mutationKey: [type],
     mutationFn: (params: P) => cicada_client().write<T, R>(type, params),
     ...config,
-    onMutate: (variables, context) => {
-      forget.current.inFlight++;
-      return config?.onMutate?.(variables, context);
-    },
     // Composed after the spread so a caller's `onError` extends
     // (not clobbers) the notification. A refusal for an old login is
     // no failure of the write (see [handleWriteError]).
     onError: (e: RequestError, v, r, c) => {
       if (handleWriteError(type, e)) config?.onError?.(e, v, r, c);
     },
-    onSettled: async (data, error, variables, result, context) => {
-      try {
-        await config?.onSettled?.(data, error, variables, result, context);
-      } finally {
-        forgetSettled(forget.current);
-      }
-    },
   });
-  forget.current.reset = mutation.reset;
-  return mutation;
-}
-
-/** A write mutation's writes in flight, and how to reset it. */
-type Forget = { inFlight: number; reset: () => void };
-
-/**
- * Lets go of a write once it settled and the caller's callbacks ran
- * (the last one in flight, when several overlap): its params and
- * response (a credential, a secret's value, a private key shown once,
- * which the form showing it keeps in its own state) leave the
- * mutation's observer, and with nothing observing it the mutation
- * cache drops the mutation at once (`newQueryClient`). Nothing reads
- * a finished write's `data`, `error` or `variables`; a per call
- * callback (`mutate(params, { onSuccess })`) would not run either, so
- * the callbacks go in the hook's options.
- */
-function forgetSettled(forget: Forget) {
-  forget.inFlight = Math.max(0, forget.inFlight - 1);
-  if (forget.inFlight === 0) forget.reset();
 }
 
 type WriteType = Types.WriteRequest["type"];
@@ -279,8 +257,9 @@ export type WriteAny = <T extends WriteType>(
  * One mutation for write requests of varying types: the request
  * type is a mutation variable rather than fixed per hook, for
  * pages acting on many kinds of resource (the archive). Same
- * failure notification as [useWrite]; `write` sends a request with
- * its response typed by the request type.
+ * failure notification as [useWrite], and forgotten once settled
+ * like it; `write` sends a request with its response typed by the
+ * request type.
  */
 export function useWriteAny<
   C extends Omit<
@@ -293,28 +272,15 @@ export function useWriteAny<
     "mutationKey" | "mutationFn"
   >,
 >(config?: C) {
-  const forget = useRef<Forget>({ inFlight: 0, reset: () => {} });
-  const mutation = useMutation({
+  const mutation = useSecretMutation({
     mutationKey: ["WriteAny"],
     mutationFn: ({ type, params }: Types.WriteRequest) =>
       cicada_client().write(type, params),
     ...config,
-    onMutate: (variables, context) => {
-      forget.current.inFlight++;
-      return config?.onMutate?.(variables, context);
-    },
     onError: (e: RequestError, v, r, c) => {
       if (handleWriteError(v.type, e)) config?.onError?.(e, v, r, c);
     },
-    onSettled: async (data, error, variables, result, context) => {
-      try {
-        await config?.onSettled?.(data, error, variables, result, context);
-      } finally {
-        forgetSettled(forget.current);
-      }
-    },
   });
-  forget.current.reset = mutation.reset;
   const { mutateAsync } = mutation;
   const write = useMemo<WriteAny>(
     () => (type, params) =>
@@ -370,9 +336,10 @@ export function requestErrorBody(e: unknown): {
 /**
  * Whether a read was refused because the encryption key of what it
  * reads awaits initialization: Core answers a read of a file's
- * contents (GetNode, FindNode) so, a 409 naming the key and the file
- * with the cause "Encryption key not initialized", rather than the
- * file without its data, which a client could take for an empty file.
+ * contents (GetNode, FindNode) or a secret's value (GetSecret,
+ * FindSecret) so, a 409 naming the key and the file or secret with
+ * the cause "Encryption key not initialized", rather than the record
+ * without its data, which a client could take for an empty one.
  */
 export function awaitsKeyInitialization(e: unknown): boolean {
   if ((e as RequestError | undefined)?.status !== 409) return false;
@@ -444,10 +411,9 @@ export function useSetTitle(more?: string) {
 }
 
 /** Whether a group reads the environment and the filesystem named
- * like it, and its users use the encryption key named like it
- * through the WrapKey / UnwrapKey API, without a policy (implied
- * group access), which Core's config can turn off for everyone, or
- * for users / devices alone. */
+ * like it without a policy (implied group access), which Core's
+ * config can turn off for everyone, or for users / devices alone.
+ * A group's name grants no encryption key use. */
 export interface ImpliedGroupAccess {
   /** For users. */
   users: boolean;
@@ -542,11 +508,27 @@ export function useSplitKeyParts(key: Types.EncryptionKeyEntity | undefined): {
   };
 }
 
+/** A Split key's part the client lists, with its record. */
+export type ListedSplitKeyPart = SplitKeyPart & {
+  listed: Types.EncryptionKeyEntity;
+};
+
 /** The parts listed as not loaded: what an unloaded Split key waits
  * for. A part the client does not list is left out, its state
  * unknown. */
-export function waitingParts(parts: SplitKeyPart[]): SplitKeyPart[] {
-  return parts.filter((part) => part.listed && !part.listed.initialized);
+export function waitingParts(parts: SplitKeyPart[]): ListedSplitKeyPart[] {
+  return parts.filter(
+    (part): part is ListedSplitKeyPart =>
+      !!part.listed && !part.listed.initialized,
+  );
+}
+
+/** A folder containing a node ([fetchNodeAncestors]): with its own
+ * checkpoint retention, which the files below it inherit. */
+export interface NodeAncestor {
+  inode: number;
+  name: string;
+  checkpoint_retention?: number;
 }
 
 /** The folders containing `node`, walked up its parent chain:
@@ -556,15 +538,19 @@ export function waitingParts(parts: SplitKeyPart[]): SplitKeyPart[] {
 export async function fetchNodeAncestors(node: {
   filesystem: string;
   parent: number;
-}): Promise<{ inode: number; name: string }[]> {
-  const chain: { inode: number; name: string }[] = [];
+}): Promise<NodeAncestor[]> {
+  const chain: NodeAncestor[] = [];
   let parent = node.parent;
   while (parent > 1) {
     const n = await cicada_client().read("FindNodeMetadata", {
       filesystem: node.filesystem,
       inode: parent,
     });
-    chain.unshift({ inode: n.inode, name: n.name });
+    chain.unshift({
+      inode: n.inode,
+      name: n.name,
+      checkpoint_retention: n.checkpoint_retention ?? undefined,
+    });
     parent = n.parent;
   }
   return chain;

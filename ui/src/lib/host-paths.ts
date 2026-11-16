@@ -17,14 +17,34 @@ export const HOST_PATH_ADMIN = "Only an admin can set a path on the Core host.";
  * which `encryption_key:create` / `:update` may set. */
 export const DISK_PATH_ADMIN = "Only an admin can set an absolute path.";
 
-/** What a Disk key's file path takes, on the create form. */
+/** What a Disk key's file path is, on the create form. The rules
+ * (an absolute path is an admin's, a relative one stays in the key
+ * directory) show as the field's error ([diskPathError]). */
 export const DISK_PATH_DESCRIPTION =
-  "Optional. Empty: <name>.ec in Core's key directory. An absolute path takes an admin.";
+  "The key file. Empty: <name>.ec in the key directory.";
 
-/** The validation error of a Disk key file path the viewer may not
- * set: an absolute one, for anyone but an admin. */
+/** The validation error of a Disk key file path, as Core refuses it
+ * (`disk_key_path` in bin/core): an absolute one from anyone but an
+ * admin (403), a relative one leaving the key directory (400: Core
+ * splits the path on `/` alone, it runs on Linux). */
 export function diskPathError(path: string, admin: boolean): string | null {
-  return !admin && path.trim().startsWith("/") ? DISK_PATH_ADMIN : null;
+  const trimmed = path.trim();
+  if (trimmed.startsWith("/")) return admin ? null : DISK_PATH_ADMIN;
+  return trimmed.includes("\0") || trimmed.split("/").includes("..")
+    ? "A relative path names a key file inside the key directory, so it cannot hold '..' or NUL characters."
+    : null;
+}
+
+/** The validation error of a Disk key's name while its path is
+ * empty: Core names the key file after the key, `<name>.ec` in the
+ * key directory, which takes a name of one path component (400,
+ * `disk_key_path_for`). Core trims the name first. */
+export function diskKeyNameError(name: string, path: string): string | null {
+  if (path.trim()) return null;
+  const trimmed = name.trim();
+  return trimmed === "." || trimmed === ".." || /[/\0]/.test(trimmed)
+    ? "A Disk key without a path names its key file after the key, <name>.ec in the key directory, so the name must be a single path component: not '.' or '..', and without '/' or NUL characters. Enter a path."
+    : null;
 }
 
 /** A host path input's description: `description`, plus why the

@@ -1,8 +1,12 @@
 import {
   type CapabilityHolder,
+  type CapabilityName,
+  capabilityList,
   type EnvironmentTree,
   has,
+  impliedCapabilities,
 } from "@/lib/capabilities";
+import type { ImpliedGroupAccess } from "@/lib/hooks";
 import {
   MAX_NAME_BYTES,
   nameBytes,
@@ -77,34 +81,55 @@ export function isInSubtree(path: string, root: string): boolean {
 /**
  * Whether the client may create an environment under `parent` (its
  * record, carrying the client's capabilities there). A child serves
- * its parent's secrets: Core takes `environment:attach` on the
- * parent, and `secret:read` on it too while implied group access is
- * on (`implied`), as a group named like the new path reads the
- * child.
+ * its parent's secrets, and a group named like the new path reads it
+ * while implied group access is on: Core takes `environment:attach`
+ * on the parent, and the naming rule there, every capability implied
+ * access hands out ([impliedCapabilities]).
  */
-export function mayCreateUnder(parent: CapabilityHolder, implied: boolean) {
+export function mayCreateUnder(
+  parent: CapabilityHolder,
+  implied: ImpliedGroupAccess,
+) {
   return (
     has(parent, "environment:attach") &&
-    (!implied || has(parent, "secret:read"))
+    impliedCapabilities("secret:read", implied).every((capability) =>
+      has(parent, capability),
+    )
   );
+}
+
+/** What a move takes on the moved environment and on every one
+ * below it besides `environment:move`: `secret:read` in every
+ * configuration, as a move hands them to the policies granting
+ * everything below the new parent or one of its ancestors, and the
+ * naming rule's capabilities while implied group access is on (the
+ * new path is a name). */
+function moveCapabilities(implied: ImpliedGroupAccess): CapabilityName[] {
+  return [
+    ...new Set<CapabilityName>([
+      ...impliedCapabilities("secret:read", implied),
+      "secret:read",
+    ]),
+  ];
 }
 
 /**
  * Whether the client may move the environment `moved` (its record):
- * Core takes `environment:move` and `secret:read` on it and on every
- * environment below it, in every configuration, as a move hands them
- * to the policies granting everything below the new parent or one of
- * its ancestors. The record tells the environment's own: Core checks
- * the ones below.
+ * Core takes `environment:move` and [moveCapabilities] on it and on
+ * every environment below it. The record tells the environment's
+ * own: Core checks the ones below.
  */
-export function mayMove(moved: CapabilityHolder) {
-  return has(moved, "environment:move") && has(moved, "secret:read");
+export function mayMove(moved: CapabilityHolder, implied: ImpliedGroupAccess) {
+  return (
+    has(moved, "environment:move") &&
+    moveCapabilities(implied).every((capability) => has(moved, capability))
+  );
 }
 
 /** Why [mayMove] refuses a move the client holds `environment:move`
  * for. */
-export const MOVE_READ_RULE =
-  "Moving it takes secret:read on it and on every environment below it: the move hands them to the policies granting everything below the new parent or one of its ancestors.";
+export const moveRule = (implied: ImpliedGroupAccess) =>
+  `Moving it takes ${capabilityList(moveCapabilities(implied))} on it and on every environment below it.`;
 
 /**
  * Whether the client may move an environment under `parent` (its

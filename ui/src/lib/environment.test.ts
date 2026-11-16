@@ -8,6 +8,7 @@ import {
   mayCreateUnder,
   mayMove,
   mayMoveUnder,
+  moveRule,
   splitPath,
   validateRemoteEnvironmentRef,
 } from "./environment";
@@ -134,23 +135,52 @@ describe("isInSubtree", () => {
   });
 });
 
+/** Implied group access on for users and devices, for devices
+ * alone, and off. */
+const ON = { users: true, devices: true };
+const DEVICES = { users: false, devices: true };
+const OFF = { users: false, devices: false };
+
+/** The reader role's environment capabilities: what implied group
+ * access hands a group's users on the environment named like it. */
+const READER = [
+  Types.Capability.SecretList,
+  Types.Capability.SecretRead,
+  Types.Capability.EnvironmentList,
+  Types.Capability.MappingList,
+];
+
 describe("nesting under a parent", () => {
   const { EnvironmentAttach, EnvironmentUpdate, SecretList, SecretRead } =
     Types.Capability;
   /** A parent's record, the client holding `capabilities` on it. */
   const parent = (...capabilities: Types.Capability[]) => ({ capabilities });
 
-  it("creates with environment:attach, and secret:read while implied group access is on", () => {
-    expect(mayCreateUnder(parent(EnvironmentAttach), false)).toBe(true);
-    expect(mayCreateUnder(parent(EnvironmentAttach), true)).toBe(false);
-    expect(mayCreateUnder(parent(EnvironmentAttach, SecretRead), true)).toBe(
-      true,
+  /** A group named like the new path reads it: Core's naming rule
+   * takes every capability implied access hands out there, on the
+   * parent, not the value read alone. */
+  it("creates with environment:attach, and what a group of the new path gets while implied group access is on", () => {
+    expect(mayCreateUnder(parent(EnvironmentAttach), OFF)).toBe(true);
+    expect(mayCreateUnder(parent(EnvironmentAttach), ON)).toBe(false);
+    expect(mayCreateUnder(parent(EnvironmentAttach, SecretRead), ON)).toBe(
+      false,
+    );
+    expect(mayCreateUnder(parent(EnvironmentAttach, ...READER), ON)).toBe(true);
+    // For devices alone: the capabilities a device can hold.
+    expect(
+      mayCreateUnder(
+        parent(EnvironmentAttach, SecretList, SecretRead),
+        DEVICES,
+      ),
+    ).toBe(true);
+    expect(mayCreateUnder(parent(EnvironmentAttach, SecretRead), DEVICES)).toBe(
+      false,
     );
     // Reading or updating it is no attach.
-    expect(
-      mayCreateUnder(parent(SecretList, SecretRead, EnvironmentUpdate), false),
-    ).toBe(false);
-    expect(mayCreateUnder(undefined, false)).toBe(false);
+    expect(mayCreateUnder(parent(...READER, EnvironmentUpdate), OFF)).toBe(
+      false,
+    );
+    expect(mayCreateUnder(undefined, OFF)).toBe(false);
   });
 
   it("moves with environment:attach and secret:read in every configuration", () => {
@@ -171,10 +201,27 @@ describe("moving an environment", () => {
    * below the new parent or one of its ancestors: Core takes the
    * read, implied group access on or off. */
   it("takes environment:move and secret:read on it", () => {
-    expect(mayMove(moved(EnvironmentMove, SecretRead))).toBe(true);
-    expect(mayMove(moved(EnvironmentMove, SecretList))).toBe(false);
-    expect(mayMove(moved(SecretRead, EnvironmentUpdate))).toBe(false);
-    expect(mayMove(undefined)).toBe(false);
+    expect(mayMove(moved(EnvironmentMove, SecretRead), OFF)).toBe(true);
+    expect(mayMove(moved(EnvironmentMove, SecretList), OFF)).toBe(false);
+    expect(mayMove(moved(SecretRead, EnvironmentUpdate), OFF)).toBe(false);
+    expect(mayMove(undefined, OFF)).toBe(false);
+  });
+
+  /** The new path is a name: while implied access is on, Core's
+   * naming rule takes what a group of that name gets there too. */
+  it("takes the naming rule's capabilities on it while implied group access is on", () => {
+    expect(mayMove(moved(EnvironmentMove, SecretRead), ON)).toBe(false);
+    expect(mayMove(moved(EnvironmentMove, ...READER), ON)).toBe(true);
+    expect(mayMove(moved(EnvironmentMove, SecretRead), DEVICES)).toBe(false);
+    expect(
+      mayMove(moved(EnvironmentMove, SecretList, SecretRead), DEVICES),
+    ).toBe(true);
+    expect(moveRule(OFF)).toBe(
+      "Moving it takes secret:read on it and on every environment below it.",
+    );
+    expect(moveRule(ON)).toBe(
+      "Moving it takes secret:list, secret:read, environment:list and mapping:list on it and on every environment below it.",
+    );
   });
 });
 

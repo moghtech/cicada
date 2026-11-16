@@ -426,6 +426,61 @@ export function accessLevel(
         : "List";
 }
 
+// ============== IMPLIED GROUP ACCESS ==============
+
+/** The read a name gives a group through implied group access: an
+ * environment's secrets, a filesystem's files (no encryption key
+ * use). It picks the kind of resource a name is given to, as the
+ * capability Core's naming rule takes does. */
+export type NamedRead = "secret:read" | "file:read";
+
+/** The `reader` role's capabilities (`client/rs/src/entities/role.rs`)
+ * by the kind of resource they act on: what implied group access
+ * hands a group's principals on the environment or filesystem named
+ * like the group. */
+const READER_CAPABILITIES: Record<NamedRead, CapabilityName[]> = {
+  "secret:read": [
+    "secret:list",
+    "secret:read",
+    "environment:list",
+    "mapping:list",
+  ],
+  "file:read": ["file:list", "file:read", "filesystem:list"],
+};
+
+/** Whether a grant can give `capability` to a device (Core's
+ * `Capability::applies_to_devices`): the secret and file
+ * capabilities, and `filesystem:list`. */
+export const appliesToDevices = (capability: string) =>
+  ["secret", "file"].includes(areaOf(capability)) ||
+  capability === "filesystem:list";
+
+/**
+ * What implied group access hands the principals of a group on the
+ * resource of `read`'s kind named like the group, as Core grants it:
+ * the `reader` role's capabilities of that kind while it is on for
+ * users, those of them applying to devices while it is on for devices
+ * alone, none while it is off for both. Core's naming rule takes each
+ * of them on a resource a write gives a name to.
+ */
+export function impliedCapabilities(
+  read: NamedRead,
+  implied: { users: boolean; devices: boolean },
+): CapabilityName[] {
+  if (implied.users) return READER_CAPABILITIES[read];
+  if (implied.devices) {
+    return READER_CAPABILITIES[read].filter(appliesToDevices);
+  }
+  return [];
+}
+
+/** Capability names for a sentence: `a`, `a and b`, `a, b and c`. */
+export function capabilityList(capabilities: string[]): string {
+  return capabilities.length < 2
+    ? (capabilities[0] ?? "")
+    : `${capabilities.slice(0, -1).join(", ")} and ${capabilities.at(-1)}`;
+}
+
 // ============== THE SUBSET RULE ==============
 
 /** Where a capability is granted on one scope list: everything of

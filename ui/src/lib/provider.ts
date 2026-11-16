@@ -87,14 +87,33 @@ export function cacheTtlError(value: string | number): string | null {
     : null;
 }
 
+/** Core's refusal of an `ssh://` Git endpoint (400), checked before
+ * the userinfo rule as Core does: `ssh://git@host` is no credential
+ * in the url, and the credential fields do not apply to ssh. */
+function gitTransportError(endpoint: string): string | null {
+  return endpoint.trim().toLowerCase().startsWith("ssh://")
+    ? "'ssh://' endpoints are not supported on Git providers: syncs use the https transport. Use an https url (or, as an admin, a path on the Core host)."
+    : null;
+}
+
+/** Core's refusal of a cleartext `http://` Git endpoint (400): the
+ * token would go out as plaintext basic auth. The other kinds take
+ * http, warned on ([providerHttpWarning]). */
+function gitCleartextError(endpoint: string): string | null {
+  return endpoint.trim().toLowerCase().startsWith("http://")
+    ? "Cleartext 'http://' endpoints are not supported on Git providers: the token would be sent unencrypted. Use https."
+    : null;
+}
+
 /**
  * The validation error of a provider endpoint, by kind, as Core
- * refuses it: required on every kind, never with url userinfo (the
- * credential has its own field); a Cicada endpoint is the remote
- * Core's http(s) address (see [cicadaEndpointError]); a Git endpoint
- * that is not an https url names a location on the Core host (git
- * clones straight off it), an admin's (`admin`, 403 for anyone
- * else). `null` when Core takes it.
+ * refuses it (`ensure_kind_endpoint`): required on every kind, never
+ * with url userinfo (the credential has its own field); a Cicada
+ * endpoint is the remote Core's http(s) address (see
+ * [cicadaEndpointError]); a Git endpoint is never `ssh://` nor
+ * cleartext `http://`, and one that is not an https url names a
+ * location on the Core host (git clones straight off it), an admin's
+ * (`admin`, 403 for anyone else). `null` when Core takes it.
  */
 export function endpointError(
   kind: Types.ProviderKind,
@@ -106,7 +125,9 @@ export function endpointError(
       return cicadaEndpointError(endpoint);
     case Git:
       return endpoint.trim()
-        ? (endpointUserinfoError(endpoint) ??
+        ? (gitTransportError(endpoint) ??
+            endpointUserinfoError(endpoint) ??
+            gitCleartextError(endpoint) ??
             localEndpointError(endpoint, admin))
         : "Endpoint cannot be empty";
     case Vault:

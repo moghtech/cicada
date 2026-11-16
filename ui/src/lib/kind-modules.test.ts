@@ -8,6 +8,7 @@ import {
 import {
   authModeOf,
   blockedHostSource,
+  CREDENTIAL_SOURCE_DESCRIPTIONS,
   credentialModeOf,
   credentialSourcesOf,
   credentialValidators,
@@ -135,4 +136,17 @@ describe("credential sources", () => {
     expect(blockedHostSource("None", false)).toBe(false);
     expect(blockedHostSource("Identity", true)).toBe(false);
   });
+});
+
+describe("CREDENTIAL_SOURCE_DESCRIPTIONS", () => {
+  // UI descriptions name the thing in one short sentence; the rules
+  // (the bootstrap key's posture, the token read on use) are the
+  // docs'.
+  it.each(Object.entries(CREDENTIAL_SOURCE_DESCRIPTIONS))(
+    "describes %s in one short sentence",
+    (_, description) => {
+      expect(description).toMatch(/^[^.:;]+\.$/);
+      expect(description.length).toBeLessThanOrEqual(60);
+    },
+  );
 });

@@ -38,15 +38,16 @@ export const CREDENTIAL_SOURCE_LABELS: Record<
   Identity: "Workload Identity",
 };
 
-/** Create form descriptions of the credential sources: the inline
- * credential is encrypted under a bootstrap key of any kind. */
+/** Create form descriptions of the credential sources, one short
+ * sentence each. The rules (the inline credential is encrypted under
+ * a bootstrap key of any kind, whose kind sets the posture; a
+ * workload identity token is read on use, nothing stored) are in
+ * the docs (providers.md, "Bootstrap keys and chains"). */
 export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<CredentialSource, string> =
   {
-    Database:
-      "The credential is stored on the database, encrypted under a bootstrap key: the default key, or any other picked below. A Database key leaves a database breach enough to read it; an External key chains this provider behind another.",
+    Database: "The credential is stored encrypted on the database.",
     File: "The credential is read from a file on the Core host.",
-    Identity:
-      "The provider authenticates with a workload identity: a token file the platform issues and rotates on the Core host (a projected Kubernetes service account token), read on use. Nothing is stored.",
+    Identity: "A workload identity token file on the Core host.",
   };
 
 /** The workload identity token file path input, the create form's

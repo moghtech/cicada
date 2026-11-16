@@ -4,7 +4,7 @@ import {
   type ProviderAuth,
 } from "@/lib/kind-modules";
 import { endpointUserinfoError } from "@/lib/endpoint-reentry";
-import { ED25519_SPKI_PREFIX, X25519_SPKI_PREFIX } from "@/lib/signing-key";
+import { ED25519_SPKI_PREFIX, X25519_SPKI_PREFIX } from "mogh_ui";
 
 /** Cicada providers (another Cicada Core as a KMS, a secret store or
  * a source of filesystems) authenticate as a user of the remote Core,
