@@ -47,6 +47,13 @@ interface Resource {
   /** The capability a pick referencing the resource takes (see
    * `attaches`). */
   attach?: CapabilityName;
+  /**
+   * Read every match rather than the selector page: the options are
+   * filtered here (`attaches`, `excludeIds`), and a filter over the
+   * first page would hide the matches past it (keys and providers
+   * are few), as ResourceSelector does.
+   */
+  all?: boolean;
 }
 
 const RESOURCES: Record<IdMultiSelectorType, Resource> = {
@@ -62,6 +69,7 @@ const RESOURCES: Record<IdMultiSelectorType, Resource> = {
     label: (item) => (item as Types.EncryptionKeyEntity).name,
     inputWidth: 160,
     attach: "encryption_key:attach",
+    all: true,
   },
   Environment: {
     list: "ListEnvironments",
@@ -90,6 +98,7 @@ const RESOURCES: Record<IdMultiSelectorType, Resource> = {
     label: (item) => (item as Types.ProviderRecord).name,
     inputWidth: 160,
     attach: "provider:attach",
+    all: true,
   },
   User: {
     list: "ListUsers",
@@ -171,9 +180,10 @@ export default function IdMultiSelector({
   const [search, setSearch] = useState("");
   // The request type is only known at runtime (the config table),
   // so the read is untyped and narrowed to Item.
+  const searchParams = useSelectorSearch(search);
   const { data } = useRead(
     resource.list as "ListEnvironments",
-    useSelectorSearch(search),
+    resource.all ? { ...searchParams, limit: 0 } : searchParams,
   );
   const items = data as Item[] | undefined;
   // An item's options: its id, then its subtree entry.

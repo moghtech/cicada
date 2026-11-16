@@ -19,6 +19,7 @@ import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { useState } from "react";
 import { ICONS } from "@/lib/icons";
+import { useLeaveGuard } from "@/lib/leave-guard";
 import { MonacoEditor } from "mogh_ui";
 import { Types } from "cicada_client";
 
@@ -72,6 +73,9 @@ export default function EnvFileModal({
 
   const [edited, setEdited] = useState<string | undefined>(undefined);
   const [deleteUnlisted, setDeleteUnlisted] = useState(false);
+  // The edit lives only in memory (it holds secret values): nothing
+  // brings it back after a reload.
+  useLeaveGuard(edited !== undefined);
 
   const reset = () => {
     setEdited(undefined);

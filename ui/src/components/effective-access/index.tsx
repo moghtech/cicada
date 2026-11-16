@@ -41,13 +41,11 @@ import { Link } from "react-router-dom";
 const NOUNS = { User: "user", Device: "device" } as const;
 type Noun = (typeof NOUNS)[keyof typeof NOUNS];
 
-/** What implied group access gives each principal kind. The
- * WrapKey / UnwrapKey API refuses devices. */
-const IMPLIED_HINTS: Record<Noun, string> = {
-  user: "Implied group access. A group reads the environment and filesystem named like it without a policy. It also uses the encryption key named like it through the WrapKey / UnwrapKey API.",
-  device:
-    "Implied group access. A group reads the environment and filesystem named like it without a policy.",
-};
+/** What implied group access gives, users and devices alike: reads
+ * of the environment and filesystem named like the group, and no
+ * encryption key use (Core grants no key by a group's name). */
+const IMPLIED_HINT =
+  "A group reads the environment and filesystem named like it, without a policy.";
 
 /** Where a capability reaches everything of its scope kind. */
 const ALL_LABELS: Record<Types.ScopeKind, string> = {
@@ -166,7 +164,6 @@ export function EffectiveAccessSection({
             <CapabilityAreas
               capabilities={effective.capabilities}
               catalog={catalog}
-              noun={noun}
               roleLinks={roleRead}
               empty={`This ${noun} holds no capability. No enabled policy${effective.implied_access ? " or implied group access" : ""} grants it one.`}
             />
@@ -251,13 +248,11 @@ function AccessStatus({
 function CapabilityAreas({
   capabilities,
   catalog,
-  noun,
   roleLinks,
   empty,
 }: {
   capabilities: Types.EffectiveCapability[];
   catalog: Types.CapabilityEntity[] | undefined;
-  noun: Noun;
   roleLinks: boolean;
   empty: string;
 }) {
@@ -324,7 +319,6 @@ function CapabilityAreas({
                       key={held.capability}
                       held={held}
                       catalog={catalog}
-                      noun={noun}
                       roleLinks={roleLinks}
                     />
                   ))}
@@ -360,12 +354,10 @@ const sameWhere = (
 function CapabilityRow({
   held,
   catalog,
-  noun,
   roleLinks,
 }: {
   held: Types.EffectiveCapability;
   catalog: Types.CapabilityEntity[] | undefined;
-  noun: Noun;
   roleLinks: boolean;
 }) {
   const kind = scopeKindOf(held.capability, catalog);
@@ -384,7 +376,6 @@ function CapabilityRow({
               key={i}
               source={source}
               kind={kind}
-              noun={noun}
               roleLinks={roleLinks}
               where={!sameWhere(source, held)}
             />
@@ -543,19 +534,17 @@ function ScopeTarget({
 function SourceLine({
   source,
   kind,
-  noun,
   roleLinks,
   where,
 }: {
   source: Types.AccessSource;
   kind: Types.ScopeKind | undefined;
-  noun: Noun;
   roleLinks: boolean;
   where: boolean;
 }) {
   return (
     <Group gap={6}>
-      <SourceLabel source={source} noun={noun} roleLinks={roleLinks} />
+      <SourceLabel source={source} roleLinks={roleLinks} />
       {where && (
         <>
           <Text c="dimmed" fz="sm">
@@ -576,11 +565,9 @@ function SourceLine({
  */
 function SourceLabel({
   source,
-  noun,
   roleLinks,
 }: {
   source: Types.AccessSource;
-  noun: Noun;
   roleLinks: boolean;
 }) {
   const role = source.role_name ?? source.role;
@@ -588,7 +575,7 @@ function SourceLabel({
     <Group gap={6} wrap="nowrap">
       {source.kind === Types.AccessSourceKind.Implied ? (
         <>
-          <Tooltip label={IMPLIED_HINTS[noun]} multiline maw={300}>
+          <Tooltip label={IMPLIED_HINT} multiline maw={300}>
             <Badge variant="outline" size="sm" tt="none">
               Implied
             </Badge>
@@ -656,11 +643,13 @@ const CONTAINER_OPTIONS: { value: Container; label: string }[] = [
 ];
 
 /** What a file capability is checked on, by the target kind: the
- * whole filesystem, or one node by its path. */
+ * whole filesystem (a path entry's holder is denied there, the entry
+ * listed among the grants elsewhere), or one node by its path (the
+ * filesystem held whole, the node's own path entry, or a folder
+ * entry above it). */
 const FILE_TARGET_HINTS: Record<"Filesystem" | "Node", string> = {
-  Filesystem:
-    "The capability on the whole filesystem. A path entry gives it on part of the filesystem alone: its holder is denied here, with the entry among the grants elsewhere.",
-  Node: "The capability on that file or folder, by its path: the filesystem held whole, the node's own path entry, or a folder entry above it.",
+  Filesystem: "The capability on the whole filesystem.",
+  Node: "The capability on that file or folder.",
 };
 
 /**
@@ -956,6 +945,8 @@ function answerReason(answer: Types.ExplainAccessResponse, noun: Noun) {
       return "The target is an admin. Only admins act on admins.";
     case Types.AccessDenial.Disabled:
       return `${answer.admin ? `This ${noun} is an admin.` : "The grants give it."} But this ${noun} is disabled, and Core refuses it before any capability counts.`;
+    case Types.AccessDenial.WorkloadCredential:
+      return "The grants give it, but a workload user cannot create credentials.";
     default:
       return answer.outside_groups.length
         ? "No grant covers all of the target's groups."
@@ -1032,7 +1023,6 @@ function ExplainAnswer({
           }
           sources={answer.matched}
           kind={kind}
-          noun={noun}
           roleLinks={roleLinks}
         />
       )}
@@ -1041,7 +1031,6 @@ function ExplainAnswer({
           title="Grants elsewhere"
           sources={answer.elsewhere}
           kind={kind}
-          noun={noun}
           roleLinks={roleLinks}
         />
       )}
@@ -1067,13 +1056,11 @@ function GrantList({
   title,
   sources,
   kind,
-  noun,
   roleLinks,
 }: {
   title: string;
   sources: Types.AccessSource[];
   kind: Types.ScopeKind;
-  noun: Noun;
   roleLinks: boolean;
 }) {
   return (
@@ -1087,7 +1074,6 @@ function GrantList({
             key={i}
             source={source}
             kind={kind}
-            noun={noun}
             roleLinks={roleLinks}
             where={kind !== Types.ScopeKind.Global}
           />

@@ -125,3 +125,35 @@ describe("LogsTable rows", () => {
     expect(row("GetSecretA")).toBe(before);
   });
 });
+
+describe("LogsTable target", () => {
+  /** A checkpoint's name is empty unless one was given (a create's
+   * first checkpoint included): the record's id names it then. */
+  it("names an unnamed checkpoint by its id", async () => {
+    mocks.read.mockImplementation(async (type) =>
+      type === "ListLogs"
+        ? [
+            {
+              id: "l1",
+              method: "DeleteCheckpoint",
+              operation: Types.LogOperation.Delete,
+              actor: { kind: "User", id: "u1", name: "ada" },
+              target: {
+                kind: "Checkpoint",
+                id: "cp-1",
+                name: "",
+                environments: [],
+              },
+              ip: "10.0.0.1",
+              count: 1,
+              created_at: "2026-10-08T10:00:00Z",
+              updated_at: "2026-10-08T10:00:00Z",
+            },
+          ]
+        : [],
+    );
+    renderApp(<LogsTable tableKey="logs-test" />);
+    const link = (await screen.findByText("cp-1")).closest("a");
+    expect(link).toHaveAttribute("href", "/checkpoints/cp-1");
+  });
+});

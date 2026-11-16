@@ -7,6 +7,7 @@ import {
   SectionProps,
   SortableHeader,
   StatusBadge,
+  CidrWhitelistInput,
 } from "mogh_ui";
 import {
   Badge,
@@ -23,7 +24,6 @@ import {
 import { Types } from "cicada_client";
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import IdMultiSelector from "@/components/id-multi-selector";
 import { TablePagination } from "@/components/pagination";
 import { requestErrorBody, useRead } from "@/lib/hooks";
@@ -395,7 +395,9 @@ export function LogsTable({
           {
             id: "target",
             header: "Target",
-            accessorFn: (log) => log.target?.name ?? log.target?.id ?? "",
+            // An empty name (an unnamed checkpoint) names nothing:
+            // the id stands in, as for a target recorded without one.
+            accessorFn: (log) => log.target?.name || log.target?.id || "",
             cell: ({ row }) => {
               const target = row.original.target;
               if (!target) {
@@ -426,7 +428,7 @@ export function LogsTable({
                         className="text-ellipsis"
                         maw={{ base: 150, lg: 250 }}
                       >
-                        {target.name ?? target.id}
+                        {target.name || target.id}
                       </Text>
                     </Group>
                   </Tooltip>

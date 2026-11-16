@@ -191,9 +191,9 @@ interface BaseProps extends ComboboxProps {
   onSelect?: (id: string) => void;
   /**
    * Pick an option while nothing is selected: the first option,
-   * or the one flagged default (encryption keys), falling back
-   * to the first. Re-runs when `selected` empties (eg. a cleared
-   * create-form draft), not only when the options change.
+   * or with "default" the encryption key Core takes when none is
+   * picked ([defaultOption]). Re-runs when `selected` empties (eg. a
+   * cleared create-form draft), not only when the options change.
    */
   autoSelect?: "first" | "default";
   disabled?: boolean;
@@ -214,6 +214,31 @@ interface BaseProps extends ComboboxProps {
    * attach (eg. a rotation's source, which takes `:rotate` there).
    */
   attaches?: boolean;
+}
+
+/**
+ * The option Core takes for new data when no key is picked
+ * (`default_encryption_key` in bin/core: the active key flagged
+ * default, else the most recently created one). Without the flag
+ * (the default key archived, or none ever flagged) the first option
+ * by name could be a development Database key or a Memory key
+ * awaiting initialization, which a form would then send explicitly.
+ */
+function defaultOption(items: Item[]): Item | undefined {
+  const flagged = items.find(
+    (item) => (item as Types.EncryptionKeyEntity).default,
+  );
+  if (flagged) return flagged;
+  const createdAt = (item: Item) => {
+    const at = Date.parse((item as { created_at?: string }).created_at ?? "");
+    return Number.isNaN(at) ? -Infinity : at;
+  };
+  // The first of the newest: options sorted by name break a tie.
+  return items.reduce<Item | undefined>(
+    (newest, item) =>
+      !newest || createdAt(item) > createdAt(newest) ? item : newest,
+    undefined,
+  );
 }
 
 /** The props each resource type adds. */
@@ -342,11 +367,9 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
     fetched >= searchParams.limit;
 
   const autoId =
-    autoSelect &&
-    ((autoSelect === "default" &&
-      filtered.find((item) => (item as Types.EncryptionKeyEntity).default)
-        ?.id) ||
-      filtered[0]?.id);
+    autoSelect === "default"
+      ? defaultOption(filtered)?.id
+      : autoSelect && filtered[0]?.id;
   useEffect(() => {
     autoId && !selected && onSelect?.(autoId);
   }, [autoId, selected]);

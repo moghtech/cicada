@@ -28,7 +28,7 @@ const KEYS = [
 
 /** Serves the encryption keys, the client holding
  * `encryption_key:attach` on `attach` (every key by default). */
-function serveKeys(attach: "all" | string[] = "all") {
+function serveKeys(attach: "all" | string[] = "all", keys: object[] = KEYS) {
   mocks.read.mockImplementation(async (type, params) => {
     switch (type) {
       case "GetMyAccess":
@@ -43,9 +43,11 @@ function serveKeys(attach: "all" | string[] = "all") {
           ],
         };
       case "ListEncryptionKeys":
-        return KEYS;
+        return keys;
       case "GetEncryptionKey":
-        return KEYS.find((key) => key.id === (params as { id: string }).id);
+        return (keys as { id: string }[]).find(
+          (key) => key.id === (params as { id: string }).id,
+        );
       default:
         throw new Error(`unexpected read ${type}`);
     }
@@ -157,6 +159,33 @@ describe("ResourceSelector auto selection", () => {
     serveKeys();
     renderApp(<Picker autoSelect="default" />);
     expect(await screen.findByText("k2")).toBeInTheDocument();
+  });
+
+  /** Core's default without a flagged key: the most recently
+   * created one (the Default key archived drops its flag). */
+  it("picks the newest key while none is flagged default, as Core does", async () => {
+    serveKeys("all", [
+      {
+        id: "k1",
+        name: "dev-db",
+        initialized: true,
+        created_at: "2026-09-01T10:00:00Z",
+      },
+      {
+        id: "k3",
+        name: "prod",
+        initialized: true,
+        created_at: "2026-10-01T10:00:00Z",
+      },
+      {
+        id: "k2",
+        name: "mem",
+        initialized: false,
+        created_at: "2026-08-01T10:00:00Z",
+      },
+    ]);
+    renderApp(<Picker autoSelect="default" />);
+    expect(await screen.findByText("k3")).toBeInTheDocument();
   });
 
   it("picks the first option with 'first'", async () => {

@@ -1,5 +1,6 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { fireEvent, screen } from "@testing-library/react";
+import { unloadPrevented } from "@/test/unload";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import EnvFileModal from "./index";
 
@@ -16,11 +17,23 @@ vi.mock("cicada_client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("cicada_client")>();
   return { ...actual, CicadaClient: () => ({ read: mocks.read }) };
 });
-// Monaco needs a real browser: a plain element holding the value.
+// Monaco needs a real browser: a plain element holding the value,
+// and a button typing into an editable one.
 vi.mock("mogh_ui", async (importOriginal) => ({
   ...(await importOriginal<typeof import("mogh_ui")>()),
-  MonacoEditor: ({ value }: { value: string }) => (
-    <pre data-testid="editor">{value}</pre>
+  MonacoEditor: ({
+    value,
+    onValueChange,
+  }: {
+    value: string;
+    onValueChange?: (value: string) => void;
+  }) => (
+    <>
+      <pre data-testid="editor">{value}</pre>
+      {onValueChange && (
+        <button onClick={() => onValueChange(value + "NEW=2\n")}>Type</button>
+      )}
+    </>
   ),
 }));
 
@@ -81,6 +94,26 @@ describe("EnvFileModal", () => {
       environments: ["prod-id"],
       local_only: true,
     });
+  });
+
+  /** The edit lives only in memory (it holds secret values): a
+   * reload loses it. */
+  it("asks before unloading while the file holds an unsaved edit", async () => {
+    serve({ local: { env_file: "OWN=1\n" } });
+    const { unmount } = renderApp(<EnvFileModal environment="prod-id" write />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit as .env" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Type" }));
+    expect(screen.getByTestId("editor")).toHaveTextContent("NEW=2");
+    expect(unloadPrevented()).toBe(true);
+    // Closing the modal drops the edit.
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await waitFor(() => expect(unloadPrevented()).toBe(false));
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit as .env" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Type" }));
+    expect(unloadPrevented()).toBe(true);
+    unmount();
+    expect(unloadPrevented()).toBe(false);
   });
 
   /** Deleting the secrets missing from the file archives them: it

@@ -1,4 +1,4 @@
-import ConfirmSave from "./confirm-save";
+import ConfirmSave from "@/components/confirm-save";
 import { TextInput } from "@mantine/core";
 import { useEffect, useState } from "react";
 
@@ -19,9 +19,9 @@ export interface ConfirmCheckpointSaveProps {
   /** The draft contents; `undefined` when there is nothing to save. */
   data: string | undefined;
   /** Sends the write. A rejection keeps the modal (and the
-   * checkpoint message) as they are. */
+   * checkpoint's name and description) as they are. */
   onSave: (save: CheckpointSave) => Promise<unknown>;
-  initName?: string;
+  /** The checkpoint description the form starts with. */
   initDescription?: string;
   restore?: boolean;
   disabled?: boolean;
@@ -29,23 +29,26 @@ export interface ConfirmCheckpointSaveProps {
 
 /**
  * Save (or restore) the contents of a file or secret behind a diff
- * confirmation, with an optional message and description for the
+ * confirmation, with an optional name and description for the
  * checkpoint the save creates.
+ *
+ * The name field starts empty, and a name is sent only when the user
+ * types one: Core keeps a named checkpoint beyond the retention and
+ * leaves it out of the count, so a name the UI made up would keep
+ * every such save forever.
  */
 export default function ConfirmCheckpointSave({
   name,
   original,
   data,
   onSave,
-  initName,
   initDescription,
   restore,
   disabled,
 }: ConfirmCheckpointSaveProps) {
-  const [checkpointName, setCheckpointName] = useState(initName);
+  const [checkpointName, setCheckpointName] = useState("");
   const [checkpointDescription, setCheckpointDescription] =
     useState(initDescription);
-  useEffect(() => setCheckpointName(initName), [initName]);
   useEffect(() => setCheckpointDescription(initDescription), [initDescription]);
   return (
     <ConfirmSave
@@ -57,10 +60,10 @@ export default function ConfirmCheckpointSave({
         <>
           <TextInput
             autoFocus
-            label="Message"
+            label="Name"
             value={checkpointName}
             onChange={(e) => setCheckpointName(e.target.value)}
-            placeholder="Add message (optional)"
+            placeholder="Optional: named checkpoints are always kept."
           />
           <TextInput
             label="Description"
@@ -73,8 +76,9 @@ export default function ConfirmCheckpointSave({
       onConfirm={async () => {
         await onSave({
           data: data ?? "",
-          checkpoint_name: checkpointName,
-          checkpoint_description: checkpointDescription,
+          // A blank name names nothing.
+          checkpoint_name: checkpointName.trim() || undefined,
+          checkpoint_description: checkpointDescription || undefined,
         });
         setCheckpointName("");
         setCheckpointDescription("");

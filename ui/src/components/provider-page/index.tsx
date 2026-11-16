@@ -14,6 +14,7 @@ import { allows, useMyAccess } from "@/lib/access";
 import type { CapabilityName } from "@/lib/capabilities";
 import { hostPathDescription } from "@/lib/host-paths";
 import { ICONS } from "@/lib/icons";
+import { useLeaveGuard } from "@/lib/leave-guard";
 import { settingsPath } from "@/lib/settings";
 import {
   IDENTITY_PATH_INPUT,
@@ -87,6 +88,8 @@ export function useProviderPage({
     !!provider && allows(access, capability, provider.id);
 
   const [update, setUpdate] = useState<Partial<ProviderConfig>>({});
+  // Nothing brings an unsaved edit back after a reload.
+  useLeaveGuard(Object.keys(update).length > 0);
   const refused = (e: unknown) => onError?.(e, () => setUpdate({}));
 
   const invalidate = () => inv(...reads.map((type) => [type] as [ReadType]));

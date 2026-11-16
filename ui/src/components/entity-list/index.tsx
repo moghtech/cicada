@@ -1,8 +1,13 @@
 import BatchDelete from "@/components/batch-delete";
 import { TablePagination } from "@/components/pagination";
-import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import {
+  requestErrorMessage,
+  useInvalidate,
+  useRead,
+  useWrite,
+} from "@/lib/hooks";
 import { useListPage, type ListPageOptions } from "@/lib/list";
-import { Group } from "@mantine/core";
+import { Group, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { keepPreviousData } from "@tanstack/react-query";
 import { Types, type ReadResponses } from "cicada_client";
@@ -20,9 +25,20 @@ type WriteType = Types.WriteRequest["type"];
  * caller's (eg. a parent or provider filter). */
 type PageParams = "limit" | "page" | "sort_by" | "sort_desc" | "terms";
 
-/** The row of a `List*` read. */
+/** The row of a `List*` read answering an array. */
 type RowOf<L extends ReadType> =
   ReadResponses[L] extends Array<infer R> ? R : never;
+
+/** Where the rows of a `List*` answer are. An array is the rows. A
+ * read answering an object (ListSecrets: the page beside the
+ * mappings it could not read) names them with `rows`, which the type
+ * then requires: without it the rows would be `never`, and every use
+ * of a row would typecheck against nothing. `rows` hands back a part
+ * of the answer, not a new array, so the table's rows stay stable
+ * while the answer is. */
+type RowsOption<L extends ReadType, Row> = ReadResponses[L] extends unknown[]
+  ? { rows?: undefined }
+  : { rows: (response: ReadResponses[L]) => Row[] };
 
 /** How a list page names its rows, eg. "Secret Provider" and (the
  * default, `singular` + "s") "Secret Providers". */
@@ -69,13 +85,22 @@ export function batchDeleteMessage(
  * search and selection ([useListPage]), the read (the previous page
  * shown while the next loads), and the batch delete (its toast,
  * the invalidations and the cleared selection). Spread `table` into
- * the `DataTable`, and render [ListToolbar] above it.
+ * the `DataTable`, and render [ListToolbar] above it. A refused
+ * listing shows in the table as the request's error, never as "No
+ * results".
  *
  * `archives`: the batch delete moves the rows to the Archive (they
  * can be restored there) rather than deleting them, which decides
  * its toast and confirm note.
+ *
+ * `rows`: where the rows are in an answer that is no array
+ * ([RowsOption]); `response` hands the page the whole answer.
  */
-export function useEntityList<L extends ReadType, D extends WriteType>({
+export function useEntityList<
+  L extends ReadType,
+  D extends WriteType,
+  Row = RowOf<L>,
+>({
   list,
   params,
   batchDelete,
@@ -83,6 +108,7 @@ export function useEntityList<L extends ReadType, D extends WriteType>({
   archives,
   invalidate = [],
   search = true,
+  rows,
   ...options
 }: ListPageOptions<string> & {
   /** The `List*` read. */
@@ -98,7 +124,10 @@ export function useEntityList<L extends ReadType, D extends WriteType>({
   invalidate?: ReadType[];
   /** A search input feeding the request's `terms`. */
   search?: boolean;
-}): EntityList<RowOf<L>> & {
+} & RowsOption<L, Row>): EntityList<Row> & {
+  /** The read's answer as Core gave it (the previous page's while
+   * the next loads), for what it carries beside the rows. */
+  response: ReadResponses[L] | undefined;
   /** The page's request params: page, sort and search terms. */
   params: {
     limit: number;
@@ -110,12 +139,15 @@ export function useEntityList<L extends ReadType, D extends WriteType>({
   /** Spread into the `DataTable`. */
   table: {
     tableKey: string;
-    data: RowOf<L>[];
+    data: Row[];
     selectOptions: ReturnType<typeof useListPage>["selectOptions"];
     manualSorting?: boolean;
     onSortingStateChange?: ReturnType<
       typeof useListPage
     >["tableSortProps"]["onSortingStateChange"];
+    /** The refusal of a listing which failed, in place of "No
+     * results"; absent otherwise (the table's own text). */
+    noResults?: ReactNode;
   };
 } {
   const inv = useInvalidate();
@@ -131,7 +163,24 @@ export function useEntityList<L extends ReadType, D extends WriteType>({
   const read = useRead(list, requestParams as never, {
     placeholderData: keepPreviousData,
   });
-  const data = read.data as RowOf<L>[] | undefined;
+  const response = read.data as ReadResponses[L] | undefined;
+  const data =
+    response === undefined
+      ? undefined
+      : rows
+        ? rows(response)
+        : (response as Row[]);
+  // A refused listing (a 403 without the list capability, an
+  // unreachable Core) is no empty one: the table says why. A failed
+  // refetch keeps the rows already listed.
+  const plural = noun.plural ?? noun.singular + "s";
+  const refusal =
+    data === undefined && read.error
+      ? requestErrorMessage(
+          read.error,
+          `Failed to list ${plural.toLowerCase()}.`,
+        )
+      : undefined;
   const { setSelected } = page;
   const { mutateAsync, isPending: deleting } = useWrite(batchDelete, {
     onSuccess: (deleted) => {
@@ -163,12 +212,20 @@ export function useEntityList<L extends ReadType, D extends WriteType>({
       data: data ?? [],
       ...tableSortProps,
       selectOptions,
+      ...(refusal && {
+        noResults: (
+          <Text c="red" fz="sm">
+            {refusal}
+          </Text>
+        ),
+      }),
     }),
-    [tableKey, data, tableSortProps, selectOptions],
+    [tableKey, data, tableSortProps, selectOptions, refusal],
   );
 
   return {
     data,
+    response,
     isPending: read.isPending,
     params: pageParams,
     page: page.page,

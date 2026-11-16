@@ -416,8 +416,9 @@ export function ScopePicker({
             // new ones included, where it may grant on every one):
             // names, and the prefix entries it holds.
             within={subset?.groupsWithin() ?? "all"}
-            // The managed groups take prefix entries.
+            // The managed groups take prefix entries, and `*`.
             prefixes
+            everyone
             comboboxProps={{ withinPortal }}
             w={{ base: "100%", sm: "400" }}
           />
@@ -608,6 +609,8 @@ export function PolicyGroupsPicker({
         <GroupMultiSelector
           {...props}
           within={within}
+          // On a policy, `*` is everyone.
+          everyone
           comboboxProps={{ withinPortal }}
           w={{ base: "100%", sm: "400" }}
         />

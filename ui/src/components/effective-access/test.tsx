@@ -181,6 +181,7 @@ const CERTS_NODES = [
 const USERS = [
   { id: "user_bob", username: "bob", enabled: true, admin: false },
 ];
+const DEVICES = [{ id: "dev_build", name: "build-runner", enabled: true }];
 const POLICIES = [
   {
     id: "policy_payments",
@@ -243,6 +244,10 @@ function serve({
         return USERS;
       case "GetUser":
         return USERS.find((user) => user.id === id);
+      case "ListDevices":
+        return DEVICES;
+      case "GetDevice":
+        return DEVICES.find((device) => device.id === id);
       case "ListPolicies":
         return POLICIES;
       case "GetPolicy":
@@ -373,6 +378,22 @@ describe("EffectiveAccessSection", () => {
     expect(within(status).getByText("ops")).toBeInTheDocument();
     expect(within(status).getByText("app1")).toBeInTheDocument();
     expect(reads()).toContain("ListCapabilities");
+  });
+
+  /** Implied access gives no encryption key use: Core grants no key
+   * by a group's name, to users or devices. */
+  it("explains implied access without a key", async () => {
+    serve();
+    renderSection();
+    const list = await row("secret:list");
+    // The badge is the tooltip's target.
+    fireEvent.mouseEnter(
+      within(list).getByText("Implied").closest(".mantine-Badge-root")!,
+    );
+    const hint = await screen.findByText(
+      "A group reads the environment and filesystem named like it, without a policy.",
+    );
+    expect(hint).not.toHaveTextContent(/key/i);
   });
 
   it("asks for the principal it is given", async () => {
@@ -982,9 +1003,7 @@ describe("EffectiveAccessSection explain", () => {
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("radio", { name: "File or folder" }));
     expect(
-      screen.getByText(
-        "The capability on that file or folder, by its path: the filesystem held whole, the node's own path entry, or a folder entry above it.",
-      ),
+      screen.getByText("The capability on that file or folder."),
     ).toBeInTheDocument();
     const picker = within(
       screen.getByRole("group", { name: "File or folder" }),
@@ -1063,9 +1082,7 @@ describe("EffectiveAccessSection explain", () => {
     renderSection();
     await pickCapability("file:read");
     expect(
-      screen.getByText(
-        "The capability on the whole filesystem. A path entry gives it on part of the filesystem alone: its holder is denied here, with the entry among the grants elsewhere.",
-      ),
+      screen.getByText("The capability on the whole filesystem."),
     ).toBeInTheDocument();
     await pickTarget("configs");
     await waitFor(() =>
@@ -1138,6 +1155,34 @@ describe("EffectiveAccessSection explain", () => {
     expect(
       (await theAnswer()).getByText(
         "The grants give it. But this user is disabled, and Core refuses it before any capability counts.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("says a workload user is refused a credential write although granted", async () => {
+    serve({
+      explain: answer({
+        denial: Types.AccessDenial.WorkloadCredential,
+        matched: [
+          source({ policy: "policy_ci", policy_name: "ci", all: true }),
+        ],
+      }),
+    });
+    renderSection({ type: "User", id: "user_ci" });
+    await pickCapability("device:create");
+    await pickTarget("build-runner");
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("ExplainAccess", {
+        principal: { type: "User", id: "user_ci" },
+        capability: "device:create",
+        target: { type: "Device", id: "dev_build" },
+      }),
+    );
+    const result = await theAnswer();
+    expect(result.getByText("DENIED")).toBeInTheDocument();
+    expect(
+      result.getByText(
+        "The grants give it, but a workload user cannot create credentials.",
       ),
     ).toBeInTheDocument();
   });

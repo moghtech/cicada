@@ -1,6 +1,7 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { DataTable } from "mogh_ui";
+import { Text } from "@mantine/core";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   batchDeleteMessage,
@@ -197,5 +198,84 @@ describe("ListToolbar search", () => {
     await waitFor(() =>
       expect(screen.queryByText("configs")).not.toBeInTheDocument(),
     );
+  });
+});
+
+/** A list page over a read answering an object (ListSecrets: the
+ * page beside the mappings it could not read). */
+function ObjectExample() {
+  const list = useEntityList({
+    list: "ListSecrets",
+    rows: (response) => response.secrets,
+    tableKey: "object-example-table",
+    batchDelete: "BatchDeleteSecrets",
+    noun: { singular: "Secret" },
+    archives: true,
+  });
+  return (
+    <>
+      <ListToolbar list={list} />
+      <Text>Unread: {list.response?.unread_mappings?.length ?? 0}</Text>
+      <DataTable
+        {...list.table}
+        columns={[{ header: "Name", accessorKey: "name" }]}
+      />
+    </>
+  );
+}
+
+describe("useEntityList object answer", () => {
+  it("takes the rows `rows` names, and hands the whole answer", async () => {
+    mocks.read.mockResolvedValue({
+      secrets: ROWS,
+      unread_mappings: [{ mapping: "m1" }],
+    });
+    mocks.write.mockResolvedValue(ROWS);
+    renderApp(<ObjectExample />);
+    expect(await screen.findByText("certs")).toBeInTheDocument();
+    expect(screen.getByText("Unread: 1")).toBeInTheDocument();
+    const { confirm } = await deleteAll("Delete Secrets");
+    confirm();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("BatchDeleteSecrets", {
+        ids: ["fs1", "fs2"],
+      }),
+    );
+  });
+});
+
+describe("useEntityList refusal", () => {
+  /** Eg. ListEncryptionKeys without `encryption_key:list`: no empty
+   * table which reads as "there are none". */
+  it("shows a refused listing as the refusal, never as No results", async () => {
+    mocks.read.mockRejectedValue({
+      status: 403,
+      result: {
+        error: "Permission denied: this needs the 'device:list' capability",
+        trace: [],
+      },
+    });
+    renderApp(<Example archives={false} />);
+    expect(
+      await screen.findByText(
+        "Permission denied: this needs the 'device:list' capability",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("No results")).not.toBeInTheDocument();
+  });
+
+  it("names the listing when the refusal says nothing", async () => {
+    mocks.read.mockRejectedValue({ status: 502, result: {} });
+    renderApp(<Example archives />);
+    expect(
+      await screen.findByText("Failed to list filesystems."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("No results")).not.toBeInTheDocument();
+  });
+
+  it("shows an empty listing as No results", async () => {
+    mocks.read.mockResolvedValue([]);
+    renderApp(<Example archives={false} />);
+    expect(await screen.findByText("No results")).toBeInTheDocument();
   });
 });

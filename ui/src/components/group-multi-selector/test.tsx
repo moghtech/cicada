@@ -174,3 +174,40 @@ describe("GroupMultiSelector among every group", () => {
     expect(pills()).toEqual(["ops", "team/*"]);
   });
 });
+
+/** Core's `principal_groups` / `policy_groups`: names it refuses as a
+ * group, with its words while typed. */
+describe("GroupMultiSelector refused names", () => {
+  it.each([
+    ["*", /^'\*' is no group name: on a policy it stands for every user/],
+    ["/*", /^'\/\*' is no group name/],
+    ["team/*", /^'team\/\*' is no group name/],
+  ])("refuses %j as the group of a principal", (name, error) => {
+    const input = render();
+    input.focus();
+    fireEvent.change(input, { target: { value: name } });
+    expect(screen.getByText(error)).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(pills()).toEqual([]);
+  });
+
+  it("takes '*' where it is everyone (a policy's groups)", () => {
+    const input = render({ everyone: true });
+    type(input, "*");
+    expect(pills()).toEqual(["*"]);
+  });
+
+  it("refuses '/*' among prefix entries: it names no prefix", () => {
+    const input = render({ prefixes: true, everyone: true });
+    input.focus();
+    fireEvent.change(input, { target: { value: "/*" } });
+    expect(screen.getByText(/^'\/\*' names no prefix/)).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(pills()).toEqual([]);
+  });
+
+  it("shows the form's error otherwise", () => {
+    render({ error: "Pick at least one group" });
+    expect(screen.getByText("Pick at least one group")).toBeInTheDocument();
+  });
+});

@@ -25,6 +25,9 @@ vi.mock("cicada_client", async (importOriginal) => {
   };
 });
 
+/** The reads made, by type. */
+const reads = () => mocks.read.mock.calls.map(([type]) => type);
+
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
@@ -83,6 +86,36 @@ describe("MissingKeyNotice", () => {
       ).not.toBeInTheDocument(),
     );
   });
+
+  /** Without `encryption_key:list` the listing names no key: the
+   * record's name does, its kind (and so any Initialize) unknown. */
+  it("names a key the client does not list by the record's name", async () => {
+    mocks.admin = true;
+    mocks.read.mockResolvedValue({ admin: true, grants: [] });
+    renderApp(
+      <MissingKeyNotice
+        encryptionKey={undefined}
+        name="mem-key"
+        onInit={() => {}}
+      />,
+    );
+    expect(screen.getByText("mem-key").tagName).toBe("B");
+    await waitFor(() => expect(reads()).toContain("GetMyAccess"));
+    expect(screen.queryAllByRole("button")).toHaveLength(0);
+  });
+
+  it("names a listed key by the listing's name", () => {
+    mocks.read.mockResolvedValue(MEMORY);
+    renderApp(
+      <MissingKeyNotice
+        encryptionKey={MEMORY}
+        name="old-name"
+        onInit={() => {}}
+      />,
+    );
+    expect(screen.getByText("mem-key")).toBeInTheDocument();
+    expect(screen.queryByText("old-name")).not.toBeInTheDocument();
+  });
 });
 
 describe("MissingKeyNotice on a Split key", () => {
@@ -106,12 +139,10 @@ describe("MissingKeyNotice on a Split key", () => {
   ] as Types.EncryptionKeyEntity[];
 
   function serve(grants: unknown[] = []) {
-    mocks.read.mockImplementation(async (type, params) => {
+    mocks.read.mockImplementation(async (type) => {
       switch (type) {
         case "ListEncryptionKeys":
           return KEYS;
-        case "GetEncryptionKey":
-          return KEYS.find((key) => key.id === (params as { id: string }).id);
         case "GetMyAccess":
           return { admin: mocks.admin, grants };
         default:
@@ -142,9 +173,8 @@ describe("MissingKeyNotice on a Split key", () => {
         name: "Initialize Encryption Key",
       }),
     ).toHaveLength(1);
-    expect(mocks.read).not.toHaveBeenCalledWith("GetEncryptionKey", {
-      id: "k4",
-    });
+    // The listing names each part's kind: no part is read.
+    expect(reads()).not.toContain("GetEncryptionKey");
   });
 
   it("offers a part's Initialize only with encryption_key:initialize on it", async () => {

@@ -1,4 +1,4 @@
-import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import { useInvalidate, useWrite } from "@/lib/hooks";
 import { Button, Group, Modal, PasswordInput, Text } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
@@ -8,19 +8,26 @@ import { Types } from "cicada_client";
 import { Plus, SquareArrowUp } from "lucide-react";
 import { FC } from "react";
 
+/**
+ * The Initialize of a key awaiting its material: `target` (else a
+ * button) opening a modal that takes the key. Every caller holds the
+ * key's record (a listing row, the key page, a Split key's part), so
+ * nothing is read here and the target shows at once. A kind that
+ * takes no material (a Disk or Database key loads its own) renders
+ * nothing: Core refuses to initialize it.
+ */
 const InitializeEncryptionKey = ({
-  key_id,
+  encryptionKey,
   target: Target,
   onInit,
 }: {
-  key_id: string;
+  encryptionKey: Pick<Types.EncryptionKeyEntity, "id" | "name" | "kind">;
   target?: FC<{ onClick?: () => void }>;
   onInit?: () => void;
 }) => {
   const [opened, { open, close }] = useDisclosure(false);
-  const key = useRead("GetEncryptionKey", { id: key_id }).data;
-  if (!key || !kindInitializable(key.kind)) {
-    return;
+  if (!kindInitializable(encryptionKey.kind)) {
+    return null;
   }
   return (
     <>
@@ -38,13 +45,13 @@ const InitializeEncryptionKey = ({
         title={
           <Group gap="xs">
             <Text opacity={0.6}>Initialize Key:</Text>
-            <Text fw="bold">{key.name}</Text>
+            <Text fw="bold">{encryptionKey.name}</Text>
           </Group>
         }
       >
         <InitializeEncryptionKeyForm
-          key_id={key_id}
-          split={key.kind === Types.EncryptionKeyKind.Split}
+          key_id={encryptionKey.id}
+          split={encryptionKey.kind === Types.EncryptionKeyKind.Split}
           close={close}
           onInit={onInit}
         />

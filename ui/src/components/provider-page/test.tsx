@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { unloadPrevented } from "@/test/unload";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -121,5 +122,51 @@ describe("ProviderPageHeader", () => {
       ),
     );
     expect(mocks.write).not.toHaveBeenCalled();
+  });
+});
+
+describe("useProviderPage draft", () => {
+  /** The config draft, typed into the page's Config. */
+  function Draft({ provider }: { provider: Types.ProviderRecord }) {
+    const page = useProviderPage({
+      provider,
+      invalidate: ["ListProviders"],
+    });
+    return (
+      <>
+        <button onClick={() => page.setUpdate({ credential: "s.rotated" })}>
+          Type
+        </button>
+        <button onClick={() => page.setUpdate({})}>Reset</button>
+        <button onClick={() => page.save().catch(() => {})}>Save</button>
+      </>
+    );
+  }
+
+  /** The draft lives only in memory (it may hold a credential): a
+   * reload loses it. */
+  it("asks before unloading while the config holds an unsaved edit", async () => {
+    mocks.write.mockResolvedValue(PROVIDER);
+    const { unmount } = renderApp(<Draft provider={PROVIDER} />);
+    expect(unloadPrevented()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Type" }));
+    expect(unloadPrevented()).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    expect(unloadPrevented()).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Type" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "UpdateProvider",
+        expect.objectContaining({ id: "prov1", credential: "s.rotated" }),
+      ),
+    );
+    await waitFor(() => expect(unloadPrevented()).toBe(false));
+
+    fireEvent.click(screen.getByRole("button", { name: "Type" }));
+    expect(unloadPrevented()).toBe(true);
+    unmount();
+    expect(unloadPrevented()).toBe(false);
   });
 });

@@ -13,32 +13,38 @@ import { Types } from "cicada_client";
  * `encryption_key:initialize` on it only (Core refuses
  * InitializeEncryptionKey to anyone else, so nobody else is asked for
  * the key material): everyone else is told what it takes. A Split key
- * names the parts it waits for, each initialized the same way.
+ * names the parts it waits for, each initialized the same way. A key
+ * the client does not list (no `encryption_key:list`) is named by
+ * `name`, the one the record carries, its kind unknown.
  */
 export default function MissingKeyNotice({
   encryptionKey,
+  name,
   onInit,
 }: {
   /** The key, when the listing names it. */
   encryptionKey: Types.EncryptionKeyEntity | undefined;
+  /** The key's name as the record carries it, shown while the
+   * listing does not name the key. */
+  name?: string;
   /** After an initialization: read the data again. */
   onInit: () => void;
 }) {
   const access = useMyAccess();
   const memory = encryptionKey?.kind === Types.EncryptionKeyKind.Memory;
   const split = encryptionKey?.kind === Types.EncryptionKeyKind.Split;
+  const label = encryptionKey?.name ?? name;
   return (
     <>
       <Text fz="h2">
-        Failed to read data: missing encryption key{" "}
-        {encryptionKey && <b>{encryptionKey.name}</b>}
+        Failed to read data: missing encryption key {label && <b>{label}</b>}
       </Text>
       {memory &&
         encryptionKey &&
         (allows(access, "encryption_key:initialize", encryptionKey.id) ? (
           <Group>
             <InitializeEncryptionKey
-              key_id={encryptionKey.id}
+              encryptionKey={encryptionKey}
               onInit={onInit}
             />
           </Group>
@@ -84,7 +90,10 @@ function WaitingParts({
         <Group key={part.id} gap="md">
           <PartLink part={part} />
           {allows(access, "encryption_key:initialize", part.id) && (
-            <InitializeEncryptionKey key_id={part.id} onInit={onInit} />
+            <InitializeEncryptionKey
+              encryptionKey={part.listed}
+              onInit={onInit}
+            />
           )}
         </Group>
       ))}
