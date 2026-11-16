@@ -1,9 +1,9 @@
 ## Builds the Cicada Core and Periphery binaries
 ## for a specific architecture. Requires OpenSSL 3 or later.
 
-FROM rust:1.98.0-bookworm AS builder
+FROM rust:1.100.0-bookworm AS builder
 
-RUN cargo install cargo-strip cargo-edit
+RUN cargo install --locked cargo-strip@0.2.3 cargo-edit@0.13.13
 
 WORKDIR /builder
 COPY Cargo.toml Cargo.lock ./
@@ -11,6 +11,7 @@ COPY ./client/rs ./client/rs
 COPY ./bin/core ./bin/core
 COPY ./bin/periphery ./bin/periphery
 COPY ./lib ./lib
+COPY ./e2e ./e2e
 
 # Set Version
 ARG VERSION="0.0.0"
@@ -31,4 +32,4 @@ COPY --from=builder /builder/target/release/cperiphery /cperiphery
 
 LABEL org.opencontainers.image.source="https://github.com/moghtech/cicada"
 LABEL org.opencontainers.image.description="Cicada Binaries"
-LABEL org.opencontainers.image.licenses="GPL-3.0"
+LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"
