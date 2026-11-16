@@ -17,6 +17,11 @@ use serde::de::DeserializeOwned;
 /// `cicada:/...` and `cicada:...` are one and the same path.
 pub const SCHEME: &str = "cicada:";
 
+/// What the query errors of [CicadaPath::parse] add: the query
+/// starts at the first `?`, so one in a file's name reads as the
+/// start of the query.
+const QUESTION_MARK_IN_NAME: &str = "The query starts at the first `?`: a file or folder whose name holds a `?` can't be named in a cicada path, load it with cicada_loader::load(path, environments)";
+
 /// Whether `path` is a cicada path: it starts with [SCHEME]
 /// (leading whitespace aside), whatever follows. A config library
 /// tells its `cicada://` sources from its local paths with this,
@@ -54,8 +59,12 @@ pub fn is_cicada_path(path: &str) -> bool {
 ///
 /// Environments form a tree and a child inherits its parents, so
 /// `app/prod` alone covers `app`. Core refuses `?`, `+`, `&` and `=`
-/// in environment names and `?` in filesystem names (the path is cut
-/// at the first `?` only), so nothing needs escaping.
+/// in environment names and `?` in filesystem names, so those need
+/// no escaping. A file or folder may hold a `?` in its name though,
+/// and the path is cut at its first `?`: such a file can't be named
+/// in a `cicada://` path (nothing escapes the `?`). Load it with
+/// [crate::load], which takes the path inside Cicada and the
+/// environments apart.
 ///
 /// [Display](fmt::Display) writes the path back in its canonical
 /// spelling (`cicada://` and `?env=a+b`), which parses to the same
@@ -97,7 +106,7 @@ impl CicadaPath {
     {
       let Some((key, value)) = pair.split_once('=') else {
         bail!(
-          "Invalid cicada path {trimmed:?}: query parameter {pair:?} has no `=`; the environments are given as `?env=app/prod+eu`"
+          "Invalid cicada path {trimmed:?}: query parameter {pair:?} has no `=`; the environments are given as `?env=app/prod+eu`. {QUESTION_MARK_IN_NAME}"
         );
       };
       if !matches!(
@@ -105,7 +114,7 @@ impl CicadaPath {
         "env" | "envs" | "environment" | "environments"
       ) {
         bail!(
-          "Invalid cicada path {trimmed:?}: unknown query parameter {key:?}; the one parameter is `env` (`?env=app/prod+eu`)"
+          "Invalid cicada path {trimmed:?}: unknown query parameter {key:?}; the one parameter is `env` (`?env=app/prod+eu`). {QUESTION_MARK_IN_NAME}"
         );
       }
       environments.extend(
@@ -438,6 +447,28 @@ mod tests {
       if path.starts_with(SCHEME) {
         assert!(message.contains(path), "{path}: {message}");
       }
+    }
+  }
+
+  /// A file whose name holds a `?` can't be named: the query starts
+  /// at the first `?`. The query errors say so, and how to load it.
+  #[test]
+  fn a_question_mark_in_a_file_name_starts_the_query() {
+    for path in [
+      "cicada://app/what?.toml?env=prod",
+      "cicada://app/a?b.yaml",
+      "cicada://app/dir?/config.yaml",
+    ] {
+      let message =
+        format!("{:#}", CicadaPath::parse(path).unwrap_err());
+      assert!(
+        message.contains("whose name holds a `?` can't be named"),
+        "{path}: {message}"
+      );
+      assert!(
+        message.contains("cicada_loader::load(path, environments)"),
+        "{path}: {message}"
+      );
     }
   }
 

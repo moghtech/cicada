@@ -11,13 +11,18 @@
 //! started later wins, whichever lands last.
 //!
 //! An entry Core refuses, on a refresh or on a load which fetched it
-//! (403: the grant revoked or the device disabled; 404: the file,
-//! filesystem or environment gone), is dropped, so the next load
-//! fetches and surfaces the refusal instead of the cache serving the
-//! old secrets. Only a failure to reach Core (or another error) keeps
-//! the last contents. The drop is remembered with the refused fetch's
-//! ticket, so a load that started before the refusal (and fetched
-//! what Core served then) does not cache it again.
+//! (403: the grant revoked; 404: the file, filesystem or environment
+//! gone), is dropped, so the next load fetches and surfaces the
+//! refusal instead of the cache serving the old secrets. Core
+//! refusing the device itself (disabled, or not taken from its
+//! address) refuses every entry alike: all are dropped at once, one
+//! change. Only Core's own answer drops anything: not reaching Core,
+//! the answer of something in its place (a proxy's `404` page while
+//! Core restarts), a key which only needs recovering, or another
+//! error keeps the last contents, and the fetch is retried. The drop
+//! is remembered with the refused fetch's ticket, so a load that
+//! started before the refusal (and fetched what Core served then)
+//! does not cache it again.
 
 use std::{
   collections::{HashMap, HashSet},
@@ -31,6 +36,7 @@ use std::{
 
 use anyhow::Context as _;
 use cicada_client::{
+  answered_by_core,
   api::{
     read::{
       FindNodeMetadata, FindNodeWithPath, GetEnvironmentEnvFile,
@@ -39,7 +45,7 @@ use cicada_client::{
     },
     ws::{ChangeEvent, MountInfo, MountKind},
   },
-  device::Device,
+  device::{Device, device_refused},
   entities::{
     InterpolationMode, Iso8601Timestamp, device::DEVICE_KEY_EXPIRED,
     filesystem::FilesystemId,
@@ -217,11 +223,18 @@ pub(crate) struct Refreshed {
 }
 
 /// Whether Core refused the read itself (403: not granted, or the
-/// device disabled; 404: the file, filesystem or environment is
+/// device refused; 404: the file, filesystem or environment is
 /// gone), as opposed to not being reachable, or a device key that
 /// only needs recovering (expired), or no longer authenticating
 /// (401, which a rotation's key switch can cause for a moment).
+/// Core's own answer only ([answered_by_core]): what answers in its
+/// place while it restarts or upgrades (a reverse proxy's `404`
+/// before it routes to Core again, a firewall's `403`) says nothing
+/// of the entry, and is a fetch which failed.
 fn refused(e: &anyhow::Error) -> bool {
+  if !answered_by_core(e) {
+    return false;
+  }
   match e.downcast_ref::<StatusCode>() {
     Some(&StatusCode::NOT_FOUND) => true,
     Some(&StatusCode::FORBIDDEN) => {
@@ -753,13 +766,23 @@ impl Cache {
         Ok(true) => refreshed.changed.push(key.loaded()),
         Ok(false) => {}
         Err(e) if refused(&e) => {
-          if self.evict(key, ticket) {
+          let dropped = self.evict_refused(key, ticket, &e);
+          if dropped.is_empty() {
+            continue;
+          }
+          if device_refused(&e) {
+            warn!(
+              "Core refused this device, dropped every loaded entry from the cache: loading one again asks Core | {e:#}"
+            );
+          } else {
             warn!(
               "Core refused {}, dropped it from the cache: loading it again asks Core | {e:#}",
               key.loaded()
             );
+          }
+          for key in dropped {
             refreshed.changed.push(key.loaded());
-            refreshed.evicted.push(key.clone());
+            refreshed.evicted.push(key);
           }
         }
         Err(e) => {
@@ -789,17 +812,42 @@ impl Cache {
 
   /// A load which fetched `key` under `ticket` failed with `e`:
   /// when it is Core refusing the entry ([refused]), the entry is
-  /// dropped as a refresh drops it ([Self::evict]), so the cache
+  /// dropped as a refresh drops it ([Self::evict_refused]: every
+  /// entry, where Core refused the device itself), so the cache
   /// doesn't serve it once the link is back, before the refresh which
-  /// follows a reconnect gets to it. `true` when it was dropped (the
-  /// declaration to Core shrinks).
+  /// follows a reconnect gets to it. `true` when anything was dropped
+  /// (the declaration to Core shrinks).
   pub(crate) fn refused_load(
     &self,
     key: &Key,
     ticket: Ticket,
     e: &anyhow::Error,
   ) -> bool {
-    refused(e) && self.evict(key, ticket)
+    refused(e) && !self.evict_refused(key, ticket, e).is_empty()
+  }
+
+  /// Drops what Core's refusal `e` of `key`, fetched under `ticket`,
+  /// concerns ([Self::evict]): the entry, or every entry where Core
+  /// refused the device itself ([device_refused]: disabled, or not
+  /// taken from its address), which it refuses all of alike. They
+  /// go at once, rather than one per refresh pass as each next fetch
+  /// finds out (the device runtime holds those back for a while, see
+  /// [Device::request]). Returns the keys dropped.
+  fn evict_refused(
+    &self,
+    key: &Key,
+    ticket: Ticket,
+    e: &anyhow::Error,
+  ) -> Vec<Key> {
+    let keys = if device_refused(e) {
+      self.lock().keys().cloned().collect()
+    } else {
+      vec![key.clone()]
+    };
+    keys
+      .into_iter()
+      .filter(|key| self.evict(key, ticket))
+      .collect()
   }
 
   /// Drops an entry Core refused, unless a fetch started after
@@ -988,19 +1036,36 @@ mod tests {
     /// Fingerprint requests.
     fingerprints: RefCell<usize>,
     fail: RefCell<bool>,
-    /// Core answers every request with this status and message.
-    refuse: RefCell<Option<(StatusCode, &'static str)>>,
+    /// Every request is answered with this status and body
+    /// ([core_answer], or the page of a proxy in Core's place).
+    refuse: RefCell<Option<(StatusCode, String)>>,
     /// Runs inside a file fetch, standing in for a load that
     /// happens meanwhile.
     during_fetch: RefCell<Option<Box<dyn Fn()>>>,
   }
 
+  /// Core's error body with `message`, as Core answers a request it
+  /// refuses.
+  fn core_answer(
+    status: StatusCode,
+    message: &str,
+  ) -> (StatusCode, String) {
+    (
+      status,
+      serde_json::json!({ "error": message, "trace": [] })
+        .to_string(),
+    )
+  }
+
+  /// The error a client makes of the answer.
+  fn answer((status, body): &(StatusCode, String)) -> anyhow::Error {
+    cicada_client::answer_error(*status, body.as_bytes())
+  }
+
   impl Fake {
     fn refusal(&self) -> anyhow::Result<()> {
-      match *self.refuse.borrow() {
-        Some((status, message)) => {
-          Err(anyhow::anyhow!(message).context(status))
-        }
+      match &*self.refuse.borrow() {
+        Some(refusal) => Err(answer(refusal)),
         None => Ok(()),
       }
     }
@@ -1386,7 +1451,7 @@ mod tests {
 
     // A load that starts before the refusal.
     let slow = cache.ticket();
-    *fake.refuse.borrow_mut() = Some((
+    *fake.refuse.borrow_mut() = Some(core_answer(
       StatusCode::FORBIDDEN,
       "Device is not permitted to read this environment",
     ));
@@ -1432,13 +1497,13 @@ mod tests {
 
     // Gone (404): dropped too.
     *fake.refuse.borrow_mut() =
-      Some((StatusCode::NOT_FOUND, "No node at path"));
+      Some(core_answer(StatusCode::NOT_FOUND, "No node at path"));
     let refreshed = cache.refresh(&fake, &[file_key("config.yaml")]);
     assert_eq!(refreshed.evicted, vec![file_key("config.yaml")]);
 
     // An expired device key recovers: kept, retried.
     store(&cache);
-    *fake.refuse.borrow_mut() = Some((
+    *fake.refuse.borrow_mut() = Some(core_answer(
       StatusCode::FORBIDDEN,
       cicada_client::entities::device::DEVICE_KEY_EXPIRED,
     ));
@@ -1446,6 +1511,192 @@ mod tests {
     assert!(refreshed.evicted.is_empty());
     assert_eq!(refreshed.failed.len(), 2);
     assert!(cache.cached_file(&file_key("config.yaml")).is_some());
+  }
+
+  /// What answers in Core's place while it restarts (a reverse
+  /// proxy's `404` page, a firewall's `403`, json of another shape)
+  /// is no refusal of Core's: the entries are kept, nothing is
+  /// reported changed, and the fetch is retried.
+  #[test]
+  fn an_answer_in_cores_place_drops_nothing() {
+    let fake = Fake::default();
+    fake.write("config.yaml", "a: 1");
+    *fake.fingerprint.borrow_mut() = ("fp1".into(), false);
+    let cache = Cache::default();
+    cache.store_file(
+      file_key("config.yaml"),
+      cache.ticket(),
+      FilesystemId("fs_app".into()),
+      Zeroizing::new("a: 1".into()),
+    );
+    cache.store_env(
+      env_key(),
+      cache.ticket(),
+      EnvForm::File,
+      Some(Zeroizing::new("A=1\n".into())),
+      None,
+    );
+    let keys = vec![file_key("config.yaml"), env_key()];
+    for page in [
+      (StatusCode::NOT_FOUND, String::from("404 page not found")),
+      (
+        StatusCode::FORBIDDEN,
+        String::from("<html><body>Request blocked</body></html>"),
+      ),
+      (
+        StatusCode::FORBIDDEN,
+        String::from(r#"{"message":"Device is disabled"}"#),
+      ),
+    ] {
+      *fake.refuse.borrow_mut() = Some(page.clone());
+      let refreshed = cache.refresh(&fake, &keys);
+      assert!(refreshed.evicted.is_empty(), "{page:?}");
+      assert!(refreshed.changed.is_empty(), "{page:?}");
+      assert_eq!(refreshed.failed, keys, "{page:?}");
+      assert!(!cache.refused_load(
+        &file_key("config.yaml"),
+        cache.ticket(),
+        &answer(&page)
+      ));
+    }
+    assert!(cache.cached_file(&file_key("config.yaml")).is_some());
+    assert!(cache.cached_env_file(&env_key()).is_some());
+    // Core back, refusing: dropped.
+    *fake.refuse.borrow_mut() =
+      Some(core_answer(StatusCode::NOT_FOUND, "No node at path"));
+    let refreshed = cache.refresh(&fake, &keys);
+    assert_eq!(refreshed.evicted.len(), 2);
+  }
+
+  /// Core refusing the device itself (disabled, or not from its
+  /// address) refuses every entry alike: the first refusal drops
+  /// them all in one pass, one change, though the fetches after it
+  /// are held back by the device and never reach Core. A load
+  /// refused so drops them all as well.
+  #[test]
+  fn a_refused_device_drops_every_entry_at_once() {
+    use cicada_client::entities::device::{
+      DEVICE_ADDRESS_NOT_ALLOWED, DEVICE_DISABLED,
+    };
+    for refusal in [
+      DEVICE_DISABLED.to_string(),
+      format!(
+        "Request from ip 10.0.0.9 is not in the CIDR whitelist: {DEVICE_ADDRESS_NOT_ALLOWED}"
+      ),
+    ] {
+      let fake = Fake::default();
+      let cache = Cache::default();
+      let keys = ["a.yaml", "b.yaml", "c.yaml"]
+        .map(|name| {
+          fake.write(name, "x: 1");
+          cache.store_file(
+            file_key(name),
+            cache.ticket(),
+            FilesystemId("fs_app".into()),
+            Zeroizing::new("x: 1".into()),
+          );
+          file_key(name)
+        })
+        .to_vec();
+      cache.store_env(
+        env_key(),
+        cache.ticket(),
+        EnvForm::Vars,
+        None,
+        Some(Vec::new()),
+      );
+      // The device's hold: only the first fetch reaches Core.
+      let answered = std::rc::Rc::new(RefCell::new(0));
+      *fake.refuse.borrow_mut() =
+        Some(core_answer(StatusCode::FORBIDDEN, &refusal));
+      let held = HeldBack {
+        fake: &fake,
+        answered: answered.clone(),
+      };
+      // Not even an entry the pass does not refresh is kept.
+      let refreshed = cache.refresh(&held, &keys[1..]);
+      assert_eq!(*answered.borrow(), 1);
+      assert!(refreshed.failed.is_empty(), "{refusal}");
+      assert_eq!(refreshed.evicted.len(), 4, "{refusal}");
+      assert_eq!(refreshed.changed.len(), 4, "{refusal}");
+      assert!(cache.mount_infos().is_empty(), "{refusal}");
+
+      // A load refused so drops every entry as well.
+      let cache = Cache::default();
+      for key in &keys {
+        cache.store_file(
+          key.clone(),
+          cache.ticket(),
+          FilesystemId("fs_app".into()),
+          Zeroizing::new("x: 1".into()),
+        );
+      }
+      let refused =
+        answer(&core_answer(StatusCode::FORBIDDEN, &refusal));
+      assert!(cache.refused_load(&keys[0], cache.ticket(), &refused));
+      assert!(cache.mount_infos().is_empty(), "{refusal}");
+    }
+  }
+
+  /// [Fake] behind the device's hold: once Core refused a request,
+  /// the next ones fail unsent, as [Device::request] fails them
+  /// (no status, nothing Core said).
+  struct HeldBack<'a> {
+    fake: &'a Fake,
+    answered: std::rc::Rc<RefCell<usize>>,
+  }
+
+  impl HeldBack<'_> {
+    fn ask<T>(
+      &self,
+      ask: impl FnOnce(&Fake) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+      if *self.answered.borrow() > 0 {
+        anyhow::bail!(
+          "This device is disabled on Cicada Core (tried a moment ago, and not again yet)"
+        );
+      }
+      *self.answered.borrow_mut() += 1;
+      ask(self.fake)
+    }
+  }
+
+  impl Fetch for HeldBack<'_> {
+    fn file(
+      &self,
+      key: &Key,
+      known_id: Option<&FilesystemId>,
+    ) -> anyhow::Result<(FilesystemId, Zeroizing<String>)> {
+      self.ask(|fake| fake.file(key, known_id))
+    }
+
+    fn file_metadata(
+      &self,
+      key: &Key,
+    ) -> anyhow::Result<FileMetadata> {
+      self.ask(|fake| fake.file_metadata(key))
+    }
+
+    fn env_file(
+      &self,
+      environments: &[String],
+    ) -> anyhow::Result<Zeroizing<String>> {
+      self.ask(|fake| fake.env_file(environments))
+    }
+
+    fn env_vars(
+      &self,
+      environments: &[String],
+    ) -> anyhow::Result<Vec<EnvVar>> {
+      self.ask(|fake| fake.env_vars(environments))
+    }
+
+    fn fingerprint(
+      &self,
+      environments: &[String],
+    ) -> anyhow::Result<(String, bool)> {
+      self.ask(|fake| fake.fingerprint(environments))
+    }
   }
 
   /// A load Core refuses (made while the link is down, or of an
@@ -1467,7 +1718,7 @@ mod tests {
     };
     store(&cache);
     let refusal = |status, message: &'static str| {
-      anyhow::anyhow!(message).context(status)
+      answer(&core_answer(status, message))
     };
     for kept in [
       anyhow::anyhow!("connection refused"),

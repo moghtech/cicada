@@ -270,7 +270,10 @@ pub fn load_path_as<T: DeserializeOwned>(
 /// Core refuses (its grant revoked, the file or environment gone),
 /// on a refresh or on a load which asked Core, leaves the cache, so
 /// loading it again returns that refusal, also once the link is
-/// back. Past 256 loaded entries with more filesystems and
+/// back; Core refusing the device itself (disabled, or not from its
+/// address) takes every entry out at once. Only Core's own answer
+/// does: a proxy's page in its place leaves the cache as it is.
+/// Past 256 loaded entries with more filesystems and
 /// environments than Core can be told about, or with an environment
 /// stack of more than 64 environments, every load fetches.
 pub fn load(
@@ -506,8 +509,9 @@ impl Loader {
   }
 
   /// A load of `key` (its fetch under `ticket`) failed with `e`:
-  /// one Core refused drops the entry from the cache, and from what
-  /// is declared to Core ([Cache::refused_load]).
+  /// one Core refused drops the entry from the cache (every entry,
+  /// where Core refused the device itself), and from what is
+  /// declared to Core ([Cache::refused_load]).
   fn refused(
     &self,
     key: &Key,
@@ -515,10 +519,16 @@ impl Loader {
     e: &anyhow::Error,
   ) {
     if self.cache.refused_load(key, ticket, e) {
-      warn!(
-        "Core refused {}, dropped it from the cache | {e:#}",
-        key.loaded()
-      );
+      if cicada_client::device::device_refused(e) {
+        warn!(
+          "Core refused this device, dropped every loaded entry from the cache | {e:#}"
+        );
+      } else {
+        warn!(
+          "Core refused {}, dropped it from the cache | {e:#}",
+          key.loaded()
+        );
+      }
       self.declare_all();
     }
   }

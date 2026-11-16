@@ -1,10 +1,6 @@
 //! The loader's configuration: the `CICADA_...` environment.
 
-use std::{
-  ffi::OsString,
-  path::{Path, PathBuf},
-  time::Duration,
-};
+use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use anyhow::{Context as _, anyhow};
 use cicada_client::{
@@ -68,10 +64,7 @@ pub struct Env {
   ///
   /// Default: file:/config/keys/cicada.key (not Periphery's
   /// `cperiphery.key`: an application sharing a keys volume with a
-  /// Periphery is a device of its own). For one release, with
-  /// neither this nor `CICADA_PRIVATE_KEY_FILE` set, a missing
-  /// `cicada.key` with a `cperiphery.key` beside it (the default of
-  /// cicada_loader before 0.23) uses that one, with a warning.
+  /// Periphery is a device of its own).
   #[serde(default = "default_private_key")]
   pub cicada_private_key: String,
   /// The path of the private key file, the same as
@@ -155,7 +148,10 @@ pub struct Env {
   /// signal name (`SIGHUP`, `SIGUSR1`, `SIGUSR2`, or `SIGTERM`,
   /// `SIGINT`, `SIGQUIT`, with or without `SIG`): that signal when
   /// the application handles it, else the exit with 75; a reload
-  /// signal has no backstop exit, the application carries on.
+  /// signal has no backstop exit, the application carries on. A
+  /// shutdown signal is sent once: a change found while the
+  /// application shuts down only logs. A reload signal is sent for
+  /// every change.
   /// `false` (default): nothing. Starts the background thread. The
   /// `on_change` callbacks run first, whatever follows. An exit
   /// flushes nothing: an app exporting traces loses the spans still
@@ -175,11 +171,6 @@ pub struct Env {
   /// skips the signal and exits at once. Default: `30`.
   #[serde(default = "default_exit_grace_secs")]
   pub cicada_exit_grace_secs: u64,
-  /// Whether `CICADA_PRIVATE_KEY` or `CICADA_PRIVATE_KEY_FILE` was
-  /// set: without either, the default key file applies (see
-  /// [Self::cicada_private_key] for its fallback).
-  #[serde(skip)]
-  private_key_set: bool,
   /// How long a burst of change notifications settles before the
   /// loaded entries are re-fetched. Default: `500`.
   #[serde(default = "default_sync_debounce_ms")]
@@ -338,35 +329,7 @@ impl Env {
   pub fn from_env() -> anyhow::Result<Env> {
     let mut env = Env::from_vars(std::env::vars_os())?;
     env.resolve_files()?;
-    env.fall_back_to_the_old_default_key(Path::new(DEFAULT_KEY_FILE));
     Ok(env)
-  }
-
-  /// One release of fallback for an application which ran
-  /// cicada_loader before 0.23 on the default key file: that was
-  /// `cperiphery.key` (Periphery's default, now its alone), the key
-  /// it is registered under on Core. Without a key configured, the
-  /// default file (`default`) missing and that one beside it, it is
-  /// used, with a warning: a new key would be one Core doesn't know,
-  /// and the device name is taken under the old one. Ambiguous where
-  /// a Periphery shares the keys volume (then it is the Periphery's
-  /// key), which the warning says how to settle.
-  fn fall_back_to_the_old_default_key(&mut self, default: &Path) {
-    if self.private_key_set || default.exists() {
-      return;
-    }
-    let old = default.with_file_name(OLD_DEFAULT_KEY_FILE);
-    if !old.is_file() {
-      return;
-    }
-    warn!(
-      "No CICADA_PRIVATE_KEY is set and {} does not exist, but {} does: using it, the default key file of cicada_loader before 0.23, under which this application may be registered on Core | to keep it, set CICADA_PRIVATE_KEY=file:{} (this fallback goes in the next release); if a Periphery shares this keys volume, that is its key: set CICADA_PRIVATE_KEY=file:{} to give this application its own",
-      default.display(),
-      old.display(),
-      old.display(),
-      default.display()
-    );
-    self.cicada_private_key = format!("file:{}", old.display());
   }
 
   /// Parses the `CICADA_...` variables among `vars` (named in any
@@ -395,13 +358,8 @@ impl Env {
       }
       cicada.push((name.to_string(), value));
     }
-    let private_key_set = cicada.iter().any(|(name, _)| {
-      name.eq_ignore_ascii_case("CICADA_PRIVATE_KEY")
-        || name.eq_ignore_ascii_case("CICADA_PRIVATE_KEY_FILE")
-    });
     let mut env: Env = envy::from_iter(cicada)
       .context("Failed to parse the CICADA_... environment")?;
-    env.private_key_set = private_key_set;
     env.fold_signal_on_change();
     Ok(env)
   }
@@ -643,11 +601,6 @@ where
 
 /// Where the device key is by default ([default_private_key]).
 const DEFAULT_KEY_FILE: &str = "/config/keys/cicada.key";
-
-/// The default key file of cicada_loader before 0.23, beside
-/// [DEFAULT_KEY_FILE]: Periphery's default, see
-/// [Env::cicada_private_key].
-const OLD_DEFAULT_KEY_FILE: &str = "cperiphery.key";
 
 fn default_private_key() -> String {
   format!("file:{DEFAULT_KEY_FILE}")
@@ -1080,43 +1033,6 @@ mod tests {
       parsed.cicada_recovery_key.as_deref(),
       Some("R_plain_R")
     );
-    let _ = std::fs::remove_dir_all(dir);
-  }
-
-  /// For one release, an application which ran an older loader on
-  /// the default key file goes on with it (`cperiphery.key`), when
-  /// no key is configured and the new default file is missing.
-  #[test]
-  fn the_old_default_key_file_is_taken_for_one_release() {
-    let dir = std::env::temp_dir()
-      .join(format!("cicada-loader-old-key-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let default = dir.join("cicada.key");
-    let old = dir.join("cperiphery.key");
-    let core = ("CICADA_ADDRESS", "https://cicada.example.com");
-    let key = |vars: &[(&str, &str)]| {
-      let mut env = env(vars);
-      env.fall_back_to_the_old_default_key(&default);
-      env.cicada_private_key
-    };
-    // Neither file: the default, generated there on the first load.
-    assert_eq!(key(&[core]), default_private_key());
-    // The old file alone: taken.
-    std::fs::write(&old, "old key").unwrap();
-    assert_eq!(key(&[core]), format!("file:{}", old.display()));
-    // A key configured, even the default one by name: as configured.
-    let named = format!("file:{}", default.display());
-    for vars in [
-      &[core, ("CICADA_PRIVATE_KEY", named.as_str())][..],
-      &[core, ("CICADA_PRIVATE_KEY_FILE", "/keys/app.key")],
-      &[core, ("cicada_private_key", "inline-key")],
-    ] {
-      assert!(!key(vars).contains("cperiphery"), "{vars:?}");
-    }
-    // Both files: the new default.
-    std::fs::write(&default, "new key").unwrap();
-    assert_eq!(key(&[core]), default_private_key());
     let _ = std::fs::remove_dir_all(dir);
   }
 

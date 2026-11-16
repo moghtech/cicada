@@ -114,7 +114,12 @@ refused device is refused, not served stale secrets. An entry Core
 refuses on a refresh (its grant revoked, the file or environment
 gone) leaves the cache and is reported as changed, so loading it
 again returns the refusal; one Core refuses on a load which asked
-it leaves the cache too, so it isn't served once the link is back. Callbacks run on a background thread of
+it leaves the cache too, so it isn't served once the link is back.
+Core refusing the device itself (disabled, or not taken from its
+address) refuses every entry: all leave the cache at once, one
+change. Only Core's own answer counts: what answers in its place
+while it restarts (a reverse proxy's `404` page, a firewall's
+`403`) leaves the cache as it is, and the refresh is retried. Callbacks run on a background thread of
 the loader, never the caller's; a subscriber that fell far behind is
 told every loaded entry changed. Everything else loaded stays cached
 for the process lifetime.
@@ -132,11 +137,7 @@ CICADA_ADDRESS=https://cicada.example.com
 # replaced: one holding no Ed25519 key is an error.
 # Default: file:/config/keys/cicada.key (not Periphery's
 # cperiphery.key: an app sharing a keys volume with a Periphery is a
-# device of its own). Upgrading from cicada_loader < 0.23 (whose
-# default was /config/keys/cperiphery.key) on the defaults: for one
-# release, with no key set, cicada.key missing and cperiphery.key
-# there, that one is used (with a warning). Set
-# CICADA_PRIVATE_KEY=file:/config/keys/cperiphery.key to keep it.
+# device of its own).
 CICADA_PRIVATE_KEY=file:/config/keys/cicada.key
 # The same as CICADA_PRIVATE_KEY=file:<path>, and wins over
 # CICADA_PRIVATE_KEY when both are set, as every `_FILE` variable
@@ -179,7 +180,9 @@ CICADA_KEY_ROTATION_INTERVAL=30d
 # on / off still work). A signal name (SIGHUP, SIGUSR1, SIGUSR2, or
 # SIGTERM, SIGINT, SIGQUIT, with or without SIG): that signal when the
 # app handles it, else the exit with 75; a reload signal has no
-# backstop exit, the app carries on. Starts the background thread.
+# backstop exit, the app carries on. A shutdown signal is sent once (a
+# change found while the app shuts down only logs), a reload signal
+# for every change. Starts the background thread.
 # Default: false
 CICADA_EXIT_ON_CHANGE=true
 # The same setting under the name that reads naturally for a signal.
@@ -265,8 +268,10 @@ cicada://fs_01K6.../config.yaml
   `.env` needs at least one. Any other parameter is an error, as is a
   path which doesn't hold up, before anything is asked of Core.
 - Surrounding whitespace is ignored. Core refuses `?`, `+`, `&` and
-  `=` in environment names and `?` in filesystem names (the path is
-  cut at the first `?` only), so nothing needs escaping.
+  `=` in environment names and `?` in filesystem names, so those need
+  no escaping. A file or folder may hold a `?` in its name though,
+  and the path is cut at its first `?`: such a file can't be named
+  in a `cicada://` path. Load it with `load(path, environments)`.
 
 `load` and the `load_env*` functions take the path inside Cicada and
 the environments apart.
