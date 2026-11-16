@@ -10,6 +10,7 @@ import ResourceSelector from "@/components/resource-selector";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { allows, holds, useMyAccess } from "@/lib/access";
 import { ICONS } from "@/lib/icons";
+import { useLeaveGuard } from "@/lib/leave-guard";
 import {
   Button,
   Group,
@@ -259,6 +260,9 @@ function Config({
             : mapping[key],
       ),
   );
+  // The edit lives only in memory: nothing brings it back after a
+  // reload.
+  useLeaveGuard(dirty);
 
   return (
     <Section

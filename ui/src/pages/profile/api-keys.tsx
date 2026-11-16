@@ -1,14 +1,18 @@
 import { keepPreviousData } from "@tanstack/react-query";
-import { SortableHeader } from "mogh_ui";
+import {
+  CredentialKeysTable,
+  type CredentialKeyColumn,
+  SortableHeader,
+} from "mogh_ui";
+import { TablePagination } from "@/components/pagination";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
-import { type ListColumn, useListPage } from "@/lib/list";
+import { useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
 import CreateApiKey from "@/create/api-key";
-import { CredentialKeyTable } from "./credential-keys";
 
 /** The api key itself (`K_…_K`), sorted by the server. */
-const KEY_COLUMN: ListColumn<Types.ApiKeyRecord> = {
+const KEY_COLUMN: CredentialKeyColumn<Types.ApiKeyRecord> = {
   header: ({ column }) => <SortableHeader column={column} title="Key" />,
   id: Types.ApiKeySortBy.Key,
   accessorKey: "key",
@@ -43,19 +47,28 @@ export default function ApiKeyTable({ noBorder }: { noBorder?: boolean }) {
       });
       // The dashboard counts api keys too.
       inv(["ListApiKeys"], ["ListApiTokens"], ["GetCounts"]);
-      list.setSelected({});
     },
   });
 
   return (
-    <CredentialKeyTable
+    <CredentialKeysTable
       entity="Api Key"
       tableKey="api-key-table-v2"
       noBorder={noBorder}
-      list={list}
       data={data}
-      sortBy={Types.ApiKeySortBy}
       keyColumn={KEY_COLUMN}
+      // Paged, sorted and searched by Core.
+      sortBy={Types.ApiKeySortBy}
+      tableSortProps={list.tableSortProps}
+      selection={list.selectOptions.state}
+      search={{ value: list.search, onSearch: list.setSearch }}
+      toolbar={
+        <TablePagination
+          page={list.page}
+          setPage={list.setPage}
+          count={data?.length}
+        />
+      }
       update={update}
       onDelete={(ids) => batchDelete({ ids })}
       create={<CreateApiKey />}

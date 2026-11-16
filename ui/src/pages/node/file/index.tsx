@@ -36,13 +36,15 @@ import {
 import { useNavigate } from "react-router-dom";
 import { History } from "lucide-react";
 import { useDraft } from "@/lib/drafts";
+import { useLeaveGuard } from "@/lib/leave-guard";
 import { nodeNameError } from "@/lib/names";
 import { checkedRename } from "@/lib/rename";
 import ConfirmDelete from "@/components/confirm-delete";
 import SyncFilesystem from "@/components/sync-filesystem";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
-import MissingKeyNotice from "@/components/missing-key-notice";
+import UnreadContents from "@/components/unread-contents";
+import { useDecryptedContents } from "@/lib/decrypted-contents";
 import {
   Config,
   ConfigItem,
@@ -57,6 +59,13 @@ import ResourceLink from "@/components/resource-link";
 import { ICONS } from "@/lib/icons";
 import CheckpointingModeSelector from "@/components/checkpointing-mode-selector";
 import CheckpointTable from "@/components/checkpoint-table";
+import {
+  CheckpointRetentionInput,
+  retentionUpdate,
+  retentionValue,
+  type RetentionValue,
+  useNodeRetentionInherit,
+} from "@/components/checkpoint-retention";
 import ConfirmCheckpointSave from "@/components/confirm-checkpoint-save";
 import EnvironmentNameMultiSelector from "@/components/environment-name-multi-selector";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
@@ -69,13 +78,13 @@ import LogsSection from "@/components/logs-table";
 interface FileConfig {
   perm: string;
   checkpointing: Types.CheckpointingMode;
+  checkpoint_retention: RetentionValue;
   interpolation: Types.InterpolationMode;
 }
 
 export default function FilePage({
   filesystem,
   node,
-  contents,
   nodeError,
   interpolated,
   toggleInterpolated,
@@ -85,9 +94,7 @@ export default function FilePage({
   filesystem: Types.FilesystemRecord | undefined;
   /** The file's metadata (FindNodeMetadata). */
   node: Types.NodeListItem | undefined;
-  /** Its raw contents: null while its encryption key awaits
-   * initialization, undefined unread (without `file:read`). */
-  contents: string | null | undefined;
+  /** The metadata's failed read. */
   nodeError: { result?: unknown } | undefined;
   interpolated: boolean;
   toggleInterpolated: () => void;
@@ -103,10 +110,37 @@ export default function FilePage({
   // grants, the client's path entries the rest.
   const access = useMyAccess();
   const files = fileAccess(access, filesystem);
-  const { path, parent: parentPath } = useNodePath(node);
+  const { path, parent: parentPath, settled } = useNodePath(node);
   // Write does not imply read: a client may replace contents it
   // cannot see.
   const canRead = files.on("file:read", path);
+  // A path entry's holder is marked with nothing on the record: its
+  // read is known once the file's path is in. (Not gated on the
+  // access read itself: a page remounting on it would refetch a
+  // failed one without end.)
+  const unsettled = !canRead && !settled && files.anywhere("file:read");
+  // The raw contents where the client holds `file:read` on the file:
+  // on the filesystem whole (the record's marks), or through a path
+  // entry covering its path ([fileAccess]); and the state of their
+  // key. The interpolated contents are a separate read below, so an
+  // interpolation failure (a missing secret or environment) leaves
+  // these on the page.
+  const contents = useDecryptedContents(
+    {
+      type: "FindNode",
+      params: {
+        filesystem: node?.filesystem ?? "",
+        inode: node?.inode,
+        interpolated: false,
+      },
+    },
+    {
+      readable: !!node && canRead,
+      pending: unsettled,
+      encryptionKey: node?.encryption_key,
+      encryptionKeyName: node?.encryption_key_name,
+    },
+  );
 
   // The contents draft lives only in memory: file contents can
   // hold secret material, which never sits in localStorage (see
@@ -119,6 +153,8 @@ export default function FilePage({
   const data = draft && draft.id === node?.id ? draft.data : undefined;
   const setEdit = ({ data }: { data: string | undefined }) =>
     node && setDraft({ id: node.id, data });
+  // Nothing brings an unsaved edit back after a reload.
+  useLeaveGuard(data !== undefined);
 
   // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
   const [update, setUpdate] = useDraft<Partial<FileConfig>>(
@@ -129,10 +165,14 @@ export default function FilePage({
     () => ({
       perm: permString(node?.perm),
       checkpointing: node?.checkpointing ?? Types.CheckpointingMode.Inherit,
+      checkpoint_retention: retentionValue(node?.checkpoint_retention),
       interpolation: node?.interpolation ?? Types.InterpolationMode.Inherit,
     }),
     [node],
   );
+  // What an empty retention takes: a folder above, the filesystem,
+  // or Cicada's default.
+  const retentionInherit = useNodeRetentionInherit(node, filesystem);
 
   // Interpolated contents, fetched separately so failures
   // (missing secrets / environments not granted) show inline. They
@@ -146,7 +186,7 @@ export default function FilePage({
       environments,
     },
     {
-      enabled: interpolated && !!node && typeof contents === "string",
+      enabled: interpolated && !!node && contents.state === "ready",
       retry: false,
     },
   );
@@ -154,18 +194,7 @@ export default function FilePage({
     ? requestErrorMessage(interpolatedError, "Failed to interpolate the file.")
     : undefined;
 
-  // The file's key, and whether it is loaded: a reader learns it
-  // from the contents read (null while the key awaits
-  // initialization), anyone else from the key listing.
-  const encryptionKey = useRead("ListEncryptionKeys", { limit: 0 }).data?.find(
-    (key) => !!node && key.id === node.encryption_key,
-  );
-  const keyMissing = canRead
-    ? contents === null
-    : encryptionKey?.initialized === false;
-  const keyLoaded = canRead
-    ? typeof contents === "string"
-    : encryptionKey?.initialized === true;
+  const keyMissing = contents.state === "keyMissing";
 
   const { mutateAsync: updateNode } = useWrite("UpdateNode", {
     onSuccess: () => {
@@ -275,7 +304,7 @@ export default function FilePage({
         status={<FilesystemSourceLink filesystem={filesystem} />}
         icon={ICONS.File}
         intent={
-          keyMissing
+          keyMissing || contents.state === "error"
             ? "Critical"
             : pendingRotation || syncFailing(filesystem)
               ? "Warning"
@@ -325,12 +354,14 @@ export default function FilePage({
             </Button>
             <ConfirmCheckpointSave
               name={node?.name}
-              // The diff shows the contents only to a reader.
-              original={contents}
+              // The diff shows the contents only to a reader, and only
+              // once read: never against contents unknown.
+              original={contents.data}
               data={data}
               onSave={async (save) =>
                 node && (await updateNodeData({ id: node.id, ...save }))
               }
+              disabled={canRead && contents.state !== "ready"}
             />
           </>
         )}
@@ -409,10 +440,7 @@ export default function FilePage({
           />
         </Stack>
       ) : keyMissing ? (
-        <MissingKeyNotice
-          encryptionKey={encryptionKey}
-          onInit={() => inv(["FindNode"])}
-        />
+        <UnreadContents contents={contents} />
       ) : (
         node && (
           <>
@@ -428,7 +456,8 @@ export default function FilePage({
               </Alert>
             )}
 
-            {canRead || editable ? (
+            {contents.state === "ready" ||
+            (contents.state === "hidden" && editable) ? (
               <MonacoEditor
                 key={useInterpolatedNode ? "after" : "before"}
                 language={languageFromPath(node.name)}
@@ -437,7 +466,7 @@ export default function FilePage({
                 value={
                   useInterpolatedNode
                     ? (interpolatedNode.data ?? "")
-                    : (data ?? contents ?? "")
+                    : (data ?? contents.data ?? "")
                 }
                 onValueChange={
                   useInterpolatedNode || !editable
@@ -446,10 +475,12 @@ export default function FilePage({
                 }
                 readOnly={useInterpolatedNode || !editable}
               />
-            ) : (
+            ) : contents.state === "hidden" ? (
               <Text c="dimmed">
                 The contents stay hidden: reading them takes file:read.
               </Text>
+            ) : (
+              <UnreadContents contents={contents} />
             )}
 
             <CheckpointTable target={{ type: "Node", id: node.id }} mt="md" />
@@ -466,7 +497,7 @@ export default function FilePage({
           update={update}
           setUpdate={setUpdate}
           onSave={async () => {
-            const { perm, ...rest } = update;
+            const { perm, checkpoint_retention, ...rest } = update;
             // Throwing keeps the draft (and its inline error), like
             // a failed request would.
             if (perm && permError(perm)) {
@@ -476,10 +507,15 @@ export default function FilePage({
               });
               throw new Error("Invalid file permission");
             }
-            if (perm || Object.keys(rest).length > 0) {
+            if (
+              perm ||
+              checkpoint_retention !== undefined ||
+              Object.keys(rest).length > 0
+            ) {
               await updateNode({
                 id: node.id,
                 ...rest,
+                ...retentionUpdate(checkpoint_retention),
                 perm: perm ? parsePerm(perm) : undefined,
               });
             }
@@ -550,6 +586,25 @@ export default function FilePage({
                           />
                         </ConfigItem>
                       ),
+                  // Nothing to keep while sourced.
+                  checkpoint_retention:
+                    !managed &&
+                    ((checkpoint_retention, set) => (
+                      <ConfigItem
+                        label="Checkpoint Retention"
+                        description="Unnamed checkpoints the file keeps. 0 keeps all."
+                      >
+                        <CheckpointRetentionInput
+                          value={checkpoint_retention}
+                          onChange={(checkpoint_retention) =>
+                            set({ checkpoint_retention })
+                          }
+                          inherit={retentionInherit}
+                          disabled={!canUpdate}
+                          w={{ base: "100%", sm: "400" }}
+                        />
+                      </ConfigItem>
+                    )),
                 },
               },
               {
@@ -565,7 +620,7 @@ export default function FilePage({
                           : remoteModes
                             ? "Set by the remote Core."
                             : kindHidden
-                              ? "Locked: the source provider's kind is hidden without provider:list."
+                              ? "Locked while the source provider's kind is hidden."
                               : "The secret interpolation syntax."
                       }
                     >
@@ -606,13 +661,15 @@ export default function FilePage({
                         )}
                         {/* Nothing to rotate without contents, nor
                             while the key is not loaded. */}
-                        {canUpdate && node.encryption_key && keyLoaded && (
-                          <RotateEnvelopeButton
-                            target="file"
-                            onRotate={() => rotateEnvelope({ id: node.id })}
-                            loading={rotateEnvelopePending}
-                          />
-                        )}
+                        {canUpdate &&
+                          node.encryption_key &&
+                          contents.key.loaded && (
+                            <RotateEnvelopeButton
+                              target="file"
+                              onRotate={() => rotateEnvelope({ id: node.id })}
+                              loading={rotateEnvelopePending}
+                            />
+                          )}
                       </Group>
                     </ConfigItem>
                   ),

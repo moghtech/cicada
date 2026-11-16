@@ -1,26 +1,16 @@
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import ConfirmDelete from "@/components/confirm-delete";
-import GroupMultiSelector from "@/components/group-multi-selector";
+import PrincipalGroupsField from "@/components/principal-groups-field";
 import DeleteAfterDisconnectSelector from "@/components/delete-after-disconnect-selector";
 import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import TrustedIssuerRuleSelector from "@/components/trusted-issuer-rule-selector";
 import LogsSection from "@/components/logs-table";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  groupsRequired,
-  holds,
-  managedGroups,
-  manages,
-  useMyAccess,
-} from "@/lib/access";
+import { holds, manages, useMyAccess } from "@/lib/access";
+import { refuseNoGroups } from "@/lib/principal-groups";
 import { useDraft } from "@/lib/drafts";
 import { keyedByParam } from "@/lib/keyed-page";
-import {
-  publicKeyError,
-  publicKeyValue,
-  requiredPublicKeyError,
-} from "@/lib/signing-key";
+import { KEY_HINTS, requiredPublicKeyError } from "@/lib/signing-key";
 import { Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -31,6 +21,9 @@ import {
   EntityHeader,
   EntityPage,
   PageGuard,
+  CidrWhitelistInput,
+  publicKeyError,
+  publicKeyValue,
 } from "mogh_ui";
 import { useMemo, useState, type SetStateAction } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -70,9 +63,6 @@ function OnboardingKeyPage() {
   const bound = !!onboardingKey && !!onboardingKey.rule_id;
   const canRead =
     !!onboardingKey && manages(access, "onboarding_key:read", onboardingKey);
-  // Without onboarding_key:update on every group, the key keeps a
-  // group: Core refuses one of no group (403).
-  const groupsRule = groupsRequired(access, "onboarding_key:update");
 
   // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
   // The public key joins them once it is one: a private key pasted in
@@ -93,7 +83,7 @@ function OnboardingKeyPage() {
       typeof next === "function" ? next(update) : next;
     const refused =
       public_key !== undefined &&
-      publicKeyError(public_key, "onboarding key") !== null;
+      publicKeyError(public_key, KEY_HINTS.onboardingKey) !== null;
     setRefusedKey(refused ? public_key : undefined);
     setDraft(
       refused || public_key === undefined ? rest : { ...rest, public_key },
@@ -190,10 +180,14 @@ function OnboardingKeyPage() {
                   throw new Error(message);
                 };
                 const { groups, public_key } = update;
-                if (groups?.length === 0 && groupsRule) refuse(groupsRule);
+                // Without onboarding_key:update on every group, the
+                // key keeps a group: Core refuses one of no group (403).
+                if (refuseNoGroups(access, "onboarding_key:update", groups)) {
+                  throw new Error("No groups");
+                }
                 const keyError =
                   public_key !== undefined &&
-                  requiredPublicKeyError(public_key, "onboarding key");
+                  requiredPublicKeyError(public_key, KEY_HINTS.onboardingKey);
                 if (keyError) refuse(keyError);
                 const ruleRefusal = issuerError ?? ruleError;
                 if (ruleRefusal) refuse(ruleRefusal);
@@ -236,7 +230,7 @@ function OnboardingKeyPage() {
                               readOnly: !canUpdate,
                               error: requiredPublicKeyError(
                                 public_key,
-                                "onboarding key",
+                                KEY_HINTS.onboardingKey,
                               ),
                             }}
                           />
@@ -280,28 +274,13 @@ function OnboardingKeyPage() {
                     labelHidden: true,
                     fields: {
                       groups: (groups, set) => (
-                        <ConfigItem
-                          label="Groups"
+                        <PrincipalGroupsField
+                          capability="onboarding_key:update"
+                          value={groups}
+                          onChange={(groups) => set({ groups })}
+                          disabled={!canUpdate}
                           description="The groups onboarded devices join."
-                        >
-                          <GroupMultiSelector
-                            value={groups}
-                            onChange={(groups) => set({ groups })}
-                            w={{ base: "100%", sm: "400" }}
-                            disabled={!canUpdate}
-                            // Only groups the client manages: Core
-                            // refuses a key handing out others.
-                            within={managedGroups(
-                              access,
-                              "onboarding_key:update",
-                            )}
-                            error={
-                              canUpdate && !groups.length
-                                ? groupsRule
-                                : undefined
-                            }
-                          />
-                        </ConfigItem>
+                        />
                       ),
                     },
                   },

@@ -251,11 +251,27 @@ describe("NodePage file whose encryption key awaits initialization", () => {
     updated_at: "2026-09-23T10:00:00Z",
   };
 
-  function serve(findNode: () => Promise<unknown>) {
+  /** The file's reads, FindNode answering by `findNode`, its
+   * metadata `metadata`; the client's grants hold
+   * `encryption_key:list` with `listKeys`. */
+  function serve(
+    findNode: () => Promise<unknown>,
+    {
+      listKeys = true,
+      metadata = METADATA,
+    }: { listKeys?: boolean; metadata?: object } = {},
+  ) {
     mocks.read.mockImplementation(async (type) => {
       switch (type) {
         case "GetCoreInfo":
           return { title: "Cicada" };
+        case "GetMyAccess":
+          return {
+            admin: false,
+            grants: listKeys
+              ? [{ capability: "encryption_key:list", all: true, ids: [] }]
+              : [],
+          };
         case "GetFilesystem":
           // A reader: the contents are read.
           return {
@@ -267,7 +283,7 @@ describe("NodePage file whose encryption key awaits initialization", () => {
         case "FindNode":
           return findNode();
         case "FindNodeMetadata":
-          return METADATA;
+          return metadata;
         case "GetEncryptionKey":
           return { id: "k1", name: "mem-key", kind: "Memory" };
         case "ListEncryptionKeys":
@@ -288,11 +304,12 @@ describe("NodePage file whose encryption key awaits initialization", () => {
     serve(async () => {
       throw AWAITS_KEY;
     });
-    const notice = await screen.findByText(
-      /Failed to read data: missing encryption key/,
+    // Naming the key (once the listing names it).
+    await waitFor(() =>
+      expect(
+        screen.getByText(/Failed to read data: missing encryption key/),
+      ).toHaveTextContent(/key mem-key$/),
     );
-    // Naming the key.
-    await waitFor(() => expect(notice).toHaveTextContent(/key mem-key$/));
     // A member is told what initializing it takes.
     expect(
       await screen.findByText(/takes encryption_key:initialize on it/),
@@ -306,6 +323,28 @@ describe("NodePage file whose encryption key awaits initialization", () => {
     });
     // Not the refusal as an error.
     expect(screen.queryByText(/Encryption key not initialized/)).toBeNull();
+  });
+
+  /** ListEncryptionKeys takes `encryption_key:list`: without it the
+   * notice names the key the file carries. */
+  it("names the file's key without encryption_key:list", async () => {
+    serve(
+      async () => {
+        throw AWAITS_KEY;
+      },
+      {
+        listKeys: false,
+        metadata: { ...METADATA, encryption_key_name: "mem-key" },
+      },
+    );
+    expect(
+      await screen.findByText(/Failed to read data: missing encryption key/),
+    ).toHaveTextContent(/key mem-key$/);
+    expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {});
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "ListEncryptionKeys",
+      expect.anything(),
+    );
   });
 
   it("reads the file again once an admin initialized the key", async () => {

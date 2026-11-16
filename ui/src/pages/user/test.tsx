@@ -186,7 +186,7 @@ describe("UserPage", () => {
     expect(screen.getAllByRole("switch")).toHaveLength(2);
     expect(screen.queryByText(/super admin/i)).not.toBeInTheDocument();
     expect(
-      screen.getByText(/^Admins hold every capability on everything\./),
+      screen.getByText(/^Holds every capability on everything\.$/),
     ).toBeInTheDocument();
   });
 
@@ -212,6 +212,51 @@ describe("UserPage", () => {
     expect(
       screen.getByText(/A workload user is never an admin\.$/),
     ).toBeInTheDocument();
+  });
+});
+
+/** Renames through the entity header: opens the name input, types
+ * `name` and submits it with Enter. */
+async function rename(name: string) {
+  fireEvent.click(await screen.findByTitle("Rename"));
+  const input = screen.getByPlaceholderText("Enter name");
+  fireEvent.change(input, { target: { value: name } });
+  fireEvent.keyDown(input, { key: "Enter" });
+}
+
+describe("UserPage rename", () => {
+  /** Core's UpdateUsername applies the auth server's username rule,
+   * as CreateUser does. */
+  it.each([
+    ["a space", "bob smith", /alphanumeric/],
+    ["an id's shape", "0123456789abcdef01234567", /24 hex digits/],
+    ["more than 100 characters", "a".repeat(101), /at most 100/],
+  ])("refuses a username with %s before sending it", async (_, name, error) => {
+    serve(user({}));
+    renderUser();
+    await rename(name);
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Invalid name",
+          message: expect.stringMatching(error),
+        }),
+      ),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("renames to a username Core takes", async () => {
+    serve(user({}));
+    mocks.write.mockResolvedValue(user({ username: "bob.smith@ops" }));
+    renderUser();
+    await rename("bob.smith@ops");
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateUser", {
+        id: "u1",
+        username: "bob.smith@ops",
+      }),
+    );
   });
 });
 
@@ -265,9 +310,7 @@ describe("UserPage capabilities", () => {
     // The admin flag is an admin's alone.
     const [, admin] = screen.getAllByRole("switch");
     expect(admin).toBeDisabled();
-    expect(
-      screen.getByText(/Only an admin can change this\.$/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/Admins only\.$/)).toBeInTheDocument();
     // Deleting takes user:delete.
     expect(trash()).toBeNull();
   });

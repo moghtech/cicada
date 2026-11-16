@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { rowOf } from "@/test/rows";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -63,7 +64,7 @@ describe("SigningKeyTable", () => {
   it("lists the caller's keys by the part of the public key telling them apart", async () => {
     serve();
     renderApp(<SigningKeyTable />);
-    const row = (await screen.findByText("terraform")).closest("tr")!;
+    const row = await rowOf("terraform");
     // Every Ed25519 key opens with the same 16 characters.
     expect(within(row).getByText("…Gb9ECWmEzf6F…")).toBeInTheDocument();
     expect(within(row).getByText("10.0.0.0/8")).toBeInTheDocument();
@@ -119,7 +120,7 @@ describe("SigningKeyTable", () => {
   it("disables a key", async () => {
     serve();
     renderApp(<SigningKeyTable />);
-    const row = (await screen.findByText("terraform")).closest("tr")!;
+    const row = await rowOf("terraform");
     fireEvent.click(within(row).getByRole("switch"));
     await waitFor(() =>
       expect(mocks.write).toHaveBeenCalledWith("UpdateSigningKey", {

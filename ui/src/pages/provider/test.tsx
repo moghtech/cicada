@@ -520,6 +520,26 @@ describe("ProviderPage endpoint changes", () => {
     );
   });
 
+  it("hides the OVH KMS mTLS PEMs, which may carry the private key", async () => {
+    serve({
+      ...PROVIDER,
+      kind: OvhKms,
+      serves: [EncryptionKeys],
+      kms_id: "kms-1",
+    } as Types.ProviderRecord);
+    renderProvider();
+    for (const placeholder of [
+      "-----BEGIN CERTIFICATE-----",
+      "-----BEGIN PRIVATE KEY-----",
+    ]) {
+      const pem = await screen.findByPlaceholderText(placeholder);
+      expect(pem.tagName).toBe("TEXTAREA");
+      expect(pem).not.toHaveAttribute("data-revealed");
+      expect(pem).toHaveAttribute("spellcheck", "false");
+      expect(pem).toHaveAttribute("autocomplete", "off");
+    }
+  });
+
   it("lets a provider without a credential move freely", async () => {
     const bare = { ...PROVIDER, credential_set: false };
     serve(bare);

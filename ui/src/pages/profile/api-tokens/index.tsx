@@ -1,5 +1,5 @@
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader, ExpiresIn } from "mogh_ui";
 import { Button, Group, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -8,7 +8,6 @@ import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { TablePagination } from "@/components/pagination";
 import ConfirmDelete from "@/components/confirm-delete";
-import ExpiresIn from "@/components/expires-in";
 
 /**
  * The profile page's api tokens list: the live tokens minted from the
@@ -80,9 +79,7 @@ export default function ApiTokenTable({ noBorder }: { noBorder?: boolean }) {
             ),
             id: Types.ApiTokenSortBy.ExpiresAt,
             accessorKey: "expires_at",
-            cell: ({ row }) => (
-              <ExpiresIn expires_at={row.original.expires_at} />
-            ),
+            cell: ({ row }) => <ExpiresIn expires={row.original.expires_at} />,
           },
           {
             // Renewals extend `expires_at` up to here.

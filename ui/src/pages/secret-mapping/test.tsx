@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { unloadPrevented } from "@/test/unload";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -237,5 +238,45 @@ describe("SecretMappingPage capabilities", () => {
     expect(
       screen.queryByRole("button", { name: "Save" }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("SecretMappingPage unsaved config", () => {
+  /** The config's edit lives only in memory: a reload loses it. */
+  it("asks before unloading while the config holds an unsaved edit", async () => {
+    mocks.grants = [
+      grant("mapping:update", "env-prod"),
+      grant("provider:attach", "prov-vault"),
+    ];
+    serve();
+    const { unmount } = renderPage();
+    await loaded();
+    const path = await screen.findByRole("textbox", { name: /Path/ });
+    await waitFor(() => expect(path).toBeEnabled());
+    expect(unloadPrevented()).toBe(false);
+
+    fireEvent.change(path, { target: { value: "app/cache" } });
+    expect(unloadPrevented()).toBe(true);
+    // Back to the record's: nothing to lose.
+    fireEvent.change(path, { target: { value: "app/db" } });
+    expect(unloadPrevented()).toBe(false);
+
+    fireEvent.change(path, { target: { value: "app/cache" } });
+    // The section's actions show twice: for phones, and for the rest.
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "UpdateSecretMapping",
+        expect.objectContaining({ id: "map-1", path: "app/cache" }),
+      ),
+    );
+    await waitFor(() => expect(unloadPrevented()).toBe(false));
+
+    fireEvent.change(screen.getByRole("textbox", { name: /Path/ }), {
+      target: { value: "app/queue" },
+    });
+    expect(unloadPrevented()).toBe(true);
+    unmount();
+    expect(unloadPrevented()).toBe(false);
   });
 });

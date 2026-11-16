@@ -1,8 +1,7 @@
 import ConfirmDelete from "@/components/confirm-delete";
 import { EffectiveAccessSection } from "@/components/effective-access";
 import { GroupPoliciesSection } from "@/components/group-policies";
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
-import GroupMultiSelector from "@/components/group-multi-selector";
+import PrincipalGroupsField from "@/components/principal-groups-field";
 import LogsSection from "@/components/logs-table";
 import {
   useInvalidate,
@@ -12,15 +11,12 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  groupsRequired,
-  holds,
-  managedGroups,
-  manages,
-  useMyAccess,
-} from "@/lib/access";
+import { holds, manages, useMyAccess } from "@/lib/access";
 import { Badge, Group, Stack, Text } from "@mantine/core";
 import { useDraft } from "@/lib/drafts";
+import { refuseNoGroups } from "@/lib/principal-groups";
+import { usernameError } from "@/lib/names";
+import { checkedRename } from "@/lib/rename";
 import { notifications } from "@mantine/notifications";
 import { KeyRound } from "lucide-react";
 import {
@@ -30,6 +26,7 @@ import {
   EntityPage,
   PageGuard,
   Section,
+  CidrWhitelistInput,
 } from "mogh_ui";
 import { useNavigate, useParams } from "react-router-dom";
 
@@ -88,9 +85,6 @@ export default function UserPage() {
   const isSelf = !!user && client?.id === user.id;
   const locked = !!user && !manages(access, "user:update", user);
   const deletable = !!user && !isSelf && manages(access, "user:delete", user);
-  // Without user:update on every group, the user keeps a group: Core
-  // refuses one of no group (403).
-  const groupsRule = groupsRequired(access, "user:update");
 
   return (
     <PageGuard
@@ -108,7 +102,9 @@ export default function UserPage() {
             onRename={
               locked
                 ? undefined
-                : (username) => updateUser({ id: user.id, username })
+                : checkedRename(usernameError, (username) =>
+                    updateUser({ id: user.id, username }),
+                  )
             }
             action={
               holds(access, "user:delete") && (
@@ -218,9 +214,10 @@ export default function UserPage() {
               setUpdate={setUpdate}
               onSave={async () => {
                 // Throwing keeps the draft (and the field's error).
+                // Without user:update on every group, the user keeps a
+                // group: Core refuses one of no group (403).
                 const { groups } = update as { groups?: string[] };
-                if (groups?.length === 0 && groupsRule) {
-                  notifications.show({ message: groupsRule, color: "red" });
+                if (refuseNoGroups(access, "user:update", groups)) {
                   throw new Error("No groups");
                 }
                 await updateUser({ id: user.id, ...update });
@@ -248,16 +245,14 @@ export default function UserPage() {
                     labelHidden: true,
                     fields: {
                       admin: {
-                        description:
-                          "Admins hold every capability on everything." +
-                          (isSelf
-                            ? " You cannot change your own flag."
+                        // What the flag is, or why it is locked.
+                        description: user.workload
+                          ? "A workload user is never an admin."
+                          : isSelf
+                            ? "You cannot change your own flag."
                             : access.admin
-                              ? ""
-                              : " Only an admin can change this.") +
-                          (user.workload
-                            ? " A workload user is never an admin."
-                            : ""),
+                              ? "Holds every capability on everything."
+                              : "Holds every capability on everything. Admins only.",
                         disabled: isSelf || !access.admin || !!user.workload,
                       },
                     },
@@ -267,27 +262,17 @@ export default function UserPage() {
                     labelHidden: true,
                     fields: {
                       groups: (groups, set) => (
-                        <ConfigItem
-                          label="Groups"
+                        <PrincipalGroupsField
+                          capability="user:update"
+                          value={groups}
+                          onChange={(groups) => set({ groups })}
+                          disabled={locked || !!user.workload}
                           description={
                             user.workload
                               ? "Set by its workload identity rule."
                               : "The groups the user belongs to."
                           }
-                        >
-                          <GroupMultiSelector
-                            value={groups}
-                            onChange={(groups) => set({ groups })}
-                            w={{ base: "100%", sm: "400" }}
-                            disabled={locked || !!user.workload}
-                            // Only into groups the client manages: Core
-                            // refuses a user outside them.
-                            within={managedGroups(access, "user:update")}
-                            error={
-                              !locked && !groups.length ? groupsRule : undefined
-                            }
-                          />
-                        </ConfigItem>
+                        />
                       ),
                     },
                   },

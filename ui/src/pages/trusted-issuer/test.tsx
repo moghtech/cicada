@@ -1,5 +1,6 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { screen, waitFor } from "@testing-library/react";
+import type { TokenReviewOptions } from "mogh_ui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import TrustedIssuer from "./index";
 import LoginProvider from "../login-provider";
@@ -134,6 +135,58 @@ describe("login providers for a non-admin", () => {
   });
 });
 
+/** The records (`ListLoginProviders` / `ListTrustedIssuers`) decide
+ * which record a page shows: a failed read says so, never a blank
+ * page, and a Cicada id no record holds is a 404. */
+describe("the stored records of the pages", () => {
+  /** The admin's reads, the records' listing `type` failing. */
+  function serveFailing(type: string) {
+    serveAdmin();
+    const reads = mocks.read.getMockImplementation()!;
+    mocks.read.mockImplementation(async (read, params) => {
+      if (read === type) {
+        throw { status: 500, result: { error: "Database unreachable" } };
+      }
+      return reads(read, params);
+    });
+  }
+
+  it("shows a failed read on the trusted issuer page", async () => {
+    serveFailing("ListTrustedIssuers");
+    renderApp(<TrustedIssuer />, {
+      path: "/trusted-issuers/:trustedIssuer",
+      at: "/trusted-issuers/issuer_1",
+    });
+    expect(
+      await screen.findByText("Failed to read the stored records"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Database unreachable")).toBeInTheDocument();
+    expect(mocks.rendered).toHaveLength(0);
+  });
+
+  it("shows a failed read on the login provider page", async () => {
+    serveFailing("ListLoginProviders");
+    renderApp(<LoginProvider />, {
+      path: "/login-providers/:loginProvider",
+      at: "/login-providers/loginprov_1",
+    });
+    expect(
+      await screen.findByText("Failed to read the stored records"),
+    ).toBeInTheDocument();
+    expect(mocks.rendered).toHaveLength(0);
+  });
+
+  it("says not found for a Cicada id no record holds", async () => {
+    serveAdmin();
+    renderApp(<TrustedIssuer />, {
+      path: "/trusted-issuers/:trustedIssuer",
+      at: "/trusted-issuers/issuer_gone",
+    });
+    expect(await screen.findByText("404: Page not found")).toBeInTheDocument();
+    expect(mocks.rendered).toHaveLength(0);
+  });
+});
+
 // Core refuses a provider's admin groups and a rule's admin flag
 // (400): a provider or a rule makes no admin. The pages don't offer
 // them.
@@ -158,6 +211,21 @@ describe("the admin inputs mogh_ui offers", () => {
     const props = await propsOf("TrustedIssuerPage");
     expect(props.id).toBe("wlIssuerGithub01");
     expect(props.ruleAdmin).toBe(false);
+  });
+
+  // mogh_ui offers a review through a device only to an app which
+  // asks: Cicada's devices (periphery) review in their cluster.
+  it("include the review device on the trusted issuer page", async () => {
+    serveAdmin();
+    renderApp(<TrustedIssuer />, {
+      path: "/trusted-issuers/:trustedIssuer",
+      at: "/trusted-issuers/wlIssuerGithub01",
+    });
+    const props = await propsOf("TrustedIssuerPage");
+    const tokenReview = props.tokenReview as TokenReviewOptions;
+    expect(tokenReview.device).toBe(true);
+    // A Cicada device id, not the lib's neutral "Device id".
+    expect(tokenReview.deviceField?.placeholder).toBe("dev_...");
   });
 
   it("are off in the trusted issuers table", async () => {

@@ -43,9 +43,9 @@ import {
   Popover,
   Stack,
   Text,
-  Textarea,
   TextInput,
 } from "@mantine/core";
+import SecretTextarea from "@/components/secret-textarea";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -544,12 +544,12 @@ function ProviderConfig({
     placeholder: string,
   ) => (
     <ConfigItem label={label} description={withLock(description)}>
-      <Textarea
+      {/* Both may carry the private key: hidden, and never
+          spellchecked or autofilled. */}
+      <SecretTextarea
         value={update[key] ?? ""}
         onChange={(e) => set({ [key]: e.currentTarget.value })}
         placeholder={placeholder}
-        autosize
-        minRows={2}
         maxRows={6}
         disabled={disabled || files || identityEntered || !!locked}
         w={{ base: "100%", sm: 400 }}

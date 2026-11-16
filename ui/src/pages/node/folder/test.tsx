@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { rowOf } from "@/test/rows";
 import {
   act,
   fireEvent,
@@ -266,6 +267,56 @@ const FOLDER = {
   updated_at: "2026-09-23T10:00:00Z",
 } as Types.NodeListItem;
 
+/** GetProvider takes `provider:list` (Core answers 403 without it):
+ * a member without it never learns the source provider's kind. */
+describe("FolderPage source of a hidden kind", () => {
+  /** Sourced from a remote Cicada Core the member cannot list; the
+   * record names the provider (no read needed for its link). */
+  const SOURCED = {
+    ...FILESYSTEM,
+    provider_name: "remote-core",
+    capabilities: [...FILE_CAPABILITIES, Types.Capability.FilesystemSource],
+  } as unknown as Types.FilesystemRecord;
+
+  beforeEach(() => {
+    const reads = mocks.read.getMockImplementation()!;
+    mocks.read.mockImplementation(async (type, params) => {
+      if (type === "GetProvider") {
+        throw { status: 403, result: { error: "Forbidden" } };
+      }
+      return reads(type, params);
+    });
+  });
+
+  it("locks the source rows instead of showing Git's", async () => {
+    renderApp(<FolderPage filesystem={SOURCED} node={undefined} />);
+    expect(
+      await screen.findByText("Locked while the provider's kind is hidden."),
+    ).toBeInTheDocument();
+    expect(screen.getByDisplayValue("acme/configs")).toBeDisabled();
+    expect(screen.queryByText("Branch / Tag")).toBeNull();
+    expect(screen.queryByText("Repository")).toBeNull();
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "GetProvider",
+      expect.anything(),
+    );
+  });
+
+  it("reads no provider on a folder below the root", async () => {
+    mocks.children = [];
+    renderApp(<FolderPage filesystem={SOURCED} node={FOLDER} />);
+    await screen.findAllByText("conf");
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    await settled();
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "GetProvider",
+      expect.anything(),
+    );
+  });
+});
+
 describe("FolderPage folder config", () => {
   it("saves the folder permission as an octal number", async () => {
     mocks.write.mockImplementation(async (_type, params) => ({
@@ -328,6 +379,153 @@ describe("FolderPage folder config", () => {
   });
 });
 
+describe("FolderPage checkpoint retention", () => {
+  const retention = () =>
+    screen.findByRole("textbox", { name: "Checkpoint Retention" });
+  /** Saves the Config through its confirm dialog. */
+  async function saveConfig() {
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  }
+
+  it("saves the folder's own count, and an emptied field as the clear", async () => {
+    mocks.write.mockImplementation(async (_type, params) => ({
+      ...FOLDER,
+      ...(params as object),
+    }));
+    renderApp(
+      <FolderPage
+        filesystem={{ ...LOCAL, checkpoint_retention: 7 }}
+        node={{ ...FOLDER, checkpoint_retention: 4 }}
+      />,
+    );
+    const input = await retention();
+    expect(input).toHaveValue("4");
+    expect(input).toBeEnabled();
+    // In the root: the filesystem's is what it would inherit.
+    expect(input).toHaveAttribute(
+      "placeholder",
+      "Inherit: 7 from the filesystem",
+    );
+
+    fireEvent.change(input, { target: { value: "12" } });
+    await saveConfig();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateNode", {
+        id: "node-conf",
+        checkpoint_retention: 12,
+      }),
+    );
+
+    fireEvent.change(await retention(), { target: { value: "" } });
+    await saveConfig();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenLastCalledWith("UpdateNode", {
+        id: "node-conf",
+        clear_checkpoint_retention: true,
+      }),
+    );
+  });
+
+  it("names the nearest folder above setting a count", async () => {
+    const reads = mocks.read.getMockImplementation()!;
+    mocks.read.mockImplementation(async (type, params) =>
+      type === "FindNodeMetadata"
+        ? { ...FOLDER, checkpoint_retention: 3 }
+        : reads(type, params),
+    );
+    renderApp(
+      <FolderPage
+        filesystem={{ ...LOCAL, checkpoint_retention: 7 }}
+        node={{ ...FOLDER, id: "node-sub", inode: 7, parent: 5, name: "sub" }}
+      />,
+    );
+    await waitFor(async () =>
+      expect(await retention()).toHaveAttribute(
+        "placeholder",
+        "Inherit: 3 from the folder conf",
+      ),
+    );
+    expect(await retention()).toHaveValue("");
+  });
+
+  it("takes file:update on the folder", async () => {
+    renderApp(
+      <FolderPage
+        filesystem={{
+          ...LOCAL,
+          capabilities: [Types.Capability.FileList, Types.Capability.FileRead],
+        }}
+        node={FOLDER}
+      />,
+    );
+    expect(await retention()).toBeDisabled();
+  });
+
+  /** A sourced filesystem's files keep no checkpoints. */
+  it("is not offered on a sourced filesystem", async () => {
+    renderApp(<FolderPage filesystem={FILESYSTEM} node={FOLDER} />);
+    await screen.findByText("The folder permission, set by the source.");
+    expect(
+      screen.queryByRole("textbox", { name: "Checkpoint Retention" }),
+    ).toBeNull();
+  });
+
+  it("saves the filesystem's count with filesystem:update, inheriting Cicada's default", async () => {
+    mocks.coreInfo = { title: "Cicada", default_checkpoint_retention: 10 };
+    mocks.write.mockImplementation(async (_type, params) => ({
+      ...LOCAL,
+      ...(params as object),
+    }));
+    renderApp(
+      <FolderPage
+        filesystem={{ ...LOCAL, checkpoint_retention: 7 }}
+        node={undefined}
+      />,
+    );
+    const input = await retention();
+    await waitFor(() => expect(input).toBeEnabled());
+    expect(input).toHaveValue("7");
+    await waitFor(() =>
+      expect(input).toHaveAttribute(
+        "placeholder",
+        "Inherit: 10 (Cicada's default)",
+      ),
+    );
+
+    fireEvent.change(input, { target: { value: "" } });
+    await saveConfig();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateFilesystem", {
+        id: "fs1",
+        clear_checkpoint_retention: true,
+      }),
+    );
+    expect(mocks.write.mock.calls[0][1]).not.toHaveProperty(
+      "checkpoint_retention",
+    );
+  });
+
+  it("leaves the filesystem's count to filesystem:update", async () => {
+    renderApp(
+      <FolderPage
+        filesystem={{ ...LOCAL, capabilities: FILE_CAPABILITIES }}
+        node={undefined}
+      />,
+    );
+    expect(await retention()).toBeDisabled();
+  });
+
+  it("does not offer the filesystem's count while it is sourced", async () => {
+    renderApp(<FolderPage filesystem={FILESYSTEM} node={undefined} />);
+    await screen.findByText("Disabled while sourced");
+    expect(
+      screen.queryByRole("textbox", { name: "Checkpoint Retention" }),
+    ).toBeNull();
+  });
+});
+
 /** The folder's children: a folder (a drop target) and a file. */
 const CHILDREN = [
   {
@@ -361,7 +559,7 @@ describe("FolderPage capabilities", () => {
     mocks.children = CHILDREN;
     renderApp(<FolderPage filesystem={filesystem} node={FOLDER} />);
     await settled();
-    return (await screen.findByText("sub")).closest("tr")!;
+    return await rowOf("sub");
   }
 
   /** Whether the node link (the name cell) can be dragged. */
@@ -513,7 +711,7 @@ describe("FolderPage capabilities", () => {
         Types.Capability.FileCreate,
       ],
     });
-    fireEvent.contextMenu(screen.getByText("app.env").closest("tr")!);
+    fireEvent.contextMenu(await rowOf("app.env"));
     await waitFor(() =>
       expect(screen.getByRole("menuitem", { name: "Move" })).toBeEnabled(),
     );
@@ -664,7 +862,7 @@ describe("FolderPage path entries", () => {
     mocks.children = CHILDREN;
     renderApp(<FolderPage filesystem={UNMARKED} node={FOLDER} />);
     await settled();
-    return (await screen.findByText("sub")).closest("tr")!;
+    return await rowOf("sub");
   }
 
   const menuitem = (name: string) => screen.getByRole("menuitem", { name });
@@ -729,21 +927,24 @@ describe("FolderPage path entries", () => {
         all_kinds: [],
       },
     ]);
-    fireEvent.contextMenu(screen.getByText("app.env").closest("tr")!);
+    fireEvent.contextMenu(await rowOf("app.env"));
     await waitFor(() => expect(menuitem("Rename")).toBeEnabled());
     expect(menuitem("Copy")).toBeEnabled();
     expect(menuitem("Delete")).toBeEnabled();
     fireEvent.keyDown(document.body, { key: "Escape" });
-    fireEvent.contextMenu(screen.getByText("sub").closest("tr")!);
+    fireEvent.contextMenu(await rowOf("sub"));
     await waitFor(() => expect(menuitem("Rename")).toBeDisabled());
     expect(menuitem("Delete")).toBeDisabled();
   });
 });
 
 describe("FolderPage filesystem rename naming rule", () => {
-  const { FilesystemRename, FileRead } = Types.Capability;
+  const { FilesystemRename, FileList, FileRead, FilesystemList } =
+    Types.Capability;
   /** A member renaming the filesystem, holding `more` on it too. */
   function renderRenamer(more: Types.Capability[]) {
+    // A title left by an earlier test would pass for this one's.
+    document.title = "";
     const capabilities = [FilesystemRename, ...more];
     mocks.grants = capabilities.map((capability) => ({
       capability,
@@ -760,33 +961,42 @@ describe("FolderPage filesystem rename naming rule", () => {
     user_implied_group_access: true,
     device_implied_group_access: true,
   };
+  /** Core's info is read: the title follows it, as the implied group
+   * access flags do. */
+  const coreInfoRead = () =>
+    waitFor(() => expect(document.title).toBe("configs | Cicada"));
+  const RULE =
+    "A group named like the filesystem reads it without a policy: renaming it takes file:list, file:read and filesystem:list on it.";
 
-  /** The group named like the filesystem reads it: a new name takes
-   * the read the name gives. */
-  it("takes file:read on the filesystem while implied access is on", async () => {
+  /** The group named like the filesystem gets the reader role's file
+   * capabilities there: a new name takes each of them, not the value
+   * read alone. */
+  it("takes what a group of the name gets while implied access is on", async () => {
     mocks.coreInfo = IMPLIED;
-    renderRenamer([]);
-    expect(
-      await screen.findByText(
-        "A group named like the filesystem reads it without a policy: renaming it takes file:read on it.",
-      ),
-    ).toBeInTheDocument();
+    renderRenamer([FileRead]);
+    await coreInfoRead();
+    expect(await screen.findByText(RULE)).toBeInTheDocument();
     expect(screen.queryByTitle("Rename")).toBeNull();
   });
 
-  it("renames with file:read on it", async () => {
+  it("renames with the reader role's file capabilities on it", async () => {
     mocks.coreInfo = IMPLIED;
-    renderRenamer([FileRead]);
-    expect(await screen.findByTitle("Rename")).toBeInTheDocument();
-    expect(screen.queryByText(/renaming it takes file:read/)).toBeNull();
-  });
-
-  it("renames without it while implied access is off", async () => {
-    renderRenamer([]);
+    renderRenamer([FileList, FileRead, FilesystemList]);
+    await coreInfoRead();
     await waitFor(() =>
       expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
     );
     expect(await screen.findByTitle("Rename")).toBeInTheDocument();
-    expect(screen.queryByText(/renaming it takes file:read/)).toBeNull();
+    expect(screen.queryByText(/renaming it takes/)).toBeNull();
+  });
+
+  it("renames without them while implied access is off", async () => {
+    renderRenamer([]);
+    await coreInfoRead();
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(await screen.findByTitle("Rename")).toBeInTheDocument();
+    expect(screen.queryByText(/renaming it takes/)).toBeNull();
   });
 });

@@ -19,7 +19,7 @@ import {
   syncFailing,
   validateRemoteEnvironments,
 } from "@/lib/filesystem";
-import { sourceLabels } from "@/kinds/provider";
+import { type SourceLabels, sourceLabels } from "@/kinds/provider";
 import RemoteEnvironmentsInput from "@/components/remote-environments-input";
 import {
   impliedGroupAccessSubjects,
@@ -54,16 +54,25 @@ import InterpolationModeSelector from "@/components/interpolation-mode-selector"
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import CheckpointingModeSelector from "@/components/checkpointing-mode-selector";
+import {
+  CheckpointRetentionInput,
+  retentionUpdate,
+  retentionValue,
+  type RetentionValue,
+  useDefaultRetentionInherit,
+  useNodeRetentionInherit,
+} from "@/components/checkpoint-retention";
 import NodeLink from "@/components/node-link";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
 import { useNodeContextMenu } from "@/components/node-context-menu";
 import { type CapabilityName, has } from "@/lib/capabilities";
 import {
   fileAccess,
+  holds,
   mayName,
   NODE_LANDING_RULE,
   nodePath,
-  RENAME_NAMING_RULE,
+  renameNamingRule,
   useMyAccess,
   useNodePath,
 } from "@/lib/access";
@@ -77,13 +86,40 @@ import { keepPreviousData } from "@tanstack/react-query";
  * handler maps it to `clear_source`. */
 const CLEAR_SOURCE = "__clear__";
 
+/** The source rows while the provider's kind is unknown: named for
+ * neither kind, and locked (see `kindUnknown`). */
+const UNKNOWN_KIND_SOURCE: SourceLabels = {
+  repo: {
+    label: "Source",
+    description: "The repository or remote filesystem.",
+    placeholder: "",
+  },
+  subpath: {
+    label: "Path",
+    description: "The folder or file to sync. Empty: the root.",
+    placeholder: "",
+  },
+  gitRef: false,
+};
+
+/** Why the source rows are locked to a client without
+ * `provider:list` (which GetProvider takes, as the docs say). */
+const KIND_HIDDEN = "Locked while the provider's kind is hidden.";
+
 /**
  * View model for a folder's Config.
  * `perm` is edited as an octal string like `0o755`.
  */
 interface FolderConfig {
   perm: string;
+  checkpoint_retention: RetentionValue;
 }
+
+/** View model for a filesystem's Config: the record, its retention
+ * as its field holds it. */
+type FilesystemConfig = Omit<Types.FilesystemRecord, "checkpoint_retention"> & {
+  checkpoint_retention: RetentionValue;
+};
 
 const FolderPage = ({
   filesystem,
@@ -129,9 +165,17 @@ const FolderPage = ({
   });
 
   // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
-  const [update, setUpdate] = useDraft<Partial<Types.FilesystemRecord>>(
+  const [update, setUpdate] = useDraft<Partial<FilesystemConfig>>(
     filesystem && `filesystem-config:${filesystem.id}`,
     {},
+  );
+  const filesystemOriginal = useMemo<FilesystemConfig | undefined>(
+    () =>
+      filesystem && {
+        ...filesystem,
+        checkpoint_retention: retentionValue(filesystem.checkpoint_retention),
+      },
+    [filesystem],
   );
 
   const {
@@ -179,9 +223,17 @@ const FolderPage = ({
     {},
   );
   const folderOriginal = useMemo<FolderConfig>(
-    () => ({ perm: permString(node?.perm) }),
+    () => ({
+      perm: permString(node?.perm),
+      checkpoint_retention: retentionValue(node?.checkpoint_retention),
+    }),
     [node],
   );
+  // What the folder's empty retention takes: a folder above, the
+  // filesystem, or Cicada's default.
+  const folderRetentionInherit = useNodeRetentionInherit(node, filesystem);
+  // What the filesystem's empty retention takes: Cicada's default.
+  const filesystemRetentionInherit = useDefaultRetentionInherit();
   const { mutateAsync: deleteFolder, isPending: deleteFolderPending } =
     useWrite("DeleteNode", {
       onSuccess: () => {
@@ -279,8 +331,8 @@ const FolderPage = ({
   // `filesystem:update`, its source and a manual sync
   // `filesystem:source` (the file capabilities are not enough). A
   // group named like the filesystem reads it without a policy, so
-  // while implied group access is on a new name takes `file:read` on
-  // it too (Core's naming rule).
+  // while implied group access is on a new name takes what that
+  // group gets there too (Core's naming rule, [mayName]).
   const named =
     !!filesystem && mayName(access, "file:read", filesystem.id, implied);
   const canRenameFilesystem = has(filesystem, "filesystem:rename") && named;
@@ -306,16 +358,28 @@ const FolderPage = ({
       ? !!filesystem?.provider
       : update.provider !== CLEAR_SOURCE;
   // The draft provider's kind decides the source rows: a git ref,
-  // or a Cicada source's remote environments.
+  // or a Cicada source's remote environments. Read on the root page
+  // alone (the one holding the source rows), and only with
+  // `provider:list`, which GetProvider takes: a client without it
+  // never learns the kind.
   const draftProvider = showSource
     ? (update.provider ?? filesystem?.provider)
     : undefined;
   const kind = useRead(
     "GetProvider",
     { id: draftProvider ?? "" },
-    { enabled: !!draftProvider },
+    {
+      enabled:
+        !!draftProvider && node === undefined && holds(access, "provider:list"),
+    },
   ).data?.kind;
-  const source = sourceLabels(kind);
+  // Without the kind (hidden, or still loading) the rows of one kind
+  // are locked: neither a git ref nor remote environments are
+  // offered, and the shared rows are named for neither kind.
+  const kindUnknown = showSource && kind === undefined;
+  const kindHidden =
+    kindUnknown && access.loaded && !holds(access, "provider:list");
+  const source = kindUnknown ? UNKNOWN_KIND_SOURCE : sourceLabels(kind);
   const cicada = kind === Types.ProviderKind.Cicada;
   const environments =
     update.source_environments ?? filesystem?.source_environments ?? [];
@@ -372,7 +436,7 @@ const FolderPage = ({
       />
       {renameLocked && (
         <Text c="dimmed" fz="sm">
-          {RENAME_NAMING_RULE["file:read"]}
+          {renameNamingRule("file:read", implied)}
         </Text>
       )}
       {/* The folder's rename held, the rest of its rule lacked. */}
@@ -383,7 +447,7 @@ const FolderPage = ({
       )}
       {filesystem && unrotated > 0 && (
         <Alert color="yellow" title="Encryption key rotation unfinished">
-          <Group justify="space-between">
+          <Stack gap="xs" align="start">
             <Text size="sm">
               {unrotated} file{unrotated === 1 ? " is" : "s are"} still
               encrypted under a different key than the filesystem's
@@ -408,7 +472,7 @@ const FolderPage = ({
                 Finish Rotation
               </Button>
             )}
-          </Group>
+          </Stack>
         </Alert>
       )}
       <Group>
@@ -569,7 +633,7 @@ const FolderPage = ({
 
       {nodeContextMenu.element}
 
-      {node === undefined && filesystem && (
+      {node === undefined && filesystem && filesystemOriginal && (
         <Config
           title="Config"
           icon={<ICONS.Config size="1.2rem" />}
@@ -578,7 +642,7 @@ const FolderPage = ({
               ? `${impliedSubjects} in the group ${filesystem.name} read it without a policy.`
               : undefined
           }
-          original={filesystem}
+          original={filesystemOriginal}
           update={update}
           setUpdate={setUpdate}
           onSave={async () => {
@@ -588,29 +652,37 @@ const FolderPage = ({
               git_ref,
               subpath,
               source_environments,
+              checkpoint_retention,
               ...rest
             } = update;
             if (environmentsError) {
               notifications.show({ message: environmentsError, color: "red" });
               throw new Error(environmentsError);
             }
+            const retention = retentionUpdate(checkpoint_retention);
             await updateFilesystem(
               provider === CLEAR_SOURCE
                 ? // Back to Local: release the source.
-                  { id: filesystem.id, ...rest, clear_source: true }
+                  {
+                    id: filesystem.id,
+                    ...rest,
+                    ...retention,
+                    clear_source: true,
+                  }
                 : {
                     id: filesystem.id,
                     ...rest,
+                    ...retention,
                     provider,
                     repo,
                     // Each kind's own fields only: an edit left from
-                    // the other kind (hidden since) is dropped.
+                    // the other kind (hidden since), or kept while the
+                    // kind is unknown (not shown), is dropped.
                     git_ref: source.gitRef ? git_ref : undefined,
                     subpath,
-                    source_environments:
-                      kind === undefined || cicada
-                        ? source_environments
-                        : undefined,
+                    source_environments: cicada
+                      ? source_environments
+                      : undefined,
                   },
             );
           }}
@@ -665,9 +737,11 @@ const FolderPage = ({
                     )),
                   repo: {
                     hidden: !showSource,
-                    disabled: !canSource,
+                    disabled: !canSource || kindUnknown,
                     label: source.repo.label,
-                    description: source.repo.description,
+                    description: kindHidden
+                      ? KIND_HIDDEN
+                      : source.repo.description,
                     placeholder: source.repo.placeholder,
                     type: "string",
                   },
@@ -681,7 +755,7 @@ const FolderPage = ({
                   },
                   subpath: {
                     hidden: !showSource,
-                    disabled: !canSource,
+                    disabled: !canSource || kindUnknown,
                     label: source.subpath.label,
                     description: source.subpath.description,
                     placeholder: source.subpath.placeholder,
@@ -772,6 +846,25 @@ const FolderPage = ({
                           />
                         </ConfigItem>
                       ),
+                  // Nothing to keep while sourced.
+                  checkpoint_retention:
+                    !showSource &&
+                    ((checkpoint_retention, set) => (
+                      <ConfigItem
+                        label="Checkpoint Retention"
+                        description="Unnamed checkpoints each file keeps. 0 keeps all."
+                      >
+                        <CheckpointRetentionInput
+                          value={checkpoint_retention}
+                          onChange={(checkpoint_retention) =>
+                            set({ checkpoint_retention })
+                          }
+                          inherit={filesystemRetentionInherit}
+                          disabled={!canUpdateFilesystem}
+                          w={{ base: "100%", sm: "400" }}
+                        />
+                      </ConfigItem>
+                    )),
                 },
               },
               {
@@ -811,7 +904,7 @@ const FolderPage = ({
           update={folderUpdate}
           setUpdate={setFolderUpdate}
           onSave={async () => {
-            const { perm } = folderUpdate;
+            const { perm, checkpoint_retention } = folderUpdate;
             // Throwing keeps the draft (and its inline error), like
             // a failed request would.
             if (perm && permError(perm)) {
@@ -821,8 +914,12 @@ const FolderPage = ({
               });
               throw new Error("Invalid folder permission");
             }
-            if (perm) {
-              await updateNode({ id: node.id, perm: parsePerm(perm) });
+            if (perm || checkpoint_retention !== undefined) {
+              await updateNode({
+                id: node.id,
+                ...(perm ? { perm: parsePerm(perm) } : {}),
+                ...retentionUpdate(checkpoint_retention),
+              });
             }
           }}
           // The permission comes from the source on a managed
@@ -855,6 +952,30 @@ const FolderPage = ({
                       ) : (
                         <Text c="dimmed">{perm || "Default"}</Text>
                       )}
+                    </ConfigItem>
+                  ),
+                },
+              },
+              {
+                label: "Checkpoint Retention",
+                labelHidden: true,
+                // Sourced files keep no checkpoints.
+                hidden: managed,
+                fields: {
+                  checkpoint_retention: (checkpoint_retention, set) => (
+                    <ConfigItem
+                      label="Checkpoint Retention"
+                      description="Unnamed checkpoints each file below keeps. 0 keeps all."
+                    >
+                      <CheckpointRetentionInput
+                        value={checkpoint_retention}
+                        onChange={(checkpoint_retention) =>
+                          set({ checkpoint_retention })
+                        }
+                        inherit={folderRetentionInherit}
+                        disabled={!canUpdate}
+                        w={{ base: "100%", sm: "400" }}
+                      />
                     </ConfigItem>
                   ),
                 },

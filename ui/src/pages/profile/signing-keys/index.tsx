@@ -1,17 +1,22 @@
 import { keepPreviousData } from "@tanstack/react-query";
-import { CopyButton, SortableHeader } from "mogh_ui";
+import {
+  CopyButton,
+  CredentialKeysTable,
+  type CredentialKeyColumn,
+  publicKeyExcerpt,
+  SortableHeader,
+} from "mogh_ui";
+import { TablePagination } from "@/components/pagination";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
-import { type ListColumn, useListPage } from "@/lib/list";
-import { publicKeyExcerpt } from "@/lib/signing-key";
+import { useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
 import { Group, Text, Tooltip } from "@mantine/core";
 import CreateSigningKey from "@/create/signing-key";
-import { CredentialKeyTable } from "../credential-keys";
 
 /** The public key: an excerpt telling the keys apart, the whole key
  * on hover and to copy. */
-const PUBLIC_KEY_COLUMN: ListColumn<Types.SigningKeyRecord> = {
+const PUBLIC_KEY_COLUMN: CredentialKeyColumn<Types.SigningKeyRecord> = {
   header: ({ column }) => <SortableHeader column={column} title="Public Key" />,
   id: Types.SigningKeySortBy.PublicKey,
   accessorKey: "public_key",
@@ -58,19 +63,28 @@ export default function SigningKeyTable({ noBorder }: { noBorder?: boolean }) {
         color: "green",
       });
       inv(["ListSigningKeys"], ["GetCounts"]);
-      list.setSelected({});
     },
   });
 
   return (
-    <CredentialKeyTable
+    <CredentialKeysTable
       entity="Signing Key"
       tableKey="signing-key-table-v1"
       noBorder={noBorder}
-      list={list}
       data={data}
-      sortBy={Types.SigningKeySortBy}
       keyColumn={PUBLIC_KEY_COLUMN}
+      // Paged, sorted and searched by Core.
+      sortBy={Types.SigningKeySortBy}
+      tableSortProps={list.tableSortProps}
+      selection={list.selectOptions.state}
+      search={{ value: list.search, onSearch: list.setSearch }}
+      toolbar={
+        <TablePagination
+          page={list.page}
+          setPage={list.setPage}
+          count={data?.length}
+        />
+      }
       update={update}
       onDelete={(ids) => batchDelete({ ids })}
       create={<CreateSigningKey />}

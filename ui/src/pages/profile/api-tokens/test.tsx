@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { rowOf } from "@/test/rows";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -112,7 +113,7 @@ describe("ApiTokenTable", () => {
   it("lists the caller's live tokens with their api keys", async () => {
     serve();
     renderApp(<ApiTokenTable />);
-    const row = (await screen.findByText("nightly backup")).closest("tr")!;
+    const row = await rowOf("nightly backup");
     expect(within(row).getByText("deploys")).toBeInTheDocument();
     expect(within(row).getByText("1 hour")).toBeInTheDocument();
     // A token minted without a name.
@@ -127,7 +128,7 @@ describe("ApiTokenTable", () => {
   it("revokes a token by id, after confirming", async () => {
     serve();
     renderApp(<ApiTokenTable />);
-    const row = (await screen.findByText("nightly backup")).closest("tr")!;
+    const row = await rowOf("nightly backup");
     fireEvent.click(within(row).getByRole("button", { name: "Revoke" }));
     expect(mocks.write).not.toHaveBeenCalled();
     fireEvent.click(
@@ -200,10 +201,11 @@ describe("ApiKeyTable beside ApiTokenTable (the profile page)", () => {
     fireEvent.click(
       within(keyRow).getByRole("checkbox", { name: "Select row" }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Delete Api Key" }));
+    // mogh_ui's key table: the selection's count on its buttons.
+    fireEvent.click(screen.getByRole("button", { name: "Delete (1)" }));
     fireEvent.click(
       within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "Delete Api Key",
+        name: "Delete (1)",
       }),
     );
     await waitFor(() =>

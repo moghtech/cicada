@@ -1,5 +1,6 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { unloadPrevented } from "@/test/unload";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import {
   afterEach,
@@ -40,20 +41,29 @@ vi.mock("cicada_client", async (importOriginal) => {
     }),
   };
 });
-// Monaco needs a real browser: a plain element holding the value.
+// Monaco needs a real browser: a plain element holding the value,
+// and a button typing into an editable one.
 vi.mock("mogh_ui", async (importOriginal) => ({
   ...(await importOriginal<typeof import("mogh_ui")>()),
   MonacoEditor: ({
     value,
     readOnly,
+    onValueChange,
   }: {
     value: string;
     readOnly?: boolean;
+    onValueChange?: (value: string) => void;
   }) => (
-    <pre data-testid="editor" data-readonly={String(!!readOnly)}>
-      {value}
-    </pre>
+    <>
+      <pre data-testid="editor" data-readonly={String(!!readOnly)}>
+        {value}
+      </pre>
+      {onValueChange && (
+        <button onClick={() => onValueChange(value + "\nDEBUG=1")}>Type</button>
+      )}
+    </>
   ),
+  MonacoDiffEditor: () => null,
 }));
 // The sections and selectors around the page have their own reads
 // and no part in these tests.
@@ -111,11 +121,37 @@ const CONTENTS = "LOG_LEVEL=info";
 /** Whether the file's key is loaded, as the key listing says. */
 let keyInitialized = true;
 
+/** FindNode's answer to a reader: the contents, or its failure. */
+let findNode: () => Promise<unknown> = async () => ({
+  ...FILE,
+  data: CONTENTS,
+});
+
+/** Core's refusal of a file's contents while its key awaits
+ * initialization. */
+const AWAITS_KEY = {
+  status: 409,
+  result: {
+    error: "Encryption key 'key-one' awaits initialization",
+    trace: ["Encryption key not initialized"],
+  },
+};
+
+/** A grant of `encryption_key:list`, which reading the key listing
+ * takes. */
+const LIST_KEYS = {
+  capability: "encryption_key:list",
+  all: true,
+  ids: [],
+};
+
 function serve() {
   mocks.read.mockImplementation(async (type) => {
     switch (type) {
       case "GetCoreInfo":
         return { title: "Cicada" };
+      case "FindNode":
+        return findNode();
       case "GetMyAccess":
         return { admin: mocks.admin, grants: mocks.grants };
       case "ListEncryptionKeys":
@@ -141,23 +177,25 @@ function serve() {
   });
 }
 
-/** The page for `node` on `filesystem`, with the contents its reader
- * read (none for a client without `file:read`, as the node page
- * leaves them unread). */
+/** The page for `node` on `filesystem`, its reader reading
+ * `contents` (null: its key awaits initialization), or FindNode
+ * answering as `contents` does. */
 const renderPage = (
   node: Types.NodeListItem = FILE,
   filesystem: Types.FilesystemRecord = FILESYSTEM,
-  contents: string | null | undefined = (
-    filesystem.capabilities ?? []
-  ).includes(Types.Capability.FileRead)
-    ? CONTENTS
-    : undefined,
-) =>
-  renderApp(
+  contents: string | null | (() => Promise<unknown>) = CONTENTS,
+) => {
+  findNode =
+    typeof contents === "function"
+      ? contents
+      : async () => {
+          if (contents === null) throw AWAITS_KEY;
+          return { ...node, data: contents };
+        };
+  return renderApp(
     <FilePage
       filesystem={filesystem}
       node={node}
-      contents={contents}
       nodeError={undefined}
       interpolated={false}
       toggleInterpolated={() => {}}
@@ -165,6 +203,7 @@ const renderPage = (
       setEnvironments={() => {}}
     />,
   );
+};
 
 beforeAll(installDomShims);
 beforeEach(() => {
@@ -229,7 +268,7 @@ describe("FilePage path entries", () => {
       onPath("file:update", "fs1/other.env"),
     ];
     serve();
-    renderPage(FILE, UNMARKED, undefined);
+    renderPage(FILE, UNMARKED);
     expect(
       await screen.findByText(
         "The contents stay hidden: reading them takes file:read.",
@@ -278,6 +317,130 @@ describe("FilePage permission", () => {
         "Invalid perm 0o17777: a file mode is at most 0o7777",
       ),
     ).toBeInTheDocument();
+  });
+});
+
+describe("FilePage checkpoint retention", () => {
+  const retention = () =>
+    screen.findByRole("textbox", { name: "Checkpoint Retention" });
+  /** Saves the Config (the contents' Save comes first) through its
+   * confirm dialog. */
+  async function saveConfig() {
+    const saves = screen.getAllByRole("button", { name: "Save" });
+    fireEvent.click(saves[1]);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  }
+
+  it("saves the file's own count, and an emptied field as the clear", async () => {
+    serve();
+    mocks.write.mockImplementation(async (_type, params) => ({
+      ...FILE,
+      ...(params as object),
+    }));
+    renderPage(
+      { ...FILE, checkpoint_retention: 5 },
+      { ...FILESYSTEM, checkpoint_retention: 8 },
+    );
+    const input = await retention();
+    await waitFor(() => expect(input).toBeEnabled());
+    expect(input).toHaveValue("5");
+    // In the root: the filesystem's is what it would inherit.
+    expect(input).toHaveAttribute(
+      "placeholder",
+      "Inherit: 8 from the filesystem",
+    );
+
+    fireEvent.change(input, { target: { value: "0" } });
+    await saveConfig();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateNode", {
+        id: "node-app",
+        checkpoint_retention: 0,
+      }),
+    );
+
+    fireEvent.change(await retention(), { target: { value: "" } });
+    await saveConfig();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenLastCalledWith("UpdateNode", {
+        id: "node-app",
+        clear_checkpoint_retention: true,
+      }),
+    );
+    expect(mocks.write.mock.lastCall?.[1]).not.toHaveProperty(
+      "checkpoint_retention",
+    );
+  });
+
+  it("names the nearest folder above setting a count", async () => {
+    serve();
+    const reads = mocks.read.getMockImplementation()!;
+    // The file sits in conf (inode 5), below apps (inode 3).
+    mocks.read.mockImplementation(async (type, params) => {
+      if (type !== "FindNodeMetadata") return reads(type, params);
+      return (params as { inode: number }).inode === 5
+        ? { ...FILE, id: "node-conf", inode: 5, parent: 3, name: "conf" }
+        : {
+            ...FILE,
+            id: "node-apps",
+            inode: 3,
+            parent: 1,
+            name: "apps",
+            checkpoint_retention: 2,
+          };
+    });
+    renderPage(
+      { ...FILE, parent: 5 },
+      { ...FILESYSTEM, checkpoint_retention: 8 },
+    );
+    await waitFor(async () =>
+      expect(await retention()).toHaveAttribute(
+        "placeholder",
+        "Inherit: 2 from the folder apps",
+      ),
+    );
+  });
+
+  /** No layer sets one: Cicada's default, by the count GetCoreInfo
+   * gives. */
+  it("names Cicada's default by its count", async () => {
+    serve();
+    const reads = mocks.read.getMockImplementation()!;
+    mocks.read.mockImplementation(async (type, params) =>
+      type === "GetCoreInfo"
+        ? { title: "Cicada", default_checkpoint_retention: 10 }
+        : reads(type, params),
+    );
+    renderPage(FILE, FILESYSTEM);
+    await waitFor(async () =>
+      expect(await retention()).toHaveAttribute(
+        "placeholder",
+        "Inherit: 10 (Cicada's default)",
+      ),
+    );
+  });
+
+  it("takes file:update", async () => {
+    serve();
+    renderPage(FILE, {
+      ...FILESYSTEM,
+      capabilities: [Types.Capability.FileList, Types.Capability.FileRead],
+    });
+    expect(await retention()).toBeDisabled();
+  });
+
+  /** A sourced file is not checkpointed: the source is the history. */
+  it("is not offered on a sourced filesystem", async () => {
+    serve();
+    renderPage(FILE, {
+      ...FILESYSTEM,
+      provider: "fp1",
+    } as unknown as Types.FilesystemRecord);
+    await screen.findByText("Disabled while sourced");
+    expect(
+      screen.queryByRole("textbox", { name: "Checkpoint Retention" }),
+    ).toBeNull();
   });
 });
 
@@ -440,6 +603,7 @@ describe("FilePage without file:read", () => {
   /** Write does not imply read: the editor starts empty, new
    * contents replace the hidden ones. */
   it("lets an updater replace the contents unseen", async () => {
+    mocks.grants = [LIST_KEYS];
     serve();
     renderPage(FILE, { ...FILESYSTEM, capabilities: [FileList, FileUpdate] });
     const editor = await screen.findByTestId("editor");
@@ -455,6 +619,7 @@ describe("FilePage without file:read", () => {
 
   it("tells a client that only lists that the file's key is not loaded", async () => {
     keyInitialized = false;
+    mocks.grants = [LIST_KEYS];
     serve();
     renderPage(FILE, { ...FILESYSTEM, capabilities: [FileList, FileUpdate] });
     expect(
@@ -466,11 +631,113 @@ describe("FilePage without file:read", () => {
     ).not.toBeInTheDocument();
   });
 
+  /** ListEncryptionKeys takes `encryption_key:list`: without it the
+   * key's state stays unknown (no rotation offered), and nothing is
+   * refused on the way. */
+  it("reads no key listing without encryption_key:list", async () => {
+    serve();
+    renderPage(FILE, { ...FILESYSTEM, capabilities: [FileList, FileUpdate] });
+    expect(await screen.findByTestId("editor")).toBeEmptyDOMElement();
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
+    );
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "ListEncryptionKeys",
+      expect.anything(),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Rotate Envelope" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("offers a reader the interpolated view", async () => {
     serve();
     renderPage();
     expect(await screen.findByRole("tab", { name: "After" })).toBeVisible();
-    expect(screen.getByTestId("editor")).toHaveTextContent(CONTENTS);
+    expect(await screen.findByTestId("editor")).toHaveTextContent(CONTENTS);
+  });
+});
+
+describe("FilePage contents", () => {
+  /** The contents tell a reader their key's state: no listing. */
+  it("reads no key listing for contents it reads", async () => {
+    serve();
+    renderPage();
+    expect(await screen.findByTestId("editor")).toHaveTextContent(CONTENTS);
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "ListEncryptionKeys",
+      expect.anything(),
+    );
+  });
+
+  /** Core answers a read whose key fails to load (an unreachable
+   * KMS) with an error: never shown, nor saved over, as empty. */
+  it("shows a failed read as the error, saving nothing over it", async () => {
+    serve();
+    renderPage(FILE, FILESYSTEM, async () => {
+      throw { status: 503, result: { error: "Failed to reach the KMS" } };
+    });
+    expect(
+      await screen.findByText("Failed to reach the KMS"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("editor")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "Rotate Envelope" }),
+    ).not.toBeInTheDocument();
+  });
+
+  /** A file holding no data reads as empty contents. */
+  it("shows a file holding no data as empty", async () => {
+    serve();
+    renderPage(FILE, FILESYSTEM, async () => ({ ...FILE, data: undefined }));
+    expect(await screen.findByTestId("editor")).toBeEmptyDOMElement();
+    expect(screen.queryByText(/missing encryption key/)).toBeNull();
+  });
+});
+
+describe("FilePage unsaved contents", () => {
+  /** The contents' draft lives only in memory: a reload loses it. */
+  it("asks before unloading while the contents hold an unsaved edit", async () => {
+    serve();
+    mocks.write.mockImplementation(async (type) => {
+      if (type !== "UpdateNodeData") {
+        throw new Error(`unexpected write ${type}`);
+      }
+      return FILE;
+    });
+    const { unmount } = renderPage();
+    expect(await screen.findByTestId("editor")).toHaveTextContent(CONTENTS);
+    expect(unloadPrevented()).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Type" }));
+    expect(unloadPrevented()).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    expect(unloadPrevented()).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Type" }));
+    expect(unloadPrevented()).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Save",
+      }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "UpdateNodeData",
+        expect.objectContaining({
+          id: FILE.id,
+          data: `${CONTENTS}\nDEBUG=1`,
+        }),
+      ),
+    );
+    await waitFor(() => expect(unloadPrevented()).toBe(false));
+
+    fireEvent.click(screen.getByRole("button", { name: "Type" }));
+    expect(unloadPrevented()).toBe(true);
+    unmount();
+    expect(unloadPrevented()).toBe(false);
   });
 });
 
@@ -499,7 +766,7 @@ describe("FilePage sourced filesystem", () => {
       await screen.findByRole("button", { name: "Sync" }),
     ).toBeInTheDocument();
     // The source holds the contents and name: no edits here.
-    expect(screen.getByTestId("editor")).toHaveAttribute(
+    expect(await screen.findByTestId("editor")).toHaveAttribute(
       "data-readonly",
       "true",
     );

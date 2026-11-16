@@ -1,25 +1,34 @@
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { has } from "@/lib/capabilities";
 import { Types } from "cicada_client";
-import { Button, Center, Group, Loader, Text } from "@mantine/core";
+import { Button, Group, Text } from "@mantine/core";
 import { useNavigate, useParams } from "react-router-dom";
 import { History } from "lucide-react";
 import { useState } from "react";
 import ConfirmDelete from "@/components/confirm-delete";
 import { notifications } from "@mantine/notifications";
-import MissingKeyNotice from "@/components/missing-key-notice";
+import UnreadContents from "@/components/unread-contents";
+import { useDecryptedContents } from "@/lib/decrypted-contents";
+import { useLeaveGuard } from "@/lib/leave-guard";
 import {
   EntityHeader,
   EntityPage,
+  InfoRow,
   languageFromPath,
   MonacoEditor,
   PageBreadcrumbs,
   PageGuard,
+  Section,
 } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import ResourceSelector from "@/components/resource-selector";
 import { EnvironmentLink } from "@/components/resource-link";
 import CheckpointTable from "@/components/checkpoint-table";
+import {
+  CheckpointRetentionSetting,
+  secretRetentionInherit,
+  useDefaultRetention,
+} from "@/components/checkpoint-retention";
 import ConfirmCheckpointSave from "@/components/confirm-checkpoint-save";
 import LogsSection from "@/components/logs-table";
 import { validateSecretName } from "@/lib/names";
@@ -60,16 +69,19 @@ function SecretPage() {
   // Write does not imply read: a client may set a value it cannot
   // see. The value is read only with `secret:read`.
   const canRead = has(environment, "secret:read");
-  const { data: value, isPending: valuePending } = useRead(
-    "GetSecret",
-    { id: _secret },
-    { enabled: canRead },
+  // The value, and the state of its key. The value's place waits for
+  // the environment's capabilities, and a reader's for the value: a
+  // writer's draft never starts from an empty editor in place of the
+  // value, nor from one in place of a value that failed to read.
+  const value = useDecryptedContents(
+    { type: "GetSecret", params: { id: _secret } },
+    {
+      readable: canRead,
+      pending: !secret || environmentPending,
+      encryptionKey: secret?.encryption_key,
+      encryptionKeyName: secret?.encryption_key_name,
+    },
   );
-  // The value's place waits for the environment's capabilities, and
-  // a reader's for the value: a writer's draft never starts from an
-  // empty editor in place of the value.
-  const valueLoading =
-    !!secret && (environmentPending || (canRead && valuePending));
   // An archived secret takes no edits (Core answers them 400) until
   // it is restored: view only, offering the restore.
   const archived = !!secret?.archived;
@@ -88,6 +100,9 @@ function SecretPage() {
     archived ? "secret:purge" : "secret:delete",
   );
   const canRestore = has(environment, "secret:restore");
+  // Cicada's default: what an empty retention takes where the
+  // environment sets none.
+  const defaultRetention = useDefaultRetention();
 
   // The value draft lives only in memory: secret material never
   // sits in localStorage (see create/encryption-key.tsx). Gated on
@@ -99,19 +114,10 @@ function SecretPage() {
   const data = draft && draft.id === secret?.id ? draft.data : undefined;
   const setEdit = ({ data }: { data: string | undefined }) =>
     secret && setDraft({ id: secret.id, data });
+  // Nothing brings an unsaved edit back after a reload.
+  useLeaveGuard(data !== undefined);
 
-  // The secret's key, and whether it is loaded: a reader learns it
-  // from the value read (no data while the key awaits
-  // initialization), anyone else from the key listing.
-  const encryptionKey = useRead("ListEncryptionKeys", { limit: 0 }).data?.find(
-    (key) => !!secret && key.id === secret.encryption_key,
-  );
-  const keyLoaded = canRead
-    ? typeof value?.data === "string"
-    : encryptionKey?.initialized === true;
-  const keyMissing = canRead
-    ? !!value && typeof value.data !== "string"
-    : encryptionKey?.initialized === false;
+  const keyMissing = value.state === "keyMissing";
 
   const [newEnvironment, setNewEnvironment] = useState<string>();
 
@@ -132,15 +138,16 @@ function SecretPage() {
     },
   });
 
-  const { mutateAsync: updateSecret } = useWrite("UpdateSecret", {
-    onSuccess: () => {
-      inv(["ListSecrets"], ["GetSecretInfo"], ["GetSecret"]);
-      notifications.show({
-        message: "Saved changes to secret.",
-        color: "green",
-      });
-    },
-  });
+  const { mutateAsync: updateSecret, isPending: updateSecretPending } =
+    useWrite("UpdateSecret", {
+      onSuccess: () => {
+        inv(["ListSecrets"], ["GetSecretInfo"], ["GetSecret"]);
+        notifications.show({
+          message: "Saved changes to secret.",
+          color: "green",
+        });
+      },
+    });
 
   // A fresh data key, with the key's current cipher: the value stays
   // as it is.
@@ -213,7 +220,11 @@ function SecretPage() {
               />
             }
             icon={ICONS.Secret}
-            intent={keyMissing || archived ? "Critical" : "Good"}
+            intent={
+              keyMissing || value.state === "error" || archived
+                ? "Critical"
+                : "Good"
+            }
             onRename={
               renamable
                 ? checkedRename(validateSecretName, (name) =>
@@ -254,12 +265,14 @@ function SecretPage() {
                   </Button>
                   <ConfirmCheckpointSave
                     name={secret.name}
-                    // The diff shows the value only to a reader.
-                    original={value?.data}
+                    // The diff shows the value only to a reader, and
+                    // only once read: never against a value unknown.
+                    original={value.data}
                     data={data}
                     onSave={(save) =>
                       updateSecretData({ id: secret.id, ...save })
                     }
+                    disabled={canRead && value.state !== "ready"}
                   />
                 </>
               )}
@@ -293,7 +306,7 @@ function SecretPage() {
                 </>
               )}
               {/* Nothing to rotate while the key is not loaded. */}
-              {editable && keyLoaded && (
+              {editable && value.key.loaded && (
                 <RotateEnvelopeButton
                   target="secret"
                   onRotate={() => rotateEnvelope({ id: secret.id })}
@@ -322,35 +335,48 @@ function SecretPage() {
           )}
 
           {keyMissing ? (
-            <MissingKeyNotice
-              encryptionKey={encryptionKey}
-              onInit={() => inv(["GetSecret", { id: _secret }])}
-            />
+            <UnreadContents contents={value} />
           ) : (
             <>
-              {valueLoading ? (
-                <Center>
-                  <Loader />
-                </Center>
-              ) : canRead || editable ? (
+              {value.state === "ready" ||
+              (value.state === "hidden" && editable) ? (
                 <MonacoEditor
                   language={languageFromPath(secret.name)}
                   // Write-only (no `secret:read`): a new value replaces
                   // the hidden one, so the editor starts empty.
-                  value={data ?? value?.data ?? ""}
+                  value={data ?? value.data ?? ""}
                   onValueChange={
                     editable ? (data) => setEdit({ data }) : undefined
                   }
                   readOnly={!editable}
                 />
-              ) : (
+              ) : value.state === "hidden" ? (
                 <Text c="dimmed">
                   The value stays hidden: reading it takes secret:read.
                 </Text>
+              ) : (
+                <UnreadContents contents={value} />
               )}
               <CheckpointTable target={{ type: "Secret", id: secret.id }} />
             </>
           )}
+
+          <Section
+            title="Configuration"
+            icon={<ICONS.Config size="1.3rem" />}
+            description="The settings of the secret."
+          >
+            {/* `secret:update`, as the value. */}
+            <InfoRow label="Checkpoint Retention" align="center">
+              <CheckpointRetentionSetting
+                stored={secret.checkpoint_retention}
+                inherit={secretRetentionInherit(environment, defaultRetention)}
+                editable={editable}
+                onSave={(update) => updateSecret({ id: secret.id, ...update })}
+                saving={updateSecretPending}
+              />
+            </InfoRow>
+          </Section>
 
           <LogsSection lock={{ target: secret.id }} />
         </EntityPage>
