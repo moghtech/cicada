@@ -142,7 +142,10 @@ enable_new_users = false
 disable_user_registration = false
 
 ## Normally users can update their username / password using the API.
-## This will disable this ability for specific users or all users.
+## This will disable this ability for specific users or all users: a locked
+## user changes nothing of how it logs in (password, username, second factors,
+## linked logins) and creates no api keys or signing keys, which would outlive
+## the lock. It can still delete its keys.
 ## Example:
 ##  - `lock_login_credentials_for = []` will allow all users to update username / password.
 ##  - `lock_login_credentials_for = ["demo"]` will block the demo user from doing so.
@@ -378,7 +381,8 @@ github_oauth_secret = ""
 ## mitigating brute force attacks. An expired session token is
 ## refused without counting.
 
-## Disable the auth rate limiting.
+## Disable the auth rate limiting: the limiter above, and the login
+## start limits ('auth_login_start_limit' below).
 ## Env: CICADA_AUTH_RATE_LIMIT_DISABLED
 ## Default: false
 auth_rate_limit_disabled = false
@@ -395,6 +399,29 @@ auth_rate_limit_max_attempts = 5
 ## Env: CICADA_AUTH_RATE_LIMIT_WINDOW_SECONDS
 ## Default: 15
 auth_rate_limit_window_seconds = 15
+
+## How many external logins (OIDC / GitHub / Google and the stored
+## login providers, and linking them) one client IP (IPv6: one /64)
+## can start at once. The allowance refills evenly over
+## 'auth_login_start_window_seconds' (by default one more every 2
+## seconds). The /64s of an IPv6 /48 also share 16 times this.
+## Starting a login needs no credentials but holds a login session
+## until the provider's callback, so this keeps a flood of login
+## starts from pushing out the logins of other users.
+## A refused start is sent back to the login page with the error.
+## Logged in users beginning a link or a passkey / TOTP enrollment
+## (which also hold a login session) are limited per user instead:
+## 10 at once, refilling over the same window.
+## 0 disables both limits, as does 'auth_rate_limit_disabled'.
+## Env: CICADA_AUTH_LOGIN_START_LIMIT
+## Default: 30
+auth_login_start_limit = 30
+
+## The window 'auth_login_start_limit' refills over, in seconds.
+## 0 disables both limits.
+## Env: CICADA_AUTH_LOGIN_START_WINDOW_SECONDS
+## Default: 60
+auth_login_start_window_seconds = 60
 
 ###################
 # TRUSTED PROXIES #
@@ -445,18 +472,30 @@ cors_allow_credentials = false
 ## Default: false
 session_allow_cross_site = false
 
+## The Content-Security-Policy header Core sends with every response.
+## If empty string, no header is applied.
+## Env: CICADA_CONTENT_SECURITY_POLICY (set blank: no header)
+## Default: the policy the UI works under (mogh_ui's README explains each source):
+## `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'`
+## Mantine and the editor set inline styles, the TOTP QR code is a `data:` image,
+## provider avatars and supporter branding icons are https images, the editor
+## runs `blob:` workers. A stricter `default-src 'self'` alone renders the UI unstyled.
+## The API docs page (`<HOST>/docs`) gets the policy plus the hosts it loads its script
+## and fonts from. A policy setting `script-src` or `font-src` itself keeps it as written
+## there: name `https://cdn.jsdelivr.net/npm/@scalar/` and `https://fonts.scalar.com` in it
+## for that page to render.
+content_security_policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'"
+
 ##########
 # Access #
 ##########
 
-## A group reads the environment whose path is the group's name and
-## the filesystem of the group's name, and uses the kms encryption
-## key of the group's name, with no policy: users and devices in
-## group 'app1' read the environment 'app1' and the filesystem
-## 'app1', and its users wrap under the key 'app1'. Disable to take
-## every grant from policies, eg. when group names come from an OIDC
-## provider's 'groups_claim' and must not reach an environment,
-## filesystem or key by matching its name.
+## A group reads the environment that has the group's name as its path,
+## and the filesystem that has the group's name, with no policy. For
+## example, users and devices in group 'app1' read the environment 'app1'
+## and the filesystem 'app1'. Disable this to get all grants from policies
+## only, for example when group names come from an OIDC provider's
+## 'groups_claim'.
 ## Env: CICADA_DISABLE_IMPLIED_GROUP_ACCESS
 ## Default: false
 disable_implied_group_access = false
@@ -512,6 +551,24 @@ device_log_retention_cap = 500
 ## Env: CICADA_DEVICE_LOG_RETENTION_DAYS
 ## Default: 90
 device_log_retention_days = 90
+
+###############
+# Checkpoints #
+###############
+
+## How many unnamed checkpoints each secret and each file keeps,
+## unless the secret or its environment, or the file, one of its
+## folders or its filesystem sets a 'checkpoint_retention' of its
+## own. Writing a new checkpoint of a secret or a file removes that
+## one's unnamed checkpoints beyond the newest this many, like
+## DeleteCheckpoint (the others keep their version numbers). Named
+## checkpoints are never removed this way and do not count, and the
+## newest checkpoint always stays. A lowered value applies to each
+## secret or file at its next checkpoint. Set to 0 to keep every
+## checkpoint.
+## Env: CICADA_DEFAULT_CHECKPOINT_RETENTION
+## Default: 10
+default_checkpoint_retention = 10
 
 ############
 # Security #
@@ -694,9 +751,9 @@ key_directory = "/config/keys"
 skip_first_key_creation = false
 
 ## A new install (no policy and no user yet) gets the "base" policy
-## when Core starts. It applies the built-in "base" role to every user
-## (groups = ["*"]): listing providers, encryption keys and users,
-## search, counts and the archive. It is a regular policy afterwards.
+## when Core starts. It gives the built-in "base" role to each user
+## (groups = ["*"]). The role gives search, the dashboard counts and
+## health, and the archive overview. It is a regular policy afterwards.
 ## This skips it: users then hold nothing until a policy grants it.
 ## Env: CICADA_SKIP_BASE_POLICY_CREATION
 ## Default: false

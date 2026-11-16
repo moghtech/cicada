@@ -504,7 +504,9 @@ hooks = []
 # kubernetes_token_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
 ## The CA bundle the Kubernetes API server's certificate is verified
-## with, when the file exists.
+## with, when the file exists: its certificates are then the only
+## roots trusted, as for kubectl. Without the file, the system's
+## roots (and the custom CAs) are.
 ## Env: CICADA_KUBERNETES_CA_PATH
 ## Default: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 # kubernetes_ca_path = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
@@ -530,7 +532,8 @@ hooks = []
 default_sync_interval = "300s"
 
 ## Specify the default filesystem mount root when
-## mount points are ommitted or relative.
+## mount points are omitted or relative. An absolute path: a
+## relative (or empty) one is refused at startup.
 ## Entries under it which are no longer configured (removed, or
 ## moved to a custom `local`) are left in place, never removed:
 ## the root may be shared with other periphery instances or other
