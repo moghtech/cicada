@@ -1,12 +1,13 @@
 ## All in one, multi stage compile + runtime Docker build for your architecture.
 
 # Build Core
-FROM rust:1.98.0-trixie AS core-builder
-RUN cargo install cargo-strip cargo-edit
+FROM rust:1.100.0-trixie AS core-builder
+RUN cargo install --locked cargo-strip@0.2.3 cargo-edit@0.13.13
 
 WORKDIR /builder
 COPY Cargo.toml Cargo.lock ./
 COPY ./lib ./lib
+COPY ./e2e ./e2e
 COPY ./client/rs ./client/rs
 COPY ./bin/core ./bin/core
 
@@ -77,4 +78,4 @@ CMD [ "ccore" ]
 # Label for Ghcr
 LABEL org.opencontainers.image.source="https://github.com/moghtech/cicada"
 LABEL org.opencontainers.image.description="Cicada Core"
-LABEL org.opencontainers.image.licenses="GPL-3.0"
+LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"

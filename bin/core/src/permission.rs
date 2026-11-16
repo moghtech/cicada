@@ -248,30 +248,22 @@ impl FileScope {
   }
 
   /// The ids of the nodes held through path entries (the listings'
-  /// `OR id = ANY(..)`), from each filesystem's nodes with their
-  /// paths, archived ones included.
+  /// `OR id = ANY(..)`), archived ones included, from the nodes each
+  /// filesystem's entries lead to (a walk below the entries, never
+  /// the whole filesystem), decided by [FileScope::covers]' rule in
+  /// the database: only the ids reach Core, never the paths. The
+  /// filesystems of `paths` are never held whole.
   pub async fn covered_nodes(
     &self,
   ) -> mogh_error::Result<Vec<uuid::Uuid>> {
     let mut covered = Vec::new();
-    for filesystem in self.paths.keys() {
-      for (id, path) in
-        crate::db::query::node::node_paths_in(filesystem).await?
-      {
-        if self.covers(filesystem, &path) {
-          covered.push(id);
-        }
-      }
+    for (filesystem, entries) in &self.paths {
+      covered.extend(
+        crate::db::query::node::covered_node_ids(filesystem, entries)
+          .await?,
+      );
     }
     Ok(covered)
-  }
-
-  /// The filesystems the client reaches at all: whole, or through a
-  /// path entry (None for every filesystem).
-  pub fn touched(&self) -> Option<Vec<FilesystemId>> {
-    let mut filesystems = self.filesystems.clone()?;
-    filesystems.extend(self.paths.keys().cloned());
-    Some(filesystems)
   }
 }
 
@@ -381,14 +373,24 @@ impl Scope {
     }
   }
 
-  /// Whether the scope covers `entry` as the subset rule asks it:
-  /// an id it holds, a subtree entry (`<id>/*`) at or below a
-  /// subtree it holds, a path entry on a filesystem it holds
-  /// whole, held itself, or below a folder entry it holds, or of
-  /// the managed groups a group it names or below a prefix entry
-  /// it holds, and a prefix entry (`<prefix>/*`) at or below one it
-  /// holds (never by the group of its name).
-  fn covers(&self, entry: &str) -> bool {
+  /// Whether the scope covers `entry` as the subset rule asks it,
+  /// read with the spellings of `kind`'s scope: of the managed
+  /// groups ([Scope::covers_group]) group names and prefix entries
+  /// alone, whatever they look like; of the resource scopes
+  /// ([Scope::covers_resource]) ids, subtree and path entries.
+  fn covers(&self, kind: ScopeKind, entry: &str) -> bool {
+    if kind == ScopeKind::ManagedGroup {
+      self.covers_group(entry)
+    } else {
+      self.covers_resource(entry)
+    }
+  }
+
+  /// [Scope::covers] for a resource scope: an id it holds, a
+  /// subtree entry (`<id>/*`) at or below a subtree it holds, a
+  /// path entry on a filesystem it holds whole, held itself, or
+  /// below a folder entry it holds.
+  fn covers_resource(&self, entry: &str) -> bool {
     if let Some(anchor) = subtree_anchor(entry) {
       return self.contains(&format!("{anchor}{SUBTREE_SUFFIX}"))
         || self.contains(&format!("{anchor}{COVERED_SUFFIX}"));
@@ -402,17 +404,27 @@ impl Scope {
             && below(wanted.path, held.path)
         });
     }
-    if let Some(anchor) = group_prefix(entry) {
-      return match self {
-        Scope::All => true,
-        Scope::Ids(ids) => ids.iter().any(|held| {
-          group_prefix(held)
-            .is_some_and(|held| held == anchor || below(anchor, held))
-        }),
-        Scope::Containers { .. } => false,
-      };
+    self.contains(entry)
+  }
+
+  /// [Scope::covers] for the managed groups: a group it names or
+  /// below a prefix entry it holds ([Scope::contains_group]), and a
+  /// prefix entry (`<prefix>/*`) at or below one it holds (never by
+  /// the group of its name). A group may be named like a resource
+  /// id, a subtree or a path entry: it is a group all the same
+  /// (see [Access::group_entries]).
+  fn covers_group(&self, entry: &str) -> bool {
+    let Some(anchor) = group_prefix(entry) else {
+      return self.contains_group(entry);
+    };
+    match self {
+      Scope::All => true,
+      Scope::Ids(ids) => ids.iter().any(|held| {
+        group_prefix(held)
+          .is_some_and(|held| held == anchor || below(anchor, held))
+      }),
+      Scope::Containers { .. } => false,
     }
-    self.contains(entry) || self.contains_group(entry)
   }
 
   /// The path entries the scope holds.
@@ -697,17 +709,30 @@ impl Access {
   }
 
   /// Every capability the client holds, with where, in catalog
-  /// order (see `GetMyAccess`).
+  /// order (see `GetMyAccess`). The managed groups are served as
+  /// written, each one in `ids` (a group may be named like a
+  /// resource id, a subtree or a path entry: see
+  /// [Access::group_entries]).
   pub fn grants(&self) -> Vec<CapabilityGrant> {
     Capability::iter()
       .filter_map(|capability| {
         let scope = self.scope(capability)?;
+        let groups =
+          capability.scope_kind() == ScopeKind::ManagedGroup;
         Some(CapabilityGrant {
           capability,
           all: matches!(scope, Scope::All),
-          ids: scope.resource_ids(),
-          subtrees: scope.subtrees(),
-          paths: scope.paths(),
+          ids: if groups {
+            scope.explicit_ids()
+          } else {
+            scope.resource_ids()
+          },
+          subtrees: if groups {
+            Vec::new()
+          } else {
+            scope.subtrees()
+          },
+          paths: if groups { Vec::new() } else { scope.paths() },
           all_kinds: scope.all_kinds(),
         })
       })
@@ -1071,6 +1096,19 @@ impl Access {
       )
   }
 
+  /// [Access::hides_missing] for a capability scoped by managed
+  /// groups (`user:read`, `policy:read`, ...): whether a user or
+  /// policy reference naming nothing is refused [outside] rather
+  /// than NOT_FOUND, to a client holding `capability` on named
+  /// groups alone. A holder on every group reaches every such
+  /// target anyway (an admin user aside, which is no secret to it)
+  /// and gets the real 404.
+  pub fn hides_missing_target(&self, capability: Capability) -> bool {
+    self
+      .scope(capability)
+      .is_some_and(|scope| !matches!(scope, Scope::All))
+  }
+
   /// The capabilities of `kinds` the client holds on `id`, in
   /// catalog order: what an environment or filesystem record tells
   /// the client it may do there.
@@ -1164,7 +1202,11 @@ impl Access {
   }
 
   /// FORBIDDEN unless the identity `capability` reaches a principal
-  /// of `groups` (see [Access::reaches]).
+  /// of `groups` (see [Access::reaches]): the groups a REQUEST
+  /// gives (a new principal's, the groups an update sets, a group
+  /// it names), which the refusal names, the client having sent
+  /// them. The groups of a principal that exists go through
+  /// [Access::ensure_reaches_target].
   pub fn ensure_reaches(
     &self,
     capability: Capability,
@@ -1196,10 +1238,37 @@ impl Access {
     )
   }
 
+  /// FORBIDDEN unless the identity or policy `capability` reaches
+  /// the existing principal or policy of `groups` (see
+  /// [Access::reaches]): a user, a device, an onboarding key, the
+  /// device of a recovery key, a stored policy. The refusal is the
+  /// fixed [outside], whatever the groups (a policy for everyone or
+  /// of no group included): a client outside them is not to learn
+  /// which groups the target is in, which the scoped reads
+  /// (ListGroups, ListPolicies, GetUser) keep from it, nor tell an
+  /// existing target from a missing one by the answer's text. The
+  /// groups a request gives go through [Access::ensure_reaches] /
+  /// [Access::ensure_reaches_policy], which name them.
+  pub fn ensure_reaches_target(
+    &self,
+    capability: Capability,
+    groups: &[String],
+  ) -> mogh_error::Result<()> {
+    if self.reaches(capability, groups) {
+      return Ok(());
+    }
+    if !self.holds(capability) {
+      return Err(denied(capability));
+    }
+    Err(outside())
+  }
+
   /// FORBIDDEN unless the policy `capability` reaches a policy of
   /// `groups`: they all fall within the client's managed groups, as
   /// a principal's do (see [Access::reaches]). A policy for everyone
-  /// (`*`) or of no group takes the capability on every group.
+  /// (`*`) or of no group takes the capability on every group. For
+  /// the groups a REQUEST gives the policy, which the refusal names;
+  /// a stored policy's go through [Access::ensure_reaches_target].
   pub fn ensure_reaches_policy(
     &self,
     capability: Capability,
@@ -1318,7 +1387,7 @@ impl Access {
       .iter()
       .filter_map(|(capability, scope)| {
         let held = self.scope(*capability);
-        let lacking = lacking(held, scope)?;
+        let lacking = lacking(capability.scope_kind(), held, scope)?;
         Some(if held.is_none() && matches!(scope, Scope::Ids(_)) {
           format!("'{capability}'")
         } else {
@@ -1349,7 +1418,11 @@ impl Access {
       grants
         .iter()
         .filter_map(|(capability, scope)| {
-          let added = beyond(before.scope(*capability), scope);
+          let added = beyond(
+            capability.scope_kind(),
+            before.scope(*capability),
+            scope,
+          );
           (!added.is_empty()).then_some((*capability, added))
         })
         .collect(),
@@ -1360,7 +1433,10 @@ impl Access {
 /// What of `wanted` a holder of `held` lacks: the ids, `everything`,
 /// or for a checkpoint capability (compared kind by kind) `every
 /// environment` / `every filesystem`. None when it holds all of it.
+/// The entries are read with the spellings of `kind`'s scope (see
+/// [Scope::covers]).
 fn lacking(
+  kind: ScopeKind,
   held: Option<&Scope>,
   wanted: &Scope,
 ) -> Option<Vec<String>> {
@@ -1387,12 +1463,11 @@ fn lacking(
         match (held, wanted) {
           (Some(Scope::All), _) => {}
           (_, Scope::All) => lacking.push(String::from(every)),
-          (held, wanted) => lacking.extend(
-            wanted
-              .explicit_ids()
-              .into_iter()
-              .filter(|id| !held.is_some_and(|held| held.covers(id))),
-          ),
+          (held, wanted) => {
+            lacking.extend(wanted.explicit_ids().into_iter().filter(
+              |id| !held.is_some_and(|held| held.covers(kind, id)),
+            ))
+          }
         }
       }
       lacking
@@ -1401,15 +1476,21 @@ fn lacking(
     (held, wanted) => wanted
       .explicit_ids()
       .into_iter()
-      .filter(|id| !held.is_some_and(|held| held.covers(id)))
+      .filter(|id| !held.is_some_and(|held| held.covers(kind, id)))
       .collect(),
   };
   (!lacking.is_empty()).then_some(lacking)
 }
 
 /// What `scope` covers beyond `before`: the subset rule's view of an
-/// update. A checkpoint capability's scope is compared kind by kind.
-fn beyond(before: Option<&Scope>, scope: &Scope) -> Scope {
+/// update. A checkpoint capability's scope is compared kind by kind,
+/// the entries read with the spellings of `kind`'s scope (see
+/// [Scope::covers]).
+fn beyond(
+  kind: ScopeKind,
+  before: Option<&Scope>,
+  scope: &Scope,
+) -> Scope {
   match (before, scope) {
     (Some(Scope::All), _) => Scope::Ids(HashSet::new()),
     (None, scope) => scope.clone(),
@@ -1419,15 +1500,15 @@ fn beyond(before: Option<&Scope>, scope: &Scope) -> Scope {
         before.container_parts();
       let (environments, filesystems) = scope.container_parts();
       Scope::containers(
-        beyond(Some(&before_environments), &environments),
-        beyond(Some(&before_filesystems), &filesystems),
+        beyond(kind, Some(&before_environments), &environments),
+        beyond(kind, Some(&before_filesystems), &filesystems),
       )
     }
     (Some(_), Scope::All) => Scope::All,
     (Some(before), Scope::Ids(ids)) => Scope::Ids(
       ids
         .iter()
-        .filter(|id| !before.covers(id))
+        .filter(|id| !before.covers(kind, id))
         .cloned()
         .collect(),
     ),
@@ -1470,42 +1551,109 @@ pub async fn ensure_may_assign_groups(
 }
 
 /// The naming rule. Implied access gives the principals of a group
-/// `capability` on the resource of the group's name: `secret:read`
-/// on the environment of that path and `file:read` on the
-/// filesystem of that name. So a name a write gives (or gives back)
-/// to a resource must not grant more than the client holds there:
-/// while implied access is on for users or devices, the client
-/// must hold `capability` on the resource `id`. A
-/// rename, a move or a restore checks the resource itself. A new
-/// environment under a parent is checked on the parent, whose
-/// secrets it serves. A new root environment or filesystem holds
-/// nothing a name could grant, so a create needs no check.
+/// the `reader` role's capabilities on the resource of the group's
+/// name ([Grants::visit]): on the environment of that path
+/// `secret:list`, `secret:read`, `environment:list` and
+/// `mapping:list`, on the filesystem of that name `file:list`,
+/// `file:read` and `filesystem:list` (a device the ones applying to
+/// devices: the secret and file ones, and `filesystem:list`). So a
+/// name a write gives (or gives back) to a resource must not grant
+/// more than the client holds there: the client must hold every
+/// capability implied access hands out on the resource `id`
+/// ([implied_capabilities]: none while implied access is off for
+/// users and devices), not only the value read. A rename, a move or
+/// a restore checks the resource itself. A new environment under a
+/// parent is checked on the parent, whose secrets it serves. A new
+/// root environment or filesystem holds nothing a name could
+/// grant, so a create needs no check.
+///
+/// `capability` is the value read of the resource's kind
+/// (`secret:read` on an environment, `file:read` on a filesystem):
+/// it picks the kind whose capabilities the rule takes.
 pub fn may_name<Id: ResourceId>(
   access: &Access,
   capability: Capability,
   id: &Id,
 ) -> bool {
-  !implied_group_access().any() || access.allows(capability, id)
+  lacks_for_name(access, implied_group_access(), capability, id)
+    .is_empty()
 }
 
 /// FORBIDDEN unless the naming rule lets the client give a name to
-/// the resource `id` (see [may_name]).
+/// the resource `id` (see [may_name]), naming what implied access
+/// hands out there and what of it the client lacks.
 pub fn ensure_naming<Id: ResourceId>(
   access: &Access,
   capability: Capability,
   id: &Id,
 ) -> mogh_error::Result<()> {
-  if may_name(access, capability, id) {
+  naming_refusal(access, implied_group_access(), capability, id)
+}
+
+/// [ensure_naming] with the implied access as a parameter, so tests
+/// can switch it per kind.
+fn naming_refusal<Id: ResourceId>(
+  access: &Access,
+  implied: ImpliedGroupAccess,
+  capability: Capability,
+  id: &Id,
+) -> mogh_error::Result<()> {
+  let lacking = lacks_for_name(access, implied, capability, id);
+  if lacking.is_empty() {
     return Ok(());
   }
+  let quoted = |capabilities: &[Capability]| {
+    capabilities
+      .iter()
+      .map(|capability| format!("'{capability}'"))
+      .collect::<Vec<_>>()
+      .join(", ")
+  };
   Err(
     mogh_error::anyhow::anyhow!(
-      "Permission denied: a group of this name gets '{capability}' \
-      through implied group access, so the name needs \
-      '{capability}' here"
+      "Permission denied: a group of this name gets {} here through \
+      implied group access, so the name needs each of them here. \
+      You lack {}",
+      quoted(&implied_capabilities(implied, capability.scope_kind())),
+      quoted(&lacking)
     )
     .status_code(StatusCode::FORBIDDEN),
   )
+}
+
+/// What of [implied_capabilities] the client lacks on the resource
+/// `id`, of the kind `capability` picks (see [may_name]).
+fn lacks_for_name<Id: ResourceId>(
+  access: &Access,
+  implied: ImpliedGroupAccess,
+  capability: Capability,
+  id: &Id,
+) -> Vec<Capability> {
+  implied_capabilities(implied, capability.scope_kind())
+    .into_iter()
+    .filter(|capability| !access.allows(*capability, id))
+    .collect()
+}
+
+/// The capabilities implied access hands the principals of a group
+/// on the resource of `kind` named like the group, as [Grants::visit]
+/// grants them: the `reader` role's of that kind while it is on for
+/// users, the ones applying to devices
+/// ([Capability::applies_to_devices]) while it is on for devices
+/// alone, none while it is off for both.
+fn implied_capabilities(
+  implied: ImpliedGroupAccess,
+  kind: ScopeKind,
+) -> Vec<Capability> {
+  reader_capabilities()
+    .iter()
+    .copied()
+    .filter(|capability| capability.scope_kind() == kind)
+    .filter(|capability| {
+      implied.users
+        || (implied.devices && capability.applies_to_devices())
+    })
+    .collect()
 }
 
 /// The FORBIDDEN of a request whose parts the client holds none of
@@ -1523,6 +1671,18 @@ pub fn denied_any(capabilities: &[Capability]) -> mogh_error::Error {
     )
     .status_code(StatusCode::FORBIDDEN),
   }
+}
+
+/// The FORBIDDEN of a principal or policy outside the client's
+/// managed groups (see [Access::ensure_reaches_target]), and of a
+/// missing one where a client of limited scope must not tell the
+/// two apart (GetUser, GetPolicy, the inspection reads): one text,
+/// naming no group.
+pub fn outside() -> mogh_error::Error {
+  mogh_error::anyhow::anyhow!(
+    "Permission denied: outside your managed groups"
+  )
+  .status_code(StatusCode::FORBIDDEN)
 }
 
 /// The FORBIDDEN of a capability the client does not hold where it
@@ -1588,6 +1748,31 @@ pub fn effective_capabilities(
   effective.sort();
   effective.dedup();
   effective
+}
+
+/// What `lookup` finds of a user or policy by id or name, for a
+/// read gated by `capability` (scoped by managed groups): to a
+/// client holding it on named groups alone, a reference naming
+/// nothing is the same FORBIDDEN ([outside]) as a target outside
+/// its managed groups, so it cannot probe which usernames or policy
+/// names exist outside them (see [Access::hides_missing_target]).
+/// The caller checks the reach of what is found. One helper for
+/// every such lookup (GetUser, GetPolicy, the inspection reads), so
+/// the next one does not drift.
+pub async fn find_target<T>(
+  access: &Access,
+  capability: Capability,
+  lookup: impl Future<Output = mogh_error::Result<T>>,
+) -> mogh_error::Result<T> {
+  match lookup.await {
+    Err(e)
+      if e.status == StatusCode::NOT_FOUND
+        && access.hides_missing_target(capability) =>
+    {
+      Err(outside())
+    }
+    found => found,
+  }
 }
 
 /// An active filesystem by id or name (see
@@ -3154,6 +3339,41 @@ mod tests {
         .ensure_reaches(Capability::DeviceUpdate, &groups(&["dev"]))
         .is_err()
     );
+    // A target's groups are refused in one text, naming none of
+    // them, a groupless or everyone target's included; a capability
+    // held nowhere keeps its own refusal.
+    for target in [&["ops", "dev"][..], &[], &["*"]] {
+      let err = access
+        .ensure_reaches_target(
+          Capability::DeviceUpdate,
+          &groups(target),
+        )
+        .unwrap_err();
+      assert_eq!(
+        format!("{:#}", err.error),
+        "Permission denied: outside your managed groups",
+        "{target:?}"
+      );
+    }
+    access
+      .ensure_reaches_target(
+        Capability::DeviceUpdate,
+        &groups(&["ops"]),
+      )
+      .unwrap();
+    assert_eq!(
+      format!(
+        "{:#}",
+        access
+          .ensure_reaches_target(
+            Capability::UserRead,
+            &groups(&["ops"])
+          )
+          .unwrap_err()
+          .error
+      ),
+      "Permission denied: this needs the 'user:read' capability"
+    );
     // `user:list` (names alone) reaches every
     // user, but manages none.
     assert!(access.reaches(Capability::UserList, &groups(&["dev"])));
@@ -3202,6 +3422,77 @@ mod tests {
       Capability::DeviceUpdate,
       &groups(&["team", "team/eu"])
     ));
+
+    // The subset rule reads the managed groups as groups, whatever
+    // they look like: a group named like a filesystem id covers no
+    // group below it (it is no filesystem held whole), nor does one
+    // named like an environment id cover the prefix of its name; a
+    // prefix entry under such a name covers the groups and prefix
+    // entries below it.
+    let fs_group = FilesystemId::from_u128(5).0;
+    let env_group = EnvironmentId::from_u128(6).0;
+    let managing = |managed: &[&str]| {
+      vec![scoped(
+        &[],
+        &[Capability::UserUpdate],
+        &[],
+        &[],
+        &[],
+        &[],
+        managed,
+      )]
+    };
+    let granting = |managed: &[&str]| {
+      Grants::of_policies(managing(managed)).access()
+    };
+    let named = user_access(managing(&[&fs_group, &env_group]));
+    let fs_prefix = format!("{fs_group}/*");
+    let env_prefix = format!("{env_group}/*");
+    named
+      .ensure_covers(&granting(&[&fs_group, &env_group]))
+      .unwrap();
+    for wanted in [
+      format!("{fs_group}/admins"),
+      fs_prefix.clone(),
+      env_prefix.clone(),
+    ] {
+      assert!(
+        named.ensure_covers(&granting(&[&wanted])).is_err(),
+        "{wanted}"
+      );
+    }
+    let prefixed = user_access(managing(&[&fs_prefix, &env_prefix]));
+    for wanted in [
+      format!("{fs_group}/eu"),
+      format!("{fs_group}/eu/*"),
+      fs_prefix.clone(),
+      format!("{env_group}/eu"),
+      format!("{env_group}/eu/*"),
+      env_prefix.clone(),
+    ] {
+      prefixed
+        .ensure_covers(&granting(&[&wanted]))
+        .unwrap_or_else(|e| panic!("{wanted}: {:#}", e.error));
+    }
+    assert!(prefixed.ensure_covers(&granting(&[&fs_group])).is_err());
+    // An update adding a group below a prefix entry it holds adds
+    // nothing.
+    let below = format!("{fs_group}/eu");
+    assert!(
+      !granting(&[&fs_prefix, &below])
+        .added_over(&granting(&[&fs_prefix]))
+        .holds(Capability::UserUpdate)
+    );
+    // And the entries are served as written (GetMyAccess).
+    let grant = prefixed
+      .grants()
+      .into_iter()
+      .find(|grant| grant.capability == Capability::UserUpdate)
+      .unwrap();
+    let mut written = vec![env_prefix.clone(), fs_prefix.clone()];
+    written.sort();
+    assert_eq!(grant.ids, written);
+    assert!(grant.subtrees.is_empty() && grant.paths.is_empty());
 
     // The base policy alone manages nothing.
     let base = user_access(vec![scoped(
@@ -3341,6 +3632,116 @@ mod tests {
     assert!(on(true, false).any());
     assert!(on(false, true).any());
     assert!(!on(false, false).any());
+  }
+
+  /// The naming rule takes every capability implied access hands
+  /// out on the resource of a group's name, exactly what the implied
+  /// grants give (the `reader` role's of its kind for users, the
+  /// device subset while implied access is on for devices alone,
+  /// nothing while it is off), not only the value read, and names
+  /// what the client lacks.
+  #[test]
+  fn naming_rule_takes_every_implied_capability() {
+    use super::{
+      implied_capabilities, lacks_for_name, naming_refusal,
+    };
+    use Capability::*;
+    let on = |users, devices| ImpliedGroupAccess { users, devices };
+    let env = EnvironmentId(String::from("e1"));
+    let fs = FilesystemId(String::from("f1"));
+
+    // What the rule takes is what the implied grants give, by kind.
+    let implied = |user| {
+      Grants {
+        policies: Vec::new(),
+        implied: ImpliedGrants {
+          environments: vec![env.clone()],
+          filesystems: vec![fs.clone()],
+        },
+        user,
+        subtrees: Default::default(),
+      }
+      .access()
+    };
+    for (kinds, user) in
+      [(on(true, true), true), (on(false, true), false)]
+    {
+      let given = held(&implied(user));
+      let taken = [ScopeKind::Environment, ScopeKind::Filesystem]
+        .into_iter()
+        .flat_map(|kind| implied_capabilities(kinds, kind))
+        .collect::<HashSet<_>>();
+      assert_eq!(taken, given, "{kinds:?}");
+    }
+    assert!(
+      implied_capabilities(on(false, false), ScopeKind::Environment)
+        .is_empty()
+    );
+
+    // The value reads alone: refused, naming what is missing.
+    let reads = user_access(vec![policy(
+      &[],
+      &[SecretRead, FileRead],
+      &["e1"],
+      &["f1"],
+      &[],
+    )]);
+    let refused =
+      naming_refusal(&reads, on(true, true), SecretRead, &env)
+        .unwrap_err();
+    assert_eq!(refused.status, super::StatusCode::FORBIDDEN);
+    assert_eq!(
+      format!("{:#}", refused.error),
+      "Permission denied: a group of this name gets 'secret:list', \
+      'secret:read', 'environment:list', 'mapping:list' here through \
+      implied group access, so the name needs each of them here. \
+      You lack 'secret:list', 'environment:list', 'mapping:list'"
+    );
+    assert_eq!(
+      lacks_for_name(&reads, on(true, true), FileRead, &fs),
+      [FileList, FilesystemList]
+    );
+    // The reader role there: allowed.
+    let readers = user_access(vec![policy(
+      &["reader"],
+      &[],
+      &["e1"],
+      &["f1"],
+      &[],
+    )]);
+    naming_refusal(&readers, on(true, true), SecretRead, &env)
+      .unwrap();
+    naming_refusal(&readers, on(true, true), FileRead, &fs).unwrap();
+    // Implied access on for devices alone hands out the device
+    // subset, which is enough then, and not while it is on for users.
+    let device_subset = user_access(vec![policy(
+      &[],
+      &[SecretList, SecretRead, FileList, FileRead, FilesystemList],
+      &["e1"],
+      &["f1"],
+      &[],
+    )]);
+    naming_refusal(&device_subset, on(false, true), SecretRead, &env)
+      .unwrap();
+    naming_refusal(&device_subset, on(false, true), FileRead, &fs)
+      .unwrap();
+    assert_eq!(
+      lacks_for_name(
+        &device_subset,
+        on(true, false),
+        SecretRead,
+        &env
+      ),
+      [EnvironmentList, MappingList]
+    );
+    // Off for both: a name grants nothing, nothing is taken.
+    naming_refusal(
+      &user_access(Vec::new()),
+      on(false, false),
+      SecretRead,
+      &env,
+    )
+    .unwrap();
   }
 
   /// A subtree entry (`<id>/*`) covers the environments below its
@@ -3592,7 +3993,7 @@ mod tests {
       files.covers(&fs, "certs/ca.pem")
         && !files.covers(&fs, "certs")
     );
-    assert_eq!(files.touched(), Some(vec![fs.clone()]));
+    assert_eq!(files.paths.keys().collect::<Vec<_>>(), [&fs]);
 
     // The subset rule.
     let wants = |filesystems: &[&str]| {

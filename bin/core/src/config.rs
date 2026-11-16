@@ -4,7 +4,7 @@ use cicada_client::entities::config::{
   cicada_config_sources, core::CoreConfig, is_cicada_config_source,
 };
 use colored::Colorize as _;
-use mogh_config::ConfigLoader;
+use mogh_config::{ConfigLoader, UnknownKey};
 use mogh_error::anyhow::Context as _;
 
 mod env;
@@ -99,16 +99,36 @@ pub fn signed_request_hosts(
 
 /// Core's config, loaded once: see [load_core_config]. A config
 /// Core can't load stops it (before logging is set up), with an
-/// error naming the file or variable, never a value.
+/// error naming the file or variable, never a value. The keys of
+/// its files no field takes are kept for [warn_unknown_config_keys].
 pub fn core_config() -> &'static CoreConfig {
   static CORE_CONFIG: OnceLock<CoreConfig> = OnceLock::new();
   CORE_CONFIG.get_or_init(|| {
-    load_core_config(
+    let (config, unknown) = load_core_config_reporting(
       std::env::vars_os().collect(),
       ConfigSources::All,
     )
-    .unwrap_or_else(|e| panic!("{e:?}"))
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    UNKNOWN_CONFIG_KEYS.get_or_init(|| unknown);
+    config
   })
+}
+
+/// The keys of Core's config files which no config field takes,
+/// found loading [core_config] (mogh_config's [UnknownKey]).
+static UNKNOWN_CONFIG_KEYS: OnceLock<Vec<UnknownKey>> =
+  OnceLock::new();
+
+/// Logs a warning for each key of Core's config files which no
+/// config field takes (a typo such as `disable_user_registraton`,
+/// or a field renamed or removed): ignored, the setting it meant
+/// does nothing. The file and the key are named, never a value. Run
+/// once the logger is up (the config loads before it); a correct
+/// config logs nothing.
+pub fn warn_unknown_config_keys() {
+  for key in UNKNOWN_CONFIG_KEYS.get().into_iter().flatten() {
+    warn!("{key}");
+  }
 }
 
 /// The include file of a Core config directory.
@@ -139,6 +159,8 @@ enum ConfigSources {
 /// `CICADA_SSL_ENABLED`, or a local file) when only a `cicada:`
 /// source holds them.
 pub fn probe_config() -> mogh_error::anyhow::Result<CoreConfig> {
+  // The keys no field takes are the running Core's to report: the
+  // probe, a process of its own every interval, stays quiet.
   load_core_config(
     std::env::vars_os().collect(),
     ConfigSources::Local,
@@ -146,7 +168,7 @@ pub fn probe_config() -> mogh_error::anyhow::Result<CoreConfig> {
 }
 
 /// Core's config from the environment `vars`: the config files
-/// `CICADA_CONFIG_PATHS` names ([env::LoaderEnv]), then the
+/// `CICADA_CONFIG_PATHS` names ([env::loader_env]), then the
 /// variables of [env::core_env_source] over them (L2-11: one table
 /// of names, mogh_config applying them, instead of a struct
 /// mirroring the config and a line per field copying it over).
@@ -160,7 +182,19 @@ fn load_core_config(
   vars: Vec<(OsString, OsString)>,
   sources: ConfigSources,
 ) -> mogh_error::anyhow::Result<CoreConfig> {
-  let loader = env::loader_env(&vars)
+  load_core_config_reporting(vars, sources).map(|(config, _)| config)
+}
+
+/// [load_core_config], with the keys of the config files which no
+/// field takes ([UnknownKey], mogh_config's list: each named by file
+/// and path, in the order the files load), returned rather than
+/// printed before the logger is up.
+fn load_core_config_reporting(
+  vars: Vec<(OsString, OsString)>,
+  sources: ConfigSources,
+) -> mogh_error::anyhow::Result<(CoreConfig, Vec<UnknownKey>)> {
+  let loader = env::loader_env()
+    .read_vars(vars.iter().cloned())
     .context("Failed to read the config loading variables")?;
   let mut paths = loader
     .config_paths
@@ -191,7 +225,7 @@ fn load_core_config(
       paths.retain(|path| !is_cicada_config_source(path));
     }
   }
-  let mut config = ConfigLoader {
+  let loaded = ConfigLoader {
     paths: &paths,
     match_wildcards: &loader
       .config_keywords
@@ -203,10 +237,11 @@ fn load_core_config(
     extend_array: loader.extend_config_arrays,
     debug_print: loader.config_debug,
   }
-  .load_with_env::<CoreConfig>(
+  .load_with_env_reporting::<CoreConfig>(
     &env::core_env_source().with_vars(vars),
   )
   .context("Failed to load the Cicada Core config")?;
+  let mut config = loaded.config;
   config.init_admin_username = config
     .init_admin_username
     .map(|username| username.trim().to_string())
@@ -222,7 +257,7 @@ fn load_core_config(
     .map(|host| host.trim().to_string())
     .filter(|host| !host.is_empty())
     .collect();
-  Ok(config)
+  Ok((config, loaded.unknown_keys))
 }
 
 /// Startup refuses an auth rate limiter which wouldn't do what it

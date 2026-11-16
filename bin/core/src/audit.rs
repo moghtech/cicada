@@ -9,12 +9,16 @@
 //! task and never fails the request: a failure to record is logged
 //! and dropped.
 
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+  collections::{HashMap, HashSet},
+  net::IpAddr,
+};
 
 use cicada_client::{
   api::read::{FindNode, FindNodeWithPath},
   entities::{
     ClientType, Iso8601Timestamp,
+    checkpoint::CheckpointId,
     environment::{EnvironmentId, EnvironmentRecord},
     log::{LogOperation, LogTargetKind},
     node::NodeKind,
@@ -34,8 +38,9 @@ use crate::{
     },
     log::{
       AuditEnvironment, CreateLogQuery, create_log, node_audit_info,
-      prune_logs_before, secret_audit_info, target_archived,
-      target_name,
+      node_audit_infos, prune_logs_before, secret_audit_info,
+      secret_audit_infos, target_name, target_names,
+      targets_archived,
     },
     node as node_query,
   },
@@ -83,9 +88,11 @@ const PRUNE_BATCH: i64 = 10_000;
 /// `device_days` go in batches of [PRUNE_BATCH]; each device's hook
 /// run log is then cut to its `device_cap` newest rows — the
 /// backstop behind the insert's own prune, for a cap lowered in the
-/// config. A zero setting skips its prune (kept forever / no cap);
-/// the loop is spawned once at Core startup when any is non-zero.
-/// Failures are logged and retried on the next pass.
+/// config. A zero setting skips its prune (kept forever / no cap),
+/// and so does a number of days reaching back past the calendar
+/// (see [retention_days]); the loop is spawned once at Core startup
+/// when any is non-zero. Failures are logged and retried on the
+/// next pass.
 pub async fn prune_loop(
   audit_days: u32,
   device_days: u32,
@@ -94,10 +101,14 @@ pub async fn prune_loop(
   use crate::db::query::hook_run::{
     prune_hook_runs_before, prune_hook_runs_over_cap,
   };
+  let audit_days =
+    retention_days("audit_log_retention_days", audit_days);
+  let device_days =
+    retention_days("device_log_retention_days", device_days);
   loop {
-    if audit_days > 0 {
-      let cutoff = chrono::Utc::now()
-        - chrono::TimeDelta::days(i64::from(audit_days));
+    if let Some(cutoff) =
+      retention_cutoff(chrono::Utc::now(), audit_days)
+    {
       let mut pruned = 0;
       loop {
         match prune_logs_before(cutoff, PRUNE_BATCH).await {
@@ -119,9 +130,9 @@ pub async fn prune_loop(
         );
       }
     }
-    if device_days > 0 {
-      let cutoff = chrono::Utc::now()
-        - chrono::TimeDelta::days(i64::from(device_days));
+    if let Some(cutoff) =
+      retention_cutoff(chrono::Utc::now(), device_days)
+    {
       let mut pruned = 0;
       loop {
         match prune_hook_runs_before(cutoff, PRUNE_BATCH).await {
@@ -158,6 +169,39 @@ pub async fn prune_loop(
     }
     tokio::time::sleep(PRUNE_INTERVAL).await;
   }
+}
+
+/// A retention setting as the retention loop applies it: `days`,
+/// or 0 (keep everything, warned about once) when that many days
+/// before now is before the earliest date chrono represents (the
+/// year -262143, past ~95 million days). An operator setting a
+/// huge number for "keep forever" gets that, where the cutoff's
+/// subtraction used to panic and end the loop, the hook run cap
+/// prune with it.
+fn retention_days(setting: &str, days: u32) -> u32 {
+  if days > 0 && retention_cutoff(chrono::Utc::now(), days).is_none()
+  {
+    warn!(
+      "{setting} = {days} reaches back past the calendar: \
+      keeping every record, as 0 does"
+    );
+    return 0;
+  }
+  days
+}
+
+/// The records older than this go: `days` before `now`. None for 0
+/// (keep everything), and for a number of days reaching back past
+/// the calendar.
+fn retention_cutoff(
+  now: chrono::DateTime<chrono::Utc>,
+  days: u32,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+  if days == 0 {
+    return None;
+  }
+  now
+    .checked_sub_signed(chrono::TimeDelta::try_days(i64::from(days))?)
 }
 
 /// A node referenced indirectly by a read request, carrying the
@@ -358,12 +402,21 @@ impl AuditTarget {
     })
   }
 
-  /// The targets for a batch request's typed ids.
+  /// The targets for a batch request's typed ids, one per resource:
+  /// a repeated id (in any spelling, ids decode case-insensitively)
+  /// is the first one's target, so a batch naming one id many times
+  /// records it once.
   pub fn ids<T: ResourceId>(
     kind: LogTargetKind,
     ids: &[T],
   ) -> Vec<AuditTarget> {
-    ids.iter().filter_map(|id| Self::id(kind, id)).collect()
+    let mut seen =
+      std::collections::HashSet::with_capacity(ids.len());
+    ids
+      .iter()
+      .filter_map(|id| Self::id(kind, id))
+      .filter(|target| seen.insert(target.id))
+      .collect()
   }
 
   /// A target referenced by name.
@@ -531,56 +584,89 @@ struct Snapshot {
 /// archived (and only the record learns which one happened). Node
 /// targets keep their filesystem and secret targets their
 /// environment the same way, which the enrichment would otherwise
-/// look up; it leaves what it finds here in place. The lookups run
-/// concurrently, so a batch delete pays one round trip, not one per
-/// id.
+/// look up; it leaves what it finds here in place.
+///
+/// One query per kind of target, however many ids a batch names:
+/// the snapshot is taken before the request resolves, so before
+/// its gate, for a caller the gate may refuse. A query per id let
+/// any caller queue as many lookups on the pool as its body had
+/// ids.
 pub async fn snapshot_names(targets: &mut [AuditTarget]) {
-  let lookups = targets.iter().map(|target| async move {
-    let id = match target.id {
-      Some(id) if target.name.is_none() => id,
-      _ => return None,
-    };
-    let snapshot = match target.kind {
-      LogTargetKind::Node => node_audit_info(id).await.map(|info| {
-        info.map(|(name, filesystem, _)| Snapshot {
-          name,
-          filesystem: Some(filesystem),
-          environment: None,
-        })
-      }),
-      LogTargetKind::Secret => {
-        secret_audit_info(id).await.map(|info| {
-          info.map(|(name, environment, _)| Snapshot {
-            name,
-            filesystem: None,
-            environment: Some(environment),
-          })
+  let mut wanted = HashMap::<LogTargetKind, Vec<Uuid>>::new();
+  for target in targets.iter() {
+    if let (Some(id), None) = (target.id, &target.name) {
+      wanted.entry(target.kind).or_default().push(id);
+    }
+  }
+  let mut snapshots =
+    HashMap::<(LogTargetKind, Uuid), Snapshot>::new();
+  for (kind, ids) in wanted {
+    let found = match kind {
+      LogTargetKind::Node => {
+        node_audit_infos(&ids).await.map(|found| {
+          found
+            .into_iter()
+            .map(|(id, (name, filesystem, _))| {
+              let snapshot = Snapshot {
+                name,
+                filesystem: Some(filesystem),
+                environment: None,
+              };
+              (id, snapshot)
+            })
+            .collect::<Vec<_>>()
         })
       }
-      kind => target_name(kind, id).await.map(|name| {
-        name.map(|name| Snapshot {
-          name,
-          filesystem: None,
-          environment: None,
+      LogTargetKind::Secret => {
+        secret_audit_infos(&ids).await.map(|found| {
+          found
+            .into_iter()
+            .map(|(id, (name, environment, _))| {
+              let snapshot = Snapshot {
+                name,
+                filesystem: None,
+                environment: Some(environment),
+              };
+              (id, snapshot)
+            })
+            .collect()
         })
+      }
+      kind => target_names(kind, &ids).await.map(|found| {
+        found
+          .into_iter()
+          .map(|(id, name)| {
+            let snapshot = Snapshot {
+              name,
+              filesystem: None,
+              environment: None,
+            };
+            (id, snapshot)
+          })
+          .collect()
       }),
     };
-    snapshot
-      .inspect_err(|e| {
-        error!(
-          "Failed to snapshot the audit log target name: {:#}",
-          e.error
-        )
-      })
-      .ok()
-      .flatten()
-  });
-  let snapshots = futures_util::future::join_all(lookups).await;
-  for (target, snapshot) in targets.iter_mut().zip(snapshots) {
+    match found {
+      Ok(found) => snapshots.extend(
+        found
+          .into_iter()
+          .map(|(id, snapshot)| ((kind, id), snapshot)),
+      ),
+      Err(e) => error!(
+        "Failed to snapshot the audit log target names: {:#}",
+        e.error
+      ),
+    }
+  }
+  for target in targets.iter_mut() {
+    let snapshot = match (target.id, &target.name) {
+      (Some(id), None) => snapshots.get(&(target.kind, id)),
+      _ => None,
+    };
     let Some(snapshot) = snapshot else {
       continue;
     };
-    target.name = Some(snapshot.name);
+    target.name = Some(snapshot.name.clone());
     if snapshot.filesystem.is_some() {
       target.filesystem = snapshot.filesystem;
     }
@@ -625,6 +711,51 @@ pub fn record(
   targets: Vec<AuditTarget>,
   error: Option<&mogh_error::Error>,
 ) {
+  let Some(actor) = client_actor(client, &method) else {
+    return;
+  };
+  record_actor(operation, method, actor, ip, targets, error, None)
+}
+
+/// [record] for a batch request refused before it changed anything
+/// (see `api::write::dispatch`): the `targets` given (none, the
+/// batch's only id, or the device a recovery key recovers) instead
+/// of one record per id, their error prefixed with how many ids the
+/// batch named. A caller the gate refuses could otherwise make Core
+/// write a row for every id its body carries.
+pub fn record_refused_batch(
+  operation: LogOperation,
+  method: impl std::fmt::Display,
+  client: &Client,
+  ip: IpAddr,
+  targets: Vec<AuditTarget>,
+  ids: usize,
+  error: &mogh_error::Error,
+) {
+  let Some(actor) = client_actor(client, &method) else {
+    return;
+  };
+  let noun = if ids == 1 { "id" } else { "ids" };
+  let error =
+    format!("Batch of {ids} {noun}: {}", error_text(&error.error));
+  record_text(
+    operation,
+    method,
+    actor,
+    ip,
+    targets,
+    Some(error),
+    None,
+  )
+}
+
+/// The actor of a request's records: the client, named as it was
+/// named at request time. None (logged) for an id that does not
+/// decode, which an authenticated client never carries.
+fn client_actor(
+  client: &Client,
+  method: &impl std::fmt::Display,
+) -> Option<AuditActor> {
   let (kind, actor_id, name) = match client {
     Client::User(user) => {
       (ClientType::User, user.id.to_u128(), user.username.clone())
@@ -645,29 +776,20 @@ pub fn record(
       device.name.clone(),
     ),
   };
-  let id = match actor_id {
-    Ok(id) => Uuid::from_u128(id),
+  match actor_id {
+    Ok(id) => Some(AuditActor {
+      kind,
+      id: Uuid::from_u128(id),
+      name: Some(name),
+    }),
     // Authenticated clients always carry well formed ids.
     Err(e) => {
       error!(
         "Invalid actor id recording audit log for {method}: {e}"
       );
-      return;
+      None
     }
-  };
-  record_actor(
-    operation,
-    method,
-    AuditActor {
-      kind,
-      id,
-      name: Some(name),
-    },
-    ip,
-    targets,
-    error,
-    None,
-  )
+  }
 }
 
 /// The per-resource records of a request applying a diff (an env
@@ -695,6 +817,62 @@ pub fn record_changes(
   }
 }
 
+/// The records of the checkpoints a write's retention removed
+/// (`db::query::checkpoint::collect_pruned`): one Delete record per
+/// checkpoint, under the write's method, beside the write's own
+/// record, so the count of them is the number of checkpoints the
+/// write removed. The ids are of rows a transaction removed, which
+/// may have rolled back after (a failed request, a part of a batch
+/// that did not commit): only those gone from the table when the
+/// record is written are recorded. None, nothing recorded.
+pub fn record_pruned_checkpoints(
+  method: impl std::fmt::Display + Send + 'static,
+  client: &Client,
+  ip: IpAddr,
+  pruned: Vec<CheckpointId>,
+) {
+  if pruned.is_empty() {
+    return;
+  }
+  let client = client.clone();
+  crate::tasks::spawn(async move {
+    let ids = pruned
+      .iter()
+      .filter_map(|id| id.to_u128().ok().map(Uuid::from_u128))
+      .collect::<Vec<_>>();
+    let remaining =
+      match crate::db::query::checkpoint::existing_ids(&ids).await {
+        Ok(remaining) => remaining,
+        Err(e) => {
+          error!(
+            "Failed to read the checkpoints a write's retention \
+          removed: {:#}",
+            e.error
+          );
+          return;
+        }
+      };
+    let targets = pruned
+      .iter()
+      .filter(|id| {
+        id.to_u128()
+          .is_ok_and(|id| !remaining.contains(&Uuid::from_u128(id)))
+      })
+      .filter_map(|id| AuditTarget::id(LogTargetKind::Checkpoint, id))
+      .collect::<Vec<_>>();
+    if !targets.is_empty() {
+      record(
+        LogOperation::Delete,
+        method,
+        &client,
+        ip,
+        targets,
+        None,
+      );
+    }
+  });
+}
+
 /// [record] for a caller holding the actor rather than the request
 /// client (the auth surface, see `auth::audit`).
 pub fn record_actor(
@@ -709,13 +887,35 @@ pub fn record_actor(
   // refuses it elsewhere).
   login_expires_at: Option<Iso8601Timestamp>,
 ) {
+  let error = error.map(|e| error_text(&e.error));
+  record_text(
+    operation,
+    method,
+    actor,
+    ip,
+    targets,
+    error,
+    login_expires_at,
+  )
+}
+
+/// [record_actor] with the error already rendered as the record
+/// stores it.
+fn record_text(
+  operation: LogOperation,
+  method: impl std::fmt::Display,
+  actor: AuditActor,
+  ip: IpAddr,
+  targets: Vec<AuditTarget>,
+  error: Option<String>,
+  login_expires_at: Option<Iso8601Timestamp>,
+) {
   let AuditActor {
     kind: actor_type,
     id: actor_id,
     name: actor_name,
   } = actor;
   let method = method.to_string();
-  let error = error.map(|e| error_text(&e.error));
 
   // Tracked: the record of a request answered as Core stops is
   // still written (crate::tasks).
@@ -727,20 +927,34 @@ pub fn record_actor(
     // Deletes of archivable kinds archive on the first pass and
     // only remove permanently when already archived, so which one
     // happened is only known now: a target still present in
-    // archived state was archived by this request.
+    // archived state was archived by this request. One query per
+    // kind of target, however many ids a batch names.
     let mut targets = targets;
     if operation == LogOperation::Delete && error.is_none() {
-      for target in &mut targets {
-        let Some(id) = target.id else {
-          continue;
-        };
-        match target_archived(target.kind, id).await {
-          Ok(true) => target.operation = Some(LogOperation::Archive),
-          Ok(false) => {}
+      let mut ids = HashMap::<LogTargetKind, Vec<Uuid>>::new();
+      for target in &targets {
+        if let Some(id) = target.id {
+          ids.entry(target.kind).or_default().push(id);
+        }
+      }
+      let mut archived = HashSet::new();
+      for (kind, ids) in ids {
+        match targets_archived(kind, &ids).await {
+          Ok(found) => {
+            archived.extend(found.into_iter().map(|id| (kind, id)))
+          }
           Err(e) => error!(
             "Failed to refine audit delete operation: {:#}",
             e.error
           ),
+        }
+      }
+      for target in &mut targets {
+        if target
+          .id
+          .is_some_and(|id| archived.contains(&(target.kind, id)))
+        {
+          target.operation = Some(LogOperation::Archive);
         }
       }
     }
@@ -1091,27 +1305,39 @@ pub(crate) async fn enrich(
     }
   }
   // An environment the request named by id (a secret create, or a
-  // FindSecret by id) gets its name snapshot. One that does not
-  // exist leaves the record without an environment: nothing to
-  // snapshot, and the request failed on it anyway.
-  for target in &mut targets {
-    let Some(environment) = target.environment.take() else {
-      continue;
-    };
-    match target_name(LogTargetKind::Environment, environment).await {
-      Ok(Some(name)) => {
-        target.resolved_environments.push(AuditEnvironment {
-          id: Some(environment),
-          name,
-        })
-      }
-      Ok(None) => {}
+  // FindSecret by id), or the snapshot took from a deleted secret's
+  // row, gets its name snapshot: one query for all of them, however
+  // many secrets a batch names. One that does not exist leaves the
+  // record without an environment: nothing to snapshot, and the
+  // request failed on it anyway.
+  let mut environments = targets
+    .iter()
+    .filter_map(|target| target.environment)
+    .collect::<Vec<_>>();
+  environments.sort_unstable();
+  environments.dedup();
+  let names =
+    match target_names(LogTargetKind::Environment, &environments)
+      .await
+    {
+      Ok(names) => names,
       Err(e) => {
         error!(
           "Failed to enrich audit log target environment: {:#}",
           e.error
         );
+        HashMap::new()
       }
+    };
+  for target in &mut targets {
+    let Some(environment) = target.environment.take() else {
+      continue;
+    };
+    if let Some(name) = names.get(&environment) {
+      target.resolved_environments.push(AuditEnvironment {
+        id: Some(environment),
+        name: name.clone(),
+      });
     }
   }
   Some(targets)
@@ -1208,4 +1434,70 @@ async fn with_ancestors(
     }
   }
   recorded
+}
+
+#[cfg(test)]
+mod tests {
+  use cicada_client::entities::device::DeviceId;
+
+  use super::*;
+
+  /// The cutoff is `days` before now; 0 and a number of days
+  /// reaching back past the calendar keep everything (no cutoff)
+  /// instead of panicking the retention loop.
+  #[test]
+  fn retention_cutoffs_stay_in_the_calendar() {
+    let now = chrono::Utc::now();
+    assert_eq!(retention_cutoff(now, 0), None);
+    assert_eq!(
+      retention_cutoff(now, 90),
+      Some(now - chrono::TimeDelta::days(90))
+    );
+    // About 2,700 years back: still a date.
+    assert!(retention_cutoff(now, 1_000_000).is_some());
+    for days in [100_000_000, 999_999_999, u32::MAX] {
+      assert_eq!(retention_cutoff(now, days), None, "{days}");
+      assert_eq!(retention_days("test_retention_days", days), 0);
+    }
+    assert_eq!(retention_days("test_retention_days", 90), 90);
+    assert_eq!(retention_days("test_retention_days", 0), 0);
+  }
+
+  /// A batch's targets are one per resource, in request order: a
+  /// repeat, in any spelling, is the first one's target, and a
+  /// malformed id none.
+  #[test]
+  fn batch_targets_are_one_per_resource() {
+    let a =
+      DeviceId::from_u128(0x0190_1234_5678_7abc_9def_0123_4567_89ab);
+    let b = DeviceId::from_u128(7);
+    let recased =
+      DeviceId(format!("dev_{}", a.0["dev_".len()..].to_uppercase()));
+    assert_ne!(a.0, recased.0);
+    let targets = AuditTarget::ids(
+      LogTargetKind::Device,
+      &[
+        b.clone(),
+        a.clone(),
+        DeviceId(String::from("dev_not-an-id")),
+        recased,
+        b.clone(),
+        a.clone(),
+      ],
+    );
+    let ids = targets
+      .iter()
+      .map(|target| (target.kind, target.id))
+      .collect::<Vec<_>>();
+    assert_eq!(
+      ids,
+      [
+        (LogTargetKind::Device, Some(Uuid::from_u128(7))),
+        (
+          LogTargetKind::Device,
+          Some(Uuid::from_u128(a.to_u128().unwrap()))
+        ),
+      ]
+    );
+  }
 }

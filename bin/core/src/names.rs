@@ -5,7 +5,10 @@
 //! Enforced at the api boundary (400) rather than the database,
 //! so the reason reaches the client.
 
-use cicada_client::entities::policy::{SCOPE_ALL, SUBTREE_SUFFIX};
+use cicada_client::entities::{
+  node::MAX_NODE_PATH_BYTES,
+  policy::{SCOPE_ALL, SUBTREE_SUFFIX},
+};
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
@@ -76,7 +79,12 @@ pub(crate) fn validate_label(
 /// lines naming the row would carry it raw (log forging). The error
 /// does not repeat the name, for the same reason. For the names no
 /// grammar reserves characters in ([validate_label],
-/// [validate_mapping_name], [validate_plain_name]).
+/// [validate_mapping_name], [validate_plain_name]), and for new node,
+/// secret, environment and filesystem names ([validate_node_name],
+/// [validate_secret_name], [validate_environment_name],
+/// [validate_filesystem_name]): an update re-sending the name a row
+/// holds is no rename and is not validated, so a row named before
+/// the rule keeps working.
 fn refuse_control_characters(
   kind: &str,
   name: &str,
@@ -93,19 +101,58 @@ fn refuse_control_characters(
   Ok(())
 }
 
+/// Refuses (400) a text of the request field `field` holding a NUL
+/// (U+0000): a Postgres text column cannot store one, and the
+/// statement would fail with the database's error as the message.
+/// For what no validator above reads: group tags, descriptions,
+/// checkpoint labels. Only NUL: what other control characters free
+/// text may hold is not decided. The error does not repeat the
+/// text.
+pub(crate) fn refuse_nul(
+  field: &str,
+  text: &str,
+) -> mogh_error::Result<()> {
+  if text.contains('\0') {
+    return Err(
+      anyhow!(
+        "Invalid '{field}': it holds a NUL (U+0000), which cannot \
+        be stored. Remove it."
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+/// [refuse_nul] for an optional field.
+pub(crate) fn refuse_nul_in(
+  field: &str,
+  text: Option<&str>,
+) -> mogh_error::Result<()> {
+  text.map_or(Ok(()), |text| refuse_nul(field, text))
+}
+
 /// The group tags of a user, a device, a policy or an onboarding
-/// key as they are stored: each trimmed, empty ones dropped, and
-/// repeats dropped (the first kept). Policies apply by exact group
-/// overlap, so `ops ` on a device would silently miss the `ops`
-/// policy, and an empty group would match every other one.
-pub(crate) fn normalize_groups(groups: Vec<String>) -> Vec<String> {
-  crate::db::query::user::dedupe(
+/// key (of the request field `field`) as they are stored: each
+/// trimmed, empty ones dropped, and repeats dropped (the first
+/// kept). Policies apply by exact group overlap, so `ops ` on a
+/// device would silently miss the `ops` policy, and an empty group
+/// would match every other one. A group holding a NUL is refused
+/// ([refuse_nul]).
+pub(crate) fn normalize_groups(
+  field: &str,
+  groups: Vec<String>,
+) -> mogh_error::Result<Vec<String>> {
+  for group in &groups {
+    refuse_nul(field, group)?;
+  }
+  Ok(crate::db::query::user::dedupe(
     groups
       .into_iter()
       .map(|group| group.trim().to_string())
       .filter(|group| !group.is_empty())
       .collect(),
-  )
+  ))
 }
 
 /// [normalize_groups] for a user, a device or an onboarding key,
@@ -114,9 +161,10 @@ pub(crate) fn normalize_groups(groups: Vec<String>) -> Vec<String> {
 /// refused too: in a policy's `managed_groups` it is a prefix
 /// entry, every group below the prefix.
 pub(crate) fn principal_groups(
+  field: &str,
   groups: Vec<String>,
 ) -> mogh_error::Result<Vec<String>> {
-  let groups = normalize_groups(groups);
+  let groups = normalize_groups(field, groups)?;
   if groups.iter().any(|group| group == SCOPE_ALL) {
     return Err(
       anyhow!(
@@ -180,11 +228,19 @@ pub(crate) fn validate_name(
 /// named `*` either (400): in a policy's path entry
 /// (`<filesystem id>/<path>/*`) a trailing `*` is everything below
 /// the folder, so no node may be one. A filesystem or environment
-/// may still be named `*`.
+/// may still be named `*`. Nor does a node name hold a control
+/// character ([refuse_control_characters]): any `file:create`
+/// holder names a node, a device through an rw mount included (a
+/// local process names the file), and the errors naming a node
+/// reach the text log raw. Linux allows such names, but no mount,
+/// hook selector or path entry needs one. Only new names are
+/// checked: a node named before the rule keeps working, and a
+/// rename is the way out.
 pub(crate) fn validate_node_name(
   name: &str,
 ) -> mogh_error::Result<String> {
   let name = validate_name("node", name)?;
+  refuse_control_characters("node", &name)?;
   if name == "*" {
     return Err(
       anyhow!(
@@ -198,12 +254,55 @@ pub(crate) fn validate_node_name(
   Ok(name)
 }
 
+/// The length in bytes of the path of a node at `path` with
+/// `below` bytes of path below it (relative to it, 0 for nothing
+/// below): `path/below`, `below` alone at the root (`""`).
+pub(crate) fn joined_path_len(path: &str, below: usize) -> usize {
+  match (path.len(), below) {
+    (path, 0) => path,
+    (0, below) => below,
+    (path, below) => path + 1 + below,
+  }
+}
+
+/// 400 unless a node landing at `path` (its path in the
+/// filesystem) stays within [MAX_NODE_PATH_BYTES], with everything
+/// below it: `below` is the longest path below it, relative to it
+/// (`query::node::deepest_below` for a folder that lands with its
+/// subtree, 0 for a file or a new node). What every create, rename,
+/// move, copy and restore checks where the node lands: a deeper
+/// tree could never be addressed on a device (`PATH_MAX`), and the
+/// reads holding a tree's paths at once (the path entries' walk,
+/// the provider reconciler, a delete's answer) grow with the
+/// square of its depth. Only a landing is checked, never the node's
+/// current path, so a node stored beyond the limit before the rule
+/// keeps working, and moves to a shorter path. The path itself is
+/// not repeated (a name may hold anything a legacy row holds).
+pub(crate) fn ensure_node_path_len(
+  path: &str,
+  below: usize,
+) -> mogh_error::Result<()> {
+  let len = joined_path_len(path, below);
+  if len <= MAX_NODE_PATH_BYTES {
+    return Ok(());
+  }
+  Err(
+    anyhow!(
+      "Invalid node path: {len} bytes long where the node lands \
+      (the deepest path below a folder included), at most \
+      {MAX_NODE_PATH_BYTES} allowed: a device addresses no longer \
+      path."
+    )
+    .status_code(StatusCode::BAD_REQUEST),
+  )
+}
+
 /// The characters an environment name may not contain, on top of
 /// [validate_name]'s: the separators of the grammars that address
 /// environments by path. `+` and `,` split environment lists
 /// (Periphery's `env=` and environment mount specs, the loader's
-/// `CICADA_ENVIRONMENTS` and `cicada://…?env=` paths, hook
-/// selectors joining an environment mount's environments with
+/// `cicada://…?env=` paths, hook selectors joining an environment
+/// mount's environments with
 /// `+`), `&`, `=` and `?` structure the `cicada://` query, `|`
 /// separates spec parameters, and `;` or a line break the specs of
 /// Periphery's `CICADA_ENVIRONMENTS` / `CICADA_HOOKS` (a CR goes
@@ -224,7 +323,12 @@ const FILESYSTEM_NAME_RESERVED: &[char] =
 
 /// Validates an environment name, returning it trimmed: the
 /// [validate_name] rule (a name is one segment of the environment's
-/// path), and none of the [ENVIRONMENT_NAME_RESERVED] separators.
+/// path), none of the [ENVIRONMENT_NAME_RESERVED] separators (LF / CR
+/// keep that refusal), and no other control character
+/// ([refuse_control_characters]: a tab, an escape, a DEL or a C1
+/// control reaches the text log raw through the errors naming the
+/// environment). Only new names are checked: an environment named
+/// before the rule keeps working, and a rename is the way out.
 pub(crate) fn validate_environment_name(
   name: &str,
 ) -> mogh_error::Result<String> {
@@ -236,6 +340,7 @@ pub(crate) fn validate_environment_name(
     "they separate specs, their parameters and the environment \
     lists of mount specs, CICADA_ENVIRONMENTS and cicada:// paths",
   )?;
+  refuse_control_characters("environment", &name)?;
   Ok(name)
 }
 
@@ -275,8 +380,10 @@ pub(crate) fn normalize_environment_reference(
 }
 
 /// Validates a filesystem name, returning it trimmed: the
-/// [validate_name] rule (the name is the mount directory), and none
-/// of the [FILESYSTEM_NAME_RESERVED] separators.
+/// [validate_name] rule (the name is the mount directory), none of
+/// the [FILESYSTEM_NAME_RESERVED] separators (LF / CR keep that
+/// refusal), and no other control character, as for environments
+/// ([validate_environment_name]; only new names).
 pub(crate) fn validate_filesystem_name(
   name: &str,
 ) -> mogh_error::Result<String> {
@@ -288,6 +395,7 @@ pub(crate) fn validate_filesystem_name(
     "they separate mount specs, their parameters and hook \
     selectors, and start the query of a cicada:// path",
   )?;
+  refuse_control_characters("filesystem", &name)?;
   Ok(name)
 }
 
@@ -328,13 +436,29 @@ fn refuse_reserved(
 /// could never be referenced. That one stays out of
 /// [crate::env_file::representable_env_name]: an env file serves a
 /// `:` name fine, and a secret named before the rule keeps
-/// exporting (renaming it is the way out). At most
+/// exporting (renaming it is the way out). A NUL is refused as well:
+/// Postgres text cannot hold one, so the write would only fail in
+/// the database (`db::sql::conflict_on_unique_violation` answers that
+/// 400 with the database's error). So is every other control
+/// character ([refuse_control_characters]; env syntax refuses the
+/// line breaks already): a tab or a terminal escape names nothing,
+/// and the errors naming a secret reach the text log raw. A secret
+/// named before that rule keeps working too. At most
 /// [MAX_SECRET_NAME_BYTES] long.
 pub(crate) fn validate_secret_name(
   name: &str,
 ) -> mogh_error::Result<String> {
   let name = name.trim();
   ensure_name_length("secret", name, MAX_SECRET_NAME_BYTES)?;
+  if name.contains('\0') {
+    return Err(
+      anyhow!(
+        "Invalid secret name: a name must not contain a NUL \
+        character."
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
   if !crate::env_file::representable_env_name(name) {
     return Err(
       anyhow!(
@@ -357,6 +481,7 @@ pub(crate) fn validate_secret_name(
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
+  refuse_control_characters("secret", name)?;
   Ok(name.to_string())
 }
 
@@ -410,6 +535,36 @@ mod tests {
 
   fn status(res: mogh_error::Result<String>) -> StatusCode {
     res.unwrap_err().status
+  }
+
+  /// The path limit: a landing at 4096 bytes passes, one byte more
+  /// is a 400 naming the limit (never the path), whether the bytes
+  /// are the node's own path or a path below a folder; at the root
+  /// the path below is the whole path.
+  #[test]
+  fn node_paths_stop_at_the_limit() {
+    let path = "p".repeat(100);
+    for (path, below, ok) in [
+      ("p".repeat(4096), 0, true),
+      ("p".repeat(4097), 0, false),
+      (path.clone(), 4096 - 101, true),
+      (path.clone(), 4096 - 100, false),
+      (String::new(), 4096, true),
+      (String::new(), 4097, false),
+    ] {
+      let result = ensure_node_path_len(&path, below);
+      assert_eq!(result.is_ok(), ok, "{} + {below}", path.len());
+      if let Err(e) = result {
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        let message = format!("{:#}", e.error);
+        assert!(message.contains("4097 bytes long"), "{message}");
+        assert!(
+          message.contains("at most 4096 allowed"),
+          "{message}"
+        );
+        assert!(!message.contains("ppp"), "{message}");
+      }
+    }
   }
 
   #[test]
@@ -541,13 +696,90 @@ mod tests {
     }
   }
 
+  /// New node, secret, environment and filesystem names refuse a
+  /// control character inside (400) with the labels' text, which
+  /// does not repeat the name; a line break in a secret, environment
+  /// or filesystem name keeps its syntax refusal, which names it.
+  /// Surrounding whitespace is trimmed, not refused.
+  #[test]
+  fn node_and_secret_names_refuse_control_characters() {
+    for name in [
+      "report\n2026-11-13T18:00:00Z  INFO WRITE REQUEST forged",
+      "a\rb",
+      "a\tb",
+      "a\u{1b}[31mb",
+      "a\u{7f}b",
+      "a\u{85}b",
+    ] {
+      let err = validate_node_name(name).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+      let message = format!("{:#}", err.error);
+      assert!(message.contains("control characters"), "{message}");
+      assert!(!message.contains("forged"), "{message}");
+    }
+    for name in ["A\tB", "A\u{1b}[31mB", "A\u{7f}B", "A\u{85}B"] {
+      let err = validate_secret_name(name).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+      let message = format!("{:#}", err.error);
+      assert!(message.contains("control characters"), "{message}");
+      assert!(!message.contains("A\t"), "{message}");
+    }
+    for name in ["A\nB", "A\rB"] {
+      let err = validate_secret_name(name).unwrap_err();
+      assert!(
+        format!("{:#}", err.error).contains("line breaks"),
+        "{name:?}"
+      );
+    }
+    assert_eq!(validate_node_name("\tdir\n").unwrap(), "dir");
+    assert_eq!(validate_secret_name("\tDB_URL\n").unwrap(), "DB_URL");
+    // Environment and filesystem names refuse them too (D-C8): the
+    // line breaks with their separator refusal, the others with the
+    // labels' text.
+    for name in ["a\tb", "a\u{1b}[31mb", "a\u{7f}b", "a\u{85}b"] {
+      for result in [
+        validate_environment_name(name),
+        validate_filesystem_name(name),
+      ] {
+        let err = result.unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+        let message = format!("{:#}", err.error);
+        assert!(message.contains("control characters"), "{message}");
+      }
+    }
+    for name in ["a\nb", "a\rb"] {
+      for result in [
+        validate_environment_name(name),
+        validate_filesystem_name(name),
+      ] {
+        assert!(
+          format!("{:#}", result.unwrap_err().error)
+            .contains("'\\n'"),
+          "{name:?}"
+        );
+      }
+    }
+    assert_eq!(
+      validate_environment_name("\tprod\n").unwrap(),
+      "prod"
+    );
+    assert_eq!(validate_filesystem_name("\tapp\n").unwrap(), "app");
+  }
+
   #[test]
   fn groups_are_trimmed_and_deduped() {
     let groups = [" ops", "", "dev", "ops ", "  ", "dev", "a b"]
       .map(String::from)
       .to_vec();
-    assert_eq!(normalize_groups(groups), ["ops", "dev", "a b"]);
-    assert!(normalize_groups(vec![String::from(" ")]).is_empty());
+    assert_eq!(
+      normalize_groups("groups", groups).unwrap(),
+      ["ops", "dev", "a b"]
+    );
+    assert!(
+      normalize_groups("groups", vec![String::from(" ")])
+        .unwrap()
+        .is_empty()
+    );
   }
 
   /// A principal is never named `*` (every user) or `<prefix>/*` (a
@@ -556,15 +788,15 @@ mod tests {
   #[test]
   fn principal_groups_refuse_the_policy_spellings() {
     for group in ["*", "team/*", "/*"] {
-      let err =
-        principal_groups(vec![String::from(group)]).unwrap_err();
+      let err = principal_groups("groups", vec![String::from(group)])
+        .unwrap_err();
       assert_eq!(err.status, StatusCode::BAD_REQUEST, "{group}");
     }
     assert_eq!(
-      principal_groups(vec![
-        String::from("team/eu"),
-        String::from("*x")
-      ])
+      principal_groups(
+        "groups",
+        vec![String::from("team/eu"), String::from("*x")]
+      )
       .unwrap(),
       ["team/eu", "*x"]
     );
@@ -670,6 +902,67 @@ mod tests {
     }
   }
 
+  /// Every name validator refuses a NUL (400) before the database
+  /// does: Postgres text cannot hold one. The secret name says so
+  /// without repeating the name.
+  #[test]
+  fn every_name_refuses_nul() {
+    let validators: [fn(&str) -> mogh_error::Result<String>; 9] = [
+      |name| validate_label("device", name),
+      |name| validate_name("node", name),
+      validate_node_name,
+      validate_environment_name,
+      |name| normalize_environment_reference("path", name),
+      validate_filesystem_name,
+      validate_secret_name,
+      validate_mapping_name,
+      |name| validate_plain_name("provider", name),
+    ];
+    for validate in validators {
+      for name in ["a\0b", "\0", "app/a\0b", "a\0"] {
+        assert_eq!(status(validate(name)), StatusCode::BAD_REQUEST);
+      }
+    }
+    let err = validate_secret_name("DB\0URL").unwrap_err();
+    let message = format!("{:#}", err.error);
+    assert!(message.contains("NUL"), "{message}");
+    assert!(!message.contains("DB"), "{message}");
+  }
+
+  /// A group tag or a free text holding a NUL is refused (400) with
+  /// the request field named, not with the database's error;
+  /// other control characters are not refused here.
+  #[test]
+  fn group_tags_and_free_text_refuse_nul() {
+    for group in ["a\0b", "\0", " \0 "] {
+      let groups = vec![String::from("ops"), String::from(group)];
+      let err = principal_groups("add", groups.clone()).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST);
+      let message = format!("{:#}", err.error);
+      assert!(message.contains("'add'"), "{message}");
+      assert!(message.contains("NUL"), "{message}");
+      assert!(!message.contains("ops"), "{message}");
+      assert_eq!(
+        normalize_groups("managed_groups", groups)
+          .unwrap_err()
+          .status,
+        StatusCode::BAD_REQUEST
+      );
+    }
+    let err = refuse_nul("description", "a\0b").unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    let message = format!("{:#}", err.error);
+    assert!(message.contains("'description'"), "{message}");
+    assert!(refuse_nul("description", "a\tb\nc\u{1b}").is_ok());
+    assert!(refuse_nul_in("checkpoint_name", None).is_ok());
+    assert_eq!(
+      refuse_nul_in("checkpoint_name", Some("\0"))
+        .unwrap_err()
+        .status,
+      StatusCode::BAD_REQUEST
+    );
+  }
+
   /// A node is never named `*`; a filesystem may be.
   #[test]
   fn node_names_refuse_the_wildcard() {
@@ -677,5 +970,66 @@ mod tests {
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert_eq!(validate_node_name(" a* ").unwrap(), "a*");
     assert_eq!(validate_filesystem_name("*").unwrap(), "*");
+  }
+
+  /// cicada_client's `is_node_name` is exactly the names
+  /// [validate_node_name] stores as they are: what Periphery's rw
+  /// sync creates from local file names, leaving the rest local
+  /// (one refused, or stored under another name, used to stall
+  /// the mount's sync). The two must never drift.
+  #[test]
+  fn the_client_node_name_rule_is_this_one() {
+    use cicada_client::entities::node::{
+      MAX_NODE_NAME_BYTES, is_node_name,
+    };
+    assert_eq!(MAX_NODE_NAME_BYTES, MAX_NAME_BYTES);
+    let names = [
+      "a",
+      "a b",
+      "a*",
+      "**",
+      "*a",
+      ".a",
+      "...",
+      "a.",
+      "é",
+      "a+b",
+      "a=b",
+      "*",
+      ".",
+      "..",
+      "",
+      " ",
+      " a",
+      "a ",
+      "\ta",
+      "a\n",
+      "\u{a0}a",
+      "a/b",
+      "/",
+      "a\0",
+      "\u{0}",
+      "a\nb",
+      "a\tb",
+      "a\u{1b}[31mb",
+      "a\u{7f}b",
+      "a\u{85}b",
+    ]
+    .into_iter()
+    .map(String::from)
+    .chain([
+      "a".repeat(MAX_NAME_BYTES),
+      "a".repeat(MAX_NAME_BYTES + 1),
+      "é".repeat(MAX_NAME_BYTES / 2),
+      "é".repeat(MAX_NAME_BYTES / 2 + 1),
+      format!(" {}", "a".repeat(MAX_NAME_BYTES)),
+    ]);
+    for name in names {
+      assert_eq!(
+        is_node_name(&name),
+        validate_node_name(&name).ok().as_deref() == Some(&*name),
+        "{name:?}"
+      );
+    }
   }
 }

@@ -46,6 +46,7 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
 
   async {
     info!("Cicada Core version: v{}", env!("CARGO_PKG_VERSION"));
+    crate::config::warn_unknown_config_keys();
 
     // Login provider urls carrying credentials are refused over the
     // api, and here for the Core config: before the config is logged
@@ -77,15 +78,15 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
 
     // The tolerance is also the replay window of a captured signed
     // request: a minute is plenty for any clock NTP keeps.
-    if config.signed_request_timestamp_tolerance_ms
-      > crate::auth::replay::MAX_TIMESTAMP_TOLERANCE_MS
-    {
-      return Err(mogh_error::Error::msg(format!(
+    mogh_auth_server::replay::check_timestamp_tolerance(
+      &crate::auth::CicadaAuthImpl,
+    )
+    .map_err(|e| {
+      mogh_error::Error::msg(format!(
         "[FATAL] Invalid 'signed_request_timestamp_tolerance_ms' \
-        config: at most {} (a minute)",
-        crate::auth::replay::MAX_TIMESTAMP_TOLERANCE_MS
-      )));
-    }
+        config: {e:#}"
+      ))
+    })?;
 
     // Signed requests (devices, signing keys) are made for the
     // host of the address the client reaches Core at, and accepted

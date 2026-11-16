@@ -500,13 +500,21 @@ pub async fn interpolate_secrets(
     missing_value(secret_name, missing_behavior, &mut errors) + trail
   });
 
+  // A missing secret, an invalid missing behavior or a nested
+  // placeholder: the contents do not resolve with the environments
+  // the request names, its problem (400, like any reference to
+  // something that does not exist), not a server fault. A client
+  // retrying a 5xx retries a request that can never succeed, and
+  // monitoring counts a template typo as an outage. The 409 of a
+  // secret under a key awaiting initialization and the status of a
+  // mapping's provider (503 when it is down) are kept above.
   if errors.is_empty() {
     Ok(res.to_string())
   } else {
     Err(
       anyhow::Error::msg(errors.join(" | "))
         .context("Interpolation failed")
-        .into(),
+        .status_code(StatusCode::BAD_REQUEST),
     )
   }
 }

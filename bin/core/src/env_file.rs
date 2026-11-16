@@ -26,8 +26,9 @@ fn bad_request(
 }
 
 /// Parses an imported env file into its entries, in file order: 400
-/// naming the line for a file the grammar refuses, and for a name
-/// no secret may hold ([representable_env_name]): the import
+/// naming the line for a file the grammar refuses, for a comment (a
+/// description) holding a NUL, and for a name no secret may hold
+/// ([representable_env_name]): the import
 /// creates secrets straight from these names, so the parse is where
 /// they are validated. Messages never carry a value.
 pub fn parse(content: &str) -> mogh_error::Result<Vec<EnvFileEntry>> {
@@ -46,6 +47,19 @@ pub fn parse(content: &str) -> mogh_error::Result<Vec<EnvFileEntry>> {
         'export ' or a byte order mark, or contains a line break)",
         entry.name
       ),
+    ));
+  }
+  // The comments become the secrets' descriptions, which Postgres
+  // text cannot hold a NUL in (a NUL in a name is the name
+  // validation's to refuse).
+  if let Some(entry) = entries
+    .iter()
+    .find(|entry| entry.description.contains('\0'))
+  {
+    return Err(bad_request(
+      entry.line,
+      "the comment above it holds a NUL (U+0000), which a \
+      description cannot store. Remove it.",
     ));
   }
   Ok(entries)
@@ -82,10 +96,11 @@ mod tests {
     }
   }
 
-  /// The grammar's own refusals and the names no secret may hold
-  /// are 400s naming the line: one `export ` prefix is stripped, a
-  /// `#` after it is no comment, a byte order mark only strips at
-  /// the start of the file, and a lone CR does not end a line.
+  /// The grammar's own refusals, the names no secret may hold and
+  /// a description holding a NUL are 400s naming the line: one
+  /// `export ` prefix is stripped, a `#` after it is no comment, a
+  /// byte order mark only strips at the start of the file, and a
+  /// lone CR does not end a line.
   #[test]
   fn imports_refuse_malformed_lines_and_names() {
     for (content, message) in [
@@ -98,6 +113,10 @@ mod tests {
       ("A=1\nexport export A=1", "line 2"),
       ("A=1\n\u{FEFF}B=2", "line 2"),
       ("A\rB=1", "line 1"),
+      (
+        "A=1\n# a\0b\nB=2",
+        "line 3: the comment above it holds a NUL",
+      ),
     ] {
       let error = parse(content).unwrap_err();
       assert_eq!(
@@ -134,6 +153,37 @@ mod tests {
       ]
     );
     assert_eq!(serialize(entries).unwrap(), file);
+  }
+
+  /// D-L12 (mogh_env_parser 1.1): a value holding a character
+  /// another env file parser takes for a line break (VT, FF, NEL,
+  /// the Unicode line and paragraph separators, FS / GS / RS) is
+  /// exported double quoted with each as `\uXXXX`, never raw (a
+  /// splitlines or Node dotenv reader would take the rest of the
+  /// value for an entry), with a `$` too; the import reads the
+  /// escape back, so the round trip is exact. A malformed escape is
+  /// the import's 400, naming the line, never the digits.
+  #[test]
+  fn exports_escape_the_line_breaks_of_other_parsers() {
+    let breaks = [
+      '\u{0b}', '\u{0c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}',
+      '\u{2028}', '\u{2029}',
+    ];
+    let value =
+      format!("a{}b $HOME", breaks.iter().collect::<String>());
+    let file = serialize([entry("TOKEN", &value, "")]).unwrap();
+    assert_eq!(
+      file,
+      "TOKEN=\"a\\u000b\\u000c\\u001c\\u001d\\u001e\\u0085\\u2028\\u2029b $HOME\"\n"
+    );
+    assert!(!file.contains(breaks), "{file:?}");
+    let entries = parse(&file).unwrap();
+    assert_eq!(entries[0].value, value);
+    let error = parse("A=1\nTOKEN=\"\\u12x4\"\n").unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    let message = format!("{:#}", error.error);
+    assert!(message.contains("line 2"), "{message}");
+    assert!(!message.contains("12x4"), "{message}");
   }
 
   /// A name the syntax can't hold, or given twice, makes the

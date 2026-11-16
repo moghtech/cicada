@@ -62,4 +62,4 @@ CMD [ "ccore" ]
 # Label for Ghcr
 LABEL org.opencontainers.image.source="https://github.com/moghtech/cicada"
 LABEL org.opencontainers.image.description="Cicada Core"
-LABEL org.opencontainers.image.licenses="GPL-3.0"
+LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"

@@ -75,8 +75,6 @@ bcrypt.workspace = true
 cicada_client = { workspace = true, features = ["async"] }
 # The auth audit suite drives a router directly.
 tower.workspace = true
-# The auth suites sign session jwts of any age.
-jsonwebtoken.workspace = true
 # The shutdown tests raise signals, and close a device websocket.
 libc.workspace = true
 tokio-tungstenite.workspace = true
