@@ -6,8 +6,11 @@
 //!
 //! Core has no `/health` route: readiness is the login answering.
 //! Pods inside a cluster reach the host Core at the docker bridge
-//! address, which the config's `extra_hosts` carries for signed
-//! requests when [CoreOptions::reachable_from_containers] is set.
+//! gateway address, which a Core started with
+//! [CoreOptions::reachable_from_containers] binds and takes as its
+//! `host` (the host reaches it there too). Nothing else on the
+//! machine's network reaches an e2e Core, whose admin password is in
+//! the repository, and none takes sign ups.
 
 use std::{
   path::{Path, PathBuf},
@@ -21,7 +24,7 @@ use mogh_resolver::HasResponse;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::process;
+use crate::{lock::HostLock, process};
 
 /// The admin the init admin config creates.
 pub const ADMIN_USERNAME: &str = "admin";
@@ -48,9 +51,12 @@ pub struct CoreOptions {
   /// The port Core listens on; each test its own, so a test's
   /// leftovers never answer another's requests.
   pub port: u16,
-  /// Bind every interface and accept signed requests for the docker
-  /// bridge address too: what runs inside a container (a pod) then
-  /// reaches Core at [Core::container_address].
+  /// Bind the docker bridge gateway address instead of the
+  /// loopback, and take it as the `host` signed requests are made
+  /// for: what runs inside a container (a pod) then reaches Core at
+  /// [Core::container_address], and the host at [Core::address],
+  /// the same address. Not every interface: the LAN would reach the
+  /// e2e Core too.
   pub reachable_from_containers: bool,
   /// Appended to the config file (TOML), after the generated part.
   pub config_tail: String,
@@ -90,7 +96,9 @@ pub fn refused_status(e: &anyhow::Error) -> Option<u16> {
 
 /// A running Core, stopped and its database dropped when dropped.
 pub struct Core {
-  /// `http://127.0.0.1:{port}`, as the host reaches it.
+  /// `http://127.0.0.1:{port}` (`http://<docker bridge
+  /// gateway>:{port}` when reachable from containers), as the host
+  /// reaches it.
   pub address: String,
   /// Core as a container (a pod in the cluster) reaches it, when
   /// [CoreOptions::reachable_from_containers] was set.
@@ -102,10 +110,17 @@ pub struct Core {
   database: String,
   http: Client,
   child: Child,
+  /// The host-wide lock of the module, released after the database
+  /// is dropped (fields drop after [Drop::drop]).
+  _lock: HostLock,
 }
 
 impl Core {
   pub fn start(options: CoreOptions) -> anyhow::Result<Core> {
+    // First: everything below (the database on the shared Postgres,
+    // the port) is the module's on the whole host, and taking it
+    // would destroy another checkout's run of the module.
+    let lock = HostLock::acquire(&options.module)?;
     crate::ensure_built();
     // A run starts from nothing: the logs the processes append to
     // must not carry a previous run's lines. A killed run leaves
@@ -124,8 +139,7 @@ impl Core {
     std::fs::create_dir_all(&scratch)?;
     let database = format!("cicada_e2e_{}", options.module);
     recreate_database(&database)?;
-    let address = format!("http://127.0.0.1:{}", options.port);
-    let (bind_ip, container_address, extra_hosts) =
+    let (bind_ip, address, container_address) =
       if options.reachable_from_containers {
         let gateway = process::run_text(
           "docker",
@@ -138,18 +152,14 @@ impl Core {
           ],
         )
         .context("the docker bridge gateway")?;
-        let container_address =
-          format!("http://{gateway}:{}", options.port);
-        (
-          "0.0.0.0",
-          Some(container_address.clone()),
-          vec![container_address],
-        )
+        let address = format!("http://{gateway}:{}", options.port);
+        (gateway, address.clone(), Some(address))
       } else {
-        ("127.0.0.1", None, Vec::new())
+        let address = format!("http://127.0.0.1:{}", options.port);
+        (String::from("127.0.0.1"), address, None)
       };
     let config = format!(
-      "host = {address:?}\nextra_hosts = {extra_hosts:?}\nbind_ip = {bind_ip:?}\nport = {}\nlocal_auth = true\ninit_admin_username = {ADMIN_USERNAME:?}\ninit_admin_password = {ADMIN_PASSWORD:?}\ndatabase.uri = {:?}\nkey_directory = {:?}\nrepo_cache_directory = {:?}\nui_directory = {:?}\nlogging.ansi = false\n{}",
+      "host = {address:?}\nbind_ip = {bind_ip:?}\nport = {}\nlocal_auth = true\ndisable_user_registration = true\ninit_admin_username = {ADMIN_USERNAME:?}\ninit_admin_password = {ADMIN_PASSWORD:?}\ndatabase.uri = {:?}\nkey_directory = {:?}\nrepo_cache_directory = {:?}\nui_directory = {:?}\nlogging.ansi = false\n{}",
       options.port,
       database_url_for(&database)?,
       scratch.join("keys").display().to_string(),
@@ -172,6 +182,7 @@ impl Core {
       database,
       http,
       child,
+      _lock: lock,
     };
     let jwt = crate::wait::until(
       Duration::from_secs(60),
@@ -179,18 +190,10 @@ impl Core {
       || core.login().ok(),
     )
     .with_context(|| {
-      format!(
-        "Core did not come up: {}",
-        core
-          .log()
-          .lines()
-          .rev()
-          .take(20)
-          .collect::<Vec<_>>()
-          .join("\n")
-      )
+      format!("Core did not come up: {}", tail(&core.log()))
     })?;
     core.jwt = jwt;
+    core.ensure_own_child()?;
     Ok(core)
   }
 
@@ -210,18 +213,56 @@ impl Core {
       || self.login().ok(),
     )
     .with_context(|| {
-      format!(
-        "Core did not come back: {}",
-        self
-          .log()
-          .lines()
-          .rev()
-          .take(20)
-          .collect::<Vec<_>>()
-          .join("\n")
-      )
+      format!("Core did not come back: {}", tail(&self.log()))
     })?;
     self.jwt = jwt;
+    self.ensure_own_child()
+  }
+
+  /// Checks that the Core answering on the port is this run's child,
+  /// not another process on the same port (a leftover, a run of the
+  /// module from another checkout): the child still runs, and the
+  /// port answers `GET /id` with the id the child logged at startup.
+  /// The id derives from the database's oid, so another Core never
+  /// answers it, even one on a recreated database of the same name.
+  fn ensure_own_child(&mut self) -> anyhow::Result<()> {
+    let port = self.address.rsplit(':').next().unwrap_or_default();
+    if let Some(status) = self.child.try_wait()? {
+      return Err(anyhow!(
+        "ccore exited ({status}), yet {} answers: another process \
+        serves port {port}. Its log:\n{}",
+        self.address,
+        tail(&self.log()),
+      ));
+    }
+    let answered = self
+      .http
+      .get(format!("{}/id", self.address))
+      .send()
+      .and_then(|response| response.text())
+      .context("GET /id")?;
+    let logged = crate::wait::until(
+      Duration::from_secs(10),
+      Duration::from_millis(100),
+      || {
+        self.log().lines().rev().find_map(|line| {
+          let (_, id) = line.split_once("Core Id: ")?;
+          id.split_whitespace().next().map(String::from)
+        })
+      },
+    )
+    .with_context(|| {
+      format!("ccore never logged its id:\n{}", tail(&self.log()))
+    })?;
+    if answered.trim() != logged {
+      return Err(anyhow!(
+        "the Core answering on {} is not this run's (it answers id \
+        {}, this run's ccore logged {logged}): another process \
+        serves port {port}",
+        self.address,
+        answered.trim(),
+      ));
+    }
     Ok(())
   }
 
@@ -334,10 +375,7 @@ impl Core {
     &self,
     issuer: Value,
   ) -> anyhow::Result<Value> {
-    let item = self.manage_raw(
-      "CreateTrustedIssuer",
-      json!({ "issuer": issuer }),
-    )?;
+    let item = self.manage_raw("CreateTrustedIssuer", issuer)?;
     Ok(item["issuer"].clone())
   }
 
@@ -365,6 +403,11 @@ impl Drop for Core {
       eprintln!("leaving the database {}: {e:#}", self.database);
     }
   }
+}
+
+/// The last lines of a log, newest first, for an error.
+fn tail(log: &str) -> String {
+  log.lines().rev().take(20).collect::<Vec<_>>().join("\n")
 }
 
 /// Spawns `ccore` on the config, its output to `log`.

@@ -815,10 +815,21 @@ fn token_onboarding_and_ephemeral_devices() {
     gone_since.elapsed(),
     core_started.elapsed()
   ));
+  // The window counts from the device's last sign of life, which
+  // the pod left long after Core started: its last frame, which
+  // Core may have seen up to a last_seen flush interval (60 s)
+  // before the pod went. A sweep counting from Core's start, or
+  // from the device's creation, deletes it minutes earlier.
+  const LAST_SEEN_FLUSH: Duration = Duration::from_secs(60);
   checks.check(
-    "deleted no earlier than the window allows",
-    core_started.elapsed() >= 600 * SECS,
-    String::new,
+    "deleted no earlier than the window from the pod leaving allows",
+    gone_since.elapsed() + LAST_SEEN_FLUSH >= 600 * SECS,
+    || {
+      format!(
+        "deleted {:.0?} after the pod left",
+        gone_since.elapsed()
+      )
+    },
   );
   let deleted = core
     .logs_targeting("pod-1")

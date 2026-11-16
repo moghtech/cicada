@@ -15,7 +15,9 @@ use std::{
   time::Duration,
 };
 
-use cicada_e2e::{core::Core, docker::Container, process, wait};
+use cicada_e2e::{
+  core::Core, docker::Container, lock::HostLock, process, wait,
+};
 use mogh_error::anyhow::{self, Context as _};
 use serde_json::{Value, json};
 
@@ -24,7 +26,10 @@ pub const NAMESPACE: &str = "cicada-e2e";
 const IMAGE: &str = "rancher/k3s:v1.31.6-k3s1";
 const CONTAINER: &str = "cicada-e2e-k3s";
 
-/// One cluster at a time: the tests share the container's name.
+/// One cluster at a time: the tests share the container's name. The
+/// mutex makes this process's tests wait for each other; the
+/// [HostLock] refuses a cluster while another run on the host (another
+/// checkout's) has its own up under the name.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 pub struct Cluster {
@@ -35,6 +40,9 @@ pub struct Cluster {
   /// the port docker picked.
   pub api: String,
   _one_at_a_time: MutexGuard<'static, ()>,
+  /// Declared after `container`, so it is released once the
+  /// container is gone.
+  _host_lock: HostLock,
 }
 
 impl Cluster {
@@ -44,6 +52,7 @@ impl Cluster {
     let one_at_a_time = ONE_AT_A_TIME
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let host_lock = HostLock::acquire("k3s")?;
     let container = Container::run(
       CONTAINER,
       IMAGE,
@@ -75,6 +84,7 @@ impl Cluster {
       scratch: scratch.to_path_buf(),
       api: format!("https://127.0.0.1:{port}"),
       _one_at_a_time: one_at_a_time,
+      _host_lock: host_lock,
     };
     wait::until(
       Duration::from_secs(120),
@@ -370,7 +380,7 @@ pub fn trust_cluster(
   groups: &[&str],
 ) -> anyhow::Result<String> {
   let issuer = core.create_trusted_issuer(json!({
-    "id": "", "name": "k3s", "enabled": true,
+    "name": "k3s", "enabled": true,
     "issuer": cluster.issuer()?,
     "keys": { "source": "Static", "params": cluster.jwks()? },
     "audiences": [audience], "max_token_age_secs": 0,

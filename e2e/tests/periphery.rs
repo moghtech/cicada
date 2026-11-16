@@ -1038,26 +1038,38 @@ fn resilience_and_transports() {
     started.elapsed()
   ));
 
-  // ==== the grant goes, and comes back ====
+  // ==== the grant goes (the file is cleared), and comes back ====
+  // Core answers the mount 403 "not granted": the env file is
+  // cleared (truncated in place), as the application loader drops
+  // the entry, unlike the refused device above, which keeps
+  // serving.
   core
     .write_raw(
       "UpdatePolicy",
       json!({ "id": policy["id"], "environments": [] }),
     )
     .unwrap();
-  std::thread::sleep(3 * SECS);
-  update_secret(&core, &db_password, "pw4");
-  std::thread::sleep(8 * SECS);
-  let held = env_file(&dotenv)
-    .get("DB_PASSWORD")
-    .cloned()
-    .unwrap_or_default();
+  let cleared = wait::until(60 * SECS, SECS / 2, || {
+    (std::fs::metadata(&dotenv).is_ok() && read(&dotenv).is_empty())
+      .then_some(())
+  });
   checks.check(
-    "a revoked grant stops changes from reaching the device",
-    held != "pw4",
+    "a revoked grant clears the env file, kept in place",
+    cleared.is_some(),
     || read(&dotenv),
   );
-  checks.note(format!("with the grant revoked the env file holds {held:?} (last synced pw3)"));
+  checks.check(
+    "periphery logged the clear",
+    periphery.log().contains("cleared the target"),
+    || tail(periphery.log()),
+  );
+  update_secret(&core, &db_password, "pw4");
+  std::thread::sleep(3 * SECS);
+  checks.check(
+    "a revoked grant stops changes from reaching the device",
+    read(&dotenv).is_empty(),
+    || read(&dotenv),
+  );
   checks.check(
     "the device stays connected without the grant",
     device_named(&core, "resilient")

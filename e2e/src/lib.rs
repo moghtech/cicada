@@ -1,6 +1,7 @@
 //! The end to end suite: Cicada against live dependencies, one test
 //! binary per module under `tests/` (`kubernetes`, `vault_api`,
-//! `terraform`, `periphery`), sharing this harness. Every test is
+//! `terraform`, `periphery`, `loader`, `split_keys`: what each
+//! covers is in the table of `e2e/README.md`), sharing this harness. Every test is
 //! `#[ignore]` and runs only when asked for (`--ignored`) with the
 //! [gate] set, so `cargo test --workspace` never touches a container
 //! or a database:
@@ -21,6 +22,7 @@ use std::sync::OnceLock;
 pub mod core;
 pub mod docker;
 pub mod gate;
+pub mod lock;
 pub mod periphery;
 pub mod process;
 pub mod report;

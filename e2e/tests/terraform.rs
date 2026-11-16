@@ -21,7 +21,14 @@
 //! version then replaces one of its parts (a re-split in place, the
 //! old part archived), another replaces the split key itself (the
 //! environment moves onto the new key, the old one archived), and
-//! both bumped at once do both in one apply.
+//! both bumped at once do both in one apply. A direct TokenReview
+//! trusted issuer rides along, its CA ending in a line break as a
+//! PEM file read with `file()` does: Core stores the CA trimmed, and
+//! the issuer applies and re-plans clean. The secret and the
+//! filesystem set a checkpoint retention (the filesystem `0`, keep
+//! every checkpoint, which is not the same as none): Core stores
+//! both, and the configuration change removes them, which clears
+//! them (back to inheriting).
 
 // An integration test links every dependency of the crate.
 #![allow(unused_crate_dependencies)]
@@ -29,7 +36,7 @@
 use std::{collections::BTreeMap, path::PathBuf, process::Command};
 
 use cicada_e2e::{
-  core::{Core, CoreOptions},
+  core::{ADMIN_USERNAME, Core, CoreOptions},
   repo_root,
   report::Checks,
   skip_unless_enabled,
@@ -59,14 +66,16 @@ resource "cicada_environment" "prod" {
 }
 
 resource "cicada_secret" "db_password" {
-  name        = "DB_PASSWORD"
-  environment = cicada_environment.prod.id
-  data        = "hunter2"
+  name                 = "DB_PASSWORD"
+  environment          = cicada_environment.prod.id
+  data                 = "hunter2"
+  checkpoint_retention = 3
 }
 
 resource "cicada_filesystem" "app" {
-  name          = "tf-app"
-  interpolation = "CurlyBrackets"
+  name                 = "tf-app"
+  interpolation        = "CurlyBrackets"
+  checkpoint_retention = 0
 }
 
 resource "cicada_node" "config" {
@@ -139,6 +148,32 @@ resource "cicada_user" "deployer" {
   username = "tf-deployer"
   password = "deployerpass123"
   groups   = ["deployers"]
+}
+
+# A direct TokenReview issuer, its CA as a PEM file reads (a heredoc
+# ends in a line break, as file() keeps one): Core stores the fields
+# trimmed and the state keeps the configured spelling. Nothing is
+# reviewed, so the cluster needs no reach.
+resource "cicada_trusted_issuer" "cluster" {
+  name         = "tf-cluster"
+  issuer_url   = "https://kubernetes.default.svc"
+  keys_source  = "TokenReview"
+  review_url   = "https://kubernetes.invalid:6443"
+  review_token = "tf-reviewer-token"
+  review_ca    = <<-EOT
+    -----BEGIN CERTIFICATE-----
+    MIIBlzCCAT2gAwIBAgIUQva4LdrwT24qGNlqGZr3gY3wvOIwCgYIKoZIzj0EAwIw
+    IDEeMBwGA1UEAwwVY2ljYWRhLWUyZS1jbHVzdGVyLWNhMCAXDTI2MTExNDA1MzAy
+    OVoYDzIxMjYxMDIxMDUzMDI5WjAgMR4wHAYDVQQDDBVjaWNhZGEtZTJlLWNsdXN0
+    ZXItY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARKGayZOcYKe9Hb+kMMB1YP
+    lh2ThbJ6vywOzWN7wUExoPE3y69B6ccLOzb2kx24K1sjHbVFU1CPio8d8/wbUYtc
+    o1MwUTAdBgNVHQ4EFgQUqKPbeJq5OKrgqC4oCA1FevhrOm0wHwYDVR0jBBgwFoAU
+    qKPbeJq5OKrgqC4oCA1FevhrOm0wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQD
+    AgNIADBFAiBf8gBP0DI+7HMfZ9ODgKE2CrIMzSfKbrdc3b/3mQP0kgIhAL9ZBhaU
+    Mo0hiWg4ge7pxbZLGEs1QSjOReuQTf2W+B9n
+    -----END CERTIFICATE-----
+  EOT
+  audiences    = ["cicada-e2e"]
 }
 
 # A split key over two Disk parts, holding an environment's secret.
@@ -458,16 +493,28 @@ fn apply_plan_drift_and_destroy() {
       })
       .collect()
   };
-  // The encryption key of the name, as listed.
-  let key_named = |name: &str| -> Value {
+  // The encryption key of the name, as listed (`kind` is the
+  // listing request: active or archived keys), Null when none is.
+  // A refused listing fails the test: read as "no key", it would
+  // pass every check that a key is gone.
+  let listed_key = |kind: &str, name: &str| -> Value {
     core
-      .read_raw("ListEncryptionKeys", json!({ "terms": [name] }))
-      .ok()
-      .and_then(|list| list.as_array().cloned())
+      .read_raw(kind, json!({ "terms": [name] }))
+      .unwrap_or_else(|e| panic!("{kind} refused: {e:#}"))
+      .as_array()
+      .cloned()
       .unwrap_or_default()
       .into_iter()
       .find(|key| key["name"] == name)
       .unwrap_or(Value::Null)
+  };
+  let key_named = |name: &str| listed_key("ListEncryptionKeys", name);
+  // Gone from the active keys, and in the archive (restorable), not
+  // purged.
+  let archived = |name: &str| {
+    key_named(name).is_null()
+      && !listed_key("ListArchivedEncryptionKeys", name)["archived"]
+        .is_null()
   };
   let active = |kind: &str, field: &str, name: &str| -> bool {
     core
@@ -541,6 +588,45 @@ fn apply_plan_drift_and_destroy() {
       && active("ListOnboardingKeys", "name", "tf-app-onboarding")
       && active("ListUsers", "username", "tf-deployer"),
     String::new,
+  );
+  // The own checkpoint retention, as Core stores it (null: none,
+  // inherited).
+  let retention = |request: &str, id: &str| -> Value {
+    core
+      .read_raw(request, json!({ "id": id }))
+      .unwrap_or_else(|e| panic!("{request} refused: {e:#}"))
+      ["checkpoint_retention"]
+      .clone()
+  };
+  let retentions = || {
+    (
+      retention("GetSecret", &tofu.output("secret_id")),
+      retention("GetFilesystem", "tf-app"),
+    )
+  };
+  checks.check(
+    "the secret and the filesystem hold their checkpoint retention, 0 a value of its own",
+    retentions() == (json!(3), json!(0)),
+    || format!("{:?}", retentions()),
+  );
+  // The apply above failed as an inconsistent result while the
+  // state took Core's trimmed CA over the configured one.
+  let issuer = core
+    .read_raw("ListTrustedIssuers", json!({}))
+    .ok()
+    .and_then(|list| list.as_array().cloned())
+    .unwrap_or_default()
+    .into_iter()
+    .find(|record| record["issuer"]["name"] == "tf-cluster")
+    .unwrap_or(Value::Null);
+  let ca = issuer["issuer"]["keys"]["params"]["ca"]
+    .as_str()
+    .unwrap_or_default();
+  checks.check(
+    "the TokenReview issuer holds its CA trimmed, the configured one ending in a line break",
+    ca.starts_with("-----BEGIN CERTIFICATE-----")
+      && ca.ends_with("-----END CERTIFICATE-----"),
+    || issuer.to_string(),
   );
   checks.check(
     "the data sources read back the environment by path, with its parent",
@@ -753,6 +839,8 @@ fn apply_plan_drift_and_destroy() {
   // ==== a configuration change ====
   let changed = MAIN_TF
     .replace("\"hunter2\"", "\"hunter3\"")
+    .replace("  checkpoint_retention = 3\n", "")
+    .replace("  checkpoint_retention = 0\n", "")
     .replace("worker_processes 1;", "worker_processes 2;")
     .replace(
       r#"[cicada_environment.app.id, "${cicada_environment.app.id}/*"]"#,
@@ -774,6 +862,11 @@ fn apply_plan_drift_and_destroy() {
         == Some("hunter3")
       && applied.stdout.contains("cicada_filesystem_folder.bundle"),
     || applied.text(),
+  );
+  checks.check(
+    "removing the checkpoint retention clears it: back to inheriting",
+    retentions() == (Value::Null, Value::Null),
+    || format!("{:?}", retentions()),
   );
   let tree = app_tree();
   let anchor = explain("secret:update", "tf-app");
@@ -838,8 +931,11 @@ fn apply_plan_drift_and_destroy() {
   );
   checks.check(
     "the old part is archived",
-    key_named("tf-part-one-v1").is_null(),
-    || key_named("tf-part-one-v1").to_string(),
+    archived("tf-part-one-v1"),
+    || {
+      listed_key("ListArchivedEncryptionKeys", "tf-part-one-v1")
+        .to_string()
+    },
   );
   checks.check(
     "the secret reads under the rotated part",
@@ -884,8 +980,11 @@ fn apply_plan_drift_and_destroy() {
   );
   checks.check(
     "the old split key is archived",
-    key_named("tf-split-v1").is_null(),
-    || key_named("tf-split-v1").to_string(),
+    archived("tf-split-v1"),
+    || {
+      listed_key("ListArchivedEncryptionKeys", "tf-split-v1")
+        .to_string()
+    },
   );
   let plan = tofu.plan();
   checks.check("and re-plans clean", plan.code == 0, || plan.text());
@@ -922,8 +1021,8 @@ fn apply_plan_drift_and_destroy() {
       && newest_split["kind"] == "Split"
       && sorted_strings(&newest_split["parts"]) == parts
       && environment["encryption_key"] == newest_split["id"]
-      && key_named("tf-split-v2").is_null()
-      && key_named("tf-part-one-v2").is_null()
+      && archived("tf-split-v2")
+      && archived("tf-part-one-v2")
       && values("tf-split").get("SPLIT_SECRET").map(String::as_str)
         == Some("under-a-split-key"),
     || format!("{newest_split} / {environment} / {}", applied.text()),
@@ -1076,12 +1175,18 @@ output "signed_id" { value = data.cicada_environment.signed.id }
     create.is_some(),
     || format!("{logs:?}"),
   );
-  checks.note(format!(
-    "the audit actor of the signed create: {}",
-    create
-      .map(|log| log["actor"].to_string())
-      .unwrap_or_default()
-  ));
+  checks.check(
+    "the signed create is recorded as the signing key's user",
+    create.is_some_and(|log| {
+      log["actor"]["kind"] == "User"
+        && log["actor"]["name"] == ADMIN_USERNAME
+    }),
+    || {
+      create
+        .map(|log| log["actor"].to_string())
+        .unwrap_or_default()
+    },
+  );
   let destroyed = tofu.run(&[
     "destroy",
     "-auto-approve",

@@ -1,5 +1,5 @@
 [test-e2e]
 alias = "te"
 cmd = """
-CICADA_E2E=1 cargo test -p cicada_e2e -- --ignored --test-threads=1
+CICADA_E2E=1 cargo test -p cicada_e2e --no-fail-fast -- --ignored --test-threads=1
 """
