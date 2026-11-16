@@ -189,13 +189,38 @@ pub async fn get_provider(
     .await
 }
 
+/// The kind of each provider among `ids` (archived ones included),
+/// by id, in one query: an unknown id is absent.
+pub async fn kinds_of(
+  ids: &[Uuid],
+) -> mogh_error::Result<Vec<(Uuid, ProviderKind)>> {
+  sqlx::query_as::<_, (Uuid, String)>(
+    "SELECT id, kind FROM providers WHERE id = ANY($1)",
+  )
+  .bind(ids)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the kinds of providers")?
+  .into_iter()
+  .map(|(id, kind)| {
+    kind
+      .parse::<ProviderKind>()
+      .map(|kind| (id, kind))
+      .with_context(|| {
+        format!("Invalid ProviderKind in database: {kind}")
+      })
+      .map_err(Into::into)
+  })
+  .collect()
+}
+
 /// Whether encryption keys live on the provider: active keys only
 /// (`archived_keys = false`, gating the archive — an archived key
 /// is not loaded, so it does not need its provider until restored)
 /// or archived ones too (`archived_keys = true`, gating the purge,
 /// which the database restricts anyway). The delete asks inside its
 /// own transaction, with the provider row locked (see
-/// [batch_delete_providers]).
+/// [batch_delete_providers_with]).
 async fn provider_keys_exist<'e, E>(
   executor: E,
   id: Uuid,
@@ -263,7 +288,7 @@ pub async fn provider_in_use(
 /// provider locks its row `FOR SHARE` in the key write's own
 /// transaction, and refuses one that is archived (400) or gone
 /// (404). That conflicts with the `FOR UPDATE` the provider's
-/// archive takes ([batch_delete_providers]), so an archive
+/// archive takes ([batch_delete_providers_with]), so an archive
 /// either commits first (seen here as archived) or waits and then
 /// sees the key as an active one on the provider. Without it an
 /// archive checking between the key write's pre-check and its
@@ -467,12 +492,13 @@ pub enum UpdateCredential {
   /// Leave the credential columns untouched.
   Keep,
   /// Store the encrypted inline credential under the bootstrap
-  /// key, clearing the credential file path columns. The last
-  /// field is the wrapped credential DEK of the stored envelope
-  /// the new credential keeps parts of: set, the credential lands
-  /// only while the row still holds that envelope (else 409), so
-  /// an update committed since it was read is never silently
-  /// reverted (see [update_provider_credential_if]).
+  /// key, clearing the credential file paths and the workload
+  /// identity, in the update statement itself. The last field is
+  /// the wrapped credential DEK of the stored envelope the new
+  /// credential keeps parts of: set, the update lands only while
+  /// the row still holds that envelope (else 409), so an update
+  /// committed since it was read is never silently reverted (see
+  /// [update_provider_credential_if]).
   Inline(EncryptionKeyId, EncryptedData, Option<String>),
   /// Switch back to credential files, clearing any stored inline
   /// credential and the workload identity (the update body carries
@@ -590,26 +616,41 @@ pub async fn update_provider(
       &["token_path", "certificate_path", "certificate_key_path"]
     }
     UpdateCredential::Clear => &["jwt_path"],
-    UpdateCredential::Drop => &[
+    UpdateCredential::Inline(..) | UpdateCredential::Drop => &[
       "token_path",
       "certificate_path",
       "certificate_key_path",
       "jwt_path",
     ],
-    UpdateCredential::Keep | UpdateCredential::Inline(..) => &[],
+    UpdateCredential::Keep => &[],
   };
   for column in switched_off {
     if !set_columns.contains(column) {
       update.set(column, Option::<String>::None);
     }
   }
-  if matches!(
-    credential,
+  // The envelope moves in the same statement as the paths: an
+  // inline credential stored by a statement of its own would leave
+  // the first one clearing the source the provider is switched off
+  // (`jwt_path: ""` next to a new credential, as the UI and
+  // Terraform send it) with no credential source at all, which
+  // `providers_credential_required` refuses. With the envelope the
+  // credential keeps parts of, it lands only while the row still
+  // holds that one: a compare-and-swap on the wrapped DEK.
+  let mut expected_credential_key = None;
+  match credential {
+    UpdateCredential::Keep => {}
+    UpdateCredential::Inline(bootstrap, credential, expected) => {
+      set_envelope_columns(
+        &mut update,
+        id_uuid(&bootstrap)?,
+        credential,
+      );
+      expected_credential_key = expected;
+    }
     UpdateCredential::Jwt
-      | UpdateCredential::Clear
-      | UpdateCredential::Drop
-  ) {
-    clear_envelope_columns(&mut update);
+    | UpdateCredential::Clear
+    | UpdateCredential::Drop => clear_envelope_columns(&mut update),
   }
   // The settings held in the `config` column, merged into the
   // stored ones: the update changes the fields it names and keeps
@@ -650,32 +691,33 @@ pub async fn update_provider(
     };
   }
   update.merge_config(config);
-  let mut provider = update
-    .fetch_updated(id, &mut *tx)
-    .await
-    .context("Failed to update provider")?
-    .as_ref()
-    .map(provider_record)
-    .context("Failed to find provider with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)??;
-  match credential {
-    UpdateCredential::Keep => {}
-    UpdateCredential::Inline(bootstrap, credential, expected) => {
-      provider = set_credential_columns(
-        &mut *tx,
-        id,
-        &bootstrap,
-        credential,
-        expected.as_deref(),
-      )
-      .await?;
+  let cas = expected_credential_key.is_some();
+  let updated = match expected_credential_key {
+    Some(expected) => {
+      update
+        .fetch_updated_if(id, "credential_key", expected, &mut *tx)
+        .await
     }
-    // Switched to files, to the workload identity, or dropped, in
-    // the update statement itself (see `switched_off`).
-    UpdateCredential::Clear
-    | UpdateCredential::Jwt
-    | UpdateCredential::Drop => {}
+    None => update.fetch_updated(id, &mut *tx).await,
   }
+  .context("Failed to update provider")?;
+  let provider = match updated {
+    Some(row) => provider_record(&row)?,
+    // The row is locked for this transaction: only the
+    // compare-and-swap misses it.
+    None if cas => {
+      return Err(
+        anyhow!("Provider credential changed concurrently, retry")
+          .status_code(StatusCode::CONFLICT),
+      );
+    }
+    None => {
+      return Err(
+        anyhow!("Failed to find provider with given parameters.")
+          .status_code(StatusCode::NOT_FOUND),
+      );
+    }
+  };
   check(&provider)?;
   tx.commit()
     .await
@@ -683,9 +725,23 @@ pub async fn update_provider(
   Ok(provider)
 }
 
+/// Store an inline credential envelope under the bootstrap key in
+/// the update statement itself.
+fn set_envelope_columns(
+  update: &mut UpdateBuilder,
+  bootstrap: Uuid,
+  credential: EncryptedData,
+) {
+  update
+    .set("encryption_key", bootstrap)
+    .set("credential_key", credential.key)
+    .set("credential_key_nonce", credential.key_nonce)
+    .set("credential_data", credential.data)
+    .set("credential_data_nonce", credential.data_nonce);
+}
+
 /// Null the inline credential envelope in the update statement
-/// itself (what [super::credential::clear_credential] does in a
-/// statement of its own).
+/// itself.
 pub(super) fn clear_envelope_columns(update: &mut UpdateBuilder) {
   update.set("encryption_key", Option::<Uuid>::None);
   for column in [
@@ -746,34 +802,6 @@ pub async fn update_provider_credential_if(
   .await
 }
 
-/// Store the inline credential (replacing the credential files
-/// and the workload identity), compare-and-swap on the stored
-/// envelope's wrapped DEK when `expected` is given (409 when the
-/// row holds another one), see [ProviderTable::store_credential].
-async fn set_credential_columns<'e, E>(
-  executor: E,
-  id: Uuid,
-  bootstrap: &EncryptionKeyId,
-  credential: EncryptedData,
-  expected: Option<&str>,
-) -> mogh_error::Result<ProviderRecord>
-where
-  E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-{
-  let row = ProviderTable::Provider
-    .store_credential(
-      executor,
-      id,
-      bootstrap,
-      credential,
-      ", token_path = NULL, certificate_path = NULL, \
-      certificate_key_path = NULL, jwt_path = NULL",
-      expected,
-    )
-    .await?;
-  provider_record(&row)
-}
-
 /// [batch_delete_providers] of one provider, the tests' shorthand
 /// (the write handlers always take the batch, under the sync
 /// locks): 404 when it is unknown.
@@ -789,7 +817,7 @@ pub async fn delete_provider(
     .status_code(StatusCode::NOT_FOUND)
 }
 
-/// What [batch_delete_providers] did.
+/// What [batch_delete_providers_with] did.
 pub struct ProviderDeletes {
   /// The providers archived or purged (unknown ids are skipped).
   pub deleted: Vec<ProviderRecord>,

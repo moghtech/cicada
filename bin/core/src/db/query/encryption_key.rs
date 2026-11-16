@@ -319,8 +319,12 @@ pub async fn ensure_restored_keys_active(
 }
 
 /// The default key for newly encrypted data when none is picked
-/// explicitly: the key marked default, or the most recently
-/// created active key when none is.
+/// explicitly: the key marked default, or the oldest active key
+/// when none is (decision D-C5): creating a key never moves the
+/// effective default, which takes `encryption_key:update` on every
+/// key (see the write api's `ensure_moves_default`), and neither
+/// does restoring one. Archiving the oldest moves it to the next
+/// oldest.
 pub async fn default_encryption_key()
 -> mogh_error::Result<EncryptionKeyRecord> {
   maybe_default_encryption_key()
@@ -336,7 +340,7 @@ pub async fn maybe_default_encryption_key()
   query_dyn(format!(
     "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
     WHERE archived IS NULL \
-    ORDER BY is_default DESC, created_at DESC LIMIT 1"
+    ORDER BY is_default DESC, created_at ASC, id ASC LIMIT 1"
   ))
   .fetch_optional(pool())
   .await
@@ -349,8 +353,9 @@ pub async fn maybe_default_encryption_key()
 /// The encryption key a new app secret (a TOTP enrollment, a
 /// login provider's client secret) is sealed under: the app key
 /// (any kind: a Memory one is the operator's call), else the
-/// instance default key if it loads by itself, else the most
-/// recently created active key that does. "Loads by itself"
+/// instance default key if it loads by itself, else the oldest
+/// active key that does (as [default_encryption_key] falls back:
+/// creating a key never moves the pick). "Loads by itself"
 /// (`encryption_key_self_loading` in the schema) means no Memory
 /// or archived key on its load chain, the key itself included, and
 /// no loop: the fallback skips a key nobody chose for app secrets
@@ -365,7 +370,8 @@ pub async fn app_encryption_key()
     "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
     WHERE archived IS NULL \
       AND (is_app OR encryption_key_self_loading(id)) \
-    ORDER BY is_app DESC, is_default DESC, created_at DESC LIMIT 1"
+    ORDER BY is_app DESC, is_default DESC, created_at ASC, id ASC \
+    LIMIT 1"
   ))
   .fetch_optional(pool())
   .await
@@ -446,25 +452,6 @@ pub async fn is_app_encryption_key(
   .await
   .context("Failed to query whether the key is the app key")?;
   Ok(app)
-}
-
-/// Whether the key holds the kms flag (it serves WrapKey /
-/// UnwrapKey). False for an unknown or malformed id.
-pub async fn is_kms_encryption_key(
-  key: &EncryptionKeyId,
-) -> mogh_error::Result<bool> {
-  let Ok(id) = id_uuid(key) else {
-    return Ok(false);
-  };
-  let kms = sqlx::query_scalar::<_, bool>(
-    "SELECT EXISTS \
-    (SELECT 1 FROM encryption_keys WHERE id = $1 AND is_kms)",
-  )
-  .bind(id)
-  .fetch_one(pool())
-  .await
-  .context("Failed to query whether the key holds the kms flag")?;
-  Ok(kms)
 }
 
 /// Why a key guards the login providers' client secrets: changing
@@ -1397,14 +1384,24 @@ pub async fn batch_delete_encryption_keys_checked(
       .status_code(StatusCode::FORBIDDEN),
     );
   }
-  // The Split keys of the batch go first: one archived (or purged)
-  // here no longer holds its parts in use (or pins them by its
-  // shares), so a Split key and its parts archive or purge in one
-  // batch.
-  let (split_keys, rest): (Vec<_>, Vec<_>) =
-    locked.into_iter().partition(|key| key.kind.is_split());
+  // A Split key of the batch goes before its parts, at any depth of
+  // nesting: one archived (or purged) here no longer holds its parts
+  // in use (or pins them by its shares), so a Split key and its
+  // parts archive or purge in one batch, whatever the request's
+  // order. Layer by layer, a layer's checks before its archive: no
+  // layer holds a Split key and one of its parts. The shares are
+  // read with every key of the batch locked, so no re-split changes
+  // them meanwhile.
+  let edges =
+    super::encryption_key_part::part_edges_among(&mut *tx, &ids)
+      .await?;
+  let layers = super::encryption_key_part::split_layers(
+    locked,
+    |key| id_uuid(&key.id).ok(),
+    &edges,
+  );
   let mut affected = Vec::with_capacity(ids.len());
-  for group in [split_keys, rest] {
+  for group in layers {
     for key in &group {
       if key.archived.is_none()
         && encryption_key_in_use(&mut *tx, &key.id).await?

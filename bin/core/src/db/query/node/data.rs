@@ -32,7 +32,7 @@ fn node_data_update(
   synced_oid: Option<String>,
 ) -> mogh_error::Result<UpdateBuilder> {
   let mut update =
-    encrypted_data_update("nodes", id_uuid(encryption_key)?, data);
+    encrypted_data_update("nodes", id_uuid(encryption_key)?, data)?;
   update.returning(String::from(NODE_RECORD_COLS));
   update.set("size", size as i64);
   // A data write replaces the contents the marker describes: a
@@ -82,7 +82,7 @@ pub async fn update_node_envelope(
     .status_code(StatusCode::NOT_FOUND)?;
   ensure_active_on(&mut tx, &name, archived, filesystem).await?;
   let mut update =
-    encrypted_data_update("nodes", id_uuid(&encryption_key)?, data);
+    encrypted_data_update("nodes", id_uuid(&encryption_key)?, data)?;
   update.returning(String::from(NODE_RECORD_COLS));
   let row = update
     .fetch_updated_if(
@@ -263,7 +263,7 @@ async fn write_node_data_checkpointed(
       .await?;
   if let Some(checkpoint) = checkpoint {
     crate::db::query::checkpoint::create_checkpoint_on(
-      &mut *tx, checkpoint,
+      &mut tx, checkpoint,
     )
     .await?;
   }

@@ -18,7 +18,10 @@ use cicada_client::{
     typeid::ResourceId as _,
   },
 };
-use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
+use mogh_error::{
+  AddStatusCode, AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 use uuid::Uuid;
 
 use crate::db::{
@@ -248,6 +251,40 @@ pub async fn mappings_for_environments(
   Ok(chains)
 }
 
+/// The active environments among `environments` (every active
+/// environment for an empty list) that a mapping on an active
+/// provider serves: the ones [mappings_for_environments] gives a
+/// chain, which the secret listing reads the names of.
+pub async fn mapped_environments(
+  environments: &[EnvironmentId],
+) -> mogh_error::Result<Vec<EnvironmentId>> {
+  // The filter only when there is one (see query::secret's
+  // list_secrets).
+  let environments_sql = if environments.is_empty() {
+    ""
+  } else {
+    " AND m.environment_id = ANY($1)"
+  };
+  Ok(
+    sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(
+      "SELECT DISTINCT m.environment_id FROM secret_mappings m
+       JOIN providers p ON p.id = m.provider_id
+       JOIN environments e ON e.id = m.environment_id
+       WHERE p.archived IS NULL AND e.archived IS NULL
+         {environments_sql}"
+    )))
+    .bind(ids_uuid(environments)?)
+    .fetch_all(pool())
+    .await
+    .context(
+      "Failed to query the environments secret mappings serve",
+    )?
+    .into_iter()
+    .map(|id| EnvironmentId::from_u128(id.as_u128()))
+    .collect(),
+  )
+}
+
 /// The mapping ids on the provider, for cache invalidation on
 /// provider-level writes.
 pub async fn mapping_ids_for_provider(
@@ -299,14 +336,96 @@ pub async fn create_secret_mapping(
     .await
 }
 
-/// Update the mapping. `environment` moves it into another
-/// environment; `provider` moves it onto another provider.
+/// Update the mapping as the caller authorized it, `expected` being
+/// its read of the mapping: only while the mapping is still in that
+/// environment (every check of the update was made there), and with
+/// `config`, still on that provider, mode, path and field (what the
+/// attach rule and the remote verification decided on). Read under
+/// the row's lock in the update's transaction: a concurrent move or
+/// remote config change is waited for, then refused (409, retry),
+/// like the deletes ([batch_delete_secret_mappings_in]). An
+/// unconditional update wrote the change into an environment the
+/// client was never checked on, or next to a provider its path was
+/// never verified with. `environment` moves the mapping into another
+/// environment, `provider` onto another provider.
+pub async fn update_secret_mapping_checked(
+  body: &UpdateSecretMapping,
+  expected: &SecretMappingRecord,
+  config: bool,
+) -> mogh_error::Result<SecretMappingRecord> {
+  let id = id_uuid(&body.id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin secret mapping update transaction")?;
+  let current = query_dyn(format!(
+    "SELECT *, {} FROM secret_mappings WHERE id = $1 FOR UPDATE",
+    derived_cols("secret_mappings"),
+  ))
+  .bind(id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to lock secret mapping")?
+  .as_ref()
+  .map(secret_mapping_record)
+  .context("No secret mapping found with given ID")
+  .status_code(StatusCode::NOT_FOUND)??;
+  if current.environment.0 != expected.environment.0 {
+    return Err(
+      anyhow!(
+        "Secret mapping '{}' moved to another environment \
+        concurrently, retry",
+        expected.name
+      )
+      .status_code(StatusCode::CONFLICT),
+    );
+  }
+  if config
+    && (current.provider.0 != expected.provider.0
+      || current.mode != expected.mode
+      || current.path != expected.path
+      || current.field != expected.field)
+  {
+    return Err(
+      anyhow!(
+        "Secret mapping '{}' changed concurrently, retry",
+        expected.name
+      )
+      .status_code(StatusCode::CONFLICT),
+    );
+  }
+  apply_update(body)?
+    .fetch_updated(id, &mut *tx)
+    .await
+    .context("Failed to update secret mapping")?
+    .context("No secret mapping found with given ID")
+    .status_code(StatusCode::NOT_FOUND)?;
+  tx.commit()
+    .await
+    .context("Failed to commit secret mapping update")?;
+  get_secret_mapping(&body.id.0).await
+}
+
+/// [update_secret_mapping_checked] without the checks: the fixture
+/// for tests.
+#[cfg(test)]
 pub async fn update_secret_mapping(
   body: &UpdateSecretMapping,
 ) -> mogh_error::Result<SecretMappingRecord> {
-  let id = id_uuid(&body.id)?;
-  // With no scalar field set this still bumps updated_at, and
-  // doubles as the existence check.
+  apply_update(body)?
+    .fetch_updated(id_uuid(&body.id)?, pool())
+    .await
+    .context("Failed to update secret mapping")?
+    .context("No secret mapping found with given ID")
+    .status_code(StatusCode::NOT_FOUND)?;
+  get_secret_mapping(&body.id.0).await
+}
+
+/// The update of the fields `body` sets. With none set it still
+/// bumps updated_at, and doubles as the existence check.
+fn apply_update(
+  body: &UpdateSecretMapping,
+) -> mogh_error::Result<UpdateBuilder> {
   let mut update = UpdateBuilder::new("secret_mappings");
   set_opt_fields!(update, body: {
     name => body.name.clone(),
@@ -328,13 +447,7 @@ pub async fn update_secret_mapping(
       Some(field.clone()).filter(|field| !field.is_empty()),
     );
   }
-  update
-    .fetch_updated(id, pool())
-    .await
-    .context("Failed to update secret mapping")?
-    .context("No secret mapping found with given ID")
-    .status_code(StatusCode::NOT_FOUND)?;
-  get_secret_mapping(&body.id.0).await
+  Ok(update)
 }
 
 /// Delete the mapping (its environment falls back to the remaining

@@ -13,9 +13,10 @@ use mogh_error::{
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use super::crud::node_path_on;
 use super::tree::{
-  collect_subtree_layers, ensure_no_reparent_cycle, ensure_still_on,
-  lock_destination, lock_nodes, lock_trees,
+  ROOT_INODE, collect_subtree_layers, ensure_no_reparent_cycle,
+  ensure_still_on, lock_destination, lock_nodes, lock_trees,
 };
 use crate::db::{
   pool,
@@ -549,35 +550,80 @@ fn list_archived_nodes_query(
 /// (its read of the node): a node found on another one under its
 /// lock moved in between (a cross filesystem move takes archived
 /// descendants along), and is refused (409, retry).
-pub async fn restore_node(
+///
+/// `authorize` decides on where the node comes back
+/// ([RestoreLanding]), under the restore's lock and before anything
+/// is written: its error refuses the restore.
+pub async fn restore_node_with(
   id: NodeId,
   filesystem: &FilesystemId,
+  authorize: impl FnOnce(&RestoreLanding) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin node restore transaction")?;
-  let restored = restore_node_on(&mut tx, id, filesystem).await?;
+  let landing = restore_landing(&mut tx, id, filesystem).await?;
+  authorize(&landing)?;
+  let restored = restore_node_at(&mut tx, landing).await?;
   tx.commit()
     .await
     .context("Failed to commit node restore transaction")?;
   Ok(restored)
 }
 
-/// [restore_node] on a caller-owned transaction — nothing commits
-/// here. Refused (409) before anything is written while the node,
-/// an archived descendant or one of their checkpoints is on an
-/// archived encryption key (see
-/// [ensure_restored_keys_active](crate::db::query::encryption_key::ensure_restored_keys_active)).
-/// The batch restore runs every id on one transaction so a
-/// failure rolls back the whole batch; an id inside an earlier
-/// id's subtree sees that restore (same transaction), which the
-/// batch handler tracks to skip it.
-pub async fn restore_node_on(
-  tx: &mut Transaction<'_, Postgres>,
+/// [restore_node_with] as an admin's restore (anywhere the node
+/// comes back): the fixture for tests.
+#[cfg(test)]
+pub async fn restore_node(
   id: NodeId,
   filesystem: &FilesystemId,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
+  restore_node_with(id, filesystem, |_| Ok(())).await
+}
+
+/// Where an archived node comes back, decided under the restore's
+/// lock ([restore_landing]) and written by [restore_node_at] on the
+/// same transaction: the caller authorizes [path](Self::path) in
+/// between. Checked on the path the node had, a restore brought a
+/// node whose folder is archived (or gone) back at the filesystem
+/// root, or under a ` (restored)` name, where nothing was checked.
+pub struct RestoreLanding {
+  /// The node, as read under its lock.
+  node: NodeRecord,
+  filesystem: Uuid,
+  /// The folder it comes back under: its own while that is an
+  /// active node, else the root.
+  parent: i64,
+  /// Its name there: its own, or with ` (restored)` added when an
+  /// active sibling holds that.
+  name: String,
+  /// The path it comes back to. A folder brings its archived
+  /// subtree back below it.
+  pub path: String,
+}
+
+impl RestoreLanding {
+  /// The restored node's kind.
+  pub fn kind(&self) -> NodeKind {
+    self.node.kind
+  }
+}
+
+/// The first step of a restore on a caller-owned transaction (see
+/// [restore_node_with]): the node read under its lock (FOR UPDATE),
+/// refused when it moved to another filesystem (409) or is not
+/// archived (400), and where it comes back ([RestoreLanding]).
+/// Nothing is written: [restore_node_at] writes it, or the caller
+/// drops it. The batch restore runs every id on one transaction so
+/// a failure rolls back the whole batch; an id inside an earlier
+/// id's subtree sees that restore (same transaction), which the
+/// batch handler tracks to skip it.
+pub async fn restore_landing(
+  tx: &mut Transaction<'_, Postgres>,
+  id: NodeId,
+  filesystem: &FilesystemId,
+) -> mogh_error::Result<RestoreLanding> {
   let node = query_dyn(format!(
     "SELECT {NODE_RECORD_COLS} FROM nodes WHERE id = $1 FOR UPDATE"
   ))
@@ -601,7 +647,7 @@ pub async fn restore_node_on(
   // The parent must still exist as an active node (or be the root
   // inode), else the node is restored to the filesystem root.
   let mut parent = node.parent as i64;
-  if parent != 1 {
+  if parent != ROOT_INODE as i64 {
     let exists: bool = sqlx::query_scalar(
       "SELECT EXISTS(SELECT 1 FROM nodes
        WHERE filesystem = $1 AND inode = $2 AND archived IS NULL)",
@@ -612,9 +658,48 @@ pub async fn restore_node_on(
     .await
     .context("Failed to check for parent node")?;
     if !exists {
-      parent = 1;
+      parent = ROOT_INODE as i64;
     }
   }
+
+  let name =
+    free_node_name(tx, filesystem, parent, &node.name).await?;
+  let folder =
+    node_path_on(&mut **tx, filesystem, parent as u64).await?;
+  let path = if folder.is_empty() {
+    name.clone()
+  } else {
+    format!("{folder}/{name}")
+  };
+  Ok(RestoreLanding {
+    node,
+    filesystem,
+    parent,
+    name,
+    path,
+  })
+}
+
+/// Writes a restore decided by [restore_landing] on the same
+/// transaction: nothing commits here. Refused (409) before anything
+/// is written while the node, an archived descendant or one of their
+/// checkpoints is on an archived encryption key (see
+/// [ensure_restored_keys_active](crate::db::query::encryption_key::ensure_restored_keys_active)),
+/// and (400) when a node it brings back lands beyond the path limit
+/// (see [ensure_node_path_len](crate::names::ensure_node_path_len)):
+/// checked on the names the nodes take back, a ` (restored)` one
+/// included, so the caller rolls the transaction back.
+pub async fn restore_node_at(
+  tx: &mut Transaction<'_, Postgres>,
+  landing: RestoreLanding,
+) -> mogh_error::Result<Vec<NodeRecord>> {
+  let RestoreLanding {
+    node,
+    filesystem,
+    parent,
+    name,
+    path,
+  } = landing;
 
   // Everything this restore brings back (the node and its
   // archived descendants, the walk below) must be on active
@@ -644,7 +729,7 @@ pub async fn restore_node_on(
   .await?;
 
   let root =
-    restore_one(tx, filesystem, parent, &node.id, &node.name).await?;
+    unarchive_node(tx, parent, &node.id, &node.name, &name).await?;
 
   // Restore all archived descendants, keeping their linkage.
   let mut restored = vec![root];
@@ -676,18 +761,42 @@ pub async fn restore_node_on(
       restored.push(child);
     }
   }
+  ensure_restored_paths(&path, &restored)?;
 
   Ok(restored)
 }
 
+/// 400 unless every node of a restore (`restored`, its root first,
+/// each folder before the nodes below it) lands within the path
+/// limit, the root at `path`: their lengths added up from the root
+/// down, no path built.
+fn ensure_restored_paths(
+  path: &str,
+  restored: &[NodeRecord],
+) -> mogh_error::Result<()> {
+  let Some(root) = restored.first() else {
+    return Ok(());
+  };
+  // The length of each node's path below the root, by inode.
+  let mut below = std::collections::HashMap::from([(root.inode, 0)]);
+  let mut deepest = 0;
+  for node in &restored[1..] {
+    let Some(&parent) = below.get(&node.parent) else {
+      continue;
+    };
+    // `<parent>/<name>`, the name alone right below the root.
+    let len = match parent {
+      0 => node.name.len(),
+      parent => parent + 1 + node.name.len(),
+    };
+    deepest = deepest.max(len);
+    below.insert(node.inode, len);
+  }
+  crate::names::ensure_node_path_len(path, deepest)
+}
+
 /// Un-archives a single node under the given parent, renaming it if
 /// an active sibling took the name in the meantime.
-///
-/// Only the restore's root is locked up front; a descendant the
-/// walk listed can be purged (DeleteNode / BatchDeleteNodes on its
-/// id) by a transaction committing before this UPDATE lands. The
-/// UPDATE then matches no row, a lost race like the others here:
-/// 409 (retry, the purged node is no longer walked), never a 500.
 async fn restore_one(
   tx: &mut Transaction<'_, Postgres>,
   filesystem: Uuid,
@@ -695,7 +804,20 @@ async fn restore_one(
   id: &NodeId,
   name: &str,
 ) -> mogh_error::Result<NodeRecord> {
-  let free_name = free_restored_name(
+  let free_name =
+    free_node_name(tx, filesystem, parent, name).await?;
+  unarchive_node(tx, parent, id, name, &free_name).await
+}
+
+/// `name`, or the first ` (restored)` variant of it no active node
+/// under `parent` holds: the name a node restored there takes.
+async fn free_node_name(
+  tx: &mut Transaction<'_, Postgres>,
+  filesystem: Uuid,
+  parent: i64,
+  name: &str,
+) -> mogh_error::Result<String> {
+  free_restored_name(
     tx,
     "nodes",
     " AND filesystem = $2 AND parent = $3",
@@ -703,15 +825,31 @@ async fn restore_one(
     name,
     Some(crate::names::MAX_NAME_BYTES),
   )
-  .await?;
+  .await
+}
 
+/// Un-archives the node `id` (named `name`) under `parent` as
+/// `free_name` ([free_node_name]).
+///
+/// Only the restore's root is locked up front; a descendant the
+/// walk listed can be purged (DeleteNode / BatchDeleteNodes on its
+/// id) by a transaction committing before this UPDATE lands. The
+/// UPDATE then matches no row, a lost race like the others here:
+/// 409 (retry, the purged node is no longer walked), never a 500.
+async fn unarchive_node(
+  tx: &mut Transaction<'_, Postgres>,
+  parent: i64,
+  id: &NodeId,
+  name: &str,
+  free_name: &str,
+) -> mogh_error::Result<NodeRecord> {
   query_dyn(format!(
     "UPDATE nodes SET archived = NULL, parent = $2, name = $3
      WHERE id = $1 RETURNING {NODE_RECORD_COLS}"
   ))
   .bind(id_uuid(id)?)
   .bind(parent)
-  .bind(&free_name)
+  .bind(free_name)
   .fetch_optional(&mut **tx)
   .await
   .context("Failed to restore node")?

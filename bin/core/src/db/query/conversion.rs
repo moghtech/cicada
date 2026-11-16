@@ -27,6 +27,7 @@ use sqlx::{Postgres, Row as _, postgres::PgArguments, query::Query};
 use uuid::Uuid;
 
 use crate::db::{
+  payload::{payload_bytes, payload_text},
   pool,
   sql::{id_uuid, query_dyn},
 };
@@ -96,6 +97,18 @@ impl EnvelopeHolder {
       EnvelopeHolder::Users => "totp",
       EnvelopeHolder::KeyParts => "share",
     }
+  }
+
+  /// Whether the table keeps the ciphertext of its envelope as
+  /// bytes (`data_data BYTEA`, see [crate::db::payload]): the
+  /// content tables. The others keep the text form.
+  fn binary_data(self) -> bool {
+    matches!(
+      self,
+      EnvelopeHolder::Nodes
+        | EnvelopeHolder::Secrets
+        | EnvelopeHolder::Checkpoints
+    )
   }
 
   /// The SQL expression naming the row (as `alias`) in messages.
@@ -325,6 +338,16 @@ pub async fn get_envelope(
   let encryption_key = row
     .try_get::<Option<Uuid>, _>("encryption_key")?
     .map(|id| EncryptionKeyId::from_u128(id.as_u128()));
+  let data = if holder.binary_data() {
+    match row.try_get::<Option<&[u8]>, _>("data")? {
+      Some(bytes) => payload_text(bytes, &data_nonce)?,
+      None => String::new(),
+    }
+  } else {
+    row
+      .try_get::<Option<String>, _>("data")?
+      .unwrap_or_default()
+  };
   Ok(Some(HeldEnvelope {
     encryption_key,
     key_off: row.try_get("key_off")?,
@@ -332,9 +355,7 @@ pub async fn get_envelope(
     envelope: EncryptedData {
       key,
       key_nonce,
-      data: row
-        .try_get::<Option<String>, _>("data")?
-        .unwrap_or_default(),
+      data,
       data_nonce,
     },
   }))
@@ -358,12 +379,18 @@ pub async fn write_reencrypted_if(
   holder: EnvelopeHolder,
   id: Uuid,
   key: &EncryptionKeyId,
-  data: &EncryptedData,
+  data: EncryptedData,
   expected_data_key: &str,
 ) -> mogh_error::Result<bool> {
   let (table, key_column, prefix) =
     (holder.table(), holder.key_column(), holder.prefix());
-  let landed = holder
+  let EncryptedData {
+    key: data_key,
+    key_nonce,
+    data,
+    data_nonce,
+  } = data;
+  let query = holder
     .bind_id(
       query_dyn(format!(
         "WITH conversion AS (\
@@ -377,10 +404,19 @@ pub async fn write_reencrypted_if(
       )),
       id,
     )
-    .bind(&data.key)
-    .bind(&data.key_nonce)
-    .bind(&data.data)
-    .bind(&data.data_nonce)
+    .bind(data_key)
+    .bind(key_nonce);
+  // A file's contents: the text form goes before the bytes are
+  // bound, so the two are not held with the statement's copy.
+  let query = if holder.binary_data() {
+    let bytes = payload_bytes(&data, &data_nonce)?;
+    drop(data);
+    query.bind(bytes)
+  } else {
+    query.bind(data)
+  };
+  let landed = query
+    .bind(data_nonce)
     .bind(id_uuid(key)?)
     .bind(expected_data_key)
     .execute(pool())
@@ -483,7 +519,8 @@ pub async fn count_unconverted_pending(
 /// The size of the ciphertext under `key`, over every holder: about
 /// what a conversion reads and writes back (archived items and
 /// checkpoints included). Read off the stored lengths, never the
-/// data itself.
+/// data itself: the bytes of the content rows' ciphertext, the text
+/// form's length for the other (small) envelopes.
 pub async fn stored_bytes(
   key: &EncryptionKeyId,
 ) -> mogh_error::Result<u64> {

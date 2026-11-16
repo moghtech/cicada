@@ -255,33 +255,6 @@ pub async fn get_environment(
     .status_code(StatusCode::NOT_FOUND)
 }
 
-/// The environments below each of `anchors`, at any depth, archived
-/// ones included, as `(anchor, environment)` pairs: what the subtree
-/// entries of policy scopes (`<id>/*`) cover now. One walk down the
-/// tree (`environments_parent`).
-pub async fn descendants_of(
-  anchors: &[Uuid],
-) -> mogh_error::Result<Vec<(Uuid, Uuid)>> {
-  if anchors.is_empty() {
-    return Ok(Vec::new());
-  }
-  sqlx::query_as::<_, (Uuid, Uuid)>(
-    "WITH RECURSIVE below AS (
-       SELECT parent AS anchor, id FROM environments
-       WHERE parent = ANY($1)
-       UNION ALL
-       SELECT below.anchor, e.id FROM environments e
-       JOIN below ON e.parent = below.id
-     )
-     SELECT anchor, id FROM below",
-  )
-  .bind(anchors)
-  .fetch_all(pool())
-  .await
-  .context("Failed to query the environments below subtrees")
-  .map_err(Into::into)
-}
-
 /// The record by id, archived or not: the read-back of the write
 /// paths, which must not 404 a write that landed on an archived
 /// environment (unlike [get_environment], which serves reads of
@@ -597,6 +570,36 @@ where
   .map_err(Into::into)
 }
 
+/// The environments below each of `anchors`, at any depth, archived
+/// ones included, as `(anchor, environment)` pairs: what the subtree
+/// entries of policy scopes (`<id>/*`) cover now. One walk down the
+/// tree (`environments_parent`), on the permission path of each
+/// request whose policies have a subtree entry. On a tree the pairs
+/// are distinct, and `UNION` stops the walk on a parent cycle at
+/// the first repeated pair (the rule above).
+pub async fn descendants_of(
+  anchors: &[Uuid],
+) -> mogh_error::Result<Vec<(Uuid, Uuid)>> {
+  if anchors.is_empty() {
+    return Ok(Vec::new());
+  }
+  sqlx::query_as::<_, (Uuid, Uuid)>(
+    "WITH RECURSIVE below AS (
+       SELECT parent AS anchor, id FROM environments
+       WHERE parent = ANY($1)
+       UNION
+       SELECT below.anchor, e.id FROM environments e
+       JOIN below ON e.parent = below.id
+     )
+     SELECT anchor, id FROM below",
+  )
+  .bind(anchors)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the environments below subtrees")
+  .map_err(Into::into)
+}
+
 /// The lock a write placing a child under an environment (create,
 /// rename, reparent, restore) takes on it: a concurrent archive
 /// (`FOR UPDATE`) waits for the write instead of leaving an active
@@ -880,6 +883,12 @@ pub async fn create_environment_checked(
     .set("path", path)
     .set("description", body.description)
     .set(
+      "checkpoint_retention",
+      body
+        .checkpoint_retention
+        .map(|value| i32::try_from(value).unwrap_or(i32::MAX)),
+    )
+    .set(
       "encryption_key",
       body.encryption_key.as_ref().map(id_uuid).transpose()?,
     );
@@ -1062,6 +1071,10 @@ pub async fn update_environment_checked(
     encryption_key =>
       body.encryption_key.as_ref().map(id_uuid).transpose()?,
   });
+  update.set_retention(
+    body.checkpoint_retention,
+    body.clear_checkpoint_retention,
+  );
   if parent_changed {
     update.set("parent", parent.map(|(id, _)| id));
   }

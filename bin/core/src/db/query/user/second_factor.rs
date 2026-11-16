@@ -23,7 +23,9 @@ use crate::db::{
 /// Stores a TOTP enrollment (`Some`: the sealed secret and the key
 /// it rests under) or clears it (`None`), with the recovery codes'
 /// bcrypt hashes in the same statement: an enrollment replaces
-/// both, an unenrollment clears both.
+/// both, an unenrollment clears both. Either way the last accepted
+/// step ([consume_totp_step]) is cleared: it belonged to the
+/// previous secret, whose codes no longer pass the check anyway.
 pub async fn update_user_totp(
   id: &str,
   totp: Option<(&EncryptionKeyId, EncryptedData)>,
@@ -48,7 +50,7 @@ pub async fn update_user_totp(
     "UPDATE users SET totp_encryption_key = $2, \
     totp_key = $3, totp_key_nonce = $4, \
     totp_data = $5, totp_data_nonce = $6, \
-    totp_recovery_codes = $7 \
+    totp_recovery_codes = $7, totp_last_step = NULL \
     WHERE id = $1 RETURNING *",
   )
   .bind(parse_id::<UserId>(id)?)
@@ -152,6 +154,33 @@ pub async fn list_user_records_with_totp_off_key(
   .iter()
   .map(user_record)
   .collect()
+}
+
+/// Marks the TOTP time `step` of an accepted code as used for the
+/// user, if it is later than the last one accepted: true when it
+/// was, false for a step already used, an earlier one, or no such
+/// user. A code is then accepted once (RFC 6238 §5.2), across Core
+/// restarts too, which the auth server's in-process default can't
+/// hold. One conditional UPDATE: of two logins racing with the same
+/// code, the second waits for the first's row lock and then sees
+/// the step taken.
+pub async fn consume_totp_step(
+  id: &str,
+  step: u64,
+) -> mogh_error::Result<bool> {
+  let step = i64::try_from(step).context("TOTP step out of range")?;
+  let consumed = sqlx::query(
+    "UPDATE users SET totp_last_step = $2 \
+     WHERE id = $1 \
+       AND (totp_last_step IS NULL OR totp_last_step < $2)",
+  )
+  .bind(parse_id::<UserId>(id)?)
+  .bind(step)
+  .execute(pool())
+  .await
+  .context("Failed to store the user's last TOTP step")?
+  .rows_affected();
+  Ok(consumed == 1)
 }
 
 /// Consumes one of the user's TOTP recovery codes, named by its

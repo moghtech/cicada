@@ -214,20 +214,18 @@ pub fn normalize_public_key(
 /// dropped, repeats removed by the canonical form (a pem and its
 /// base64 are the same key; order kept), and at least one key left
 /// (400): a device without a key could never authenticate again,
-/// and only an admin could repair it.
+/// and only an admin could repair it. Linear in the list (the
+/// repeats go through [dedupe](super::user::dedupe)): an onboarding
+/// key's holder reaches this with no capability at all.
 pub fn normalize_public_keys(
   public_keys: Vec<String>,
 ) -> mogh_error::Result<Vec<String>> {
-  let mut keys: Vec<String> = Vec::with_capacity(public_keys.len());
-  for key in public_keys {
-    if key.trim().is_empty() {
-      continue;
-    }
-    let key = normalize_public_key(PublicKeyKind::Device, &key)?;
-    if !keys.contains(&key) {
-      keys.push(key);
-    }
-  }
+  let keys = public_keys
+    .iter()
+    .filter(|key| !key.trim().is_empty())
+    .map(|key| normalize_public_key(PublicKeyKind::Device, key))
+    .collect::<mogh_error::Result<Vec<_>>>()?;
+  let keys = super::user::dedupe(keys);
   if keys.is_empty() {
     return Err(
       anyhow!("A device needs at least one public key")
@@ -1076,5 +1074,36 @@ mod tests {
       assert_eq!(err.status, StatusCode::BAD_REQUEST);
       assert_eq!(err.error.to_string(), says);
     }
+  }
+
+  /// An onboarding key's holder posts CreateDevice with no
+  /// capability: a 2 MiB body is ~33,000 distinct keys. Their
+  /// repeats are found in linear time, so what a list costs is
+  /// the parse of each key and nothing per pair of keys. The parse
+  /// is timed on its own first: the list may take it twice over
+  /// and a second more (a scan of the kept keys per key took
+  /// several seconds more here, in a debug build).
+  #[test]
+  fn public_key_lists_dedupe_in_linear_time() {
+    const COUNT: usize = 30_000;
+    let distinct = (0..COUNT)
+      .map(|i| test_public_key(&format!("linear-{i}")))
+      .collect::<Vec<_>>();
+    // Each key twice: one entry per key.
+    let given = [distinct.clone(), distinct.clone()].concat();
+    let started = std::time::Instant::now();
+    for key in &given {
+      normalize_public_key(PublicKeyKind::Device, key).unwrap();
+    }
+    let parse = started.elapsed();
+    let started = std::time::Instant::now();
+    let keys = normalize_public_keys(given).unwrap();
+    let took = started.elapsed();
+    assert_eq!(keys, distinct);
+    assert!(
+      took < parse * 2 + std::time::Duration::from_secs(1),
+      "{} keys took {took:?}, their parse {parse:?}",
+      2 * COUNT
+    );
   }
 }

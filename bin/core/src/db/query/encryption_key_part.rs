@@ -6,7 +6,6 @@
 use cicada_client::entities::{
   EncryptedData,
   encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
-  typeid::ResourceId as _,
 };
 use mogh_error::anyhow::Context as _;
 use sqlx::{Postgres, Row as _, Transaction, postgres::PgRow};
@@ -226,23 +225,80 @@ pub async fn split_keys_using(
   .collect()
 }
 
-/// Which of `ids` are Split keys (by id), any state.
-pub async fn split_keys_among(
-  ids: &[EncryptionKeyId],
-) -> mogh_error::Result<std::collections::HashSet<String>> {
-  Ok(
-    sqlx::query_scalar::<_, Uuid>(
-      "SELECT id FROM encryption_keys \
-      WHERE id = ANY($1) AND kind = 'Split'",
-    )
-    .bind(crate::db::sql::ids_uuid(ids)?)
-    .fetch_all(pool())
-    .await
-    .context("Failed to query which keys are Split keys")?
-    .into_iter()
-    .map(|id| EncryptionKeyId::from_u128(id.as_u128()).0)
-    .collect(),
+/// The part edges among `ids`: (Split key, part) for every share a
+/// Split key among them holds under a key among them, archived keys
+/// included (an archived Split key's shares still pin its parts), for
+/// [split_layers]. Takes the executor: the batch archive reads them
+/// inside its transaction, with the keys locked.
+pub async fn part_edges_among<'e, E>(
+  executor: E,
+  ids: &[Uuid],
+) -> mogh_error::Result<Vec<(Uuid, Uuid)>>
+where
+  E: sqlx::Executor<'e, Database = Postgres>,
+{
+  sqlx::query_as::<_, (Uuid, Uuid)>(
+    "SELECT split_key, encryption_key FROM encryption_key_parts \
+    WHERE split_key = ANY($1) AND encryption_key = ANY($1)",
   )
+  .bind(ids)
+  .fetch_all(executor)
+  .await
+  .context("Failed to query the parts among the keys")
+  .map_err(Into::into)
+}
+
+/// The keys of a batch in layers by the part edges among them
+/// (`edges`, from [part_edges_among]): every Split key in a layer
+/// before the layers of its parts, at any depth of nesting, so no
+/// layer holds a Split key and one of its parts. Keys without a
+/// Split key among the batch are in the first layer, each layer in
+/// the order given. `id` reads an item's key id (None for a
+/// malformed one, which goes in the first layer).
+///
+/// A batch archive (or purge) goes through the layers in order: a
+/// Split key archived (or purged) no longer holds its parts in use
+/// (or pins them by its shares), whatever the nesting and the order
+/// of the request. A batch restore goes in reverse: a Split key comes
+/// back after its parts. The key chain is acyclic (the schema's
+/// trigger refuses a loop); keys on a loop all the same would end up
+/// in a last layer together, where the archive's in-use check
+/// refuses them.
+pub fn split_layers<T>(
+  items: Vec<T>,
+  id: impl Fn(&T) -> Option<Uuid>,
+  edges: &[(Uuid, Uuid)],
+) -> Vec<Vec<T>> {
+  // How many Split keys of the batch not yet in a layer each key is
+  // a part of.
+  let mut users = std::collections::HashMap::<Uuid, usize>::new();
+  for (_, part) in edges {
+    *users.entry(*part).or_default() += 1;
+  }
+  let mut layers = Vec::new();
+  let mut remaining = items;
+  while !remaining.is_empty() {
+    let (layer, rest): (Vec<_>, Vec<_>) =
+      remaining.into_iter().partition(|item| {
+        id(item).is_none_or(|id| {
+          users.get(&id).is_none_or(|count| *count == 0)
+        })
+      });
+    if layer.is_empty() {
+      layers.push(rest);
+      break;
+    }
+    for (split_key, part) in edges {
+      if layer.iter().any(|item| id(item) == Some(*split_key))
+        && let Some(count) = users.get_mut(part)
+      {
+        *count = count.saturating_sub(1);
+      }
+    }
+    layers.push(layer);
+    remaining = rest;
+  }
+  layers
 }
 
 /// An active key loading through another one, see
@@ -370,4 +426,62 @@ pub async fn share_move_conflict(
       None
     }
   }))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The layers follow the part edges at any depth of nesting,
+  /// whatever the order the keys come in: T = Split{S, X} and
+  /// S = Split{P, Q}, with a key U outside the nesting and a
+  /// malformed id (None).
+  #[test]
+  fn split_layers_follow_the_nesting() {
+    let [t, s, p, q, x, u] =
+      [1, 2, 3, 4, 5, 6].map(|n| Some(Uuid::from_u128(n)));
+    let edge =
+      |a: Option<Uuid>, b: Option<Uuid>| (a.unwrap(), b.unwrap());
+    let edges = [edge(t, s), edge(t, x), edge(s, p), edge(s, q)];
+    let layers = |items: Vec<Option<Uuid>>| {
+      split_layers(items, |item| *item, &edges)
+    };
+    assert_eq!(
+      layers(vec![t, s, p, q, x, u, None]),
+      vec![vec![t, u, None], vec![s, x], vec![p, q]]
+    );
+    assert_eq!(
+      layers(vec![None, u, x, q, p, s, t]),
+      vec![vec![None, u, t], vec![x, s], vec![q, p]]
+    );
+    // Restored in reverse: every Split key after its parts.
+    let restore = layers(vec![t, s, p, q, x])
+      .into_iter()
+      .rev()
+      .flatten()
+      .collect::<Vec<_>>();
+    assert_eq!(restore, vec![p, q, s, x, t]);
+
+    // A part shared across the levels (T = Split{S, P},
+    // S = Split{P, Q}) waits for the deepest Split key using it.
+    let edges = [edge(t, s), edge(t, p), edge(s, p), edge(s, q)];
+    assert_eq!(
+      split_layers(vec![p, q, s, t], |item| *item, &edges),
+      vec![vec![t], vec![s], vec![p, q]]
+    );
+
+    // A flat batch: the Split key, then its parts.
+    let edges = [edge(s, p), edge(s, q)];
+    assert_eq!(
+      split_layers(vec![p, s, q], |item| *item, &edges),
+      vec![vec![s], vec![p, q]]
+    );
+
+    // A loop (which the schema refuses) ends up in a last layer.
+    let edges = [edge(p, q), edge(q, p)];
+    assert_eq!(
+      split_layers(vec![p, q, u], |item| *item, &edges),
+      vec![vec![u], vec![p, q]]
+    );
+  }
 }

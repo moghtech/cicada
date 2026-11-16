@@ -144,7 +144,9 @@ impl ProviderTable {
   /// `expected`, a compare-and-swap on the stored envelope's
   /// wrapped DEK (409 when the row holds another one, see
   /// [store_credential_if]); without, an overwrite (404 for an
-  /// unknown id). The updated row.
+  /// unknown id). The updated row. The tests' fixture: the provider
+  /// update stores its envelope in its own statement.
+  #[cfg(test)]
   pub async fn store_credential<'e, E>(
     self,
     executor: E,

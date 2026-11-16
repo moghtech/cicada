@@ -385,6 +385,9 @@ pub async fn create_filesystem(
     name,
     checkpointing =>
       body.checkpointing.unwrap_or_default().as_ref().to_string(),
+    checkpoint_retention => body
+      .checkpoint_retention
+      .map(|value| i32::try_from(value).unwrap_or(i32::MAX)),
     interpolation =>
       body.interpolation.unwrap_or_default().as_ref().to_string(),
     encryption_key => body.encryption_key.as_ref().map(id_uuid).transpose()?,
@@ -472,6 +475,10 @@ pub async fn update_filesystem(
     interpolation => body.interpolation.map(|v| v.as_ref().to_string()),
     encryption_key => body.encryption_key.as_ref().map(id_uuid).transpose()?,
   });
+  update.set_retention(
+    body.checkpoint_retention,
+    body.clear_checkpoint_retention,
+  );
   update
     .fetch_updated(id_uuid(&body.id)?, &mut *tx)
     .await

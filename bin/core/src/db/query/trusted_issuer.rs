@@ -228,6 +228,39 @@ pub async fn find_trusted_issuer_id(
   })
 }
 
+/// The devices (decoded ids) the stored issuers review their tokens
+/// through: the `device` of every TokenReview source, enabled or
+/// not (an admin may enable the issuer again), see
+/// [ensure_review_device_admin](crate::auth::trusted_issuer::ensure_review_device_admin).
+/// With `changed_since`, only the issuers stored or changed at or
+/// after it count, see
+/// [ensure_recovery_minted_since](crate::auth::trusted_issuer::ensure_recovery_minted_since).
+/// The ids compare decoded, as a device id decodes in any letter
+/// case; a `device` that does not decode names no device row.
+pub async fn review_devices(
+  changed_since: Option<chrono::DateTime<chrono::Utc>>,
+) -> mogh_error::Result<std::collections::HashSet<u128>> {
+  use cicada_client::entities::{
+    device::DeviceId, typeid::ResourceId as _,
+  };
+  let devices: Vec<String> = sqlx::query_scalar(
+    "SELECT config->'keys'->'params'->>'device' FROM trusted_issuers \
+    WHERE config->'keys'->>'source' = 'TokenReview' \
+      AND COALESCE(config->'keys'->'params'->>'device', '') <> '' \
+      AND ($1::timestamptz IS NULL OR updated_at >= $1)",
+  )
+  .bind(changed_since)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the review devices of trusted issuers")?;
+  Ok(
+    devices
+      .into_iter()
+      .filter_map(|device| DeviceId(device).to_u128().ok())
+      .collect(),
+  )
+}
+
 /// Returns the id of the stored row (the audit log's name for it).
 /// The row id is caller generated, so the reviewer credential can
 /// be encrypted (with the id as associated data) before the insert;

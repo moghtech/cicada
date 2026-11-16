@@ -26,6 +26,9 @@ pub struct SecretRecord {
   pub environment_name: String,
   /// Optional description for the secret.
   pub description: String,
+  /// The secret's own checkpoint retention, see
+  /// [SecretEntity::checkpoint_retention].
+  pub checkpoint_retention: Option<u32>,
   /// The key the secret's data is currently wrapped under — the
   /// environment's key, except mid key-rotation.
   pub encryption_key: Option<EncryptionKeyId>,
@@ -50,6 +53,7 @@ impl SecretRecord {
       environment: self.environment,
       environment_name: self.environment_name,
       description: self.description,
+      checkpoint_retention: self.checkpoint_retention,
       encryption_key: self.encryption_key,
       encryption_key_name: self.encryption_key_name,
       archived: self.archived,

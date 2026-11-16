@@ -2,12 +2,9 @@
 //! [lock_trees]), the destination and cycle checks of a reparent,
 //! moves, and the locked subtree walks moves and archives share.
 
-use cicada_client::{
-  api::write::MoveNode,
-  entities::{
-    filesystem::FilesystemId,
-    node::{NodeKind, NodeListItem},
-  },
+use cicada_client::entities::{
+  filesystem::FilesystemId,
+  node::{NodeId, NodeKind, NodeListItem},
 };
 use mogh_error::{
   AddStatusCode as _, StatusCode,
@@ -25,6 +22,10 @@ use crate::db::{
   },
   sql::{id_uuid, query_dyn},
 };
+
+/// The inode of every filesystem's root folder: the parent of its
+/// top level nodes, which no row holds.
+pub const ROOT_INODE: u64 = 1;
 
 /// # Node tree lock order
 ///
@@ -410,11 +411,15 @@ pub(super) async fn ensure_no_reparent_cycle(
   Ok(())
 }
 
-/// Moves a node under `body.parent` (the root when unset) of
-/// `body.filesystem` (the node's own when unset or equal: a plain
-/// reparent keeping every inode in the subtree, and any links to
-/// them, stable). `source` is the filesystem the caller authorized
-/// the move on (see [lock_node_on]).
+/// Moves the node `id` under the folder `parent` (an inode,
+/// [ROOT_INODE] for the root) of `destination`: across filesystems
+/// when it differs from `source`, else a plain reparent keeping
+/// every inode in the subtree, and any links to them, stable.
+/// `source` is the filesystem the caller authorized the move on
+/// (see [lock_node_on]). The caller resolves `parent` (MoveNode
+/// takes the root when the request names none) and authorizes the
+/// path it lands at with the same value: a default decided here
+/// apart from the check let a move land where nothing was checked.
 ///
 /// Everything the move decides on is read under its lock, in the
 /// move's transaction, in the order the tree's other writers take
@@ -433,22 +438,19 @@ pub(super) async fn ensure_no_reparent_cycle(
 /// filesystem onto the node in the new one, orphaning it, and an
 /// archived node was moved as if active.
 pub async fn move_node(
-  body: MoveNode,
+  id: &NodeId,
   source: &FilesystemId,
+  destination: &FilesystemId,
+  parent: u64,
 ) -> mogh_error::Result<NodeRecord> {
-  let new_parent = body.parent.unwrap_or(1) as i64;
-  let id = id_uuid(&body.id)?;
+  let new_parent = parent as i64;
+  let id = id_uuid(id)?;
   let source = id_uuid(source)?;
 
   // Normalize: a target filesystem equal to the node's own is a
   // simple reparent.
-  let cross_fs = body
-    .filesystem
-    .as_ref()
-    .map(id_uuid)
-    .transpose()?
-    .filter(|target| *target != source);
-  let dest_fs = cross_fs.unwrap_or(source);
+  let dest_fs = id_uuid(destination)?;
+  let cross_fs = (dest_fs != source).then_some(dest_fs);
 
   let mut tx = pool()
     .begin()

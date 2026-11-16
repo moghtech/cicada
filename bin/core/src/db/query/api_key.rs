@@ -9,9 +9,7 @@ use cicada_client::{
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 use sqlx::Row as _;
 
-use crate::db::sql::{
-  conflict_on_unique_violation, id_uuid, ids_uuid,
-};
+use crate::db::sql::{conflict_on_unique_violation, id_uuid};
 use crate::db::{
   pool,
   row::api_key_record,
@@ -175,12 +173,13 @@ pub async fn update_api_key(
   update_api_key_checked(body, |_| Ok(())).await
 }
 
-/// [update_api_key] once `check` passed on the credential's access as the
-/// update's transaction locked its row (see
-/// [super::owned_credential::lock_access]): what the update grants
-/// is decided on what it changes, not on an earlier read a
-/// concurrent update may have outdated. A key that does not exist
-/// is the update's 404, unchecked.
+/// [update_api_key] once `check` passed on the credential's access
+/// and owner as the update's transaction locked their rows (see
+/// [super::owned_credential::lock_access]): what the update grants,
+/// and who may make it, is decided on what it changes, not on an
+/// earlier read a concurrent update, promotion or regrouping may
+/// have outdated. A key that does not exist is the update's 404,
+/// unchecked.
 pub async fn update_api_key_checked(
   body: UpdateApiKey,
   check: impl FnOnce(
@@ -228,15 +227,25 @@ pub async fn delete_api_key_with_key(
     .status_code(StatusCode::UNAUTHORIZED)?
 }
 
+/// [batch_delete_api_keys_checked] without a check: the fixtures'.
+#[cfg(test)]
 pub async fn batch_delete_api_keys(
   ids: Vec<ApiKeyId>,
 ) -> mogh_error::Result<Vec<ApiKeyRecord>> {
-  let ids = ids_uuid(&ids)?;
-  sqlx::query("DELETE FROM api_keys WHERE id = ANY($1) RETURNING *")
-    .bind(ids)
-    .fetch_all(pool())
-    .await
-    .context("Failed to delete api keys")?
+  batch_delete_api_keys_checked(&ids, |_| Ok(true)).await
+}
+
+/// Deletes the api keys `ids` whose owner `permitted` accepts, on
+/// the owners' rows as the delete locked them (see
+/// [super::owned_credential::batch_delete_permitted]).
+pub async fn batch_delete_api_keys_checked(
+  ids: &[ApiKeyId],
+  permitted: impl Fn(
+    &super::owned_credential::Owner,
+  ) -> mogh_error::Result<bool>,
+) -> mogh_error::Result<Vec<ApiKeyRecord>> {
+  super::owned_credential::batch_delete_permitted(ids, permitted)
+    .await?
     .iter()
     .map(api_key_record)
     .collect()

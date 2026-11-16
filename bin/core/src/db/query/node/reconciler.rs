@@ -29,7 +29,7 @@ use super::{
     ensure_still_on, lock_destinations, lock_nodes, lock_trees,
   },
 };
-use crate::db::{pool, sql::id_uuid};
+use crate::db::{payload::payload_bytes, pool, sql::id_uuid};
 
 /// Where a node created by [create_nodes] goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +165,10 @@ pub async fn create_nodes(
         keys.push(Some(id_uuid(&file.encryption_key)?));
         data_keys.push(Some(file.data.key));
         data_key_nonces.push(Some(file.data.key_nonce));
-        data_datas.push(Some(file.data.data));
+        data_datas.push(Some(payload_bytes(
+          &file.data.data,
+          &file.data.data_nonce,
+        )?));
         data_data_nonces.push(Some(file.data.data_nonce));
         sizes.push(file.size as i64);
         synced_oids.push(file.synced_oid);
@@ -194,7 +197,7 @@ pub async fn create_nodes(
       n.synced_oid, $2, $2 \
     FROM UNNEST($3::uuid[], $4::bigint[], $5::bigint[], $6::text[], \
       $7::int4[], $8::text[], $9::text[], $10::uuid[], $11::text[], \
-      $12::text[], $13::text[], $14::text[], $15::bigint[], \
+      $12::text[], $13::bytea[], $14::text[], $15::bigint[], \
       $16::text[]) \
       AS n(id, inode, parent, name, perm, kind, interpolation, \
         encryption_key, data_key, data_key_nonce, data_data, \
@@ -220,7 +223,7 @@ pub async fn create_nodes(
   .await
   .context("Failed to create Nodes on database")?;
   crate::db::query::checkpoint::create_checkpoints_on(
-    &mut *tx,
+    &mut tx,
     checkpoints,
   )
   .await?;
@@ -375,7 +378,8 @@ pub async fn update_nodes_from_sync(
     keys.push(key);
     data_keys.push(write.data.key);
     data_key_nonces.push(write.data.key_nonce);
-    data_datas.push(write.data.data);
+    data_datas
+      .push(payload_bytes(&write.data.data, &write.data.data_nonce)?);
     data_data_nonces.push(write.data.data_nonce);
     sizes.push(write.size as i64);
     synced_oids.push(write.synced_oid);
@@ -391,7 +395,7 @@ pub async fn update_nodes_from_sync(
       size = w.size, synced_oid = w.synced_oid, perm = w.perm, \
       interpolation = COALESCE(w.interpolation, nodes.interpolation) \
     FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::text[], \
-      $5::text[], $6::text[], $7::bigint[], $8::text[], $9::int4[], \
+      $5::bytea[], $6::text[], $7::bigint[], $8::text[], $9::int4[], \
       $10::text[]) \
       AS w(id, encryption_key, data_key, data_key_nonce, data_data, \
         data_data_nonce, size, synced_oid, perm, interpolation) \
@@ -629,7 +633,7 @@ pub async fn update_files_checkpointed(
       keys.push(key);
       data_keys.push(data.key);
       data_key_nonces.push(data.key_nonce);
-      data_datas.push(data.data);
+      data_datas.push(payload_bytes(&data.data, &data.data_nonce)?);
       data_data_nonces.push(data.data_nonce);
       sizes.push(size as i64);
       checkpoints.extend(checkpoint);
@@ -648,7 +652,7 @@ pub async fn update_files_checkpointed(
         data_data_nonce = w.data_data_nonce, size = w.size, \
         synced_oid = NULL \
       FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::text[], \
-        $5::text[], $6::text[], $7::bigint[]) \
+        $5::bytea[], $6::text[], $7::bigint[]) \
         AS w(id, encryption_key, data_key, data_key_nonce, \
           data_data, data_data_nonce, size) \
       WHERE nodes.id = w.id",
@@ -665,7 +669,7 @@ pub async fn update_files_checkpointed(
     .context("Failed to update Node on database")?;
   }
   crate::db::query::checkpoint::create_checkpoints_on(
-    &mut *tx,
+    &mut tx,
     checkpoints,
   )
   .await?;

@@ -703,17 +703,23 @@ pub async fn get_policy(
   .and_then(|row| policy_record(&row))
 }
 
-/// The groups of each of the policies among `ids` (unknown ids are
-/// simply absent).
+/// The groups of each of the policies among `ids`, by id (unknown
+/// ids are simply absent).
 pub async fn groups_of(
   ids: &[Uuid],
-) -> mogh_error::Result<Vec<Vec<String>>> {
-  sqlx::query_scalar("SELECT groups FROM policies WHERE id = ANY($1)")
+) -> mogh_error::Result<Vec<(PolicyId, Vec<String>)>> {
+  Ok(
+    sqlx::query_as::<_, (Uuid, Vec<String>)>(
+      "SELECT id, groups FROM policies WHERE id = ANY($1)",
+    )
     .bind(ids)
     .fetch_all(pool())
     .await
-    .context("Failed to query the groups of policies")
-    .map_err(Into::into)
+    .context("Failed to query the groups of policies")?
+    .into_iter()
+    .map(|(id, groups)| (PolicyId::from_u128(id.as_u128()), groups))
+    .collect(),
+  )
 }
 
 /// The groups of the enabled policies holding a subtree entry

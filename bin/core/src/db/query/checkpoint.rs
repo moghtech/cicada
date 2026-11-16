@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 use crate::db::{
+  payload::payload_bytes,
   pool,
   records::CheckpointRecord,
   row::{
@@ -264,12 +265,15 @@ pub struct CreateCheckpointQuery {
   pub data: EncryptedData,
 }
 
-/// Insert a checkpoint. Takes the executor so callers can pair the
-/// insert with the entity's data update in one transaction.
-pub async fn create_checkpoint_on<'e>(
-  executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
-  body: CreateCheckpointQuery,
+/// Insert a checkpoint, then remove what the target's retention no
+/// longer keeps ([prune_checkpoints_on]). Takes the connection so
+/// callers can pair the two with the entity's data update in one
+/// transaction (the write's transaction).
+pub async fn create_checkpoint_on(
+  conn: &mut sqlx::PgConnection,
+  mut body: CreateCheckpointQuery,
 ) -> mogh_error::Result<CheckpointRecord> {
+  let target = body.target.clone();
   let (node_id, secret_id) = match &body.target {
     CheckpointTarget::Node(id) => (Some(id_uuid(id)?), None),
     CheckpointTarget::Secret(id) => (None, Some(id_uuid(id)?)),
@@ -277,6 +281,11 @@ pub async fn create_checkpoint_on<'e>(
   let mut insert =
     InsertBuilder::with_id("checkpoints", id_uuid(&body.id)?);
   insert.returning(String::from(CHECKPOINT_RECORD_COLS));
+  // A file's contents: the text form goes before the bytes are
+  // bound.
+  let text = std::mem::take(&mut body.data.data);
+  let data_data = payload_bytes(&text, &body.data.data_nonce)?;
+  drop(text);
   set_fields!(insert, body: {
     node_id => node_id,
     secret_id => secret_id,
@@ -285,26 +294,33 @@ pub async fn create_checkpoint_on<'e>(
     encryption_key => id_uuid(&body.encryption_key)?,
     data_key => body.data.key,
     data_key_nonce => body.data.key_nonce,
-    data_data => body.data.data,
+    data_data => data_data,
     data_data_nonce => body.data.data_nonce,
   });
-  insert
-    .fetch_created(executor)
+  let created = insert
+    .fetch_created(&mut *conn)
     .await
     .context("Failed to create Checkpoint on database")
-    .map(|row| checkpoint_record(&row))?
+    .map(|row| checkpoint_record(&row))??;
+  prune_checkpoints_on(conn, std::slice::from_ref(&target)).await?;
+  Ok(created)
 }
 
 /// [create_checkpoint_on] for several checkpoints (of distinct
 /// targets) in one statement, for the reconcilers' batched writes:
-/// each still gets its version from the insert trigger.
-pub async fn create_checkpoints_on<'e>(
-  executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+/// each still gets its version from the insert trigger, and the
+/// retention of each target is applied after the insert.
+pub async fn create_checkpoints_on(
+  conn: &mut sqlx::PgConnection,
   checkpoints: Vec<CreateCheckpointQuery>,
 ) -> mogh_error::Result<()> {
   if checkpoints.is_empty() {
     return Ok(());
   }
+  let targets = checkpoints
+    .iter()
+    .map(|checkpoint| checkpoint.target.clone())
+    .collect::<Vec<_>>();
   let len = checkpoints.len();
   let mut ids = Vec::with_capacity(len);
   let mut node_ids = Vec::with_capacity(len);
@@ -329,7 +345,10 @@ pub async fn create_checkpoints_on<'e>(
     keys.push(id_uuid(&checkpoint.encryption_key)?);
     data_keys.push(checkpoint.data.key);
     data_key_nonces.push(checkpoint.data.key_nonce);
-    data_datas.push(checkpoint.data.data);
+    data_datas.push(payload_bytes(
+      &checkpoint.data.data,
+      &checkpoint.data.data_nonce,
+    )?);
     data_data_nonces.push(checkpoint.data.data_nonce);
   }
   sqlx::query(
@@ -338,7 +357,7 @@ pub async fn create_checkpoints_on<'e>(
       data_data, data_data_nonce, created_at, updated_at) \
     SELECT c.*, $11, $11 \
     FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], \
-      $5::text[], $6::uuid[], $7::text[], $8::text[], $9::text[], \
+      $5::text[], $6::uuid[], $7::text[], $8::text[], $9::bytea[], \
       $10::text[]) \
       AS c(id, node_id, secret_id, name, description, \
         encryption_key, data_key, data_key_nonce, data_data, \
@@ -355,10 +374,228 @@ pub async fn create_checkpoints_on<'e>(
   .bind(data_datas)
   .bind(data_data_nonces)
   .bind(chrono::Utc::now())
-  .execute(executor)
+  .execute(&mut *conn)
   .await
   .context("Failed to create Checkpoints on database")?;
+  prune_checkpoints_on(conn, &targets).await?;
   Ok(())
+}
+
+// ==== RETENTION ====
+//
+// A target keeps its newest N unnamed checkpoints, N its resolved
+// retention: a secret's own, else its environment's, else Core's
+// `default_checkpoint_retention`; a file's own, else the nearest
+// folder's above it, else its filesystem's, else Core's. 0 keeps
+// every checkpoint. Each checkpoint write applies it to its target
+// in the same transaction, so a lowered value prunes a target at
+// its next checkpoint. Named checkpoints are never removed by it
+// and do not count.
+
+tokio::task_local! {
+  /// The checkpoints the retention removed while the future
+  /// [collect_pruned] runs was running, for its audit records.
+  static PRUNED: std::cell::RefCell<Vec<Uuid>>;
+}
+
+/// Runs `request`, and hands back with its output the checkpoints
+/// the retention removed on the way: ids of rows a transaction
+/// removed, which may have rolled back after (the caller's audit
+/// record keeps the ones that are gone, see
+/// [crate::audit::record_pruned_checkpoints]). Outside it, the
+/// retention removes all the same and collects nothing.
+pub async fn collect_pruned<F: std::future::Future>(
+  request: F,
+) -> (F::Output, Vec<CheckpointId>) {
+  PRUNED
+    .scope(std::cell::RefCell::new(Vec::new()), async move {
+      let output = request.await;
+      let pruned = PRUNED.with(|pruned| pruned.take());
+      (
+        output,
+        pruned
+          .into_iter()
+          .map(|id| CheckpointId::from_u128(id.as_u128()))
+          .collect(),
+      )
+    })
+    .await
+}
+
+/// Of `ids`, those still in the table (tombstones included): what
+/// the audit record of a retention leaves out, see
+/// [crate::audit::record_pruned_checkpoints].
+pub async fn existing_ids(
+  ids: &[Uuid],
+) -> mogh_error::Result<std::collections::HashSet<Uuid>> {
+  Ok(
+    sqlx::query_scalar::<_, Uuid>(
+      "SELECT id FROM checkpoints WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query database for checkpoints")?
+    .into_iter()
+    .collect(),
+  )
+}
+
+/// A DELETE of checkpoints for good, as DeleteCheckpoint and the
+/// retention remove them: the rows `selection` (a predicate on the
+/// row `c`, after the `with` clause) picks, but never a tombstone
+/// nor a target's newest checkpoint (see [ensure_not_newest]), so
+/// the version numbers of the others, and the version the Vault
+/// compatible API serves, never change.
+fn delete_checkpoints_sql(
+  with: &str,
+  selection: &str,
+  returning: &str,
+) -> String {
+  format!(
+    "{with} DELETE FROM checkpoints c
+     WHERE {selection}
+       AND c.destroyed_at IS NULL
+       AND EXISTS(
+         SELECT 1 FROM checkpoints n
+         WHERE (n.secret_id = c.secret_id OR n.node_id = c.node_id)
+           AND n.version > c.version
+       )
+     RETURNING {returning}"
+  )
+}
+
+/// The resolved retention (`resolved(target, keep)`) of each secret
+/// in `$1`, Core's default `$2`.
+const SECRET_RETENTION: &str = "resolved AS (
+  SELECT s.id AS target,
+    COALESCE(s.checkpoint_retention, e.checkpoint_retention, $2)
+      AS keep
+  FROM secrets s JOIN environments e ON e.id = s.environment
+  WHERE s.id = ANY($1)
+)";
+
+/// The resolved retention (`resolved(target, keep)`) of each node in
+/// `$1`, Core's default `$2`: the walk up its folders stops at the
+/// first with a value (the root, inode 1, has no row), and the
+/// CYCLE clause ends it on a corrupt parent loop.
+const NODE_RETENTION: &str = "up AS (
+  SELECT n.id AS target, n.filesystem, n.parent,
+    n.checkpoint_retention AS keep
+  FROM nodes n WHERE n.id = ANY($1)
+  UNION ALL
+  SELECT up.target, up.filesystem, p.parent, p.checkpoint_retention
+  FROM up JOIN nodes p
+    ON p.filesystem = up.filesystem AND p.inode = up.parent
+  WHERE up.keep IS NULL AND up.parent > 1
+) CYCLE target, parent SET looped USING trail,
+resolved AS (
+  SELECT DISTINCT ON (up.target) up.target,
+    COALESCE(up.keep, f.checkpoint_retention, $2) AS keep
+  FROM up JOIN filesystems f ON f.id = up.filesystem
+  ORDER BY up.target, up.keep IS NULL
+)";
+
+/// The target's resolved retention, as the prune of its next
+/// checkpoint applies it (see the RETENTION notes): 0 keeps every
+/// checkpoint. None for a target that does not exist.
+pub async fn resolved_retention(
+  target: &CheckpointTarget,
+) -> mogh_error::Result<Option<u32>> {
+  let (resolve, id) = match target {
+    CheckpointTarget::Secret(id) => (SECRET_RETENTION, id_uuid(id)?),
+    CheckpointTarget::Node(id) => (NODE_RETENTION, id_uuid(id)?),
+  };
+  let default = i32::try_from(
+    crate::config::core_config().default_checkpoint_retention,
+  )
+  .unwrap_or(i32::MAX);
+  let keep = sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(
+    format!("WITH RECURSIVE {resolve} SELECT keep FROM resolved"),
+  ))
+  .bind(vec![id])
+  .bind(default)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to resolve the checkpoint retention")?;
+  Ok(keep.map(|keep| u32::try_from(keep).unwrap_or_default()))
+}
+
+/// Applies the retention of each target ([prune_checkpoints_with],
+/// with Core's `default_checkpoint_retention`), on the connection
+/// of the checkpoint write. Returns how many checkpoints it
+/// removed.
+pub async fn prune_checkpoints_on(
+  conn: &mut sqlx::PgConnection,
+  targets: &[CheckpointTarget],
+) -> mogh_error::Result<u64> {
+  prune_checkpoints_with(
+    conn,
+    targets,
+    crate::config::core_config().default_checkpoint_retention,
+  )
+  .await
+}
+
+/// Removes, of each target, the unnamed checkpoints beyond its
+/// newest N unnamed ones, N its resolved retention with `default`
+/// as Core's (see the RETENTION notes above), the way
+/// DeleteCheckpoint removes one ([delete_checkpoints_sql]). The
+/// statement re-checks the name on each row it removes: a
+/// checkpoint named meanwhile stays. Returns how many it removed,
+/// and adds their ids to the request's [collect_pruned].
+pub async fn prune_checkpoints_with(
+  conn: &mut sqlx::PgConnection,
+  targets: &[CheckpointTarget],
+  default: u32,
+) -> mogh_error::Result<u64> {
+  let mut secrets = Vec::new();
+  let mut nodes = Vec::new();
+  for target in targets {
+    match target {
+      CheckpointTarget::Secret(id) => secrets.push(id_uuid(id)?),
+      CheckpointTarget::Node(id) => nodes.push(id_uuid(id)?),
+    }
+  }
+  let default = i32::try_from(default).unwrap_or(i32::MAX);
+  let mut removed = Vec::new();
+  for (column, ids, resolve) in [
+    ("secret_id", secrets, SECRET_RETENTION),
+    ("node_id", nodes, NODE_RETENTION),
+  ] {
+    if ids.is_empty() {
+      continue;
+    }
+    let with = format!(
+      "WITH RECURSIVE {resolve},
+       ranked AS (
+         SELECT c.id, r.keep, row_number() OVER (
+           PARTITION BY c.{column} ORDER BY c.version DESC
+         ) AS rank
+         FROM checkpoints c JOIN resolved r ON c.{column} = r.target
+         WHERE r.keep > 0 AND c.name = '' AND c.destroyed_at IS NULL
+           AND c.{column} IS NOT NULL
+       )"
+    );
+    let ids = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(
+      delete_checkpoints_sql(
+        &with,
+        "c.id IN (SELECT id FROM ranked WHERE rank > keep) \
+        AND c.name = ''",
+        "c.id",
+      ),
+    ))
+    .bind(ids)
+    .bind(default)
+    .fetch_all(&mut *conn)
+    .await
+    .context("Failed to apply the checkpoint retention")?;
+    removed.extend(ids);
+  }
+  let count = removed.len() as u64;
+  let _ =
+    PRUNED.try_with(|pruned| pruned.borrow_mut().extend(removed));
+  Ok(count)
 }
 
 pub async fn update_checkpoint(
@@ -399,7 +636,7 @@ pub async fn update_checkpoint_data(
     "checkpoints",
     id_uuid(&encryption_key)?,
     data,
-  );
+  )?;
   update.returning(String::from(CHECKPOINT_RECORD_COLS));
   let row = update
     .fetch_updated_if(
@@ -475,19 +712,18 @@ async fn ensure_not_newest(
   )
 }
 
-/// The newest-checkpoint guard of [ensure_not_newest], repeated on
-/// the delete statement itself. Tombstones are left alone, like by
-/// every native write.
-const DELETE_NOT_NEWEST: &str = "DELETE FROM checkpoints c
-  WHERE c.id = ANY($1)
-    AND c.destroyed_at IS NULL
-    AND EXISTS(
-      SELECT 1 FROM checkpoints n
-      WHERE (n.secret_id = c.secret_id OR n.node_id = c.node_id)
-        AND n.version > c.version
-    )
-  RETURNING c.*, (SELECT k.name FROM encryption_keys k
-    WHERE k.id = c.encryption_key) AS encryption_key_name";
+/// The delete of `$1`'s checkpoints ([delete_checkpoints_sql]): the
+/// newest-checkpoint guard of [ensure_not_newest], repeated on the
+/// statement itself. Tombstones are left alone, like by every
+/// native write.
+fn delete_not_newest() -> String {
+  delete_checkpoints_sql(
+    "",
+    "c.id = ANY($1)",
+    "c.*, (SELECT k.name FROM encryption_keys k \
+    WHERE k.id = c.encryption_key) AS encryption_key_name",
+  )
+}
 
 /// Deletes a checkpoint for good (checkpoints are not archived).
 /// A target's newest checkpoint is refused (400, see
@@ -497,7 +733,7 @@ pub async fn delete_checkpoint(
 ) -> mogh_error::Result<CheckpointRecord> {
   let id = parse_id::<CheckpointId>(&id)?;
   ensure_not_newest(&[id]).await?;
-  sqlx::query(DELETE_NOT_NEWEST)
+  query_dyn(delete_not_newest())
     .bind(vec![id])
     .fetch_optional(pool())
     .await
@@ -516,7 +752,7 @@ pub async fn batch_delete_checkpoints(
 ) -> mogh_error::Result<Vec<CheckpointRecord>> {
   let ids = ids_uuid(&ids)?;
   ensure_not_newest(&ids).await?;
-  sqlx::query(DELETE_NOT_NEWEST)
+  query_dyn(delete_not_newest())
     .bind(ids)
     .fetch_all(pool())
     .await
@@ -642,8 +878,8 @@ pub async fn checkpoint_at_version(
 /// skipped. Returns the destroyed checkpoint ids for the audit
 /// trail.
 ///
-/// The target's newest checkpoint is never destroyed, like
-/// [DELETE_NOT_NEWEST]: the caller refuses the current version
+/// The target's newest checkpoint is never destroyed, like by
+/// [delete_not_newest]: the caller refuses the current version
 /// up front (a clear 400), and the statement repeats the guard,
 /// so a destroy racing the write of a new version cannot destroy
 /// that version, and the current version is always readable. A

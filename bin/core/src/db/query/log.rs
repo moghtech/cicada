@@ -2,6 +2,8 @@ use cicada_client::entities::{
   ClientType, Iso8601Timestamp,
   log::{LogOperation, LogRecord, LogSortBy, LogTargetKind},
 };
+use std::collections::{HashMap, HashSet};
+
 use mogh_error::anyhow::Context as _;
 use uuid::Uuid;
 
@@ -949,6 +951,18 @@ pub async fn target_name(
   kind: LogTargetKind,
   id: Uuid,
 ) -> mogh_error::Result<Option<String>> {
+  Ok(target_names(kind, &[id]).await?.remove(&id))
+}
+
+/// [target_name] for many resources of one kind, in one query: the
+/// names by id, an id without a row (or a name) absent.
+pub async fn target_names(
+  kind: LogTargetKind,
+  ids: &[Uuid],
+) -> mogh_error::Result<HashMap<Uuid, String>> {
+  if ids.is_empty() {
+    return Ok(HashMap::new());
+  }
   let (table, col) = match kind {
     LogTargetKind::Filesystem => ("filesystems", "name"),
     LogTargetKind::Node => ("nodes", "name"),
@@ -977,27 +991,32 @@ pub async fn target_name(
     LogTargetKind::ApiToken => ("api_tokens", "name"),
     LogTargetKind::SigningKey => ("signing_keys", "name"),
   };
-  Ok(
-    sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
-      "SELECT {col} FROM {table} WHERE id = $1"
-    )))
-    .bind(id)
-    .fetch_optional(pool())
+  let names =
+    sqlx::query_as::<_, (Uuid, Option<String>)>(sqlx::AssertSqlSafe(
+      format!("SELECT id, {col} FROM {table} WHERE id = ANY($1)"),
+    ))
+    .bind(ids)
+    .fetch_all(pool())
     .await
-    .context("Failed to query audit target name")?,
+    .context("Failed to query audit target names")?;
+  Ok(
+    names
+      .into_iter()
+      .filter_map(|(id, name)| Some((id, name?)))
+      .collect(),
   )
 }
 
-/// Whether an archivable audit target still exists in archived
-/// state. Refines Delete audit records after the request resolves:
-/// deleting an active resource archives it (the row survives with
-/// archived set), deleting an archived one removes it permanently
-/// (the row is gone). Kinds without an archive stage are never
-/// archived.
-pub async fn target_archived(
+/// Which of the archivable audit targets `ids` (of one kind) still
+/// exist in archived state, in one query. Refines Delete audit
+/// records after the request resolves: deleting an active resource
+/// archives it (the row survives with archived set), deleting an
+/// archived one removes it permanently (the row is gone). Kinds
+/// without an archive stage are never archived.
+pub async fn targets_archived(
   kind: LogTargetKind,
-  id: Uuid,
-) -> mogh_error::Result<bool> {
+  ids: &[Uuid],
+) -> mogh_error::Result<HashSet<Uuid>> {
   let table = match kind {
     LogTargetKind::Filesystem => "filesystems",
     LogTargetKind::Node => "nodes",
@@ -1005,17 +1024,22 @@ pub async fn target_archived(
     LogTargetKind::Secret => "secrets",
     LogTargetKind::Provider => "providers",
     LogTargetKind::EncryptionKey => "encryption_keys",
-    _ => return Ok(false),
+    _ => return Ok(HashSet::new()),
   };
+  if ids.is_empty() {
+    return Ok(HashSet::new());
+  }
   Ok(
-    sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
-      "SELECT archived IS NOT NULL FROM {table} WHERE id = $1"
+    sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(
+      "SELECT id FROM {table} \
+      WHERE id = ANY($1) AND archived IS NOT NULL"
     )))
-    .bind(id)
-    .fetch_optional(pool())
+    .bind(ids)
+    .fetch_all(pool())
     .await
     .context("Failed to query audit target archived state")?
-    .unwrap_or(false),
+    .into_iter()
+    .collect(),
   )
 }
 
@@ -1025,16 +1049,32 @@ pub async fn target_archived(
 pub async fn secret_audit_info(
   id: Uuid,
 ) -> mogh_error::Result<Option<(String, Uuid, String)>> {
+  Ok(secret_audit_infos(&[id]).await?.remove(&id))
+}
+
+/// [secret_audit_info] for many secrets, in one query, by id.
+pub async fn secret_audit_infos(
+  ids: &[Uuid],
+) -> mogh_error::Result<HashMap<Uuid, (String, Uuid, String)>> {
+  if ids.is_empty() {
+    return Ok(HashMap::new());
+  }
+  let infos = sqlx::query_as::<_, (Uuid, String, Uuid, String)>(
+    "SELECT s.id, s.name, s.environment, e.path \
+     FROM secrets s JOIN environments e ON e.id = s.environment \
+     WHERE s.id = ANY($1)",
+  )
+  .bind(ids)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query secrets for audit info")?;
   Ok(
-    sqlx::query_as::<_, (String, Uuid, String)>(
-      "SELECT s.name, s.environment, e.path \
-       FROM secrets s JOIN environments e ON e.id = s.environment \
-       WHERE s.id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to query secret for audit info")?,
+    infos
+      .into_iter()
+      .map(|(id, name, environment, path)| {
+        (id, (name, environment, path))
+      })
+      .collect(),
   )
 }
 
@@ -1046,15 +1086,31 @@ pub async fn secret_audit_info(
 pub async fn node_audit_info(
   id: Uuid,
 ) -> mogh_error::Result<Option<(String, Uuid, bool)>> {
+  Ok(node_audit_infos(&[id]).await?.remove(&id))
+}
+
+/// [node_audit_info] for many nodes, in one query, by id.
+pub async fn node_audit_infos(
+  ids: &[Uuid],
+) -> mogh_error::Result<HashMap<Uuid, (String, Uuid, bool)>> {
+  if ids.is_empty() {
+    return Ok(HashMap::new());
+  }
+  let infos = sqlx::query_as::<_, (Uuid, String, Uuid, bool)>(
+    "SELECT id, name, filesystem, kind = 'Folder' \
+     FROM nodes WHERE id = ANY($1)",
+  )
+  .bind(ids)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query nodes for audit info")?;
   Ok(
-    sqlx::query_as::<_, (String, Uuid, bool)>(
-      "SELECT name, filesystem, kind = 'Folder' \
-       FROM nodes WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to query node for audit info")?,
+    infos
+      .into_iter()
+      .map(|(id, name, filesystem, folder)| {
+        (id, (name, filesystem, folder))
+      })
+      .collect(),
   )
 }
 

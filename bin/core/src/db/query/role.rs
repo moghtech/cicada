@@ -7,7 +7,10 @@
 use cicada_client::entities::{
   capability::Capability,
   policy::{PolicyId, PolicyRecord},
-  role::{BUILTIN_ROLES, RoleEntity, RoleId, builtin_role},
+  role::{
+    BUILTIN_ROLES, RETIRED_BUILTIN_ROLES, RoleEntity, RoleId,
+    builtin_role,
+  },
   typeid::ResourceId as _,
 };
 use mogh_error::{
@@ -42,19 +45,53 @@ fn capability_names(capabilities: &[Capability]) -> Vec<String> {
     .collect()
 }
 
+/// What [sync_roles] writes to the row of one built-in role.
+pub(crate) struct BuiltinDefinition<'a> {
+  pub name: &'a str,
+  pub description: &'a str,
+  /// Flattened: the includes' capabilities included.
+  pub capabilities: &'a [Capability],
+}
+
 /// Writes every built-in role's definition ([BUILTIN_ROLES]) to its
-/// row: a missing one is created, one whose `auto_update` holds is
-/// reset to it (an upgrade changing a built-in reaches every policy
-/// granting it), an edited one is left as it is. A custom role
-/// holding the name of a built-in role added since keeps it, and
-/// the built-in role is missing until it is renamed (logged). A
-/// built-in row whose name the table no longer has (a role dropped
-/// or renamed since) becomes a custom role with what it holds: the
-/// policies granting it keep their grants, and it can be edited or
-/// deleted like any custom role (logged). Runs at startup, before
-/// the base policy grants the `base` role.
+/// row and retires the names of [RETIRED_BUILTIN_ROLES]. Runs at
+/// startup, before the base policy grants the `base` role. See
+/// [sync_roles].
 pub async fn sync_builtin_roles() -> mogh_error::Result<()> {
-  for role in BUILTIN_ROLES {
+  let defined = BUILTIN_ROLES
+    .iter()
+    .map(|role| BuiltinDefinition {
+      name: role.name,
+      description: role.description,
+      capabilities: role.flattened(),
+    })
+    .collect::<Vec<_>>();
+  sync_roles(&defined, RETIRED_BUILTIN_ROLES).await
+}
+
+/// Writes each definition to its row: a missing one is created, one
+/// whose `auto_update` holds is reset to it (an upgrade changing a
+/// built-in reaches every policy granting it), an edited one is left
+/// as it is. A custom role holding the name of a built-in role added
+/// since keeps it, and the built-in role is missing until it is
+/// renamed (logged).
+///
+/// A built-in row of a `retired` name (a role dropped or renamed
+/// since) becomes a custom role with what it holds: the policies
+/// granting it keep their grants, and it can be edited or deleted
+/// like any custom role (logged). A built-in row of a name neither
+/// list has is a newer version's, which ran on the database before a
+/// downgrade within the compatibility level. It stays as it is
+/// (logged), because retiring it would be for good: the newer
+/// version's sync resets only built-in rows, so after the upgrade
+/// back its role would stay custom, and policies could no longer
+/// grant it by its name. Its policies keep their grants meanwhile,
+/// which the row's capabilities give.
+pub(crate) async fn sync_roles(
+  defined: &[BuiltinDefinition<'_>],
+  retired: &[&str],
+) -> mogh_error::Result<()> {
+  for role in defined {
     let builtin = sqlx::query_scalar::<_, bool>(
       "INSERT INTO roles (id, name, description, capabilities,
          builtin, auto_update, created_at, updated_at)
@@ -72,7 +109,7 @@ pub async fn sync_builtin_roles() -> mogh_error::Result<()> {
     .bind(new_id())
     .bind(role.name)
     .bind(role.description)
-    .bind(capability_names(role.flattened()))
+    .bind(capability_names(role.capabilities))
     .fetch_optional(pool())
     .await
     .with_context(|| {
@@ -97,17 +134,13 @@ pub async fn sync_builtin_roles() -> mogh_error::Result<()> {
       );
     }
   }
-  let names = BUILTIN_ROLES
-    .iter()
-    .map(|role| role.name)
-    .collect::<Vec<_>>();
   let retired = sqlx::query_scalar::<_, String>(
     "UPDATE roles SET builtin = FALSE, auto_update = FALSE,
        updated_at = now()
-     WHERE builtin AND name <> ALL($1)
+     WHERE builtin AND name = ANY($1)
      RETURNING name",
   )
-  .bind(&names)
+  .bind(retired)
   .fetch_all(pool())
   .await
   .context("Failed to retire built-in roles")?;
@@ -116,6 +149,23 @@ pub async fn sync_builtin_roles() -> mogh_error::Result<()> {
       "The built-in role '{name}' is no longer built in: it is a \
       custom role now, keeping its capabilities and the policies \
       granting it. Edit or delete it like any custom role"
+    );
+  }
+  let names =
+    defined.iter().map(|role| role.name).collect::<Vec<_>>();
+  let newer = sqlx::query_scalar::<_, String>(
+    "SELECT name FROM roles WHERE builtin AND name <> ALL($1)
+     ORDER BY name",
+  )
+  .bind(&names)
+  .fetch_all(pool())
+  .await
+  .context("Failed to read the built-in roles")?;
+  if !newer.is_empty() {
+    info!(
+      "Built-in roles of a newer Cicada version, left as they are: \
+      {}",
+      newer.join(", ")
     );
   }
   Ok(())
@@ -280,11 +330,21 @@ pub async fn update_role_checked(
       .then(|| builtin_role(&role.name))
       .flatten()
       .with_context(|| {
-        format!(
-          "Role '{}' is a custom role: only a built-in role resets \
-          to its definition",
-          role.name
-        )
+        if role.builtin {
+          // A newer version's role, left by sync_roles: this
+          // version has no definition to reset it to.
+          format!(
+            "Role '{}' is a built-in role of a newer Cicada version: \
+            this version does not know its definition",
+            role.name
+          )
+        } else {
+          format!(
+            "Role '{}' is a custom role: only a built-in role resets \
+            to its definition",
+            role.name
+          )
+        }
       })
       .status_code(StatusCode::BAD_REQUEST)?;
     (

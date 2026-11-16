@@ -39,6 +39,9 @@ pub struct NodeRecord {
   /// - `"Enabled"`
   /// - `"Disabled"`
   pub checkpointing: CheckpointingMode,
+  /// The node's own checkpoint retention, see
+  /// [NodeListItem::checkpoint_retention].
+  pub checkpoint_retention: Option<u32>,
   /// The interpolation mode
   pub interpolation: InterpolationMode,
   /// The encryption key used with data
@@ -77,6 +80,7 @@ impl NodeRecord {
       perm: self.perm,
       kind: self.kind,
       checkpointing: self.checkpointing,
+      checkpoint_retention: self.checkpoint_retention,
       interpolation: self.interpolation,
       encryption_key: self.encryption_key.clone(),
       encryption_key_name: self.encryption_key_name.clone(),
@@ -98,6 +102,7 @@ impl NodeRecord {
       perm: self.perm,
       kind: self.kind,
       checkpointing: self.checkpointing,
+      checkpoint_retention: self.checkpoint_retention,
       interpolation: self.interpolation,
       archived: self.archived,
       created_at: self.created_at,

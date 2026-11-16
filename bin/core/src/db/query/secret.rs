@@ -23,9 +23,13 @@ use crate::db::sql::{
   parse_id,
 };
 use crate::db::{
+  payload::payload_bytes,
   pool,
   records::SecretRecord,
-  row::{SECRET_LIST_COLS, secret_list_item, secret_record},
+  row::{
+    SECRET_LIST_COLS, listed_secret_item, secret_list_item,
+    secret_record,
+  },
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
     UpdateBuilder, bind_terms, encrypted_data_update, query_dyn,
@@ -130,6 +134,101 @@ pub async fn list_secrets(
   .context("Failed to query database for secrets")?
   .iter()
   .map(secret_list_item)
+  .collect()
+}
+
+/// A name one of an environment's secret mappings serves, for
+/// [list_secrets_with_mapped].
+pub struct MappedName {
+  pub environment: Uuid,
+  pub name: String,
+  pub mapping: Uuid,
+}
+
+/// [list_secrets] with the names the environments' secret mappings
+/// serve (`mapped`, see `ListSecrets`) as rows of the same listing:
+/// one query over the stored secrets and the mapped names, so the
+/// terms, the sort (Postgres' own collation for the names, the
+/// mapping's timestamps for a mapped row) and the page treat both
+/// alike. A stored active secret of the environment outranks a
+/// mapped name it shares (left out here, as in the env file
+/// export). `mapped` holds each name once per environment (the
+/// caller keeps the lowest mapping position's). Without mapped
+/// names it is [list_secrets] itself.
+pub async fn list_secrets_with_mapped(
+  environments: &[EnvironmentId],
+  mapped: &[MappedName],
+  terms: &[String],
+  page: Page,
+  sort: Sort<SecretSortBy>,
+) -> mogh_error::Result<Vec<SecretListItem>> {
+  if mapped.is_empty() {
+    return list_secrets(environments, terms, page, sort).await;
+  }
+  let (limit, offset) = page.binds();
+  let order = sort.order();
+  let terms_sql = terms_clause("secrets.name", 7, terms);
+  let environments_sql = if environments.is_empty() {
+    ""
+  } else {
+    " AND secrets.environment = ANY($1)"
+  };
+  let (mapped_environments, (names, mappings)): (
+    Vec<Uuid>,
+    (Vec<&str>, Vec<Uuid>),
+  ) = mapped
+    .iter()
+    .map(|name| {
+      (name.environment, (name.name.as_str(), name.mapping))
+    })
+    .unzip();
+  bind_terms(
+    query_dyn(format!(
+      "WITH mapped AS (
+         SELECT * FROM unnest($4::uuid[], $5::text[], $6::uuid[])
+           AS m(environment, name, mapping)
+       ),
+       listed AS (
+         SELECT {SECRET_LIST_COLS},
+           NULL::uuid AS mapping, NULL::text AS mapping_name
+         FROM secrets
+         WHERE secrets.archived IS NULL
+           {environments_sql}
+         UNION ALL
+         SELECT NULL::uuid, m.name, m.environment, '',
+           NULL::integer, NULL::uuid, NULL::timestamptz,
+           sm.created_at, sm.updated_at, NULL::text,
+           m.mapping, sm.name
+         FROM mapped m
+         JOIN secret_mappings sm ON sm.id = m.mapping
+         WHERE NOT EXISTS (
+           SELECT 1 FROM secrets s
+           WHERE s.environment = m.environment AND s.name = m.name
+             AND s.archived IS NULL
+         )
+       )
+       SELECT secrets.*, e.path AS environment_name
+       FROM listed secrets
+       JOIN environments e ON e.id = secrets.environment
+       WHERE e.archived IS NULL
+         {terms_sql}
+       ORDER BY {order}, LOWER(secrets.name), secrets.name,
+         secrets.environment
+       LIMIT NULLIF($2, 0) OFFSET $3"
+    ))
+    .bind(ids_uuid(environments)?)
+    .bind(limit)
+    .bind(offset)
+    .bind(mapped_environments)
+    .bind(names.into_iter().map(String::from).collect::<Vec<_>>())
+    .bind(mappings),
+    terms,
+  )
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for secrets")?
+  .iter()
+  .map(listed_secret_item)
   .collect()
 }
 
@@ -250,6 +349,10 @@ pub struct CreateSecretQuery {
   pub name: String,
   pub environment: EnvironmentId,
   pub description: String,
+  /// The secret's own checkpoint retention, None inherits (checked
+  /// by the handler, see
+  /// `api::write::checkpoint::checked_retention`).
+  pub checkpoint_retention: Option<u32>,
 }
 
 /// A new secret's value, inserted along with its row by
@@ -421,7 +524,7 @@ pub async fn create_secret_without_data(
 /// `create_secret_without_data`).
 async fn insert_secret(
   body: CreateSecretQuery,
-  data: Option<CreateSecretData>,
+  mut data: Option<CreateSecretData>,
 ) -> mogh_error::Result<SecretRecord> {
   let mut tx = pool()
     .begin()
@@ -465,13 +568,21 @@ async fn insert_secret(
     name,
     environment => id_uuid(&body.environment)?,
     description,
+    checkpoint_retention => body
+      .checkpoint_retention
+      .map(|value| i32::try_from(value).unwrap_or(i32::MAX)),
   });
-  if let Some(data) = &data {
+  if let Some(data) = &mut data {
+    // The value as the row stores it; the text form is not needed
+    // past this point (the record is read back).
+    let text = std::mem::take(&mut data.data.data);
+    let bytes = payload_bytes(&text, &data.data.data_nonce)?;
+    drop(text);
     insert
       .set("encryption_key", id_uuid(&data.encryption_key)?)
       .set("data_key", data.data.key.clone())
       .set("data_key_nonce", data.data.key_nonce.clone())
-      .set("data_data", data.data.data.clone())
+      .set("data_data", bytes)
       .set("data_data_nonce", data.data.data_nonce.clone());
   }
   insert.returning(record_cols());
@@ -481,11 +592,8 @@ async fn insert_secret(
     .context("Failed to create Secret on database")
     .map(|row| secret_record(&row))??;
   if let Some(data) = data {
-    super::checkpoint::create_checkpoint_on(
-      &mut *tx,
-      data.checkpoint,
-    )
-    .await?;
+    super::checkpoint::create_checkpoint_on(&mut tx, data.checkpoint)
+      .await?;
   }
   tx.commit()
     .await
@@ -558,6 +666,10 @@ pub async fn update_secret(
       body.environment.as_ref().map(id_uuid).transpose()?,
     description => body.description.clone(),
   });
+  update.set_retention(
+    body.checkpoint_retention,
+    body.clear_checkpoint_retention,
+  );
   update
     .fetch_updated(id, &mut *tx)
     .await
@@ -675,7 +787,7 @@ pub async fn update_secret_data_checkpointed(
   }
   let secret =
     update_secret_data_on(&mut *tx, id, encryption_key, data).await?;
-  super::checkpoint::create_checkpoint_on(&mut *tx, checkpoint)
+  super::checkpoint::create_checkpoint_on(&mut tx, checkpoint)
     .await?;
   tx.commit()
     .await
@@ -691,8 +803,11 @@ pub async fn update_secret_data_on<'e>(
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<SecretRecord> {
-  let mut update =
-    encrypted_data_update("secrets", id_uuid(&encryption_key)?, data);
+  let mut update = encrypted_data_update(
+    "secrets",
+    id_uuid(&encryption_key)?,
+    data,
+  )?;
   update.returning(record_cols());
   update
     .fetch_updated(id_uuid(&id)?, executor)
@@ -741,8 +856,11 @@ pub async fn update_secret_envelope(
     .context("No secret found with given ID")
     .status_code(StatusCode::NOT_FOUND)?;
   ensure_active_on(&mut tx, &name, archived, environment).await?;
-  let mut update =
-    encrypted_data_update("secrets", id_uuid(&encryption_key)?, data);
+  let mut update = encrypted_data_update(
+    "secrets",
+    id_uuid(&encryption_key)?,
+    data,
+  )?;
   update.returning(record_cols());
   let row = update
     .fetch_updated_if(

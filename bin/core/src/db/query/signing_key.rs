@@ -14,7 +14,7 @@ use crate::db::{
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
     UpdateBuilder, bind_terms, conflict_on_unique_violation, id_uuid,
-    ids_uuid, query_dyn, set_fields, set_opt_fields, terms_clause,
+    query_dyn, set_fields, set_opt_fields, terms_clause,
   },
 };
 
@@ -212,12 +212,13 @@ pub async fn update_signing_key(
   update_signing_key_checked(body, |_| Ok(())).await
 }
 
-/// [update_signing_key] once `check` passed on the credential's access as the
-/// update's transaction locked its row (see
-/// [super::owned_credential::lock_access]): what the update grants
-/// is decided on what it changes, not on an earlier read a
-/// concurrent update may have outdated. A key that does not exist
-/// is the update's 404, unchecked.
+/// [update_signing_key] once `check` passed on the credential's
+/// access and owner as the update's transaction locked their rows
+/// (see [super::owned_credential::lock_access]): what the update
+/// grants, and who may make it, is decided on what it changes, not
+/// on an earlier read a concurrent update, promotion or regrouping
+/// may have outdated. A key that does not exist is the update's
+/// 404, unchecked.
 pub async fn update_signing_key_checked(
   body: UpdateSigningKey,
   check: impl FnOnce(
@@ -269,18 +270,18 @@ pub async fn delete_signing_key_with_public_key(
   .status_code(StatusCode::NOT_FOUND)?
 }
 
-pub async fn batch_delete_signing_keys(
-  ids: Vec<SigningKeyId>,
+/// Deletes the signing keys `ids` whose owner `permitted` accepts,
+/// on the owners' rows as the delete locked them (see
+/// [super::owned_credential::batch_delete_permitted]).
+pub async fn batch_delete_signing_keys_checked(
+  ids: &[SigningKeyId],
+  permitted: impl Fn(
+    &super::owned_credential::Owner,
+  ) -> mogh_error::Result<bool>,
 ) -> mogh_error::Result<Vec<SigningKeyRecord>> {
-  let ids = ids_uuid(&ids)?;
-  sqlx::query(
-    "DELETE FROM signing_keys WHERE id = ANY($1) RETURNING *",
-  )
-  .bind(ids)
-  .fetch_all(pool())
-  .await
-  .context("Failed to delete signing keys")?
-  .iter()
-  .map(signing_key_record)
-  .collect()
+  super::owned_credential::batch_delete_permitted(ids, permitted)
+    .await?
+    .iter()
+    .map(signing_key_record)
+    .collect()
 }
