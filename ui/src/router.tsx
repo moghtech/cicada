@@ -80,11 +80,15 @@ export const Router = () => {
         <Route element={<RequireAuth />}>
           <Route path="/" element={<App />}>
             <Route path="" element={<Home />} />
-            <Route path="filesystems" element={<Filesystems />} />
+            <Route element={<RequireAccess requires="filesystem:list" />}>
+              <Route path="filesystems" element={<Filesystems />} />
+            </Route>
             <Route path="filesystems/:filesystem" element={<Node />} />
             <Route path="filesystems/:filesystem/:inode" element={<Node />} />
             <Route path="nodes/:node" element={<NodeRedirect />} />
-            <Route path="environments" element={<Environments />} />
+            <Route element={<RequireAccess requires="environment:list" />}>
+              <Route path="environments" element={<Environments />} />
+            </Route>
             <Route path="environments/:environment" element={<Environment />} />
             <Route path="secrets/:secret" element={<Secret />} />
             <Route
@@ -130,7 +134,9 @@ export const Router = () => {
               path="onboarding-keys/:onboardingKey"
               element={<OnboardingKey />}
             />
-            <Route path="encryption-keys" element={<EncryptionKeys />} />
+            <Route element={<RequireAccess requires="encryption_key:list" />}>
+              <Route path="encryption-keys" element={<EncryptionKeys />} />
+            </Route>
             <Route
               path="encryption-keys/:encryptionKey"
               element={<EncryptionKey />}

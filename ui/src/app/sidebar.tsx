@@ -14,24 +14,35 @@ interface SidebarPage {
   children?: string[];
 }
 
-/** One link per page, in groups split by dividers: the dashboard,
- * then the content (environments, filesystems, keys). */
-const PAGES: SidebarPage[][] = [
-  [{ label: "Dashboard", to: "/", icon: ICONS.Dashboard }],
-  [
-    {
-      label: "Environments",
-      to: "/environments",
-      icon: ICONS.Environment,
-      children: ["/secrets", "/secret-mappings"],
-    },
-    { label: "Filesystems", to: "/filesystems", icon: ICONS.Filesystem },
-    {
-      label: "Encryption Keys",
-      to: "/encryption-keys",
-      icon: ICONS.EncryptionKey,
-    },
-  ],
+/** The dashboard, shown to every client. */
+const DASHBOARD_PAGE: SidebarPage = {
+  label: "Dashboard",
+  to: "/",
+  icon: ICONS.Dashboard,
+};
+
+/** The content pages (environments, filesystems, keys), each shown
+ * to the clients holding what its listing takes. */
+const CONTENT_PAGES: (SidebarPage & { requires: PageRequirement })[] = [
+  {
+    label: "Environments",
+    to: "/environments",
+    icon: ICONS.Environment,
+    children: ["/secrets", "/secret-mappings"],
+    requires: "environment:list",
+  },
+  {
+    label: "Filesystems",
+    to: "/filesystems",
+    icon: ICONS.Filesystem,
+    requires: "filesystem:list",
+  },
+  {
+    label: "Encryption Keys",
+    to: "/encryption-keys",
+    icon: ICONS.EncryptionKey,
+    requires: "encryption_key:list",
+  },
 ];
 
 /** The access pages, each shown to the clients holding what its
@@ -82,17 +93,21 @@ export default function Sidebar({ close }: { close: () => void }) {
 
   // "/environments/prod" => "/environments", "/" => "/"
   const root = "/" + pathname.split("/")[1];
-  const accessPages = ACCESS_PAGES.filter((page) =>
-    mayOpen(access, page.requires),
-  );
+  const opens = (page: { requires: PageRequirement }) =>
+    mayOpen(access, page.requires);
   // The last group: the archive and the settings.
   const lastPages = [
     ...(mayOpen(access, "archive:list") ? [ARCHIVE_PAGE] : []),
     ...(openSettingsTabs(access).length ? [SETTINGS_PAGE] : []),
   ];
-  const groups = [...PAGES, accessPages, lastPages].filter(
-    (pages) => pages.length,
-  );
+  // One link per page, in groups split by dividers: the dashboard,
+  // the content, the access pages, then the archive and settings.
+  const groups = [
+    [DASHBOARD_PAGE],
+    CONTENT_PAGES.filter(opens),
+    ACCESS_PAGES.filter(opens),
+    lastPages,
+  ].filter((pages) => pages.length);
 
   return (
     <Stack

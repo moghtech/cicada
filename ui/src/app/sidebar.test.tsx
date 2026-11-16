@@ -99,24 +99,52 @@ describe("sidebar", () => {
     ).toEqual([]);
   });
 
-  it("hides the access pages, the archive and the settings from a member holding nothing", async () => {
+  it("shows a member holding nothing the dashboard alone", async () => {
     mocks.user.admin = false;
     renderSidebar();
-    await screen.findByRole("link", { name: "Encryption Keys" });
+    await screen.findByRole("link", { name: "Dashboard" });
     await waitFor(() =>
       expect(mocks.read).toHaveBeenCalledWith("GetMyAccess", {}),
     );
     // Give the access time to load: granted links would show up.
     await expect(
-      screen.findByRole("link", { name: "Users" }, { timeout: 200 }),
+      screen.findByRole("link", { name: "Environments" }, { timeout: 200 }),
     ).rejects.toThrow();
-    expect(links().map(([label]) => label)).toEqual([
-      "Dashboard",
-      "Environments",
-      "Filesystems",
-      "Encryption Keys",
+    expect(links().map(([label]) => label)).toEqual(["Dashboard"]);
+    expect(screen.queryAllByRole("separator")).toHaveLength(0);
+  });
+
+  /** Each content page shows to the clients holding its listing's
+   * capability, as the access pages do: the base role holds none of
+   * them. */
+  it("shows a member the content pages its capabilities list", async () => {
+    mocks.user.admin = false;
+    mocks.grants = ["environment:list", "encryption_key:list"];
+    renderSidebar();
+    await screen.findByRole("link", { name: "Encryption Keys" });
+    expect(links()).toEqual([
+      ["Dashboard", "/"],
+      ["Environments", "/environments"],
+      ["Encryption Keys", "/encryption-keys"],
     ]);
     expect(screen.getAllByRole("separator")).toHaveLength(1);
+  });
+
+  /** A capability grants nothing beyond itself: another one of the
+   * area opens no listing. */
+  it("hides the content pages from their other capabilities", async () => {
+    mocks.user.admin = false;
+    mocks.grants = [
+      "environment:create",
+      "secret:read",
+      "filesystem:create",
+      "file:read",
+      "encryption_key:read",
+      "log:read",
+    ];
+    renderSidebar();
+    await screen.findByRole("link", { name: "Logs" });
+    expect(links().map(([label]) => label)).toEqual(["Dashboard", "Logs"]);
   });
 
   /** Each access page shows to the clients holding its listing's
@@ -129,9 +157,6 @@ describe("sidebar", () => {
     await screen.findByRole("link", { name: "Logs" });
     expect(links().map(([label]) => label)).toEqual([
       "Dashboard",
-      "Environments",
-      "Filesystems",
-      "Encryption Keys",
       "Users",
       "Roles",
       "Logs",
@@ -148,9 +173,6 @@ describe("sidebar", () => {
     await screen.findByRole("link", { name: "Devices" });
     expect(links().map(([label]) => label)).toEqual([
       "Dashboard",
-      "Environments",
-      "Filesystems",
-      "Encryption Keys",
       "Devices",
       "Onboard",
     ]);
@@ -163,13 +185,7 @@ describe("sidebar", () => {
     mocks.grants = ["device:credential", "onboarding_key:create", "log:read"];
     renderSidebar();
     await screen.findByRole("link", { name: "Logs" });
-    expect(links().map(([label]) => label)).toEqual([
-      "Dashboard",
-      "Environments",
-      "Filesystems",
-      "Encryption Keys",
-      "Logs",
-    ]);
+    expect(links().map(([label]) => label)).toEqual(["Dashboard", "Logs"]);
   });
 
   /** The Settings page shows to a client who may open one of its
@@ -181,9 +197,6 @@ describe("sidebar", () => {
     await screen.findByRole("link", { name: "Settings" });
     expect(links()).toEqual([
       ["Dashboard", "/"],
-      ["Environments", "/environments"],
-      ["Filesystems", "/filesystems"],
-      ["Encryption Keys", "/encryption-keys"],
       ["Settings", "/settings"],
     ]);
   });
@@ -193,13 +206,7 @@ describe("sidebar", () => {
     mocks.grants = ["provider:read", "provider:create", "log:read"];
     renderSidebar();
     await screen.findByRole("link", { name: "Logs" });
-    expect(links().map(([label]) => label)).toEqual([
-      "Dashboard",
-      "Environments",
-      "Filesystems",
-      "Encryption Keys",
-      "Logs",
-    ]);
+    expect(links().map(([label]) => label)).toEqual(["Dashboard", "Logs"]);
   });
 
   it.each([

@@ -6,7 +6,6 @@ import { Notifications } from "@mantine/notifications";
 import { setAuthUrl, setSupporterUrl, ThemeProvider } from "mogh_ui";
 import { CICADA_BASE_URL } from "@/lib/base-url";
 import { newQueryClient } from "@/lib/query-client";
-import { purgeLegacyDrafts } from "@/lib/drafts";
 
 import "@mantine/core/styles.css";
 // ‼️ import notifications styles after core package styles
@@ -18,10 +17,6 @@ import "./index.scss";
 import "mogh_ui/index.scss";
 
 const client = newQueryClient();
-
-// Older versions kept drafts for whoever used the browser: drafts are
-// the signed in user's now (`lib/drafts.ts`).
-purgeLegacyDrafts();
 
 setAuthUrl(CICADA_BASE_URL + "/auth");
 setSupporterUrl(CICADA_BASE_URL + "/supporter");

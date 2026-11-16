@@ -99,10 +99,10 @@ export function useOmniSearch(): {
     { limit: 0 },
     { enabled: !!data?.nodes?.length },
   ).data;
-  // The access pages show as the sidebar links do, and the settings
-  // tabs as the Settings page shows them: each to the clients holding
-  // what its listing takes. Their search categories come back empty
-  // to the others.
+  // The content and access pages show as the sidebar links do, and
+  // the settings tabs as the Settings page shows them: each to the
+  // clients holding what its listing takes. Their search categories
+  // come back empty to the others.
   const page = (requires: Parameters<typeof mayOpen>[1]) =>
     mayOpen(access, requires);
 
@@ -117,19 +117,19 @@ export function useOmniSearch(): {
             leftSection: <LayoutDashboard size="1.3rem" />,
             onClick: () => nav("/"),
           },
-          {
+          page("environment:list") && {
             id: "Environments",
             label: "Environments",
             leftSection: <ICONS.Environment size="1.3rem" />,
             onClick: () => nav("/environments"),
           },
-          {
+          page("filesystem:list") && {
             id: "Filesystems",
             label: "Filesystems",
             leftSection: <ICONS.Filesystem size="1.3rem" />,
             onClick: () => nav("/filesystems"),
           },
-          {
+          page("encryption_key:list") && {
             id: "Encryption",
             label: "Encryption Keys",
             leftSection: <ICONS.EncryptionKey size="1.3rem" />,
@@ -220,18 +220,26 @@ export function useOmniSearch(): {
       {
         group: "Files",
         actions:
-          data?.nodes?.map((node) => ({
-            id: node.id,
-            label: node.name,
-            onClick: () => nav(`/filesystems/${node.filesystem}/${node.inode}`),
-            leftSection:
-              node.kind === Types.NodeKind.Folder ? (
-                <ICONS.Folder size="1.3rem" />
-              ) : (
-                <ICONS.File size="1.3rem" />
-              ),
-            description: `Filesystem: ${filesystems?.find((fs) => fs.id === node.filesystem)?.name}`,
-          })) ?? [],
+          data?.nodes?.map((node) => {
+            // Unknown while the listing loads, or for good when it
+            // fails or leaves the filesystem out: no description then.
+            const filesystem = filesystems?.find(
+              (fs) => fs.id === node.filesystem,
+            )?.name;
+            return {
+              id: node.id,
+              label: node.name,
+              onClick: () =>
+                nav(`/filesystems/${node.filesystem}/${node.inode}`),
+              leftSection:
+                node.kind === Types.NodeKind.Folder ? (
+                  <ICONS.Folder size="1.3rem" />
+                ) : (
+                  <ICONS.File size="1.3rem" />
+                ),
+              description: filesystem ? `Filesystem: ${filesystem}` : undefined,
+            };
+          }) ?? [],
       },
 
       {

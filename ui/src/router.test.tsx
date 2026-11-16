@@ -1,7 +1,8 @@
 import { MantineProvider } from "@mantine/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { Suspense } from "react";
+import { MemoryRouter, Outlet, Route, Routes } from "react-router-dom";
 import {
   afterEach,
   beforeAll,
@@ -13,7 +14,7 @@ import {
 } from "vitest";
 import { fakeLoginTokens } from "@/test/login-tokens";
 import { installDomShims } from "@/test/render";
-import { RequireAccess, RequireAuth } from "./router";
+import { RequireAccess, RequireAuth, Router } from "./router";
 
 const mocks = vi.hoisted(() => ({
   getUser: vi.fn<() => Promise<unknown>>(),
@@ -35,6 +36,25 @@ vi.mock("cicada_client", async (importOriginal) => {
     CicadaClient: () => ({ getUser: mocks.getUser, read: mocks.read }),
   };
 });
+
+// The app's shell (topbar, sidebar) and the content list pages have
+// reads of their own: the routes around them are what count here.
+vi.mock("@/app", () => ({
+  App: () => (
+    <Suspense fallback={null}>
+      <Outlet />
+    </Suspense>
+  ),
+}));
+vi.mock("@/pages/environments/environments", () => ({
+  default: () => <p>the environments page</p>,
+}));
+vi.mock("@/pages/filesystems/filesystems", () => ({
+  default: () => <p>the filesystems page</p>,
+}));
+vi.mock("@/pages/encryption/keys", () => ({
+  default: () => <p>the encryption keys page</p>,
+}));
 
 beforeAll(installDomShims);
 afterEach(() => {
@@ -220,4 +240,62 @@ describe("RequireAccess", () => {
     expect(await screen.findByText("404: Page not found")).toBeInTheDocument();
     expect(screen.queryByText("the admin page")).not.toBeInTheDocument();
   });
+});
+
+describe("Router", () => {
+  /** The app's own routes at `at`, for a member whose `GetMyAccess`
+   * answers with the global `grants`. */
+  function renderRoutes(jwt: string, at: string, grants: string[]) {
+    mocks.tokens = fakeLoginTokens(jwt);
+    mocks.getUser.mockResolvedValue({ id: "u", enabled: true, admin: false });
+    mocks.read.mockImplementation(async (type) => {
+      if (type !== "GetMyAccess") throw new Error(`unexpected read ${type}`);
+      return {
+        admin: false,
+        grants: grants.map((capability) => ({
+          capability,
+          all: true,
+          ids: [],
+        })),
+      };
+    });
+    window.history.replaceState(null, "", at);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <MantineProvider env="test">
+          <Router />
+        </MantineProvider>
+      </QueryClientProvider>,
+    );
+  }
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  /** The content pages are gated like the access pages: the base
+   * role holds none of their listings. */
+  it.each([
+    ["/environments", "environment:list", "the environments page"],
+    ["/filesystems", "filesystem:list", "the filesystems page"],
+    ["/encryption-keys", "encryption_key:list", "the encryption keys page"],
+  ])("opens %s to a member holding %s", async (at, capability, page) => {
+    renderRoutes(`content-granted-${capability}`, at, [capability]);
+    expect(await screen.findByText(page)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["/environments", "secret:read", "the environments page"],
+    ["/filesystems", "file:read", "the filesystems page"],
+    ["/encryption-keys", "encryption_key:read", "the encryption keys page"],
+  ])(
+    "answers 404 on %s to a member holding %s alone",
+    async (at, capability, page) => {
+      renderRoutes(`content-denied-${capability}`, at, [capability]);
+      expect(
+        await screen.findByText("404: Page not found"),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(page)).not.toBeInTheDocument();
+    },
+  );
 });

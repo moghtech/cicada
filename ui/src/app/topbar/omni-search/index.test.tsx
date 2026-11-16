@@ -112,6 +112,35 @@ describe("OmniSearch", () => {
     expect(mocks.read).toHaveBeenCalledWith("ListFilesystems", { limit: 0 });
   });
 
+  it("names no filesystem it does not know (the listing loading or failed)", async () => {
+    mocks.read.mockImplementation(async (type) => {
+      if (type === "Search") {
+        return {
+          nodes: [
+            {
+              id: "node-1",
+              name: "app.env",
+              filesystem: "fs-1",
+              inode: 2,
+              kind: "File",
+            },
+          ],
+        };
+      }
+      throw { status: 403, result: { error: "forbidden" } };
+    });
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    fireEvent.change((await screen.findAllByPlaceholderText("search..."))[0], {
+      target: { value: "app" },
+    });
+    expect(await screen.findByText("app.env")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("ListFilesystems", { limit: 0 }),
+    );
+    expect(screen.queryByText(/^Filesystem:/)).not.toBeInTheDocument();
+  });
+
   it("shows at most seven results", async () => {
     mocks.read.mockImplementation(async (type) =>
       type === "Search"
@@ -190,6 +219,33 @@ describe("OmniSearch", () => {
       fireEvent.change(input, { target: { value: query } });
       await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
       expect(screen.queryByText(/^(Settings|Providers)$/)).toBeNull();
+    }
+  });
+
+  /** The content pages show as the sidebar links do: each to its
+   * listing's capability, held on one entity or on all. */
+  it("lists a member the content pages its capabilities list", async () => {
+    mocks.admin = false;
+    mocks.read.mockImplementation(async (type) =>
+      type === "GetMyAccess"
+        ? {
+            admin: false,
+            grants: [
+              { capability: "environment:list", all: false, ids: ["env_1"] },
+              { capability: "filesystem:create", all: true, ids: [] },
+            ],
+          }
+        : [],
+    );
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    const input = await screen.findByPlaceholderText("search...");
+    fireEvent.change(input, { target: { value: "environments" } });
+    expect(await screen.findByText("Environments")).toBeInTheDocument();
+    for (const query of ["filesystems", "encryption"]) {
+      fireEvent.change(input, { target: { value: query } });
+      await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+      expect(screen.queryByText(/^(Filesystems|Encryption Keys)$/)).toBeNull();
     }
   });
 
@@ -362,6 +418,7 @@ describe("OmniSearch", () => {
     );
     act(() => spotlight.open());
     expect(await screen.findAllByPlaceholderText("search...")).toHaveLength(1);
-    expect(screen.getByText("Filesystems")).toBeInTheDocument();
+    // The pages show once the admin is known.
+    expect(await screen.findByText("Filesystems")).toBeInTheDocument();
   });
 });

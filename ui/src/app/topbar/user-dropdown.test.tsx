@@ -75,7 +75,6 @@ describe("UserDropdown sign out", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     localStorage.setItem(draftStorageKey("test-user", "policy:p1"), "{}");
     localStorage.setItem(draftStorageKey("other-user", "user:u1"), "{}");
-    localStorage.setItem("create-policy-draft-v1", "{}");
     localStorage.setItem("data-table-users-table-v2", "[]");
     renderApp(<UserDropdown />);
     fireEvent.click(await screen.findByRole("button", { name: /ada/ }));
