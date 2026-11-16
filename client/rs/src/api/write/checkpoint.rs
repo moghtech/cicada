@@ -63,6 +63,7 @@ pub type UpdateCheckpointResponse = CheckpointEntity;
   responses(
     (status = 200, description = "The updated checkpoint", body = UpdateCheckpointEncryptionKeyResponse),
     (status = 403, description = "Needs checkpoint:update on the target's filesystem or environment, and encryption_key:attach on the key", body = mogh_error::Serror),
+    (status = 409, description = "A rotation committed in between: read it again and retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -102,6 +103,7 @@ pub type UpdateCheckpointEncryptionKeyResponse = CheckpointEntity;
   responses(
     (status = 200, description = "The updated checkpoint", body = RotateCheckpointEnvelopeKeyResponse),
     (status = 403, description = "Needs checkpoint:update on the target's filesystem or environment", body = mogh_error::Serror),
+    (status = 409, description = "A rotation committed in between: read it again and retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

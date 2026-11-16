@@ -130,7 +130,7 @@ struct State {
   hellos: Vec<String>,
 }
 
-const WORLDS: usize = 64;
+const WORLDS: usize = 65;
 
 static WORLD: LazyLock<Vec<World>> = LazyLock::new(|| {
   (0..WORLDS)
@@ -2618,6 +2618,43 @@ fn a_status_which_is_not_cores_is_no_answer() {
       "Device GetVersion 200",
     ]
   );
+}
+
+/// A 403 to the authentication probe without Core's text for a
+/// disabled device is no answer of Core about the device (the probe
+/// asks for nothing else: a firewall or gateway answers in Core's
+/// place): not "disabled", asked again soon, and holding none of
+/// the device's requests back. Core's own text is a disabled device.
+#[test]
+fn a_forbidden_probe_without_cores_text_is_no_answer() {
+  const N: usize = 64;
+  let address = serve::<N>(None);
+  let (device, _) = device("core-probe-403", &address, None, None);
+  {
+    let mut state = state::<N>();
+    state.device_keys = vec![live_key(&device)];
+    state.script = [Some(StatusCode::FORBIDDEN)].into();
+  }
+
+  let e = device.ensure_access().unwrap_err();
+  assert!(unanswered(&e), "{e:#}");
+  assert!(!e.is::<Stands>(), "{e:#}");
+  assert!(!format!("{e:#}").contains("disabled"), "{e:#}");
+  device.request(|client| client.read(GetVersion {})).unwrap();
+  device.ensure_access().unwrap();
+  assert_eq!(
+    requests::<N>(),
+    [
+      "Device GetVersion 403",
+      "Device GetVersion 200",
+      "Device GetVersion 200",
+    ]
+  );
+
+  state::<N>().disabled = true;
+  let e = device.ensure_access().unwrap_err();
+  assert!(!unanswered(&e), "{e:#}");
+  assert!(format!("{e:#}").contains("disabled"), "{e:#}");
 }
 
 /// The same for a connection which is taken and closed without an

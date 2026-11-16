@@ -16,6 +16,7 @@ use crate::{
   request_body(content = ListGroups),
   responses(
     (status = 200, description = "List of groups", body = [GroupEntity]),
+    (status = 400, description = "Too many or too long search terms or names", body = mogh_error::Serror),
     (status = 403, description = "Needs a capability scoped by managed groups", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),

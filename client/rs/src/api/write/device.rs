@@ -99,7 +99,8 @@ pub type CreateDeviceResponse = DeviceRecord;
   request_body(content = UpdateDevice),
   responses(
     (status = 200, description = "The updated device", body = UpdateDeviceResponse),
-    (status = 403, description = "Needs device:update on the device (new public_keys: device:credential, and the device's groups granting nothing the caller lacks)", body = mogh_error::Serror),
+    (status = 400, description = "Empty or invalid public keys, or an invalid whitelist entry", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:update on the device (new public_keys: device:credential, and the device's groups granting nothing the caller lacks; on a review device new public_keys and a new delete_after_disconnect_secs are an admin's)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -160,7 +161,10 @@ pub struct UpdateDevice {
   pub key_max_age_secs: Option<U64>,
   /// Delete the device once it has been gone this long, in seconds:
   /// 0 (kept) or at least 600, see
-  /// [DeviceRecord::delete_after_disconnect_secs].
+  /// [DeviceRecord::delete_after_disconnect_secs]. On a device a
+  /// trusted issuer reviews its tokens through, a change is an
+  /// admin's (403 otherwise), like its deletion: the value it holds
+  /// re-sent changes nothing.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub delete_after_disconnect_secs: Option<U64>,
 }
@@ -179,6 +183,7 @@ pub type UpdateDeviceResponse = DeviceRecord;
   request_body(content = AddDevicePublicKey),
   responses(
     (status = 200, description = "The updated device", body = AddDevicePublicKeyResponse),
+    (status = 400, description = "Not an Ed25519 public key", body = mogh_error::Serror),
     (status = 403, description = "Not a device client", body = mogh_error::Serror),
     (status = 409, description = "The key is registered to another device", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)

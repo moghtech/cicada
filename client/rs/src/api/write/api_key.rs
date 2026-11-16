@@ -17,6 +17,9 @@ use crate::{
   request_body(content = UpdateApiKey),
   responses(
     (status = 200, description = "The updated api key", body = UpdateApiKeyResponse),
+    (status = 400, description = "An invalid name or whitelist entry", body = mogh_error::Serror),
+    (status = 403, description = "Not the key's owner (an admin's key: admins only), or no recent login to enable it or widen its whitelist", body = mogh_error::Serror),
+    (status = 409, description = "Another of the owner's api keys has the name", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

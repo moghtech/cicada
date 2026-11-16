@@ -22,7 +22,6 @@ use std::{
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::{Method, StatusCode};
 use mogh_error::anyhow::{self, Context as _, anyhow};
-use mogh_error::deserialize_error;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -208,7 +207,12 @@ impl Signer {
       closed_tx.clone(),
       options.silence_timeout,
     ));
-    tokio::spawn(write_loop(sink, outbound_rx, closed_tx.clone()));
+    tokio::spawn(write_loop(
+      sink,
+      outbound_rx,
+      closed_tx.clone(),
+      options.silence_timeout,
+    ));
 
     Ok((
       WsConnection {
@@ -527,9 +531,12 @@ fn ws_connect_error(
       }
       // Only what arrived with the head of the response is here: a
       // whole error says why, a part of one may be cut short of it.
-      let whole = mogh_error::try_deserialize_serror(&body).is_ok();
-      let e = deserialize_error(body).context(status);
-      if whole { e.context(RefusedUpgrade) } else { e }
+      let e = crate::request::answer_error(status, body.as_bytes());
+      if crate::answered_by_core(&e) {
+        e.context(RefusedUpgrade)
+      } else {
+        e
+      }
     }
     e => anyhow::Error::from(e)
       .context("Failed to connect to the Core websocket"),
@@ -611,11 +618,22 @@ impl WsConnection {
     hello: WsHello,
   ) -> anyhow::Result<()> {
     let text = frame_text(&DeviceWsFrame::Hello(hello))?;
-    self
-      .outbound
-      .send(text)
-      .await
-      .map_err(|_| WsDisconnected.into())
+    self.queue(text).await
+  }
+
+  /// Queues a frame for the writer, waiting for room in the queue
+  /// while the connection lives: [WsDisconnected] once it is marked
+  /// closed, so nobody waits on the full queue of a dead connection
+  /// (a writer stuck on a peer which stopped reading ends with it,
+  /// see `write_loop`).
+  async fn queue(&self, text: String) -> anyhow::Result<()> {
+    tokio::select! {
+      biased;
+      _ = self.closed() => Err(WsDisconnected.into()),
+      sent = self.outbound.send(text) => {
+        sent.map_err(|_| WsDisconnected.into())
+      }
+    }
   }
 
   /// Resolves when the connection dies.
@@ -692,13 +710,13 @@ impl WsConnection {
       }
       pending.insert(id, tx);
     }
-    if self.outbound.send(frame).await.is_err() {
+    if let Err(e) = self.queue(frame).await {
       self
         .pending
         .lock()
         .expect("ws pending lock poisoned")
         .remove(&id);
-      return Err(WsDisconnected.into());
+      return Err(e);
     }
     // Sender dropped without an answer = the connection died and
     // the pending map was drained.
@@ -707,11 +725,9 @@ impl WsConnection {
       Err(_) => return Err(WsDisconnected.into()),
     };
     // As the http transport reads one (a refused success body's
-    // values are redacted from the error).
-    mogh_auth_client::request::parse_response(
-      status,
-      body.get().as_bytes(),
-    )
+    // values are redacted from the error, Core's own error is told
+    // apart).
+    crate::request::parse_answer(status, body.get().as_bytes())
   }
 
   /// A handle to answer one of Core's own requests
@@ -919,12 +935,6 @@ type WsStream = futures_util::stream::SplitStream<
     tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
   >,
 >;
-type WsSink = futures_util::stream::SplitSink<
-  tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-  >,
-  Message,
->;
 
 async fn read_loop(
   mut stream: WsStream,
@@ -1011,29 +1021,65 @@ async fn read_loop(
   pending.clear();
 }
 
-async fn write_loop(
-  mut sink: WsSink,
+/// How long the writer tries to send the Close frame of a connection
+/// which ends: a courtesy to a peer which still reads. One which
+/// stopped (the reason the connection may be ending) is not waited
+/// on for longer.
+const CLOSE_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sends the queued frames until the connection is marked closed (by
+/// the reader, or [WsConnection::close]). A send pends once the
+/// socket's buffer is full, where the peer (or a path to it) stopped
+/// taking anything: each is bounded by `send_timeout` (the silence
+/// timeout, the time the reader gives the peer to say anything) and
+/// given up as soon as the connection is marked closed, so the
+/// writer never holds the socket and its queue until the kernel gives
+/// the TCP connection up (about fifteen minutes). Either ends the
+/// connection: it is marked closed, and whoever waits for room in
+/// the queue fails at once.
+async fn write_loop<S>(
+  mut sink: S,
   mut outbound: mpsc::Receiver<String>,
   closed: Arc<watch::Sender<bool>>,
-) {
+  send_timeout: Duration,
+) where
+  S: futures_util::Sink<Message> + Unpin,
+{
   let mut closed_rx = closed.subscribe();
   loop {
-    tokio::select! {
+    let text = tokio::select! {
       res = closed_rx.changed() => {
         if res.is_err() || *closed_rx.borrow() {
           break;
         }
+        continue;
       }
-      frame = outbound.recv() => {
-        let Some(text) = frame else { break };
-        if sink.send(Message::text(text)).await.is_err() {
-          break;
-        }
-      }
+      frame = outbound.recv() => match frame {
+        Some(text) => text,
+        None => break,
+      },
+    };
+    let sent = tokio::select! {
+      sent = tokio::time::timeout(
+        send_timeout,
+        sink.send(Message::text(text)),
+      ) => matches!(sent, Ok(Ok(()))),
+      _ = closed_rx.wait_for(|closed| *closed) => false,
+    };
+    if !sent {
+      tracing::debug!(
+        "Ending the Core websocket: a frame could not be sent within the silence timeout, or the connection closed meanwhile"
+      );
+      break;
     }
   }
   let _ = closed.send(true);
-  let _ = sink.send(Message::Close(None)).await;
+  drop(outbound);
+  let _ = tokio::time::timeout(
+    CLOSE_FRAME_TIMEOUT,
+    sink.send(Message::Close(None)),
+  )
+  .await;
 }
 
 /// A TLS configuration that skips certificate verification, for
@@ -1543,6 +1589,147 @@ mod connection_tests {
     assert!(conn.is_closed());
     let err = conn.read(GetVersion {}).await.unwrap_err();
     assert!(err.downcast_ref::<WsDisconnected>().is_some());
+  }
+
+  /// The sink of a peer which stopped reading: once the socket's
+  /// buffer is full, a send never completes.
+  struct Stuck;
+
+  impl futures_util::Sink<Message> for Stuck {
+    type Error = std::convert::Infallible;
+
+    fn poll_ready(
+      self: std::pin::Pin<&mut Self>,
+      _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+      std::task::Poll::Pending
+    }
+
+    fn start_send(
+      self: std::pin::Pin<&mut Self>,
+      _: Message,
+    ) -> Result<(), Self::Error> {
+      Ok(())
+    }
+
+    fn poll_flush(
+      self: std::pin::Pin<&mut Self>,
+      _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+      std::task::Poll::Pending
+    }
+
+    fn poll_close(
+      self: std::pin::Pin<&mut Self>,
+      _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+      std::task::Poll::Pending
+    }
+  }
+
+  /// A writer whose peer stopped reading gives the frame up after
+  /// the silence timeout: the connection is marked closed and the
+  /// queue let go of (whoever waits for room fails), rather than
+  /// the writer holding both until the kernel gives TCP up.
+  #[tokio::test]
+  async fn a_send_the_peer_never_takes_ends_the_connection() {
+    let (outbound, outbound_rx) = mpsc::channel(64);
+    let (closed_tx, mut closed) = watch::channel(false);
+    tokio::spawn(write_loop(
+      Stuck,
+      outbound_rx,
+      Arc::new(closed_tx),
+      Duration::from_millis(200),
+    ));
+    outbound.send(String::from("frame")).await.unwrap();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), outbound.closed())
+      .await
+      .expect("the writer held its queue past the send timeout");
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert!(*closed.borrow_and_update());
+    assert!(outbound.send(String::from("next")).await.is_err());
+  }
+
+  /// A writer stuck on a peer which stopped reading ends as soon as
+  /// the connection is marked closed (the reader's silence timeout,
+  /// [WsConnection::close]), whatever its own send timeout.
+  #[tokio::test]
+  async fn a_stuck_writer_ends_when_the_connection_closes() {
+    let (outbound, outbound_rx) = mpsc::channel(64);
+    let (closed_tx, _closed) = watch::channel(false);
+    let closed_tx = Arc::new(closed_tx);
+    tokio::spawn(write_loop(
+      Stuck,
+      outbound_rx,
+      closed_tx.clone(),
+      Duration::from_secs(600),
+    ));
+    outbound.send(String::from("frame")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = closed_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), outbound.closed())
+      .await
+      .expect("the writer went on sending to a closed connection");
+  }
+
+  /// A repeat Hello waiting for room in the full queue of a
+  /// connection which dies fails as a disconnect when it is marked
+  /// closed: the link supervisor goes on to reconnect.
+  #[tokio::test]
+  async fn a_hello_waits_on_no_dead_connection() {
+    let (outbound, _held) = mpsc::channel::<String>(1);
+    outbound.try_send(String::from("queued")).unwrap();
+    let (closed_tx, closed) = watch::channel(false);
+    let closed_tx = Arc::new(closed_tx);
+    let conn = WsConnection {
+      welcome: WsWelcome {
+        protocol: WS_PROTOCOL,
+        version: "test".into(),
+        device_id: DeviceId("dev_test".into()),
+        hello_seq: None,
+      },
+      outbound,
+      pending: Default::default(),
+      next_id: Default::default(),
+      closed,
+      close: closed_tx.clone(),
+    };
+    let hello = tokio::spawn({
+      let conn = conn.clone();
+      async move {
+        conn
+          .send_hello(WsHello {
+            protocol: WS_PROTOCOL,
+            version: "test".into(),
+            agent: None,
+            mounts: Vec::new(),
+            seq: Some(2),
+          })
+          .await
+      }
+    });
+    let request = tokio::spawn({
+      let conn = conn.clone();
+      async move { conn.read(GetVersion {}).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!hello.is_finished() && !request.is_finished());
+    let _ = closed_tx.send(true);
+    let e = tokio::time::timeout(Duration::from_secs(2), hello)
+      .await
+      .expect("the Hello waited on the queue of a closed connection")
+      .unwrap()
+      .unwrap_err();
+    assert!(e.downcast_ref::<WsDisconnected>().is_some(), "{e:#}");
+    let e = tokio::time::timeout(Duration::from_secs(2), request)
+      .await
+      .expect(
+        "the request waited on the queue of a closed connection",
+      )
+      .unwrap()
+      .unwrap_err();
+    assert!(e.downcast_ref::<WsDisconnected>().is_some(), "{e:#}");
   }
 
   /// A request racing the connection's death: the reader marks the

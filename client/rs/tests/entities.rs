@@ -12,8 +12,9 @@ use std::path::Path;
 
 /// The entity module types that are no api type by design.
 const NOT_API_TYPES: &[&str] = &[
-  // The parse error of `typeid`.
+  // The parse error of `typeid`, and how it shows the id.
   "InvalidId",
+  "Bounded",
   // The row type of the static built-in role table.
   "BuiltinRole",
 ];

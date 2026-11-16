@@ -145,6 +145,13 @@ pub struct GetCoreInfoResponse {
   /// turns it off, and `disable_device_implied_group_access`
   /// overrides that for devices (`true` off, `false` on).
   pub device_implied_group_access: bool,
+  /// The checkpoint retention a secret or file keeps when nothing
+  /// on its way sets one (secret -> environment, file -> folders ->
+  /// filesystem): the Core config's `default_checkpoint_retention`.
+  /// How many unnamed checkpoints of each are kept; `0` keeps every
+  /// checkpoint.
+  #[serde(default)]
+  pub default_checkpoint_retention: u32,
 }
 
 //
@@ -167,9 +174,11 @@ pub fn get_username() {}
 
 /// Gets the username and avatar of a user, for user clients
 /// (devices are refused, 403). The caller's own needs nothing,
-/// another user's `user:list` on its groups (a new install's base
-/// policy grants it over every group). A malformed id is a 400, an
-/// id matching no user a 404.
+/// another user's `user:list` on its groups, an admin's included:
+/// admins show as the actors of the audit log. `user:list` is required
+/// before the lookup: a caller holding it nowhere gets 403 for any
+/// other id. Else a malformed id is a 400, an id matching no user a
+/// 404.
 /// Response: [GetUsernameResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

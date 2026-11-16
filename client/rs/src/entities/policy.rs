@@ -43,8 +43,8 @@ pub const SUBTREE_SUFFIX: &str = "/*";
 /// [ScopeKind]: crate::entities::capability::ScopeKind
 ///
 /// A group also reads the environment whose path is its name and
-/// the filesystem of its name, and uses the kms key of its name,
-/// without a policy (implied group access, unless the Core config
+/// the filesystem of its name, without a policy (implied group
+/// access, unless the Core config
 /// sets `disable_implied_group_access`, for users or devices alone
 /// `disable_user_implied_group_access` /
 /// `disable_device_implied_group_access`).
@@ -58,8 +58,8 @@ pub struct PolicyRecord {
   pub name: String,
   /// Whether the policy is enabled.
   pub enabled: bool,
-  /// The groups to which this policy applies, or `["*"]` for every
-  /// user.
+  /// The groups to which this policy applies, or `["*"]` for
+  /// everyone: every user and every device, current and future.
   pub groups: Vec<String>,
   /// The roles the policy grants, as written: a built-in role's
   /// name, a custom role's id.

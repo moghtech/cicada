@@ -21,6 +21,7 @@ use crate::{
   request_body(content = ListDevices),
   responses(
     (status = 200, description = "List of devices", body = [DeviceRecord]),
+    (status = 400, description = "Too many or too long search terms or group filters", body = mogh_error::Serror),
     (status = 403, description = "Needs device:list", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -170,6 +171,7 @@ pub struct GetDevicePublicKeyInfoResponse {
   request_body(content = ListHookRuns),
   responses(
     (status = 200, description = "List of hook runs", body = [HookRunRecord]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 403, description = "Needs device:read on the device", body = mogh_error::Serror),
     (status = 404, description = "Failed to find device with given id", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)

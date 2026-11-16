@@ -72,4 +72,40 @@ mod tests {
       }
     }
   }
+
+  /// The statuses the docs of these requests describe are in their
+  /// documented responses: the conflicts of a concurrent change
+  /// (and a taken mapping name), RestoreNode's refusal, and the 400s
+  /// (an invalid mapping, a restore landing beyond the path limit).
+  /// Every request's are checked against its docs by
+  /// `tests/openapi_statuses.rs` (D-C17); these, in the generated
+  /// document itself.
+  #[test]
+  fn documented_statuses_are_listed() {
+    let api = CicadaApi::openapi();
+    for (path, statuses) in [
+      (
+        "/write/UpdateSecretMapping",
+        &["200", "400", "403", "409", "500"][..],
+      ),
+      (
+        "/write/RestoreNode",
+        &["200", "400", "403", "404", "409", "500"],
+      ),
+      (
+        "/write/BatchRestoreNodes",
+        &["200", "400", "403", "409", "500"],
+      ),
+    ] {
+      let responses = &api.paths.paths[path]
+        .post
+        .as_ref()
+        .unwrap_or_else(|| panic!("{path} has no post"))
+        .responses
+        .responses;
+      let listed =
+        responses.keys().map(String::as_str).collect::<Vec<_>>();
+      assert_eq!(listed, statuses, "{path}");
+    }
+  }
 }

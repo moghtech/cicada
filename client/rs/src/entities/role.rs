@@ -320,6 +320,18 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
   },
 ];
 
+/// The names of the built-in roles a release dropped or renamed.
+/// Core turns the row of each into a custom role at startup, which
+/// keeps its capabilities and the policies granting it. A name goes
+/// here in the release that drops it from [BUILTIN_ROLES], and it
+/// stays here for good: no later built-in role takes it again.
+///
+/// Only these names are retired. A built-in row with a name neither
+/// list has belongs to a newer Cicada version that ran on the
+/// database before a downgrade: Core leaves it as it is, so the
+/// upgrade back finds it still built in.
+pub const RETIRED_BUILTIN_ROLES: &[&str] = &[];
+
 /// The built-in role of the name.
 pub fn builtin_role(name: &str) -> Option<&'static BuiltinRole> {
   BUILTIN_ROLES.iter().find(|role| role.name == name)
@@ -414,6 +426,20 @@ mod tests {
         role.name
       );
       assert!(!role.description.is_empty(), "{}", role.name);
+    }
+  }
+
+  /// A retired name is retired once and is no built-in role's: the
+  /// startup sync would otherwise retire the row it just wrote.
+  #[test]
+  fn retired_names_stay_retired() {
+    let mut retired = HashSet::new();
+    for name in RETIRED_BUILTIN_ROLES {
+      assert!(retired.insert(name), "{name} retired twice");
+      assert!(
+        builtin_role(name).is_none(),
+        "{name} is retired and built in"
+      );
     }
   }
 

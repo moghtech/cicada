@@ -24,6 +24,7 @@ use crate::{
   request_body(content = CreateSecretMapping),
   responses(
     (status = 200, description = "The created secret mapping", body = CreateSecretMappingResponse),
+    (status = 400, description = "An invalid name, position, path or field, or a location the remote store refuses", body = mogh_error::Serror),
     (status = 403, description = "Needs mapping:create on the environment, and provider:attach on the provider", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -86,7 +87,9 @@ pub type CreateSecretMappingResponse = SecretMappingRecord;
   request_body(content = UpdateSecretMapping),
   responses(
     (status = 200, description = "The updated secret mapping", body = UpdateSecretMappingResponse),
+    (status = 400, description = "An invalid name, position, path or field, or a location the remote store refuses", body = mogh_error::Serror),
     (status = 403, description = "Needs mapping:update on the environment (a move: mapping:move there and mapping:create on the new one; a change of provider, mode, path, field or environment: provider:attach on the provider)", body = mogh_error::Serror),
+    (status = 409, description = "A mapping of the name exists in the environment, or the mapping moved (for a change of what it fetches: changed its provider, mode, path or field) while the update ran: nothing changed, retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -107,6 +110,10 @@ pub fn update_secret_mapping() {}
 /// where it serves it (its provider, mode, path, field or
 /// environment) references the provider anew, which needs
 /// `provider:attach` on it (the new one, for a new provider).
+/// The update applies only while the mapping is as checked: moved
+/// to another environment meanwhile (or, for such a change, given
+/// another provider, mode, path or field), it is a 409 and changes
+/// nothing; read it again and retry.
 /// Response: [UpdateSecretMappingResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

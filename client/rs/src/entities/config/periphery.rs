@@ -548,7 +548,9 @@ pub struct PeripheryConfig {
   pub kubernetes_token_path: PathBuf,
 
   /// The CA bundle the Kubernetes API server's certificate is
-  /// verified with, when the file exists.
+  /// verified with, when the file exists: its certificates are
+  /// then the only roots trusted, as for kubectl. Without the
+  /// file, the system's roots (and the custom CAs) are.
   ///
   /// Default: `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`
   #[serde(default = "default_kubernetes_ca_path")]
@@ -578,7 +580,8 @@ pub struct PeripheryConfig {
   pub default_sync_interval: String,
 
   /// Specify the default filesystem mount root when
-  /// mount points are ommitted or relative.
+  /// mount points are omitted or relative. An absolute path: a
+  /// relative (or empty) one is refused at startup.
   /// Entries under it which are no longer configured (removed, or
   /// moved to a custom `mount`) are left in place, never removed:
   /// the root may be shared with other periphery instances or other

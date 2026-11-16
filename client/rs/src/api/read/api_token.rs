@@ -47,6 +47,7 @@ pub struct GetApiTokenInfo {}
   request_body(content = ListApiTokens),
   responses(
     (status = 200, description = "List of api tokens", body = [ApiTokenRecord]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),

@@ -17,6 +17,7 @@ use crate::{
   request_body(content = ListApiKeys),
   responses(
     (status = 200, description = "List of api keys", body = [ApiKeyRecord]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),

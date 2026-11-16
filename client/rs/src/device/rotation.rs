@@ -63,7 +63,6 @@ use std::{
 };
 
 use mogh_error::anyhow::{self, Context as _, anyhow};
-use mogh_pki::{EncodedKeyPair, PkiKind, RotatableKeyPair};
 use tokio::sync::Notify;
 use tracing::{debug, error, info, instrument, warn};
 
@@ -395,7 +394,7 @@ impl Device {
     // may also mean a kept `.old` (above) without one: then the
     // candidate is new, and never probed before it is registered
     // (a refused probe counts against Core's auth rate limiter).
-    let resuming = candidate_waiting(keys);
+    let resuming = keys.candidate_waiting();
     let rotation = keys.begin_rotation()?;
     let candidate = rotation.candidate().clone();
     let previous = rotation.previous();
@@ -590,18 +589,6 @@ impl OnDemand {
   pub(crate) fn due_now(&self) {
     self.next.lock().unwrap().0 = Instant::now();
   }
-}
-
-/// Whether a candidate of an earlier run waits at `<key>.next`, for
-/// [RotatableKeyPair::begin_rotation] to resume. One holding the
-/// live key (left by a commit which switched to it) or unreadable
-/// is none: begin_rotation replaces it with a new candidate.
-pub(crate) fn candidate_waiting(keys: &RotatableKeyPair) -> bool {
-  keys.path().is_some_and(|path| {
-    let next = format!("{}.next", path.display());
-    EncodedKeyPair::from_file(PkiKind::Signature, next)
-      .is_ok_and(|candidate| candidate.public != keys.load().public)
-  })
 }
 
 /// What the step 3 probe of a registered candidate decides.
@@ -923,7 +910,7 @@ mod tests {
     let old = sibling(&key, ".old");
     std::fs::copy(&key, &old).unwrap();
     std::fs::write(&key, "partially written").unwrap();
-    assert!(!candidate_waiting(&device.keys));
+    assert!(!device.keys.candidate_waiting());
     let err = format!(
       "{:#}",
       device.rotate_resuming("test", true).unwrap_err()
@@ -932,7 +919,7 @@ mod tests {
     assert_eq!(std::fs::read(&old).unwrap(), in_use);
     assert!(device.keys.rotation_pending());
     // The candidate generated meanwhile resumes next time.
-    assert!(candidate_waiting(&device.keys));
+    assert!(device.keys.candidate_waiting());
   }
 
   /// A committed rotation whose previous key is not retired yet:

@@ -114,6 +114,17 @@ pub(crate) fn signed_at_another_time(e: &anyhow::Error) -> bool {
     && format!("{e:#}").contains(SIGNED_AT_ANOTHER_TIME)
 }
 
+/// Whether Core refused the device itself, whatever the request
+/// asked for: it is disabled ([DEVICE_DISABLED]), or Core does not
+/// take it from its address ([DEVICE_ADDRESS_NOT_ALLOWED]). Every
+/// request under its key is refused alike until an operator acts.
+/// Not a request held back meanwhile, which Core never got, nor a
+/// key which expired ([DEVICE_KEY_EXPIRED]: a recovery fixes it) or
+/// which Core does not know (`401`).
+pub fn device_refused(e: &anyhow::Error) -> bool {
+  device_disabled(e) || address_not_allowed(e)
+}
+
 /// Whether the error means "Core is unreachable" (the websocket
 /// being down, or an http connect / timeout failure), as opposed to
 /// a request-level failure. Unreachability is logged quietly and
@@ -140,8 +151,11 @@ pub(crate) enum Denied {
   /// its CIDR whitelist on Core. No key helps; an operator must
   /// change the whitelist, or the device its address.
   AddressNotAllowed(anyhow::Error),
-  /// Any other 403: the device is disabled. Onboarding cannot help;
-  /// an operator must act.
+  /// 403 with [DEVICE_DISABLED]: the device is disabled. Onboarding
+  /// cannot help; an operator must act. Any other 403 is not Core's
+  /// answer about the device (the probe asks for nothing else, so
+  /// it is what answers in Core's place, a firewall or a gateway):
+  /// [Self::Other].
   Disabled,
   /// 401 with [SIGNED_FOR_ANOTHER_HOST]: Core is not configured
   /// with the address this device reaches it at. No key helps; an
@@ -222,7 +236,7 @@ impl Denied {
       Denied::AddressNotAllowed(e)
     } else if status == Some(StatusCode::UNAUTHORIZED) {
       Denied::Unknown
-    } else if status == Some(StatusCode::FORBIDDEN) {
+    } else if device_disabled(&e) {
       Denied::Disabled
     } else if status == Some(StatusCode::TOO_MANY_REQUESTS) {
       Denied::RateLimited
@@ -248,7 +262,7 @@ impl Denied {
       Some(Denied::AddressNotAllowed(copy()))
     } else if status == Some(StatusCode::UNAUTHORIZED) {
       Some(Denied::Unknown)
-    } else if status == Some(StatusCode::FORBIDDEN) {
+    } else if device_disabled(e) {
       Some(Denied::Disabled)
     } else if status == Some(StatusCode::TOO_MANY_REQUESTS) {
       Some(Denied::RateLimited)
@@ -261,13 +275,10 @@ impl Denied {
   /// the key authenticates (a mount's sync, a load), where it is
   /// one to hold the next request back for ([Self::holds_requests]).
   /// Core's 403 for what the device may not read says nothing of
-  /// the device: only its own text for a disabled device does.
+  /// the device: only its own texts do ([Self::answer] knows no
+  /// other 403).
   fn of_the_device(e: &anyhow::Error) -> Option<Denied> {
-    match Denied::answer(e)? {
-      Denied::Disabled if !device_disabled(e) => None,
-      denied if denied.holds_requests() => Some(denied),
-      _ => None,
-    }
+    Denied::answer(e).filter(Denied::holds_requests)
   }
 
   /// Whether Core refusing with this is a reason to hold the
@@ -2308,13 +2319,18 @@ mod tests {
         "{status} {message}"
       );
     }
-    // The probe asks for nothing else: its 403 is of the device.
+    // The probe asks for nothing else, so a 403 without one of
+    // Core's texts is what answers in its place (a firewall, a
+    // gateway): no answer about the device, nor a disabled one.
+    let blocked = refused(StatusCode::FORBIDDEN, "Request blocked");
+    assert!(Denied::answer(&blocked).is_none());
+    assert!(matches!(Denied::from_error(blocked), Denied::Other(_)));
     assert!(matches!(
-      Denied::answer(&refused(
+      Denied::classify(CicadaClientState::OtherError(refused(
         StatusCode::FORBIDDEN,
-        "Permission denied"
-      )),
-      Some(Denied::Disabled)
+        "<html>Access denied</html>"
+      ))),
+      Err(Denied::Other(_))
     ));
   }
 

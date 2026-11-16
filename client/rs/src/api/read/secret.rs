@@ -7,6 +7,7 @@ use crate::{
   entities::{
     environment::EnvironmentId,
     secret::{SecretEntity, SecretId, SecretListItem, SecretSortBy},
+    secret_mapping::SecretMappingId,
   },
 };
 
@@ -19,7 +20,8 @@ use crate::{
   description = "List available secrets.",
   request_body(content = ListSecrets),
   responses(
-    (status = 200, description = "List of secrets", body = [SecretListItem]),
+    (status = 200, description = "The page of secrets (stored, and the names the environments' secret mappings serve), and the mappings that could not be read", body = ListSecretsResponse),
+    (status = 400, description = "Too many or too long terms", body = mogh_error::Serror),
     (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -30,6 +32,25 @@ pub fn list_secrets() {}
 /// Users only (devices are refused). Clients only see the
 /// environments they hold `secret:list` on: `environments` is
 /// narrowed to those, and an empty `environments` lists them all.
+///
+/// Besides the stored secrets, each environment lists the names its
+/// own secret mappings serve (`mapped`, read-only, with the mapping
+/// serving each), as the env file export and the Vault API's LIST
+/// carry them: `secret:list` material like the stored names. They
+/// are read as the Vault API's LIST reads them (the provider
+/// cache, else the remote store: a Map mode mapping fetches its
+/// whole map, values included; a Path mode one its enumeration),
+/// with the names an env file cannot carry left out. A stored
+/// secret outranks a mapped name it shares (listed once, stored),
+/// and the lowest mapping position holding a name serves it. Mapped
+/// names are rows like the others: `terms` filter them by name,
+/// every sort orders them with the stored ones (by the environment
+/// path; by created / updated time the mapping's), and the page
+/// counts them. A mapping that cannot be read (its provider down or
+/// refusing, a key awaiting initialization) fails nothing: its
+/// names are missing and `unread_mappings` names it. Inherited
+/// names are not listed, as for stored secrets. `local_only` lists
+/// the stored secrets alone, reading no provider.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -60,11 +81,52 @@ pub struct ListSecrets {
   /// Default: the sort column's natural direction
   /// (see [SecretSortBy]).
   pub sort_desc: Option<bool>,
+  /// Only the stored secrets: leave out the names the
+  /// environments' secret mappings serve, and read no provider (as
+  /// the env file export's `local_only`). Default: `false`, mapped
+  /// names included.
+  #[serde(default)]
+  pub local_only: bool,
 }
 
 /// Response for [ListSecrets].
 #[typeshare]
-pub type ListSecretsResponse = Vec<SecretListItem>;
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ListSecretsResponse {
+  /// The page: stored secrets, and the names the environments'
+  /// secret mappings serve (`mapped`), in one order.
+  pub secrets: Vec<SecretListItem>,
+  /// The secret mappings of the listed environments that could not
+  /// be read: their names are missing from `secrets` (on every
+  /// page). Empty when every mapping was read, and with
+  /// `local_only`.
+  #[serde(default)]
+  pub unread_mappings: Vec<UnreadSecretMapping>,
+}
+
+/// A secret mapping [ListSecrets] could not read, and why.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UnreadSecretMapping {
+  /// The mapping.
+  pub mapping: SecretMappingId,
+  /// The mapping's name.
+  pub mapping_name: String,
+  /// The environment it serves.
+  pub environment: EnvironmentId,
+  /// The environment's path (`app/prod`).
+  pub environment_name: String,
+  /// The status the failure carries, as the Vault API's LIST
+  /// answers it: 409 for a provider credential under a key awaiting
+  /// initialization, 503 for a key's KMS out of reach, 400 for a
+  /// refusal of the remote store, 508 for the Cicada provider hop
+  /// limit, 500 otherwise.
+  pub status: u16,
+  /// The failure, as the Vault API's LIST reports it.
+  pub error: String,
+}
 
 //
 
@@ -78,6 +140,7 @@ pub type ListSecretsResponse = Vec<SecretListItem>;
     (status = 200, description = "The secret", body = GetSecretResponse),
     (status = 403, description = "The secret's environment is not granted", body = mogh_error::Serror),
     (status = 404, description = "Failed to find secret with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
+    (status = 409, description = "The secret's encryption key awaits initialization: its value cannot be read until it is initialized", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -86,8 +149,11 @@ pub fn get_secret() {}
 /// Get a secret, with its decrypted data. FORBIDDEN without
 /// `secret:read` on the secret's environment. An archived
 /// secret, or one in an archived environment, is served to admins
-/// only: to anyone else it is the 404 of a missing one.
-/// Response: [SecretEntity].
+/// only: to anyone else it is the 404 of a missing one. A secret
+/// whose encryption key awaits initialization is a 409 naming the
+/// key and the secret, never `data: null`, which a client could
+/// take for an empty value (as [GetNode](super::GetNode) answers
+/// a file). Response: [SecretEntity].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -113,6 +179,7 @@ pub type GetSecretResponse = SecretEntity;
   request_body(content = GetSecretInfo),
   responses(
     (status = 200, description = "The secret info", body = GetSecretInfoResponse),
+    (status = 400, description = "Not a secret id (a mapped name has none)", body = mogh_error::Serror),
     (status = 403, description = "Not a user client, or the environment is not granted", body = mogh_error::Serror),
     (status = 404, description = "Failed to find secret with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
@@ -125,7 +192,11 @@ pub fn get_secret_info() {}
 /// references cheaply. Users only (devices are refused), like
 /// [ListSecrets]; FORBIDDEN without `secret:list` on the secret's
 /// environment. Archived secrets are admins only, as on
-/// [GetSecret]. Response: [GetSecretInfoResponse].
+/// [GetSecret]. A stored secret only, never `mapped`: a name a
+/// secret mapping serves has no id ([ListSecrets] lists it with an
+/// empty one, and an empty or unknown id is the 400 / 404 of any
+/// other); its value is read through the env file exports or the
+/// Vault API. Response: [GetSecretInfoResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -152,12 +223,16 @@ pub type GetSecretInfoResponse = SecretListItem;
   responses(
     (status = 200, description = "The secret", body = FindSecretResponse),
     (status = 404, description = "Failed to find secret with given parameters", body = mogh_error::Serror),
+    (status = 409, description = "The secret's encryption key awaits initialization: its value cannot be read until it is initialized", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn find_secret() {}
 
-/// Find a secret by name and environment. Response: [SecretEntity].
+/// Find a secret by name and environment. Like [GetSecret], a
+/// secret whose encryption key awaits initialization is a 409
+/// naming the key and the secret, never `data: null`.
+/// Response: [SecretEntity].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -199,6 +274,7 @@ pub type FindSecretResponse = SecretEntity;
   request_body(content = GetEnvironmentEnvFile),
   responses(
     (status = 200, description = "The env file", body = GetEnvironmentEnvFileResponse),
+    (status = 400, description = "More than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
     (status = 409, description = "A secret, or the credential of a secret mapping's provider, rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
@@ -278,6 +354,7 @@ crate::redact::debug_redacting!(GetEnvironmentEnvFileResponse {
   request_body(content = GetEnvironmentSecrets),
   responses(
     (status = 200, description = "The merged entries", body = [EnvironmentSecretEntry]),
+    (status = 400, description = "More than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
     (status = 409, description = "A secret, or the credential of a secret mapping's provider, rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
@@ -353,6 +430,7 @@ crate::redact::debug_redacting!(EnvironmentSecretEntry {
   request_body(content = GetEnvironmentsFingerprint),
   responses(
     (status = 200, description = "The fingerprint", body = GetEnvironmentsFingerprintResponse),
+    (status = 400, description = "More than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
@@ -410,6 +488,7 @@ pub struct GetEnvironmentsFingerprintResponse {
   request_body(content = ListArchivedSecrets),
   responses(
     (status = 200, description = "List of archived secrets", body = [SecretListItem]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

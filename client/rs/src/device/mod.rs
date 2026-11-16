@@ -41,7 +41,7 @@ use std::{
 use mogh_error::anyhow::{self, Context as _};
 use mogh_pki::{PkiKind, RotatableKeyPair, WrongKeyAlgorithm};
 
-pub use access::core_unreachable;
+pub use access::{core_unreachable, device_refused};
 pub use link::{Link, LinkHooks};
 pub use rotation::MaxAge;
 pub use shutdown::Shutdown;

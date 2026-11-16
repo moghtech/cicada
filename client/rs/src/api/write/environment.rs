@@ -20,6 +20,7 @@ use crate::{
   request_body(content = CreateEnvironment),
   responses(
     (status = 200, description = "The created environment", body = CreateEnvironmentResponse),
+    (status = 400, description = "An invalid name or retention, or a key that does not exist", body = mogh_error::Serror),
     (status = 403, description = "Needs environment:create, environment:attach on the parent (and secret:read on it while implied group access is on), encryption_key:attach on a chosen key", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
@@ -67,6 +68,13 @@ pub struct CreateEnvironment {
   /// a Disk key file is missing), the reason in the message; 400
   /// for a key that does not exist.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// How many unnamed checkpoints each secret of the
+  /// environment keeps (see
+  /// [crate::entities::environment::EnvironmentRecord::checkpoint_retention]). Unset
+  /// inherits Cicada's `default_checkpoint_retention`. `0` keeps every checkpoint. At most
+  /// `100000` (400).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub checkpoint_retention: Option<u32>,
 }
 
 /// Response for [CreateEnvironment].
@@ -83,6 +91,7 @@ pub type CreateEnvironmentResponse = EnvironmentRecord;
   request_body(content = UpdateEnvironment),
   responses(
     (status = 200, description = "The updated environment", body = UpdateEnvironmentResponse),
+    (status = 400, description = "An invalid name, parent or retention", body = mogh_error::Serror),
     (status = 403, description = "Needs environment:update (a new name: environment:rename; a new parent: environment:move and secret:read on every moved environment, and environment:attach and secret:read on the parent; while implied group access is on, secret:read on the renamed subtree), encryption_key:attach on a new key", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
@@ -144,6 +153,20 @@ pub struct UpdateEnvironment {
   /// at [CreateEnvironment] (409 / 503).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
+  /// Set how many unnamed checkpoints each secret of the
+  /// environment keeps (see
+  /// [crate::entities::environment::EnvironmentRecord::checkpoint_retention]). `0`
+  /// keeps every checkpoint. At most `100000` (400). A lowered value
+  /// removes checkpoints at the next checkpoint of each secret or
+  /// file it applies to, not at once. Needs `environment:update`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub checkpoint_retention: Option<u32>,
+  /// Clear the own `checkpoint_retention`, back to inheriting
+  /// Cicada's
+  /// `default_checkpoint_retention`. Cannot be combined with
+  /// `checkpoint_retention` (400). Needs `environment:update`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub clear_checkpoint_retention: Option<bool>,
 }
 
 /// Response for [UpdateEnvironment].
@@ -162,6 +185,7 @@ pub type UpdateEnvironmentResponse = EnvironmentRecord;
     (status = 200, description = "The deleted environment", body = DeleteEnvironmentResponse),
     (status = 403, description = "Needs environment:delete (an archived one: environment:purge)", body = mogh_error::Serror),
     (status = 404, description = "Environment not found", body = mogh_error::Serror),
+    (status = 409, description = "The environment has active children: archive them first", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -247,6 +271,7 @@ pub type BatchDeleteEnvironmentsResponse = Vec<EnvironmentRecord>;
     (status = 200, description = "The restored environment", body = RestoreEnvironmentResponse),
     (status = 403, description = "Needs environment:restore, and secret:read on it while implied group access is on", body = mogh_error::Serror),
     (status = 404, description = "Environment not found", body = mogh_error::Serror),
+    (status = 409, description = "The parent is archived: restore it first", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

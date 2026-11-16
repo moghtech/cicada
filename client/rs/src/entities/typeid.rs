@@ -31,6 +31,9 @@ pub trait ResourceId: Sized {
   }
 }
 
+/// An id which is not one of the expected type. Its Display shows
+/// the id [Bounded]: it is the client's, of any length a request
+/// carries, and the error goes into an answer and the logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidId {
   pub expected_prefix: &'static str,
@@ -42,8 +45,52 @@ impl fmt::Display for InvalidId {
     write!(
       f,
       "Invalid id {:?}, expected the form {}_<26 base32 characters>",
-      self.id, self.expected_prefix
+      Bounded(&self.id),
+      self.expected_prefix
     )
+  }
+}
+
+/// How many characters of a text [Bounded] shows.
+pub const BOUNDED_CHARS: usize = 64;
+
+/// A text a client chose (an id, a name, a reference) as an error
+/// or a log line shows it: up to [BOUNDED_CHARS] characters, then
+/// `…` and the length of the whole in bytes, so a 2 MiB junk id
+/// makes no 2 MiB error body or log line. Display writes the text as
+/// it is, Debug quoted and escaped (as `{:?}` of a `str` does, the
+/// `…` after the quote).
+#[derive(Clone, Copy)]
+pub struct Bounded<'a>(pub &'a str);
+
+impl Bounded<'_> {
+  /// The part shown, where the text is longer than that.
+  fn cut(&self) -> Option<&str> {
+    self
+      .0
+      .char_indices()
+      .nth(BOUNDED_CHARS)
+      .map(|(end, _)| &self.0[..end])
+  }
+}
+
+impl fmt::Display for Bounded<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self.cut() {
+      Some(shown) => write!(f, "{shown}… ({} bytes)", self.0.len()),
+      None => f.write_str(self.0),
+    }
+  }
+}
+
+impl fmt::Debug for Bounded<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self.cut() {
+      Some(shown) => {
+        write!(f, "{shown:?}… ({} bytes)", self.0.len())
+      }
+      None => write!(f, "{:?}", self.0),
+    }
   }
 }
 
@@ -106,6 +153,49 @@ fn decode_suffix(suffix: &str) -> Option<u128> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// An invalid id shows whole up to 64 characters, longer ones cut
+  /// there with their length: a 2 MiB junk id makes a short error.
+  /// Escaped either way, cut on a character boundary.
+  #[test]
+  fn invalid_ids_show_bounded() {
+    let message =
+      |id: &str| decode("fs", id).unwrap_err().to_string();
+    assert_eq!(
+      message("fs_nope"),
+      r#"Invalid id "fs_nope", expected the form fs_<26 base32 characters>"#
+    );
+    let junk = "x".repeat(2 * 1024 * 1024);
+    let shown = message(&junk);
+    assert!(shown.len() < 200, "{}", shown.len());
+    assert!(
+      shown.starts_with(&format!(
+        "Invalid id \"{}\"… (2097152 bytes), expected",
+        "x".repeat(BOUNDED_CHARS)
+      )),
+      "{shown}"
+    );
+    // Exactly the limit: whole.
+    let limit = "y".repeat(BOUNDED_CHARS);
+    assert!(message(&limit).contains(&format!("\"{limit}\",")));
+    // Characters, not bytes; control characters escaped.
+    let wide = format!("\n{}", "é".repeat(100));
+    let shown = message(&wide);
+    assert!(
+      shown.contains(&format!(
+        "\"\\n{}\"… ({} bytes)",
+        "é".repeat(BOUNDED_CHARS - 1),
+        wide.len()
+      )),
+      "{shown}"
+    );
+    // Display shows the text as it is.
+    assert_eq!(Bounded("fs_a").to_string(), "fs_a");
+    assert_eq!(
+      Bounded(&junk).to_string(),
+      format!("{}… (2097152 bytes)", "x".repeat(BOUNDED_CHARS))
+    );
+  }
 
   /// `decode_any` accepts a well formed id of any prefix (agreeing
   /// with the typed decode), case insensitively, and rejects a

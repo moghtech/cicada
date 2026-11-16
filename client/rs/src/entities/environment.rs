@@ -58,6 +58,13 @@ pub struct EnvironmentRecord {
   /// read-only, following renames.
   #[serde(default)]
   pub encryption_key_name: Option<String>,
+  /// How many unnamed checkpoints each secret of the environment
+  /// keeps where the secret sets none of its own (see
+  /// [crate::entities::secret::SecretEntity::checkpoint_retention]).
+  /// Null takes Cicada's `default_checkpoint_retention` (a parent
+  /// environment's is not inherited). `0` keeps every checkpoint.
+  #[serde(default)]
+  pub checkpoint_retention: Option<u32>,
   /// The number of secrets (archived included) whose data is still
   /// encrypted under a key other than `encryption_key`. Nonzero
   /// marks an unhealthy environment: an unfinished / failed key

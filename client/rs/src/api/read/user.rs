@@ -19,6 +19,7 @@ use crate::{
   request_body(content = ListUsers),
   responses(
     (status = 200, description = "List of users", body = [UserListItem]),
+    (status = 400, description = "Too many or too long search terms or group filters", body = mogh_error::Serror),
     (status = 403, description = "Needs user:read", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),

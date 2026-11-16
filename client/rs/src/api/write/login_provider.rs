@@ -18,6 +18,7 @@ use crate::{
   responses(
     (status = 200, description = "The updated login provider", body = RotateLoginProviderEnvelopeKeyResponse),
     (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 409, description = "A fresh client secret was stored in between: read it again and retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

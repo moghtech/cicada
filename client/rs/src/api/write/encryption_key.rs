@@ -24,8 +24,11 @@ use crate::{
   request_body(content = CreateEncryptionKey),
   responses(
     (status = 200, description = "The created encryption key", body = CreateEncryptionKeyResponse),
-    (status = 403, description = "Needs encryption_key:create, provider:attach on the provider, and encryption_key:attach on each part (an absolute Disk path, adopting a Vault location's key, the app and kms flags take an admin)", body = mogh_error::Serror),
-    (status = 500, description = "Request failed", body = mogh_error::Serror)
+    (status = 400, description = "An invalid name, path, location or part, or an existing key file or secret holding another key", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:create, provider:attach on the provider, and encryption_key:attach on each part (an absolute Disk path, adopting a Vault location's key and the app flag take an admin; the kms flag takes encryption_key:custody on every key)", body = mogh_error::Serror),
+    (status = 409, description = "A part awaits initialization, a key secret that may not be written over, or a key file adopted by a non-admin", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+    (status = 503, description = "A part fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
   ),
 )]
 pub fn create_encryption_key() {}
@@ -132,8 +135,10 @@ pub struct CreateEncryptionKey {
   pub kms: bool,
   /// Create the key as the explicit default for newly encrypted
   /// data when no key is picked, taking the flag off any key
-  /// currently holding it. When no key is marked default, the most
-  /// recently created active key is used.
+  /// currently holding it. When no key is marked default, the
+  /// oldest active key is used (creating a key never moves it). Needs
+  /// `encryption_key:update` on every key: the default key is the
+  /// instance's.
   #[serde(default)]
   pub default: bool,
   /// Create the key as the **app key** (any kind), taking the flag
@@ -178,8 +183,11 @@ pub type CreateEncryptionKeyResponse = EncryptionKeyRecord;
   request_body(content = UpdateEncryptionKey),
   responses(
     (status = 200, description = "The updated encryption key", body = UpdateEncryptionKeyResponse),
-    (status = 403, description = "Needs encryption_key:update (a new name: encryption_key:rename; a provider move: encryption_key:custody and provider:attach; new parts: encryption_key:custody and encryption_key:attach on each added part; an absolute Disk path, the app and kms flags take an admin)", body = mogh_error::Serror),
-    (status = 500, description = "Request failed", body = mogh_error::Serror)
+    (status = 400, description = "An archived key flagged default or app, an invalid path, provider or part, or a load loop", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:update (a new name: encryption_key:rename; a provider move: encryption_key:custody and provider:attach; new parts: encryption_key:custody and encryption_key:attach on each added part; an absolute Disk path and the app flag take an admin; the kms flag takes encryption_key:custody)", body = mogh_error::Serror),
+    (status = 409, description = "The key or a new part awaits initialization, or a flag change raced the key's archive", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+    (status = 503, description = "The key or a new part fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
   ),
 )]
 pub fn update_encryption_key() {}
@@ -262,7 +270,10 @@ pub struct UpdateEncryptionKey {
   /// `true` makes this key the explicit default for newly
   /// encrypted data when no key is picked, taking the flag off any
   /// key currently holding it. `false` unsets it, going back to
-  /// the most-recently-created fallback.
+  /// the most-recently-created fallback. Either move of the flag
+  /// needs `encryption_key:update` on every key (the default key is
+  /// the instance's); `true` on the key holding it and `false` on
+  /// any other key change nothing.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub default: Option<bool>,
   /// `true` makes this key the **app key**, the one every app
@@ -284,10 +295,10 @@ pub struct UpdateEncryptionKey {
   ///
   /// `false` unsets it and moves nothing: new TOTP secrets then go
   /// under the default key if it loads by itself (no Memory key on
-  /// its provider chain), else the most recently created key which
-  /// does. A login provider's client secret never takes that
-  /// fallback: storing one is refused (409) until an app key is
-  /// chosen again.
+  /// its provider chain), else the oldest active key which does. A
+  /// login provider's client secret never takes that fallback: a
+  /// login provider write storing one is refused until an app key
+  /// is chosen again.
   ///
   /// Admin only whenever it changes the flag or moves
   /// secrets (`true`, or `false` on the app key).
@@ -401,7 +412,9 @@ pub type InitializeEncryptionKeyResponse = NoData;
   request_body(content = UninitializeEncryptionKey),
   responses(
     (status = 200, description = "Encryption key uninitialized", body = UninitializeEncryptionKeyResponse),
+    (status = 400, description = "Malformed encryption key id", body = mogh_error::Serror),
     (status = 403, description = "Needs encryption_key:uninitialize (the app key, a key app secrets rest under or load through, take an admin; a kms key, or one a kms key loads through, encryption_key:custody on the kms key)", body = mogh_error::Serror),
+    (status = 404, description = "Encryption Key not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -423,7 +436,8 @@ pub fn uninitialize_encryption_key() {}
 /// providers show as disabled until it loads again. A key holding
 /// the `kms` flag, or one such a key loads through, takes
 /// `encryption_key:custody` on the flagged key: the Cores wrapped
-/// under it cannot load their keys until it loads again.
+/// under it cannot load their keys until it loads again. An id
+/// naming no key is a 404.
 /// Response: [UninitializeEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -441,11 +455,9 @@ pub struct UninitializeEncryptionKey {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UninitializeEncryptionKeyResponse {
-  /// Whether loaded key material was removed.
-  /// It is `false` because:
-  /// - The encryption key was not loaded (a Memory key awaiting
-  ///   initialization, or any key not used since startup).
-  /// - There is no encryption key at id.
+  /// Whether loaded key material was removed. It is `false` when
+  /// the encryption key was not loaded (a Memory key awaiting
+  /// initialization, or any key not used since startup).
   pub removed: bool,
   /// The other keys unloaded with it: the loaded keys that load
   /// through it (Split keys it is a part of, External keys behind a
@@ -465,6 +477,7 @@ pub struct UninitializeEncryptionKeyResponse {
   request_body(content = RotateEncryptionKey),
   responses(
     (status = 200, description = "Counts of moved items", body = RotateEncryptionKeyResponse),
+    (status = 400, description = "An archived to, or a to loading through what moves", body = mogh_error::Serror),
     (status = 403, description = "Needs encryption_key:rotate on from, and encryption_key:attach on to (moving app secrets takes an admin; moving the shares of the Split keys from is a part of, encryption_key:custody on each)", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
@@ -573,7 +586,8 @@ pub struct RotateEncryptionKeyResponse {
   request_body(content = DeleteEncryptionKey),
   responses(
     (status = 200, description = "The deleted encryption key", body = EncryptionKeyEntity),
-    (status = 403, description = "Needs encryption_key:delete (an archived key: encryption_key:purge; the app key and a kms key take an admin)", body = mogh_error::Serror),
+    (status = 400, description = "Active items reference the key, or archived ones block its permanent deletion", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:delete (an archived key: encryption_key:purge; the app key takes an admin, a kms key encryption_key:custody)", body = mogh_error::Serror),
     (status = 404, description = "Encryption Key not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -592,8 +606,8 @@ pub fn delete_encryption_key() {}
 /// references it (400 otherwise), an active Split key using it as a
 /// part included; move them off of it ([RotateEncryptionKey])
 /// first. Archived items keep referencing
-/// it: they cannot be restored until the key is (409), and they
-/// block its permanent deletion (400) until purged. Archived keys
+/// it: their restores are refused until the key is restored, and
+/// they block its permanent deletion (400) until purged. Archived keys
 /// are hidden from listings and not loaded until restored.
 /// The check and the archive share one transaction with the key
 /// row locked, so a write pinning the key cannot slip between
@@ -630,7 +644,8 @@ pub type DeleteEncryptionKeyResponse = EncryptionKeyEntity;
   request_body(content = BatchDeleteEncryptionKeys),
   responses(
     (status = 200, description = "The deleted encryption keys", body = [EncryptionKeyEntity]),
-    (status = 403, description = "Needs encryption_key:delete or encryption_key:purge (the app key and a kms key take an admin)", body = mogh_error::Serror),
+    (status = 400, description = "Active items reference a key, or archived ones block its permanent deletion", body = mogh_error::Serror),
+    (status = 403, description = "Needs encryption_key:delete or encryption_key:purge (the app key takes an admin, a kms key encryption_key:custody)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -649,9 +664,9 @@ pub fn batch_delete_encryption_keys() {}
 /// every key in it untouched, and so does a key the client may not
 /// delete (403: the app key without an admin, a key holding the
 /// `kms` flag without `encryption_key:custody` on it).
-/// Archived items do not count: they cannot be restored until
-/// their key is (409), and they block its permanent deletion (400)
-/// until purged.
+/// Archived items do not count: their restores are refused until
+/// their key is restored, and they block its permanent deletion
+/// (400) until purged.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -679,6 +694,7 @@ pub type BatchDeleteEncryptionKeysResponse = Vec<EncryptionKeyEntity>;
     (status = 200, description = "The restored encryption key", body = RestoreEncryptionKeyResponse),
     (status = 403, description = "Needs encryption_key:restore", body = mogh_error::Serror),
     (status = 404, description = "Encryption Key not found", body = mogh_error::Serror),
+    (status = 409, description = "Its provider or a Split key's part is archived", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

@@ -38,6 +38,17 @@ pub struct NodeListItem {
   /// - `"Enabled"`
   /// - `"Disabled"`
   pub checkpointing: CheckpointingMode,
+  /// How many unnamed checkpoints the file keeps: writing a new
+  /// checkpoint of it removes its older unnamed ones beyond this
+  /// many (each as DeleteCheckpoint would, so the others keep their
+  /// version numbers). On a folder, the value of the files below it
+  /// that set none. Null inherits the nearest folder above with a
+  /// value, else the filesystem's, else Cicada's
+  /// `default_checkpoint_retention`. `0` keeps every checkpoint.
+  /// Named checkpoints are never removed this way and do not count,
+  /// and the newest checkpoint always stays.
+  #[serde(default)]
+  pub checkpoint_retention: Option<u32>,
   /// The interpolation mode
   pub interpolation: InterpolationMode,
   /// The encryption key the node's data is currently under.
@@ -104,6 +115,17 @@ pub struct NodeEntity {
   /// - `"Enabled"`
   /// - `"Disabled"`
   pub checkpointing: CheckpointingMode,
+  /// How many unnamed checkpoints the file keeps: writing a new
+  /// checkpoint of it removes its older unnamed ones beyond this
+  /// many (each as DeleteCheckpoint would, so the others keep their
+  /// version numbers). On a folder, the value of the files below it
+  /// that set none. Null inherits the nearest folder above with a
+  /// value, else the filesystem's, else Cicada's
+  /// `default_checkpoint_retention`. `0` keeps every checkpoint.
+  /// Named checkpoints are never removed this way and do not count,
+  /// and the newest checkpoint always stays.
+  #[serde(default)]
+  pub checkpoint_retention: Option<u32>,
   /// The interpolation mode
   pub interpolation: InterpolationMode,
   /// The master encryption key for the data.
@@ -152,6 +174,7 @@ crate::redact::debug_redacting!(NodeEntity {
   perm,
   kind,
   checkpointing,
+  checkpoint_retention,
   interpolation,
   encryption_key,
   encryption_key_name,
@@ -204,6 +227,42 @@ pub enum NodeKind {
   #[default]
   Folder,
   File,
+}
+
+/// The longest node name Core stores, in bytes: a node is one
+/// directory entry on a device, and most filesystems cap a name at
+/// 255 bytes (`NAME_MAX`).
+pub const MAX_NODE_NAME_BYTES: usize = 255;
+
+/// The longest path of a node in its filesystem, in bytes: its
+/// name and its folders' names joined with `/` (`certs/sub/ca.pem`).
+/// Linux's `PATH_MAX`, so a device can address every node it
+/// mounts; it also bounds what Core holds of a tree's paths at
+/// once. Core refuses (400) a create, a rename, a move, a copy or a
+/// restore that lands a node beyond it, a node below a folder
+/// included (the folder's deepest path counts). A node already
+/// beyond it keeps working: it is read, written, deleted, and moved
+/// to a path within the limit.
+pub const MAX_NODE_PATH_BYTES: usize = 4096;
+
+/// Whether `name` is a node name as it is: one Core stores for a
+/// file or folder unchanged. Core trims a name (one with
+/// surrounding whitespace is stored without it), and refuses (400)
+/// an empty one, `.` or `..`, one holding a `/` or a control
+/// character (a NUL, a line break, a tab, an escape: they would
+/// reach Core's text log raw), one over [MAX_NODE_NAME_BYTES], and
+/// `*` (in a policy's path entry a trailing `*` is everything below
+/// a folder). Core's `validate_node_name` is pinned to agree by a
+/// test of its own. What a writer creating nodes from local names
+/// (Periphery's rw sync) leaves local rather than have it refused,
+/// or renamed.
+pub fn is_node_name(name: &str) -> bool {
+  name == name.trim()
+    && !name.is_empty()
+    && name.len() <= MAX_NODE_NAME_BYTES
+    && !matches!(name, "." | ".." | "*")
+    && !name.contains('/')
+    && !name.chars().any(char::is_control)
 }
 
 #[typeshare(serialized_as = "string")]

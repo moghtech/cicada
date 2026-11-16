@@ -17,6 +17,7 @@ use crate::{
   request_body(content = ListPolicies),
   responses(
     (status = 200, description = "List of policies", body = [PolicyRecord]),
+    (status = 400, description = "Too many or too long search terms or group filters", body = mogh_error::Serror),
     (status = 403, description = "Needs policy:read", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),

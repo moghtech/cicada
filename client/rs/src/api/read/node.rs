@@ -26,6 +26,8 @@ use crate::{
   request_body(content = ListNodes),
   responses(
     (status = 200, description = "List of filesystem nodes", body = [NodeListItem]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:list in the filesystem, at or below the folder", body = mogh_error::Serror),
     (status = 404, description = "Failed to find an active filesystem with given id", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -109,6 +111,7 @@ pub type ListNodesResponse = Vec<NodeListItem>;
   request_body(content = GetNode),
   responses(
     (status = 200, description = "The filesystem node", body = GetNodeResponse),
+    (status = 400, description = "More than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
     (status = 403, description = "The filesystem (or an interpolated environment) is not granted", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
     (status = 409, description = "The file's encryption key awaits initialization (or is archived): its contents cannot be read until it is initialized", body = mogh_error::Serror),
@@ -211,6 +214,7 @@ pub type GetNodeInfoResponse = NodeListItem;
   responses(
     (status = 200, description = "The filesystem node", body = FindNodeResponse),
     (status = 400, description = "Neither an inode nor a name given", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:read on the node", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given parameters", body = mogh_error::Serror),
     (status = 409, description = "The file's encryption key awaits initialization (or is archived): its contents cannot be read until it is initialized", body = mogh_error::Serror),
     (status = 503, description = "The file's encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
@@ -314,6 +318,7 @@ pub type FindNodeResponse = NodeEntity;
   responses(
     (status = 200, description = "The filesystem node's metadata", body = FindNodeMetadataResponse),
     (status = 400, description = "Neither an inode nor a name given", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:list on the node (with interpolated, a file: file:read)", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given parameters", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
@@ -329,9 +334,12 @@ pub fn find_node_metadata() {}
 /// byte length of its contents *after* secret interpolation: the
 /// server decrypts and interpolates to measure, and returns only
 /// the length — so a mount serving interpolated contents reports
-/// truthful sizes. Otherwise `size` is the stored plaintext length,
-/// read without decrypting. Reveals no contents, so it is not
-/// audited like the content reads are.
+/// truthful sizes. That size depends on the contents, so it needs
+/// `file:read` on the file (403); a folder, or a read without
+/// `interpolated`, needs `file:list` on the node (or on the way to
+/// a path the client holds). Otherwise `size` is the stored
+/// plaintext length, read without decrypting. Reveals no contents,
+/// so it is not audited like the content reads are.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -442,6 +450,8 @@ pub type FindNodeMetadataResponse = NodeListItem;
   request_body(content = FindNodeWithPath),
   responses(
     (status = 200, description = "The filesystem node", body = FindNodeWithPathResponse),
+    (status = 400, description = "More than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:read on the node", body = mogh_error::Serror),
     (status = 404, description = "Failed to find a node at the given path", body = mogh_error::Serror),
     (status = 409, description = "The file's encryption key awaits initialization (or is archived): its contents cannot be read until it is initialized", body = mogh_error::Serror),
     (status = 503, description = "The file's encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
@@ -498,6 +508,7 @@ pub type FindNodeWithPathResponse = NodeEntity;
   request_body(content = ListArchivedNodes),
   responses(
     (status = 200, description = "List of archived filesystem nodes", body = [ArchivedNodeListItem]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -545,6 +556,7 @@ pub type ListArchivedNodesResponse = Vec<ArchivedNodeListItem>;
   request_body(content = GetFilesystemFiles),
   responses(
     (status = 200, description = "The folder's files", body = [FilesystemFileEntry]),
+    (status = 403, description = "Needs file:read in the filesystem", body = mogh_error::Serror),
     (status = 404, description = "Failed to find the filesystem or folder", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),

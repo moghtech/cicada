@@ -270,6 +270,34 @@ pub enum CicadaClientState {
   OtherError(anyhow::Error),
 }
 
+/// Whether the answer the error `e` carries is Cicada Core's own:
+/// its error body (a [Serror](mogh_error::Serror)), which the
+/// clients' requests and the device websocket's make the error
+/// from. Not so for whatever answers in Core's place, as the page of
+/// a proxy or gateway in front of it (Traefik's `404 page not found`
+/// while Core's container is down, a firewall's `403`): such an
+/// answer carries its status as well (`downcast_ref::<StatusCode>()`),
+/// but says nothing Core said. Nor for an error which is no answer
+/// (Core not reached).
+#[cfg(any(feature = "async", feature = "sync"))]
+pub fn answered_by_core(e: &anyhow::Error) -> bool {
+  e.downcast_ref::<request::CoreError>().is_some()
+}
+
+/// The error the clients make of an answer of Core's api which is no
+/// success, with its error body: the status is the outermost
+/// context (`downcast_ref::<StatusCode>()`), the message Core's
+/// where the body is Core's error ([answered_by_core]), else the
+/// body itself (as mogh_auth_client's `parse_response` makes it).
+/// For a stand-in of Core's answer, eg. in a test.
+#[cfg(any(feature = "async", feature = "sync"))]
+pub fn answer_error(
+  status: reqwest::StatusCode,
+  body: &[u8],
+) -> anyhow::Error {
+  request::answer_error(status, body)
+}
+
 #[cfg(test)]
 mod tests {
   use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};

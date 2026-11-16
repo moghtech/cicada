@@ -171,11 +171,19 @@ pub enum AccessDenial {
   /// No grant gives it another.
   DeviceCapability,
   /// The target is an admin. The identity capabilities never reach
-  /// an admin user.
+  /// an admin user, but for `user:list`, which names one (admins
+  /// show as the actors of the audit log).
   AdminTarget,
   /// No grant gives the capability on the target.
   NotGranted,
   /// The grants give it, but the principal is disabled, and Core
   /// refuses it before any capability counts.
   Disabled,
+  /// The grants give it, but the principal is a workload user, and
+  /// the capability mints credentials, which no workload user may
+  /// do: `device:create`, `device:credential` and
+  /// `onboarding_key:create`. (Of `onboarding_key:update` a new
+  /// public key or rule is refused it too, and of `user:create` a
+  /// password, while the rest of those writes stays open to it.)
+  WorkloadCredential,
 }

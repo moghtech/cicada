@@ -22,6 +22,7 @@ use crate::{
   request_body(content = CreateFilesystem),
   responses(
     (status = 200, description = "The created filesystem", body = CreateFilesystemResponse),
+    (status = 400, description = "An invalid name, mode, source field or retention", body = mogh_error::Serror),
     (status = 403, description = "Needs filesystem:create, encryption_key:attach on a chosen key, provider:attach on a source's provider", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
@@ -103,6 +104,13 @@ pub struct CreateFilesystem {
   /// source and no `interpolation`, the filesystem's interpolation
   /// defaults to the remote filesystem's.
   pub source_environments: Option<Vec<String>>,
+  /// How many unnamed checkpoints each file of the
+  /// filesystem keeps (see
+  /// [crate::entities::filesystem::FilesystemRecord::checkpoint_retention]). Unset
+  /// inherits Cicada's `default_checkpoint_retention`. `0` keeps every checkpoint. At most
+  /// `100000` (400).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub checkpoint_retention: Option<u32>,
 }
 
 /// Response for [CreateFilesystem].
@@ -119,6 +127,7 @@ pub type CreateFilesystemResponse = FilesystemRecord;
   request_body(content = UpdateFilesystem),
   responses(
     (status = 200, description = "The updated filesystem", body = UpdateFilesystemResponse),
+    (status = 400, description = "An invalid name, mode or retention", body = mogh_error::Serror),
     (status = 403, description = "Needs filesystem:update (the source fields: filesystem:source and provider:attach; a new key: encryption_key:attach; a new name: filesystem:rename, and file:read while implied group access is on)", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
@@ -230,6 +239,20 @@ pub struct UpdateFilesystem {
   /// `filesystem:source`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clear_source: Option<bool>,
+  /// Set how many unnamed checkpoints each file of the
+  /// filesystem keeps (see
+  /// [crate::entities::filesystem::FilesystemRecord::checkpoint_retention]). `0`
+  /// keeps every checkpoint. At most `100000` (400). A lowered value
+  /// removes checkpoints at the next checkpoint of each secret or
+  /// file it applies to, not at once. Needs `filesystem:update`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub checkpoint_retention: Option<u32>,
+  /// Clear the own `checkpoint_retention`, back to inheriting
+  /// Cicada's
+  /// `default_checkpoint_retention`. Cannot be combined with
+  /// `checkpoint_retention` (400). Needs `filesystem:update`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub clear_checkpoint_retention: Option<bool>,
 }
 
 /// Response for [UpdateFilesystem].
@@ -247,7 +270,9 @@ pub type UpdateFilesystemResponse = FilesystemRecord;
   responses(
     (status = 200, description = "The refreshed filesystem", body = RefreshFilesystemResponse),
     (status = 403, description = "Needs filesystem:source", body = mogh_error::Serror),
-    (status = 500, description = "Request failed", body = mogh_error::Serror)
+    (status = 409, description = "The filesystem's encryption key is archived or awaits initialization", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+    (status = 503, description = "The filesystem's encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
   ),
 )]
 pub fn refresh_filesystem() {}

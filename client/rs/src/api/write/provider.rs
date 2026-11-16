@@ -273,6 +273,7 @@ pub type CreateProviderResponse = ProviderRecord;
     (status = 200, description = "The updated provider", body = UpdateProviderResponse),
     (status = 400, description = "Invalid config (eg. a field the kind does not take, a Vault namespace / mount written with surrounding slashes, a workload identity `jwt_path` combined with a credential, or cleared without one), or a new endpoint without the credential", body = mogh_error::Serror),
     (status = 403, description = "Needs provider:update; a connection change provider:connect instead, and encryption_key:custody on every key living on the provider (path fields, and a provider the app secrets load through, take an admin)", body = mogh_error::Serror),
+    (status = 409, description = "The stored credential or endpoint changed since it was read: retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -399,10 +400,8 @@ pub struct UpdateProvider {
   /// Cicada, switching to signing key auth — Barbican requires
   /// one); an absent field leaves it unchanged. On a Cicada
   /// provider any change (set, changed or cleared) needs the
-  /// credential again in the same request, like an endpoint move,
-  /// and the provider is verified against the remote before the
-  /// update is stored. 400 on Git (where only `""` is accepted, as
-  /// a no-op).
+  /// credential again in the same request, like an endpoint move.
+  /// 400 on Git (where only `""` is accepted, as a no-op).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,
   /// Vault kind only: update the namespace (see
@@ -585,7 +584,9 @@ pub type UpdateProviderResponse = ProviderRecord;
   request_body(content = UpdateProviderEncryptionKey),
   responses(
     (status = 200, description = "The updated provider", body = UpdateProviderEncryptionKeyResponse),
+    (status = 400, description = "The key loads through this provider", body = mogh_error::Serror),
     (status = 403, description = "Needs provider:update, and encryption_key:attach on the key (a provider the app secrets load through takes an admin)", body = mogh_error::Serror),
+    (status = 409, description = "A fresh credential was stored in between: read it again and retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -634,6 +635,7 @@ pub type UpdateProviderEncryptionKeyResponse = ProviderRecord;
   responses(
     (status = 200, description = "The updated provider", body = RotateProviderEnvelopeKeyResponse),
     (status = 403, description = "Needs provider:update (a provider the app secrets load through takes an admin)", body = mogh_error::Serror),
+    (status = 409, description = "A fresh credential was stored in between: read it again and retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

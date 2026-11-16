@@ -20,6 +20,7 @@ use crate::{
   request_body(content = ListProviders),
   responses(
     (status = 200, description = "List of providers", body = [ProviderRecord]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 403, description = "Needs provider:list (users only)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -80,6 +81,7 @@ pub type ListProvidersResponse = Vec<ProviderRecord>;
   request_body(content = ListArchivedProviders),
   responses(
     (status = 200, description = "List of archived providers", body = [ProviderRecord]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 403, description = "Needs provider:read", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),

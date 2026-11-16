@@ -24,6 +24,7 @@ use crate::{
   request_body(content = Search),
   responses(
     (status = 200, description = "List of search results", body = SearchResponse),
+    (status = 400, description = "The query is longer than 256 characters", body = mogh_error::Serror),
     (status = 403, description = "Needs search:read (users only)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),

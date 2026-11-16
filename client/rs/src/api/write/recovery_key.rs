@@ -21,6 +21,7 @@ use crate::{
   request_body(content = CreateRecoveryKey),
   responses(
     (status = 200, description = "The created recovery key, with its private key", body = CreateRecoveryKeyResponse),
+    (status = 400, description = "An expiry outside the timestamp range", body = mogh_error::Serror),
     (status = 403, description = "Needs device:credential on the device, whose groups grant nothing the caller lacks", body = mogh_error::Serror),
     (status = 404, description = "Device not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -153,6 +154,7 @@ pub type BatchDeleteRecoveryKeysResponse = Vec<RecoveryKeyRecord>;
   request_body(content = RecoverDevice),
   responses(
     (status = 200, description = "The recovered device", body = RecoverDeviceResponse),
+    (status = 400, description = "Not an Ed25519 public key (the recovery key is kept)", body = mogh_error::Serror),
     (status = 401, description = "Unknown, consumed or expired recovery key", body = mogh_error::Serror),
     (status = 403, description = "Not a recovery key client, or the device is disabled", body = mogh_error::Serror),
     (status = 409, description = "The key is registered to another device", body = mogh_error::Serror),

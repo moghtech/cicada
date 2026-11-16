@@ -19,6 +19,7 @@ use crate::{
   request_body(content = ListOnboardingKeys),
   responses(
     (status = 200, description = "List of onboarding keys", body = [OnboardingKeyRecord]),
+    (status = 400, description = "Too many or too long search terms or group filters", body = mogh_error::Serror),
     (status = 403, description = "Needs onboarding_key:list", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),

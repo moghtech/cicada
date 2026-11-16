@@ -20,6 +20,7 @@ use crate::{
   request_body(content = CreateUser),
   responses(
     (status = 200, description = "The created user", body = CreateUserResponse),
+    (status = 400, description = "An invalid username", body = mogh_error::Serror),
     (status = 403, description = "Needs user:create on the user's groups (the admin flag takes an admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -98,7 +99,9 @@ pub type CreateUserResponse = UserEntity;
   request_body(content = UpdateUser),
   responses(
     (status = 200, description = "The updated user", body = UpdateUserResponse),
+    (status = 400, description = "An invalid username or whitelist entry, or a field a workload user does not take", body = mogh_error::Serror),
     (status = 403, description = "Needs user:update on the user's groups (the admin flag, and another admin, take an admin)", body = mogh_error::Serror),
+    (status = 409, description = "It would leave no enabled admin", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -172,6 +175,7 @@ pub type UpdateUserResponse = UserEntity;
     (status = 200, description = "The deleted user", body = DeleteUserResponse),
     (status = 403, description = "Needs user:delete on the user's groups, never oneself (an admin takes an admin)", body = mogh_error::Serror),
     (status = 404, description = "User not found", body = mogh_error::Serror),
+    (status = 409, description = "It is the last enabled admin", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -208,6 +212,7 @@ pub type DeleteUserResponse = UserEntity;
   responses(
     (status = 200, description = "The deleted users", body = [UserEntity]),
     (status = 403, description = "Needs user:delete", body = mogh_error::Serror),
+    (status = 409, description = "The batch holds the last enabled admin: nothing deleted", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -287,6 +292,7 @@ pub type EndUserSessionsResponse = NoData;
   request_body(content = AssignUserGroups),
   responses(
     (status = 200, description = "The user's membership of the caller's managed groups", body = AssignUserGroupsResponse),
+    (status = 400, description = "No group named, a group in both lists, or a workload user", body = mogh_error::Serror),
     (status = 403, description = "Needs user:assign on every named group, each gained group granting nothing the caller lacks; an admin user is never reached", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),

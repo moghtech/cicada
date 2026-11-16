@@ -22,6 +22,7 @@ use crate::{
   request_body(content = ListFilesystems),
   responses(
     (status = 200, description = "List of filesystems", body = [FilesystemRecord]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -127,6 +128,7 @@ pub type GetFilesystemResponse = FilesystemRecord;
   request_body(content = ListArchivedFilesystems),
   responses(
     (status = 200, description = "List of archived filesystems", body = [ArchivedFilesystemListItem]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

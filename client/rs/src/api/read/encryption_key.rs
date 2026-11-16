@@ -31,6 +31,7 @@ use crate::{
   request_body(content = ListEncryptionKeys),
   responses(
     (status = 200, description = "List of encryption keys", body = [EncryptionKeyEntity]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 403, description = "Needs encryption_key:list (users only)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -87,6 +88,7 @@ pub type ListEncryptionKeysResponse = Vec<EncryptionKeyEntity>;
   request_body(content = ListArchivedEncryptionKeys),
   responses(
     (status = 200, description = "List of archived encryption keys", body = [EncryptionKeyEntity]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 403, description = "Needs encryption_key:read", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -259,7 +261,10 @@ pub struct GetEncryptionKeyUsageResponse {
   request_body(content = WrapKey),
   responses(
     (status = 200, description = "The wrapped blob", body = WrapKeyResponse),
+    (status = 400, description = "The key material is no base64, or over 512 bytes decoded", body = mogh_error::Serror),
     (status = 403, description = "Needs encryption_key:wrap on the key (users only), which must hold the kms flag", body = mogh_error::Serror),
+    (status = 404, description = "No active key of that name (to an admin or a user granted every key)", body = mogh_error::Serror),
+    (status = 409, description = "The key is archived", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

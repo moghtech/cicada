@@ -20,6 +20,7 @@ use crate::{
   request_body(content = ListEnvironments),
   responses(
     (status = 200, description = "List of environments", body = [EnvironmentRecord]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -77,6 +78,7 @@ pub type ListEnvironmentsResponse = Vec<EnvironmentRecord>;
   request_body(content = GetEnvironment),
   responses(
     (status = 200, description = "The environment", body = GetEnvironmentResponse),
+    (status = 403, description = "Needs environment:list on the environment", body = mogh_error::Serror),
     (status = 404, description = "Failed to find environment with given parameters", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
@@ -112,6 +114,7 @@ pub type GetEnvironmentResponse = EnvironmentRecord;
   request_body(content = ListArchivedEnvironments),
   responses(
     (status = 200, description = "List of archived environments", body = [ArchivedEnvironmentListItem]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

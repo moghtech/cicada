@@ -245,7 +245,8 @@ pub enum Capability {
   #[serde(rename = "encryption_key:create")]
   #[strum(serialize = "encryption_key:create")]
   EncryptionKeyCreate,
-  /// Change a key's default flag, cipher, and relative Disk path.
+  /// Change a key's cipher and relative Disk path. Held on every
+  /// key: also move the instance's default key flag.
   #[serde(rename = "encryption_key:update")]
   #[strum(serialize = "encryption_key:update")]
   EncryptionKeyUpdate,
@@ -272,7 +273,7 @@ pub enum Capability {
   EncryptionKeyAttach,
   /// Take custody of the key, which covers moving it to another
   /// provider, changing the connection of the provider it lives on,
-  /// changing its parts, and its kms flag.
+  /// changing a split key's parts, and its kms flag.
   #[serde(rename = "encryption_key:custody")]
   #[strum(serialize = "encryption_key:custody")]
   EncryptionKeyCustody,

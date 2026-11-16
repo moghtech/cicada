@@ -5,14 +5,19 @@
 //! [client], the one source both clients and their request methods
 //! are written out from.
 //!
-//! Sending and reading is mogh_auth_client's (`request`, and
-//! `request::blocking` for the blocking client): a signed `POST` is
-//! its `SignedPost`, signed right before each attempt and sent once
-//! more, signed anew, when Core refused its timestamp
-//! (`signed_post`); answers are read with a limit (`json_response`,
-//! `read_body`), an error body up to its `MAX_ERROR_BODY_BYTES`, so
-//! whatever answers in Core's place is not read without end, and
-//! serde's errors never carry a value of a successful body.
+//! A signed `POST` is mogh_auth_client's `SignedPost`, signed right
+//! before each attempt ([attempt_headers], with mogh_auth_client's
+//! signature) and sent once more, signed anew, when Core refused its
+//! timestamp, as its `signed_post` does. The clients send it
+//! themselves to read an error body whole: Core's own error (a
+//! [Serror](mogh_error::Serror)) is told from the page of whatever
+//! answers in its place ([answer_error], [CoreError]). Reading is
+//! mogh_auth_client's (`request`, and `request::blocking` for the
+//! blocking client): answers are read with a limit
+//! (`json_response`, `read_body`), an error body up to its
+//! `MAX_ERROR_BODY_BYTES`, so whatever answers in Core's place is
+//! not read without end, and serde's errors never carry a value of a
+//! successful body.
 
 use http::StatusCode;
 use mogh_auth_client::request::SignedPost;
@@ -82,7 +87,8 @@ impl Signer {
   /// Signs a request to `path` with `method`, the scheme every
   /// authenticated request shares (the websocket upgrade here; the
   /// http `/read` / `/write` go out as mogh_auth_client's
-  /// `SignedPost`, [Self::signed_post], signed the same way): an
+  /// `SignedPost`, [Self::signed_post], signed the same way by
+  /// [attempt_headers]): an
   /// Ed25519 signature over the
   /// [message](crate::SignedRequest::message) of this client's host,
   /// the method, path, the current timestamp, a new nonce and the
@@ -103,8 +109,8 @@ impl Signer {
   }
 
   /// A signed request to `endpoint` (`/read`, `/write`,
-  /// `/auth/manage`), for mogh_auth_client's `signed_post` to send:
-  /// the JSON body, serialized once (straight from `body`: one which
+  /// `/auth/manage`), for the client's `signed_post` to send: the
+  /// JSON body, serialized once (straight from `body`: one which
   /// doesn't serialize is an error) and sent exactly as signed,
   /// signed right before each attempt for this client's host and
   /// the endpoint (the path Core receives: a reverse proxy strips a
@@ -191,6 +197,115 @@ fn signed_host(address: &str) -> anyhow::Result<String> {
       format!("Invalid Core address '{address}'")
     }
   })
+}
+
+/// The headers of one attempt of a signed `post`, signed now: the
+/// JSON content type, the post's own headers and the five of the
+/// signature (mogh_auth_client's, over the host, path and body the
+/// post is signed for), as mogh_auth_client's `signed_post` sends
+/// them. The post carries no other credentials: [Signer] refuses an
+/// address with some, and adds none of its own but the signature.
+pub(crate) fn attempt_headers(
+  post: &SignedPost<'_>,
+) -> anyhow::Result<reqwest::header::HeaderMap> {
+  let mut headers = reqwest::header::HeaderMap::new();
+  headers.insert(
+    reqwest::header::CONTENT_TYPE,
+    HeaderValue::from_static("application/json"),
+  );
+  headers.extend(post.headers.clone());
+  let signed =
+    mogh_auth_client::signature::signed_request_headers_with_keys(
+      post.keys,
+      &post.host,
+      "POST",
+      &post.path_and_query,
+      &post.body,
+    )?;
+  for (header, value) in signed {
+    headers.insert(
+      header,
+      HeaderValue::from_str(&value)
+        .context("Invalid signature header")?,
+    );
+  }
+  Ok(headers)
+}
+
+/// The message of an error Cicada Core answered with: its error
+/// body (a [Serror](mogh_error::Serror)) made the error. Its Display
+/// is Core's message, so the error reads as mogh_auth_client's
+/// `parse_response` makes it; its type tells Core's own answer from
+/// whatever answers in Core's place, as the page of a proxy or
+/// gateway in front of it, which carries a status (a `404`, a
+/// `403`) but no Serror. See [crate::answered_by_core].
+#[derive(Debug)]
+pub(crate) struct CoreError(String);
+
+impl std::fmt::Display for CoreError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.0)
+  }
+}
+
+impl std::error::Error for CoreError {}
+
+/// The error of an answer which is no success: `body` (an error
+/// body, read up to mogh_auth_client's `MAX_ERROR_BODY_BYTES`) made
+/// into an error as mogh_auth_client's `parse_response` makes it,
+/// the status its outermost context. Where the body is Core's error
+/// (a [Serror](mogh_error::Serror)), its message is a [CoreError].
+pub(crate) fn answer_error(
+  status: StatusCode,
+  body: &[u8],
+) -> anyhow::Error {
+  if !status.is_success()
+    && !status.is_redirection()
+    && let Ok(serror) = mogh_error::try_deserialize_serror_bytes(body)
+  {
+    return core_error(serror).context(status);
+  }
+  match mogh_auth_client::request::parse_response::<
+    serde::de::IgnoredAny,
+  >(status, body)
+  {
+    Err(e) => e,
+    Ok(_) => anyhow!("Not an error answer").context(status),
+  }
+}
+
+/// Parses an answer of Core's json api which arrived whole (a
+/// response over the device websocket): a success as
+/// mogh_auth_client's `parse_response` parses it (none of a body
+/// serde refuses is kept), anything else as [answer_error] makes
+/// it.
+#[cfg(feature = "ws")]
+pub(crate) fn parse_answer<R: serde::de::DeserializeOwned>(
+  status: StatusCode,
+  body: &[u8],
+) -> anyhow::Result<R> {
+  if status.is_success() {
+    mogh_auth_client::request::parse_response(status, body)
+  } else {
+    Err(answer_error(status, body))
+  }
+}
+
+/// A Serror's error chain, as mogh_error's
+/// `serror_into_anyhow_error` rebuilds it (its trace folded at
+/// `MAX_TRACE_DEPTH` the same way), with the message on top a
+/// [CoreError].
+fn core_error(serror: mogh_error::Serror) -> anyhow::Error {
+  let mogh_error::Serror { error, mut trace } = serror;
+  if trace.is_empty() {
+    return anyhow::Error::new(CoreError(error));
+  }
+  let cause = trace.remove(0);
+  mogh_error::serror_into_anyhow_error(mogh_error::Serror {
+    error: cause,
+    trace,
+  })
+  .context(CoreError(error))
 }
 
 /// How much of a successful http answer of Core is read: enough for
@@ -537,12 +652,7 @@ macro_rules! client {
           Err(e) => return CicadaClientState::OtherError(e),
         };
         crate::request::client_state(
-          $($requests)::+::signed_post(
-            &self.reqwest,
-            &post,
-            MAX_SHORT_BODY_BYTES,
-          )
-          $($await)*,
+          self.signed_post(&post, MAX_SHORT_BODY_BYTES)$($await)*,
         )
       }
 
@@ -621,8 +731,22 @@ macro_rules! client {
       }
 
       /// A signed request to `endpoint`, its answer read up to
-      /// [MAX_RESPONSE_BODY_BYTES] and parsed (mogh_auth_client's
-      /// `signed_post`, which keeps none of a body serde refuses).
+      /// [MAX_RESPONSE_BODY_BYTES] and parsed ([Self::signed_post]).
+      $($async)? fn post<B: Serialize, R: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        body: B,
+      ) -> anyhow::Result<R> {
+        let post = self.signer.signed_post(endpoint, &body)?;
+        self.signed_post(&post, MAX_RESPONSE_BODY_BYTES)$($await)*
+      }
+
+      /// Sends `post` as mogh_auth_client's `signed_post` does, and
+      /// reads the answer ([Self::read_answer]): a success up to
+      /// `max_bytes` (keeping none of a body serde refuses), an
+      /// error with Core's own error told from a page answering in
+      /// its place ([answer_error](crate::request::answer_error)),
+      /// which needs the error body whole.
       ///
       /// A request is signed before it is sent, so the time to
       /// connect counts against Core's timestamp tolerance (a second
@@ -632,19 +756,66 @@ macro_rules! client {
       /// which it finds out before anything else and counts against
       /// nobody), the request goes out once more, signed anew, over
       /// a connection opened before (an unsigned `HEAD` of the
-      /// endpoint, no credential in it).
-      $($async)? fn post<B: Serialize, R: DeserializeOwned>(
+      /// endpoint, no credential in it). Only once: any other
+      /// answer, a second refusal included, is the result.
+      $($async)? fn signed_post<R: DeserializeOwned>(
         &self,
-        endpoint: &str,
-        body: B,
+        post: &::mogh_auth_client::request::SignedPost<'_>,
+        max_bytes: usize,
       ) -> anyhow::Result<R> {
-        let post = self.signer.signed_post(endpoint, &body)?;
-        $($requests)::+::signed_post(
-          &self.reqwest,
-          &post,
-          MAX_RESPONSE_BODY_BYTES,
-        )
-        $($await)*
+        let res = self.send_signed(post)$($await)*?;
+        if res.status() != ::http::StatusCode::UNAUTHORIZED {
+          return Self::read_answer(res, max_bytes)$($await)*;
+        }
+        let refusal = $($requests)::+::error_text(res)$($await)*;
+        if !refusal.contains(crate::SIGNED_AT_ANOTHER_TIME) {
+          return Err(crate::request::answer_error(
+            ::http::StatusCode::UNAUTHORIZED,
+            refusal.as_bytes(),
+          ));
+        }
+        // Best effort, the request is sent anyway. The answer has
+        // no body, the connection goes back to the pool for the
+        // request to take.
+        if let Ok(res) =
+          self.reqwest.head(post.url.clone()).send()$($await)*
+        {
+          let _ = res.bytes()$($await)*;
+        }
+        let res = self.send_signed(post)$($await)*?;
+        Self::read_answer(res, max_bytes)$($await)*
+      }
+
+      /// One attempt of [Self::signed_post], signed now.
+      $($async)? fn send_signed(
+        &self,
+        post: &::mogh_auth_client::request::SignedPost<'_>,
+      ) -> anyhow::Result<$response> {
+        self
+          .reqwest
+          .post(post.url.clone())
+          .headers(crate::request::attempt_headers(post)?)
+          .body(post.body.clone())
+          .send()
+          $($await)*
+          .context("Failed to send the signed request")
+      }
+
+      /// Reads an answer of Core's json api: a success up to
+      /// `max_bytes` (mogh_auth_client's `json_response`), an error
+      /// body up to its `MAX_ERROR_BODY_BYTES`
+      /// ([answer_error](crate::request::answer_error)).
+      $($async)? fn read_answer<R: DeserializeOwned>(
+        res: $response,
+        max_bytes: usize,
+      ) -> anyhow::Result<R> {
+        let status = res.status();
+        if status.is_success() {
+          return $($requests)::+::json_response(res, max_bytes)
+            $($await)*;
+        }
+        let body = $($requests)::+::error_text(res)$($await)*;
+        Err(crate::request::answer_error(status, body.as_bytes()))
       }
 
       /// A plain text endpoint (`/version`, `/id`): an
@@ -664,9 +835,10 @@ macro_rules! client {
         let status = res.status();
         if !status.is_success() {
           let error = $($requests)::+::error_text(res)$($await)*;
-          return Err(
-            ::mogh_error::deserialize_error(error).context(status),
-          );
+          return Err(crate::request::answer_error(
+            status,
+            error.as_bytes(),
+          ));
         }
         let body =
           $($requests)::+::read_body(res, MAX_SHORT_BODY_BYTES)
@@ -703,8 +875,7 @@ macro_rules! client {
           .send()
           $($await)*
           .context("Failed to reach Cicada API")?;
-        $($requests)::+::json_response(res, MAX_RESPONSE_BODY_BYTES)
-          $($await)*
+        Self::read_answer(res, MAX_RESPONSE_BODY_BYTES)$($await)*
       }
     }
 
@@ -799,8 +970,8 @@ macro_rules! client {
       use super::*;
       use crate::request::tests::{
         AUTH_MANAGE_BODY, TOKEN_RESPONSES, USER_ID_RESPONSE,
-        assert_signed_auth_manage, assert_token_calls, silent_server,
-        token_server,
+        answering_server, assert_signed_auth_manage,
+        assert_token_calls, silent_server, token_server,
       };
 
       /// A Core which takes the connection and never answers fails
@@ -911,6 +1082,129 @@ macro_rules! client {
         assert_signed_auth_manage(&user, host, &received.recv().unwrap());
       }
 
+      /// An error answer is Core's own where its body is Core's
+      /// error (a Serror), read as before (the status outermost,
+      /// Core's message and trace below it): not the page of what
+      /// answers in its place (a proxy's `404`, a firewall's
+      /// `403`, html or json of another shape), which keeps its
+      /// status and its text. The same for every request: signed,
+      /// plain, and the api token calls.
+      #[$test]
+      $($async)? fn core_errors_are_told_from_what_answers_in_its_place() {
+        let (address, _received) = answering_server(vec![
+          ("404 Not Found", "404 page not found"),
+          (
+            "403 Forbidden",
+            r#"{"error":"Device may not read this","trace":["no grant"]}"#,
+          ),
+          ("404 Not Found", r#"{"error":"No node at path","trace":[]}"#),
+          ("403 Forbidden", r#"{"message":"Request blocked"}"#),
+          ("403 Forbidden", "<html><body>Access denied</body></html>"),
+          ("502 Bad Gateway", "Bad gateway"),
+          (
+            "503 Service Unavailable",
+            r#"{"error":"Starting","trace":[]}"#,
+          ),
+          ("404 Not Found", r#"{"error":"Unknown token","trace":[]}"#),
+          ("403 Forbidden", "Access denied"),
+        ]);
+        let keys =
+          EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+        let client =
+          CicadaClient::builder(&address, ClientType::Device, &keys.private)
+            .build()
+            .unwrap();
+        let read = || client.read(crate::api::read::GetVersion {});
+        for (status, core, text) in [
+          (404, false, "404 Not Found: 404 page not found"),
+          (
+            403,
+            true,
+            "403 Forbidden: Device may not read this: no grant",
+          ),
+          (404, true, "404 Not Found: No node at path"),
+          (403, false, r#"403 Forbidden: {"message":"Request blocked"}"#),
+          (
+            403,
+            false,
+            "403 Forbidden: <html><body>Access denied</body></html>",
+          ),
+        ] {
+          let e = read()$($await)*.unwrap_err();
+          assert_eq!(
+            e.downcast_ref::<::http::StatusCode>().map(|s| s.as_u16()),
+            Some(status),
+            "{e:#}"
+          );
+          assert_eq!(crate::answered_by_core(&e), core, "{e:#}");
+          assert_eq!(format!("{e:#}"), text);
+        }
+        let e = client.version()$($await)*.unwrap_err();
+        assert!(!crate::answered_by_core(&e), "{e:#}");
+        let e = client.version()$($await)*.unwrap_err();
+        assert!(crate::answered_by_core(&e), "{e:#}");
+        assert_eq!(format!("{e:#}"), "503 Service Unavailable: Starting");
+        let e = client.api_token_info("T")$($await)*.unwrap_err();
+        assert!(crate::answered_by_core(&e), "{e:#}");
+        let e = client.api_token_info("T")$($await)*.unwrap_err();
+        assert!(!crate::answered_by_core(&e), "{e:#}");
+      }
+
+      /// A request Core refuses for its timestamp goes out once more,
+      /// signed anew, over a connection an unsigned `HEAD` opened:
+      /// only once. Any other `401` is the answer.
+      #[$test]
+      $($async)? fn a_refused_timestamp_is_sent_once_more() {
+        let refused: &'static str = Box::leak(
+          format!(
+            r#"{{"error":"{}","trace":[]}}"#,
+            crate::SIGNED_AT_ANOTHER_TIME
+          )
+          .into_boxed_str(),
+        );
+        let (address, received) = answering_server(vec![
+          ("401 Unauthorized", refused),
+          ("200 OK", ""),
+          ("200 OK", r#"{"version":"0.27.0"}"#),
+          ("401 Unauthorized", refused),
+          ("200 OK", ""),
+          ("401 Unauthorized", refused),
+          (
+            "401 Unauthorized",
+            r#"{"error":"Invalid client credentials","trace":[]}"#,
+          ),
+        ]);
+        let keys =
+          EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+        let client =
+          CicadaClient::builder(&address, ClientType::Device, &keys.private)
+            .build()
+            .unwrap();
+        let read = || client.read(crate::api::read::GetVersion {});
+        assert_eq!(read()$($await)*.unwrap().version, "0.27.0");
+        let lines = (0..3)
+          .map(|_| received.recv().unwrap().request_line)
+          .collect::<Vec<_>>();
+        assert_eq!(
+          lines,
+          ["POST /read HTTP/1.1", "HEAD /read HTTP/1.1", "POST /read HTTP/1.1"]
+        );
+        // Refused twice: the second refusal is the answer.
+        let e = read()$($await)*.unwrap_err();
+        assert!(
+          format!("{e:#}").contains(crate::SIGNED_AT_ANOTHER_TIME),
+          "{e:#}"
+        );
+        assert!(crate::answered_by_core(&e), "{e:#}");
+        // Another refusal is not sent again.
+        let e = read()$($await)*.unwrap_err();
+        assert_eq!(
+          format!("{e:#}"),
+          "401 Unauthorized: Invalid client credentials"
+        );
+        assert_eq!(received.iter().count(), 4);
+      }
+
       /// The plain text endpoints read their answer with a limit:
       /// a longer one (whatever answers in Core's place) is an error,
       /// not read on.
@@ -984,6 +1278,16 @@ pub(crate) mod tests {
   pub(crate) fn token_server(
     responses: Vec<&'static str>,
   ) -> (String, std::sync::mpsc::Receiver<Received>) {
+    answering_server(
+      responses.into_iter().map(|body| ("200 OK", body)).collect(),
+    )
+  }
+
+  /// [token_server] answering with a status of its own each: the
+  /// status line's code and reason (`404 Not Found`), and the body.
+  pub(crate) fn answering_server(
+    responses: Vec<(&'static str, &'static str)>,
+  ) -> (String, std::sync::mpsc::Receiver<Received>) {
     use std::io::{BufRead as _, Read as _, Write as _};
     let listener =
       std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -991,7 +1295,7 @@ pub(crate) mod tests {
       format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-      for response in responses {
+      for (status, response) in responses {
         let (mut stream, _) = listener.accept().unwrap();
         let mut reader =
           std::io::BufReader::new(stream.try_clone().unwrap());
@@ -1018,7 +1322,7 @@ pub(crate) mod tests {
         reader.read_exact(&mut body).unwrap();
         write!(
           stream,
-          "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+          "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
           response.len()
         )
         .unwrap();

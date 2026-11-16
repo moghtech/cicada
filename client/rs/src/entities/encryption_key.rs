@@ -65,8 +65,8 @@ pub struct EncryptionKeyEntity {
   pub initialized: Option<bool>,
   /// Whether this key is the explicit default for newly encrypted
   /// data when no key is picked. At most one key can be the
-  /// default; when none is, the most recently created active key
-  /// is used.
+  /// default; when none is, the oldest active key is used (so
+  /// creating or restoring a key never moves the default).
   #[serde(default)]
   pub default: bool,
   /// Whether this key is the **app key**: the one every app secret
@@ -76,7 +76,7 @@ pub struct EncryptionKeyEntity {
   /// initialized). At most one key holds the flag; choosing a key
   /// moves every app secret onto it. When none holds it, new app
   /// secrets go under the default key if it loads by itself, else
-  /// the most recently created key which does.
+  /// the oldest active key which does.
   #[serde(default)]
   pub app: bool,
   /// Whether this key serves the [WrapKey](crate::api::read::WrapKey)
@@ -215,8 +215,8 @@ pub struct EncryptionKeyRecord {
   pub verification_nonce: String,
   /// Whether this key is the explicit default for newly encrypted
   /// data when no key is picked. At most one key can be the
-  /// default; when none is, the most recently created active key
-  /// is used.
+  /// default; when none is, the oldest active key is used (so
+  /// creating or restoring a key never moves the default).
   #[serde(default)]
   pub default: bool,
   /// Whether this key is the **app key**: the one every app secret
@@ -226,7 +226,7 @@ pub struct EncryptionKeyRecord {
   /// initialized). At most one key holds the flag; choosing a key
   /// moves every app secret onto it. When none holds it, new app
   /// secrets go under the default key if it loads by itself, else
-  /// the most recently created key which does.
+  /// the oldest active key which does.
   #[serde(default)]
   pub app: bool,
   /// Whether this key serves the WrapKey / UnwrapKey api (see the

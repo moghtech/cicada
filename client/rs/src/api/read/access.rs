@@ -138,8 +138,10 @@ pub fn explain_access() {}
 /// grants that give it there, or why it is denied, with the grants
 /// giving it elsewhere. An identity capability reaches a principal
 /// whose groups all fall within the managed groups of its grants
-/// (never an admin, and one of no group from every group alone),
-/// and a policy capability a policy the same way (one for everyone,
+/// (never an admin, but for `user:list`, which names admins in
+/// [GetUsername](crate::api::read::GetUsername); and one of no group
+/// from every group alone), and a policy capability a policy the
+/// same way (one for everyone,
 /// or of no group, from every group alone): the groups no grant
 /// covers are named.
 ///

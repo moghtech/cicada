@@ -30,6 +30,14 @@ pub struct FilesystemRecord {
   pub name: String,
   /// The default checkpointing mode for the filesystem
   pub checkpointing: CheckpointingMode,
+  /// How many unnamed checkpoints each file of the filesystem keeps
+  /// where neither the file nor a folder above it sets a value (see
+  /// [crate::entities::node::NodeListItem::checkpoint_retention]).
+  /// Null takes Cicada's `default_checkpoint_retention`. `0` keeps
+  /// every checkpoint. A filesystem with a source writes no
+  /// checkpoints: the value applies after its source is cleared.
+  #[serde(default)]
+  pub checkpoint_retention: Option<u32>,
   /// The default interpolation mode for the filesystem
   pub interpolation: InterpolationMode,
   /// The filesystem-wide encryption key: every file on the

@@ -23,7 +23,6 @@ use super::{
   access::{
     MayHaveGoneThrough, Present, key_expired, may_have_gone_through,
   },
-  rotation::candidate_waiting,
 };
 use crate::{
   CicadaClientState,
@@ -139,7 +138,7 @@ impl Device {
     };
     // A candidate left by an earlier attempt may be known to Core
     // already (below). One made now can't be.
-    let resumed = candidate_waiting(keys);
+    let resumed = keys.candidate_waiting();
     if recovery_key.is_none() && !resumed {
       return Err(not_presented().into());
     }

@@ -3,14 +3,20 @@ use typeshare::typeshare;
 
 use crate::entities::{
   Iso8601Timestamp, encryption_key::EncryptionKeyId,
-  environment::EnvironmentId,
+  environment::EnvironmentId, secret_mapping::SecretMappingId,
 };
 
+/// A secret as the listings show it: a stored secret, or (in
+/// [ListSecrets](crate::api::read::ListSecrets) only) a name one of
+/// the environment's secret mappings serves (`mapped`).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SecretListItem {
-  /// The unique secret id
+  /// The unique secret id. Empty for a mapped name, which is no
+  /// stored secret: no id to address it by (GetSecret and
+  /// GetSecretInfo address stored secrets only), no description,
+  /// key, retention or archive of its own.
   pub id: SecretId,
   /// The name of the secret
   pub name: String,
@@ -33,6 +39,15 @@ pub struct SecretListItem {
   /// read-only, following renames.
   #[serde(default)]
   pub encryption_key_name: Option<String>,
+  /// How many unnamed checkpoints the secret keeps: writing a new
+  /// checkpoint of it removes its older unnamed ones beyond this
+  /// many (each as DeleteCheckpoint would, so the others keep their
+  /// version numbers). Null inherits the environment's, else
+  /// Cicada's `default_checkpoint_retention`. `0` keeps every
+  /// checkpoint. Named checkpoints are never removed this way and do
+  /// not count, and the newest checkpoint always stays.
+  #[serde(default)]
+  pub checkpoint_retention: Option<u32>,
   /// When the secret was archived (moved to the archive by a
   /// delete), as ISO8601 timestamp. Null for active secrets.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
@@ -43,6 +58,22 @@ pub struct SecretListItem {
   /// Updated at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
+  /// Whether the row is a name one of the environment's secret
+  /// mappings serves (read-only here: the value lives in the
+  /// remote store) rather than a stored secret. Its timestamps are
+  /// the mapping's. A stored secret of the same name outranks it,
+  /// as in the env file export, so such a name is listed once, as
+  /// the stored secret.
+  #[serde(default)]
+  pub mapped: bool,
+  /// The secret mapping serving a mapped name (the lowest position
+  /// holding it, as in the env file export). Null for a stored
+  /// secret.
+  #[serde(default)]
+  pub mapping: Option<SecretMappingId>,
+  /// The name of `mapping`. Null for a stored secret.
+  #[serde(default)]
+  pub mapping_name: Option<String>,
 }
 
 /// Secrets over the API, with unencrypted data
@@ -72,11 +103,22 @@ pub struct SecretEntity {
   /// read-only, following renames.
   #[serde(default)]
   pub encryption_key_name: Option<String>,
-  /// Data associated with the secret. Null when the encryption key
-  /// is not initialized, and in a write's answer to a client that
-  /// does not hold `secret:read` in the environment (writing does
-  /// not grant reading).
+  /// Data associated with the secret. A read serving the value
+  /// ([GetSecret](crate::api::read::GetSecret), `FindSecret`)
+  /// answers 409 for a secret whose encryption key awaits
+  /// initialization; a write's answer carries null then, and to a
+  /// client that does not hold `secret:read` in the environment
+  /// (writing does not grant reading).
   pub data: Option<String>,
+  /// How many unnamed checkpoints the secret keeps: writing a new
+  /// checkpoint of it removes its older unnamed ones beyond this
+  /// many (each as DeleteCheckpoint would, so the others keep their
+  /// version numbers). Null inherits the environment's, else
+  /// Cicada's `default_checkpoint_retention`. `0` keeps every
+  /// checkpoint. Named checkpoints are never removed this way and do
+  /// not count, and the newest checkpoint always stays.
+  #[serde(default)]
+  pub checkpoint_retention: Option<u32>,
   /// When the secret was archived (moved to the archive by a
   /// delete), as ISO8601 timestamp. Null for active secrets.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
@@ -97,6 +139,7 @@ crate::redact::debug_redacting!(SecretEntity {
   description,
   encryption_key,
   encryption_key_name,
+  checkpoint_retention,
   data: secret,
   archived,
   created_at,

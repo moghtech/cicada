@@ -22,7 +22,8 @@ use crate::{
   responses(
     (status = 200, description = "The created node", body = CreateNodeResponse),
     (status = 403, description = "Needs file:create covering the new node's path", body = mogh_error::Serror),
-    (status = 400, description = "An invalid name, a perm above 0o7777, or a parent that is no active folder", body = mogh_error::Serror),
+    (status = 400, description = "An invalid name, a perm above 0o7777, a parent that is no active folder, or a path beyond 4096 bytes", body = mogh_error::Serror),
+    (status = 404, description = "No active filesystem, or no active parent folder", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -36,7 +37,9 @@ pub fn create_node() {}
 /// filesystem's key, which must be usable first, so no file is
 /// left without data: 409 for an archived key or one awaiting
 /// initialization, 503 for one failing to load (its KMS / key
-/// provider cannot be reached), the reason in the message.
+/// provider cannot be reached), the reason in the message. The
+/// node's path in the filesystem is at most 4096 bytes
+/// ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES); 400).
 /// Response: [CreateNodeResponse].
 #[typeshare]
 #[derive(Clone, Default, Serialize, Deserialize, Resolve)]
@@ -98,11 +101,17 @@ pub struct CreateNode {
   /// default, takes the filesystem's). `true` records one and
   /// `false` skips it either way.
   pub checkpoint: Option<bool>,
-  /// Save the checkpoint with this name.
+  /// Save the create's checkpoint (a file's, when it checkpoints)
+  /// with this name: a named checkpoint is kept beyond the retention
+  /// and does not count. Unset, it is unnamed, and the retention
+  /// removes it like any other once newer ones replace it.
   pub checkpoint_name: Option<String>,
   /// Save the checkpoint with this description
   pub checkpoint_description: Option<String>,
-  /// Whether to interpolate secrets into returned file contents
+  /// Whether to interpolate secrets into returned file contents.
+  /// Contents that do not interpolate (eg. a placeholder naming a
+  /// secret the environments do not hold) leave the answer
+  /// without them (`data` null): the write itself succeeded.
   #[serde(default)]
   pub interpolated: bool,
   /// The secret environments to interpolate, applied in order:
@@ -113,6 +122,14 @@ pub struct CreateNode {
   /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
+  /// How many unnamed checkpoints the file (a folder: the
+  /// files below it) keeps (see
+  /// [crate::entities::node::NodeEntity::checkpoint_retention]). Unset
+  /// inherits the nearest folder's above, else the
+  /// filesystem's, else Cicada's `default_checkpoint_retention`. `0` keeps every checkpoint. At most
+  /// `100000` (400).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub checkpoint_retention: Option<u32>,
 }
 
 crate::redact::debug_redacting!(CreateNode {
@@ -129,6 +146,7 @@ crate::redact::debug_redacting!(CreateNode {
   checkpoint_description,
   interpolated,
   environments,
+  checkpoint_retention,
 });
 
 fn default_parent() -> u64 {
@@ -149,8 +167,10 @@ pub type CreateNodeResponse = NodeEntity;
   request_body(content = UpdateNode),
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeResponse),
-    (status = 400, description = "The node is archived, or on an archived filesystem: restore it first; an invalid name or a perm above 0o7777", body = mogh_error::Serror),
-    (status = 403, description = "Needs file:update on the node (a new name: file:rename, and file:read and file:create at the new path; a new parent: file:move, file:read and file:create at the destination)", body = mogh_error::Serror),
+    (status = 400, description = "The node is archived, or on an archived filesystem: restore it first; an invalid name or a perm above 0o7777; a new path beyond 4096 bytes (a folder's deepest path below it included)", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:update on the node (a new name: file:rename, and file:read and file:create at the new path; a new parent: file:move, file:read and file:create at the destination; a folder's subtree included)", body = mogh_error::Serror),
+    (status = 404, description = "No active folder at the new parent", body = mogh_error::Serror),
+    (status = 409, description = "A move raced another write: read the tree again and retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -164,10 +184,15 @@ pub fn update_node() {}
 /// `interpolation` `file:update`, a new name `file:rename`, a new
 /// parent `file:move`. A rename or a move lands the node at a new
 /// path, which hands it to that path's readers: it also takes
-/// `file:read` on the node (a folder's subtree included) and
-/// `file:create` covering the new path. The request needs one of
+/// `file:read` on the node and `file:create` covering the new path,
+/// a folder's subtree included on both sides (a path entry naming
+/// the new path alone, without `/*`, does not cover a folder
+/// landing there). The request needs one of
 /// its parts' capabilities (403 otherwise); a name or parent sent
-/// unchanged needs nothing more.
+/// unchanged needs nothing more. The new path is at most 4096
+/// bytes ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES)), a folder's
+/// deepest path below it included (400): a node already beyond it
+/// moves to a shorter path.
 ///
 /// An archived node, or a node on an archived filesystem, is a 400:
 /// restore it first.
@@ -217,7 +242,10 @@ pub struct UpdateNode {
   /// - `"Disabled"` (Interpolation disabled for this file)
   #[serde(skip_serializing_if = "Option::is_none")]
   pub interpolation: Option<InterpolationMode>,
-  /// Whether to interpolate secrets into returned file contents
+  /// Whether to interpolate secrets into returned file contents.
+  /// Contents that do not interpolate (eg. a placeholder naming a
+  /// secret the environments do not hold) leave the answer
+  /// without them (`data` null): the write itself succeeded.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub interpolated: Option<bool>,
   /// The secret environments to interpolate, applied in order:
@@ -228,6 +256,20 @@ pub struct UpdateNode {
   /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
+  /// Set how many unnamed checkpoints the file (a folder: the
+  /// files below it) keeps (see
+  /// [crate::entities::node::NodeEntity::checkpoint_retention]). `0`
+  /// keeps every checkpoint. At most `100000` (400). A lowered value
+  /// removes checkpoints at the next checkpoint of each secret or
+  /// file it applies to, not at once. Needs `file:update`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub checkpoint_retention: Option<u32>,
+  /// Clear the own `checkpoint_retention`, back to inheriting
+  /// the nearest folder's above, else the filesystem's,
+  /// else Cicada's `default_checkpoint_retention`. Cannot be combined with
+  /// `checkpoint_retention` (400). Needs `file:update`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub clear_checkpoint_retention: Option<bool>,
 }
 
 /// Response for [UpdateNode].
@@ -278,7 +320,10 @@ pub struct UpdateNodeData {
   /// Save the checkpoint with this description
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_description: Option<String>,
-  /// Whether to interpolate secrets into returned file contents
+  /// Whether to interpolate secrets into returned file contents.
+  /// Contents that do not interpolate (eg. a placeholder naming a
+  /// secret the environments do not hold) leave the answer
+  /// without them (`data` null): the write itself succeeded.
   #[serde(default)]
   pub interpolated: bool,
   /// The secret environments to interpolate, applied in order:
@@ -315,7 +360,9 @@ pub type UpdateNodeDataResponse = NodeEntity;
   request_body(content = UpdateNodeDataBytes),
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeDataBytesResponse),
+    (status = 400, description = "A folder, contents left invalid UTF-8, or a file archived while the write ran", body = mogh_error::Serror),
     (status = 404, description = "No active file with the inode on the filesystem", body = mogh_error::Serror),
+    (status = 409, description = "The file's encryption key awaits initialization, or the file kept changing", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -350,9 +397,8 @@ pub struct UpdateNodeDataBytes {
   pub filesystem: FilesystemId,
   /// The inode number.
   pub inode: U64,
-  /// The bytes to write at `offset`, as standard base64 text on the
-  /// wire (padded). A number per byte, which this field was before
-  /// (and older peripheries still send), is read too.
+  /// The bytes to write at `offset`, as standard base64 text
+  /// (padded).
   #[serde(with = "base64_bytes")]
   #[typeshare(serialized_as = "string")]
   #[cfg_attr(
@@ -374,7 +420,10 @@ pub struct UpdateNodeDataBytes {
   /// Save the checkpoint with this description
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_description: Option<String>,
-  /// Whether to interpolate secrets into returned file contents
+  /// Whether to interpolate secrets into returned file contents.
+  /// Contents that do not interpolate (eg. a placeholder naming a
+  /// secret the environments do not hold) leave the answer
+  /// without them (`data` null): the write itself succeeded.
   #[serde(default)]
   pub interpolated: bool,
   /// The secret environments to interpolate, applied in order:
@@ -419,11 +468,12 @@ mod base64_bytes {
     serializer.serialize_str(&BASE64.encode(bytes))
   }
 
-  /// Base64 text, or the array of numbers older peripheries send.
+  /// Base64 text, nothing else: an array of numbers (serde's
+  /// default for bytes) is refused as "expected base64 text".
   pub fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
   ) -> Result<Vec<u8>, D::Error> {
-    deserializer.deserialize_any(Bytes)
+    deserializer.deserialize_str(Bytes)
   }
 
   struct Bytes;
@@ -435,7 +485,7 @@ mod base64_bytes {
       &self,
       f: &mut std::fmt::Formatter,
     ) -> std::fmt::Result {
-      f.write_str("base64 text, or an array of bytes")
+      f.write_str("base64 text")
     }
 
     fn visit_str<E: de::Error>(
@@ -447,27 +497,16 @@ mod base64_bytes {
         E::custom(format_args!("invalid base64: {}", e.kind))
       })
     }
-
-    fn visit_seq<A: de::SeqAccess<'de>>(
-      self,
-      mut seq: A,
-    ) -> Result<Vec<u8>, A::Error> {
-      let mut bytes =
-        Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
-      while let Some(byte) = seq.next_element::<u8>()? {
-        bytes.push(byte);
-      }
-      Ok(bytes)
-    }
   }
 
   #[cfg(test)]
   mod tests {
     use crate::api::write::UpdateNodeDataBytes;
 
-    /// The bytes go out as base64 text, and come back from it or from
-    /// the array of numbers older peripheries send. Text which is no
-    /// base64 is refused without repeating it.
+    /// The bytes go out as base64 text, and come back from it only:
+    /// an array of numbers is refused, saying base64 text is
+    /// expected. Text which is no base64 is refused without repeating
+    /// it.
     #[test]
     fn data_travels_as_base64() {
       let request = UpdateNodeDataBytes {
@@ -479,11 +518,12 @@ mod base64_bytes {
       let back: UpdateNodeDataBytes =
         serde_json::from_value(json).unwrap();
       assert_eq!(back.data, b"hello\xff");
-      let legacy: UpdateNodeDataBytes = serde_json::from_str(
+      let e = serde_json::from_str::<UpdateNodeDataBytes>(
         r#"{"filesystem":"fs","inode":1,"offset":0,"data":[104,105,255]}"#,
       )
-      .unwrap();
-      assert_eq!(legacy.data, b"hi\xff");
+      .unwrap_err()
+      .to_string();
+      assert!(e.contains("expected base64 text"), "{e}");
       let empty: UpdateNodeDataBytes = serde_json::from_str(
         r#"{"filesystem":"fs","inode":1,"offset":0,"data":""}"#,
       )
@@ -520,6 +560,7 @@ mod base64_bytes {
   responses(
     (status = 200, description = "The updated node", body = RotateNodeEnvelopeKeyResponse),
     (status = 400, description = "The node is archived, or on an archived filesystem: restore it first", body = mogh_error::Serror),
+    (status = 409, description = "A write committed in between: read it again and retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -539,7 +580,10 @@ pub fn rotate_node_envelope_key() {}
 pub struct RotateNodeEnvelopeKey {
   /// The node id
   pub id: NodeId,
-  /// Whether to interpolate secrets into returned file contents
+  /// Whether to interpolate secrets into returned file contents.
+  /// Contents that do not interpolate (eg. a placeholder naming a
+  /// secret the environments do not hold) leave the answer
+  /// without them (`data` null): the write itself succeeded.
   #[serde(default)]
   pub interpolated: bool,
   /// The secret environments to interpolate, applied in order:
@@ -566,7 +610,10 @@ pub type RotateNodeEnvelopeKeyResponse = NodeEntity;
   request_body(content = MoveNode),
   responses(
     (status = 200, description = "The moved node", body = MoveNodeResponse),
-    (status = 403, description = "Needs file:move and file:read on the node (a folder's subtree included), and file:create covering the destination", body = mogh_error::Serror),
+    (status = 400, description = "The node is archived, a folder would move into its own subtree, or it lands beyond 4096 bytes of path (a folder's deepest path below it included)", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:move and file:read on the node, and file:create covering where it lands (a folder's subtree included)", body = mogh_error::Serror),
+    (status = 404, description = "No active destination filesystem or folder", body = mogh_error::Serror),
+    (status = 409, description = "A race with another write of the tree: read it again and retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -575,9 +622,13 @@ pub fn move_node() {}
 /// Move a filesystem node, including between filesystems. Response: [MoveNodeResponse].
 ///
 /// Move a node to another folder, or another filesystem. Needs
-/// `file:move` and `file:read` on the node (a folder's subtree
-/// included), and `file:create` covering the destination (403):
-/// the move hands the node to the destination's readers.
+/// `file:move` and `file:read` on the node, and `file:create`
+/// covering where it lands, a folder's subtree included on both
+/// sides (403): the move hands the node to the destination's
+/// readers. A path entry naming the landing path alone, without
+/// `/*`, does not cover a folder landing there. The landing path is
+/// at most 4096 bytes ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES)),
+/// a folder's deepest path below it included (400).
 ///
 /// A move into another filesystem re-homes the whole subtree
 /// (fresh inodes there) and re-wraps its file data under the
@@ -609,10 +660,16 @@ pub struct MoveNode {
   /// node's own: the move hands the files to the destination's
   /// readers.
   pub filesystem: Option<FilesystemId>,
-  /// parent inode number, or 1 for filesystem root. Must be an
-  /// active folder on the destination filesystem (404).
+  /// The inode of the folder to move the node into, on the
+  /// destination filesystem: unset, its root (inode 1), whatever
+  /// folder the node is in now. Must be an active folder (404).
+  /// `file:create` must cover the node's path under it (a folder's
+  /// subtree included).
   pub parent: Option<U64>,
-  /// Whether to interpolate secrets into returned file contents
+  /// Whether to interpolate secrets into returned file contents.
+  /// Contents that do not interpolate (eg. a placeholder naming a
+  /// secret the environments do not hold) leave the answer
+  /// without them (`data` null): the write itself succeeded.
   pub interpolated: Option<bool>,
   /// The secret environments to interpolate, applied in order:
   /// later environments win on name collisions. Each is expanded
@@ -638,16 +695,22 @@ pub type MoveNodeResponse = NodeEntity;
   request_body(content = CopyNode),
   responses(
     (status = 200, description = "The root of the copy", body = CopyNodeResponse),
-    (status = 403, description = "Needs file:read on the source (a folder's subtree included) and file:create covering the copy's path", body = mogh_error::Serror),
+    (status = 400, description = "An invalid name, an archived source, or a copy landing beyond 4096 bytes of path (a folder's deepest path below it included)", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:read on the source and file:create covering the copy's path (a folder's subtree included)", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given id", body = mogh_error::Serror),
+    (status = 409, description = "A file of the source is under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn copy_node() {}
 
-/// Copy a node. Needs `file:read` on the source (a folder's subtree
-/// included) and `file:create` covering where the copy lands (403):
-/// a copy hands the source's contents to the destination's readers.
+/// Copy a node. Needs `file:read` on the source and `file:create`
+/// covering where the copy lands, a folder's subtree included on
+/// both sides (403; a path entry naming the landing path alone,
+/// without `/*`, does not cover a folder's copy): a copy hands the
+/// source's contents to the destination's readers. The copy's path
+/// is at most 4096 bytes ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES)),
+/// a folder's deepest path below it included (400).
 /// Folders copy recursively with everything under
 /// them, entirely server side, from a snapshot of the source tree
 /// (a copy landing inside the tree is not picked up again). File
@@ -691,8 +754,10 @@ pub type CopyNodeResponse = NodeEntity;
   request_body(content = DeleteNode),
   responses(
     (status = 200, description = "The deleted nodes", body = [NodeEntity]),
-    (status = 403, description = "Needs file:delete on the node and its subtree (an archived node: file:purge; move_children: file:move, file:read and file:create at the destination)", body = mogh_error::Serror),
+    (status = 400, description = "move_children: a parent that is no active folder, inside the folder, or where a child would land beyond 4096 bytes of path", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:delete on the node and its subtree (an archived node: file:purge; move_children: file:move, file:read and file:create at the destination, a child folder's subtree included)", body = mogh_error::Serror),
     (status = 404, description = "Node not found", body = mogh_error::Serror),
+    (status = 409, description = "move_children raced a move of the folder: retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -704,7 +769,8 @@ pub fn delete_node() {}
 /// An active node is moved to the archive (folders take their whole
 /// subtree along, unless `move_children` is passed, which is a move
 /// of each child: `file:move` and `file:read` on them, and
-/// `file:create` covering where they land), from which it
+/// `file:create` covering where they land, a child folder's
+/// subtree included), from which it
 /// can be restored ([RestoreNode]) or deleted again. Deleting an
 /// already archived node removes it (and its subtree) permanently,
 /// which needs `file:purge` on it (403 otherwise).
@@ -723,8 +789,10 @@ pub struct DeleteNode {
   /// children will be recursively deleted (archived along with
   /// it). Checked like a [MoveNode]: a parent inside the folder
   /// being deleted is a 400, and a race with a move of the folder
-  /// may be a conflict (409, retry). Ignored when the node is
-  /// already archived: its permanent delete takes the subtree.
+  /// may be a conflict (409, retry). The children land within the
+  /// path limit, their deepest paths below them included (400, see
+  /// [MoveNode]). Ignored when the node is already archived: its
+  /// permanent delete takes the subtree.
   pub move_children: Option<U64>,
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
@@ -807,7 +875,10 @@ pub type BatchDeleteNodesResponse = Vec<NodeEntity>;
   request_body(content = RestoreNode),
   responses(
     (status = 200, description = "The restored nodes", body = [NodeEntity]),
+    (status = 400, description = "The node is not archived, or a node it brings back would land beyond 4096 bytes of path", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:restore on the node by the path it comes back to, a folder's subtree included", body = mogh_error::Serror),
     (status = 404, description = "Node not found", body = mogh_error::Serror),
+    (status = 409, description = "A descendant was purged, or the node moved to another filesystem, while the restore ran: retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -822,8 +893,12 @@ pub fn restore_node() {}
 /// the restored node is renamed with a ` (restored)` suffix (before
 /// the file extension). If the parent folder no longer exists (or is
 /// itself archived), the node is restored to the filesystem root.
-/// A descendant purged, or the node moved to another filesystem,
-/// while the restore runs makes it fail with 409; retry.
+/// The path checked is that one: the root, the ` (restored)` name.
+/// Every node it brings back lands within 4096 bytes of path
+/// ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES)), under the names they
+/// take back (400, nothing restored). A descendant purged, or the
+/// node moved to another filesystem, while the restore runs makes
+/// it fail with 409; retry.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -860,7 +935,9 @@ pub type RestoreNodeResponse = Vec<NodeEntity>;
   request_body(content = BatchRestoreNodes),
   responses(
     (status = 200, description = "The restored nodes", body = [NodeEntity]),
+    (status = 400, description = "A node would come back beyond 4096 bytes of path: nothing restored", body = mogh_error::Serror),
     (status = 403, description = "Needs file:restore", body = mogh_error::Serror),
+    (status = 409, description = "A node was purged, or moved to another filesystem, while the batch restored: nothing restored, retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -869,9 +946,11 @@ pub fn batch_restore_nodes() {}
 /// Batch restore archived nodes, each along with all its archived
 /// descendants. Response: [BatchRestoreNodesResponse].
 ///
-/// Needs `file:restore` (403 when it is held nowhere). Ids on
-/// filesystems the client holds no `file:restore` on are left out
-/// (check the response for what actually restored). An
+/// Needs `file:restore` (403 when it is held nowhere). Ids the
+/// client may not restore are left out: on filesystems it holds no
+/// `file:restore` on, or coming back (see [RestoreNode]) at a path
+/// it holds none at (check the response for what actually
+/// restored). An
 /// unknown id, or one on a provider-managed
 /// filesystem, refuses the whole request before anything is
 /// restored. Restores then apply per id in order (see
@@ -916,7 +995,7 @@ pub type BatchRestoreNodesResponse = Vec<NodeEntity>;
   request_body(content = SyncFilesystemFiles),
   responses(
     (status = 200, description = "The applied changes", body = SyncFilesystemFilesResponse),
-    (status = 400, description = "Invalid file set (a path, a repeated path, a perm above 0o7777)", body = mogh_error::Serror),
+    (status = 400, description = "Invalid file set (a path, a repeated path, a perm above 0o7777, a created path beyond 4096 bytes)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -998,7 +1077,11 @@ pub struct SyncFilesystemFiles {
   #[serde(default)]
   pub path: String,
   /// The files the folder should hold. Paths must be unique, and
-  /// no path may double as a folder of another (400).
+  /// no path may double as a folder of another (400). A path the
+  /// sync creates, the folder's included, is at most 4096 bytes
+  /// from the filesystem root
+  /// ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES); 400, nothing synced); a
+  /// file stored beyond it before the limit is still updated.
   pub files: Vec<SyncFilesystemFile>,
   /// Also delete nodes in the folder missing from `files`
   /// (archive-before-delete, topmost nodes only: archiving a

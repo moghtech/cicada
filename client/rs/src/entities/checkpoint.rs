@@ -6,6 +6,11 @@ use crate::entities::{
   secret::SecretId,
 };
 
+/// The largest `checkpoint_retention` a secret, an environment, a
+/// node or a filesystem can set (400 above; the schema refuses it
+/// too). `0`, every checkpoint kept, is the setting for more.
+pub const MAX_CHECKPOINT_RETENTION: u32 = 100_000;
+
 /// Checkpoints queryable as a list
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]

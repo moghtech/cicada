@@ -22,6 +22,7 @@ use crate::{
     (status = 200, description = "The created onboarding key", body = CreateOnboardingKeyResponse),
     (status = 400, description = "A chosen private key that is neither PKCS#8 nor exactly 32 raw bytes, or reads as a key file's path; an invalid name, expiry, whitelist or key max age", body = mogh_error::Serror),
     (status = 403, description = "Needs onboarding_key:create on the key's groups", body = mogh_error::Serror),
+    (status = 409, description = "The rule has a key already", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -145,6 +146,7 @@ crate::redact::debug_redacting!(CreateOnboardingKeyResponse {
   request_body(content = UpdateOnboardingKey),
   responses(
     (status = 200, description = "The updated onboarding key", body = UpdateOnboardingKeyResponse),
+    (status = 400, description = "An invalid public key, whitelist entry or rule, or a field a key pair does not take", body = mogh_error::Serror),
     (status = 403, description = "Needs onboarding_key:update on the key, whose groups grant nothing the caller lacks", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),

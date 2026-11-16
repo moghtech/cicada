@@ -20,6 +20,7 @@ use crate::{
   request_body(content = ListCheckpoints),
   responses(
     (status = 200, description = "List of checkpoints", body = [CheckpointListItem]),
+    (status = 400, description = "Too many or too long search terms", body = mogh_error::Serror),
     (status = 403, description = "Not a user client, or the target's filesystem / environment is not granted", body = mogh_error::Serror),
     (status = 404, description = "Failed to find the target (or it is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)

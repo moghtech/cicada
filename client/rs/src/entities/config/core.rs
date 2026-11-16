@@ -282,6 +282,10 @@ pub struct CoreConfig {
 
   /// List of usernames for which the update username / password
   /// APIs are disabled. Used by demo to lock the 'demo' : 'demo' login.
+  /// A locked user changes nothing of how it logs in (password,
+  /// username, second factors, linked logins) and creates no api
+  /// keys or signing keys, which would outlive the lock; it still
+  /// deletes its keys.
   ///
   /// To lock the api for all users, use `lock_login_credentials_for = ["__ALL__"]`
   #[serde(default)]
@@ -367,7 +371,9 @@ pub struct CoreConfig {
   // =================
   // = Rate Limiting =
   // =================
-  /// Disable the auth rate limiter.
+  /// Disable the auth rate limiters: the failed attempts limiter
+  /// (`auth_rate_limit_max_attempts`), and the login start limits
+  /// (`auth_login_start_limit`).
   #[serde(default)]
   pub auth_rate_limit_disabled: bool,
 
@@ -377,6 +383,36 @@ pub struct CoreConfig {
 
   #[serde(default = "default_auth_rate_limit_window_seconds")]
   pub auth_rate_limit_window_seconds: u64,
+
+  /// How many external logins (OIDC / GitHub / Google and the stored
+  /// login providers, and links of them) each client ip (IPv6
+  /// clients per /64) can start at once. The allowance refills
+  /// evenly over `auth_login_start_window_seconds`. Starting a login
+  /// needs no credentials, and holds a login session until the
+  /// provider's callback, so this keeps a flood of login starts from
+  /// pushing the logins of other users out of the (bounded) session
+  /// store.
+  ///
+  /// The requests of logged in users which begin a login session
+  /// (a link, or a passkey / TOTP enrollment) are limited per user
+  /// instead, 10 at once, refilling over the same window.
+  ///
+  /// A refused login start is sent back to the login page with the
+  /// error, a refused session start answered `429`. A start a
+  /// browser makes from another site's page (eg. an image) is
+  /// refused before it counts. The limits are mogh_auth_server's
+  /// `LoginStartLimiter`.
+  ///
+  /// `0` disables both limits, as does `auth_rate_limit_disabled`.
+  /// Default: `30`.
+  #[serde(default = "default_auth_login_start_limit")]
+  pub auth_login_start_limit: u32,
+
+  /// The window `auth_login_start_limit` refills over, in seconds.
+  /// `0` disables both limits.
+  /// Default: `60`.
+  #[serde(default = "default_auth_login_start_window_seconds")]
+  pub auth_login_start_window_seconds: u64,
 
   // ===================
   // = Trusted Proxies =
@@ -437,6 +473,25 @@ pub struct CoreConfig {
   #[serde(default)]
   pub session_allow_cross_site: bool,
 
+  /// The `Content-Security-Policy` header Core sends with every
+  /// response: the line of defense behind React's escaping for a UI
+  /// that keeps every account's session in the browser and shows
+  /// decrypted secrets. Empty: no header.
+  /// Default: [DEFAULT_CONTENT_SECURITY_POLICY], the policy mogh_ui's
+  /// README names, which the UI works under (inline styles, `data:`
+  /// and https images, `blob:` workers, the api on the page's own
+  /// origin).
+  ///
+  /// The API docs page (`/docs`) is answered with this policy plus
+  /// the sources it loads its script and fonts from
+  /// (`mogh_server::docs_content_security_policy`), which the UI's
+  /// pages do not get. A policy that sets `script-src` or `font-src`
+  /// itself keeps it as it is there: name
+  /// `https://cdn.jsdelivr.net/npm/@scalar/` and
+  /// `https://fonts.scalar.com` in it for `/docs` to render.
+  #[serde(default = "default_content_security_policy")]
+  pub content_security_policy: String,
+
   // ==========
   // = Access =
   // ==========
@@ -485,7 +540,9 @@ pub struct CoreConfig {
   /// than this are pruned by a background task, once at startup
   /// and then hourly, in small batches. Deduped read records age
   /// out by their first read (`created_at`) like every other row.
-  /// Set to `0` to keep records forever.
+  /// Set to `0` to keep records forever (a number of days reaching
+  /// back past the calendar, ~95 million, keeps them too, with a
+  /// warning at startup).
   /// Default: `90`.
   #[serde(default = "default_audit_log_retention_days")]
   pub audit_log_retention_days: u32,
@@ -502,10 +559,30 @@ pub struct CoreConfig {
 
   /// How many days hook run records are kept, pruned by the same
   /// task as the audit logs. Set to `0` to keep records for as
-  /// long as `device_log_retention_cap` allows.
+  /// long as `device_log_retention_cap` allows (a number of days
+  /// reaching back past the calendar does the same, with a warning
+  /// at startup).
   /// Default: `90`.
   #[serde(default = "default_device_log_retention_days")]
   pub device_log_retention_days: u32,
+
+  // ===============
+  // = Checkpoints =
+  // ===============
+  /// How many unnamed checkpoints each secret and each file keeps,
+  /// where neither the secret, its environment, nor the file, its
+  /// folders or its filesystem set a `checkpoint_retention` of
+  /// their own. When Cicada writes a new checkpoint of a secret or
+  /// a file, it removes that target's unnamed checkpoints beyond the
+  /// newest this many, in the same transaction, as DeleteCheckpoint
+  /// removes one: the remaining ones keep their version numbers. A
+  /// named checkpoint is never removed this way and does not count,
+  /// and the newest checkpoint of a target always stays. A lowered
+  /// value applies to each target at its next checkpoint.
+  /// Set to `0` to keep every checkpoint.
+  /// Default: `10`.
+  #[serde(default = "default_checkpoint_retention")]
+  pub default_checkpoint_retention: u32,
 
   // ===========
   // = Logging =
@@ -687,6 +764,15 @@ fn default_repo_cache_directory() -> String {
   String::from("/repo-cache")
 }
 
+/// The default `content_security_policy`: the policy mogh_ui's
+/// README ("Content Security Policy") names, which the UI works
+/// under, copied exactly.
+pub const DEFAULT_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'";
+
+fn default_content_security_policy() -> String {
+  String::from(DEFAULT_CONTENT_SECURITY_POLICY)
+}
+
 fn default_host() -> String {
   String::from("https://cicada.example.com")
 }
@@ -719,6 +805,14 @@ fn default_auth_rate_limit_window_seconds() -> u64 {
   15
 }
 
+fn default_auth_login_start_limit() -> u32 {
+  30
+}
+
+fn default_auth_login_start_window_seconds() -> u64 {
+  60
+}
+
 fn default_header_read_timeout_secs() -> u64 {
   30
 }
@@ -733,6 +827,10 @@ fn default_device_log_retention_cap() -> u32 {
 
 fn default_device_log_retention_days() -> u32 {
   90
+}
+
+fn default_checkpoint_retention() -> u32 {
+  10
 }
 
 fn default_ssl_key_file() -> String {
@@ -784,11 +882,15 @@ impl Default for CoreConfig {
         default_auth_rate_limit_max_attempts(),
       auth_rate_limit_window_seconds:
         default_auth_rate_limit_window_seconds(),
+      auth_login_start_limit: default_auth_login_start_limit(),
+      auth_login_start_window_seconds:
+        default_auth_login_start_window_seconds(),
       trusted_proxies: Default::default(),
       header_read_timeout_secs: default_header_read_timeout_secs(),
       cors_allowed_origins: Default::default(),
       cors_allow_credentials: Default::default(),
       session_allow_cross_site: Default::default(),
+      content_security_policy: default_content_security_policy(),
       disable_implied_group_access: Default::default(),
       disable_user_implied_group_access: Default::default(),
       disable_device_implied_group_access: Default::default(),
@@ -796,6 +898,7 @@ impl Default for CoreConfig {
       audit_log_retention_days: default_audit_log_retention_days(),
       device_log_retention_cap: default_device_log_retention_cap(),
       device_log_retention_days: default_device_log_retention_days(),
+      default_checkpoint_retention: default_checkpoint_retention(),
       logging: Default::default(),
       pretty_startup_config: Default::default(),
       unsafe_unsanitized_startup_config: Default::default(),
@@ -866,11 +969,15 @@ impl CoreConfig {
         .auth_rate_limit_max_attempts,
       auth_rate_limit_window_seconds: config
         .auth_rate_limit_window_seconds,
+      auth_login_start_limit: config.auth_login_start_limit,
+      auth_login_start_window_seconds: config
+        .auth_login_start_window_seconds,
       trusted_proxies: config.trusted_proxies,
       header_read_timeout_secs: config.header_read_timeout_secs,
       cors_allowed_origins: config.cors_allowed_origins,
       cors_allow_credentials: config.cors_allow_credentials,
       session_allow_cross_site: config.session_allow_cross_site,
+      content_security_policy: config.content_security_policy,
       disable_implied_group_access: config
         .disable_implied_group_access,
       disable_user_implied_group_access: config
@@ -881,6 +988,8 @@ impl CoreConfig {
       audit_log_retention_days: config.audit_log_retention_days,
       device_log_retention_cap: config.device_log_retention_cap,
       device_log_retention_days: config.device_log_retention_days,
+      default_checkpoint_retention: config
+        .default_checkpoint_retention,
       ssl_enabled: config.ssl_enabled,
       ssl_key_file: config.ssl_key_file,
       ssl_cert_file: config.ssl_cert_file,
@@ -1144,6 +1253,10 @@ impl mogh_server::ServerConfig for &CoreConfig {
     (self.header_read_timeout_secs != 0).then(|| {
       std::time::Duration::from_secs(self.header_read_timeout_secs)
     })
+  }
+  /// Empty sends no header.
+  fn content_security_policy(&self) -> &str {
+    &self.content_security_policy
   }
 }
 

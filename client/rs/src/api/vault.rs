@@ -225,7 +225,7 @@ pub fn approle_login() {}
     (status = 200, description = "The session token in `auth.client_token`", body = VaultEnvelope),
     (status = 400, description = "Invalid token, or a role the token does not qualify for", body = VaultErrors),
     (status = 429, description = "Too many failed attempts from this ip", body = VaultErrors),
-    (status = 503, description = "The issuer's keys are unreachable", body = VaultErrors),
+    (status = 503, description = "The issuer cannot be reached (its keys, or the cluster asked for a token review)", body = VaultErrors),
   ),
 )]
 pub fn jwt_login() {}
@@ -234,13 +234,13 @@ pub fn jwt_login() {}
   post,
   path = "/auth/kubernetes/login",
   tag = TAG,
-  description = "Vault clients built for Kubernetes (External Secrets Operator's `kubernetes` auth, Vault Agent's and the Vault CSI provider's `kubernetes` auto-auth) post a pod's service account token to this path, Vault's Kubernetes auth method. Cicada answers it with the JWT login (`/auth/jwt/login`): the same `{jwt, role}` body, the same envelope. The token is verified against a trusted issuer built from the cluster's keys, not through the cluster's TokenReview API, so it stays valid until it expires; `role` names the issuer's rule. PUT is also accepted.",
+  description = "Vault clients built for Kubernetes (External Secrets Operator's `kubernetes` auth, Vault Agent's and the Vault CSI provider's `kubernetes` auto-auth) post a pod's service account token to this path, Vault's Kubernetes auth method. Cicada answers it with the JWT login (`/auth/jwt/login`): the same `{jwt, role}` body, the same envelope. The trusted issuer of the cluster verifies the token, by its keys or (a token review issuer) by the cluster's TokenReview API, as `POST /auth/token` does. The session token stays valid for the rule's ttl; `role` names the issuer's rule. PUT is also accepted.",
   request_body(content = JwtLoginBody),
   responses(
     (status = 200, description = "The session token in `auth.client_token`", body = VaultEnvelope),
     (status = 400, description = "Invalid token, or a role the token does not qualify for", body = VaultErrors),
     (status = 429, description = "Too many failed attempts from this ip", body = VaultErrors),
-    (status = 503, description = "The issuer's keys are unreachable", body = VaultErrors),
+    (status = 503, description = "The issuer cannot be reached (its keys, or the cluster asked for a token review)", body = VaultErrors),
   ),
 )]
 pub fn kubernetes_login() {}
