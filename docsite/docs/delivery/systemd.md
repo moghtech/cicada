@@ -198,7 +198,7 @@ device_name = "$(hostname)" # works because Periphery is systemd service
 
 filesystems = [
   # uid of the vector user, see `id -u vector`
-  "vector|local=/etc/vector|uid=997",
+  "vector|local=/etc/vector|env=logging|uid=997",
 ]
 hooks = [
   "vector|process=vector|signal=HUP",

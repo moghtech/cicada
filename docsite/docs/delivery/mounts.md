@@ -36,7 +36,7 @@ The following parameters are the same on an environment and a filesystem mount. 
 | `uid=`       |             | periphery user                   | Owner uid of the delivered files. By default no user besides the owner (and root) can read them (see [Local file permissions](#local-file-permissions)).                  |
 | `gid=`       |             | same as `uid`                    | Owner gid of the delivered files.                                                                                                                                         |
 | `sync=`      | `interval=` | `default_sync_interval` (`300s`) | Configures the backup reconcile interval. Changes normally arrive in realtime, pushed over the websocket, so this is a maximum staleness bound (see [Syncing](#syncing)). |
-| `transport=` |             | `default_transport` (`ws`)       | `ws` or `http`. See [Device connection](../setup/connect-devices.mdx#device-connection).                                                                                   |
+| `transport=` |             | `default_transport` (`ws`)       | `ws` or `http`. See [Device connection](../setup/connect-devices.mdx#device-connection).                                                                                  |
 | `clear=`     |             | `true`                           | Clear the delivered file contents on Periphery shutdown. The contents are cleared by truncation. `clear=false` keeps the contents available across restarts.              |
 
 :::warning
@@ -99,6 +99,7 @@ environments = [
 
 - Secret descriptions become `#` comments above their entries.
 - A value containing `$` is written single quoted (`DB_PASSWORD='pa$$word'`). Compose's `env_file:`, systemd, and many `dotenv` libraries read a single quoted value literally, where compose and the dotenv libraries that expand variables would again substitute `$word` if it was unquoted or double quoted.
+- Cicada writes some line break characters (for example U+2028) as a `\uXXXX` escape in a double quoted value. This is to ensure they load correctly by any parsers which split on these characters.
 - Once created, the file is rewritten in place through the same inode, so a bind mount of it into a container keeps seeing updates. A reader may briefly see the file truncated during a rewrite.
 
 ### Secret directory mounts
@@ -118,7 +119,7 @@ environments = [
 - Every sync brings the directory to exactly the current secrets. Removed secrets have their files deleted, as are stale entries of another kind (directories, symlinks).
 - Files are rewritten in place through their inode, so a container bind mounting one file (`-v /run/cicada/app/DB_PASSWORD:/run/secrets/db_password:ro`) keeps seeing updates. Usually it is better to mount the whole directory anyways if there are multiple secrets.
 - A rotation touching several secrets is not atomic across files, so a reader can briefly see one updated and another not.
-- Secret names are written with any path characters (`/`, `.`, `..`) replaced by `_`, so a Vault-style name `app/db` lands at `app_db`. If this new name collides with another secret, it is skipped with a warning.
+- Secret names are written with each `/` replaced by `_`, so a Vault-style name `app/db` lands at `app_db`. The names `.` and `..` become `_` and `__`. If this new name collides with another secret, it is skipped with a warning.
 - Any secret name longer than 255 bytes is skipped, as this is the maximum length of file names.
 - The directory is `0500`, opened to `0550` / `0555` when `mode=` (which applies to the files) lets the group / other users read. Periphery lifts its own write bit on it only while it adds or removes a file.
 - On shutdown the files are truncated in place with `clear=true` (the default).
@@ -163,7 +164,7 @@ On top of the [environment spec parameters](#environment-spec-parameters), envir
 
 - `local=` is refused, and `uid=`, `gid=`, `mode=`, and `clear=` are ignored
 - The Kubernetes Secret is labeled `app.kubernetes.io/managed-by=cicada-periphery` and annotated with its environments. A Secret that exists without the label belongs to something else and is never rewritten.
-- Key names are taken from the environment secret names with any invalid characters (`/`, `.`, `..`) replaced by `_`, so a Vault-style name `app/db` lands at `app_db`. If this new name collides with another key, it is skipped with a warning.
+- Key names are taken from the environment secret names. Each character that is not a letter, a digit, `-`, `_` or `.` is replaced by `_`, so a Vault-style name `app/db` lands at `app_db`. The names `.` and `..` become `_` and `__`. If this new name collides with another key, it is skipped with a warning.
 - On Periphery shutdown, the Secret is left in place in the cluster secret store. This is unlike the `tmpfs` options, which clear the files on shutdown. If the Secret _was_ cleared on every restart, it would turn routine operations that happen to restart Periphery (like moving it to another node) into a potential outage for applications reading the Secret.
 
 ## Filesystem mounts
@@ -196,8 +197,8 @@ On top of the [common parameters](#common-spec-parameters), filesystem mounts ac
 | --------------- | --------------------------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `kind=`         | `type=`                     | `tmpfs`                     | How the files are delivered. `tmpfs`, `fuse`, or `kubernetes` for a [Kubernetes Secret or ConfigMap](#kubernetes-mounts).                                                                                                                                                                    |
 | `local=`        | `mount=`                    | `$default_mount_root/$name` | The local mountpoint. Given as absolute path, or relative to `$default_mount_root/$name`. When a `remote=` is given, its last component is appended by default, so `netbird\|remote=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`. Refused with `kind=kubernetes`. |
-| `remote=`       | `path=`, `folder=`, `file=` | the filesystem root folder  | Deliver only this path inside the Cicada filesystem. Can specify a folder or a single file. See [Single writer, many readers](../access-control/index.md#single-writer-many-readers).                                                                                                         |
-| `env=`          | `envs=`, `environments=`    | none                        | Environments to interpolate in order, with later ones winning. Separate multiple with `,` or `+`. See [Combining environments](../environments.md#combining-environments)                                                                                                                     |
+| `remote=`       | `path=`, `folder=`, `file=` | the filesystem root folder  | Deliver only this path inside the Cicada filesystem. Can specify a folder or a single file. See [Single writer, many readers](../access-control/index.md#single-writer-many-readers).                                                                                                        |
+| `env=`          | `envs=`, `environments=`    | none                        | Environments to interpolate in order, with later ones winning. Separate multiple with `,` or `+`. See [Combining environments](../environments.md#combining-environments)                                                                                                                    |
 | `rw=`           |                             | `false`                     | Make the mount writable. With `kind=tmpfs`, Periphery watches for local changes and syncs them back to Cicada in realtime. With `kind=fuse`, the kernel mount is read-write and writes go straight to the Cicada API. Only accepts UTF-8 text                                                |
 | `interpolated=` |                             | `!rw`                       | Deliver interpolated contents or raw templates                                                                                                                                                                                                                                               |
 | `allow=`        |                             | none                        | `kind=fuse` only. Extra uids granted access, separated with `,` or `+`, and read-only unless suffixed `:rw` (e.g. `allow=1001:rw,1002`).                                                                                                                                                     |
@@ -233,6 +234,8 @@ With `rw=true`, Periphery watches the files for local changes and pushes them ba
 - A file whose contents are not UTF-8 text (a database or other compiled file) cannot be stored in Cicada. These files are skipped with a warning and stay local, and the rest of the mount keeps syncing.
 - Files which are larger than a transport can carry are also skipped (~64 MiB for websocket, ~2 MiB for http).
 - A file replaced by a folder (or the reverse) is not pushed. Cicada's version ends up restored.
+- Editor scratch files (`*~`, `*.swp`, `*.swx`, `.#*`) are not synced in a writable mount. A file in Cicada that does have such a name is not delivered to a write mount either. A read-only mount delivers it normally.
+- A local file with a name that Cicada does not accept (`*`, or spaces at the start or the end) is not pushed, and a warning is logged by Periphery.
 
 ### Kubernetes mounts
 
@@ -313,6 +316,7 @@ sequenceDiagram
 ```
 
 - While the Cicada connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff.
+- If Cicada cuts off access to the environment or filesystem of a mount (eg. by changing permissions or deletion), Periphery clears the mount and triggers any change hooks.
 - On connection, Periphery always runs a full reconciliatory sync.
 
 ## Change hooks
@@ -366,12 +370,12 @@ The mounts are then followed by `|`-separated `key=value` parameters in any orde
 
 #### Action parameters
 
-| Parameter                                                         | Meaning                                                                                                                                                       |
-| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`http=`](#http-send-an-http-request)                             | Send a request to a url, such as a reload endpoint or webhook.                                                                                                |
-| [`container=`](#container-restart-or-signal-containers)           | Restart container(s) named or matched by label through the container engine's API (Docker, Podman), or signal them with `signal=`.                            |
-| [`rollout=`](#rollout-restart-a-kubernetes-workload)              | Roll a Kubernetes Deployment, StatefulSet, or DaemonSet, akin to `kubectl rollout restart`.                                                                   |
-| [`process=`](#process-signal-a-process-in-a-shared-pid-namespace) | Signal a process in a PID namespace Periphery shares, by command name, pid, or pidfile.                                                                       |
+| Parameter                                                         | Meaning                                                                                                                                                        |
+| ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`http=`](#http-send-an-http-request)                             | Send a request to a url, such as a reload endpoint or webhook.                                                                                                 |
+| [`container=`](#container-restart-or-signal-containers)           | Restart container(s) named or matched by label through the container engine's API (Docker, Podman), or signal them with `signal=`.                             |
+| [`rollout=`](#rollout-restart-a-kubernetes-workload)              | Roll a Kubernetes Deployment, StatefulSet, or DaemonSet, akin to `kubectl rollout restart`.                                                                    |
+| [`process=`](#process-signal-a-process-in-a-shared-pid-namespace) | Signal a process in a PID namespace Periphery shares, by command name, pid, or pidfile.                                                                        |
 | [`exec=`](#exec-run-a-command)                                    | Execute a shell command. Only for Periphery installs that [run on the directly host](../setup/connect-devices.mdx#run-the-binary-directly), with no container. |
 
 #### Common parameters

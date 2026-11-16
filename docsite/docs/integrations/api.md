@@ -91,14 +91,14 @@ curl "$address$path" \
 
 Names that end up in a filesystem path or an env file are checked on write. A name that cannot be delivered is refused at the source rather than breaking a mount later. All are trimmed first, so surrounding whitespace is never stored. Each has a length cap counted in bytes after trimming, and a longer name will fail the request.
 
-| Kind                                            | Cap                                                          | Forbidden                                                                               |
-| ----------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
-| **Filesystems**                                 | 255 bytes                                                    | Empty, `.`, `..`, `/`, a NUL byte, a line break; and `,`, `\|`, `;`, `?`                |
-| **Files and folders**                           | 255 bytes                                                    | Empty, `.`, `..`, `/`, `*`, a NUL byte                                                  |
-| **Environments**                                | 255 bytes                                                    | Empty, `.`, `..`, `/`, a NUL byte, a line break; and `+`, `,`, `&`, `\|`, `;`, `?`, `=` |
-| **Devices, onboarding keys, policies, roles**   | 255 bytes                                                    | Empty, any control character (line break, tab, escape)                                  |
-| **Secret mappings, encryption keys, providers** | 255 bytes for mappings (providers and keys: the index limit) | Empty, any control character (line break, tab, escape)                                  |
-| **Secrets**                                     | 1024 bytes                                                   | Empty, `=`, CR, LF, a leading `#`, `export `, or byte order mark (U+FEFF); and `:`      |
+| Kind                                            | Cap                                                          | Forbidden                                                                                         |
+| ----------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| **Filesystems**                                 | 255 bytes                                                    | Empty, `.`, `..`, `/`, any control character; and `,`, `\|`, `;`, `?`                             |
+| **Files and folders**                           | 255 bytes, and 4096 bytes for the path                       | Empty, `.`, `..`, `/`, `*`, any control character (line break, tab, escape)                       |
+| **Environments**                                | 255 bytes                                                    | Empty, `.`, `..`, `/`, any control character; and `+`, `,`, `&`, `\|`, `;`, `?`, `=`              |
+| **Devices, onboarding keys, policies, roles**   | 255 bytes                                                    | Empty, any control character (line break, tab, escape)                                            |
+| **Secret mappings, encryption keys, providers** | 255 bytes for mappings (providers and keys: the index limit) | Empty, any control character (line break, tab, escape)                                            |
+| **Secrets**                                     | 1024 bytes                                                   | Empty, `=`, any control character, a leading `#`, `export `, or byte order mark (U+FEFF); and `:` |
 
 ## Client libraries
 
@@ -107,7 +107,7 @@ Names that end up in a filesystem path or an env file are checked on write. A na
 The **Rust** client is published as the crate [`cicada_client`](https://crates.io/crates/cicada_client).
 
 ```rust
-use cicada_client::{CicadaClient, ClientType, api::read::GetNode};
+use cicada_client::{CicadaClient, api::read::GetNode, entities::ClientType};
 
 let client = CicadaClient::builder(
   "https://cicada.example.com",

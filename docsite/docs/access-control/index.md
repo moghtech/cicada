@@ -250,7 +250,7 @@ Here `tls` stands for the id of the filesystem `tls`:
 
 #### Identity scope
 
-The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities are scoped by `managed_groups`. A user, device, onboarding key, or policy is in scope when all of its groups fall within the managed groups. The wildcard `managed_groups = ["*"]` can be used to put them all in scope, even ones with no groups. Admin users are never in scope, since acting on another admin is an [admin-only capability](#admin-only-capabilities).
+The [`device:`](./roles-and-capabilities.md#devices), [`onboarding_key:`](./roles-and-capabilities.md#onboarding-keys), [`user:`](./roles-and-capabilities.md#users), and [`policy:`](./roles-and-capabilities.md#policies) capabilities are scoped by `managed_groups`. A user, device, onboarding key, or policy is in scope when all of its groups fall within the managed groups. The wildcard `managed_groups = ["*"]` can be used to put them all in scope, even ones with no groups. Admin users are never in scope, since acting on another admin is an [admin-only capability](#admin-only-capabilities). The one exception is `user:list` will give the usernames of admin users so auditors can identify them in the audit log.
 
 | `managed_groups`              | Target's groups                          | In scope |
 | ----------------------------- | ---------------------------------------- | -------- |
@@ -296,14 +296,14 @@ Grant the `provider:attach` and `environment:attach` capabilities with care. A p
 
 ### Delegation
 
-[`user:`](./roles-and-capabilities.md#users) and [`policy:`](./roles-and-capabilities.md#users) capabilities let a team lead manage a subset of Cicada for other users. Cicada keeps that delegation safe by not allowing the team lead to grant more access than they themselves have. For instance, a client trying to assign groups to a user will check what those groups grant, and deny the assignment if that client does not hold the grants themselves. This is called the **subset rule**.
+[`user:`](./roles-and-capabilities.md#users) and [`policy:`](./roles-and-capabilities.md#policies) capabilities let a team lead manage a subset of Cicada for other users. Cicada keeps that delegation safe by not allowing the team lead to grant more access than they themselves have. For instance, a client trying to assign groups to a user will check what those groups grant, and deny the assignment if that client does not hold the grants themselves. This is called the **subset rule**.
 
 ### Naming
 
 While [implied access](#implied-access) is on, a name can grant access. Any name may match a group, including ones created later on. To prevent this from being exploited for unintended access, Cicada checks new names wherever they could grant something the caller lacks.
 
-- Renaming an environment requires `secret:read` on every environment whose path changes. Renaming a filesystem requires `file:read`.
-- Moving an environment requires `secret:read` on the moved environments and on the new parent, with implied access on or off.
+- Renaming an environment requires each capability that implied access gives (the `reader` role) on each environment that gets a new path. Likewise, renaming a filesystem requires the same capabilities on the filesystem.
+- Moving an environment also requires the capabilities of the `reader` role. Additionally, moving an environment requires `secret:read` on the moved environments _and_ on the new parent whether implied access is on or off.
 - Restoring an environment or a filesystem follows the same rule. A group could have taken the name while the resource was archived.
 
 :::warning
@@ -604,11 +604,11 @@ resource "cicada_policy" "tls_writers" {
   filesystems = [cicada_filesystem.tls.id]
 }
 
-# The devices read certs/ and everything below it, nothing else of tls.
+# The devices can only list / read 'certs/' (and everything below it).
 resource "cicada_policy" "tls_readers" {
   name         = "tls-readers"
   groups       = ["tls-readers"]
-  capabilities = ["file:read"]
+  capabilities = ["file:read", "file:list", "filesystem:list"]
   filesystems  = ["${cicada_filesystem.tls.id}/certs/*"]
 }
 

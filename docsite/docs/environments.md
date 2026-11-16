@@ -135,11 +135,11 @@ Some external mappings cannot provide a fingerprint, so those secrets only updat
 
 Secrets support [checkpoints](./checkpoints.md) for version history, and deleting one archives it rather than destroying it.
 
-| Function            | Mechanism                                                                             |
-| ------------------- | ------------------------------------------------------------------------------------- |
-| Version history     | Every change creates a [checkpoint](./checkpoints.md)                                 |
-| Undo a delete       | Deleting archives the secret, restore it from the [archive](./checkpoints.md#archive) |
-| Destroy permanently | Purge the archive entry                                                               |
+| Feature             | Mechanism                                                                                                                                    |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Version history     | Every change creates a [checkpoint](./checkpoints.md). Cicada keeps the newest checkpoints only, see [Retention](./checkpoints.md#retention) |
+| Undo a delete       | Deleting archives the secret, restore it from the [archive](./checkpoints.md#archive)                                                        |
+| Destroy permanently | Purge the archive entry                                                                                                                      |
 
 ## Access control
 
@@ -184,6 +184,8 @@ Mappings resolve names in one of two **modes**. What `path` and `field` mean dep
 | --------------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------- |
 | `Map` (default) | The path to a single remote secret holding every name as a `key: value` map. | Not used.                                                                   | One fetch per TTL serves all names.               |
 | `Path`          | The path to a "folder" of secrets .                                          | Vault only. The key within each secret holding the value. Default: `value`. | One fetch per name per TTL, including any misses. |
+
+The secret list of an environment also shows the names that its mappings give. These rows have a label with the name of the mapping. You cannot change these secrets in Cicada, they are stored on the external secret provider. A client with `secret:list` on the environment can see these names.
 
 ### Credential permissions
 

@@ -12,7 +12,7 @@ Running Cicada from [source](https://github.com/moghtech/cicada) requires the fo
   - On Debian and Ubuntu, `apt install build-essential pkg-config libssl-dev` is required to build the rust source.
   - [typeshare](https://github.com/1password/typeshare) for type generation
 - Web UI
-  - [Node](https://nodejs.org/en) >= 18.18 + NPM
+  - [Node](https://nodejs.org/en) 20.19 or newer (on Node 22: 22.12 or newer) + NPM
 
 ### runnables-cli
 
@@ -42,7 +42,7 @@ database.password = "cicada"
 
 local_auth = true
 init_admin_username = "cicada"
-init_admin_password = "cicada"
+init_admin_password = "cicada-dev"
 
 cors_allowed_origins = ["http://localhost:3220"]
 cors_allow_credentials = true
@@ -54,6 +54,9 @@ Add `.dev/periphery.config.toml` with these contents.
 address = "http://localhost:9220"
 private_key = "file:.dev/keys/periphery.key"
 device_name = "local"
+# Periphery stops after onboarding if it has no mount.
+# Add a mount, or keep this line.
+run_without_mounts = true
 # set once an onboarding key exists (see "Starting the services")
 # onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O"
 ```
@@ -114,7 +117,7 @@ run gen-client
 
 ### Access the UI
 
-Once both are running, open `http://localhost:3220` and login with the `init_admin` credentials from the dev config file (Username: `cicada`, Password: `cicada`).
+Once both are running, open `http://localhost:3220` and login with the `init_admin` credentials from the dev config file (Username: `cicada`, Password: `cicada-dev`).
 
 ### Periphery
 

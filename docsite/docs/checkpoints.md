@@ -12,6 +12,17 @@ The mode is set per [filesystem](./filesystems.md) as `Enabled` (default) or `Di
 For high-churn files where history is not needed, set the file's checkpointing mode to `Disabled`. It can also be set at the filesystem level, which all its files inherit by default.
 :::
 
+### Retention
+
+Cicada keeps a configurable maximum number of checkpoints for each secret and each file. This number is the **checkpoint retention**. When Cicada writes a new checkpoint, it keeps the newest checkpoints up to this number and deletes any other unnamed checkpoints. Cicada does not delete a checkpoint that has a name, and does not include it in the retention count.
+
+Set the retention number on a secret, an environment, a file, a folder, or a filesystem. An empty value uses the value of its parent:
+
+- **Secret**: the secret retention, then its environment, then the Cicada default.
+- **File**: the file retention, then its folders (the nearest folder first), then the filesystem, then the Cicada default.
+
+The Cicada default is `10`, see [Checkpoint retention](./setup/advanced.mdx#checkpoint-retention). The value `0` keeps all checkpoints. If you decrease the retention, Cicada deletes the other checkpoints of a secret or a file during the next update.
+
 ### Reading checkpoints
 
 Users may list a secret's checkpoints with [`secret:list`](./access-control/roles-and-capabilities.md#secrets) on its environment, and a file's with [`file:list`](./access-control/roles-and-capabilities.md#files) on its filesystem. Reading a checkpoint's _contents_ requires `secret:read` / `file:read`. Devices may not read checkpoints in any case.

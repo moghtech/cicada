@@ -8,11 +8,12 @@ Ideally applications load files directly over the Cicada API, but that needs [su
 
 Each folder or file can carry its own settings, while the filesystem holds the defaults used when unset.
 
-| Setting                | Default                                                                            | Meaning                                                                                                                                                                                                    | Set on                   |
-| ---------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
-| **Checkpointing mode** | `Enabled` (filesystem), `Inherit` (nodes)                                          | Whether edits to the file automatically record version history, see [Checkpoints](./checkpoints.md).                                                                                                       | filesystem, folder, file |
-| **Interpolation mode** | `Enabled` (filesystem), `Inherit` (nodes)                                          | The secret reference format, ie. `[[SECRET_NAME]]` vs `{{SECRET_NAME}}` vs `${SECRET_NAME}`. See [Templates](./templates.md). `Brackets`, `CurlyBrackets`, `EnvVar`, `Disabled`, or `Inherit` (node only). | filesystem, folder, file |
-| **Permission**         | **Read-only**: `0500` (folders) / `0400` (files)<br/>**Writable**: `0700` / `0600` | The permission mode applied to files on delivery. The owner is set by the mount's `uid` / `gid`, see [Local file permissions](./delivery/mounts.md#local-file-permissions).                                         | file, folder             |
+| Setting                  | Default                                                                            | Meaning                                                                                                                                                                                                       | Set on                   |
+| ------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| **Checkpointing mode**   | `Enabled` (filesystem), `Inherit` (nodes)                                          | Whether edits to the file automatically record version history, see [Checkpoints](./checkpoints.md).                                                                                                          | filesystem, folder, file |
+| **Interpolation mode**   | `Brackets` (filesystem), `Inherit` (nodes)                                         | The secret reference format, ie. `[[SECRET_NAME]]` vs `{{SECRET_NAME}}` vs `${SECRET_NAME}`. See [Templates](./templates.md). `Brackets`, `CurlyBrackets`, `EnvVar`, `Disabled`, or `Inherit` (node only).    | filesystem, folder, file |
+| **Checkpoint retention** | Empty                                                                              | The number of checkpoints that Cicada keeps for each file, see [Retention](./checkpoints.md#retention). An empty value uses the value of the containing folder, then the filesystem, then the Cicada default. | filesystem, folder, file |
+| **Permission**           | **Read-only**: `0500` (folders) / `0400` (files)<br/>**Writable**: `0700` / `0600` | The permission mode applied to files on delivery. The owner is set by the mount's `uid` / `gid`, see [Local file permissions](./delivery/mounts.md#local-file-permissions).                                   | file, folder             |
 
 A node set to `Inherit` (the default) gets it's value from the containing filesystem. A filesystem has nothing to inherit from, so `Inherit` there is refused with `400`.
 
@@ -53,11 +54,11 @@ CICADA_ADDRESS="https://cicada.example.com"
 
 Filesystems support [checkpoints](./checkpoints.md) for version history, and deleting one archives it first rather than destroying it.
 
-| Function            | Mechanism                                               |
-| ------------------- | ------------------------------------------------------- |
-| Version history     | Every change creates a [checkpoint](./checkpoints.md)   |
-| Undo a delete       | Restore it from the [archive](./checkpoints.md#archive) |
-| Destroy permanently | Purge the archived entry                                |
+| Function            | Mechanism                                                                                                                                                |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Version history     | Every change creates a [checkpoint](./checkpoints.md). By default, Cicada keeps only the newest checkpoints, see [Retention](./checkpoints.md#retention) |
+| Undo a delete       | Restore it from the [archive](./checkpoints.md#archive)                                                                                                  |
+| Destroy permanently | Purge the archived entry                                                                                                                                 |
 
 ## Encryption key
 

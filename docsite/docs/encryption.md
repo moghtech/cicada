@@ -30,7 +30,7 @@ The kind determines the source of the encryption key.
 
 A Cicada instance may hold only a single key with either of these flags at any given time. Enabling a flag on a new key disables it on the old key. The same key may hold both flags, as the [first key](#the-first-key) does.
 
-- **Default key**: The UI auto selects this encryption key when creating new environments and filesystems. It is also used when no key is passed in the creation request.
+- **Default key**: The UI auto selects this encryption key when creating new environments and filesystems. It is also used when no key is passed in the creation request. A client must hold `encryption_key:update` on all keys to change this flag. If no key has the flag, Cicada uses the earliest made key which is still enabled.
 - **App key**: The key used to encrypt the [app secrets](#app-secrets), such as users' TOTP secrets and login provider client secrets.
 
 ## The first key
@@ -218,7 +218,7 @@ resource "cicada_encryption_key" "wrapped" {
 
 #### Additional notes
 
-- The provider acts on the remote as one of that Cicada's users, see [the Cicada provider](./providers.md#cicada). That user needs to hold `encryption_key:wrap` on the remote key to use it with the KMS API. The user can attain this grant through [implied access](./access-control/index.md#implied-access), or a [policy](./access-control/index.md#policies) granting the [`encryption_key:wrap` capability](./access-control/roles-and-capabilities.md#encryption-keys).
+- The provider acts on the remote as one of that Cicada's users, see [the Cicada provider](./providers.md#cicada). That user must have `encryption_key:wrap` on the remote key to use the KMS API. Grant it through a [policy](./access-control/index.md#policies) that names the [`encryption_key:wrap` capability](./access-control/roles-and-capabilities.md#encryption-keys) and the target encryption key.
 - The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [For all external keys](#for-all-external-keys), in case the remote Cicada is not accessible.
 - Every wrap and unwrap lands in the remote's [audit trail](./access-control/audit-logs.md) and names the key.
 
@@ -381,6 +381,7 @@ resource "cicada_encryption_key" "prod" {
 
 - **A split key accepts 2 to 8 distinct parts** of any kind, including other split keys. A part cannot load through its own split key, with such loops rejected with `400`.
 - **A split key creation response holds no key material.**
+- **A split key cannot load without all its parts.** Cicada keeps no other copy of the key material. If you cannot get one part back, you cannot decrypt the data again. Make a backup of each part before you encrypt data with the split key, or this risk is assumed to be intentional (such as when key parts are held by multiple independant organizations).
 - **A `key` provided at creation** is accepted, but whoever provided it could save it elsewhere in its entirety. Leave it out so no single party holds the whole key material at rest.
 - **Creating a split key** requires `encryption_key:create`. The client must also hold `encryption_key:attach` on each part. Every part must be loaded.
 - **The split key is initialized** only when every parent key is initialized.

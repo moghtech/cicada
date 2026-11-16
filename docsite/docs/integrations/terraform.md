@@ -171,7 +171,7 @@ resource "cicada_node" "env" {
   name       = "app.env"
   kind       = "File"
   perm       = "0600"
-  data       = "DB_PASSWORD={{DB_PASSWORD}}\n"
+  data       = "DB_PASSWORD=[[DB_PASSWORD]]\n"
 }
 
 # Mirror a local folder using fileset() and file().
@@ -316,6 +316,10 @@ resource "cicada_policy" "app_team" {
   environments = [cicada_environment.app.id, "${cicada_environment.app.id}/*"]
 }
 
+resource "cicada_filesystem" "tls" {
+  name = "tls"
+}
+
 resource "cicada_policy" "cert_readers" {
   name         = "cert-readers"
   groups       = ["cert-readers"]
@@ -440,7 +444,7 @@ resource "cicada_login_provider" "sso" {
   # A CLI holding a user's token from this provider may swap it for a Cicada token at POST /auth/token.
   token_exchange_enabled   = true
   token_exchange_audiences = ["cicada-cli"]
-  depends_on               = [cicada_encryption_key.main] # the key with app = true
+  depends_on               = [cicada_encryption_key.main] # only necessary for the key with app = true
 }
 
 resource "cicada_trusted_issuer" "github_actions" {
