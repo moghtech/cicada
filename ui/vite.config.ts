@@ -52,6 +52,13 @@ export function viteConfig(
           replacement: "monaco-editor/$1",
         },
       ],
+      // One copy of each package the app shares with mogh_ui,
+      // mogh_supporter, mogh_auth_client and cicada_client, also while
+      // they are linked (`file:`, npm link), whose own node_modules would
+      // otherwise serve their imports (vite.config.test.ts checks the
+      // list against their manifests). mogh_auth_client matters most:
+      // its `LOGIN_TOKENS` store keeps this tab's current login in
+      // memory, so the app, cicada_client and mogh_ui have to share one.
       dedupe: [
         "@mantine/core",
         "@mantine/form",
@@ -62,8 +69,10 @@ export function viteConfig(
         "@tanstack/react-query",
         "lucide-react",
         "mogh_auth_client",
+        "mogh_supporter",
         "monaco-editor",
         "monaco-yaml",
+        "prettier",
         "react",
         "react-dom",
         "react-router-dom",

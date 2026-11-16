@@ -8,5 +8,10 @@
     "allowImportingTsExtensions": true,
     "emitDeclarationOnly": true
   },
-  "include": ["vite.config.ts", "vitest.config.ts", "vite.config.test.ts"]
+  "include": [
+    "vite.config.ts",
+    "vitest.config.ts",
+    "vite.config.test.ts",
+    "package.test.ts"
+  ]
 }

@@ -9,11 +9,13 @@ export default defineConfig((env) =>
     defineConfig({
       test: {
         environment: "jsdom",
-        // The app's tests, and the config's own (in node).
+        // The app's tests, and the config's and the package's own
+        // (in node).
         include: [
           "src/**/*.test.{ts,tsx}",
           "src/**/test.{ts,tsx}",
           "vite.config.test.ts",
+          "package.test.ts",
         ],
         setupFiles: ["./src/test/setup.ts"],
         css: false,
