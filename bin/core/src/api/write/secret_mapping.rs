@@ -173,13 +173,13 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
     skip_all,
     fields(
       operator = %client,
-      secret_mapping = self.name,
-      environment = self.environment.0,
-      provider = self.provider.0,
+      secret_mapping = super::span::text(&self.name),
+      environment = super::span::id(&self.environment),
+      provider = super::span::id(&self.provider),
       position = self.position,
       mode = ?self.mode,
-      path = self.path,
-      field = self.field,
+      path = super::span::opt_text(&self.path),
+      field = super::span::opt_text(&self.field),
     )
   )]
   async fn resolve(
@@ -267,14 +267,14 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     skip_all,
     fields(
       operator = %client,
-      secret_mapping = self.id.0,
-      name = self.name,
-      environment = super::span::id(&self.environment),
-      provider = super::span::id(&self.provider),
+      secret_mapping = super::span::id(&self.id),
+      name = super::span::opt_text(&self.name),
+      environment = super::span::opt_id(&self.environment),
+      provider = super::span::opt_id(&self.provider),
       position = self.position,
       mode = ?self.mode,
-      path = self.path,
-      field = self.field,
+      path = super::span::opt_text(&self.path),
+      field = super::span::opt_text(&self.field),
     )
   )]
   async fn resolve(
@@ -370,12 +370,12 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     if moved {
       access.ensure(Capability::MappingMove, &mapping.environment)?;
     }
-    if provider.id.0 != mapping.provider.0
+    let attached = provider.id.0 != mapping.provider.0
       || mode != mapping.mode
       || path != mapping.path
       || field != mapping.field
-      || moved
-    {
+      || moved;
+    if attached {
       access.ensure(Capability::ProviderAttach, &provider.id)?;
     }
     // A changed provider, mode or path is verified against the
@@ -400,8 +400,15 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     if self.path.is_some() || path != mapping.path {
       self.path = Some(path);
     }
+    // Only while the mapping is still as checked here: in its
+    // environment, and on the remote config the attach rule and the
+    // verification decided on (409 otherwise, see
+    // update_secret_mapping_checked).
     let updated =
-      query::secret_mapping::update_secret_mapping(&self).await?;
+      query::secret_mapping::update_secret_mapping_checked(
+        &self, &mapping, attached,
+      )
+      .await?;
     // Drop cached values so config changes apply immediately.
     provider_cache().invalidate(&updated.id.0);
     Ok(updated)
@@ -416,7 +423,7 @@ impl Resolve<WriteArgs> for TestSecretMapping {
     skip_all,
     fields(
       operator = %client,
-      secret_mapping = self.id.0,
+      secret_mapping = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -459,7 +466,7 @@ impl Resolve<WriteArgs> for DeleteSecretMapping {
     skip_all,
     fields(
       operator = %client,
-      secret_mapping = self.id.0,
+      secret_mapping = super::span::id(&self.id),
     )
   )]
   async fn resolve(

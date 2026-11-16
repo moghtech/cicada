@@ -3,22 +3,20 @@
 //! managed by the same rule.
 
 use cicada_client::entities::capability::Capability;
-use mogh_auth_server::AuthImpl as _;
+use mogh_auth_server::{
+  AuthImpl as _, request_ip::cidr::whitelist_widened,
+};
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
 
 use crate::{
-  api::write::{WriteArgs, whitelist_widened},
+  api::write::WriteArgs,
   auth::{
     CicadaAuthImpl, middleware::Client, normalize_opt_cidr_whitelist,
   },
-  db::{
-    query::owned_credential::{
-      CredentialAccess, OwnedCredentialId, Owner, find_owner_role,
-      find_owner_roles,
-    },
-    sql::id_uuid,
+  db::query::owned_credential::{
+    CredentialAccess, OwnedCredentialId, Owner, find_owner_role,
   },
   permission::Access,
 };
@@ -40,65 +38,63 @@ use crate::{
 /// or not. A 404 would tell a user which of another user's key ids
 /// are real. Devices and onboarding keys are not users at all
 /// ([Client::as_user] refuses them first).
+///
+/// The check before the write. The write checks again, with the
+/// access returned, on the owner's row as it locked it
+/// ([owned_credential_rule] on [CredentialAccess::owner]): an owner
+/// promoted to admin (or regrouped out of the caller's reach) while
+/// the request ran is not one the caller manages any more. The
+/// caller's own key, and an admin, need no grants resolved: the
+/// rule passes them before it looks at the grants, so an access
+/// granting nothing stands in (a key's owner never changes).
 pub(crate) async fn ensure_owned_credential_permission<
   Id: OwnedCredentialId,
 >(
   client: &Client,
   id: &Id,
-) -> mogh_error::Result<()> {
+) -> mogh_error::Result<Access> {
   let user = client.as_user()?;
   let owner = find_owner_role(id).await?;
-  // The caller's own key, and an admin, need no grants resolved.
   if owner.as_ref().is_some_and(|owner| owner.id.0 == user.id.0)
     || client.is_admin_user()
   {
-    return Ok(());
+    return Ok(Access::Granted(Default::default()));
   }
   let access = Access::of(client).await?;
-  owned_credential_rule::<Id>(client, &access, owner.as_ref())
+  owned_credential_rule::<Id>(client, &access, owner.as_ref())?;
+  Ok(access)
 }
 
-/// The ids of a batch delete (a revoke) the caller may manage, in
-/// request order, by [ensure_owned_credential_permission]'s rule:
-/// the owners of the whole batch resolved in one query, the ids the
-/// caller may not manage dropped (the batch rule: only permission
-/// failures are skipped), a malformed id refused (400) as the
-/// single request would. A client that is not a user manages none.
-pub(crate) async fn permitted_owned_credentials<
-  Id: OwnedCredentialId,
->(
+/// The rule of a batch delete (a revoke) of owned credentials:
+/// [ensure_owned_credential_permission]'s, for the delete to apply
+/// to each credential's owner as it locked the owner's row (see
+/// [batch_delete_permitted]). `Ok(false)` for a credential the
+/// caller may not manage, left alone (the batch rule: only
+/// permission failures are skipped). None for a client that is not
+/// a user, which manages none.
+///
+/// [batch_delete_permitted]: crate::db::query::owned_credential::batch_delete_permitted
+pub(crate) async fn batch_delete_rule<Id: OwnedCredentialId>(
   client: &Client,
-  ids: Vec<Id>,
-) -> mogh_error::Result<Vec<Id>> {
-  let Ok(user) = client.as_user() else {
-    return Ok(Vec::new());
-  };
-  let owners = find_owner_roles(&ids).await?;
-  // Only another user's keys need the grants resolved: the rule
-  // passes the caller's own and an admin's before it looks at them,
-  // so an access granting nothing stands in.
-  let others = !client.is_admin_user()
-    && ids.iter().any(|id| {
-      id_uuid(id)
-        .ok()
-        .and_then(|uuid| owners.get(&uuid))
-        .is_none_or(|owner| owner.id.0 != user.id.0)
-    });
-  let access = if others {
-    Access::of(client).await?
-  } else {
-    Access::Granted(Default::default())
-  };
-  let mut permitted = Vec::with_capacity(ids.len());
-  for id in ids {
-    let owner = owners.get(&id_uuid(&id)?);
-    match owned_credential_rule::<Id>(client, &access, owner) {
-      Ok(()) => permitted.push(id),
-      Err(e) if e.status == StatusCode::FORBIDDEN => {}
-      Err(e) => return Err(e),
-    }
+) -> mogh_error::Result<
+  Option<impl Fn(&Owner) -> mogh_error::Result<bool> + '_>,
+> {
+  if client.as_user().is_err() {
+    return Ok(None);
   }
-  Ok(permitted)
+  // The rule passes an admin before it looks at the grants.
+  let access = if client.is_admin_user() {
+    Access::Granted(Default::default())
+  } else {
+    Access::of(client).await?
+  };
+  Ok(Some(move |owner: &Owner| {
+    match owned_credential_rule::<Id>(client, &access, Some(owner)) {
+      Ok(()) => Ok(true),
+      Err(e) if e.status == StatusCode::FORBIDDEN => Ok(false),
+      Err(e) => Err(e),
+    }
+  }))
 }
 
 /// [ensure_owned_credential_permission]'s rule on the credential's
@@ -140,7 +136,8 @@ fn owned_credential_rule<Id: OwnedCredentialId>(
 
 /// The checks of an update of an owned credential, before its
 /// write: the caller's permission (see
-/// [ensure_owned_credential_permission]), the create's name rule
+/// [ensure_owned_credential_permission], whose access the write's
+/// own check takes, see [update_gate]), the create's name rule
 /// (the auth server runs it on CreateApiKey / CreateSigningKey):
 /// not empty, at most 200 characters, no control characters, and
 /// the whitelist normalized. A taken name is the unique index's
@@ -152,37 +149,50 @@ pub(crate) async fn check_owned_credential_update<
   id: &Id,
   name: Option<&str>,
   cidr_whitelist: &mut Option<Vec<String>>,
-) -> mogh_error::Result<()> {
-  ensure_owned_credential_permission(client, id).await?;
+) -> mogh_error::Result<Access> {
+  let access = ensure_owned_credential_permission(client, id).await?;
   if let Some(name) = name {
     CicadaAuthImpl.validate_api_key_name(name)?;
   }
   *cidr_whitelist =
     normalize_opt_cidr_whitelist(cidr_whitelist.take())?;
-  Ok(())
+  Ok(access)
 }
 
-/// The recent login rule of an update of an owned credential (D16),
-/// for the update to run on the credential's access as it locks the
-/// row ([query::api_key::update_api_key_checked] /
-/// [query::signing_key::update_signing_key_checked]): an update
-/// widening what the key lets in (`enabled: true` on a disabled
-/// key, a whitelist letting in a network the stored one does not,
-/// see [whitelist_widened]) needs, from a session, a login within
-/// the reauthentication window, as the auth management api asks of
-/// a new key; from the key itself, or another api key or signing
-/// key, it does not (no login: what an automation credential may do
-/// is unchanged). Narrowing (disabling, a stricter whitelist) never
-/// asks.
+/// The check an update of an owned credential runs on the
+/// credential's access and owner as it locks their rows
+/// ([query::api_key::update_api_key_checked] /
+/// [query::signing_key::update_signing_key_checked]):
+///
+/// - The owner rule again ([owned_credential_rule]), with the
+///   `access` [check_owned_credential_update] returned, on the
+///   owner as of the write: an owner promoted to admin, or regrouped
+///   out of the caller's reach, since the check before the write is
+///   one the caller manages no more (403).
+/// - The recent login rule (D16): an update widening what the key
+///   lets in (`enabled: true` on a disabled key, a whitelist
+///   letting in a network the stored one does not, see
+///   [whitelist_widened]) needs, from a session, a login within the
+///   reauthentication window, as the auth management api asks of a
+///   new key; from the key itself, or another api key or signing
+///   key, it does not (no login: what an automation credential may
+///   do is unchanged). Narrowing (disabling, a stricter whitelist)
+///   never asks.
 ///
 /// [query::api_key::update_api_key_checked]: crate::db::query::api_key::update_api_key_checked
 /// [query::signing_key::update_signing_key_checked]: crate::db::query::signing_key::update_signing_key_checked
-pub(crate) fn widening_gate<'a>(
+pub(crate) fn update_gate<'a, Id: OwnedCredentialId>(
   args: &'a WriteArgs,
+  access: Access,
   enabled: Option<bool>,
   cidr_whitelist: Option<&'a [String]>,
 ) -> impl FnOnce(&CredentialAccess) -> mogh_error::Result<()> + 'a {
   move |stored| {
+    owned_credential_rule::<Id>(
+      &args.client,
+      &access,
+      Some(&stored.owner),
+    )?;
     let widens = (enabled == Some(true) && !stored.enabled)
       || cidr_whitelist.is_some_and(|new| {
         whitelist_widened(&stored.cidr_whitelist, new)

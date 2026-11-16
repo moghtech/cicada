@@ -12,12 +12,13 @@ use crate::{
   api::{
     requirement::environment_update,
     write::{
-      WriteArgs, ensure_may_attach_key, in_request_order,
-      restore_all_in_tx,
+      WriteArgs,
+      checkpoint::{checked_retention, checked_retention_update},
+      ensure_may_attach_key, in_request_order, restore_all_in_tx,
     },
   },
   db::query::{self, environment::Placement},
-  names::validate_environment_name,
+  names::{refuse_nul, refuse_nul_in, validate_environment_name},
   permission::{
     Access, delete_mode, ensure_naming, may_name,
     permitted_environment,
@@ -41,8 +42,9 @@ use crate::{
 // events reach the devices reading it.
 //
 // So a path is also a grant: renaming, moving or restoring an
-// environment needs `secret:read` on every environment whose path
-// it sets (the naming rule, see may_name). A child serves its
+// environment needs what implied access hands out (the reader role)
+// on every environment whose path it sets (the naming rule, see
+// may_name). A child serves its
 // parent's secrets through inheritance: nesting one under a parent
 // takes `environment:attach` on the parent, and `secret:read` on it
 // too, since the child's readers read the parent's secrets (on a
@@ -84,10 +86,10 @@ impl Resolve<WriteArgs> for CreateEnvironment {
     skip_all,
     fields(
       operator = %client,
-      environment = self.name,
-      parent = super::span::id(&self.parent),
-      description = self.description,
-      encryption_key = super::span::id(&self.encryption_key),
+      environment = super::span::text(&self.name),
+      parent = super::span::opt_id(&self.parent),
+      description = super::span::text(&self.description),
+      encryption_key = super::span::opt_id(&self.encryption_key),
     )
   )]
   async fn resolve(
@@ -97,6 +99,8 @@ impl Resolve<WriteArgs> for CreateEnvironment {
     let access = Access::of(client).await?;
     access.require(Capability::EnvironmentCreate)?;
     self.name = validate_environment_name(&self.name)?;
+    refuse_nul("description", &self.description)?;
+    checked_retention(self.checkpoint_retention)?;
     resolve_parent(&access, &mut self.parent).await?;
     // A chosen key needs attaching. The default key does not: it is
     // where every environment lands without a choice.
@@ -142,17 +146,23 @@ impl Resolve<WriteArgs> for UpdateEnvironment {
     skip_all,
     fields(
       operator = %client,
-      environment = self.id.0,
-      name = self.name,
-      parent = super::span::id(&self.parent),
-      description = self.description,
-      encryption_key = super::span::id(&self.encryption_key),
+      environment = super::span::id(&self.id),
+      name = super::span::opt_text(&self.name),
+      parent = super::span::opt_id(&self.parent),
+      description = super::span::opt_text(&self.description),
+      encryption_key = super::span::opt_id(&self.encryption_key),
+      checkpoint_retention = self.checkpoint_retention,
+      clear_checkpoint_retention = self.clear_checkpoint_retention,
     )
   )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
+    let retention = checked_retention_update(
+      self.checkpoint_retention,
+      self.clear_checkpoint_retention,
+    )?;
     // A rename takes `environment:rename`, a move `environment:move`
     // (each on every environment whose path changes, checked on the
     // locked rows below), the description and key
@@ -183,12 +193,21 @@ impl Resolve<WriteArgs> for UpdateEnvironment {
       }
       None => None,
     };
-    if self.description.is_some() || self.encryption_key.is_some() {
+    if self.description.is_some()
+      || self.encryption_key.is_some()
+      || retention
+    {
       access.ensure(Capability::EnvironmentUpdate, &self.id)?;
     }
-    if let Some(name) = self.name.as_deref() {
+    // A name equal to the stored one is no rename, and is not
+    // validated: an environment named before a name rule (a control
+    // character, say) keeps working with its name re-sent.
+    if let Some(name) = self.name.as_deref()
+      && name != query::environment::fetch_any(&self.id).await?.name
+    {
       self.name = Some(validate_environment_name(name)?);
     }
+    refuse_nul_in("description", self.description.as_deref())?;
     // The environment-wide key must be usable before it is
     // adopted: every secret rotates onto it below.
     if let Some(key) = &self.encryption_key {
@@ -229,9 +248,9 @@ impl Resolve<WriteArgs> for UpdateEnvironment {
             // the read, whatever the implied access, so the rule
             // tells nothing of where subtrees are granted.
             access.ensure(Capability::SecretRead, id)?;
-          } else {
-            ensure_naming(&access, Capability::SecretRead, id)?;
           }
+          // A moved path is a name as much as a renamed one.
+          ensure_naming(&access, Capability::SecretRead, id)?;
         }
         Ok(())
       },
@@ -277,7 +296,7 @@ impl Resolve<WriteArgs> for DeleteEnvironment {
     skip_all,
     fields(
       operator = %client,
-      environment = self.id.0,
+      environment = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -371,7 +390,7 @@ impl Resolve<WriteArgs> for RestoreEnvironment {
     skip_all,
     fields(
       operator = %client,
-      environment = self.id.0,
+      environment = super::span::id(&self.id),
     )
   )]
   async fn resolve(

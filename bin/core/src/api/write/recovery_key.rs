@@ -12,7 +12,12 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{WriteArgs, in_request_order},
-  auth::middleware::Client,
+  auth::{
+    middleware::Client,
+    trusted_issuer::{
+      ensure_recovery_minted_since, ensure_review_device_admin,
+    },
+  },
   db::{
     query::{self, recovery_key::CreateRecoveryKeyQuery},
     sql::{expires_at_from_millis, id_uuid},
@@ -27,7 +32,7 @@ impl Resolve<WriteArgs> for CreateRecoveryKey {
     skip_all,
     fields(
       operator = %client,
-      device = self.device.0,
+      device = super::span::id(&self.device),
       expires = self.expires,
     )
   )]
@@ -43,8 +48,18 @@ impl Resolve<WriteArgs> for CreateRecoveryKey {
     args.require_recent_login()?;
     // 404 on an unknown device, before a key is minted for it.
     let device = query::device::get_device(&self.device.0).await?;
-    access
-      .ensure_reaches(Capability::DeviceCredential, &device.groups)?;
+    access.ensure_reaches_target(
+      Capability::DeviceCredential,
+      &device.groups,
+    )?;
+    // A review device vouches for every rule of its issuer: a key
+    // recovering it is an admin's to mint.
+    ensure_review_device_admin(
+      client,
+      &device.id.0,
+      "mint a recovery key for it",
+    )
+    .await?;
     // Whoever holds the key recovers the device, and everything its
     // groups grant it: they grant nothing the caller does not hold
     // (the subset rule, as at create).
@@ -76,7 +91,7 @@ impl Resolve<WriteArgs> for DeleteRecoveryKey {
   #[instrument(
     "DeleteRecoveryKey",
     skip_all,
-    fields(operator = %client, recovery_key = self.id.0)
+    fields(operator = %client, recovery_key = super::span::id(&self.id))
   )]
   async fn resolve(
     self,
@@ -96,7 +111,7 @@ impl Resolve<WriteArgs> for BatchDeleteRecoveryKeys {
   #[instrument(
     "BatchDeleteRecoveryKeys",
     skip_all,
-    fields(operator = %client, recovery_keys = ?self.ids)
+    fields(operator = %client, recovery_keys = super::span::debug(&self.ids))
   )]
   async fn resolve(
     self,
@@ -134,6 +149,9 @@ impl Resolve<WriteArgs> for RecoverDevice {
         .status_code(StatusCode::FORBIDDEN),
       );
     };
+    // A review device takes a recovery key an admin minted, which
+    // is one minted since the device became one.
+    ensure_recovery_minted_since(&key.device, key.created_at).await?;
     let device = query::device::recover_device(
       id_uuid(&key.id)?,
       &self.public_key,

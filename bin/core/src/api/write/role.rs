@@ -10,10 +10,13 @@ use mogh_error::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, in_request_order, policy::grants},
+  api::write::{
+    WriteArgs, in_request_order,
+    policy::{grants, out_of_reach},
+  },
   db::query::{self, role::RoleChange},
-  names::validate_label,
-  permission::Access,
+  names::{refuse_nul, refuse_nul_in, validate_label},
+  permission::{Access, outside},
   ws::events::AccessChange,
 };
 
@@ -36,13 +39,12 @@ fn ensure_may_change(
   after: &[PolicyRecord],
 ) -> mogh_error::Result<()> {
   for policy in after {
+    // A policy out of reach is refused naming neither it nor its
+    // groups (the role's reads list its policies by id alone): only
+    // a policy the caller reaches is named below.
     access
-      .ensure_reaches_policy(Capability::PolicyUpdate, &policy.groups)
-      .map_err(|e| {
-        e.error
-          .context(format!("Through the policy '{}'", policy.name))
-          .status_code(e.status)
-      })?;
+      .ensure_reaches_target(Capability::PolicyUpdate, &policy.groups)
+      .map_err(through_a_policy)?;
     let added = match before
       .iter()
       .find(|before| super::same_id(&before.id, &policy.id))
@@ -57,6 +59,13 @@ fn ensure_may_change(
     })?;
   }
   Ok(())
+}
+
+/// A refusal on the reach of a policy granting the role edited.
+fn through_a_policy(e: mogh_error::Error) -> mogh_error::Error {
+  e.error
+    .context("Through a policy granting this role")
+    .status_code(e.status)
 }
 
 /// The name a custom role write gives, trimmed: a label (400 empty
@@ -93,8 +102,8 @@ impl Resolve<WriteArgs> for CreateRole {
     skip_all,
     fields(
       operator = %client,
-      role = self.name,
-      capabilities = ?self.capabilities,
+      role = super::span::text(&self.name),
+      capabilities = super::span::debug(&self.capabilities),
     )
   )]
   async fn resolve(
@@ -102,6 +111,7 @@ impl Resolve<WriteArgs> for CreateRole {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.require(Capability::RoleCreate).await?;
+    refuse_nul("description", &self.description)?;
     query::role::create_role(
       custom_role_name(&self.name)?,
       self.description,
@@ -119,9 +129,9 @@ impl Resolve<WriteArgs> for UpdateRole {
     skip_all,
     fields(
       operator = %client,
-      role = self.id.0,
-      name = self.name,
-      capabilities = ?self.capabilities,
+      role = super::span::id(&self.id),
+      name = super::span::opt_text(&self.name),
+      capabilities = super::span::debug(&self.capabilities),
     )
   )]
   async fn resolve(
@@ -136,6 +146,7 @@ impl Resolve<WriteArgs> for UpdateRole {
       .name
       .map(|name| validate_label("role", &name))
       .transpose()?;
+    refuse_nul_in("description", self.description.as_deref())?;
     change_role(
       &access,
       &self.id.0,
@@ -158,7 +169,7 @@ impl Resolve<WriteArgs> for ResetRole {
     skip_all,
     fields(
       operator = %client,
-      role = self.id.0,
+      role = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -187,11 +198,17 @@ async fn change_role(
   reference: &str,
   change: RoleChange,
 ) -> mogh_error::Result<cicada_client::entities::role::RoleEntity> {
-  let devices = AccessChange::before(
-    &query::role::role_policy_ids(reference).await?,
-    &[],
-  )
-  .await;
+  let policies = query::role::role_policy_ids(reference).await?;
+  // The reach over the policies granting the role, before the
+  // devices of their groups are resolved: a refused request
+  // resolves none (the locked rows are checked again).
+  if !out_of_reach(access, Capability::PolicyUpdate, &policies)
+    .await?
+    .is_empty()
+  {
+    return Err(through_a_policy(outside()));
+  }
+  let devices = AccessChange::before(&policies, &[]).await;
   let role = query::role::update_role_checked(
     reference,
     change,
@@ -210,7 +227,7 @@ impl Resolve<WriteArgs> for DeleteRole {
     skip_all,
     fields(
       operator = %client,
-      role = self.id.0,
+      role = super::span::id(&self.id),
     )
   )]
   async fn resolve(

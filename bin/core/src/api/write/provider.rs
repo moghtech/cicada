@@ -49,7 +49,7 @@ use crate::{
   names::validate_plain_name,
   permission::{Access, delete_mode},
   providers::{ensure_bootstrap_key, probe_provider},
-  secret_providers::invalidate_provider_mappings,
+  secret_providers::invalidate_provider,
 };
 
 /// The default TTL for provider value caching, in seconds.
@@ -889,22 +889,22 @@ impl Resolve<WriteArgs> for CreateProvider {
     skip_all,
     fields(
       operator = %client,
-      provider = self.name,
+      provider = super::span::text(&self.name),
       kind = ?self.kind,
-      endpoint = self.endpoint,
-      auth_endpoint = self.auth_endpoint,
-      kms_id = self.kms_id,
-      namespace = self.namespace,
-      kv_mount = self.kv_mount,
-      auth_mount = self.auth_mount,
+      endpoint = super::span::text(&self.endpoint),
+      auth_endpoint = super::span::opt_text(&self.auth_endpoint),
+      kms_id = super::span::opt_text(&self.kms_id),
+      namespace = super::span::opt_text(&self.namespace),
+      kv_mount = super::span::opt_text(&self.kv_mount),
+      auth_mount = super::span::opt_text(&self.auth_mount),
       inline_credential = self.credential.is_some(),
       inline_certificate = self.certificate.is_some(),
-      encryption_key = super::span::id(&self.encryption_key),
-      token_path = self.token_path,
-      certificate_path = self.certificate_path,
-      certificate_key_path = self.certificate_key_path,
-      jwt_path = self.jwt_path,
-      role = self.role,
+      encryption_key = super::span::opt_id(&self.encryption_key),
+      token_path = super::span::opt_text(&self.token_path),
+      certificate_path = super::span::opt_text(&self.certificate_path),
+      certificate_key_path = super::span::opt_text(&self.certificate_key_path),
+      jwt_path = super::span::opt_text(&self.jwt_path),
+      role = super::span::opt_text(&self.role),
       cache_ttl_secs = self.cache_ttl_secs,
       poll_interval_secs = self.poll_interval_secs,
     )
@@ -1213,22 +1213,22 @@ impl Resolve<WriteArgs> for UpdateProvider {
     skip_all,
     fields(
       operator = %client,
-      provider = self.id.0,
-      name = self.name,
-      endpoint = self.endpoint,
-      auth_endpoint = self.auth_endpoint,
-      namespace = self.namespace,
-      kv_mount = self.kv_mount,
-      auth_mount = self.auth_mount,
-      role = self.role,
+      provider = super::span::id(&self.id),
+      name = super::span::opt_text(&self.name),
+      endpoint = super::span::opt_text(&self.endpoint),
+      auth_endpoint = super::span::opt_text(&self.auth_endpoint),
+      namespace = super::span::opt_text(&self.namespace),
+      kv_mount = super::span::opt_text(&self.kv_mount),
+      auth_mount = super::span::opt_text(&self.auth_mount),
+      role = super::span::opt_text(&self.role),
       credential_updated = self.credential.is_some(),
       certificate_updated = self.certificate.is_some(),
       clear_credential = self.clear_credential,
-      encryption_key = super::span::id(&self.encryption_key),
-      token_path = self.token_path,
-      certificate_path = self.certificate_path,
-      certificate_key_path = self.certificate_key_path,
-      jwt_path = self.jwt_path,
+      encryption_key = super::span::opt_id(&self.encryption_key),
+      token_path = super::span::opt_text(&self.token_path),
+      certificate_path = super::span::opt_text(&self.certificate_path),
+      certificate_key_path = super::span::opt_text(&self.certificate_key_path),
+      jwt_path = super::span::opt_text(&self.jwt_path),
       cache_ttl_secs = self.cache_ttl_secs,
       poll_interval_secs = self.poll_interval_secs,
     )
@@ -1944,20 +1944,10 @@ impl Resolve<WriteArgs> for UpdateProvider {
       validate_updated_provider,
     )
     .await?;
-    // Tokens minted under the old credential / endpoint are
-    // forgotten (and revoked best-effort) once the change is
-    // committed, and the cached values of the provider's mappings
-    // dropped so connection changes apply immediately.
-    if !unchanged_connection {
-      match updated.kind {
-        ProviderKind::OvhKms => {
-          crate::clients::okms::forget_tokens(&updated.id.0)
-        }
-        ProviderKind::Cicada => cicada::forget_tokens(&updated.id.0),
-        _ => {}
-      }
-    }
-    invalidate_provider_mappings(&updated.id).await;
+    // Once the change is committed: the tokens minted under the old
+    // credential / endpoint and the cached values of the provider's
+    // mappings go, so connection changes apply immediately.
+    invalidate_provider(&updated.id).await;
     // The repository caches are keyed by clone url: those of the
     // old endpoint are no source's any more.
     if updated.kind == ProviderKind::Git
@@ -1985,8 +1975,8 @@ impl Resolve<WriteArgs> for UpdateProviderEncryptionKey {
     skip_all,
     fields(
       operator = %client,
-      provider = self.id.0,
-      encryption_key = self.encryption_key.0,
+      provider = super::span::id(&self.id),
+      encryption_key = super::span::id(&self.encryption_key),
     )
   )]
   async fn resolve(
@@ -2030,7 +2020,7 @@ impl Resolve<WriteArgs> for RotateProviderEnvelopeKey {
     skip_all,
     fields(
       operator = %client,
-      provider = self.id.0,
+      provider = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -2063,7 +2053,7 @@ impl Resolve<WriteArgs> for TestProvider {
     skip_all,
     fields(
       operator = %client,
-      provider = self.id.0,
+      provider = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -2108,8 +2098,8 @@ impl Resolve<WriteArgs> for TestRepository {
     skip_all,
     fields(
       operator = %client,
-      provider = self.provider.0,
-      repo = self.repo,
+      provider = super::span::id(&self.provider),
+      repo = super::span::text(&self.repo),
     )
   )]
   async fn resolve(
@@ -2176,7 +2166,7 @@ impl Resolve<WriteArgs> for RefreshProvider {
     skip_all,
     fields(
       operator = %client,
-      provider = self.id.0,
+      provider = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -2236,8 +2226,7 @@ async fn delete_providers(
   batch: bool,
 ) -> mogh_error::Result<Vec<ProviderRecord>> {
   for id in &ids {
-    invalidate_provider_mappings(id).await;
-    cicada::forget_tokens(&id.0);
+    invalidate_provider(id).await;
   }
   let guards = sync_locks(ids.iter().map(|id| id.0.as_str())).await;
   let deletes = query::provider::batch_delete_providers_with(
@@ -2269,14 +2258,14 @@ async fn delete_providers(
 /// is refused while any key (archived included) references it, and
 /// restoring such a key requires the provider back first. The
 /// check runs in the archive's transaction with the provider rows
-/// locked, see [query::provider::batch_delete_providers].
+/// locked, see [query::provider::batch_delete_providers_with].
 impl Resolve<WriteArgs> for DeleteProvider {
   #[instrument(
     "DeleteProvider",
     skip_all,
     fields(
       operator = %client,
-      provider = self.id.0,
+      provider = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -2339,7 +2328,7 @@ impl Resolve<WriteArgs> for RestoreProvider {
     skip_all,
     fields(
       operator = %client,
-      provider = self.id.0,
+      provider = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -2348,10 +2337,9 @@ impl Resolve<WriteArgs> for RestoreProvider {
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
     access.ensure(Capability::ProviderRestore, &self.id)?;
-    cicada::forget_tokens(&self.id.0);
     let restored = query::provider::restore_provider(self.id).await?;
     // The config may have been edited while archived.
-    invalidate_provider_mappings(&restored.id).await;
+    invalidate_provider(&restored.id).await;
     Ok(written_one(&access, restored))
   }
 }
@@ -2377,9 +2365,6 @@ impl Resolve<WriteArgs> for BatchRestoreProviders {
     access.require(Capability::ProviderRestore)?;
     let ids =
       access.permitted(Capability::ProviderRestore, self.ids)?;
-    for id in &ids {
-      cicada::forget_tokens(&id.0);
-    }
     let mut restored = restore_all_in_tx(ids.clone(), |tx, id| {
       Box::pin(query::provider::restore_provider_on(tx, id))
     })
@@ -2389,7 +2374,7 @@ impl Resolve<WriteArgs> for BatchRestoreProviders {
     // commit: an invalidation for a restore that then rolls back
     // would be harmless but pointless.
     for provider in &restored {
-      invalidate_provider_mappings(&provider.id).await;
+      invalidate_provider(&provider.id).await;
     }
     Ok(written(&access, restored))
   }

@@ -20,8 +20,10 @@ use crate::{
   api::{
     requirement::filesystem_update,
     write::{
-      WriteArgs, ensure_may_attach_key, in_request_order,
-      provider_rules, restore_all_in_tx, trimmed,
+      WriteArgs,
+      checkpoint::{checked_retention, checked_retention_update},
+      ensure_may_attach_key, in_request_order, provider_rules,
+      restore_all_in_tx, trimmed,
     },
   },
   db::query::{
@@ -212,15 +214,15 @@ impl Resolve<WriteArgs> for CreateFilesystem {
     skip_all,
     fields(
       operator = %client,
-      filesystem = self.name,
+      filesystem = super::span::text(&self.name),
       checkpointing = ?self.checkpointing,
       interpolation = ?self.interpolation,
-      encryption_key = super::span::id(&self.encryption_key),
-      provider = super::span::id(&self.provider),
-      repo = self.repo,
-      git_ref = self.git_ref,
-      subpath = self.subpath,
-      source_environments = ?self.source_environments,
+      encryption_key = super::span::opt_id(&self.encryption_key),
+      provider = super::span::opt_id(&self.provider),
+      repo = super::span::opt_text(&self.repo),
+      git_ref = super::span::opt_text(&self.git_ref),
+      subpath = super::span::opt_text(&self.subpath),
+      source_environments = super::span::debug(&self.source_environments),
     )
   )]
   async fn resolve(
@@ -250,6 +252,7 @@ impl Resolve<WriteArgs> for CreateFilesystem {
       self.source_environments = None;
     }
     ensure_concrete_modes(self.checkpointing, self.interpolation)?;
+    checked_retention(self.checkpoint_retention)?;
     // The in-use encryption key is filesystem-wide: resolve the
     // default at creation so every filesystem carries a concrete
     // key. A filesystem created before any key exists stays
@@ -341,16 +344,18 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     skip_all,
     fields(
       operator = %client,
-      filesystem = self.id.0,
-      name = self.name,
+      filesystem = super::span::id(&self.id),
+      name = super::span::opt_text(&self.name),
       checkpointing = ?self.checkpointing,
+      checkpoint_retention = self.checkpoint_retention,
+      clear_checkpoint_retention = self.clear_checkpoint_retention,
       interpolation = ?self.interpolation,
-      encryption_key = super::span::id(&self.encryption_key),
-      provider = super::span::id(&self.provider),
-      repo = self.repo,
-      git_ref = self.git_ref,
-      subpath = self.subpath,
-      source_environments = ?self.source_environments,
+      encryption_key = super::span::opt_id(&self.encryption_key),
+      provider = super::span::opt_id(&self.provider),
+      repo = super::span::opt_text(&self.repo),
+      git_ref = super::span::opt_text(&self.git_ref),
+      subpath = super::span::opt_text(&self.subpath),
+      source_environments = super::span::debug(&self.source_environments),
       clear_source = self.clear_source,
     )
   )]
@@ -402,6 +407,8 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     let access = Access::of(client).await?;
     access.ensure_any(&filesystem_update(&self), &self.id)?;
     if self.checkpointing.is_some()
+      || self.checkpoint_retention.is_some()
+      || self.clear_checkpoint_retention == Some(true)
       || self.interpolation.is_some()
       || self.encryption_key.is_some()
     {
@@ -419,12 +426,17 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
           current.encryption_key.as_ref(),
         )?;
       }
-      if let Some(name) = &self.name {
+      // A name equal to the stored one is no rename, and is not
+      // validated: a filesystem named before a name rule (a control
+      // character, say) keeps working with its name re-sent.
+      if let Some(name) = &self.name
+        && *name != current.name
+      {
         let name = validate_filesystem_name(name)?;
         // Devices mount it by name: a rename takes
         // `filesystem:rename`. A group of its name reads it (implied
-        // access): a rename needs `file:read` on it, the naming rule
-        // (re-sending the current name is no rename).
+        // access): a rename needs what that hands out on it, the
+        // naming rule (re-sending the current name is no rename).
         if current.name != name {
           access.ensure(Capability::FilesystemRename, &self.id)?;
           ensure_naming(&access, Capability::FileRead, &self.id)?;
@@ -433,6 +445,10 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
       }
     }
     ensure_concrete_modes(self.checkpointing, self.interpolation)?;
+    checked_retention_update(
+      self.checkpoint_retention,
+      self.clear_checkpoint_retention,
+    )?;
 
     // The filesystem-wide key must be usable before it is
     // adopted: every node rotates onto it below.
@@ -646,7 +662,7 @@ impl Resolve<WriteArgs> for RefreshFilesystem {
     skip_all,
     fields(
       operator = %client,
-      filesystem = self.id.0,
+      filesystem = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -683,7 +699,7 @@ impl Resolve<WriteArgs> for DeleteFilesystem {
     skip_all,
     fields(
       operator = %client,
-      filesystem = self.id.0,
+      filesystem = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -790,7 +806,7 @@ impl Resolve<WriteArgs> for RestoreFilesystem {
     skip_all,
     fields(
       operator = %client,
-      filesystem = self.id.0,
+      filesystem = super::span::id(&self.id),
     )
   )]
   async fn resolve(

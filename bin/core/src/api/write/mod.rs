@@ -106,58 +106,234 @@ impl WriteArgs {
   }
 }
 
-/// Whether a source ip whitelist `new` lets in an address `stored`
-/// does not (D16's widening, see [WriteArgs::require_recent_login]):
-/// an empty whitelist lets in every address, so emptying a
-/// non-empty one widens it; otherwise an entry (a CIDR range or a
-/// bare ip) that no stored entry contains does. An entry that does
-/// not parse counts as widening (the write refuses it anyway).
-pub(crate) fn whitelist_widened(
-  stored: &[String],
-  new: &[String],
-) -> bool {
-  use ipnet::IpNet;
-  let parse = |entry: &str| {
-    let entry = entry.trim();
-    entry.parse::<IpNet>().ok().or_else(|| {
-      entry.parse::<std::net::IpAddr>().ok().map(IpNet::from)
-    })
-  };
-  if new.is_empty() {
-    return !stored.is_empty();
-  }
-  if stored.is_empty() {
-    return false;
-  }
-  let stored = stored
-    .iter()
-    .filter_map(|entry| parse(entry))
-    .collect::<Vec<_>>();
-  new.iter().any(|entry| match parse(entry) {
-    Some(net) => !stored.iter().any(|range| range.contains(&net)),
-    None => true,
-  })
-}
-
-/// Span field helpers for the handlers' `#[instrument]` fields:
-/// resource ids as their bare strings (the id newtypes have no
-/// Display) and id batches comma-joined. Every handler lists its
-/// fields explicitly under `skip_all`, so request fields carrying
-/// secret material (data, credentials, keys, passwords) never
-/// reach the span.
+/// Span field helpers for the handlers' `#[instrument]` fields. Every
+/// handler lists its fields explicitly under `skip_all`, so request
+/// fields carrying secret material (data, credentials, keys,
+/// passwords) never reach the span.
+///
+/// A field holding what the client chose (an id, a name, a path, a
+/// list of them) goes through one of these: the span shows up to
+/// [BOUNDED_CHARS] characters of it, then `…` and the length of the
+/// whole in bytes, as cicada_client's `Bounded` shows an id in an
+/// error. The span's fields go into every log line and every trace
+/// export of the request, and a request body may be 2 MiB (a
+/// device's tunneled one 64 MiB): recorded whole, one junk id would
+/// make each of those lines as long. The cut happens while the value
+/// is written, so a long list is never written out whole into memory
+/// first either.
+///
+/// Texts and joined lists are recorded as strings (a log line quotes
+/// and escapes them, as it did the bare fields), lists recorded with
+/// `?` keep their debug form through [debug].
 pub(crate) mod span {
-  use cicada_client::entities::typeid::ResourceId;
+  use std::fmt::{self, Write};
 
-  pub(crate) fn id(id: &Option<impl ResourceId>) -> Option<&str> {
-    id.as_ref().map(ResourceId::id_str)
+  use cicada_client::entities::typeid::{BOUNDED_CHARS, ResourceId};
+
+  /// Writes the first [BOUNDED_CHARS] characters of what is written
+  /// through it to `out` and counts the bytes of all of it.
+  struct Limit<'a, W: ?Sized> {
+    out: &'a mut W,
+    chars: usize,
+    shown: usize,
+    bytes: usize,
   }
 
+  impl<W: Write + ?Sized> Write for Limit<'_, W> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+      self.bytes += s.len();
+      let room = BOUNDED_CHARS - self.chars;
+      if room == 0 {
+        return Ok(());
+      }
+      let (end, chars) = match s.char_indices().nth(room) {
+        Some((end, _)) => (end, room),
+        None => (s.len(), s.chars().count()),
+      };
+      self.chars += chars;
+      self.shown += end;
+      self.out.write_str(&s[..end])
+    }
+  }
+
+  /// Writes `value` bounded to `out`: whole up to [BOUNDED_CHARS]
+  /// characters, past that its start, `…` and its length in bytes.
+  fn write_bounded<W: Write + ?Sized>(
+    out: &mut W,
+    value: fmt::Arguments<'_>,
+  ) -> fmt::Result {
+    let mut limit = Limit {
+      out,
+      chars: 0,
+      shown: 0,
+      bytes: 0,
+    };
+    limit.write_fmt(value)?;
+    if limit.bytes > limit.shown {
+      write!(limit.out, "… ({} bytes)", limit.bytes)?;
+    }
+    Ok(())
+  }
+
+  fn bounded(value: fmt::Arguments<'_>) -> String {
+    let mut out = String::new();
+    // Writing into a String fails only if a Display impl fails.
+    let _ = write_bounded(&mut out, value);
+    out
+  }
+
+  /// A text the client chose: a name, a path, a reference.
+  pub(crate) fn text(text: &str) -> String {
+    bounded(format_args!("{text}"))
+  }
+
+  /// An optional text the client chose (an update's new name, say).
+  pub(crate) fn opt_text(text: &Option<String>) -> Option<String> {
+    text.as_deref().map(self::text)
+  }
+
+  /// A resource id as its bare string (the id newtypes have no
+  /// Display).
+  pub(crate) fn id(id: &impl ResourceId) -> String {
+    text(id.id_str())
+  }
+
+  pub(crate) fn opt_id(
+    id: &Option<impl ResourceId>,
+  ) -> Option<String> {
+    id.as_ref().map(self::id)
+  }
+
+  /// A batch of ids, comma joined.
   pub(crate) fn ids(ids: &[impl ResourceId]) -> String {
-    ids
-      .iter()
-      .map(ResourceId::id_str)
-      .collect::<Vec<_>>()
-      .join(",")
+    bounded(format_args!("{}", Joined(ids, ResourceId::id_str)))
+  }
+
+  /// A list of texts the client chose, comma joined.
+  pub(crate) fn joined(texts: &[impl AsRef<str>]) -> String {
+    bounded(format_args!("{}", Joined(texts, AsRef::as_ref)))
+  }
+
+  /// A value in its debug form (the lists recorded with `?`).
+  pub(crate) fn debug<T: fmt::Debug>(
+    value: &T,
+  ) -> tracing::field::DebugValue<Debug<'_, T>> {
+    tracing::field::debug(Debug(value))
+  }
+
+  pub(crate) struct Debug<'a, T>(&'a T);
+
+  impl<T: fmt::Debug> fmt::Debug for Debug<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      write_bounded(f, format_args!("{:?}", self.0))
+    }
+  }
+
+  struct Joined<'a, T, F>(&'a [T], F);
+
+  impl<T, F: Fn(&T) -> &str> fmt::Display for Joined<'_, T, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      for (i, item) in self.0.iter().enumerate() {
+        if i > 0 {
+          f.write_char(',')?;
+        }
+        f.write_str((self.1)(item))?;
+      }
+      Ok(())
+    }
+  }
+
+  #[cfg(test)]
+  mod tests {
+    use cicada_client::entities::{
+      filesystem::FilesystemId, typeid::Bounded,
+    };
+
+    use super::*;
+
+    #[test]
+    fn short_values_are_recorded_whole() {
+      assert_eq!(text(""), "");
+      assert_eq!(text("prod"), "prod");
+      let limit = "y".repeat(BOUNDED_CHARS);
+      assert_eq!(text(&limit), limit);
+      assert_eq!(opt_text(&None), None);
+      assert_eq!(opt_text(&Some("a".into())).as_deref(), Some("a"));
+      let a = FilesystemId("fs_a".into());
+      let b = FilesystemId("fs_b".into());
+      assert_eq!(id(&a), "fs_a");
+      assert_eq!(opt_id(&Some(b.clone())).as_deref(), Some("fs_b"));
+      assert_eq!(ids(&[a, b]), "fs_a,fs_b");
+      let none: [FilesystemId; 0] = [];
+      assert_eq!(ids(&none), "");
+      assert_eq!(joined(&["dev", "prod"]), "dev,prod");
+      assert_eq!(
+        format!("{:?}", debug(&vec!["a", "b"])),
+        r#"["a", "b"]"#
+      );
+      assert_eq!(format!("{:?}", debug(&None::<u8>)), "None");
+    }
+
+    #[test]
+    fn long_values_show_their_start_and_length() {
+      // A 2 MiB junk id, the most a request body carries.
+      let junk = "x".repeat(2 * 1024 * 1024);
+      let shown = format!("{}… (2097152 bytes)", "x".repeat(64));
+      assert_eq!(text(&junk), shown);
+      // The same form cicada_client's Bounded gives an id in an
+      // error.
+      assert_eq!(text(&junk), Bounded(&junk).to_string());
+      assert_eq!(id(&FilesystemId(junk.clone())), shown);
+      // One character past the limit is cut.
+      let over = "y".repeat(BOUNDED_CHARS + 1);
+      assert_eq!(
+        text(&over),
+        format!("{}… (65 bytes)", "y".repeat(BOUNDED_CHARS))
+      );
+      // Cut on a character, counted in bytes.
+      let wide = "é".repeat(100);
+      assert_eq!(
+        text(&wide),
+        format!("{}… (200 bytes)", "é".repeat(BOUNDED_CHARS))
+      );
+    }
+
+    #[test]
+    fn long_lists_are_cut_across_their_items() {
+      let many = (0..100_000)
+        .map(|i| FilesystemId(format!("fs_{i}")))
+        .collect::<Vec<_>>();
+      let all = many
+        .iter()
+        .map(|id| id.0.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+      let recorded = ids(&many);
+      assert!(recorded.len() < 100, "{recorded}");
+      assert_eq!(
+        recorded,
+        format!("{}… ({} bytes)", &all[..BOUNDED_CHARS], all.len())
+      );
+      let names =
+        many.iter().map(|id| id.0.clone()).collect::<Vec<_>>();
+      assert_eq!(joined(&names), recorded);
+      // The debug form is cut the same way, its quotes and all.
+      let recorded = format!("{:?}", debug(&names));
+      let whole = format!("{names:?}");
+      assert_eq!(
+        recorded,
+        format!(
+          "{}… ({} bytes)",
+          &whole[..BOUNDED_CHARS],
+          whole.len()
+        )
+      );
+      // A newline in a recorded text stays a character of it (the
+      // log line escapes it), and an escaped debug form counts the
+      // escape.
+      assert_eq!(text("a\nb"), "a\nb");
+      assert_eq!(format!("{:?}", debug(&"a\nb")), r#""a\nb""#);
+    }
   }
 }
 
@@ -516,11 +692,48 @@ pub(crate) enum WriteRequest {
   RevokeApiToken(RevokeApiToken),
 }
 
+/// What a write request addresses, for the audit trail
+/// ([WriteRequest::audit_targets]).
+#[derive(Default)]
+pub(crate) struct WriteTargets {
+  /// One record each. A batch request's: one per distinct id
+  /// ([AuditTarget::ids]).
+  pub(crate) targets: Vec<AuditTarget>,
+  /// How many ids a batch request named, repeated and malformed
+  /// ones included; None for every other request. A refused batch
+  /// is recorded as one row saying it, see [record_write].
+  pub(crate) batch: Option<usize>,
+}
+
+impl WriteTargets {
+  fn batch<T: ResourceId>(
+    kind: LogTargetKind,
+    ids: &[T],
+  ) -> WriteTargets {
+    WriteTargets {
+      targets: AuditTarget::ids(kind, ids),
+      batch: Some(ids.len()),
+    }
+  }
+}
+
+impl FromIterator<AuditTarget> for WriteTargets {
+  fn from_iter<I: IntoIterator<Item = AuditTarget>>(
+    targets: I,
+  ) -> WriteTargets {
+    WriteTargets {
+      targets: targets.into_iter().collect(),
+      batch: None,
+    }
+  }
+}
+
 impl WriteRequest {
   /// The resources the request addresses, for the audit trail.
-  /// Batch requests return one target per id, producing one audit
-  /// record per resource.
-  pub(crate) fn audit_targets(&self) -> Vec<AuditTarget> {
+  /// Batch requests return one target per distinct id, producing
+  /// one audit record per resource (when the batch ran, see
+  /// [record_write]).
+  pub(crate) fn audit_targets(&self) -> WriteTargets {
     use LogTargetKind::*;
     use WriteRequest::*;
     let target = match self {
@@ -530,7 +743,7 @@ impl WriteRequest {
       AssignUserGroups(r) => AuditTarget::user_ref(&r.user),
       DeleteUser(r) => AuditTarget::id(User, &r.id),
       BatchDeleteUsers(r) => {
-        return AuditTarget::ids(User, &r.ids);
+        return WriteTargets::batch(User, &r.ids);
       }
       // None: the caller's own, which the record's actor names.
       EndUserSessions(r) => {
@@ -546,11 +759,11 @@ impl WriteRequest {
       AddDevicePublicKey(_)
       | RetireOtherDevicePublicKeys(_)
       | ReportHookRun(_) => {
-        return Vec::new();
+        return WriteTargets::default();
       }
       DeleteDevice(r) => AuditTarget::id(Device, &r.id),
       BatchDeleteDevices(r) => {
-        return AuditTarget::ids(Device, &r.ids);
+        return WriteTargets::batch(Device, &r.ids);
       }
       SendDeviceCommand(r) => AuditTarget::id(Device, &r.device),
 
@@ -561,7 +774,7 @@ impl WriteRequest {
       UpdateOnboardingKey(r) => AuditTarget::id(OnboardingKey, &r.id),
       DeleteOnboardingKey(r) => AuditTarget::id(OnboardingKey, &r.id),
       BatchDeleteOnboardingKeys(r) => {
-        return AuditTarget::ids(OnboardingKey, &r.ids);
+        return WriteTargets::batch(OnboardingKey, &r.ids);
       }
 
       // ==== RECOVERY KEY ====
@@ -571,22 +784,22 @@ impl WriteRequest {
       CreateRecoveryKey(r) => AuditTarget::id(Device, &r.device),
       DeleteRecoveryKey(r) => AuditTarget::id(RecoveryKey, &r.id),
       BatchDeleteRecoveryKeys(r) => {
-        return AuditTarget::ids(RecoveryKey, &r.ids);
+        return WriteTargets::batch(RecoveryKey, &r.ids);
       }
       // The request names no device: the dispatcher targets the
       // one the recovery key recovers.
-      RecoverDevice(_) => return Vec::new(),
+      RecoverDevice(_) => return WriteTargets::default(),
 
       // ==== FILESYSTEM ====
       CreateFilesystem(r) => AuditTarget::name(Filesystem, &r.name),
       UpdateFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
       DeleteFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
       BatchDeleteFilesystems(r) => {
-        return AuditTarget::ids(Filesystem, &r.ids);
+        return WriteTargets::batch(Filesystem, &r.ids);
       }
       RestoreFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
       BatchRestoreFilesystems(r) => {
-        return AuditTarget::ids(Filesystem, &r.ids);
+        return WriteTargets::batch(Filesystem, &r.ids);
       }
       RefreshFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
 
@@ -630,11 +843,11 @@ impl WriteRequest {
       }
       DeleteNode(r) => AuditTarget::id(Node, &r.id),
       BatchDeleteNodes(r) => {
-        return AuditTarget::ids(Node, &r.ids);
+        return WriteTargets::batch(Node, &r.ids);
       }
       RestoreNode(r) => AuditTarget::id(Node, &r.id),
       BatchRestoreNodes(r) => {
-        return AuditTarget::ids(Node, &r.ids);
+        return WriteTargets::batch(Node, &r.ids);
       }
 
       // ==== CHECKPOINT ====
@@ -647,7 +860,7 @@ impl WriteRequest {
       }
       DeleteCheckpoint(r) => AuditTarget::id(Checkpoint, &r.id),
       BatchDeleteCheckpoints(r) => {
-        return AuditTarget::ids(Checkpoint, &r.ids);
+        return WriteTargets::batch(Checkpoint, &r.ids);
       }
 
       // ==== ENVIRONMENT ====
@@ -655,11 +868,11 @@ impl WriteRequest {
       UpdateEnvironment(r) => AuditTarget::id(Environment, &r.id),
       DeleteEnvironment(r) => AuditTarget::id(Environment, &r.id),
       BatchDeleteEnvironments(r) => {
-        return AuditTarget::ids(Environment, &r.ids);
+        return WriteTargets::batch(Environment, &r.ids);
       }
       RestoreEnvironment(r) => AuditTarget::id(Environment, &r.id),
       BatchRestoreEnvironments(r) => {
-        return AuditTarget::ids(Environment, &r.ids);
+        return WriteTargets::batch(Environment, &r.ids);
       }
 
       // ==== SECRET ====
@@ -677,11 +890,11 @@ impl WriteRequest {
       RotateSecretEnvelopeKey(r) => AuditTarget::id(Secret, &r.id),
       DeleteSecret(r) => AuditTarget::id(Secret, &r.id),
       BatchDeleteSecrets(r) => {
-        return AuditTarget::ids(Secret, &r.ids);
+        return WriteTargets::batch(Secret, &r.ids);
       }
       RestoreSecret(r) => AuditTarget::id(Secret, &r.id),
       BatchRestoreSecrets(r) => {
-        return AuditTarget::ids(Secret, &r.ids);
+        return WriteTargets::batch(Secret, &r.ids);
       }
 
       // ==== SECRET MAPPING ====
@@ -692,7 +905,7 @@ impl WriteRequest {
       TestSecretMapping(r) => AuditTarget::id(SecretMapping, &r.id),
       DeleteSecretMapping(r) => AuditTarget::id(SecretMapping, &r.id),
       BatchDeleteSecretMappings(r) => {
-        return AuditTarget::ids(SecretMapping, &r.ids);
+        return WriteTargets::batch(SecretMapping, &r.ids);
       }
 
       // ==== PROVIDER ====
@@ -709,11 +922,11 @@ impl WriteRequest {
       RefreshProvider(r) => AuditTarget::id(Provider, &r.id),
       DeleteProvider(r) => AuditTarget::id(Provider, &r.id),
       BatchDeleteProviders(r) => {
-        return AuditTarget::ids(Provider, &r.ids);
+        return WriteTargets::batch(Provider, &r.ids);
       }
       RestoreProvider(r) => AuditTarget::id(Provider, &r.id),
       BatchRestoreProviders(r) => {
-        return AuditTarget::ids(Provider, &r.ids);
+        return WriteTargets::batch(Provider, &r.ids);
       }
 
       // ==== LOGIN PROVIDER ====
@@ -748,13 +961,13 @@ impl WriteRequest {
       }
       DeleteEncryptionKey(r) => AuditTarget::id(EncryptionKey, &r.id),
       BatchDeleteEncryptionKeys(r) => {
-        return AuditTarget::ids(EncryptionKey, &r.ids);
+        return WriteTargets::batch(EncryptionKey, &r.ids);
       }
       RestoreEncryptionKey(r) => {
         AuditTarget::id(EncryptionKey, &r.id)
       }
       BatchRestoreEncryptionKeys(r) => {
-        return AuditTarget::ids(EncryptionKey, &r.ids);
+        return WriteTargets::batch(EncryptionKey, &r.ids);
       }
 
       // ==== POLICY ====
@@ -762,7 +975,7 @@ impl WriteRequest {
       UpdatePolicy(r) => AuditTarget::id(Policy, &r.id),
       DeletePolicy(r) => AuditTarget::id(Policy, &r.id),
       BatchDeletePolicies(r) => {
-        return AuditTarget::ids(Policy, &r.ids);
+        return WriteTargets::batch(Policy, &r.ids);
       }
 
       // ==== ROLE ====
@@ -772,31 +985,31 @@ impl WriteRequest {
       ResetRole(r) => AuditTarget::role_ref(&r.id.0),
       DeleteRole(r) => AuditTarget::id(Role, &r.id),
       BatchDeleteRoles(r) => {
-        return AuditTarget::ids(Role, &r.ids);
+        return WriteTargets::batch(Role, &r.ids);
       }
 
       // ==== API KEY ====
       UpdateApiKey(r) => AuditTarget::id(ApiKey, &r.id),
       BatchDeleteApiKeys(r) => {
-        return AuditTarget::ids(ApiKey, &r.ids);
+        return WriteTargets::batch(ApiKey, &r.ids);
       }
 
       // ==== SIGNING KEY ====
       UpdateSigningKey(r) => AuditTarget::id(SigningKey, &r.id),
       BatchDeleteSigningKeys(r) => {
-        return AuditTarget::ids(SigningKey, &r.ids);
+        return WriteTargets::batch(SigningKey, &r.ids);
       }
 
       // ==== API TOKEN ====
       // Mint / renew / self-revoke address no persisted named
       // resource: the record carries the actor and method alone.
       CreateApiToken(_) | RenewApiToken(_) => {
-        return Vec::new();
+        return WriteTargets::default();
       }
       // A revoke by id addresses that token row.
       RevokeApiToken(r) => match &r.id {
         Some(id) => AuditTarget::id(ApiToken, id),
-        None => return Vec::new(),
+        None => return WriteTargets::default(),
       },
     };
     target.into_iter().collect()
@@ -1049,11 +1262,14 @@ pub(crate) async fn dispatch(
   let req_id = Ulid::generate();
   let method: WriteRequestMethod = (&request).into();
 
-  let mut targets = request.audit_targets();
-  if let Client::RecoveryKey(_, device) = &client {
-    targets
-      .extend(AuditTarget::id(LogTargetKind::Device, &device.id));
-  }
+  let WriteTargets { mut targets, batch } = request.audit_targets();
+  // A recovery key's records also target the device it recovers.
+  let recovered = match &client {
+    Client::RecoveryKey(_, device) => {
+      AuditTarget::id(LogTargetKind::Device, &device.id)
+    }
+    _ => None,
+  };
   let operation = request.audit_operation();
 
   // An onboarding key exists to register its device and nothing
@@ -1069,16 +1285,15 @@ pub(crate) async fn dispatch(
       "WRITE REQUEST {req_id} | METHOD: {method} | {client} | ERROR: {:#}",
       e.error
     );
-    if let Some(operation) = operation {
-      audit::record(
-        operation,
-        method,
-        &client,
-        ip,
-        targets,
-        Some(&e),
-      );
-    }
+    record_write(
+      operation,
+      method,
+      &client,
+      ip,
+      WriteTargets { targets, batch },
+      recovered,
+      Some(&e),
+    );
     return Err(e);
   }
 
@@ -1099,20 +1314,25 @@ pub(crate) async fn dispatch(
   } else {
     request.change_events().await
   };
-  let res = CHANGE_EVENTS
+  // The checkpoints the retention removed on the way get records
+  // of their own (see audit::record_pruned_checkpoints).
+  let (res, pruned) = CHANGE_EVENTS
     .scope(
       change_events.clone(),
-      request.resolve(&WriteArgs {
-        client: client.clone(),
-        ip,
-        api_key,
-        token,
-        device_key,
-        authenticated_at,
-      }),
+      crate::db::query::checkpoint::collect_pruned(request.resolve(
+        &WriteArgs {
+          client: client.clone(),
+          ip,
+          api_key,
+          token,
+          device_key,
+          authenticated_at,
+        },
+      )),
     )
-    .await
-    .map_err(crate::db::sql::conflict_on_unique_violation);
+    .await;
+  let res = res.map_err(crate::db::sql::conflict_on_unique_violation);
+  audit::record_pruned_checkpoints(method, &client, ip, pruned);
 
   if res.is_ok() {
     crate::ws::events::publish_many(change_events);
@@ -1139,18 +1359,59 @@ pub(crate) async fn dispatch(
     res => res,
   };
 
-  if let Some(operation) = operation {
-    audit::record(
-      operation,
-      method,
-      &client,
-      ip,
-      targets,
-      res.as_ref().err(),
-    );
-  }
+  record_write(
+    operation,
+    method,
+    &client,
+    ip,
+    WriteTargets { targets, batch },
+    recovered,
+    res.as_ref().err(),
+  );
 
   res.map(|res| res.0)
+}
+
+/// Records a write request ([audit::record]), one record per
+/// target, plus `recovered` (the device a recovery key recovers).
+///
+/// A batch refused before it changed anything is the exception: one
+/// record, not one per id ([audit::record_refused_batch]), else a
+/// caller the gate refuses would have Core write a row for every
+/// id its body carries. Every batch write runs in one statement or
+/// one transaction, so a client error (the gate's 403, a
+/// validation's 400 or 404, a conflict the transaction rolled back
+/// on) left every row as it was. A server error may come after the
+/// commit (reading the answer back), so it keeps a record per
+/// target. The refused batch's record keeps the batch's target when
+/// it names one resource, and `recovered`.
+fn record_write(
+  operation: Option<LogOperation>,
+  method: WriteRequestMethod,
+  client: &Client,
+  ip: std::net::IpAddr,
+  WriteTargets { mut targets, batch }: WriteTargets,
+  recovered: Option<AuditTarget>,
+  error: Option<&mogh_error::Error>,
+) {
+  let Some(operation) = operation else {
+    return;
+  };
+  match (batch, error) {
+    (Some(ids), Some(error)) if error.status.is_client_error() => {
+      if targets.len() > 1 {
+        targets.clear();
+      }
+      targets.extend(recovered);
+      audit::record_refused_batch(
+        operation, method, client, ip, targets, ids, error,
+      );
+    }
+    _ => {
+      targets.extend(recovered);
+      audit::record(operation, method, client, ip, targets, error);
+    }
+  }
 }
 
 /// The writes an onboarding key or a recovery key may make at all:
@@ -1230,35 +1491,6 @@ mod tests {
   /// Ids are the same resource whatever the case of their suffix
   /// (the prefix is part of the type and stays as it is); ids of
   /// another value, or that don't decode, are not.
-  /// D16's widening of a source ip whitelist: what the new list
-  /// lets in that the stored one does not, an empty list letting in
-  /// every address.
-  #[test]
-  fn whitelists_widen_by_what_they_let_in() {
-    let widened = |stored: &[&str], new: &[&str]| {
-      let list = |entries: &[&str]| {
-        entries
-          .iter()
-          .map(|entry| entry.to_string())
-          .collect::<Vec<_>>()
-      };
-      super::whitelist_widened(&list(stored), &list(new))
-    };
-    // Emptied: every address.
-    assert!(widened(&["10.0.0.0/8"], &[]));
-    assert!(!widened(&[], &[]));
-    // From every address, any list narrows.
-    assert!(!widened(&[], &["10.0.0.0/8"]));
-    // Contained ranges and addresses narrow; the same entry stays.
-    assert!(!widened(&["10.0.0.0/8"], &["10.1.0.0/16", "10.2.3.4"]));
-    assert!(!widened(&["10.0.0.1"], &["10.0.0.1"]));
-    assert!(!widened(&["10.0.0.0/8", "fd00::/8"], &["fd00::1"]));
-    // A wider range, another network, what does not parse: wider.
-    assert!(widened(&["10.1.0.0/16"], &["10.0.0.0/8"]));
-    assert!(widened(&["10.0.0.0/8"], &["10.0.0.0/8", "192.168.1.1"]));
-    assert!(widened(&["10.0.0.0/8"], &["not an ip"]));
-  }
-
   #[test]
   fn same_id_compares_decoded_ids() {
     use cicada_client::entities::user::UserId;

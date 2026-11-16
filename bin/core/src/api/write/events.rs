@@ -459,19 +459,38 @@ async fn node_events(
 /// what every mapping on it resolves, across environments that are
 /// expensive to enumerate), none when they serve only encryption
 /// keys or filesystems (a key reload serves the same plaintext, and
-/// the sync publishes per-filesystem events). A lookup that fails
-/// (an unknown id) falls back to the coarse event.
+/// the sync publishes per-filesystem events). The kinds come from
+/// one query over the distinct ids, however many a batch names:
+/// this runs before the write resolves, so before its gate. A lookup
+/// that fails (an unknown or malformed id, a query error) falls
+/// back to the coarse event.
 async fn provider_events(ids: &[ProviderId]) -> Vec<ChangeEvent> {
-  for id in ids {
-    match query::provider::get_provider(&id.0).await {
-      Ok(provider)
-        if !provider
-          .kind
-          .serves_resource(ProviderResource::Secrets) => {}
-      _ => return coarse_environments(),
+  if ids.is_empty() {
+    return Vec::new();
+  }
+  let Ok(ids) = ids_uuid(ids) else {
+    return coarse_environments();
+  };
+  let ids = ids
+    .into_iter()
+    .collect::<HashSet<_>>()
+    .into_iter()
+    .collect::<Vec<_>>();
+  match query::provider::kinds_of(&ids).await {
+    Ok(kinds)
+      if kinds.len() == ids.len()
+        && kinds.iter().all(|(_, kind)| {
+          !kind.serves_resource(ProviderResource::Secrets)
+        }) =>
+    {
+      Vec::new()
+    }
+    Ok(_) => coarse_environments(),
+    Err(e) => {
+      narrowing_failed(&e.error);
+      coarse_environments()
     }
   }
-  Vec::new()
 }
 
 /// The distinct environments owning the secrets: coarse on a

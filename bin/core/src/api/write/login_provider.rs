@@ -11,7 +11,7 @@ impl Resolve<WriteArgs> for RotateLoginProviderEnvelopeKey {
     skip_all,
     fields(
       operator = %client,
-      login_provider = self.id.0,
+      login_provider = super::span::id(&self.id),
     )
   )]
   async fn resolve(

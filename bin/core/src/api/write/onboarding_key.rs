@@ -95,13 +95,13 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     skip_all,
     fields(
       operator = %client,
-      onboarding_key = self.name,
+      onboarding_key = super::span::text(&self.name),
       enabled = self.enabled,
       expires = self.expires,
-      groups = ?self.groups,
-      cidr_whitelist = ?self.cidr_whitelist,
-      issuer_id = self.issuer_id,
-      rule_id = self.rule_id,
+      groups = super::span::debug(&self.groups),
+      cidr_whitelist = super::span::debug(&self.cidr_whitelist),
+      issuer_id = super::span::opt_text(&self.issuer_id),
+      rule_id = super::span::opt_text(&self.rule_id),
       device_delete_after_disconnect_secs =
         self.device_delete_after_disconnect_secs,
     )
@@ -168,7 +168,10 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     let expires = expires_at_from_millis(self.expires)?;
     // Within the caller's managed groups, and the devices it
     // onboards granted nothing the caller does not hold.
-    let groups = self.groups.map(principal_groups).transpose()?;
+    let groups = self
+      .groups
+      .map(|groups| principal_groups("groups", groups))
+      .transpose()?;
     let device_groups = groups.as_deref().unwrap_or_default();
     access.ensure_reaches(
       Capability::OnboardingKeyCreate,
@@ -217,11 +220,11 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
     skip_all,
     fields(
       operator = %client,
-      onboarding_key = self.id.0,
-      name = self.name,
+      onboarding_key = super::span::id(&self.id),
+      name = super::span::opt_text(&self.name),
       enabled = self.enabled,
-      groups = ?self.groups,
-      cidr_whitelist = ?self.cidr_whitelist,
+      groups = super::span::debug(&self.groups),
+      cidr_whitelist = super::span::debug(&self.cidr_whitelist),
     )
   )]
   async fn resolve(
@@ -236,7 +239,7 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
     // locked row must still hold: 409 otherwise).
     let current =
       query::onboarding_key::get_onboarding_key(&self.id.0).await?;
-    access.ensure_reaches(
+    access.ensure_reaches_target(
       Capability::OnboardingKeyUpdate,
       &current.groups,
     )?;
@@ -302,8 +305,11 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
     if let Some(name) = self.name.as_deref() {
       self.name = Some(validate_label("onboarding key", name)?);
     }
-    self.groups =
-      self.groups.take().map(principal_groups).transpose()?;
+    self.groups = self
+      .groups
+      .take()
+      .map(|groups| principal_groups("groups", groups))
+      .transpose()?;
     self.cidr_whitelist =
       normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
     // The groups its devices gain grant nothing the caller does not
@@ -327,8 +333,10 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
     ensure_may_assign_groups(&access, &assigned, false).await?;
     let regroups = self.groups.is_some();
     let check = |groups: &[String]| {
-      access
-        .ensure_reaches(Capability::OnboardingKeyUpdate, groups)?;
+      access.ensure_reaches_target(
+        Capability::OnboardingKeyUpdate,
+        groups,
+      )?;
       if regroups && groups != current.groups.as_slice() {
         return Err(super::user::groups_changed());
       }
@@ -350,7 +358,7 @@ impl Resolve<WriteArgs> for DeleteOnboardingKey {
     skip_all,
     fields(
       operator = %client,
-      onboarding_key = self.id.0,
+      onboarding_key = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -362,7 +370,10 @@ impl Resolve<WriteArgs> for DeleteOnboardingKey {
     let key = query::onboarding_key::delete_onboarding_key_checked(
       self.id.0,
       |groups| {
-        access.ensure_reaches(Capability::OnboardingKeyDelete, groups)
+        access.ensure_reaches_target(
+          Capability::OnboardingKeyDelete,
+          groups,
+        )
       },
     )
     .await?;

@@ -8,6 +8,7 @@ use cicada_client::{
     UpdateSecret, UpdateSecretData,
   },
   entities::{
+    EncryptedData,
     capability::Capability,
     checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
@@ -28,6 +29,7 @@ use crate::{
     requirement::secret_update,
     write::{
       KeyedContainer, WriteArgs, WriteRequestMethod,
+      checkpoint::{checked_retention, checked_retention_update},
       container_write_key, in_request_order, restore_all_in_tx,
       same_id,
     },
@@ -37,6 +39,7 @@ use crate::{
   db::{
     query::{
       self,
+      checkpoint::CreateCheckpointQuery,
       secret::{CreateSecretData, CreateSecretQuery},
     },
     records::SecretRecord,
@@ -48,9 +51,39 @@ use crate::{
     strict_secret_value, usable_encryption_key,
   },
   env_file,
-  names::validate_secret_name,
+  names::{refuse_nul, refuse_nul_in, validate_secret_name},
   permission::{Access, delete_mode, permitted_environment},
 };
+
+/// A secret write's value as stored: `bytes` encrypted under
+/// `encryption_key`, bound to the secret `id` (the envelope's
+/// associated data), and the checkpoint recording them (every
+/// secret write checkpoints), named `name` / `description` and
+/// encrypted on its own (see [encrypt_checkpoint]). Shared by every
+/// secret write, like the files' [file_data](super::node::file_data).
+/// The label is the request's `checkpoint_name` /
+/// `checkpoint_description` where it sends one: a NUL in it is
+/// refused (400) before anything is written.
+async fn secret_data(
+  id: &SecretId,
+  encryption_key: &EncryptionKeyId,
+  bytes: &[u8],
+  name: Option<String>,
+  description: Option<String>,
+) -> mogh_error::Result<(EncryptedData, CreateCheckpointQuery)> {
+  refuse_nul_in("checkpoint_name", name.as_deref())?;
+  refuse_nul_in("checkpoint_description", description.as_deref())?;
+  let data = encrypt_data(&encryption_key.0, bytes, &id.0).await?;
+  let checkpoint = encrypt_checkpoint(
+    CheckpointTarget::Secret(id.clone()),
+    name,
+    description,
+    encryption_key.clone(),
+    bytes,
+  )
+  .await?;
+  Ok((data, checkpoint))
+}
 
 /// The key a secret write in the environment encrypts under: the
 /// environment-wide key (see [container_write_key]).
@@ -114,10 +147,10 @@ impl Resolve<WriteArgs> for CreateSecret {
     skip_all,
     fields(
       operator = %client,
-      secret = self.name,
-      environment = self.environment.0,
-      description = self.description,
-      checkpoint_name = self.checkpoint_name,
+      secret = super::span::text(&self.name),
+      environment = super::span::id(&self.environment),
+      description = super::span::text(&self.description),
+      checkpoint_name = super::span::opt_text(&self.checkpoint_name),
     )
   )]
   async fn resolve(
@@ -125,10 +158,13 @@ impl Resolve<WriteArgs> for CreateSecret {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     self.name = validate_secret_name(&self.name)?;
+    refuse_nul("description", &self.description)?;
     // Stored as the env file export writes it (see
     // normalize_env_description), so an export imported back
     // unedited registers no change.
     self.description = normalize_env_description(&self.description);
+    let checkpoint_retention =
+      checked_retention(self.checkpoint_retention)?;
 
     let access = Access::of(client).await?;
     access.ensure(Capability::SecretCreate, &self.environment)?;
@@ -161,19 +197,15 @@ impl Resolve<WriteArgs> for CreateSecret {
     // encrypts the value on its own.
     let id = SecretId::from_u128(new_id().as_u128());
     let plaintext = self.data.unwrap_or_default();
-    let data =
-      encrypt_data(&encryption_key.0, plaintext.as_bytes(), &id.0)
-        .await?;
-    let checkpoint = encrypt_checkpoint(
-      CheckpointTarget::Secret(id.clone()),
-      Some(
-        self
-          .checkpoint_name
-          .unwrap_or_else(|| String::from("Create secret")),
-      ),
-      self.checkpoint_description,
-      encryption_key.clone(),
+    // Named only when the request names it: a named checkpoint is
+    // kept beyond the retention, so a name Cicada made up would keep
+    // every secret's first value forever.
+    let (data, checkpoint) = secret_data(
+      &id,
+      &encryption_key,
       plaintext.as_bytes(),
+      self.checkpoint_name,
+      self.checkpoint_description,
     )
     .await?;
     let secret = query::secret::create_secret(
@@ -181,6 +213,7 @@ impl Resolve<WriteArgs> for CreateSecret {
         name: self.name,
         environment: self.environment,
         description: self.description,
+        checkpoint_retention,
       },
       CreateSecretData {
         id,
@@ -203,19 +236,23 @@ impl Resolve<WriteArgs> for UpdateSecret {
     skip_all,
     fields(
       operator = %client,
-      secret = self.id.0,
-      name = self.name,
-      environment = super::span::id(&self.environment),
-      description = self.description,
+      secret = super::span::id(&self.id),
+      name = super::span::opt_text(&self.name),
+      environment = super::span::opt_id(&self.environment),
+      description = super::span::opt_text(&self.description),
+      checkpoint_retention = self.checkpoint_retention,
+      clear_checkpoint_retention = self.clear_checkpoint_retention,
     )
   )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    if let Some(name) = &self.name {
-      self.name = Some(validate_secret_name(name)?);
-    }
+    let retention = checked_retention_update(
+      self.checkpoint_retention,
+      self.clear_checkpoint_retention,
+    )?;
+    refuse_nul_in("description", self.description.as_deref())?;
     // As CreateSecret stores it.
     if let Some(description) = &self.description {
       self.description = Some(normalize_env_description(description));
@@ -233,7 +270,16 @@ impl Resolve<WriteArgs> for UpdateSecret {
     let current =
       writable_secret(&access, &secret_update(&self), &self.id)
         .await?;
-    if self.description.is_some() {
+    // A name equal to the stored one is no rename, and is not
+    // validated: a secret named before a name rule (a control
+    // character, say) keeps its name through a move or a description
+    // edit re-sending it. A new name is.
+    if let Some(name) = &self.name
+      && *name != current.name
+    {
+      self.name = Some(validate_secret_name(name)?);
+    }
+    if self.description.is_some() || retention {
       access
         .ensure(Capability::SecretUpdate, &current.environment)?;
     }
@@ -322,8 +368,8 @@ impl Resolve<WriteArgs> for UpdateSecretData {
   skip_all,
   fields(
     operator = %client,
-    secret = request.id.0,
-    checkpoint_name = request.checkpoint_name,
+    secret = super::span::id(&request.id),
+    checkpoint_name = super::span::opt_text(&request.checkpoint_name),
   )
 )]
 pub(crate) async fn update_secret_data(
@@ -358,19 +404,12 @@ pub(crate) async fn update_secret_data(
     }
   };
 
-  let data = encrypt_data(
-    &encryption_key.0,
+  let (data, checkpoint) = secret_data(
+    &request.id,
+    &encryption_key,
     request.data.as_bytes(),
-    &request.id.0,
-  )
-  .await?;
-  // The checkpoint encrypts the value on its own.
-  let checkpoint = encrypt_checkpoint(
-    CheckpointTarget::Secret(request.id.clone()),
     request.checkpoint_name,
     request.checkpoint_description,
-    encryption_key.clone(),
-    request.data.as_bytes(),
   )
   .await?;
 
@@ -398,7 +437,7 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
     skip_all,
     fields(
       operator = %client,
-      environment = self.environment.0,
+      environment = super::span::id(&self.environment),
       delete_unlisted = self.delete_unlisted,
     )
   )]
@@ -560,23 +599,18 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
         let key = environment_key
           .clone()
           .context("Environment encryption key not resolved")?;
-        // Created with its value, like CreateSecret.
+        // Created with its value, like CreateSecret, its checkpoint
+        // unnamed (pruned by the retention like any other).
         let id = SecretId::from_u128(new_id().as_u128());
-        let data =
-          encrypt_data(&key.0, entry.value.as_bytes(), &id.0).await?;
-        let checkpoint = encrypt_checkpoint(
-          CheckpointTarget::Secret(id.clone()),
-          Some(String::from("Create secret")),
-          None,
-          key.clone(),
-          entry.value.as_bytes(),
-        )
-        .await?;
+        let (data, checkpoint) =
+          secret_data(&id, &key, entry.value.as_bytes(), None, None)
+            .await?;
         let secret = query::secret::create_secret(
           CreateSecretQuery {
             name: entry.name.clone(),
             environment: environment.id.clone(),
             description: entry.description.clone(),
+            checkpoint_retention: None,
           },
           CreateSecretData {
             id,
@@ -602,6 +636,8 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
               name: None,
               environment: None,
               description: Some(entry.description.clone()),
+              checkpoint_retention: None,
+              clear_checkpoint_retention: None,
             },
             &environment.id,
           )
@@ -618,18 +654,12 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
               .clone()
               .context("Environment encryption key not resolved")?,
           };
-          let data = encrypt_data(
-            &key.0,
+          let (data, checkpoint) = secret_data(
+            &secret.id,
+            &key,
             entry.value.as_bytes(),
-            &secret.id.0,
-          )
-          .await?;
-          let checkpoint = encrypt_checkpoint(
-            CheckpointTarget::Secret(secret.id.clone()),
             None,
             None,
-            key.clone(),
-            entry.value.as_bytes(),
           )
           .await?;
           query::secret::update_secret_data_checkpointed(
@@ -694,7 +724,7 @@ impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
     skip_all,
     fields(
       operator = %client,
-      secret = self.id.0,
+      secret = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -749,7 +779,7 @@ impl Resolve<WriteArgs> for DeleteSecret {
     skip_all,
     fields(
       operator = %client,
-      secret = self.id.0,
+      secret = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -881,7 +911,7 @@ impl Resolve<WriteArgs> for RestoreSecret {
     skip_all,
     fields(
       operator = %client,
-      secret = self.id.0,
+      secret = super::span::id(&self.id),
     )
   )]
   async fn resolve(

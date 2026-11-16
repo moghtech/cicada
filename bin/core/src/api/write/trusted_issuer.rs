@@ -9,7 +9,7 @@ impl Resolve<WriteArgs> for RotateTrustedIssuerEnvelopeKey {
     skip_all,
     fields(
       operator = %client,
-      trusted_issuer = self.id.0,
+      trusted_issuer = super::span::id(&self.id),
     )
   )]
   async fn resolve(

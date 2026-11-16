@@ -97,6 +97,34 @@ pub(super) fn ensure_kms_custody(
   }
 }
 
+/// `encryption_key:update` on every key (403 otherwise, naming the
+/// rule), the default flag's gate: the default key is the
+/// instance's, not one key's. Every environment and filesystem
+/// created without a key (and every inline provider credential)
+/// lands under it, and its creator needs no `encryption_key:attach`
+/// for it, so whoever moves the flag decides where every team's new
+/// data rests. Like the kms flag at create (custody on every key),
+/// a per-key grant is not enough, whether the flag is set at create,
+/// set on another key, or taken off its holder.
+pub(super) fn ensure_moves_default(
+  access: &Access,
+  action: &str,
+) -> mogh_error::Result<()> {
+  if access.everywhere(Capability::EncryptionKeyUpdate) {
+    Ok(())
+  } else {
+    Err(
+      anyhow!(
+        "Permission denied: {action} needs 'encryption_key:update' on \
+        every key. The default key is the instance's: every \
+        environment and filesystem created without a key lands under \
+        it, with no attach"
+      )
+      .status_code(StatusCode::FORBIDDEN),
+    )
+  }
+}
+
 /// `encryption_key:custody` on the key (403 otherwise): moving an
 /// External key onto another provider. Every load of the key goes
 /// through its provider, which is handed the key's location on the
@@ -643,11 +671,11 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     skip_all,
     fields(
       operator = %client,
-      encryption_key = self.name,
+      encryption_key = super::span::text(&self.name),
       kind = ?self.kind,
-      path = self.path,
-      provider = super::span::id(&self.provider),
-      key_id = self.key_id,
+      path = super::span::opt_text(&self.path),
+      provider = super::span::opt_id(&self.provider),
+      key_id = super::span::opt_text(&self.key_id),
       parts = super::span::ids(&self.parts),
       is_default = self.default,
       is_app = self.app,
@@ -678,6 +706,13 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         )
         .status_code(StatusCode::FORBIDDEN),
       );
+    }
+    // The default flag is the instance's (see ensure_moves_default).
+    if self.default {
+      ensure_moves_default(
+        &access,
+        "creating a key with the default flag",
+      )?;
     }
 
     self.name = validate_plain_name("encryption key", &self.name)?;
@@ -855,11 +890,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       )
       .await?;
     // Insert the key into the in memory map for immediate usage.
-    encryption_keys().insert(
-      encryption_key.id.0.clone(),
-      key,
-      cipher,
-    );
+    encryption_keys().insert(&encryption_key.id.0, key, cipher)?;
     // Created as the app key: every app secret moves onto it. A
     // failed move is only logged: the response is the one chance to
     // back up the key's material (a Memory key's only copy), and
@@ -1034,10 +1065,10 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     skip_all,
     fields(
       operator = %client,
-      encryption_key = self.id.0,
-      name = self.name,
-      path = self.path,
-      provider = super::span::id(&self.provider),
+      encryption_key = super::span::id(&self.id),
+      name = super::span::opt_text(&self.name),
+      path = super::span::opt_text(&self.path),
+      provider = super::span::opt_id(&self.provider),
       parts = self.parts.as_deref().map(super::span::ids),
       is_default = self.default,
       is_app = self.app,
@@ -1119,6 +1150,30 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         self.kms = None
       }
       _ => {}
+    }
+    // The default flag moves (`true` on another key, `false` on its
+    // holder) with `encryption_key:update` on every key (see
+    // ensure_moves_default). `true` re-sent on the holder (Terraform
+    // re-sends every field) and `false` on any other key change
+    // nothing: for anyone else they are dropped, not passed on, as
+    // the holder check reads before the write, and the write would
+    // undo a move made in between.
+    let moves_default = match self.default {
+      Some(true) => !encryption_key.default,
+      Some(false) => encryption_key.default,
+      None => false,
+    };
+    if moves_default {
+      ensure_moves_default(
+        &access,
+        if self.default == Some(true) {
+          "making a key the default"
+        } else {
+          "unsetting the default key"
+        },
+      )?;
+    } else if !access.everywhere(Capability::EncryptionKeyUpdate) {
+      self.default = None;
     }
     if self.default == Some(true) && encryption_key.archived.is_some()
     {
@@ -1403,7 +1458,7 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
     skip_all,
     fields(
       operator = %client,
-      encryption_key = self.id.0,
+      encryption_key = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -1450,10 +1505,10 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
 
     // After verified, insert the key for active use.
     encryption_keys().insert(
-      encryption_key.id.0.clone(),
+      &encryption_key.id.0,
       key,
       encryption_key.cipher,
-    );
+    )?;
 
     info!(
       "Encryption key '{}' (kind: {}) has been initialized",
@@ -1480,7 +1535,7 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
     skip_all,
     fields(
       operator = %client,
-      encryption_key = self.id.0,
+      encryption_key = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -1489,13 +1544,18 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
     access.ensure(Capability::EncryptionKeyUninitialize, &self.id)?;
+    // An id naming no key is a 404 (a malformed one a 400), like
+    // every other write about one key, before the key map is told
+    // to drop it: the map counts each key it drops, and the ids a
+    // client names are not to pile up in it.
+    let encryption_key =
+      query::encryption_key::get_encryption_key(&self.id.0).await?;
     // Unloading the app key takes every app secret with it (TOTP
     // logins, stored login providers), for everyone: an
     // admin's, like the app key's other gates. So is unloading a
     // key a login provider's client secret still rests under, or
     // one on either's load chain: those providers are handed out
-    // disabled until it loads again. An unknown id still answers
-    // `removed: false`.
+    // disabled until it loads again.
     ensure_may_change_login_secret_key(
       client,
       &self.id,
@@ -1505,9 +1565,8 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
     // Unloading a key holding the kms flag takes custody of it: the
     // Cores wrapped under it cannot load their keys until it loads
     // again (a Memory key only once initialized).
-    if !access.allows(Capability::EncryptionKeyCustody, &self.id)
-      && query::encryption_key::is_kms_encryption_key(&self.id)
-        .await?
+    if encryption_key.kms
+      && !access.allows(Capability::EncryptionKeyCustody, &self.id)
     {
       ensure_kms_custody(
         &access,
@@ -1577,8 +1636,8 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     skip_all,
     fields(
       operator = %client,
-      from = self.from.0,
-      to = self.to.0,
+      from = super::span::id(&self.from),
+      to = super::span::id(&self.to),
     )
   )]
   async fn resolve(
@@ -1796,7 +1855,7 @@ impl Resolve<WriteArgs> for DeleteEncryptionKey {
     skip_all,
     fields(
       operator = %client,
-      encryption_key = self.id.0,
+      encryption_key = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -1923,7 +1982,7 @@ impl Resolve<WriteArgs> for RestoreEncryptionKey {
     skip_all,
     fields(
       operator = %client,
-      encryption_key = self.id.0,
+      encryption_key = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -2007,25 +2066,32 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
     access.require(Capability::EncryptionKeyRestore)?;
     let ids =
       access.permitted(Capability::EncryptionKeyRestore, self.ids)?;
-    // A Split key's restore needs its parts active: the batch's other
-    // keys restore first, so a Split key comes back with its parts.
-    let split_keys =
-      query::encryption_key_part::split_keys_among(&ids).await?;
-    let (later, first): (Vec<_>, Vec<_>) = ids
-      .iter()
-      .cloned()
-      .partition(|id| split_keys.contains(&id.0));
+    // A Split key's restore needs its parts active: the Split keys of
+    // the batch among its parts restore before it, at any depth of
+    // nesting, so a Split key comes back with its parts whatever the
+    // request's order (the archive's layers, in reverse).
+    let edges = query::encryption_key_part::part_edges_among(
+      crate::db::pool(),
+      &crate::db::sql::ids_uuid(&ids)?,
+    )
+    .await?;
+    let ordered = query::encryption_key_part::split_layers(
+      ids.clone(),
+      |id| crate::db::sql::id_uuid(id).ok(),
+      &edges,
+    )
+    .into_iter()
+    .rev()
+    .flatten()
+    .collect();
     // Only the transaction's connection: a pool query here would
     // hold it while waiting on a second one. The restore checks the
     // provider itself, locked ([RestoreEncryptionKey]'s rule).
-    let restored = restore_all_in_tx(
-      first.into_iter().chain(later).collect(),
-      |tx, id| {
-        Box::pin(query::encryption_key::restore_encryption_key_on(
-          tx, id,
-        ))
-      },
-    )
+    let restored = restore_all_in_tx(ordered, |tx, id| {
+      Box::pin(query::encryption_key::restore_encryption_key_on(
+        tx, id,
+      ))
+    })
     .await?;
     // Initialization only once the batch committed: a key
     // initialized for a restore that then rolls back would sit

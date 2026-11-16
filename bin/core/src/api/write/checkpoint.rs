@@ -5,8 +5,14 @@ use cicada_client::api::write::{
 };
 use cicada_client::entities::{
   capability::Capability,
-  checkpoint::{CheckpointEntity, CheckpointId, CheckpointTarget},
+  checkpoint::{
+    CheckpointEntity, CheckpointId, CheckpointTarget,
+    MAX_CHECKPOINT_RETENTION,
+  },
   typeid::ResourceId as _,
+};
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
 use mogh_resolver::Resolve;
 
@@ -17,8 +23,49 @@ use crate::{
     decrypt_checkpoint, decrypt_checkpoints_lossy,
     rotate_encryption_key, rotate_envelope_key,
   },
+  names::refuse_nul_in,
   permission::Access,
 };
+
+/// A create request's `checkpoint_retention` (secrets,
+/// environments, nodes, filesystems), checked: at most
+/// [MAX_CHECKPOINT_RETENTION] (400). None inherits.
+pub(crate) fn checked_retention(
+  value: Option<u32>,
+) -> mogh_error::Result<Option<u32>> {
+  match value {
+    Some(value) if value > MAX_CHECKPOINT_RETENTION => Err(
+      anyhow!(
+        "'checkpoint_retention' is at most \
+        {MAX_CHECKPOINT_RETENTION} (0 keeps every checkpoint)"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    ),
+    value => Ok(value),
+  }
+}
+
+/// An update request's `checkpoint_retention` and
+/// `clear_checkpoint_retention`, checked: the value as
+/// [checked_retention], and not the two at once (400). Whether the
+/// request changes the setting (the capability that changes the
+/// other settings of the resource covers it).
+pub(crate) fn checked_retention_update(
+  value: Option<u32>,
+  clear: Option<bool>,
+) -> mogh_error::Result<bool> {
+  checked_retention(value)?;
+  if value.is_some() && clear == Some(true) {
+    return Err(
+      anyhow!(
+        "'checkpoint_retention' and 'clear_checkpoint_retention' \
+        cannot be combined"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(value.is_some() || clear == Some(true))
+}
 
 /// The checkpoint writes' gate: `capability` (`checkpoint:update`,
 /// `checkpoint:delete`) on the checkpoint's target: the file's path
@@ -28,7 +75,7 @@ use crate::{
 /// like one on the target itself (400, restore it first). Returns
 /// whether the client reads the target's contents there
 /// (`file:read` / `secret:read`): the answer carries them only then.
-async fn ensure_on_container(
+pub(crate) async fn ensure_on_container(
   client: &crate::auth::middleware::Client,
   access: &Access,
   target: &CheckpointTarget,
@@ -102,9 +149,9 @@ impl Resolve<WriteArgs> for UpdateCheckpoint {
     skip_all,
     fields(
       operator = %client,
-      checkpoint = self.id.0,
-      name = self.name,
-      description = self.description,
+      checkpoint = super::span::id(&self.id),
+      name = super::span::opt_text(&self.name),
+      description = super::span::opt_text(&self.description),
     )
   )]
   async fn resolve(
@@ -113,6 +160,8 @@ impl Resolve<WriteArgs> for UpdateCheckpoint {
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
     access.require(Capability::CheckpointUpdate)?;
+    refuse_nul_in("name", self.name.as_deref())?;
+    refuse_nul_in("description", self.description.as_deref())?;
     let target =
       query::checkpoint::get_checkpoint(&self.id.0).await?.target;
     let reads = ensure_on_container(
@@ -138,8 +187,8 @@ impl Resolve<WriteArgs> for UpdateCheckpointEncryptionKey {
     skip_all,
     fields(
       operator = %client,
-      checkpoint = self.id.0,
-      encryption_key = self.encryption_key.0,
+      checkpoint = super::span::id(&self.id),
+      encryption_key = super::span::id(&self.encryption_key),
     )
   )]
   async fn resolve(
@@ -193,7 +242,7 @@ impl Resolve<WriteArgs> for RotateCheckpointEnvelopeKey {
     skip_all,
     fields(
       operator = %client,
-      checkpoint = self.id.0,
+      checkpoint = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -241,7 +290,7 @@ impl Resolve<WriteArgs> for DeleteCheckpoint {
     skip_all,
     fields(
       operator = %client,
-      checkpoint = self.id.0,
+      checkpoint = super::span::id(&self.id),
     )
   )]
   async fn resolve(

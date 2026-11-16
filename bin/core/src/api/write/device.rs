@@ -9,6 +9,7 @@ use cicada_client::api::ws::{
 };
 use cicada_client::entities::capability::Capability;
 use cicada_client::entities::device::DeviceRecord;
+use cicada_client::entities::typeid::ResourceId as _;
 use mogh_auth_server::middleware::check_cidr_whitelist;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode,
@@ -23,8 +24,12 @@ use crate::{
     write::{WriteArgs, in_request_order},
   },
   auth::{
-    middleware::Client, normalize_cidr_whitelist,
-    normalize_opt_cidr_whitelist,
+    middleware::Client,
+    normalize_cidr_whitelist, normalize_opt_cidr_whitelist,
+    trusted_issuer::{
+      ensure_review_device_admin, is_review_device,
+      review_device_refusal,
+    },
   },
   db::query,
   names::{principal_groups, validate_label},
@@ -38,10 +43,10 @@ impl Resolve<WriteArgs> for CreateDevice {
     skip_all,
     fields(
       operator = %client,
-      device = self.name,
+      device = super::span::text(&self.name),
       enabled = self.enabled,
-      groups = self.groups.join(","),
-      cidr_whitelist = ?self.cidr_whitelist,
+      groups = super::span::joined(&self.groups),
+      cidr_whitelist = super::span::debug(&self.cidr_whitelist),
     )
   )]
   async fn resolve(
@@ -89,7 +94,8 @@ impl Resolve<WriteArgs> for CreateDevice {
         self.cidr_whitelist = key.cidr_whitelist.clone();
       }
     }
-    self.groups = principal_groups(std::mem::take(&mut self.groups))?;
+    self.groups =
+      principal_groups("groups", std::mem::take(&mut self.groups))?;
     self.cidr_whitelist = normalize_cidr_whitelist(std::mem::take(
       &mut self.cidr_whitelist,
     ))?;
@@ -137,11 +143,11 @@ impl Resolve<WriteArgs> for UpdateDevice {
     skip_all,
     fields(
       operator = %client,
-      device = self.id.0,
-      name = self.name,
+      device = super::span::id(&self.id),
+      name = super::span::opt_text(&self.name),
       enabled = self.enabled,
-      groups = ?self.groups,
-      cidr_whitelist = ?self.cidr_whitelist,
+      groups = super::span::debug(&self.groups),
+      cidr_whitelist = super::span::debug(&self.cidr_whitelist),
     )
   )]
   async fn resolve(
@@ -169,8 +175,11 @@ impl Resolve<WriteArgs> for UpdateDevice {
     if let Some(name) = self.name.as_deref() {
       self.name = Some(validate_label("device", name)?);
     }
-    self.groups =
-      self.groups.take().map(principal_groups).transpose()?;
+    self.groups = self
+      .groups
+      .take()
+      .map(|groups| principal_groups("groups", groups))
+      .transpose()?;
     self.cidr_whitelist =
       normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
     // The device is within the caller's managed groups, before and
@@ -188,6 +197,44 @@ impl Resolve<WriteArgs> for UpdateDevice {
     if let Some(groups) = &self.groups {
       access.ensure_reaches(Capability::DeviceUpdate, groups)?;
     }
+    let regroups = self.groups.is_some();
+    let check = |groups: &[String]| {
+      for capability in &needs {
+        access.ensure_reaches_target(*capability, groups)?;
+      }
+      if regroups && groups != current.groups.as_slice() {
+        return Err(super::user::groups_changed());
+      }
+      Ok(())
+    };
+    // The device reached first: the subset rule below names what
+    // its groups grant, which a caller outside them is not to read.
+    check(&current.groups)?;
+    // A review device vouches for every rule of its issuer: its
+    // keys are an admin's to set, whatever its own groups grant.
+    if self.public_keys.is_some() {
+      ensure_review_device_admin(
+        client,
+        &current.id.0,
+        "set its public keys",
+      )
+      .await?;
+    }
+    // Its delete is an admin's (see DeleteDevice), so is having Core
+    // delete it once it is gone a while: a delete by proxy. The
+    // value it holds re-sent (Terraform sends every field) changes
+    // nothing, and is no delete. Its other settings stay with
+    // `device:update`.
+    if self.delete_after_disconnect_secs.is_some_and(|secs| {
+      secs != current.delete_after_disconnect_secs
+    }) {
+      ensure_review_device_admin(
+        client,
+        &current.id.0,
+        "set when Core deletes it after a disconnect",
+      )
+      .await?;
+    }
     // New keys hand the caller the device and everything its groups
     // grant it: then all its groups grant nothing the caller does not
     // hold (the subset rule, as at create), not just the ones it
@@ -203,17 +250,6 @@ impl Resolve<WriteArgs> for UpdateDevice {
         .collect::<Vec<_>>()
     };
     ensure_may_assign_groups(&access, &assigned, false).await?;
-    let regroups = self.groups.is_some();
-    let check = |groups: &[String]| {
-      for capability in &needs {
-        access.ensure_reaches(*capability, groups)?;
-      }
-      if regroups && groups != current.groups.as_slice() {
-        return Err(super::user::groups_changed());
-      }
-      Ok(())
-    };
-    check(&current.groups)?;
     let device =
       query::device::update_device_checked(self, check).await?;
     // Any update can affect the session (enabled, groups → policy
@@ -233,7 +269,7 @@ impl Resolve<WriteArgs> for DeleteDevice {
     skip_all,
     fields(
       operator = %client,
-      device = self.id.0,
+      device = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -242,9 +278,19 @@ impl Resolve<WriteArgs> for DeleteDevice {
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
     access.require(Capability::DeviceDelete)?;
+    // A review device is an admin's to delete (see
+    // ensure_review_device_admin), refused once the device is
+    // reached: a caller outside its groups learns nothing of it.
+    let reviewer =
+      !client.is_admin_user() && is_review_device(&self.id.0).await?;
     let device =
       query::device::delete_device_checked(self.id.0, |groups| {
-        access.ensure_reaches(Capability::DeviceDelete, groups)
+        access
+          .ensure_reaches_target(Capability::DeviceDelete, groups)?;
+        if reviewer {
+          return Err(review_device_refusal("delete it"));
+        }
+        Ok(())
       })
       .await?;
     registry::kick(&device.id.0, "device deleted");
@@ -267,9 +313,26 @@ impl Resolve<WriteArgs> for BatchDeleteDevices {
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
     access.require(Capability::DeviceDelete)?;
-    // The devices outside the caller's managed groups are left out.
+    // The devices outside the caller's managed groups are left out,
+    // and so are the review devices for a caller who is not an admin
+    // (see ensure_review_device_admin), like the other batch deletes
+    // leave out what the caller may not delete.
+    let ids = if client.is_admin_user() {
+      self.ids.clone()
+    } else {
+      let reviewers =
+        query::trusted_issuer::review_devices(None).await?;
+      self
+        .ids
+        .iter()
+        .filter(|id| {
+          !matches!(id.to_u128(), Ok(id) if reviewers.contains(&id))
+        })
+        .cloned()
+        .collect()
+    };
     let mut devices = query::device::batch_delete_devices(
-      self.ids.clone(),
+      ids,
       access.group_entries(Capability::DeviceDelete),
     )
     .await?;
@@ -290,7 +353,7 @@ impl Resolve<WriteArgs> for SendDeviceCommand {
     skip_all,
     fields(
       operator = %client,
-      device = self.device.0,
+      device = super::span::id(&self.device),
       command = ?self.command,
     )
   )]
@@ -303,8 +366,10 @@ impl Resolve<WriteArgs> for SendDeviceCommand {
     // 404 on an unknown device id, distinct from a known device
     // that just is not connected.
     let device = query::device::get_device(&self.device.0).await?;
-    access
-      .ensure_reaches(Capability::DeviceCommand, &device.groups)?;
+    access.ensure_reaches_target(
+      Capability::DeviceCommand,
+      &device.groups,
+    )?;
     let delivered = match registry::get(&device.id.0) {
       Some(conn) => conn
         .outbound
@@ -323,7 +388,10 @@ impl Resolve<WriteArgs> for SendDeviceCommand {
 /// The device self-ops act on the device the request authenticated
 /// as: no id is taken, so a device (or whoever holds one of its
 /// keys) can never touch another device's keys. Admins manage a
-/// device's keys through [UpdateDevice].
+/// device's keys through [UpdateDevice]. A review device rotates
+/// its own keys too: the caller already connects as it, so they
+/// change nothing about who can (see
+/// [ensure_review_device_admin]).
 fn own_device(client: &Client) -> mogh_error::Result<&DeviceRecord> {
   match client {
     Client::Device(device) => Ok(device),
@@ -362,7 +430,7 @@ impl Resolve<WriteArgs> for ReportHookRun {
     skip_all,
     fields(
       operator = %client,
-      hook = self.hook,
+      hook = super::span::text(&self.hook),
       attempt = self.attempt,
       failed = self.error.is_some(),
     )

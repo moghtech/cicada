@@ -27,7 +27,7 @@ impl Resolve<WriteArgs> for CreateApiToken {
     skip_all,
     fields(
       operator = %client,
-      name = self.name,
+      name = super::span::text(&self.name),
       ttl_seconds = self.ttl_seconds,
     )
   )]
@@ -119,7 +119,7 @@ impl Resolve<WriteArgs> for RevokeApiToken {
     skip_all,
     fields(
       operator = %client,
-      id = self.id.as_ref().map(|id| id.0.clone()),
+      id = super::span::opt_id(&self.id),
     )
   )]
   async fn resolve(

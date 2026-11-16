@@ -9,7 +9,6 @@ use cicada_client::{
   entities::{
     CheckpointingMode, InterpolationMode,
     capability::Capability,
-    checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
     log::LogTargetKind,
     node::{NodeId, NodeKind},
@@ -24,7 +23,8 @@ use crate::{
   api::write::{
     WriteArgs, WriteRequestMethod,
     node::{
-      ensure_writable_filesystem, file_contents, filesystem_write_key,
+      CheckpointLabel, checkpoints, ensure_writable_filesystem,
+      file_contents, file_data, filesystem_write_key,
     },
   },
   audit::{self, AuditTarget},
@@ -36,14 +36,12 @@ use crate::{
     records::NodeRecord,
     sql::new_id,
   },
-  encryption::{
-    encrypt_checkpoint, encrypt_data, usable_encryption_key,
-  },
+  encryption::usable_encryption_key,
   filesystem_providers::{
     CreateBatch, CreatedNode, SYNC_CHUNK_BYTES, SYNC_CHUNK_NODES,
     reconcile, surviving_folders, validate_subpath,
   },
-  names::validate_node_name,
+  names::{ensure_node_path_len, validate_node_name},
   permission::Access,
 };
 
@@ -90,8 +88,8 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
     skip_all,
     fields(
       operator = %client,
-      filesystem = self.filesystem.0,
-      path = self.path,
+      filesystem = super::span::id(&self.filesystem),
+      path = super::span::text(&self.path),
       files = self.files.len(),
       delete_unlisted = self.delete_unlisted,
     )
@@ -255,6 +253,20 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
       .collect();
     let plan = reconcile::plan(&planned, &desired)
       .status_code(StatusCode::BAD_REQUEST)?;
+    // What the sync creates lands within the path limit (400, see
+    // ensure_node_path_len): the target folder where it is missing,
+    // and every created folder and file below it. A declared file
+    // that exists already is no landing, whatever its path.
+    if !all.contains_key(&prefix) {
+      ensure_node_path_len(&prefix, 0)?;
+    }
+    for path in plan
+      .create_folders
+      .iter()
+      .chain(plan.create_files.iter().map(|file| &file.path))
+    {
+      ensure_node_path_len(&prefix, path.len())?;
+    }
 
     let mut response = SyncFilesystemFilesResponse {
       created: Vec::new(),
@@ -402,6 +414,7 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
                 kind: NodeKind::Folder,
                 perm: None,
                 checkpointing: None,
+                checkpoint_retention: None,
                 interpolation: None,
               })
               .await?;
@@ -471,32 +484,23 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
           // associated data) and inserted with it, so no reader
           // ever sees the file without its contents. Checkpointing
           // follows the new node's mode (`Inherit`, so the
-          // filesystem's), like CreateNode; the checkpoint encrypts
-          // the contents on its own.
+          // filesystem's), like CreateNode; the checkpoint is
+          // unnamed, as an update's (pruned by the retention like
+          // any other).
           let id = NodeId::from_u128(new_id().as_u128());
-          let data = encrypt_data(
-            &encryption_key.0,
+          let checkpoint = checkpoints(
+            None,
+            CheckpointingMode::Inherit,
+            filesystem.checkpointing,
+          )
+          .then(CheckpointLabel::default);
+          let (data, checkpoint) = file_data(
+            &id,
+            &encryption_key,
             entry.data.as_bytes(),
-            &id.0,
+            checkpoint,
           )
           .await?;
-          let checkpoint = if CheckpointingMode::Inherit
-            .maybe_inherit(filesystem.checkpointing)
-            .enabled()
-          {
-            Some(
-              encrypt_checkpoint(
-                CheckpointTarget::Node(id.clone()),
-                Some(String::from("Create file")),
-                None,
-                encryption_key.clone(),
-                entry.data.as_bytes(),
-              )
-              .await?,
-            )
-          } else {
-            None
-          };
           record_created(
             creates
               .file(
@@ -554,31 +558,19 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
           let data = match &update.data {
             Some(new_data) => {
               let size = new_data.len() as u64;
-              let data = encrypt_data(
-                &update.encryption_key.0,
+              let checkpoint = checkpoints(
+                None,
+                update.checkpointing,
+                filesystem.checkpointing,
+              )
+              .then(CheckpointLabel::default);
+              let (data, checkpoint) = file_data(
+                &update.id,
+                &update.encryption_key,
                 new_data.as_bytes(),
-                &update.id.0,
+                checkpoint,
               )
               .await?;
-              // The checkpoint encrypts the contents on its own.
-              let checkpoint = if update
-                .checkpointing
-                .maybe_inherit(filesystem.checkpointing)
-                .enabled()
-              {
-                Some(
-                  encrypt_checkpoint(
-                    CheckpointTarget::Node(update.id.clone()),
-                    None,
-                    None,
-                    update.encryption_key.clone(),
-                    new_data.as_bytes(),
-                  )
-                  .await?,
-                )
-              } else {
-                None
-              };
               bytes += size;
               Some((data, size, checkpoint))
             }

@@ -5,15 +5,16 @@ use cicada_client::{
   },
   entities::{NoData, capability::Capability, user::UserMembership},
 };
-use mogh_auth_server::{AuthImpl, middleware::check_cidr_whitelist};
+use mogh_auth_server::{
+  AuthImpl, middleware::check_cidr_whitelist,
+  request_ip::cidr::whitelist_widened,
+};
 use mogh_encryption::Zeroizing;
 use mogh_error::{AddStatusCodeError, StatusCode, anyhow::anyhow};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{
-    WriteArgs, in_request_order, same_id, whitelist_widened,
-  },
+  api::write::{WriteArgs, in_request_order, same_id},
   auth::{
     CicadaAuthImpl, middleware::Client, normalize_opt_cidr_whitelist,
   },
@@ -114,11 +115,11 @@ impl Resolve<WriteArgs> for CreateUser {
     skip_all,
     fields(
       operator = %client,
-      username = self.username,
+      username = super::span::text(&self.username),
       enabled = self.enabled,
-      groups = ?self.groups,
+      groups = super::span::debug(&self.groups),
       admin = self.admin,
-      cidr_whitelist = ?self.cidr_whitelist,
+      cidr_whitelist = super::span::debug(&self.cidr_whitelist),
     )
   )]
   async fn resolve(
@@ -144,8 +145,11 @@ impl Resolve<WriteArgs> for CreateUser {
     // admin names a user).
     CicadaAuthImpl.validate_username(&self.username)?;
     CicadaAuthImpl.validate_new_username(&self.username)?;
-    self.groups =
-      self.groups.take().map(principal_groups).transpose()?;
+    self.groups = self
+      .groups
+      .take()
+      .map(|groups| principal_groups("groups", groups))
+      .transpose()?;
     self.cidr_whitelist =
       normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
     // Created within the caller's managed groups, granted nothing
@@ -196,12 +200,12 @@ impl Resolve<WriteArgs> for UpdateUser {
     skip_all,
     fields(
       operator = %client,
-      user = self.id.0,
-      username = self.username,
+      user = super::span::id(&self.id),
+      username = super::span::opt_text(&self.username),
       enabled = self.enabled,
-      groups = ?self.groups,
+      groups = super::span::debug(&self.groups),
       admin = self.admin,
-      cidr_whitelist = ?self.cidr_whitelist,
+      cidr_whitelist = super::span::debug(&self.cidr_whitelist),
     )
   )]
   async fn resolve(
@@ -216,8 +220,11 @@ impl Resolve<WriteArgs> for UpdateUser {
       CicadaAuthImpl.validate_username(username)?;
       CicadaAuthImpl.validate_new_username(username)?;
     }
-    self.groups =
-      self.groups.take().map(principal_groups).transpose()?;
+    self.groups = self
+      .groups
+      .take()
+      .map(|groups| principal_groups("groups", groups))
+      .transpose()?;
     self.cidr_whitelist =
       normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
     let caller = client.as_user()?;
@@ -270,17 +277,13 @@ impl Resolve<WriteArgs> for UpdateUser {
     let new_groups = self.groups.clone();
     if let Some(groups) = &new_groups {
       access.ensure_reaches(Capability::UserUpdate, groups)?;
-      let added = groups
-        .iter()
-        .filter(|group| !target.groups.contains(group))
-        .cloned()
-        .collect::<Vec<_>>();
-      ensure_may_assign_groups(&access, &added, true).await?;
     }
     let read_groups = target.groups.clone();
     let check = |target: &UserRecord| {
-      access
-        .ensure_reaches(Capability::UserUpdate, &target.groups)?;
+      access.ensure_reaches_target(
+        Capability::UserUpdate,
+        &target.groups,
+      )?;
       if new_groups.is_some() && target.groups != read_groups {
         return Err(groups_changed());
       }
@@ -295,7 +298,18 @@ impl Resolve<WriteArgs> for UpdateUser {
       }
       Ok(())
     };
+    // The user reached first: the groups it gains are told from
+    // the ones it is in, which a caller outside them is not to
+    // learn through the subset rule's answer.
     check(&target)?;
+    if let Some(groups) = &new_groups {
+      let added = groups
+        .iter()
+        .filter(|group| !target.groups.contains(group))
+        .cloned()
+        .collect::<Vec<_>>();
+      ensure_may_assign_groups(&access, &added, true).await?;
+    }
     let user = query::user::update_user_checked(self, check).await?;
     query::user::user_entity(user).await
   }
@@ -317,9 +331,9 @@ impl Resolve<WriteArgs> for AssignUserGroups {
     skip_all,
     fields(
       operator = %client,
-      user = self.user,
-      add = ?self.add,
-      remove = ?self.remove,
+      user = super::span::text(&self.user),
+      add = super::span::debug(&self.add),
+      remove = super::span::debug(&self.remove),
     )
   )]
   async fn resolve(
@@ -328,8 +342,8 @@ impl Resolve<WriteArgs> for AssignUserGroups {
   ) -> Result<Self::Response, Self::Error> {
     let access = Access::of(client).await?;
     access.require(Capability::UserAssign)?;
-    let add = principal_groups(self.add)?;
-    let remove = principal_groups(self.remove)?;
+    let add = principal_groups("add", self.add)?;
+    let remove = principal_groups("remove", self.remove)?;
     if add.is_empty() && remove.is_empty() {
       return Err(
         anyhow!("Name a group to add or remove")
@@ -418,7 +432,7 @@ impl Resolve<WriteArgs> for DeleteUser {
     skip_all,
     fields(
       operator = %client,
-      user = self.id.0,
+      user = super::span::id(&self.id),
     )
   )]
   async fn resolve(
@@ -437,8 +451,10 @@ impl Resolve<WriteArgs> for DeleteUser {
     // Checked on the row read now for the early refusal, and again
     // on the row the delete locks (see ensure_may_update_target).
     let check = |target: &UserRecord| {
-      access
-        .ensure_reaches(Capability::UserDelete, &target.groups)?;
+      access.ensure_reaches_target(
+        Capability::UserDelete,
+        &target.groups,
+      )?;
       ensure_deletable(client, target)
     };
     check(&query::user::get_user(&self.id.0).await?)?;
@@ -501,7 +517,7 @@ impl Resolve<WriteArgs> for EndUserSessions {
     skip_all,
     fields(
       operator = %client,
-      user = self.id.as_ref().map(|id| id.0.as_str()),
+      user = super::span::opt_id(&self.id),
     )
   )]
   async fn resolve(
@@ -516,8 +532,10 @@ impl Resolve<WriteArgs> for EndUserSessions {
         let access = Access::of(client).await?;
         access.require(Capability::UserSession)?;
         let target = query::user::get_user(&id.0).await?;
-        access
-          .ensure_reaches(Capability::UserSession, &target.groups)?;
+        access.ensure_reaches_target(
+          Capability::UserSession,
+          &target.groups,
+        )?;
         if target.admin && !client.is_admin_user() {
           return Err(
             anyhow!("Only an admin can end another admin's sessions")
