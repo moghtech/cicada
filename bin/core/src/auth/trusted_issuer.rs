@@ -23,9 +23,10 @@
 //! the rule alone defines it, see
 //! [UserWorkload](cicada_client::entities::user::UserWorkload).
 
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 use cicada_client::entities::{
+  device::DeviceId,
   log::{LogOperation, LogTargetKind},
   trusted_issuer::TrustedIssuerId,
   typeid::ResourceId as _,
@@ -81,6 +82,58 @@ impl Drop for DecryptedIssuers {
   }
 }
 
+/// The TokenReview issuers reviewing through a device, as (the
+/// device's decoded id, the issuer's id), from the issuers as
+/// [load_issuers] last loaded them: what [reviewer_connected] reads
+/// on every device connection, with no query. A review of an issuer
+/// first lists the issuers, so an issuer whose review failed is in
+/// here from that listing on.
+static REVIEWERS: Mutex<Vec<(u128, String)>> = Mutex::new(Vec::new());
+
+/// A device connected as a periphery: the issuers reviewing through
+/// it start afresh. A review through a device that is not connected
+/// (a periphery restarting, say) fails with 503, and the auth
+/// server then leaves the issuer alone for 30 seconds
+/// (`gated_review`): without this, the issuer's exchanges would stay
+/// 503 for up to 30 seconds after the reviewer is back. Evicting
+/// also drops the issuer's cached keys and review client, which the
+/// next exchange loads again. The ids compare decoded, as a device
+/// id decodes in any letter case.
+pub fn reviewer_connected(device: &DeviceId) {
+  let Ok(device) = device.to_u128() else {
+    return;
+  };
+  let issuers = REVIEWERS
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .iter()
+    .filter(|(reviewer, _)| *reviewer == device)
+    .map(|(_, issuer)| issuer.clone())
+    .collect::<Vec<_>>();
+  for issuer in issuers {
+    mogh_auth_server::provider::workload::evict_verification_keys(
+      &issuer,
+    );
+  }
+}
+
+/// The (device, issuer) pairs of [REVIEWERS] for `issuers`.
+fn reviewers(issuers: &[TrustedIssuer]) -> Vec<(u128, String)> {
+  issuers
+    .iter()
+    .filter_map(|issuer| match &issuer.keys {
+      TrustedIssuerKeys::TokenReview(config)
+        if !config.device.is_empty() =>
+      {
+        let device =
+          DeviceId(config.device.clone()).to_u128().ok()?;
+        Some((device, issuer.id.clone()))
+      }
+      _ => None,
+    })
+    .collect()
+}
+
 /// Drops the cached issuers: called by the issuer writes here, and
 /// by the encryption key writes which change what the stored
 /// reviewer credentials decrypt under (choosing an app key,
@@ -111,6 +164,8 @@ async fn load_issuers() -> mogh_error::Result<DecryptedIssuers> {
       Err(e) => warn!("Skipping trusted issuer | {:#}", e.error),
     }
   }
+  *REVIEWERS.lock().unwrap_or_else(|e| e.into_inner()) =
+    reviewers(&issuers);
   Ok(DecryptedIssuers(issuers))
 }
 
@@ -259,6 +314,14 @@ pub async fn review_through_device(
   use cicada_client::api::ws::{
     CoreRequest, ReviewKubernetesToken, ReviewedKubernetesToken,
   };
+  // The registry holds a connection under its device's id as the
+  // row spells it, while an id decodes in any letter case: an
+  // issuer of the Core config names the device as written there.
+  let device = DeviceId(device.to_string())
+    .to_u128()
+    .map(|id| DeviceId::from_u128(id).0)
+    .unwrap_or_else(|_| device.to_string());
+  let device = device.as_str();
   let unavailable = |context: String| {
     warn!(
       issuer_id = issuer.id,
@@ -381,66 +444,25 @@ pub fn ensure_issuer_urls(
   Ok(())
 }
 
-/// Refuses (409) an enabled TokenReview issuer whose `issuer` url
-/// another enabled TokenReview issuer already uses. The exchange
-/// tries every enabled issuer matching a token's `iss`, and trying
-/// a TokenReview candidate posts the whole bearer token to that
-/// candidate's cluster (or reviewer device): with two clusters on
-/// the shared Kubernetes default issuer, each cluster's live
-/// tokens would reach the other's verifier, and a compromise of
-/// one cluster would extend to the other's workload identities.
-/// Keys-based issuers verify locally and may share an issuer url
-/// (that is the Kubernetes default's point).
-pub async fn ensure_distinct_review_issuer(
-  issuer: &TrustedIssuer,
-) -> mogh_error::Result<()> {
-  if !issuer.enabled
-    || !matches!(issuer.keys, TrustedIssuerKeys::TokenReview(_))
-  {
-    return Ok(());
-  }
-  for stored in query::list_stored_trusted_issuers().await? {
-    let Ok(stored) = stored else {
-      continue;
-    };
-    let other = stored.issuer;
-    if other.id != issuer.id
-      && other.enabled
-      && matches!(other.keys, TrustedIssuerKeys::TokenReview(_))
-      && other.issuer == issuer.issuer
-    {
-      return Err(
-        anyhow!(
-          "The TokenReview issuer '{}' already uses the issuer url \
-          '{}': a token with this issuer would be sent to both \
-          clusters for review, handing each cluster the other's \
-          live tokens. Give each cluster its own issuer url \
-          (kube-apiserver --service-account-issuer), or verify one \
-          of them by its keys",
-          other.name,
-          issuer.issuer,
-        )
-        .status_code(StatusCode::CONFLICT),
-      );
-    }
-  }
-  Ok(())
-}
-
 /// Refuses (400) a TokenReview issuer naming a `device` no device
 /// row has: the reviews would only ever fail. The device may still
 /// go away later, which fails its issuer's logins (503) until it
 /// returns or the issuer is changed, like an unreachable cluster.
+///
+/// The issuer is stored naming the device by the id of the row the
+/// lookup found: an id decodes in any letter case, and the stored
+/// config should read as the device's id does everywhere else.
 async fn ensure_review_device(
-  issuer: &TrustedIssuer,
+  issuer: &mut TrustedIssuer,
 ) -> mogh_error::Result<()> {
-  let TrustedIssuerKeys::TokenReview(config) = &issuer.keys else {
+  let TrustedIssuerKeys::TokenReview(config) = &mut issuer.keys
+  else {
     return Ok(());
   };
   if config.device.is_empty() {
     return Ok(());
   }
-  crate::db::query::device::get_device(&config.device)
+  let device = crate::db::query::device::get_device(&config.device)
     .await
     .map_err(|e| {
       anyhow!(
@@ -449,7 +471,96 @@ async fn ensure_review_device(
       )
       .status_code(StatusCode::BAD_REQUEST)
     })?;
+  config.device = device.id.0;
   Ok(())
+}
+
+/// Whether the device is a review device: a stored TokenReview
+/// issuer (enabled or not) reviews its tokens through it. An id
+/// that does not decode is no device's, so none.
+pub async fn is_review_device(
+  device: &str,
+) -> mogh_error::Result<bool> {
+  let Ok(device) = DeviceId(device.to_string()).to_u128() else {
+    return Ok(false);
+  };
+  Ok(query::review_devices(None).await?.contains(&device))
+}
+
+/// The refusal (403) of a non-admin's write changing who can
+/// connect as a review device ([ensure_review_device_admin]),
+/// saying why: `change` is what was refused ("set its public
+/// keys"). The issuer is not named: the issuers are an admin's to
+/// list.
+pub fn review_device_refusal(change: &str) -> mogh_error::Error {
+  anyhow!(
+    "The device reviews the workload tokens of a trusted issuer, \
+    and whoever connects as it vouches for every rule of that \
+    issuer: only an admin may {change}"
+  )
+  .status_code(StatusCode::FORBIDDEN)
+}
+
+/// Refuses (403, [review_device_refusal]) a non-admin's write
+/// changing who can connect as a review device: new public keys
+/// (UpdateDevice), a recovery key, its deletion, and a change of
+/// its `delete_after_disconnect_secs` (a delete by proxy: Core
+/// deletes it once it is gone that long).
+///
+/// A review device answers the reviews of every token of its
+/// issuer, and its `authenticated: true` is the only check of the
+/// token's signature: the auth server then matches the token's
+/// claims against every rule of the issuer. Whoever connects as the
+/// device mints the workload identity of any rule, whose groups the
+/// subset rule over the device's own groups never sees. Only an
+/// admin points an issuer at a device (the auth server's issuer
+/// writes are admin only), so only an admin changes its keys. The
+/// device's own key rotation (AddDevicePublicKey,
+/// RetireOtherDevicePublicKeys) stays its own: the caller already
+/// connects as it. A recovery key recovers it only when minted
+/// since it became one ([ensure_recovery_minted_since]).
+pub async fn ensure_review_device_admin(
+  client: &crate::auth::middleware::Client,
+  device: &str,
+  change: &str,
+) -> mogh_error::Result<()> {
+  if client.is_admin_user() || !is_review_device(device).await? {
+    return Ok(());
+  }
+  Err(review_device_refusal(change))
+}
+
+/// Refuses (403) RecoverDevice on a review device with a recovery
+/// key minted before every issuer reviewing through the device was
+/// last stored. A recovery key minted since was minted while the
+/// device was a review device, which only an admin may
+/// ([ensure_review_device_admin]); an older one may be a non-admin's
+/// from before, which would hand them the device (and every rule of
+/// its issuer) the same way. Conservative: an issuer changed in any
+/// way since the key was minted (its rules, say) retires the key
+/// for this device too, and an admin mints a new one.
+pub async fn ensure_recovery_minted_since(
+  device: &DeviceId,
+  minted_at: chrono::DateTime<chrono::Utc>,
+) -> mogh_error::Result<()> {
+  let Ok(device) = device.to_u128() else {
+    return Ok(());
+  };
+  if !query::review_devices(Some(minted_at))
+    .await?
+    .contains(&device)
+  {
+    return Ok(());
+  }
+  Err(
+    anyhow!(
+      "The device reviews the workload tokens of a trusted issuer, \
+      and whoever connects as it vouches for every rule of that \
+      issuer: only a recovery key minted since the issuer was last \
+      stored recovers it, and only an admin mints one"
+    )
+    .status_code(StatusCode::FORBIDDEN),
+  )
 }
 
 /// Refuses (400) an issuer with a rule setting `admin`: a rule
@@ -481,7 +592,7 @@ pub fn ensure_rule_groups(
 ) -> mogh_error::Result<()> {
   for rule in &issuer.rules {
     if let Err(e) =
-      crate::names::principal_groups(rule.groups.clone())
+      crate::names::principal_groups("groups", rule.groups.clone())
     {
       return Err(
         anyhow!("The rule '{}': {:#}", rule.name, e.error)
@@ -496,14 +607,21 @@ pub fn ensure_rule_groups(
 /// credential of a TokenReview source, if any, is sealed under the
 /// app key ([seal_trusted_issuer_secret]: 409 while none is
 /// chosen); an issuer without one holds no envelope and no key.
+///
+/// The auth server refused (409) an issuer which would leave an
+/// enabled TokenReview issuer sharing its issuer url with any other
+/// enabled issuer before calling in here: the exchange tries every
+/// enabled issuer of a token's `iss`, and trying a TokenReview
+/// candidate posts the whole bearer token to its cluster (or
+/// reviewer device). One stored past that rule is never reviewed:
+/// the exchange answers 503 for it.
 pub async fn create_issuer(
-  issuer: TrustedIssuer,
+  mut issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
   ensure_issuer_urls(&issuer)?;
-  ensure_distinct_review_issuer(&issuer).await?;
   ensure_no_admin_rules(&issuer)?;
   ensure_rule_groups(&issuer)?;
-  ensure_review_device(&issuer).await?;
+  ensure_review_device(&mut issuer).await?;
   let (issuer, secret) = split_review_token(issuer);
   // The row id is generated up front so the credential can be
   // encrypted (with the id as associated data) and inserted
@@ -542,8 +660,9 @@ fn split_review_token(
   (issuer, secret)
 }
 
-/// Replaces the stored issuer. The write takes the users of its
-/// rules along, in its transaction: deleted with a removed rule,
+/// Replaces the stored issuer (the auth server checked the one
+/// TokenReview issuer per url rule first, see [create_issuer]). The
+/// write takes the users of its rules along, in its transaction: deleted with a removed rule,
 /// disabled with a disabled one, see
 /// [update_trusted_issuer](query::update_trusted_issuer). Each user
 /// it disabled, enabled again or deleted is a record of the save
@@ -561,13 +680,12 @@ fn split_review_token(
 /// update not entering the credential again is refused (409), the
 /// way out when the key is lost.
 pub async fn update_issuer(
-  issuer: TrustedIssuer,
+  mut issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
   ensure_issuer_urls(&issuer)?;
-  ensure_distinct_review_issuer(&issuer).await?;
   ensure_no_admin_rules(&issuer)?;
   ensure_rule_groups(&issuer)?;
-  ensure_review_device(&issuer).await?;
+  ensure_review_device(&mut issuer).await?;
   let stored = query::find_stored_trusted_issuer(&issuer.id)
     .await?
     .context("No trusted issuer found with given ID")

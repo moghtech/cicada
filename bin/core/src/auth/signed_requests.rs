@@ -15,8 +15,9 @@
 //! - `/ws`: the upgrade (a GET, signed over the empty body, which
 //!   the middleware now reads before verifying) still switches
 //!   protocols and carries the socket.
-//! - Replays ([replay](super::replay)): a signature is accepted
-//!   once, also when a replay's body is held back until after the
+//! - Replays ([mogh_auth_server::replay], the store Core's
+//!   `accept_signed_request` keeps): a signature is accepted once,
+//!   also when a replay's body is held back until after the
 //!   timestamp tolerance, and a body still arriving at the auth
 //!   server's `signed_request_body_timeout` is refused (408) then.
 
@@ -40,7 +41,7 @@ use cicada_client::{
 use mogh_auth_server::{
   AcceptedSignature, AuthImpl, DynFuture, RequestAuthentication,
   middleware::authenticate_request, provider::jwt::JwtProvider,
-  user::BoxAuthUser,
+  replay::SeenSignatures, user::BoxAuthUser,
 };
 use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
 use mogh_pki::{EncodedKeyPair, PkiKind};
@@ -104,16 +105,15 @@ impl AuthImpl for SigningAuth {
     })
   }
 
-  /// As Core's: once the body arrived and the signer authenticated.
+  /// As Core's: once the body arrived and the signer authenticated,
+  /// within this impl's window (the default 1 s tolerance plus
+  /// [BODY_WAIT_MS]).
   fn accept_signed_request(
     &self,
     accepted: AcceptedSignature,
   ) -> DynFuture<mogh_error::Result<()>> {
-    let res = super::replay::check_fresh_within(
-      &accepted.signature,
-      accepted.timestamp,
-      WINDOW_MS,
-    );
+    static SEEN: SeenSignatures = SeenSignatures::new();
+    let res = SEEN.accept_once(self, &accepted);
     Box::pin(async move { res })
   }
 
@@ -149,14 +149,10 @@ impl AuthImpl for SigningAuth {
 }
 
 /// How long a signed request's body may take here once its headers
-/// arrived (Core:
-/// [MAX_SIGNED_BODY_WAIT_MS](super::replay::MAX_SIGNED_BODY_WAIT_MS)).
+/// arrived (Core: [SIGNED_BODY_TIMEOUT](super::SIGNED_BODY_TIMEOUT)).
+/// With the auth server's default 1 s tolerance, a signed request
+/// may complete up to 4 s after its timestamp here.
 const BODY_WAIT_MS: u64 = 3_000;
-
-/// How long after its timestamp a signed request may complete here:
-/// the auth server's default 1 s tolerance plus [BODY_WAIT_MS], as
-/// Core's window is.
-const WINDOW_MS: i64 = 1_000 + BODY_WAIT_MS as i64;
 
 /// Core's shape: each api a nested router with the auth middleware
 /// on it, so the handlers see the nested uri and the middleware the

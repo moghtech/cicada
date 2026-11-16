@@ -24,7 +24,10 @@ use mogh_error::{
 use mogh_rate_limit::WithFailureRateLimit as _;
 
 use crate::{
-  auth::{CicadaAuthImpl, api_key::find_verify_api_key},
+  auth::{
+    CicadaAuthImpl,
+    api_key::{api_key_client, find_verify_api_key},
+  },
   db::query,
   permission::Access,
 };
@@ -71,6 +74,20 @@ impl Authenticated {
     }
   }
 }
+
+/// The capabilities whose every use mints a credential, so a
+/// workload user is refused them whatever its grants
+/// ([Client::can_mint_credentials]): a device's public keys (its
+/// create, `device:credential` on a device and its recovery keys)
+/// and an onboarding key's create. Of `onboarding_key:update` a new
+/// public key or rule, and of `user:create` a password, are refused
+/// it too, the rest of those writes left open. ExplainAccess decides
+/// by this list (`AccessDenial::WorkloadCredential`).
+pub const MINTS_CREDENTIALS: &[Capability] = &[
+  Capability::DeviceCreate,
+  Capability::DeviceCredential,
+  Capability::OnboardingKeyCreate,
+];
 
 #[derive(Clone)]
 pub enum Client {
@@ -165,12 +182,13 @@ impl Client {
   /// Refuses (403) the user of a workload identity rule the
   /// requests which create a credential, for anyone: an onboarding
   /// key or its public key, a recovery key, a device or its public
-  /// keys, a user with a password. What a workload may do ends with its rule (disabled,
-  /// deleted, its issuer gone), and a credential it minted would
-  /// outlive that: an admin rule's leaked CI token must not leave
-  /// behind an onboarding key, a device or a user which keeps
-  /// reading secrets. The auth server refuses it its whole
-  /// management api for the same reason. Other clients pass.
+  /// keys, a user with a password ([MINTS_CREDENTIALS] lists the
+  /// capabilities refused whole). What a workload may do ends with
+  /// its rule (disabled, deleted, its issuer gone), and a credential
+  /// it minted would outlive that: an admin rule's leaked CI token
+  /// must not leave behind an onboarding key, a device or a user
+  /// which keeps reading secrets. The auth server refuses it its
+  /// whole management api for the same reason. Other clients pass.
   pub fn can_mint_credentials(&self) -> mogh_error::Result<()> {
     if let Client::User(user) = self
       && user.workload.is_some()
@@ -312,18 +330,7 @@ pub async fn get_client_from_auth(
     }
     RequestAuthentication::ApiKey { key, secret } => {
       let key = find_verify_api_key(key, &secret).await?;
-      check_cidr_whitelist(ip, &key.cidr_whitelist)?;
-      let user = authenticated_user(&key.user.0).await?;
-      check_cidr_whitelist(ip, &user.cidr_whitelist)?;
-      if !require_user_enabled || user.enabled {
-        Ok(Authenticated {
-          client: Client::User(user),
-          api_key: Some(ApiKeySession { id: key.id }),
-          device_key: None,
-        })
-      } else {
-        Err(user_not_enabled())
-      }
+      api_key_client(key, ip, require_user_enabled).await
     }
     RequestAuthentication::PublicKey(public_key) => {
       // A routing hint, not covered by the signature: which table
@@ -478,11 +485,20 @@ pub async fn get_client_from_auth(
           let device = query::device::find_device(&key.device)
             .await?
             .ok_or_else(|| invalid().uncounted())?;
-          // The request acts as the device: its whitelist applies.
-          check_cidr_whitelist(ip, &device.cidr_whitelist)?;
+          // The request acts as the device: its whitelist applies,
+          // refused in the device's own texts, which its client
+          // tells a refusal of the device by.
+          check_cidr_whitelist(ip, &device.cidr_whitelist).map_err(
+            |mut e| {
+              if e.status == StatusCode::FORBIDDEN {
+                e.error = e.error.context(DEVICE_ADDRESS_NOT_ALLOWED);
+              }
+              e
+            },
+          )?;
           if !device.enabled {
             return Err(
-              anyhow!("Device is disabled")
+              anyhow!(DEVICE_DISABLED)
                 .status_code(StatusCode::FORBIDDEN)
                 .uncounted(),
             );

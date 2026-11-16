@@ -20,9 +20,8 @@ use mogh_auth_client::config::{
 use mogh_auth_server::{
   AcceptedSignature, AuthImpl, Login, LoginKind,
   RequestAuthentication,
-  api_key::{
-    AuthApiKey, BoxAuthApiKey, StoredApiKey, StoredSigningKey,
-  },
+  api_key::{StoredApiKey, StoredSigningKey},
+  login_start::LoginStartLimiter,
   middleware::check_cidr_whitelist,
   passkey::Passkey,
   provider::{
@@ -32,6 +31,7 @@ use mogh_auth_server::{
     workload::{WorkloadAccess, WorkloadIdentity},
   },
   rand::random_string,
+  replay::SeenSignatures,
   user::{AuthUserImpl, BoxAuthUser},
 };
 use mogh_encryption::Zeroizing;
@@ -78,13 +78,22 @@ pub mod init_admin;
 pub mod login_provider;
 pub mod middleware;
 pub mod onboarding_token;
-pub mod replay;
 pub mod session;
 #[cfg(test)]
 mod signed_requests;
 pub mod signing_key;
 pub mod token;
 pub mod trusted_issuer;
+
+/// How long the body of a signed request may take once its headers
+/// arrived ([CicadaAuthImpl]'s `signed_request_body_timeout`): 30
+/// seconds carries the largest signed body Core reads (2 MiB,
+/// [MAX_HTTP_BODY_BYTES](cicada_client::MAX_HTTP_BODY_BYTES)) over a
+/// link of ~70 KB/s, and keeps the signatures remembered against
+/// replays ([mogh_auth_server::replay]) to half a minute's worth
+/// past the timestamp tolerance. The auth server's default, set here
+/// as the window `signed_request_timestamp_tolerance_ms` documents.
+const SIGNED_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Core's session jwts, signed with `jwt_secret` (a secret generated
 /// for the run when it is empty).
@@ -174,7 +183,10 @@ pub(crate) fn sign_session_jwt(
   iat: u64,
   exp: u64,
 ) -> String {
-  use mogh_auth_server::provider::jwt::{DEFAULT_ISS_AUD, JwtClaims};
+  use mogh_auth_server::{
+    jsonwebtoken,
+    provider::jwt::{DEFAULT_ISS_AUD, JwtClaims},
+  };
   jsonwebtoken::encode(
     &jsonwebtoken::Header::default(),
     &JwtClaims {
@@ -187,7 +199,8 @@ pub(crate) fn sign_session_jwt(
     },
     &jsonwebtoken::EncodingKey::from_secret(
       SESSION_JWTS.as_ref().unwrap().secret.as_bytes(),
-    ),
+    )
+    .unwrap(),
   )
   .unwrap()
 }
@@ -227,6 +240,42 @@ static LOCAL_LOGIN_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
       Duration::from_secs(config.auth_rate_limit_window_seconds),
     )
   });
+
+/// The external login starts per client ip, and the login sessions
+/// per user, from the config ([login_start_limiter]).
+static LOGIN_START_LIMITER: LazyLock<LoginStartLimiter> =
+  LazyLock::new(|| {
+    let config = core_config();
+    login_start_limiter(
+      config.auth_rate_limit_disabled,
+      config.auth_login_start_limit,
+      config.auth_login_start_window_seconds,
+    )
+  });
+
+/// `auth_login_start_limit` external login starts per client ip,
+/// and the auth server's default of login sessions per user with
+/// it, refilled over `auth_login_start_window_seconds`. Both are
+/// off with `auth_rate_limit_disabled` (it turns off every auth
+/// limiter), a limit of `0` or a window of `0`.
+fn login_start_limiter(
+  rate_limit_disabled: bool,
+  limit: u32,
+  window_seconds: u64,
+) -> LoginStartLimiter {
+  let client_limit = if rate_limit_disabled { 0 } else { limit };
+  // The per user limit goes with the client limit.
+  let user_limit = if client_limit == 0 {
+    0
+  } else {
+    LoginStartLimiter::DEFAULT_USER_LIMIT
+  };
+  LoginStartLimiter::new(
+    client_limit,
+    user_limit,
+    Duration::from_secs(window_seconds),
+  )
+}
 
 /// A user as the auth server sees it: the row, and its TOTP secret
 /// decrypted only where a login checks a code against it
@@ -580,6 +629,34 @@ async fn store_totp(
     hashed_recovery_codes,
   )
   .await
+}
+
+/// Whether a change of how the user logs in ends the user's other
+/// sessions ([CicadaAuthImpl]'s `credentials_changed`). Every change
+/// of a credential does: a stolen session must not outlive the
+/// victim's password change, nor a passkey or login an attacker
+/// enrolled or linked. Turning off the 2FA skip of external logins
+/// makes a provider login alone no longer enough, so a session from
+/// such a login (a leaked provider account or ID token) ends.
+/// Turning the skip on only makes logins weaker: no session has to
+/// end for it.
+fn ends_other_sessions(
+  change: &mogh_auth_server::CredentialChange,
+) -> bool {
+  use mogh_auth_server::CredentialChange;
+  // Exhaustive: a new kind of change is a decision to make here.
+  match change {
+    CredentialChange::Password
+    | CredentialChange::TotpEnrolled
+    | CredentialChange::TotpUnenrolled
+    | CredentialChange::PasskeyEnrolled
+    | CredentialChange::PasskeyUnenrolled
+    | CredentialChange::LocalLoginUnlinked
+    | CredentialChange::ExternalLoginUnlinked { .. } => true,
+    CredentialChange::ExternalSkip2faChanged {
+      external_skip_2fa,
+    } => !external_skip_2fa,
+  }
 }
 
 /// Whether the login provider is a stored one (a `login_providers`
@@ -1046,6 +1123,15 @@ impl AuthImpl for CicadaAuthImpl {
     &GENERAL_RATE_LIMITER
   }
 
+  /// `auth_login_start_limit` / `auth_login_start_window_seconds`,
+  /// off with `auth_rate_limit_disabled` ([login_start_limiter]). A
+  /// refused external login start is sent back to the login page
+  /// with the error ([AuthImpl::external_login_error_redirect]), a
+  /// refused session start of a logged in user answered `429`.
+  fn login_start_limiter(&self) -> &LoginStartLimiter {
+    &LOGIN_START_LIMITER
+  }
+
   // ==============
   // = LOCAL AUTH =
   // ==============
@@ -1372,11 +1458,25 @@ impl AuthImpl for CicadaAuthImpl {
     mogh_auth_server::provider::workload::InClusterEnv::detect()
   }
 
+  /// Peripheries review tokens with their own service account
+  /// ([Self::review_workload_token]), so the auth server's manage
+  /// api takes a TokenReview issuer naming a `device` (it refuses one
+  /// with 400 for apps without review devices).
+  fn reviews_through_devices(&self) -> bool {
+    true
+  }
+
   /// A TokenReview issuer naming a `device` reviews through that
   /// periphery's own service account
   /// ([review_through_device](trusted_issuer::review_through_device));
   /// one naming a `url` or `in_cluster` reviews directly, like the
-  /// auth server's default.
+  /// auth server's default. The auth server runs either behind its
+  /// review gate: the token's own claims checked first, the issuer
+  /// left alone (503 without a review) for 30 seconds after a review
+  /// failed for another reason than the token (a periphery not
+  /// connected included, until it connects: see
+  /// [reviewer_connected](trusted_issuer::reviewer_connected)), and
+  /// at most 16 reviews of an issuer at once.
   fn review_workload_token(
     &self,
     issuer: TrustedIssuer,
@@ -1573,18 +1673,22 @@ impl AuthImpl for CicadaAuthImpl {
   }
 
   /// A change of how the user logs in (the password, TOTP or a
-  /// passkey enrolled or removed, a login unlinked) ends the user's
-  /// other sessions: a stolen session must not outlive the victim's
-  /// password change. The one which made the change is kept (see
-  /// [session]); a change made with an api key or signing key keeps
-  /// none.
+  /// passkey enrolled or removed, a login unlinked, the 2FA skip of
+  /// external logins turned off) ends the user's other sessions: a
+  /// stolen session must not outlive the victim's password change.
+  /// Turning the 2FA skip on ends none ([ends_other_sessions]). The
+  /// one which made the change is kept (see [session]); a change made
+  /// with an api key or signing key keeps none.
   fn credentials_changed(
     &self,
     user_id: String,
-    _change: mogh_auth_server::CredentialChange,
+    change: mogh_auth_server::CredentialChange,
     kept_jwt: Option<String>,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
+      if !ends_other_sessions(&change) {
+        return Ok(());
+      }
       end_user_sessions(
         &user_id,
         kept_jwt.as_deref().map(session::hash),
@@ -1658,6 +1762,19 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
+  /// The last accepted step lives on the user's row
+  /// ([consume_totp_step]), not in the auth server's process memory
+  /// (its default): a code used just before a restart stays used
+  /// after it. Like the passkey counter, it is no change of how the
+  /// user logs in: nothing is recorded, and `updated_at` stays.
+  fn consume_totp_step(
+    &self,
+    user_id: String,
+    step: u64,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<bool>> {
+    Box::pin(async move { consume_totp_step(&user_id, step).await })
+  }
+
   // ============
   // = SKIP 2FA =
   // ============
@@ -1715,29 +1832,34 @@ impl AuthImpl for CicadaAuthImpl {
   }
 
   /// How long the body of a signed request may take once its
-  /// headers arrived (408 after):
-  /// [MAX_SIGNED_BODY_WAIT_MS](replay::MAX_SIGNED_BODY_WAIT_MS). The
-  /// headers arrive within the timestamp tolerance of the request's
-  /// own timestamp, so its body is in within the tolerance plus this
-  /// of it, the window [replay::check_fresh] holds a signature to.
-  /// The one deadline of a signed body: the auth server reads it
-  /// first wherever Core takes one (the request apis, `/auth/manage`,
-  /// `/supporter`).
-  fn signed_request_body_timeout(&self) -> std::time::Duration {
-    std::time::Duration::from_millis(replay::MAX_SIGNED_BODY_WAIT_MS)
+  /// headers arrived (408 after): [SIGNED_BODY_TIMEOUT]. The headers
+  /// arrive within the timestamp tolerance of the request's own
+  /// timestamp, so its body is in within the tolerance plus this of
+  /// it, the window [mogh_auth_server::replay] holds a signature to
+  /// (read from here on every check). The one deadline of a signed
+  /// body: the auth server reads it first wherever Core takes one
+  /// (the request apis, `/auth/manage`, `/supporter`).
+  fn signed_request_body_timeout(&self) -> Duration {
+    SIGNED_BODY_TIMEOUT
   }
 
   /// A signed request whose signer authenticated, right before it is
   /// handled: a second one with its signature is a replay, refused
-  /// (401, see [replay]). The auth server calls this once for every
-  /// signed request, on the request apis, the auth management api
-  /// and the supporter api alike.
+  /// (401), and one completed later than the timestamp tolerance plus
+  /// the body timeout after its timestamp is refused for its time
+  /// ([mogh_auth_server::replay], in the memory of this Core
+  /// process: behind a load balancer spreading requests over several
+  /// instances, or right after a restart, a replay can land where
+  /// the signature wasn't seen, TLS stays the primary protection).
+  /// The auth server calls this once for every signed request, on
+  /// the request apis, the auth management api and the supporter api
+  /// alike.
   fn accept_signed_request(
     &self,
     accepted: AcceptedSignature,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    let res =
-      replay::check_fresh(&accepted.signature, accepted.timestamp);
+    static SEEN: SeenSignatures = SeenSignatures::new();
+    let res = SEEN.accept_once(self, &accepted);
     Box::pin(async move { res })
   }
 
@@ -1795,9 +1917,13 @@ impl AuthImpl for CicadaAuthImpl {
   }
 
   /// Any key with the public key, disabled and expired ones
-  /// included: the auth server's default `get_signing_key_owner_id`
-  /// answers from it (`DeleteSigningKey`, the create's pre-check: 404
-  /// when there is none).
+  /// included, with its status ([signing_key::stored]): the auth
+  /// server's default `get_signing_key_owner_id` answers from it
+  /// (`DeleteSigningKey`, the create's pre-check: 404 when there is
+  /// none), and its default `get_signing_key` refuses a disabled or
+  /// expired one (401, uncounted), as
+  /// [signing_key::find_verify_signing_key] does for Core's own
+  /// request authentication.
   fn find_signing_key(
     &self,
     public_key: String,
@@ -1810,28 +1936,6 @@ impl AuthImpl for CicadaAuthImpl {
           .await?
           .as_ref()
           .map(signing_key::stored),
-      )
-    })
-  }
-
-  /// The usable key (401 otherwise): the default's check
-  /// ([verify_signing_key](mogh_auth_server::middleware::verify_signing_key):
-  /// found, unexpired), then the key enabled
-  /// ([signing_key::find_verify_signing_key]).
-  fn get_signing_key(
-    &self,
-    public_key: String,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<BoxAuthApiKey>>
-  {
-    Box::pin(async move {
-      signing_key::find_verify_signing_key(&public_key).await.map(
-        |key| {
-          AuthApiKey {
-            user_id: key.user.0,
-            cidr_whitelist: key.cidr_whitelist,
-          }
-          .into()
-        },
       )
     })
   }
@@ -1862,10 +1966,14 @@ impl AuthImpl for CicadaAuthImpl {
   // ============
 
   /// Any api key with the key string, disabled and expired ones
-  /// included: the auth server's default `get_api_key_owner_id`
-  /// answers from it (the ownership check of its `DeleteApiKey`: 404
-  /// when there is none, here the key is the resource the request
-  /// addresses, not its credential).
+  /// included, with its status ([api_key::stored]): the auth
+  /// server's default `get_api_key_owner_id` answers from it (the
+  /// ownership check of its `DeleteApiKey`: 404 when there is none,
+  /// here the key is the resource the request addresses, not its
+  /// credential), and its default `get_api_key` verifies the secret,
+  /// then refuses a disabled or expired key (401, uncounted), as
+  /// [api_key::find_verify_api_key] does for Core's own request
+  /// authentication.
   fn find_api_key(
     &self,
     key: String,
@@ -1874,28 +1982,6 @@ impl AuthImpl for CicadaAuthImpl {
   > {
     Box::pin(async move {
       Ok(api_key::find(key).await?.as_ref().map(api_key::stored))
-    })
-  }
-
-  /// The default's check
-  /// ([verify_api_key](mogh_auth_server::middleware::verify_api_key):
-  /// the secret on the auth server's bounded bcrypt pool, an unknown
-  /// key hashed all the same, then the expiry), then the key enabled
-  /// ([api_key::find_verify_api_key]). 401 for any refusal.
-  fn get_api_key(
-    &self,
-    key: String,
-    secret: String,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<BoxAuthApiKey>>
-  {
-    Box::pin(async move {
-      find_verify_api_key(key, &secret).await.map(|key| {
-        AuthApiKey {
-          user_id: key.user.0,
-          cidr_whitelist: key.cidr_whitelist,
-        }
-        .into()
-      })
     })
   }
 
@@ -1990,6 +2076,168 @@ mod tests {
     );
     // The default config (the suites') starts.
     check_session_jwts().unwrap();
+  }
+
+  /// Signed requests are on, within the configured tolerance (which
+  /// Core starts with). A verified request always carries its
+  /// signature: the auth server refuses (401) one whose signature
+  /// headers can't be read back, rather than hand the hook nothing to
+  /// check. The hook refuses a signature the second time it sees it,
+  /// and one whose request completed later than the tolerance plus
+  /// the 30 second body timeout after its timestamp (Core's own
+  /// window, read from this impl).
+  #[tokio::test]
+  async fn signed_requests_are_accepted_once() {
+    use mogh_auth_server::{
+      RequestAuthentication, middleware::accepted_signature,
+    };
+    assert!(CicadaAuthImpl.signing_keys_enabled());
+    mogh_auth_server::replay::check_timestamp_tolerance(
+      &CicadaAuthImpl,
+    )
+    .unwrap();
+    assert_eq!(
+      CicadaAuthImpl.signed_request_body_timeout(),
+      Duration::from_secs(30)
+    );
+    let err = accepted_signature(
+      &RequestAuthentication::PublicKey(String::from("key")),
+      &axum::http::HeaderMap::new(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+
+    let window_ms =
+      CicadaAuthImpl.signing_key_timestamp_tolerance_ms() as i64
+        + 30_000;
+    let signed_ago = |ago_ms: i64| AcceptedSignature {
+      public_key: String::from("key"),
+      host: String::from("cicada.example.com"),
+      timestamp: chrono::Utc::now().timestamp_millis() - ago_ms,
+      nonce: String::from("nonce"),
+      signature: format!("replay-test-{}", uuid::Uuid::new_v4()),
+    };
+    // A slow body, within the window: accepted.
+    CicadaAuthImpl
+      .accept_signed_request(signed_ago(window_ms - 5_000))
+      .await
+      .unwrap();
+    let err = CicadaAuthImpl
+      .accept_signed_request(signed_ago(window_ms + 5_000))
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    assert!(
+      err
+        .error
+        .to_string()
+        .starts_with(cicada_client::SIGNED_AT_ANOTHER_TIME),
+      "{:#}",
+      err.error
+    );
+    let accepted = signed_ago(0);
+    CicadaAuthImpl
+      .accept_signed_request(accepted.clone())
+      .await
+      .unwrap();
+    let err = CicadaAuthImpl
+      .accept_signed_request(accepted)
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(err.error.to_string(), "Invalid client credentials");
+  }
+
+  /// `auth_login_start_limit` limits the external login starts per
+  /// client ip and, with it, the login sessions per user (the auth
+  /// server's 10), refilled over `auth_login_start_window_seconds`.
+  /// `auth_rate_limit_disabled`, a limit of `0` or a window of `0`
+  /// turns both off. Core's defaults are the auth server's, and the
+  /// auth server is handed the limiter built from the config.
+  #[test]
+  fn login_start_limits_follow_the_config() {
+    let ip = IpAddr::from([10, 9, 8, 7]);
+    let defaults =
+      cicada_client::entities::config::core::CoreConfig::default();
+    let limiter = login_start_limiter(
+      defaults.auth_rate_limit_disabled,
+      defaults.auth_login_start_limit,
+      defaults.auth_login_start_window_seconds,
+    );
+    assert_eq!(
+      limiter.client_limit(),
+      LoginStartLimiter::DEFAULT_CLIENT_LIMIT
+    );
+    assert_eq!(
+      limiter.user_limit(),
+      LoginStartLimiter::DEFAULT_USER_LIMIT
+    );
+    assert_eq!(limiter.window(), LoginStartLimiter::DEFAULT_WINDOW);
+    assert!(std::ptr::eq(
+      CicadaAuthImpl.login_start_limiter(),
+      &*LOGIN_START_LIMITER
+    ));
+
+    // A limit of its own: that many starts at once, then 429.
+    let limiter = login_start_limiter(false, 2, 30);
+    assert_eq!(limiter.client_limit(), 2);
+    assert_eq!(limiter.user_limit(), 10);
+    assert_eq!(limiter.window(), Duration::from_secs(30));
+    limiter.take_client_start(ip).unwrap();
+    limiter.take_client_start(ip).unwrap();
+    assert_eq!(
+      limiter.take_client_start(ip).unwrap_err().status,
+      StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Off: no start is refused, nor a session of a user.
+    let disabled = login_start_limiter(true, 2, 30);
+    assert_eq!(
+      (disabled.client_limit(), disabled.user_limit()),
+      (0, 0)
+    );
+    let no_limit = login_start_limiter(false, 0, 30);
+    assert_eq!(
+      (no_limit.client_limit(), no_limit.user_limit()),
+      (0, 0)
+    );
+    let no_window = login_start_limiter(false, 2, 0);
+    for off in [disabled, no_limit, no_window] {
+      for _ in 0..20 {
+        off.take_client_start(ip).unwrap();
+        off.take_user_start("user").unwrap();
+      }
+    }
+  }
+
+  /// Every change of a credential ends the user's other sessions,
+  /// and so does turning off the 2FA skip of external logins; turning
+  /// it on ends none.
+  #[test]
+  fn credential_changes_end_the_other_sessions() {
+    use mogh_auth_server::CredentialChange;
+    for change in [
+      CredentialChange::Password,
+      CredentialChange::TotpEnrolled,
+      CredentialChange::TotpUnenrolled,
+      CredentialChange::PasskeyEnrolled,
+      CredentialChange::PasskeyUnenrolled,
+      CredentialChange::LocalLoginUnlinked,
+      CredentialChange::ExternalLoginUnlinked {
+        provider_id: String::from("oidc"),
+      },
+      CredentialChange::ExternalSkip2faChanged {
+        external_skip_2fa: false,
+      },
+    ] {
+      assert!(ends_other_sessions(&change), "{change:?}");
+    }
+    assert!(!ends_other_sessions(
+      &CredentialChange::ExternalSkip2faChanged {
+        external_skip_2fa: true,
+      }
+    ));
   }
 
   /// Entries are trimmed, valid CIDR / bare ip entries (v4 and v6,

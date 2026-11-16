@@ -6,10 +6,10 @@
 //!
 //! - A change of how the user logs in through the auth api (the
 //!   password, TOTP or passkey enrolled or removed, a login
-//!   unlinked) ends the user's other sessions, and keeps the one
-//!   which made it, so the UI isn't logged out while it shows eg.
-//!   the new recovery codes ([CicadaAuthImpl]'s
-//!   `credentials_changed`).
+//!   unlinked, the 2FA skip of external logins turned off) ends the
+//!   user's other sessions, and keeps the one which made it, so the
+//!   UI isn't logged out while it shows eg. the new recovery codes
+//!   ([CicadaAuthImpl]'s `credentials_changed`).
 //! - `EndUserSessions` ends all of a user's sessions (log out
 //!   everywhere): the user's own, or for an admin another user's.
 //!
