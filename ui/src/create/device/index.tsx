@@ -8,17 +8,17 @@ import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { groupsRequired, managedGroups, useMyAccess } from "@/lib/access";
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import {
   keyMaxAgeOption,
   keyMaxAgeOptions,
 } from "@/components/key-max-age-selector";
 import {
   draftPublicKey,
-  publicKeyValue,
+  KEY_HINTS,
   requiredPublicKeyError,
 } from "@/lib/signing-key";
 import { labelError } from "@/lib/names";
+import { CidrWhitelistInput, publicKeyValue } from "mogh_ui";
 
 const EMPTY_DRAFT = {
   name: "",
@@ -81,19 +81,19 @@ function CreateDeviceForm({
     initialValues: {
       ...EMPTY_DRAFT,
       ...draft,
-      public_key: draftPublicKey(draft.public_key, "device"),
+      public_key: draftPublicKey(draft.public_key, KEY_HINTS.device),
       key_max_age_secs: keyMaxAgeOption(draft.key_max_age_secs),
     },
     validate: {
       name: labelError,
       public_key: (public_key: string) =>
-        requiredPublicKeyError(public_key, "device"),
+        requiredPublicKeyError(public_key, KEY_HINTS.device),
       groups: (groups: string[]) => (groups.length ? null : groupsRule),
     },
     onValuesChange: (values) =>
       setDraft({
         ...values,
-        public_key: draftPublicKey(values.public_key, "device"),
+        public_key: draftPublicKey(values.public_key, KEY_HINTS.device),
       }),
   });
   const clear = () => {

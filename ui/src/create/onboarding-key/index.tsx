@@ -1,4 +1,3 @@
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
@@ -12,7 +11,7 @@ import { Button, PasswordInput, Select, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
-import { RevealOnce } from "mogh_ui";
+import { RevealOnce, CidrWhitelistInput } from "mogh_ui";
 import { useState } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { groupsRequired, managedGroups, useMyAccess } from "@/lib/access";
@@ -224,6 +223,9 @@ function CreateOnboardingKeyForm({
         {...form.getInputProps("expires")}
         label="Expires"
         data={EXPIRES_OPTIONS}
+        // Mantine blanks a select whose selected option is clicked
+        // again: a blank expiry has no preset to send.
+        allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
         key={form.key("expires")}
       />

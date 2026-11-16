@@ -5,7 +5,6 @@ import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import CreateApiKey from "./index";
-import { credentialNameError } from "../credential-fields";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
@@ -119,17 +118,29 @@ describe("CreateApiKey secret", () => {
   });
 });
 
-describe("credentialNameError", () => {
-  it.each([
-    ["an empty name", "", "Name cannot be empty"],
-    ["a blank name", "   ", "Name cannot be empty"],
-    ["a name over 200 characters", "x".repeat(201), /at most 200/],
-  ])("refuses %s", (_, name, error) =>
-    expect(credentialNameError(name)).toMatch(error),
-  );
-
-  it("takes a name of 200 characters", () =>
-    expect(credentialNameError("x".repeat(200))).toBeNull());
+describe("CreateApiKey name", () => {
+  it("follows the server's rule: not blank, at most 200 characters", async () => {
+    mocks.read.mockResolvedValue({ title: "Cicada" });
+    renderApp(<CreateApiKey />);
+    fireEvent.click(screen.getByRole("button", { name: "Create Api Key" }));
+    const name = await screen.findByLabelText(/^Name/);
+    const submit = () =>
+      screen.getAllByRole("button", { name: "Create Api Key" }).at(-1)!;
+    for (const [value, valid] of [
+      ["ci", true],
+      ["   ", false],
+      ["x".repeat(201), false],
+      ["x".repeat(200), true],
+    ] as const) {
+      fireEvent.change(name, { target: { value } });
+      await waitFor(() =>
+        valid
+          ? expect(submit()).toBeEnabled()
+          : expect(submit()).toBeDisabled(),
+      );
+    }
+    expect(mocks.manage).not.toHaveBeenCalled();
+  });
 });
 
 describe("CreateApiKey draft", () => {
@@ -187,6 +198,26 @@ describe("CreateApiKey draft", () => {
     expect(screen.getByRole("combobox", { name: "Expires" })).toHaveValue(
       "90 days",
     );
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() => expect(mocks.manage).toHaveBeenCalled());
+    const [, params] = mocks.manage.mock.calls[0] as [
+      string,
+      { expires: number },
+    ];
+    expect(params.expires).toBeGreaterThan(Date.now() + 89 * 24 * 3600 * 1000);
+  });
+
+  it("keeps the expiry when its selected option is picked again", async () => {
+    // A blanked expiry would have meant `Never` (0).
+    await openForm();
+    fireEvent.change(screen.getByLabelText(/^Name/), {
+      target: { value: "ci" },
+    });
+    const expires = screen.getByRole("combobox", { name: "Expires" });
+    fireEvent.click(expires);
+    fireEvent.click(await screen.findByRole("option", { name: "90 days" }));
+    expect(expires).toHaveValue("90 days");
     await waitFor(() => expect(submit()).toBeEnabled());
     fireEvent.click(submit());
     await waitFor(() => expect(mocks.manage).toHaveBeenCalled());

@@ -3,7 +3,11 @@ import CreateDraftPopover, {
 } from "@/components/create-draft-popover";
 import { fmtUpperCamelcase, RevealOnce } from "mogh_ui";
 import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
-import { DISK_PATH_DESCRIPTION, diskPathError } from "@/lib/host-paths";
+import {
+  DISK_PATH_DESCRIPTION,
+  diskKeyNameError,
+  diskPathError,
+} from "@/lib/host-paths";
 import {
   CIPHER_OPTIONS,
   CreateEncryptionKeyValues,
@@ -153,7 +157,12 @@ function CreateEncryptionKeyForm({
     mode: "uncontrolled",
     initialValues: { ...EMPTY_DRAFT, ...draft, ...lockedValues(lock) },
     validate: {
-      name: plainNameError,
+      // A Disk key without a path is named after its key file.
+      name: (name, values) =>
+        plainNameError(name) ??
+        (values.kind === Types.EncryptionKeyKind.Disk
+          ? diskKeyNameError(name, values.path)
+          : null),
       kind: (kind: string) =>
         Object.values(Types.EncryptionKeyKind).includes(
           kind as Types.EncryptionKeyKind,

@@ -22,8 +22,14 @@ vi.mock("cicada_client", async (importOriginal) => {
 
 const KEY = { id: "k1", name: "key-one", initialized: true, default: true };
 
-const { EnvironmentAttach, EnvironmentUpdate, SecretList, SecretRead } =
-  Types.Capability;
+const {
+  EnvironmentAttach,
+  EnvironmentList,
+  EnvironmentUpdate,
+  MappingList,
+  SecretList,
+  SecretRead,
+} = Types.Capability;
 
 /** An environment the parent picker lists, the client holding
  * `capabilities` on it. */
@@ -34,10 +40,23 @@ const environment = (
 ) => ({ id, name: path, path, capabilities });
 
 /** The environments: one the client nests under whatever the
- * configuration, one only while implied group access is off (it
- * cannot read its secrets), and two it may not nest under at all. */
+ * configuration (it holds the reader role there), two only while
+ * implied group access is off (it cannot read its secrets, or reads
+ * them without the lists a group of the new path would get), and two
+ * it may not nest under at all. */
 const ENVIRONMENTS = [
-  environment("env-team", "team", [EnvironmentAttach, SecretList, SecretRead]),
+  environment("env-team", "team", [
+    EnvironmentAttach,
+    SecretList,
+    SecretRead,
+    EnvironmentList,
+    MappingList,
+  ]),
+  environment("env-values", "values", [
+    EnvironmentAttach,
+    SecretList,
+    SecretRead,
+  ]),
   environment("env-blind", "blind", [EnvironmentAttach]),
   environment("env-read", "read-only", [SecretList, SecretRead]),
   environment("env-edit", "edit-only", [EnvironmentUpdate, SecretRead]),
@@ -111,6 +130,15 @@ describe("CreateEnvironment", () => {
     expect(await screen.findByText(/^Name cannot contain '\+'/)).toBeVisible();
     expect(submit()).toBeDisabled();
 
+    // And a control character, as Core refuses it in a new name.
+    fireEvent.change(name, { target: { value: "pr\tod" } });
+    expect(
+      await screen.findByText(
+        "Name cannot contain control characters (line breaks, tabs, escapes)",
+      ),
+    ).toBeVisible();
+    expect(submit()).toBeDisabled();
+
     fireEvent.change(name, { target: { value: "prod" } });
     expect(
       screen.queryByText("Name cannot contain '/'"),
@@ -133,8 +161,10 @@ describe("CreateEnvironment", () => {
 
 describe("CreateEnvironment parent", () => {
   /** A child serves its parent's secrets, and a group named like the
-   * new path reads it: Core takes both on the parent. */
-  it("offers the parents with environment:attach and secret:read while implied group access is on", async () => {
+   * new path gets the reader role there: Core takes both on the
+   * parent (the naming rule: every capability the group gets, not the
+   * value read alone). */
+  it("offers the parents with environment:attach and the reader role while implied group access is on", async () => {
     await openForm();
     await openParents();
     await waitFor(() => expect(parentOptions()).toEqual(["team"]));
@@ -144,7 +174,9 @@ describe("CreateEnvironment parent", () => {
     mocks.implied = false;
     await openForm();
     await openParents();
-    await waitFor(() => expect(parentOptions()).toEqual(["team", "blind"]));
+    await waitFor(() =>
+      expect(parentOptions()).toEqual(["team", "values", "blind"]),
+    );
   });
 
   it("previews the location under a picked parent", async () => {

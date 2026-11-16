@@ -185,6 +185,36 @@ describe("CreateEncryptionKey Disk keys", () => {
     expect(mocks.write.mock.calls[0][1]).not.toHaveProperty("path");
   });
 
+  it("refuses a name the key file cannot take while the path is empty", async () => {
+    restoreDraft({ name: "team/prod", kind: Types.EncryptionKeyKind.Disk });
+    await openForm();
+    await waitFor(() => expect(submit()).toBeDisabled());
+    fireEvent.submit(submit().closest("form")!);
+    expect(
+      await screen.findByText(/^A Disk key without a path names its key file/),
+    ).toBeVisible();
+    // With a path, the name is the key's alone.
+    fireEvent.change(screen.getByLabelText(/Key File Path/), {
+      target: { value: "team/prod.ec" },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+  });
+
+  it("refuses a relative path leaving the key directory", async () => {
+    restoreDraft({
+      name: "prod",
+      kind: Types.EncryptionKeyKind.Disk,
+      path: "../other.ec",
+    });
+    await openForm();
+    fireEvent.submit(submit().closest("form")!);
+    expect(
+      await screen.findByText(/^A relative path names a key file inside/),
+    ).toBeVisible();
+    expect(submit()).toBeDisabled();
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
   it("lets an admin name an absolute path", async () => {
     restoreDiskDraft();
     await openForm();
@@ -338,6 +368,45 @@ describe("CreateEncryptionKey Split keys", () => {
         }),
       ),
     );
+  });
+
+  /** The attach filter runs over every key listed, not over the
+   * selector's first page. */
+  it("offers the attachable keys past the first page of the listing", async () => {
+    mocks.admin.value = false;
+    const many = Array.from({ length: 14 }, (_, i) => ({
+      id: `k${i + 1}`,
+      name: `key-${String(i + 1).padStart(2, "0")}`,
+      kind: Types.EncryptionKeyKind.Disk,
+    }));
+    mocks.read.mockImplementation(async (type, params) => {
+      switch (type) {
+        case "ListEncryptionKeys": {
+          // A page as Core answers it: `limit` 0 is every key.
+          const { limit } = params as { limit?: number };
+          return limit ? many.slice(0, limit) : many;
+        }
+        case "GetMyAccess":
+          return {
+            admin: false,
+            grants: [
+              {
+                capability: "encryption_key:attach",
+                all: false,
+                ids: ["k12", "k13"],
+              },
+            ],
+          };
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+    await openSplitForm();
+    openParts();
+    await screen.findByRole("option", { name: "key-12" });
+    expect(
+      screen.getAllByRole("option").map((option) => option.textContent),
+    ).toEqual(["key-12", "key-13"]);
   });
 
   /** A part is referenced: it takes `encryption_key:attach` on it. */

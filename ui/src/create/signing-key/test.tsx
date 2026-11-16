@@ -123,7 +123,13 @@ describe("CreateSigningKey", () => {
     await openForm();
     fireEvent.change(publicKeyInput(), { target: { value: PRIVATE } });
 
-    expect(await screen.findByText(/^This is a private key/)).toBeVisible();
+    // Cicada's hint, naming its key file (mogh_ui's default names
+    // another one).
+    expect(
+      await screen.findByText(
+        /^This is a private key.*openssl pkey -in cicada\.key -pubout$/,
+      ),
+    ).toBeVisible();
     await waitFor(() => expect(submit()).toBeDisabled());
     fireEvent.submit(submit().closest("form")!);
     await new Promise((resolve) => setTimeout(resolve, 20));

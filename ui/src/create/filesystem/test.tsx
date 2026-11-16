@@ -78,6 +78,12 @@ describe("validateFilesystemName", () => {
     ["a|b", "'|'"],
     ["a;b", "';'"],
     ["a?b", "'?'"],
+    // Line breaks, and the other control characters Core refuses in
+    // a new name.
+    ["a\nb", "line breaks"],
+    ["a\tb", "control characters"],
+    ["a\u001bb", "control characters"],
+    ["a\u009bb", "control characters"],
   ])("refuses %j", (name, fragment) => {
     const error = validateFilesystemName(name);
     expect(error).not.toBeNull();

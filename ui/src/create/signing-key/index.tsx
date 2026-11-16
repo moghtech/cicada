@@ -1,4 +1,11 @@
-import { CopyButton, RevealOnce, useManageAuth } from "mogh_ui";
+import {
+  CopyButton,
+  RevealOnce,
+  credentialNameError,
+  publicKeyError,
+  publicKeyValue,
+  useManageAuth,
+} from "mogh_ui";
 import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
@@ -6,8 +13,7 @@ import { expiresTimestamp, restoredExpiresDraft } from "@/lib/expires";
 import { useInvalidate } from "@/lib/hooks";
 import {
   draftPublicKey,
-  publicKeyError,
-  publicKeyValue,
+  KEY_HINTS,
   signingKeySnippet,
   type SnippetKind,
 } from "@/lib/signing-key";
@@ -30,7 +36,6 @@ import {
   CREDENTIAL_BASICS,
   CREDENTIAL_EXPIRES_OPTIONS,
   CredentialBasicsFields,
-  credentialNameError,
   type CredentialBasics,
 } from "../credential-fields";
 
@@ -95,17 +100,20 @@ function CreateSigningKeyForm({
     // a private key pasted in its place never reaches localStorage.
     initialValues: {
       ...restoredExpiresDraft(EMPTY_DRAFT, draft, CREDENTIAL_EXPIRES_OPTIONS),
-      public_key: draftPublicKey(draft.public_key, "signing key"),
+      public_key: draftPublicKey(draft.public_key, KEY_HINTS.signingKey),
     },
     validateInputOnChange: ["public_key"],
     validate: {
-      name: credentialNameError,
-      public_key: (public_key: string) => publicKeyError(public_key),
+      // The form passes its values second, where the name rule takes
+      // its options.
+      name: (name: string) => credentialNameError(name),
+      public_key: (public_key: string) =>
+        publicKeyError(public_key, KEY_HINTS.signingKey),
     },
     onValuesChange: (values) =>
       setDraft({
         ...values,
-        public_key: draftPublicKey(values.public_key, "signing key"),
+        public_key: draftPublicKey(values.public_key, KEY_HINTS.signingKey),
       }),
   });
   const clear = () => {

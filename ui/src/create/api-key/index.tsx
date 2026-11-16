@@ -1,4 +1,4 @@
-import { RevealOnce, useManageAuth } from "mogh_ui";
+import { credentialNameError, RevealOnce, useManageAuth } from "mogh_ui";
 import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
@@ -14,7 +14,6 @@ import {
   CREDENTIAL_BASICS,
   CREDENTIAL_EXPIRES_OPTIONS,
   CredentialBasicsFields,
-  credentialNameError,
   type CredentialBasics,
 } from "../credential-fields";
 
@@ -69,7 +68,9 @@ function CreateApiKeyForm({
       draft,
       CREDENTIAL_EXPIRES_OPTIONS,
     ),
-    validate: { name: credentialNameError },
+    // The form passes its values second, where the name rule takes
+    // its options.
+    validate: { name: (name: string) => credentialNameError(name) },
     onValuesChange: setDraft,
   });
   const clear = () => {

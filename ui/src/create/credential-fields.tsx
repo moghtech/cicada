@@ -1,10 +1,7 @@
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import { type ExpiresOption } from "@/lib/expires";
 import { Select, TextInput } from "@mantine/core";
 import { type UseFormReturnType } from "@mantine/form";
-
-/** The longest api key / signing key name the server takes. */
-const MAX_CREDENTIAL_NAME_LENGTH = 200;
+import { CidrWhitelistInput } from "mogh_ui";
 
 /** The expiry presets of a new api key or signing key. */
 export const CREDENTIAL_EXPIRES_OPTIONS = [
@@ -27,15 +24,6 @@ export const CREDENTIAL_BASICS: CredentialBasics = {
   expires: "90 days",
   cidr_whitelist: [],
 };
-
-/** The server refuses an empty name, or one over 200 characters. */
-export function credentialNameError(name: string): string | null {
-  return !name.trim().length
-    ? "Name cannot be empty"
-    : name.length > MAX_CREDENTIAL_NAME_LENGTH
-      ? `Name can be at most ${MAX_CREDENTIAL_NAME_LENGTH} characters`
-      : null;
-}
 
 /** The name, expiry and source ip inputs of a new api key or signing
  * key. `cidrDescription` says what the whitelist guards. */
@@ -60,6 +48,9 @@ export function CredentialBasicsFields<T extends CredentialBasics>({
         {...form.getInputProps("expires")}
         label="Expires"
         data={CREDENTIAL_EXPIRES_OPTIONS}
+        // Mantine blanks a select whose selected option is clicked
+        // again: a blank expiry has no preset to send.
+        allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
         key={form.key("expires")}
       />

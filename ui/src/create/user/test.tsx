@@ -117,6 +117,26 @@ describe("CreateUser", () => {
     expect(params).not.toHaveProperty("passwordConfirm");
   });
 
+  it.each([
+    ["a trailing space", "john "],
+    ["a space inside", "john smith"],
+    ["an id's shape", "0123456789abcdef01234567"],
+    ["over 100 characters", "a".repeat(101)],
+  ])("refuses a username with %s, as Core does", async (_, username) => {
+    await openForm();
+    fireEvent.change(screen.getByLabelText("Username"), {
+      target: { value: username },
+    });
+    await waitFor(() => expect(submit()).toBeDisabled());
+    fireEvent.submit(submit().closest("form")!);
+    expect(
+      await screen.findByText(
+        /^(Only alphanumeric characters|Username cannot be 24 hex|Username can be at most 100)/,
+      ),
+    ).toBeVisible();
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
   it("refuses a confirmation which doesn't match", async () => {
     await openForm();
     fireEvent.change(screen.getByLabelText("Password"), {

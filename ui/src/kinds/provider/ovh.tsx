@@ -1,4 +1,5 @@
-import { PasswordInput, Text, Textarea, TextInput } from "@mantine/core";
+import { PasswordInput, Text, TextInput } from "@mantine/core";
+import SecretTextarea from "@/components/secret-textarea";
 import { type UseFormReturnType } from "@mantine/form";
 import { useState } from "react";
 import { type CreateProviderValues, type ProviderKindModule } from ".";
@@ -100,21 +101,19 @@ function CredentialFields({
       />
       {certificateNote || (
         <>
-          <Textarea
+          {/* Both may carry the private key: hidden, and never
+              spellchecked or autofilled. */}
+          <SecretTextarea
             {...form.getInputProps("certificate")}
             label="mTLS Certificate (PEM)"
             placeholder="-----BEGIN CERTIFICATE----- (may include the private key)"
-            autosize
-            minRows={2}
             maxRows={6}
             key={form.key("certificate")}
           />
-          <Textarea
+          <SecretTextarea
             {...form.getInputProps("certificate_key")}
             label="mTLS Certificate Key (PEM)"
             placeholder="-----BEGIN PRIVATE KEY----- (if not combined into the certificate)"
-            autosize
-            minRows={2}
             maxRows={6}
             key={form.key("certificate_key")}
           />

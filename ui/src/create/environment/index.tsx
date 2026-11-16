@@ -64,10 +64,9 @@ function CreateEnvironmentForm({
 }) {
   const inv = useInvalidate();
   // While implied group access is on, a group named like the new
-  // path reads the child: nesting it takes secret:read on the
-  // parent too.
+  // path reads the child: nesting it takes what that group gets there
+  // on the parent too ([mayCreateUnder]).
   const implied = useImpliedGroupAccess();
-  const impliedOn = implied.users || implied.devices;
   const { mutate, isPending } = useWrite("CreateEnvironment", {
     onSuccess: () => {
       notifications.show({ message: "Created environment.", color: "green" });
@@ -143,7 +142,7 @@ function CreateEnvironmentForm({
           // Only where the client may nest it: Core refuses the
           // others.
           filter={(option) =>
-            mayCreateUnder(option as Types.EnvironmentRecord, impliedOn)
+            mayCreateUnder(option as Types.EnvironmentRecord, implied)
           }
           withinPortal={false}
           clearable

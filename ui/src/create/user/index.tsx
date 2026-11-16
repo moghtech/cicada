@@ -1,15 +1,15 @@
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { groupsRequired, managedGroups, useMyAccess } from "@/lib/access";
 import { useInvalidate, useWrite } from "@/lib/hooks";
+import { usernameError } from "@/lib/names";
 import { Button, Group, PasswordInput, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
-import { EnableSwitch } from "mogh_ui";
+import { EnableSwitch, CidrWhitelistInput } from "mogh_ui";
 
 const EMPTY_DRAFT = {
   username: "",
@@ -75,8 +75,7 @@ function CreateUserForm({
       passwordConfirm: "",
     },
     validate: {
-      username: (username) =>
-        username.length ? null : "Username cannot be empty",
+      username: usernameError,
       // No password rule: Core checks a password, and takes a user
       // without one, who cannot log in at all (see its description:
       // nobody can set it for them later).

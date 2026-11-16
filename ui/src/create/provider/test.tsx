@@ -234,6 +234,23 @@ describe("CreateProvider per kind payloads", () => {
     expect(submit()).toBeDisabled();
   });
 
+  it("hides the OvhKms mTLS PEMs, which may carry the private key", async () => {
+    await openForm({ kind: "OvhKms", encryption_key: "enckey_bootstrap" });
+    for (const label of [
+      /^mTLS Certificate \(PEM\)/,
+      /^mTLS Certificate Key \(PEM\)/,
+    ]) {
+      const pem = screen.getByLabelText(label);
+      expect(pem.tagName).toBe("TEXTAREA");
+      expect(pem).not.toHaveAttribute("data-revealed");
+      expect(pem).toHaveAttribute("spellcheck", "false");
+      expect(pem).toHaveAttribute("autocomplete", "off");
+    }
+    expect(screen.getAllByRole("button", { name: "Show value" })).toHaveLength(
+      2,
+    );
+  });
+
   it("sends an OvhKms bearer token without a client id or token endpoint", async () => {
     await openForm({
       kind: "OvhKms",

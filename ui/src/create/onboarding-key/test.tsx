@@ -208,6 +208,25 @@ describe("CreateOnboardingKey pre-existing key", () => {
   });
 });
 
+describe("CreateOnboardingKey expiry", () => {
+  it("keeps the expiry when its selected option is picked again", async () => {
+    // A blanked expiry would have meant `Never` (0): an onboarding
+    // key minting devices for good.
+    await openForm();
+    fireEvent.click(selectInput("Expires"));
+    fireEvent.click(await screen.findByRole("option", { name: "1 day" }));
+    expect(selectInput("Expires")).toHaveValue("1 day");
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() => expect(mocks.write).toHaveBeenCalled());
+    const [, params] = mocks.write.mock.calls[0] as [
+      string,
+      { expires: number },
+    ];
+    expect(params.expires).toBeGreaterThan(Date.now() + 23 * 3600 * 1000);
+  });
+});
+
 describe("CreateOnboardingKey name", () => {
   it("refuses a name Core would refuse once trimmed", async () => {
     await openForm();
