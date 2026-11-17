@@ -707,6 +707,13 @@ pub fn restore_encryption_key() {}
 /// If an active key took the name in the meantime, the restored key
 /// is renamed with a ` (restored)` suffix.
 ///
+/// A restored key comes back without the default and app flags.
+/// While no key holds the default flag, the oldest active key is the
+/// default (and the oldest one loading by itself takes new app
+/// secrets while no key is the app key): a restore that would make
+/// the key one of these also needs `encryption_key:update` on every
+/// key, as setting the default flag does (403 otherwise).
+///
 /// A remote key's provider must be active (restore it first), and
 /// so must a Split key's parts (409 naming the archived ones).
 /// Self-loading kinds (everything except Memory) are initialized
@@ -747,7 +754,10 @@ pub fn batch_restore_encryption_keys() {}
 
 /// Batch restore archived encryption keys. Needs
 /// `encryption_key:restore` (403 when it is held nowhere): the ids
-/// without it are left out.
+/// without it are left out, and so are the keys whose restore would
+/// make them the default key or the key of new app secrets (see
+/// [RestoreEncryptionKey]) without `encryption_key:update` on every
+/// key.
 /// Response: [BatchRestoreEncryptionKeysResponse].
 ///
 /// Restores apply per id in order (see [RestoreEncryptionKey],

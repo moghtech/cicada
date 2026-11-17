@@ -540,8 +540,8 @@ pub(crate) fn validate_address(address: &str) -> anyhow::Result<()> {
   if url.host_str().is_none_or(str::is_empty) {
     anyhow::bail!("Invalid {shown}: missing host");
   }
-  // They would go out as basic auth, which Core takes for the
-  // credential of a request ahead of its signature.
+  // They would go out as basic auth on the http requests only (see
+  // request.rs `signed_host`): not supported for a device.
   if !url.username().is_empty() || url.password().is_some() {
     anyhow::bail!(
       "Invalid {shown}: it carries credentials (user:password@), which a signed request can't be sent with"
@@ -707,8 +707,8 @@ mod tests {
     ] {
       assert!(validate_address(bad).is_err(), "{bad}");
     }
-    // Credentials would go out as basic auth, ahead of the
-    // signature: refused, and never repeated.
+    // Credentials would go out as basic auth on the http requests
+    // only: refused, and never repeated.
     for bad in [
       "https://user:hunter2@cicada.example.com",
       "user:hunter2@cicada.example.com",

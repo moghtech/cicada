@@ -222,6 +222,7 @@ pub type GetSecretInfoResponse = SecretListItem;
   request_body(content = FindSecret),
   responses(
     (status = 200, description = "The secret", body = FindSecretResponse),
+    (status = 403, description = "Needs secret:read on the environment", body = mogh_error::Serror),
     (status = 404, description = "Failed to find secret with given parameters", body = mogh_error::Serror),
     (status = 409, description = "The secret's encryption key awaits initialization: its value cannot be read until it is initialized", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
@@ -275,6 +276,7 @@ pub type FindSecretResponse = SecretEntity;
   responses(
     (status = 200, description = "The env file", body = GetEnvironmentEnvFileResponse),
     (status = 400, description = "More than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
+    (status = 403, description = "Needs secret:read on every environment (a client scoped to some sees a name it is not granted refused alike, whether or not it exists)", body = mogh_error::Serror),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
     (status = 409, description = "A secret, or the credential of a secret mapping's provider, rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
@@ -355,6 +357,7 @@ crate::redact::debug_redacting!(GetEnvironmentEnvFileResponse {
   responses(
     (status = 200, description = "The merged entries", body = [EnvironmentSecretEntry]),
     (status = 400, description = "More than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
+    (status = 403, description = "Needs secret:read on every environment (a client scoped to some sees a name it is not granted refused alike, whether or not it exists)", body = mogh_error::Serror),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
     (status = 409, description = "A secret, or the credential of a secret mapping's provider, rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
@@ -431,6 +434,7 @@ crate::redact::debug_redacting!(EnvironmentSecretEntry {
   responses(
     (status = 200, description = "The fingerprint", body = GetEnvironmentsFingerprintResponse),
     (status = 400, description = "More than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
+    (status = 403, description = "Needs secret:read on every environment (a client scoped to some sees a name it is not granted refused alike, whether or not it exists)", body = mogh_error::Serror),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),

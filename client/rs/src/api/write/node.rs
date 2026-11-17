@@ -21,7 +21,7 @@ use crate::{
   request_body(content = CreateNode),
   responses(
     (status = 200, description = "The created node", body = CreateNodeResponse),
-    (status = 403, description = "Needs file:create covering the new node's path", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:create covering the new node's path (a checkpoint retention other than 0: checkpoint:delete there too, a folder's subtree included)", body = mogh_error::Serror),
     (status = 400, description = "An invalid name, a perm above 0o7777, a parent that is no active folder, or a path beyond 4096 bytes", body = mogh_error::Serror),
     (status = 404, description = "No active filesystem, or no active parent folder", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
@@ -127,7 +127,9 @@ pub struct CreateNode {
   /// [crate::entities::node::NodeEntity::checkpoint_retention]). Unset
   /// inherits the nearest folder's above, else the
   /// filesystem's, else Cicada's `default_checkpoint_retention`. `0` keeps every checkpoint. At most
-  /// `100000` (400).
+  /// `100000` (400). A value other than `0` removes checkpoints, so
+  /// it also needs `checkpoint:delete` on the new node's path (a
+  /// folder: everything below it too) (403).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_retention: Option<u32>,
 }
@@ -168,7 +170,7 @@ pub type CreateNodeResponse = NodeEntity;
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeResponse),
     (status = 400, description = "The node is archived, or on an archived filesystem: restore it first; an invalid name or a perm above 0o7777; a new path beyond 4096 bytes (a folder's deepest path below it included)", body = mogh_error::Serror),
-    (status = 403, description = "Needs file:update on the node (a new name: file:rename, and file:read and file:create at the new path; a new parent: file:move, file:read and file:create at the destination; a folder's subtree included)", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:update on the node (a new name: file:rename, and file:read and file:create at the new path; a new parent: file:move, file:read and file:create at the destination; a folder's subtree included; a checkpoint retention other than 0, or its clear: checkpoint:delete where the node ends up)", body = mogh_error::Serror),
     (status = 404, description = "No active folder at the new parent", body = mogh_error::Serror),
     (status = 409, description = "A move raced another write: read the tree again and retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -261,13 +263,19 @@ pub struct UpdateNode {
   /// [crate::entities::node::NodeEntity::checkpoint_retention]). `0`
   /// keeps every checkpoint. At most `100000` (400). A lowered value
   /// removes checkpoints at the next checkpoint of each secret or
-  /// file it applies to, not at once. Needs `file:update`.
+  /// file it applies to, not at once. Needs `file:update`; a value
+  /// other than `0` the node does not hold yet also needs
+  /// `checkpoint:delete` on its path (a folder: everything below it
+  /// too), where it ends up (403), `0` does not.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_retention: Option<u32>,
   /// Clear the own `checkpoint_retention`, back to inheriting
   /// the nearest folder's above, else the filesystem's,
   /// else Cicada's `default_checkpoint_retention`. Cannot be combined with
-  /// `checkpoint_retention` (400). Needs `file:update`.
+  /// `checkpoint_retention` (400). Needs `file:update`, and
+  /// `checkpoint:delete` on its path (a folder: everything below it
+  /// too) while the node holds a value (403): the inherited one may
+  /// be lower.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clear_checkpoint_retention: Option<bool>,
 }
@@ -287,6 +295,7 @@ pub type UpdateNodeResponse = NodeEntity;
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeDataResponse),
     (status = 400, description = "The node is archived, or on an archived filesystem: restore it first", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:update on the file", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -361,6 +370,7 @@ pub type UpdateNodeDataResponse = NodeEntity;
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeDataBytesResponse),
     (status = 400, description = "A folder, contents left invalid UTF-8, or a file archived while the write ran", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:update on the file", body = mogh_error::Serror),
     (status = 404, description = "No active file with the inode on the filesystem", body = mogh_error::Serror),
     (status = 409, description = "The file's encryption key awaits initialization, or the file kept changing", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -560,6 +570,7 @@ mod base64_bytes {
   responses(
     (status = 200, description = "The updated node", body = RotateNodeEnvelopeKeyResponse),
     (status = 400, description = "The node is archived, or on an archived filesystem: restore it first", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:update on the file", body = mogh_error::Serror),
     (status = 409, description = "A write committed in between: read it again and retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -696,7 +707,7 @@ pub type MoveNodeResponse = NodeEntity;
   responses(
     (status = 200, description = "The root of the copy", body = CopyNodeResponse),
     (status = 400, description = "An invalid name, an archived source, or a copy landing beyond 4096 bytes of path (a folder's deepest path below it included)", body = mogh_error::Serror),
-    (status = 403, description = "Needs file:read on the source and file:create covering the copy's path (a folder's subtree included)", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:read on the source and file:create covering the copy's path (a folder's subtree included); a copied node holding a checkpoint retention other than 0: checkpoint:delete there too", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given id", body = mogh_error::Serror),
     (status = 409, description = "A file of the source is under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
@@ -710,7 +721,10 @@ pub fn copy_node() {}
 /// without `/*`, does not cover a folder's copy): a copy hands the
 /// source's contents to the destination's readers. The copy's path
 /// is at most 4096 bytes ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES)),
-/// a folder's deepest path below it included (400).
+/// a folder's deepest path below it included (400). Each copy keeps
+/// its source's own checkpoint retention: when one copied node holds
+/// one other than `0`, the copy also needs `checkpoint:delete`
+/// covering where it lands, a folder's subtree included (403).
 /// Folders copy recursively with everything under
 /// them, entirely server side, from a snapshot of the source tree
 /// (a copy landing inside the tree is not picked up again). File
@@ -996,6 +1010,7 @@ pub type BatchRestoreNodesResponse = Vec<NodeEntity>;
   responses(
     (status = 200, description = "The applied changes", body = SyncFilesystemFilesResponse),
     (status = 400, description = "Invalid file set (a path, a repeated path, a perm above 0o7777, a created path beyond 4096 bytes)", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:read at the folder, and below it file:create, file:update and file:delete (`delete_unlisted`) for what the sync changes", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

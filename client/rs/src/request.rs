@@ -177,9 +177,10 @@ fn signing_keys(
 /// [crate::http_address]) are signed for ([crate::url_host]).
 ///
 /// An address carrying credentials (`https://user:password@host`) is
-/// refused: they would go out as basic auth, which Core takes for
-/// the credential of the request ahead of its signature. Errors
-/// never repeat such an address.
+/// refused: they would go out as basic auth on the http requests
+/// (which Core passes over next to a signature), but not on the
+/// device websocket, so a proxy asking for them would let through
+/// half of what a device sends. Errors never repeat such an address.
 fn signed_host(address: &str) -> anyhow::Result<String> {
   let credentials = reqwest::Url::parse(address).is_ok_and(|url| {
     !url.username().is_empty() || url.password().is_some()

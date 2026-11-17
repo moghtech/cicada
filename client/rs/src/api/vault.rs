@@ -211,6 +211,8 @@ pub fn sys_internal_ui_mounts() {}
   responses(
     (status = 200, description = "The leased token in `auth.client_token`", body = VaultEnvelope),
     (status = 400, description = "Invalid role or secret id", body = VaultErrors),
+    (status = 429, description = "Too many failed attempts from this ip", body = VaultErrors),
+    (status = 500, description = "Core's own failure (its database, say), answered as itself: no verdict on the role, whose causes stay out of the answer", body = VaultErrors),
   ),
 )]
 pub fn approle_login() {}
@@ -302,14 +304,14 @@ pub fn token_revoke_self() {}
   description = "Read a secret. `<environment>` is the environment's path (`app/prod`), and reads see its effective secrets as its env file resolves them: `<environment>/<name>` returns the value under the `value` field — the environment's own secret, else the value one of its secret mappings resolves (served as one version, a number derived from the mapping's remote state), else the nearest ancestor's the same way; `<environment>` alone is the read only Map mode view — every secret the environment sees, its mappings' values and its ancestors' included, as one name -> value map. Old versions of archived (soft deleted) secrets stay readable to admins, everyone else gets the 404 of a missing secret. A soft deleted or destroyed version answers 404 with its metadata (`deletion_time` set, or `destroyed: true`) and `data` null, as on Vault.",
   params(
     ("path" = String, Path, description = "`<environment>` or `<environment>/<name>`: the longest leading part that is an environment's path (`app/prod`) the client can read is the environment, the rest the name (which may contain `/`)"),
-    ("version" = Option<i32>, Query, description = "Read this version of the secret's checkpoint chain instead of the current value"),
+    ("version" = Option<i32>, Query, description = "Read this version of the secret's checkpoint chain instead of the current value. Versions past the checkpoint retention are gone, and an inherited secret's older versions need secret:read on the environment holding it"),
     ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
     (status = 200, description = "`data.data` holds the value(s), `data.metadata` the version", body = VaultEnvelope),
     (status = 400, description = "A path over 4096 bytes, a name with surrounding whitespace, or an unparseable `version`", body = VaultErrors),
     (status = 403, description = "Needs secret:read on the environment", body = VaultErrors),
-    (status = 404, description = "No secret at the path, or an archived secret's version to a non-admin (empty `errors`), or a deleted / destroyed version (its metadata, `data` null)", body = VaultErrors),
+    (status = 404, description = "No secret at the path, an archived secret's version to a non-admin, a version past the checkpoint retention, or an inherited secret's older version to a client without secret:read on the environment holding it (each with empty `errors`); or a deleted / destroyed version (its metadata, `data` null)", body = VaultErrors),
   ),
 )]
 pub fn read_kv_secret() {}
@@ -354,14 +356,14 @@ pub fn delete_kv_secret() {}
   get,
   path = "/secret/metadata/{path}",
   tag = TAG,
-  description = "Secret metadata: the full version map of the checkpoint chain, destroyed versions included (`destroyed: true`); a value a secret mapping resolves reports one version, a number derived from its mapping's remote state, and `<environment>` alone the environment's own, derived from its fingerprint. `?list=true`, or the LIST method, instead lists what is under the path: the environment's child environments the client can read, as folders, and its own secret names and the names its secret mappings hold, folded at `/` like Vault folders (inherited names are not listed). An environment the client cannot read lists only the folders leading down to the environments it is granted beneath it.",
+  description = "Secret metadata: the versions of the checkpoint chain the checkpoint retention keeps, destroyed ones included (`destroyed: true`), with `max_versions` the retention the secret's next write applies (0 keeps every version; read only here, set over the native api). A secret the path inherits from an ancestor shows its current version alone to a client without secret:list on the environment holding it. A value a secret mapping resolves reports one version, a number derived from its mapping's remote state, and `<environment>` alone the environment's own, derived from its fingerprint. `?list=true`, or the LIST method, instead lists what is under the path: the environment's child environments the client can read, as folders, and its own secret names and the names its secret mappings hold, folded at `/` like Vault folders (inherited names are not listed). An environment the client cannot read lists only the folders leading down to the environments it is granted beneath it.",
   params(
     ("path" = String, Path, description = "`<environment>/<name>` (or `<environment>` for LIST)"),
     ("list" = Option<bool>, Query, description = "`true` lists child names instead of reading metadata"),
     ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
-    (status = 200, description = "`data.versions`, `data.current_version` — or `data.keys` for LIST", body = VaultEnvelope),
+    (status = 200, description = "`data.versions`, `data.current_version`, `data.max_versions` — or `data.keys` for LIST", body = VaultEnvelope),
     (status = 400, description = "A path over 4096 bytes, a name with surrounding whitespace (but for LIST), or an unparseable query", body = VaultErrors),
     (status = 403, description = "Needs secret:list on the environment (for LIST: or on one below it)", body = VaultErrors),
     (status = 404, description = "Nothing at the path, or an archived secret's metadata to a non-admin (empty `errors`)", body = VaultErrors),

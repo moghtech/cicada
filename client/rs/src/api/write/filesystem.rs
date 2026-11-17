@@ -23,7 +23,7 @@ use crate::{
   responses(
     (status = 200, description = "The created filesystem", body = CreateFilesystemResponse),
     (status = 400, description = "An invalid name, mode, source field or retention", body = mogh_error::Serror),
-    (status = 403, description = "Needs filesystem:create, encryption_key:attach on a chosen key, provider:attach on a source's provider", body = mogh_error::Serror),
+    (status = 403, description = "Needs filesystem:create, encryption_key:attach on a chosen key, provider:attach on a source's provider; a checkpoint retention other than 0: checkpoint:delete on every filesystem", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -108,7 +108,8 @@ pub struct CreateFilesystem {
   /// filesystem keeps (see
   /// [crate::entities::filesystem::FilesystemRecord::checkpoint_retention]). Unset
   /// inherits Cicada's `default_checkpoint_retention`. `0` keeps every checkpoint. At most
-  /// `100000` (400).
+  /// `100000` (400). A value other than `0` removes checkpoints, so
+  /// it also needs `checkpoint:delete` on every filesystem (403).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_retention: Option<u32>,
 }
@@ -128,7 +129,7 @@ pub type CreateFilesystemResponse = FilesystemRecord;
   responses(
     (status = 200, description = "The updated filesystem", body = UpdateFilesystemResponse),
     (status = 400, description = "An invalid name, mode or retention", body = mogh_error::Serror),
-    (status = 403, description = "Needs filesystem:update (the source fields: filesystem:source and provider:attach; a new key: encryption_key:attach; a new name: filesystem:rename, and file:read while implied group access is on)", body = mogh_error::Serror),
+    (status = 403, description = "Needs filesystem:update (the source fields: filesystem:source and provider:attach; a new key: encryption_key:attach; a new name: filesystem:rename, and while implied group access is on every capability it hands out on the filesystem: the reader role's file:list, file:read and filesystem:list; a checkpoint retention other than 0, or its clear: checkpoint:delete on the whole filesystem)", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -144,8 +145,8 @@ pub fn update_filesystem() {}
 /// capabilities (403 otherwise); a name sent unchanged needs
 /// nothing more. The source fields also need `provider:attach` on
 /// the source's provider, a new `encryption_key`
-/// `encryption_key:attach` on it, and a rename `file:read` on the
-/// filesystem while implied group access is on (see `name`).
+/// `encryption_key:attach` on it, and a rename what the naming rule
+/// takes while implied group access is on (see `name`).
 /// Response: [UpdateFilesystemResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -166,9 +167,12 @@ pub struct UpdateFilesystem {
   ///
   /// Devices mount the filesystem by name, so a rename moves the
   /// mount on every device. A rename needs `filesystem:rename`, and
-  /// while implied group access is on `file:read` on the filesystem
-  /// too (403 otherwise): a group of its name reads it. Re-sending
-  /// the current name is no rename.
+  /// while implied group access is on every capability that access
+  /// hands out on the filesystem too (the naming rule, 403
+  /// otherwise): a group of its name reads it. Those are the
+  /// `reader` role's capabilities of a filesystem (`file:list`,
+  /// `file:read`, `filesystem:list`), all of which apply to devices
+  /// too. Re-sending the current name is no rename.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The default checkpointing mode
@@ -244,13 +248,18 @@ pub struct UpdateFilesystem {
   /// [crate::entities::filesystem::FilesystemRecord::checkpoint_retention]). `0`
   /// keeps every checkpoint. At most `100000` (400). A lowered value
   /// removes checkpoints at the next checkpoint of each secret or
-  /// file it applies to, not at once. Needs `filesystem:update`.
+  /// file it applies to, not at once. Needs `filesystem:update`; a
+  /// value other than `0` the filesystem does not hold yet also
+  /// needs `checkpoint:delete` on the whole filesystem (403), `0`
+  /// does not.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_retention: Option<u32>,
   /// Clear the own `checkpoint_retention`, back to inheriting
   /// Cicada's
   /// `default_checkpoint_retention`. Cannot be combined with
-  /// `checkpoint_retention` (400). Needs `filesystem:update`.
+  /// `checkpoint_retention` (400). Needs `filesystem:update`, and
+  /// `checkpoint:delete` on the whole filesystem while it holds a
+  /// value (403): the inherited one may be lower.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clear_checkpoint_retention: Option<bool>,
 }
@@ -391,6 +400,7 @@ pub type BatchDeleteFilesystemsResponse = Vec<FilesystemRecord>;
   request_body(content = RestoreFilesystem),
   responses(
     (status = 200, description = "The restored filesystem", body = RestoreFilesystemResponse),
+    (status = 403, description = "Needs filesystem:restore on the filesystem, and while implied group access is on every capability it hands out there (the reader role's file:list, file:read and filesystem:list)", body = mogh_error::Serror),
     (status = 404, description = "Filesystem not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -398,8 +408,10 @@ pub type BatchDeleteFilesystemsResponse = Vec<FilesystemRecord>;
 pub fn restore_filesystem() {}
 
 /// Restore an archived filesystem. Needs `filesystem:restore` on
-/// it, and while implied group access is on `file:read` on it (the
-/// naming rule): a group of its name reads it again.
+/// it, and while implied group access is on every capability that
+/// access hands out on it (the naming rule, see
+/// [UpdateFilesystem]'s `name`): a group of its name reads it
+/// again.
 /// Response: [RestoreFilesystemResponse].
 ///
 /// If an active filesystem took the name in the meantime, the
@@ -429,7 +441,7 @@ pub type RestoreFilesystemResponse = FilesystemRecord;
   request_body(content = BatchRestoreFilesystems),
   responses(
     (status = 200, description = "The restored filesystems", body = [FilesystemRecord]),
-    (status = 403, description = "Needs filesystem:restore", body = mogh_error::Serror),
+    (status = 403, description = "Needs filesystem:restore somewhere (ids without it, or without what the naming rule takes, are left out)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -439,9 +451,10 @@ pub fn batch_restore_filesystems() {}
 /// Response: [BatchRestoreFilesystemsResponse].
 ///
 /// Needs `filesystem:restore` (403 when it is held nowhere). Ids
-/// without it are left out, and so are those without `file:read`
-/// while implied group access is on (check the response for what
-/// actually restored). Restores then apply per id
+/// without it are left out, and so are those lacking what the
+/// naming rule takes while implied group access is on (see
+/// [RestoreFilesystem]; check the response for what actually
+/// restored). Restores then apply per id
 /// in order (see
 /// [RestoreFilesystem]), all or nothing: any failure — an unknown
 /// id, or one that is not archived — rolls back the whole batch.

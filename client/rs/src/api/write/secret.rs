@@ -21,6 +21,7 @@ use crate::{
   responses(
     (status = 200, description = "The created secret", body = CreateSecretResponse),
     (status = 400, description = "An invalid name or retention", body = mogh_error::Serror),
+    (status = 403, description = "Needs secret:create on the environment (a checkpoint retention other than 0: checkpoint:delete there too)", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -67,7 +68,8 @@ pub struct CreateSecret {
   /// [crate::entities::secret::SecretEntity::checkpoint_retention]). Unset
   /// inherits the environment's, else Cicada's
   /// `default_checkpoint_retention`. `0` keeps every checkpoint. At most
-  /// `100000` (400).
+  /// `100000` (400). A value other than `0` removes checkpoints, so
+  /// it also needs `checkpoint:delete` on the environment (403).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_retention: Option<u32>,
 }
@@ -97,7 +99,7 @@ pub type CreateSecretResponse = SecretEntity;
   responses(
     (status = 200, description = "The updated secret", body = UpdateSecretResponse),
     (status = 400, description = "The secret is archived, or in an archived environment: restore it first", body = mogh_error::Serror),
-    (status = 403, description = "Needs secret:update on the environment (a new name: secret:rename; a move: secret:move and secret:read there, secret:create in the new one)", body = mogh_error::Serror),
+    (status = 403, description = "Needs secret:update on the environment (a new name: secret:rename; a move: secret:move and secret:read there, secret:create in the new one; a checkpoint retention other than 0, or its clear: checkpoint:delete too)", body = mogh_error::Serror),
     (status = 409, description = "The secret moved to another environment meanwhile: retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -146,13 +148,17 @@ pub struct UpdateSecret {
   /// [crate::entities::secret::SecretEntity::checkpoint_retention]). `0`
   /// keeps every checkpoint. At most `100000` (400). A lowered value
   /// removes checkpoints at the next checkpoint of each secret or
-  /// file it applies to, not at once. Needs `secret:update`.
+  /// file it applies to, not at once. Needs `secret:update`; a
+  /// value other than `0` the secret does not hold yet also needs
+  /// `checkpoint:delete` on its environment (403), `0` does not.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_retention: Option<u32>,
   /// Clear the own `checkpoint_retention`, back to inheriting
   /// the environment's, else Cicada's
   /// `default_checkpoint_retention`. Cannot be combined with
-  /// `checkpoint_retention` (400). Needs `secret:update`.
+  /// `checkpoint_retention` (400). Needs `secret:update`, and
+  /// `checkpoint:delete` on its environment while the secret holds a
+  /// value (403): the inherited one may be lower.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clear_checkpoint_retention: Option<bool>,
 }
@@ -172,6 +178,7 @@ pub type UpdateSecretResponse = SecretEntity;
   responses(
     (status = 200, description = "The updated secret", body = UpdateSecretDataResponse),
     (status = 400, description = "The secret is archived, or in an archived environment: restore it first", body = mogh_error::Serror),
+    (status = 403, description = "Needs secret:update on the secret's environment", body = mogh_error::Serror),
     (status = 409, description = "The secret moved to another environment or onto another key meanwhile: retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -300,6 +307,7 @@ pub struct UpdateEnvironmentEnvFileResponse {
   responses(
     (status = 200, description = "The updated secret", body = RotateSecretEnvelopeKeyResponse),
     (status = 400, description = "The secret is archived, or in an archived environment: restore it first", body = mogh_error::Serror),
+    (status = 403, description = "Needs secret:update on the secret's environment", body = mogh_error::Serror),
     (status = 409, description = "A write committed in between: read it again and retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -421,6 +429,7 @@ pub type BatchDeleteSecretsResponse = Vec<SecretEntity>;
   request_body(content = RestoreSecret),
   responses(
     (status = 200, description = "The restored secret", body = RestoreSecretResponse),
+    (status = 403, description = "Needs secret:restore on the secret's environment", body = mogh_error::Serror),
     (status = 404, description = "Secret not found", body = mogh_error::Serror),
     (status = 409, description = "The secret moved to another environment meanwhile: retry", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)

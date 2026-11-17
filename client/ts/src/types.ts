@@ -639,7 +639,11 @@ export enum Capability {
 	 * another key, and rotate their envelope keys.
 	 */
 	CheckpointUpdate = "checkpoint:update",
-	/** Permanently delete checkpoints. */
+	/**
+	 * Permanently delete checkpoints, and set a checkpoint retention
+	 * other than 0 (or clear one), which removes them at the next
+	 * write.
+	 */
 	CheckpointDelete = "checkpoint:delete",
 	/** List encryption keys with their names and status. */
 	EncryptionKeyList = "encryption_key:list",
@@ -4098,7 +4102,10 @@ export interface BatchDeleteUsers {
 /**
  * Batch restore archived encryption keys. Needs
  * `encryption_key:restore` (403 when it is held nowhere): the ids
- * without it are left out.
+ * without it are left out, and so are the keys whose restore would
+ * make them the default key or the key of new app secrets (see
+ * [RestoreEncryptionKey]) without `encryption_key:update` on every
+ * key.
  * Response: [BatchRestoreEncryptionKeysResponse].
  * 
  * Restores apply per id in order (see [RestoreEncryptionKey],
@@ -4115,8 +4122,9 @@ export interface BatchRestoreEncryptionKeys {
 /**
  * Batch restore archived environments. Needs
  * `environment:restore` (403 when it is held nowhere): the ids
- * without it are left out, and so are those without `secret:read`
- * while implied group access is on (see [RestoreEnvironment]).
+ * without it are left out, and so are those lacking what the
+ * naming rule takes while implied group access is on (see
+ * [RestoreEnvironment]).
  * Response: [BatchRestoreEnvironmentsResponse].
  * 
  * Restores apply parents first (see [RestoreEnvironment]: a child
@@ -4135,9 +4143,10 @@ export interface BatchRestoreEnvironments {
  * Response: [BatchRestoreFilesystemsResponse].
  * 
  * Needs `filesystem:restore` (403 when it is held nowhere). Ids
- * without it are left out, and so are those without `file:read`
- * while implied group access is on (check the response for what
- * actually restored). Restores then apply per id
+ * without it are left out, and so are those lacking what the
+ * naming rule takes while implied group access is on (see
+ * [RestoreFilesystem]; check the response for what actually
+ * restored). Restores then apply per id
  * in order (see
  * [RestoreFilesystem]), all or nothing: any failure — an unknown
  * id, or one that is not archived — rolls back the whole batch.
@@ -4261,7 +4270,10 @@ export interface CapabilityGrant {
  * without `/*`, does not cover a folder's copy): a copy hands the
  * source's contents to the destination's readers. The copy's path
  * is at most 4096 bytes ([MAX_NODE_PATH_BYTES](crate::entities::node::MAX_NODE_PATH_BYTES)),
- * a folder's deepest path below it included (400).
+ * a folder's deepest path below it included (400). Each copy keeps
+ * its source's own checkpoint retention: when one copied node holds
+ * one other than `0`, the copy also needs `checkpoint:delete`
+ * covering where it lands, a folder's subtree included (403).
  * Folders copy recursively with everything under
  * them, entirely server side, from a snapshot of the source tree
  * (a copy landing inside the tree is not picked up again). File
@@ -4525,10 +4537,14 @@ export interface CreateEncryptionKey {
  * Create a secret environment. Needs `environment:create`, and
  * `encryption_key:attach` on a chosen key. A parent needs
  * `environment:attach` on it, and while implied group access is
- * on `secret:read` on it too (the naming rule): a group named like
- * the new path reads the environment, which serves its parent's
- * secrets. A new environment at the root is empty and needs
- * nothing more.
+ * on every capability that access hands out on it too (the naming
+ * rule): a group named like the new path reads the environment,
+ * which serves its parent's secrets. Those are the `reader` role's
+ * capabilities of an environment (`secret:list`, `secret:read`,
+ * `environment:list`, `mapping:list`), or only the ones applying
+ * to devices (`secret:list`, `secret:read`) while implied access
+ * is on for devices alone. A new environment at the root is empty
+ * and needs nothing more.
  * Response: [CreateEnvironmentResponse].
  */
 export interface CreateEnvironment {
@@ -4565,7 +4581,10 @@ export interface CreateEnvironment {
 	 * environment keeps (see
 	 * [crate::entities::environment::EnvironmentRecord::checkpoint_retention]). Unset
 	 * inherits Cicada's `default_checkpoint_retention`. `0` keeps every checkpoint. At most
-	 * `100000` (400).
+	 * `100000` (400). A value other than `0` removes checkpoints, so
+	 * it also needs `checkpoint:delete` on the new environment: on
+	 * every environment, or through a subtree entry (`<id>/*`) at or
+	 * above `parent` (403).
 	 */
 	checkpoint_retention?: number;
 }
@@ -4662,7 +4681,8 @@ export interface CreateFilesystem {
 	 * filesystem keeps (see
 	 * [crate::entities::filesystem::FilesystemRecord::checkpoint_retention]). Unset
 	 * inherits Cicada's `default_checkpoint_retention`. `0` keeps every checkpoint. At most
-	 * `100000` (400).
+	 * `100000` (400). A value other than `0` removes checkpoints, so
+	 * it also needs `checkpoint:delete` on every filesystem (403).
 	 */
 	checkpoint_retention?: number;
 }
@@ -4778,7 +4798,9 @@ export interface CreateNode {
 	 * [crate::entities::node::NodeEntity::checkpoint_retention]). Unset
 	 * inherits the nearest folder's above, else the
 	 * filesystem's, else Cicada's `default_checkpoint_retention`. `0` keeps every checkpoint. At most
-	 * `100000` (400).
+	 * `100000` (400). A value other than `0` removes checkpoints, so
+	 * it also needs `checkpoint:delete` on the new node's path (a
+	 * folder: everything below it too) (403).
 	 */
 	checkpoint_retention?: number;
 }
@@ -5307,7 +5329,8 @@ export interface CreateSecret {
 	 * [crate::entities::secret::SecretEntity::checkpoint_retention]). Unset
 	 * inherits the environment's, else Cicada's
 	 * `default_checkpoint_retention`. `0` keeps every checkpoint. At most
-	 * `100000` (400).
+	 * `100000` (400). A value other than `0` removes checkpoints, so
+	 * it also needs `checkpoint:delete` on the environment (403).
 	 */
 	checkpoint_retention?: number;
 }
@@ -8465,6 +8488,13 @@ export interface ResetRole {
  * If an active key took the name in the meantime, the restored key
  * is renamed with a ` (restored)` suffix.
  * 
+ * A restored key comes back without the default and app flags.
+ * While no key holds the default flag, the oldest active key is the
+ * default (and the oldest one loading by itself takes new app
+ * secrets while no key is the app key): a restore that would make
+ * the key one of these also needs `encryption_key:update` on every
+ * key, as setting the default flag does (403 otherwise).
+ * 
  * A remote key's provider must be active (restore it first), and
  * so must a Split key's parts (409 naming the archived ones).
  * Self-loading kinds (everything except Memory) are initialized
@@ -8480,8 +8510,10 @@ export interface RestoreEncryptionKey {
 
 /**
  * Restore an archived environment. Needs `environment:restore` on
- * it, and while implied group access is on `secret:read` on it
- * (the naming rule): a group named like its path reads it again.
+ * it, and while implied group access is on every capability that
+ * access hands out on it (the naming rule, see
+ * [CreateEnvironment]): a group named like its path reads it
+ * again.
  * Response: [RestoreEnvironmentResponse].
  * 
  * If an active sibling took the name in the meantime, the
@@ -8496,8 +8528,10 @@ export interface RestoreEnvironment {
 
 /**
  * Restore an archived filesystem. Needs `filesystem:restore` on
- * it, and while implied group access is on `file:read` on it (the
- * naming rule): a group of its name reads it again.
+ * it, and while implied group access is on every capability that
+ * access hands out on it (the naming rule, see
+ * [UpdateFilesystem]'s `name`): a group of its name reads it
+ * again.
  * Response: [RestoreFilesystemResponse].
  * 
  * If an active filesystem took the name in the meantime, the
@@ -9501,8 +9535,10 @@ export interface UpdateEncryptionKey {
  * needs `secret:read` on the environment and every one below it:
  * it hands them to the holders of the subtree entries (`<id>/*`)
  * above the new parent. While implied group access is on, a rename
- * needs that read too (the naming rule): a group named like a new
- * path reads that environment.
+ * or a move needs every capability that access hands out on each
+ * environment whose path changes (the naming rule, see
+ * [CreateEnvironment]): a group named like a new path reads that
+ * environment.
  * Response: [UpdateEnvironmentResponse].
  */
 export interface UpdateEnvironment {
@@ -9546,14 +9582,18 @@ export interface UpdateEnvironment {
 	 * [crate::entities::environment::EnvironmentRecord::checkpoint_retention]). `0`
 	 * keeps every checkpoint. At most `100000` (400). A lowered value
 	 * removes checkpoints at the next checkpoint of each secret or
-	 * file it applies to, not at once. Needs `environment:update`.
+	 * file it applies to, not at once. Needs `environment:update`;
+	 * a value other than `0` the environment does not hold yet also
+	 * needs `checkpoint:delete` on it (403), `0` does not.
 	 */
 	checkpoint_retention?: number;
 	/**
 	 * Clear the own `checkpoint_retention`, back to inheriting
 	 * Cicada's
 	 * `default_checkpoint_retention`. Cannot be combined with
-	 * `checkpoint_retention` (400). Needs `environment:update`.
+	 * `checkpoint_retention` (400). Needs `environment:update`, and
+	 * `checkpoint:delete` on it while it holds a value (403): the
+	 * inherited one may be lower.
 	 */
 	clear_checkpoint_retention?: boolean;
 }
@@ -9615,8 +9655,8 @@ export interface UpdateEnvironmentEnvFileResponse {
  * capabilities (403 otherwise); a name sent unchanged needs
  * nothing more. The source fields also need `provider:attach` on
  * the source's provider, a new `encryption_key`
- * `encryption_key:attach` on it, and a rename `file:read` on the
- * filesystem while implied group access is on (see `name`).
+ * `encryption_key:attach` on it, and a rename what the naming rule
+ * takes while implied group access is on (see `name`).
  * Response: [UpdateFilesystemResponse].
  */
 export interface UpdateFilesystem {
@@ -9633,9 +9673,12 @@ export interface UpdateFilesystem {
 	 * 
 	 * Devices mount the filesystem by name, so a rename moves the
 	 * mount on every device. A rename needs `filesystem:rename`, and
-	 * while implied group access is on `file:read` on the filesystem
-	 * too (403 otherwise): a group of its name reads it. Re-sending
-	 * the current name is no rename.
+	 * while implied group access is on every capability that access
+	 * hands out on the filesystem too (the naming rule, 403
+	 * otherwise): a group of its name reads it. Those are the
+	 * `reader` role's capabilities of a filesystem (`file:list`,
+	 * `file:read`, `filesystem:list`), all of which apply to devices
+	 * too. Re-sending the current name is no rename.
 	 */
 	name?: string;
 	/**
@@ -9721,14 +9764,19 @@ export interface UpdateFilesystem {
 	 * [crate::entities::filesystem::FilesystemRecord::checkpoint_retention]). `0`
 	 * keeps every checkpoint. At most `100000` (400). A lowered value
 	 * removes checkpoints at the next checkpoint of each secret or
-	 * file it applies to, not at once. Needs `filesystem:update`.
+	 * file it applies to, not at once. Needs `filesystem:update`; a
+	 * value other than `0` the filesystem does not hold yet also
+	 * needs `checkpoint:delete` on the whole filesystem (403), `0`
+	 * does not.
 	 */
 	checkpoint_retention?: number;
 	/**
 	 * Clear the own `checkpoint_retention`, back to inheriting
 	 * Cicada's
 	 * `default_checkpoint_retention`. Cannot be combined with
-	 * `checkpoint_retention` (400). Needs `filesystem:update`.
+	 * `checkpoint_retention` (400). Needs `filesystem:update`, and
+	 * `checkpoint:delete` on the whole filesystem while it holds a
+	 * value (403): the inherited one may be lower.
 	 */
 	clear_checkpoint_retention?: boolean;
 }
@@ -9822,14 +9870,20 @@ export interface UpdateNode {
 	 * [crate::entities::node::NodeEntity::checkpoint_retention]). `0`
 	 * keeps every checkpoint. At most `100000` (400). A lowered value
 	 * removes checkpoints at the next checkpoint of each secret or
-	 * file it applies to, not at once. Needs `file:update`.
+	 * file it applies to, not at once. Needs `file:update`; a value
+	 * other than `0` the node does not hold yet also needs
+	 * `checkpoint:delete` on its path (a folder: everything below it
+	 * too), where it ends up (403), `0` does not.
 	 */
 	checkpoint_retention?: number;
 	/**
 	 * Clear the own `checkpoint_retention`, back to inheriting
 	 * the nearest folder's above, else the filesystem's,
 	 * else Cicada's `default_checkpoint_retention`. Cannot be combined with
-	 * `checkpoint_retention` (400). Needs `file:update`.
+	 * `checkpoint_retention` (400). Needs `file:update`, and
+	 * `checkpoint:delete` on its path (a folder: everything below it
+	 * too) while the node holds a value (403): the inherited one may
+	 * be lower.
 	 */
 	clear_checkpoint_retention?: boolean;
 }
@@ -10414,14 +10468,18 @@ export interface UpdateSecret {
 	 * [crate::entities::secret::SecretEntity::checkpoint_retention]). `0`
 	 * keeps every checkpoint. At most `100000` (400). A lowered value
 	 * removes checkpoints at the next checkpoint of each secret or
-	 * file it applies to, not at once. Needs `secret:update`.
+	 * file it applies to, not at once. Needs `secret:update`; a
+	 * value other than `0` the secret does not hold yet also needs
+	 * `checkpoint:delete` on its environment (403), `0` does not.
 	 */
 	checkpoint_retention?: number;
 	/**
 	 * Clear the own `checkpoint_retention`, back to inheriting
 	 * the environment's, else Cicada's
 	 * `default_checkpoint_retention`. Cannot be combined with
-	 * `checkpoint_retention` (400). Needs `secret:update`.
+	 * `checkpoint_retention` (400). Needs `secret:update`, and
+	 * `checkpoint:delete` on its environment while the secret holds a
+	 * value (403): the inherited one may be lower.
 	 */
 	clear_checkpoint_retention?: boolean;
 }
