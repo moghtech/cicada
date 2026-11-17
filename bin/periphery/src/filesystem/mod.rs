@@ -2,6 +2,7 @@ use crate::options::{FilesystemMountOptions, MountKind};
 
 pub mod fuse;
 pub mod kubernetes;
+pub mod revoked;
 pub mod safe;
 pub mod target;
 pub mod tmpfs;

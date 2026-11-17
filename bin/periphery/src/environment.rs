@@ -39,6 +39,7 @@ use zeroize::Zeroizing;
 use crate::{
   config::periphery_config,
   filesystem::{
+    revoked,
     safe::{
       Dir, Kind, WriteHold, set_owner_perm, truncate_file,
       write_preserving_inode,
@@ -155,6 +156,8 @@ pub fn mount(
         clear_revoked(options, changes);
         Ok(())
       },
+      cleared: revoked::recorded(&options.local_mountpoint),
+      forget: || revoked::forget(&options.local_mountpoint),
     },
   )?;
 
@@ -182,14 +185,16 @@ fn probe(options: &EnvironmentMountOptions) -> anyhow::Result<()> {
 }
 
 /// The clear of a mount Core no longer serves its environments to
-/// (see [crate::mount::Revocation]): [clear], the shutdown's, which
-/// truncates the file (or every secret file of a directory) in
-/// place, recorded as a change of the target so the change hooks
-/// run.
+/// (see [crate::mount::Revocation]): its record beside the target
+/// first ([revoked::record_logged], so a refill after a restart
+/// runs the hooks), then [clear], the shutdown's, which truncates the file
+/// (or every secret file of a directory) in place, recorded as a
+/// change of the target so the change hooks run.
 fn clear_revoked(
   options: &EnvironmentMountOptions,
   changes: &mut SyncChanges,
 ) {
+  revoked::record_logged(&options.local_mountpoint);
   clear(options);
   changes.remove_entry(Path::new(""), true);
 }
@@ -485,7 +490,8 @@ fn mount_kubernetes(
   // will be.
   let kubernetes = crate::kubernetes::client()
     .context(crate::filesystem::Unrecoverable)?;
-  crate::kubernetes::block_on(kubernetes.check_object(target))?;
+  let cleared =
+    crate::kubernetes::block_on(kubernetes.check_object(target))?;
   crate::mount::target_set_up(&options.local_mountpoint);
 
   let trigger = crate::ws::register_trigger(None, true);
@@ -522,6 +528,11 @@ fn mount_kubernetes(
         *cache.borrow_mut() = Cache::default();
         crate::kubernetes::clear_revoked(kubernetes, target, changes)
       },
+      cleared,
+      // The record is an annotation of the object, which the sync
+      // that synced it dropped with the write (see
+      // crate::kubernetes::REVOKED_ANNOTATION).
+      forget: || Ok(()),
     },
   )?;
 
@@ -1498,6 +1509,119 @@ mod tests {
     );
     assert!(changes.changed() > 0);
 
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
+  /// The revocation clear of an env file or a secret directory
+  /// leaves its record beside the target, never among the secrets,
+  /// so the refill after a restart runs the change hooks: the apps
+  /// were restarted into the emptied target. After the shutdown's
+  /// clear there is no record, and the refill runs none (the
+  /// first-sync rule). Each run of the loop is one run of Periphery,
+  /// syncing the way the mount writes what it fetched.
+  #[test]
+  fn the_refill_after_a_revocation_clear_runs_the_hooks_across_a_restart()
+   {
+    use crate::mount::{
+      Revocation,
+      tests::{ScriptedPass, hook_runs, not_granted},
+    };
+    let root = temp_root("revoked-restart");
+    std::fs::create_dir_all(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    for (kind, rel) in [("env", "app.env"), ("dir", "secrets")] {
+      let options: &'static EnvironmentMountOptions =
+        Box::leak(Box::new(
+          EnvironmentMountOptions::parse(&format!(
+            "app/prod|kind={kind}|mount={}",
+            root.join(rel).display()
+          ))
+          .unwrap(),
+        ));
+      ensure_target(options).unwrap();
+      let mountpoint = &options.local_mountpoint;
+      let secret = || -> PathBuf {
+        match options.format {
+          EnvironmentFormat::Dir => mountpoint.join("DB_PASSWORD"),
+          _ => mountpoint.clone(),
+        }
+      };
+      let write = || -> ScriptedPass<'_> {
+        Box::new(move |changes| {
+          let target = Target::resolve(
+            mountpoint,
+            &periphery_config().default_mount_root,
+          )?;
+          if options.format == EnvironmentFormat::Dir {
+            write_dir_into(
+              &target.open_dir()?,
+              mountpoint,
+              &files(&[("DB_PASSWORD", "pw")]),
+              uid,
+              gid,
+              options.file_mode,
+              changes,
+            )
+          } else {
+            let outcome = write_preserving_inode(
+              &target.parent,
+              &target.name,
+              b"DB_PASSWORD=pw\n",
+              uid,
+              gid,
+              options.file_mode,
+            )?;
+            changes.record(Path::new(""), outcome, 15);
+            Ok(())
+          }
+        })
+      };
+      // Read as the mount reads it before its loop starts.
+      let revocation = || Revocation {
+        probe: || Err(not_granted()),
+        clear: |changes: &mut SyncChanges| {
+          clear_revoked(options, changes);
+          Ok(())
+        },
+        cleared: revoked::recorded(mountpoint),
+        forget: || revoked::forget(mountpoint),
+      };
+      let record = root.join(format!(".{rel}.cicada-revoked"));
+
+      // Filled (a fresh target: no hook), then refused: cleared in
+      // place, the hooks told, the record beside the target.
+      let runs = hook_runs(
+        vec![write(), Box::new(|_| Err(not_granted()))],
+        revocation(),
+      )
+      .unwrap();
+      assert_eq!(runs, 1, "{kind}: the clear");
+      assert_eq!(std::fs::read(secret()).unwrap(), b"", "{kind}");
+      assert!(record.is_file(), "{kind}");
+      if options.format == EnvironmentFormat::Dir {
+        assert_eq!(
+          std::fs::read_dir(mountpoint).unwrap().count(),
+          1,
+          "{kind}: the record is no secret"
+        );
+      }
+
+      // Restarted with the grant back: the refill runs the hooks,
+      // and the record goes.
+      let runs = hook_runs(vec![write()], revocation()).unwrap();
+      assert_eq!(runs, 1, "{kind}: the refill after a revocation");
+      assert_ne!(std::fs::read(secret()).unwrap(), b"", "{kind}");
+      assert!(!record.exists(), "{kind}");
+
+      // The shutdown's clear leaves no record: its refill runs no
+      // hook.
+      clear(options);
+      assert_eq!(std::fs::read(secret()).unwrap(), b"", "{kind}");
+      let runs = hook_runs(vec![write()], revocation()).unwrap();
+      assert_eq!(runs, 0, "{kind}: the refill after a shutdown");
+      assert!(!record.exists(), "{kind}");
+    }
     crate::tests::util::remove_tree(&root).unwrap();
   }
 

@@ -100,15 +100,14 @@ pub fn mount(
     crate::mount::Revocation {
       probe: || sync::fetch::probe(&options),
       clear: |changes: &mut crate::hooks::SyncChanges| {
-        // A fresh syncer, as after a restart over a cleared target:
-        // no base (the clear removes the persisted one), so the
-        // truncated files are never taken for local edits and
-        // pushed, and the refill pulls; the contents read go with
-        // it.
-        *syncer.borrow_mut() = sync::Syncer::new(&options, uid, gid);
-        clear::clear(&options.local_mountpoint);
-        changes.remove_entry(Path::new(""), true);
+        clear_revoked(&options, &syncer, uid, gid, changes);
         Ok(())
+      },
+      cleared: crate::filesystem::revoked::recorded(
+        &options.local_mountpoint,
+      ),
+      forget: || {
+        crate::filesystem::revoked::forget(&options.local_mountpoint)
       },
     },
   )?;
@@ -153,6 +152,30 @@ pub fn mount(
   }
 
   Ok(())
+}
+
+/// The clear of a mount Core no longer serves its filesystem to (see
+/// [crate::mount::Revocation]): its record beside the target first
+/// ([crate::filesystem::revoked]), then a fresh syncer, as after a
+/// restart over a cleared target: no base (the clear removes the
+/// persisted one), so the truncated files are never taken for local
+/// edits and pushed back to Cicada, emptying its files once the
+/// grant comes back, and the refill pulls; the contents read go with
+/// it. Then the shutdown's clear, recorded as a change of the target
+/// for the change hooks.
+fn clear_revoked<'a>(
+  options: &'a FilesystemMountOptions,
+  syncer: &std::cell::RefCell<sync::Syncer<'a>>,
+  uid: u32,
+  gid: u32,
+  changes: &mut crate::hooks::SyncChanges,
+) {
+  crate::filesystem::revoked::record_logged(
+    &options.local_mountpoint,
+  );
+  *syncer.borrow_mut() = sync::Syncer::new(options, uid, gid);
+  clear::clear(&options.local_mountpoint);
+  changes.remove_entry(Path::new(""), true);
 }
 
 /// Ensures the mountpoint is a RAM backed directory, mounting a

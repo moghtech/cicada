@@ -115,7 +115,8 @@ pub fn mount(
   // will be.
   let kubernetes =
     kubernetes::client().context(crate::filesystem::Unrecoverable)?;
-  kubernetes::block_on(kubernetes.check_object(target))?;
+  let cleared =
+    kubernetes::block_on(kubernetes.check_object(target))?;
   crate::mount::target_set_up(&options.local_mountpoint);
 
   let trigger = crate::ws::register_trigger(
@@ -155,6 +156,11 @@ pub fn mount(
         *cache.borrow_mut() = Cache::default();
         kubernetes::clear_revoked(kubernetes, target, changes)
       },
+      cleared,
+      // The record is an annotation of the object, which the sync
+      // that synced it dropped with the write (see
+      // kubernetes::REVOKED_ANNOTATION).
+      forget: || Ok(()),
     },
   )?;
 

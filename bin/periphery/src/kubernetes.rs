@@ -57,6 +57,16 @@ pub const ENVIRONMENTS_ANNOTATION: &str =
 pub const FILESYSTEM_ANNOTATION: &str =
   "cicada.moghtech.com/filesystem";
 pub const PATH_ANNOTATION: &str = "cicada.moghtech.com/path";
+/// The annotation of an object a revocation emptied ([clear_revoked]):
+/// the record that tells the refill after a Periphery restart from
+/// the first sync of an object nobody reads yet, so the refill runs
+/// the change hooks (see [crate::mount::Revocation::cleared]). The
+/// object's own metadata, never among the keys a pod reads: a
+/// Secret's or ConfigMap's annotations reach neither an `envFrom`
+/// nor a volume. Being Periphery's (its prefix), it goes with the
+/// next sync that writes the object, which writes the mount's own
+/// annotations and drops any other of Periphery's.
+pub const REVOKED_ANNOTATION: &str = "cicada.moghtech.com/revoked";
 /// What every annotation of Periphery's starts with: one an object
 /// carries that its mount no longer sets (a dropped `remote=`) is
 /// removed along with a sync.
@@ -397,17 +407,18 @@ impl Kubernetes {
   /// same answer. A refused request (the service account lacking a
   /// verb) is an ordinary failure, retried like an unreachable
   /// server: a Role fixed afterwards takes effect without a
-  /// restart.
+  /// restart. Returns whether the object carries the record of a
+  /// revocation clear ([REVOKED_ANNOTATION]).
   pub async fn check_object(
     &self,
     target: &ObjectTarget,
-  ) -> anyhow::Result<()> {
+  ) -> anyhow::Result<bool> {
     let what = format!("read of the {target}");
     let (status, body) = self
       .send(Method::GET, &target.path(), None, DEFAULT_TIMEOUT, &what)
       .await?;
     match status {
-      StatusCode::NOT_FOUND => Ok(()),
+      StatusCode::NOT_FOUND => Ok(false),
       status if status.is_success() => {
         let object: ObjectJson = serde_json::from_str(&body)
           .with_context(|| {
@@ -415,7 +426,13 @@ impl Kubernetes {
               "{what}: the Kubernetes API answered an unexpected body"
             )
           })?;
-        ensure_managed(&object, target)
+        ensure_managed(&object, target)?;
+        Ok(
+          object
+            .metadata
+            .annotations
+            .contains_key(REVOKED_ANNOTATION),
+        )
       }
       status => Err(refusal(&what, status, &body)),
     }
@@ -1070,19 +1087,35 @@ pub fn default_secret_name(
 /// The clear of a mount Core no longer serves what it delivers to
 /// (see [crate::mount::Revocation]): the object written without a
 /// key, as a sync of nothing writes it ([Kubernetes::sync_object],
-/// recording each key removed). The shutdown leaves the object as
-/// it is, for the pods to keep their contents across a restart; a
-/// refusal is no restart. A failed write is the error, for the next
-/// refused pass to try again.
+/// recording each key removed), and with its record
+/// ([REVOKED_ANNOTATION]) in the same write, so an emptied object
+/// always carries it. The shutdown leaves the object as it is, for
+/// the pods to keep their contents across a restart; a refusal is no
+/// restart. A failed write is the error, for the next refused pass
+/// to try again.
 pub fn clear_revoked(
   kubernetes: &Kubernetes,
   target: &ObjectTarget,
   changes: &mut SyncChanges,
 ) -> anyhow::Result<()> {
-  if block_on(kubernetes.sync_object(target, &[], changes))? {
+  if block_on(kubernetes.sync_object(&revoked(target), &[], changes))?
+  {
     info!("Emptied the {target}");
   }
   Ok(())
+}
+
+/// `target` as its revocation clear writes it: with
+/// [REVOKED_ANNOTATION], valued with when (RFC 3339, UTC), for an
+/// operator reading the object.
+fn revoked(target: &ObjectTarget) -> ObjectTarget {
+  let mut revoked = target.clone();
+  revoked.annotations.push((
+    REVOKED_ANNOTATION,
+    chrono::Utc::now()
+      .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+  ));
+  revoked
 }
 
 /// Runs `fut` from a blocking thread (the mount loops run on tokio's
@@ -1381,6 +1414,97 @@ mod tests {
       assert!(e.downcast_ref::<Unrecoverable>().is_none(), "{e:#}");
       assert!(format!("{e:#}").contains(code), "{e:#}");
     }
+  }
+
+  /// A revocation empties the object and annotates it in the same
+  /// write ([REVOKED_ANNOTATION]): the record the check of the next
+  /// start finds, so the refill runs the change hooks (it holds no
+  /// key the object held, so the first-sync rule alone would run
+  /// none). The sync that refills the object drops the annotation,
+  /// which a check then no longer finds.
+  #[tokio::test]
+  async fn a_revocation_annotates_the_object_it_empties() {
+    let filled =
+      secret_json(true, "Opaque", &[("DB_PASSWORD", "pw")]);
+    let emptied: &'static str = Box::leak(
+      json!({
+        "metadata": {
+          "name": "app-prod",
+          "namespace": "apps",
+          "resourceVersion": "43",
+          "labels": { MANAGED_BY_LABEL: MANAGED_BY },
+          "annotations": {
+            ENVIRONMENTS_ANNOTATION: "app/prod",
+            REVOKED_ANNOTATION: "2026-11-16T00:00:00Z",
+          },
+        },
+        "type": "Opaque",
+        "data": {},
+      })
+      .to_string()
+      .into_boxed_str(),
+    );
+    let (api, mut seen) = serve(vec![
+      (200, filled),
+      (200, "{}"),
+      (200, emptied),
+      (200, emptied),
+      (200, "{}"),
+      (200, filled),
+      (404, "{}"),
+    ])
+    .await;
+    let kubernetes = client(&api, "revoked");
+
+    // The clear: no key, the record in the same write.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync_object(&revoked(&target()), &[], &mut changes)
+        .await
+        .unwrap()
+    );
+    assert_eq!(changes.removed, 1);
+    seen.recv().await.unwrap();
+    let patch = seen.recv().await.unwrap();
+    let body: Value = serde_json::from_str(&patch.body).unwrap();
+    assert_eq!(body["data"], json!({ "DB_PASSWORD": null }));
+    let annotations = &body["metadata"]["annotations"];
+    assert_eq!(annotations[ENVIRONMENTS_ANNOTATION], "app/prod");
+    assert!(annotations[REVOKED_ANNOTATION].is_string(), "{body}");
+
+    // The next start's check finds the record.
+    assert!(kubernetes.check_object(&target()).await.unwrap());
+    seen.recv().await.unwrap();
+
+    // The refill: every key created (no hook by the first-sync rule
+    // alone), and the record dropped with the write.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync_object(
+          &target(),
+          &entries(&[("DB_PASSWORD", "pw")]),
+          &mut changes
+        )
+        .await
+        .unwrap()
+    );
+    assert!(changes.changed() > 0 && !changes.fires(true));
+    seen.recv().await.unwrap();
+    let patch = seen.recv().await.unwrap();
+    let body: Value = serde_json::from_str(&patch.body).unwrap();
+    assert_eq!(
+      body["metadata"]["annotations"],
+      json!({
+        ENVIRONMENTS_ANNOTATION: "app/prod",
+        REVOKED_ANNOTATION: null,
+      })
+    );
+
+    // Refilled, or missing: no record.
+    assert!(!kubernetes.check_object(&target()).await.unwrap());
+    assert!(!kubernetes.check_object(&target()).await.unwrap());
   }
 
   /// A Secret without the managed-by label is never rewritten, and

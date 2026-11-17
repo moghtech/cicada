@@ -455,7 +455,16 @@ impl<'a> Syncer<'a> {
     &mut self,
     changes: &mut SyncChanges,
   ) -> anyhow::Result<SyncOutcome> {
-    let Some(remote) = fetch::fetch(self.options, &mut self.cache)?
+    self.sync_with(&mut Core, changes)
+  }
+
+  /// [Syncer::sync] against `cicada`.
+  fn sync_with(
+    &mut self,
+    cicada: &mut dyn Cicada,
+    changes: &mut SyncChanges,
+  ) -> anyhow::Result<SyncOutcome> {
+    let Some(remote) = cicada.fetch(self.options, &mut self.cache)?
     else {
       // A single file target too large to fetch (warned about):
       // left as it is, and so is the base.
@@ -487,7 +496,7 @@ impl<'a> Syncer<'a> {
 
         let mut unpushable = None;
         let scan =
-          self.push_tree(&root, base, &tree, &mut unpushable);
+          self.push_tree(cicada, &root, base, &tree, &mut unpushable);
         // Also when the push failed: they were never part of it.
         if let Some(found) = unpushable {
           warn_unpushable(
@@ -501,7 +510,7 @@ impl<'a> Syncer<'a> {
         if scan.as_ref().is_some_and(|scan| scan.pushed) {
           // Re-fetch so server assigned ids / inodes
           // of pushed nodes are reflected.
-          tree = match fetch::fetch(self.options, &mut self.cache)? {
+          tree = match cicada.fetch(self.options, &mut self.cache)? {
             Some(Remote::Tree(tree)) => tree,
             Some(Remote::File(_)) | None => {
               return Err(anyhow::anyhow!(
@@ -557,10 +566,10 @@ impl<'a> Syncer<'a> {
           _ => None,
         };
 
-        let scan = self.push_file(base, &node, &target)?;
+        let scan = self.push_file(cicada, base, &node, &target)?;
 
         if scan.as_ref().is_some_and(|scan| scan.pushed) {
-          node = match fetch::fetch(self.options, &mut self.cache)? {
+          node = match cicada.fetch(self.options, &mut self.cache)? {
             Some(Remote::File(node)) => node,
             Some(Remote::Tree(_)) => {
               return Err(anyhow::anyhow!(
@@ -636,7 +645,7 @@ impl<'a> Syncer<'a> {
     if !self.options.rw {
       return Ok(());
     }
-    match (&self.base, fetch::fetch(self.options, &mut self.cache)?) {
+    match (&self.base, Core.fetch(self.options, &mut self.cache)?) {
       (Some(Remote::Tree(base)), Some(Remote::Tree(remote))) => {
         let root = super::resolve_target(self.options)?
           .open_dir()
@@ -647,6 +656,7 @@ impl<'a> Syncer<'a> {
             )
           })?;
         self.push_tree(
+          &mut Core,
           &root,
           Some(&base.nodes),
           &remote,
@@ -655,7 +665,7 @@ impl<'a> Syncer<'a> {
       }
       (Some(Remote::File(base)), Some(Remote::File(remote))) => {
         let target = super::resolve_target(self.options)?;
-        self.push_file(Some(base), &remote, &target)?;
+        self.push_file(&mut Core, Some(base), &remote, &target)?;
       }
       _ => {}
     }
@@ -672,6 +682,7 @@ impl<'a> Syncer<'a> {
   /// whatever the push does next.
   fn push_tree(
     &self,
+    cicada: &mut dyn Cicada,
     root: &Dir,
     base: Option<&HashMap<PathBuf, RemoteNode>>,
     remote: &RemoteTree,
@@ -689,9 +700,10 @@ impl<'a> Syncer<'a> {
     *unpushable = Some(found);
     let ops = plan::plan(base, &local, remote);
     let limit = self.scan_limit();
-    let outcome = self.execute_ops(remote, ops, &|rel: &Path| {
-      read_file(root, rel, limit)
-    })?;
+    let outcome =
+      self.execute_ops(cicada, remote, ops, &|rel: &Path| {
+        read_file(root, rel, limit)
+      })?;
     Ok(Some(TreeScan {
       local,
       pushed: outcome.pushed,
@@ -703,6 +715,7 @@ impl<'a> Syncer<'a> {
   /// target reached at `target`.
   fn push_file(
     &self,
+    cicada: &mut dyn Cicada,
     base: Option<&RemoteNode>,
     remote: &RemoteNode,
     target: &Target,
@@ -725,9 +738,10 @@ impl<'a> Syncer<'a> {
       nodes: HashMap::new(),
     };
     let limit = self.scan_limit();
-    let outcome = self.execute_ops(&tree, ops, &|_: &Path| {
-      read_file(&target.parent, Path::new(&target.name), limit)
-    })?;
+    let outcome =
+      self.execute_ops(cicada, &tree, ops, &|_: &Path| {
+        read_file(&target.parent, Path::new(&target.name), limit)
+      })?;
     Ok(Some(FileScan {
       local,
       pushed: outcome.pushed,
@@ -745,6 +759,7 @@ impl<'a> Syncer<'a> {
   /// through `read` (see [push::ReadLocal]).
   fn execute_ops(
     &self,
+    cicada: &mut dyn Cicada,
     remote: &RemoteTree,
     ops: Vec<plan::Op>,
     read: push::ReadLocal,
@@ -757,7 +772,50 @@ impl<'a> Syncer<'a> {
       self.options.name,
       ops.len()
     );
-    push::execute(self.options, remote, ops, read)
+    cicada.push(self.options, remote, ops, read)
+  }
+}
+
+/// What a pass asks of Cicada: the tree, fetched ([fetch::fetch]),
+/// and a plan, pushed ([push::execute]). Core's api ([Core]) outside
+/// the tests, which serve a tree of their own and keep what a pass
+/// would have pushed.
+trait Cicada {
+  fn fetch(
+    &mut self,
+    options: &FilesystemMountOptions,
+    cache: &mut ContentCache,
+  ) -> anyhow::Result<Option<Remote>>;
+
+  fn push(
+    &mut self,
+    options: &FilesystemMountOptions,
+    remote: &RemoteTree,
+    ops: Vec<plan::Op>,
+    read: push::ReadLocal,
+  ) -> anyhow::Result<push::PushOutcome>;
+}
+
+/// Cicada Core, over the mount's transport.
+struct Core;
+
+impl Cicada for Core {
+  fn fetch(
+    &mut self,
+    options: &FilesystemMountOptions,
+    cache: &mut ContentCache,
+  ) -> anyhow::Result<Option<Remote>> {
+    fetch::fetch(options, cache)
+  }
+
+  fn push(
+    &mut self,
+    options: &FilesystemMountOptions,
+    remote: &RemoteTree,
+    ops: Vec<plan::Op>,
+    read: push::ReadLocal,
+  ) -> anyhow::Result<push::PushOutcome> {
+    push::execute(options, remote, ops, read)
   }
 }
 
@@ -829,6 +887,126 @@ mod tests {
     },
     *,
   };
+
+  /// A Cicada serving one tree, keeping what a pass would push.
+  struct Served<'a> {
+    tree: &'a dyn Fn() -> RemoteTree,
+    pushed: Vec<String>,
+  }
+
+  impl Cicada for Served<'_> {
+    fn fetch(
+      &mut self,
+      _: &FilesystemMountOptions,
+      _: &mut ContentCache,
+    ) -> anyhow::Result<Option<Remote>> {
+      Ok(Some(Remote::Tree((self.tree)())))
+    }
+
+    fn push(
+      &mut self,
+      _: &FilesystemMountOptions,
+      _: &RemoteTree,
+      ops: Vec<Op>,
+      _: push::ReadLocal,
+    ) -> anyhow::Result<push::PushOutcome> {
+      self.pushed.extend(ops.iter().map(|op| format!("{op:?}")));
+      Ok(push::PushOutcome::default())
+    }
+  }
+
+  /// The revocation clear of an rw mount truncates every file and
+  /// removes the persisted base. Its refill, once the grant is back,
+  /// pulls Cicada's contents, unchanged, and pushes nothing: the
+  /// clear starts a fresh syncer, which has no base to take the
+  /// truncated files for local edits by. Kept, the old one's base
+  /// planned an empty `UpdateData` for each file, emptying them in
+  /// Cicada. Whole passes against a served tree, on a tmpfs (the
+  /// clear empties nothing else).
+  #[test]
+  fn an_rw_mounts_revocation_clear_pushes_nothing_back() {
+    let base = temp_root("revoked-rw");
+    if !crate::filesystem::target::on_tmpfs(
+      Dir::open(&base).unwrap().as_file(),
+    )
+    .unwrap()
+    {
+      eprintln!("the temp dir is no tmpfs, which the clear needs");
+      std::fs::remove_dir_all(&base).unwrap();
+      return;
+    }
+    let mountpoint = base.join("mount");
+    let options = FilesystemMountOptions {
+      // The base persisted in the mount too, which the clear must
+      // remove first.
+      clear_on_shutdown: false,
+      ..options(mountpoint.clone())
+    };
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let tree = || RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("a.txt"), remote(file(0o600, "secret a"), 2)),
+        (PathBuf::from("sub"), remote(folder(), 3)),
+        (
+          PathBuf::from("sub/b.txt"),
+          remote(file(0o600, "secret b"), 4),
+        ),
+      ]),
+    };
+    let mut cicada = Served {
+      tree: &tree,
+      pushed: Vec::new(),
+    };
+    let read =
+      |rel: &str| std::fs::read(mountpoint.join(rel)).unwrap();
+    let syncer =
+      std::cell::RefCell::new(Syncer::new(&options, uid, gid));
+
+    // Synced twice: filled, then a pass with a base to diff against.
+    for _ in 0..2 {
+      syncer
+        .borrow_mut()
+        .sync_with(&mut cicada, &mut SyncChanges::default())
+        .unwrap();
+    }
+    assert_eq!(read("a.txt"), b"secret a");
+    assert!(mountpoint.join(base_file_name(None)).is_file());
+
+    // Revoked: the files truncated, the base removed.
+    let mut cleared = SyncChanges::default();
+    super::super::clear_revoked(
+      &options,
+      &syncer,
+      uid,
+      gid,
+      &mut cleared,
+    );
+    assert!(cleared.changed() > 0);
+    assert_eq!(read("a.txt"), b"");
+    assert_eq!(read("sub/b.txt"), b"");
+    assert!(!mountpoint.join(base_file_name(None)).exists());
+
+    // The grant back, Cicada as it was: pulled, nothing pushed.
+    let mut refill = SyncChanges::default();
+    syncer
+      .borrow_mut()
+      .sync_with(&mut cicada, &mut refill)
+      .unwrap();
+    assert_eq!(cicada.pushed, Vec::<String>::new());
+    assert_eq!(read("a.txt"), b"secret a");
+    assert_eq!(read("sub/b.txt"), b"secret b");
+    assert!(refill.changed() > 0);
+    // And the next pass has nothing to push either.
+    syncer
+      .borrow_mut()
+      .sync_with(&mut cicada, &mut SyncChanges::default())
+      .unwrap();
+    assert_eq!(cicada.pushed, Vec::<String>::new());
+
+    crate::tests::util::remove_tree(&base).unwrap();
+  }
 
   /// A node named like an editor scratch file or one of
   /// Periphery's own (`a~`, a folder `d.swp`) is reserved for the

@@ -124,20 +124,36 @@ pub struct SyncLabel<'a> {
 
 /// What a mount does when Core no longer serves what it delivers,
 /// see [run_sync_loop].
-pub struct Revocation<P, C> {
+pub struct Revocation<P, C, F> {
   /// Asks Core again for the mount's own subject (its filesystem,
   /// its environments): an `Err` Core refuses it with
   /// ([crate::api::refused]) confirms the revocation. A pass also
   /// fails with a `404` when a file goes while it reads the tree,
   /// which says nothing of the mount.
   pub probe: P,
-  /// Empties the target the way the shutdown does ([Mount::clear]:
-  /// files truncated in place; a Kubernetes object, which the
-  /// shutdown leaves, written empty), forgets what the mount holds
-  /// of it in memory, and records the change. An `Err` (the object
-  /// could not be written) leaves the clear to the next refused
-  /// pass.
+  /// Records the clear where a restart finds it ([Self::cleared]),
+  /// then empties the target the way the shutdown does
+  /// ([Mount::clear]: files truncated in place; a Kubernetes object,
+  /// which the shutdown leaves, written empty), forgets what the
+  /// mount holds of it in memory, and records the change. An `Err`
+  /// (the object could not be written) leaves the clear to the next
+  /// refused pass. A record that cannot be written is logged, and
+  /// the clear goes on: it only decides the hooks of a refill after
+  /// a restart.
   pub clear: C,
+  /// Whether a revocation clear emptied the target and no pass
+  /// synced it since, in this process or one before it: the record
+  /// [Self::clear] leaves (a file beside the target, see
+  /// [crate::filesystem::revoked]; an annotation on a Kubernetes
+  /// object), read before the loop starts. The refill is then a
+  /// change the apps must hear of, though it is this process's
+  /// first sync: they were restarted into the emptied target. The
+  /// shutdown clear leaves no record, so the refill after it runs
+  /// no hook (see [SyncChanges::fires]).
+  pub cleared: bool,
+  /// Removes that record once a pass synced the target. An `Err` is
+  /// logged, and tried again after the next pass that syncs.
+  pub forget: F,
 }
 
 /// Drives one mount's sync loop until shutdown: sync, then sleep
@@ -167,16 +183,50 @@ pub struct Revocation<P, C> {
 /// is a change, so the change hooks run (restarting the apps into
 /// the empty target), once per refusal; the loop then waits for the
 /// grant to come back (a change event, or the reconcile interval),
-/// whose sync fills the target again and runs the hooks again. A
-/// refused device, an expired key, an unreachable Core and every
-/// other failure keep the last synced contents, as before.
+/// whose sync fills the target again and runs the hooks again, also
+/// after a restart in between ([Revocation::cleared]). A refused
+/// device, an expired key, an unreachable Core and every other
+/// failure keep the last synced contents, as before.
 #[allow(clippy::too_many_arguments)]
 pub fn run_sync_loop(
+  label: SyncLabel<'_>,
+  transport: crate::options::Transport,
+  sync_interval: Duration,
+  trigger: &crate::ws::MountTrigger,
+  ready: &crate::ready::Token,
+  pending: &mut SyncChanges,
+  sync: impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
+  on_synced: impl FnMut(),
+  revocation: Revocation<
+    impl FnMut() -> anyhow::Result<()>,
+    impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
+    impl FnMut() -> anyhow::Result<()>,
+  >,
+) -> anyhow::Result<()> {
+  let mount = label.mount;
+  sync_loop(
+    label,
+    transport,
+    sync_interval,
+    trigger,
+    ready,
+    pending,
+    sync,
+    on_synced,
+    revocation,
+    || crate::hooks::changed(mount),
+    crate::should_shutdown,
+  )
+}
+
+/// [run_sync_loop], with what it does outside the mount given:
+/// `notify` tells the change hooks the mount changed, and the loop
+/// ends once `stop` holds (the shutdown). The tests count the hook
+/// runs, and end the loop once their passes ran.
+#[allow(clippy::too_many_arguments)]
+fn sync_loop(
   SyncLabel {
-    desc,
-    kind,
-    name,
-    mount,
+    desc, kind, name, ..
   }: SyncLabel<'_>,
   transport: crate::options::Transport,
   sync_interval: Duration,
@@ -188,21 +238,35 @@ pub fn run_sync_loop(
   Revocation {
     mut probe,
     mut clear,
+    cleared,
+    mut forget,
   }: Revocation<
     impl FnMut() -> anyhow::Result<()>,
     impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
+    impl FnMut() -> anyhow::Result<()>,
   >,
+  mut notify: impl FnMut(),
+  stop: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
   let mut synced = false;
   // Whether the target was cleared for a refusal since the last
   // successful pass: one clear (and one hook run) per refusal.
   let mut revoked = false;
+  // Whether the record of a revocation clear is there (see
+  // Revocation::cleared): the refill is a change for the hooks even
+  // as the first sync, and the record goes once a pass synced.
+  let mut recorded = cleared;
+  if recorded {
+    info!(
+      "{desc}: a revocation emptied the target before this start | its refill runs the change hooks"
+    );
+  }
   // Why the pass runs: the first at startup, then the trigger's
   // wake (a change event, the reconcile interval), or the short
   // wait after a failure.
   let mut wake = "startup";
   loop {
-    if crate::should_shutdown() {
+    if stop() {
       break;
     }
 
@@ -249,30 +313,35 @@ pub fn run_sync_loop(
     if !matches!(revoked_now, Revoked::No) {
       let error = result.as_ref().err().map(|e| format!("{e:#}"));
       let error = error.unwrap_or_default();
-      let cleared = match revoked_now {
-        Revoked::Cleared(cleared) => {
+      let changed = match revoked_now {
+        Revoked::Cleared(changed) => {
           warn!(
             "{desc}: Core no longer serves what the mount delivers (not granted, or gone), cleared the target | {error}"
           );
-          Some(cleared)
+          Some(changed)
         }
-        Revoked::ClearFailed(cleared, e) => {
+        Revoked::ClearFailed(changed, e) => {
           error!(
             "{desc}: Core no longer serves what the mount delivers (not granted, or gone), and clearing the target failed, trying again on the next pass | {error} | {e:#}"
           );
-          Some(cleared)
+          Some(changed)
         }
         _ => {
           debug!("{desc}: still refused, the target stays cleared");
           None
         }
       };
+      // The clear writes its record first, also when emptying the
+      // target failed after it: the pass that syncs removes it.
+      if changed.is_some() {
+        recorded = true;
+      }
       // What the clear changed, also part way: the apps restart
       // into it.
-      if cleared.is_some_and(|cleared| cleared.changed() > 0)
+      if changed.is_some_and(|changed| changed.changed() > 0)
         && !crate::should_shutdown()
       {
-        crate::hooks::changed(mount);
+        notify();
       }
       // The target holds the answer now, an empty one, rather than
       // stale contents to hide behind the caller's backoff: the
@@ -302,6 +371,7 @@ pub fn run_sync_loop(
       result,
       transport,
       crate::should_shutdown(),
+      recorded,
     )? {
       Pass::Failed {
         unreachable: true,
@@ -325,17 +395,17 @@ pub fn run_sync_loop(
       Pass::Synced {
         changes,
         first,
-        notify,
+        notify: notifies,
       } => {
         revoked = false;
         ready.ready();
         // Outside the pass's span on purpose: a hook run is
         // coalesced over several mounts and has no single parent.
-        if notify {
+        if notifies {
           debug!(
             "{desc}: contents changed ({changes}), notifying the change hooks"
           );
-          crate::hooks::changed(mount);
+          notify();
         } else if first
           && changes.changed() > 0
           && !crate::should_shutdown()
@@ -343,6 +413,17 @@ pub fn run_sync_loop(
           debug!(
             "{desc}: first sync changed a cleared or fresh target ({changes}), not notifying the change hooks"
           );
+        }
+        // After the hooks were told: a crash in between leaves the
+        // record, and the next start's refill (changing nothing by
+        // then) runs no hook either way.
+        if recorded {
+          match forget() {
+            Ok(()) => recorded = false,
+            Err(e) => warn!(
+              "{desc}: Failed to remove the record of the revocation clear, trying again after the next sync | {e:#}"
+            ),
+          }
         }
         on_synced();
         false
@@ -450,15 +531,19 @@ enum Pass {
 /// on a failure. An error before the first success is returned, for
 /// the caller's backoff. On a success, the hooks are notified when
 /// [SyncChanges::fires] (the first-sync rule) and the process is
-/// not shutting down. After a failure a retry comes soon, except
-/// when Core is unreachable over the websocket, whose reconnect
-/// wakes the loop instead.
+/// not shutting down. The first sync of a target a revocation
+/// emptied (`revoked`, see [Revocation::cleared]) is held to the
+/// rule of any later one: the apps were restarted into the empty
+/// target, the refill is news to them. After a failure a retry
+/// comes soon, except when Core is unreachable over the websocket,
+/// whose reconnect wakes the loop instead.
 fn after_pass(
   synced: &mut bool,
   pending: &mut SyncChanges,
   result: anyhow::Result<()>,
   transport: crate::options::Transport,
   shutting_down: bool,
+  revoked: bool,
 ) -> anyhow::Result<Pass> {
   match result {
     Err(e) if !*synced => Err(e),
@@ -475,7 +560,7 @@ fn after_pass(
       let first = !*synced;
       *synced = true;
       let changes = std::mem::take(pending);
-      let notify = changes.fires(first) && !shutting_down;
+      let notify = changes.fires(first && !revoked) && !shutting_down;
       Ok(Pass::Synced {
         changes,
         first,
@@ -1107,10 +1192,196 @@ fn clear_set_up(mounts: &[Mount]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
 
   use crate::{filesystem::safe::WriteOutcome, options::Transport};
+
+  /// One pass of a scripted mount: what its sync does.
+  pub(crate) type ScriptedPass<'a> =
+    Box<dyn FnOnce(&mut SyncChanges) -> anyhow::Result<()> + 'a>;
+
+  /// Runs the sync loop of a mount ([sync_loop]) over `passes`, one
+  /// sync each, in order, as a mount's thread runs it, and ends it
+  /// once they all ran: a run of Periphery, from its start to its
+  /// stop. Returns how often the loop told the change hooks the
+  /// mount changed. The waits between passes are a few
+  /// milliseconds; nothing global is touched (readiness, hooks,
+  /// shutdown).
+  pub(crate) fn hook_runs<'a>(
+    passes: Vec<ScriptedPass<'a>>,
+    revocation: Revocation<
+      impl FnMut() -> anyhow::Result<()>,
+      impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
+      impl FnMut() -> anyhow::Result<()>,
+    >,
+  ) -> anyhow::Result<usize> {
+    let options = crate::tests::util::filesystem_options(
+      PathBuf::from("/nonexistent/scripted"),
+    );
+    let mount = MountRef::filesystem(&options);
+    let trigger = crate::ws::register_trigger(None, false);
+    let total = passes.len();
+    let mut passes = passes.into_iter();
+    let ran = std::cell::Cell::new(0);
+    let runs = std::cell::Cell::new(0);
+    sync_loop(
+      SyncLabel {
+        desc: "[TEST] scripted",
+        kind: "test",
+        name: "scripted",
+        mount: &mount,
+      },
+      Transport::Ws,
+      Duration::from_millis(5),
+      &trigger,
+      crate::ready::Token::reported("scripted"),
+      &mut SyncChanges::default(),
+      |changes| {
+        ran.set(ran.get() + 1);
+        passes.next().expect("a pass more than scripted")(changes)
+      },
+      || {},
+      revocation,
+      || runs.set(runs.get() + 1),
+      || ran.get() >= total,
+    )?;
+    Ok(runs.get())
+  }
+
+  /// Core's 403 for what a mount delivers, which the scripted
+  /// probes answer too.
+  pub(crate) fn not_granted() -> anyhow::Error {
+    crate::api::tests::core_answer(
+      cicada_client::reqwest::StatusCode::FORBIDDEN,
+      "Permission denied: this needs the 'secret:read' capability",
+    )
+  }
+
+  /// A refill of an emptied target: its file written again.
+  fn refill(changes: &mut SyncChanges) -> anyhow::Result<()> {
+    changes.record(
+      Path::new(""),
+      WriteOutcome::Replaced {
+        previous_empty: true,
+      },
+      9,
+    );
+    Ok(())
+  }
+
+  /// The two hook runs of a revocation, in one run of Periphery:
+  /// the clear (the apps restart into the emptied target), and the
+  /// refill once the grant is back (they restart into the secrets).
+  /// The record the clear writes is removed by the pass that synced,
+  /// once, and a pass in between still refused clears nothing again.
+  #[test]
+  fn a_revocation_runs_the_hooks_at_the_clear_and_at_the_refill() {
+    let records = std::cell::Cell::new(0);
+    let forgotten = std::cell::Cell::new(0);
+    let runs = hook_runs(
+      vec![
+        Box::new(|changes| {
+          refill(changes)?;
+          // The first sync of a fresh target: no hook.
+          Ok(())
+        }),
+        Box::new(|_| Err(not_granted())),
+        Box::new(|_| Err(not_granted())),
+        Box::new(refill),
+        Box::new(|_| Ok(())),
+      ],
+      Revocation {
+        probe: || Err(not_granted()),
+        clear: |changes: &mut SyncChanges| {
+          records.set(records.get() + 1);
+          changes.remove_entry(Path::new(""), true);
+          Ok(())
+        },
+        cleared: false,
+        forget: || {
+          forgotten.set(forgotten.get() + 1);
+          Ok(())
+        },
+      },
+    )
+    .unwrap();
+    assert_eq!(runs, 2, "the clear and the refill");
+    assert_eq!(records.get(), 1, "one clear per refusal");
+    assert_eq!(forgotten.get(), 1, "the record goes once");
+  }
+
+  /// A revocation clear's record outlives the process: the next
+  /// start (a new loop) finds it, and the refill of the emptied
+  /// target runs the hooks, though it is that start's first sync.
+  /// After a plain shutdown clear there is no record: the refill
+  /// runs none, as the e2e pins ("the refill after a clearing
+  /// shutdown is not a change").
+  #[test]
+  fn the_refill_after_a_restart_runs_the_hooks_only_after_a_revocation()
+   {
+    let recorded = std::cell::Cell::new(false);
+    let revocation = |cleared: bool| Revocation {
+      probe: || Err(not_granted()),
+      clear: |changes: &mut SyncChanges| {
+        recorded.set(true);
+        changes.remove_entry(Path::new(""), true);
+        Ok(())
+      },
+      cleared,
+      forget: || {
+        recorded.set(false);
+        Ok(())
+      },
+    };
+    // A run which synced, then was refused: cleared, the hooks run.
+    let runs = hook_runs(
+      vec![Box::new(refill), Box::new(|_| Err(not_granted()))],
+      revocation(recorded.get()),
+    )
+    .unwrap();
+    assert_eq!(runs, 1);
+    assert!(recorded.get());
+    // Restarted, the grant back: the refill runs the hooks, and the
+    // record goes.
+    let runs =
+      hook_runs(vec![Box::new(refill)], revocation(recorded.get()))
+        .unwrap();
+    assert_eq!(runs, 1, "the refill after a revocation clear");
+    assert!(!recorded.get());
+    // Restarted after the shutdown's clear: the refill runs none.
+    let runs =
+      hook_runs(vec![Box::new(refill)], revocation(recorded.get()))
+        .unwrap();
+    assert_eq!(runs, 0, "the refill after a shutdown clear");
+    // Restarted with the record, nothing to refill (a run synced
+    // the target, and stopped before it removed the record): no
+    // hook, and the record goes.
+    recorded.set(true);
+    let runs =
+      hook_runs(vec![Box::new(|_| Ok(()))], revocation(true))
+        .unwrap();
+    assert_eq!(runs, 0);
+    assert!(!recorded.get());
+    // A record that cannot be removed is tried again after the
+    // next pass that synced, and never fails the mount.
+    let attempts = std::cell::Cell::new(0);
+    let runs = hook_runs(
+      vec![Box::new(refill), Box::new(|_| Ok(()))],
+      Revocation {
+        probe: || Err(not_granted()),
+        clear: |_: &mut SyncChanges| Ok(()),
+        cleared: true,
+        forget: || {
+          attempts.set(attempts.get() + 1);
+          Err(anyhow::anyhow!("read-only file system"))
+        },
+      },
+    )
+    .unwrap();
+    assert_eq!(runs, 1);
+    assert_eq!(attempts.get(), 2);
+  }
 
   /// [after_pass] of `result`, expecting a pass the loop goes on
   /// from.
@@ -1121,8 +1392,15 @@ mod tests {
     transport: Transport,
     shutting_down: bool,
   ) -> Pass {
-    after_pass(synced, pending, result, transport, shutting_down)
-      .unwrap()
+    after_pass(
+      synced,
+      pending,
+      result,
+      transport,
+      shutting_down,
+      false,
+    )
+    .unwrap()
   }
 
   fn created(pending: &mut SyncChanges, path: &str) {
@@ -1141,6 +1419,7 @@ mod tests {
       &mut pending,
       Err(anyhow::anyhow!("boom")),
       Transport::Ws,
+      false,
       false,
     )
     .unwrap_err();

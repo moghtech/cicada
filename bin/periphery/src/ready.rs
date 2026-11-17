@@ -164,6 +164,18 @@ impl Token {
     }))
   }
 
+  /// A token that reported ready already, for the tests driving a
+  /// mount's sync loop: its [Token::ready] counts nothing down, so
+  /// it never races the readiness test over the process global
+  /// count.
+  #[cfg(test)]
+  pub fn reported(label: &str) -> &'static Self {
+    Box::leak(Box::new(Token {
+      label: label.to_string(),
+      marked: AtomicBool::new(true),
+    }))
+  }
+
   pub fn ready(&self) {
     if self.marked.swap(true, Ordering::SeqCst) {
       return;
