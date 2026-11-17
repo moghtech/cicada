@@ -13,7 +13,11 @@ use crate::{
     requirement::environment_update,
     write::{
       WriteArgs,
-      checkpoint::{checked_retention, checked_retention_update},
+      checkpoint::{
+        checked_retention, checked_retention_update,
+        created_retention_removes, retention_refused,
+        retention_removes,
+      },
       ensure_may_attach_key, in_request_order, restore_all_in_tx,
     },
   },
@@ -102,6 +106,20 @@ impl Resolve<WriteArgs> for CreateEnvironment {
     refuse_nul("description", &self.description)?;
     checked_retention(self.checkpoint_retention)?;
     resolve_parent(&access, &mut self.parent).await?;
+    // A finite retention removes the checkpoints of the secrets the
+    // environment will hold: `checkpoint:delete` on it, which a new
+    // environment is under through a subtree entry above it (or every
+    // environment), see retention_removes.
+    if created_retention_removes(self.checkpoint_retention)
+      && !access.allows_new_environment(
+        Capability::CheckpointDelete,
+        self.parent.as_ref(),
+      )
+    {
+      return Err(retention_refused(
+        "every environment below the new one's parent",
+      ));
+    }
     // A chosen key needs attaching. The default key does not: it is
     // where every environment lands without a choice.
     if let Some(key) = &self.encryption_key {
@@ -198,6 +216,20 @@ impl Resolve<WriteArgs> for UpdateEnvironment {
       || retention
     {
       access.ensure(Capability::EnvironmentUpdate, &self.id)?;
+    }
+    // A finite retention, or a clear, removes the checkpoints of the
+    // environment's secrets (see retention_removes).
+    if retention {
+      let current = query::environment::fetch_any(&self.id).await?;
+      if retention_removes(
+        current.checkpoint_retention,
+        self.checkpoint_retention,
+        self.clear_checkpoint_retention,
+      ) && !access
+        .allows(Capability::CheckpointDelete, &current.id)
+      {
+        return Err(retention_refused("the environment"));
+      }
     }
     // A name equal to the stored one is no rename, and is not
     // validated: an environment named before a name rule (a control
@@ -434,7 +466,13 @@ impl Resolve<WriteArgs> for BatchRestoreEnvironments {
     let ids = access
       .permitted(Capability::EnvironmentRestore, self.ids)?
       .into_iter()
-      .filter(|id| may_name(&access, Capability::SecretRead, id))
+      .filter(|id| {
+        let may = may_name(&access, Capability::SecretRead, id);
+        if !may {
+          crate::audit::refused_in_batch(id);
+        }
+        may
+      })
       .collect::<Vec<_>>();
     // Parents first, so a batch holding a child and its archived
     // parent restores in any request order.

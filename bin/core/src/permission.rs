@@ -744,6 +744,47 @@ impl Access {
     matches!(self.scope(capability), Some(Scope::All))
   }
 
+  /// Whether the client holds `capability` on every resource of
+  /// `kind` (an environment or a filesystem kind), current and
+  /// future: everything, or that kind of a checkpoint capability's
+  /// scope held whole ([Scope::all_kinds]). What holding it on a
+  /// resource not created yet takes when nothing narrower can name
+  /// it (a new filesystem, a new top level environment).
+  pub fn every(
+    &self,
+    capability: Capability,
+    kind: ScopeKind,
+  ) -> bool {
+    self.scope(capability).is_some_and(|scope| {
+      matches!(scope, Scope::All) || scope.all_kinds().contains(&kind)
+    })
+  }
+
+  /// Whether the client holds `capability` on every environment
+  /// below `parent`, current and future (a subtree entry at or above
+  /// it, `<id>/*`), or on every environment: what holding it on an
+  /// environment a create puts under `parent` takes, the new id
+  /// being in no scope yet. A top level one (`None`) takes every
+  /// environment ([Access::every]).
+  pub fn allows_new_environment(
+    &self,
+    capability: Capability,
+    parent: Option<&EnvironmentId>,
+  ) -> bool {
+    match parent {
+      None => self.every(capability, ScopeKind::Environment),
+      Some(parent) => {
+        self.every(capability, ScopeKind::Environment)
+          || self.scope(capability).is_some_and(|scope| {
+            scope.covers_resource(&format!(
+              "{}{SUBTREE_SUFFIX}",
+              parent.id_str()
+            ))
+          })
+      }
+    }
+  }
+
   /// Whether the client holds `capability` somewhere in `filesystem`:
   /// whole, or on a path inside it (see [Scope::touches]). The gate
   /// of the node requests before the node is known: a filesystem the
@@ -1004,6 +1045,9 @@ impl Access {
         Id::from_u128(crate::db::sql::id_uuid(&id)?.as_u128());
       if self.allows(capability, &canonical) {
         permitted.push(id);
+      } else {
+        // A batch leaves it out: its record says why.
+        crate::audit::refused_in_batch(&canonical);
       }
     }
     Ok(permitted)
@@ -1059,6 +1103,9 @@ impl Access {
         .any(|capability| self.allows(*capability, &canonical))
       {
         permitted.push(id);
+      } else {
+        // A batch leaves it out: its record says why.
+        crate::audit::refused_in_batch(&canonical);
       }
     }
     Ok(permitted)

@@ -396,7 +396,11 @@ impl Resolve<WriteArgs> for BatchDeletePolicies {
       out_of_reach(&access, Capability::PolicyDelete, &self.ids)
         .await?
         .into_iter()
-        .map(|id| id.0)
+        .map(|id| {
+          // The batch leaves it out: its record says why.
+          crate::audit::refused_in_batch(&id);
+          id.0
+        })
         .collect::<HashSet<_>>();
     // Read back canonical, while a request may spell an id in
     // another letter case.
@@ -414,8 +418,12 @@ impl Resolve<WriteArgs> for BatchDeletePolicies {
     let mut policies = query::policy::batch_delete_policies_with(
       self.ids.clone(),
       |policy| {
-        !unreached.contains(&policy.id.0)
-          && access.reaches(Capability::PolicyDelete, &policy.groups)
+        let reached = !unreached.contains(&policy.id.0)
+          && access.reaches(Capability::PolicyDelete, &policy.groups);
+        if !reached {
+          crate::audit::refused_in_batch(&policy.id);
+        }
+        reached
       },
     )
     .await?;

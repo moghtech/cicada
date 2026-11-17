@@ -29,7 +29,11 @@ use crate::{
     requirement::secret_update,
     write::{
       KeyedContainer, WriteArgs, WriteRequestMethod,
-      checkpoint::{checked_retention, checked_retention_update},
+      checkpoint::{
+        checked_retention, checked_retention_update,
+        created_retention_removes, retention_refused,
+        retention_removes,
+      },
       container_write_key, in_request_order, restore_all_in_tx,
       same_id,
     },
@@ -168,6 +172,14 @@ impl Resolve<WriteArgs> for CreateSecret {
 
     let access = Access::of(client).await?;
     access.ensure(Capability::SecretCreate, &self.environment)?;
+    // A finite retention removes checkpoints: where a secret's are
+    // deleted (see retention_removes).
+    if created_retention_removes(checkpoint_retention)
+      && !access
+        .allows(Capability::CheckpointDelete, &self.environment)
+    {
+      return Err(retention_refused("the secret's environment"));
+    }
 
     // The environment must exist and be active — and it carries
     // the environment-wide encryption key. Resolve and load the
@@ -295,6 +307,19 @@ impl Resolve<WriteArgs> for UpdateSecret {
       access.ensure(Capability::SecretMove, &current.environment)?;
       access.ensure(Capability::SecretRead, &current.environment)?;
       access.ensure(Capability::SecretCreate, destination)?;
+    }
+    // A finite retention, or a clear, removes checkpoints: where the
+    // secret's are deleted, in the environment it ends up in (see
+    // retention_removes).
+    if retention_removes(
+      current.checkpoint_retention,
+      self.checkpoint_retention,
+      self.clear_checkpoint_retention,
+    ) && !access.allows(
+      Capability::CheckpointDelete,
+      moving.unwrap_or(&current.environment),
+    ) {
+      return Err(retention_refused("the secret's environment"));
     }
     // Archived (or in an archived environment): restore it first.
     query::secret::ensure_writable(
@@ -898,6 +923,9 @@ async fn permitted_secrets(
       .any(|capability| access.allows(*capability, environment))
     {
       permitted.push((id, environment.clone()));
+    } else {
+      // The batch leaves it out: its record says why.
+      crate::audit::refused_in_batch(&id);
     }
   }
   Ok(permitted)

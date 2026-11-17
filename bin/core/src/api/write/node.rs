@@ -38,7 +38,11 @@ use crate::{
     requirement::node_update,
     write::{
       KeyedContainer, WriteArgs,
-      checkpoint::{checked_retention, checked_retention_update},
+      checkpoint::{
+        checked_retention, checked_retention_update,
+        created_retention_removes, retention_refused,
+        retention_removes,
+      },
       container_write_key, in_request_order, restore_all_in_tx,
     },
   },
@@ -539,6 +543,9 @@ async fn permitted_nodes(
       }
     }) {
       permitted.push((node.clone(), path));
+    } else {
+      // The batch leaves it out: its record says why.
+      crate::audit::refused_uuid_in_batch(id);
     }
   }
   let mut checked = std::collections::HashSet::new();
@@ -601,6 +608,20 @@ impl Resolve<WriteArgs> for CreateNode {
       &path,
     )?;
     ensure_node_path_len(&path, 0)?;
+    // A finite retention removes checkpoints where the node lands: a
+    // file's, or a folder's files' below it (see retention_removes).
+    if created_retention_removes(self.checkpoint_retention)
+      && !access.allows_tree(
+        Capability::CheckpointDelete,
+        &self.filesystem,
+        &path,
+        is_folder(self.kind),
+      )
+    {
+      return Err(retention_refused(&retention_place(is_folder(
+        self.kind,
+      ))));
+    }
 
     // Validated before the create. The response settings must not
     // fail a request whose write already committed (the audit
@@ -810,6 +831,21 @@ impl Resolve<WriteArgs> for UpdateNode {
         &landed,
       )
       .await?;
+    }
+    // A finite retention, or a clear, removes checkpoints where the
+    // node ends up: a file's, or a folder's files' below it (see
+    // retention_removes).
+    if retention_removes(
+      node.checkpoint_retention,
+      self.checkpoint_retention,
+      self.clear_checkpoint_retention,
+    ) && !access.allows_tree(
+      Capability::CheckpointDelete,
+      &node.filesystem,
+      &landed,
+      folder,
+    ) {
+      return Err(retention_refused(&retention_place(folder)));
     }
     // Archived (or on an archived filesystem): restore it first.
     query::node::ensure_writable(
@@ -1716,6 +1752,7 @@ impl Resolve<WriteArgs> for BatchRestoreNodes {
           // Where the node comes back is decided under its lock (see
           // RestoreNode): an id the client may not restore there is
           // left archived, like the ids filtered out above.
+          let named = id.clone();
           let landing =
             query::node::restore_landing(tx, id, &filesystem).await?;
           if !access.allows_tree(
@@ -1724,6 +1761,8 @@ impl Resolve<WriteArgs> for BatchRestoreNodes {
             &landing.path,
             is_folder(landing.kind()),
           ) {
+            // Its record says why the batch left it out.
+            crate::audit::refused_in_batch(&named);
             return Ok(Vec::new());
           }
           let restored =
@@ -1821,12 +1860,42 @@ impl Resolve<WriteArgs> for CopyNode {
       &landed,
     )
     .await?;
+    // The copies keep their sources' own retentions (as their
+    // checkpointing modes): one other than 0 puts a finite retention
+    // in force where the copy lands, which removes checkpoints there
+    // (see retention_removes).
+    if query::node::finite_retention_in_tree(
+      &source.filesystem,
+      source.inode,
+    )
+    .await?
+      && !access.allows_tree(
+        Capability::CheckpointDelete,
+        &source.filesystem,
+        &landed,
+        is_folder(source.kind),
+      )
+    {
+      return Err(retention_refused(&retention_place(is_folder(
+        source.kind,
+      ))));
+    }
     let root =
       copy_node_tree(source, parent, name, &filesystem).await?;
     Ok(
       served_node(&access, root, &landed, &Interpolation::Disabled)
         .await,
     )
+  }
+}
+
+/// Where a node's retention removes checkpoints, for its refusal
+/// ([retention_refused]).
+fn retention_place(folder: bool) -> String {
+  if folder {
+    String::from("the folder and everything below it")
+  } else {
+    String::from("the file's path")
   }
 }
 

@@ -7,7 +7,7 @@ use cicada_client::{
   },
   entities::{
     CheckpointingMode, InterpolationMode,
-    capability::Capability,
+    capability::{Capability, ScopeKind},
     filesystem::{FilesystemId, FilesystemRecord},
     provider::{ProviderId, ProviderKind, ProviderRecord},
   },
@@ -21,7 +21,11 @@ use crate::{
     requirement::filesystem_update,
     write::{
       WriteArgs,
-      checkpoint::{checked_retention, checked_retention_update},
+      checkpoint::{
+        checked_retention, checked_retention_update,
+        created_retention_removes, retention_refused,
+        retention_removes,
+      },
       ensure_may_attach_key, in_request_order, provider_rules,
       restore_all_in_tx, trimmed,
     },
@@ -253,6 +257,16 @@ impl Resolve<WriteArgs> for CreateFilesystem {
     }
     ensure_concrete_modes(self.checkpointing, self.interpolation)?;
     checked_retention(self.checkpoint_retention)?;
+    // A finite retention removes the checkpoints of the files the
+    // filesystem will hold: `checkpoint:delete` on it, which only a
+    // holder on every filesystem has on a new one (see
+    // retention_removes).
+    if created_retention_removes(self.checkpoint_retention)
+      && !access
+        .every(Capability::CheckpointDelete, ScopeKind::Filesystem)
+    {
+      return Err(retention_refused("every filesystem"));
+    }
     // The in-use encryption key is filesystem-wide: resolve the
     // default at creation so every filesystem carries a concrete
     // key. A filesystem created before any key exists stays
@@ -445,10 +459,24 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
       }
     }
     ensure_concrete_modes(self.checkpointing, self.interpolation)?;
-    checked_retention_update(
+    if checked_retention_update(
       self.checkpoint_retention,
       self.clear_checkpoint_retention,
-    )?;
+    )? {
+      // A finite retention, or a clear, removes the checkpoints of
+      // the filesystem's files: `checkpoint:delete` on all of it (see
+      // retention_removes).
+      let current = query::filesystem::fetch_any(&self.id).await?;
+      if retention_removes(
+        current.checkpoint_retention,
+        self.checkpoint_retention,
+        self.clear_checkpoint_retention,
+      ) && !access
+        .allows(Capability::CheckpointDelete, &current.id)
+      {
+        return Err(retention_refused("the whole filesystem"));
+      }
+    }
 
     // The filesystem-wide key must be usable before it is
     // adopted: every node rotates onto it below.
@@ -846,7 +874,13 @@ impl Resolve<WriteArgs> for BatchRestoreFilesystems {
     let ids = access
       .permitted(Capability::FilesystemRestore, self.ids)?
       .into_iter()
-      .filter(|id| may_name(&access, Capability::FileRead, id))
+      .filter(|id| {
+        let may = may_name(&access, Capability::FileRead, id);
+        if !may {
+          crate::audit::refused_in_batch(id);
+        }
+        may
+      })
       .collect::<Vec<_>>();
     let restored = restore_all_in_tx(ids.clone(), |tx, id| {
       Box::pin(query::filesystem::restore_filesystem_on(tx, id))

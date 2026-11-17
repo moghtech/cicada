@@ -282,7 +282,7 @@ pub fn with_found_node(
 /// before it resolves.
 pub struct AuditTarget {
   kind: LogTargetKind,
-  id: Option<Uuid>,
+  pub(crate) id: Option<Uuid>,
   name: Option<String>,
   /// Overrides the request's operation class on this target's
   /// record: set to Archive when a delete turned out to archive.
@@ -747,6 +747,105 @@ pub fn record_refused_batch(
     Some(error),
     None,
   )
+}
+
+tokio::task_local! {
+  /// The resources (decoded ids) the batch write being resolved
+  /// left out because the client may not act on them, see
+  /// [refused_in_batch].
+  static BATCH_REFUSED: std::cell::RefCell<HashSet<Uuid>>;
+}
+
+/// Runs `request`, and hands back with its output the resources it
+/// noted with [refused_in_batch]: what the dispatcher's record of a
+/// batch's left out ids names as refused ([record_left_out]).
+pub async fn collect_batch_refusals<F: std::future::Future>(
+  request: F,
+) -> (F::Output, HashSet<Uuid>) {
+  BATCH_REFUSED
+    .scope(std::cell::RefCell::new(HashSet::new()), async move {
+      let output = request.await;
+      let refused = BATCH_REFUSED.with(|refused| refused.take());
+      (output, refused)
+    })
+    .await
+}
+
+/// Notes that the batch write being resolved leaves the resource
+/// `id` out because the client may not act on it (a capability it
+/// lacks there): the batch rule leaves such ids out and answers with
+/// the rest, and the record of what the batch left out says so
+/// ([record_left_out]). Called where a batch drops an id for that
+/// reason; any other id the batch's answer does not carry was left
+/// out for another one (no such resource, nothing to do). Outside a
+/// write dispatch (a read, the tests calling a resolver) it does
+/// nothing.
+pub fn refused_in_batch<Id: ResourceId>(id: &Id) {
+  if let Ok(id) = id.to_u128() {
+    refused_uuid_in_batch(Uuid::from_u128(id));
+  }
+}
+
+/// [refused_in_batch] by the decoded id.
+pub fn refused_uuid_in_batch(id: Uuid) {
+  let _ = BATCH_REFUSED.try_with(|refused| {
+    refused.borrow_mut().insert(id);
+  });
+}
+
+/// The record of the ids a batch write that ran left out (the ids
+/// its answer does not carry, `left_out` of the `named` distinct
+/// resources it names, `ids` named in all): ONE record, refused,
+/// whatever their number, so the trail never shows a write that did
+/// not happen and a client cannot make Core write a row per id it
+/// sends. `refused` says how many of them the client may not act on
+/// (see [refused_in_batch]); the others name no such resource, or
+/// had nothing to be done. The record keeps the target when one
+/// resource was left out, as [record_refused_batch] does for a
+/// batch naming one.
+#[allow(clippy::too_many_arguments)]
+pub fn record_left_out(
+  operation: LogOperation,
+  method: impl std::fmt::Display,
+  client: &Client,
+  ip: IpAddr,
+  mut left_out: Vec<AuditTarget>,
+  refused: usize,
+  named: usize,
+  ids: usize,
+) {
+  let count = left_out.len();
+  if count == 0 {
+    return;
+  }
+  // Every filter that drops an id for a capability the client
+  // lacks there notes it; a few batches leave ids out in the
+  // statement itself (outside the client's managed groups), which
+  // the general reason covers.
+  let refused = refused.min(count);
+  let why = if refused == count {
+    String::from("the client may not act on them")
+  } else if refused == 0 {
+    String::from(
+      "out of the client's reach, of no such resource, or with \
+      nothing to be done (eg. not archived)",
+    )
+  } else {
+    format!(
+      "{refused} the client may not act on, the others out of its \
+      reach, of no such resource, or with nothing to be done"
+    )
+  };
+  let error = mogh_error::Error::from(mogh_error::anyhow::anyhow!(
+    "{count} of the {named} resources it names left out unchanged: \
+    {why}"
+  ));
+  if count > 1 {
+    left_out.clear();
+  }
+  record_refused_batch(
+    operation, method, client, ip, left_out, ids, &error,
+  );
 }
 
 /// The actor of a request's records: the client, named as it was

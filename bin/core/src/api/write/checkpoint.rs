@@ -67,6 +67,51 @@ pub(crate) fn checked_retention_update(
   Ok(value.is_some() || clear == Some(true))
 }
 
+/// Whether a retention change can remove checkpoints (decision on
+/// C-B-4): it puts a finite retention in force on its target (a
+/// value other than 0 the target does not hold yet), or hands the
+/// target over to the one it inherits (a clear of a value it holds),
+/// which may be lower. The target's next write then removes its
+/// unnamed checkpoints past the value, as DeleteCheckpoint removes
+/// one, so such a change also takes `checkpoint:delete` where that
+/// delete is checked ([retention_refused]). 0 keeps every checkpoint,
+/// and the value the target holds already changes nothing: both
+/// stay with the update capability. `current` is the target's own
+/// value, `value` / `clear` the request's.
+pub(crate) fn retention_removes(
+  current: Option<u32>,
+  value: Option<u32>,
+  clear: Option<bool>,
+) -> bool {
+  match (value, clear) {
+    (Some(value), _) => value != 0 && Some(value) != current,
+    (None, Some(true)) => current.is_some(),
+    _ => false,
+  }
+}
+
+/// [retention_removes] for a create: a value other than 0. Whatever
+/// is created or moved below the new folder or environment then
+/// keeps no more than it, so it takes `checkpoint:delete` where the
+/// new target lands.
+pub(crate) fn created_retention_removes(value: Option<u32>) -> bool {
+  value.is_some_and(|value| value != 0)
+}
+
+/// The 403 of a retention change [retention_removes] (or
+/// [created_retention_removes]) refuses: the client lacks
+/// `checkpoint:delete` on `place`, where the checkpoints it would
+/// remove are deleted.
+pub(crate) fn retention_refused(place: &str) -> mogh_error::Error {
+  anyhow!(
+    "Permission denied: a checkpoint retention other than 0, or \
+    clearing one, removes checkpoints at the next write, so it needs \
+    'checkpoint:delete' on {place}. Setting 0 (keep every \
+    checkpoint) needs the update capability alone."
+  )
+  .status_code(StatusCode::FORBIDDEN)
+}
+
 /// The checkpoint writes' gate: `capability` (`checkpoint:update`,
 /// `checkpoint:delete`) on the checkpoint's target: the file's path
 /// in its filesystem, or the secret's environment (403). An
@@ -357,6 +402,8 @@ impl Resolve<WriteArgs> for BatchDeleteCheckpoints {
       )
       .await
       else {
+        // The batch leaves it out: its record says why.
+        crate::audit::refused_in_batch(&canonical);
         continue;
       };
       reads.insert(id.0.clone(), read);

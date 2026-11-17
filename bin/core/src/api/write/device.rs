@@ -326,7 +326,13 @@ impl Resolve<WriteArgs> for BatchDeleteDevices {
         .ids
         .iter()
         .filter(|id| {
-          !matches!(id.to_u128(), Ok(id) if reviewers.contains(&id))
+          let review =
+            matches!(id.to_u128(), Ok(id) if reviewers.contains(&id));
+          if review {
+            // The batch leaves it out: its record says why.
+            crate::audit::refused_in_batch(*id);
+          }
+          !review
         })
         .cloned()
         .collect()

@@ -1293,6 +1293,7 @@ pub(crate) async fn dispatch(
       WriteTargets { targets, batch },
       recovered,
       Some(&e),
+      None,
     );
     return Err(e);
   }
@@ -1315,20 +1316,27 @@ pub(crate) async fn dispatch(
     request.change_events().await
   };
   // The checkpoints the retention removed on the way get records
-  // of their own (see audit::record_pruned_checkpoints).
-  let (res, pruned) = CHANGE_EVENTS
+  // of their own (see audit::record_pruned_checkpoints), and so do
+  // the ids a batch left out (see record_write), the ones the client
+  // may not act on noted as the batch dropped them. The resolution
+  // (every write's future, a large one) is boxed: each scope around
+  // it then holds a pointer, where an unoptimized build gave each its
+  // own copy of the future, past the test threads' stack.
+  let args = WriteArgs {
+    client: client.clone(),
+    ip,
+    api_key,
+    token,
+    device_key,
+    authenticated_at,
+  };
+  let resolution = Box::pin(request.resolve(&args));
+  let ((res, pruned), refused) = CHANGE_EVENTS
     .scope(
       change_events.clone(),
-      crate::db::query::checkpoint::collect_pruned(request.resolve(
-        &WriteArgs {
-          client: client.clone(),
-          ip,
-          api_key,
-          token,
-          device_key,
-          authenticated_at,
-        },
-      )),
+      audit::collect_batch_refusals(
+        crate::db::query::checkpoint::collect_pruned(resolution),
+      ),
     )
     .await;
   let res = res.map_err(crate::db::sql::conflict_on_unique_violation);
@@ -1358,6 +1366,17 @@ pub(crate) async fn dispatch(
     }
     res => res,
   };
+  // A batch that ran acted on the resources its answer carries: the
+  // batch rule leaves out what the client may not act on (and the
+  // writes skip ids of no resource, or with nothing to be done), so
+  // the records follow the answer, not the request.
+  let (res, acted) = match res {
+    Ok(res) if batch.is_some() && operation.is_some() => {
+      let (res, acted) = lift_batch_ids(res).await;
+      (Ok(res), acted.map(|acted| BatchActed { acted, refused }))
+    }
+    res => (res, None),
+  };
 
   record_write(
     operation,
@@ -1367,9 +1386,19 @@ pub(crate) async fn dispatch(
     WriteTargets { targets, batch },
     recovered,
     res.as_ref().err(),
+    acted,
   );
 
   res.map(|res| res.0)
+}
+
+/// What a batch write that ran acted on, for its records
+/// ([record_write]): the resources its answer carries (decoded ids),
+/// and those it noted as left out because the client may not act on
+/// them ([audit::refused_in_batch]).
+struct BatchActed {
+  acted: std::collections::HashSet<uuid::Uuid>,
+  refused: std::collections::HashSet<uuid::Uuid>,
 }
 
 /// Records a write request ([audit::record]), one record per
@@ -1385,6 +1414,14 @@ pub(crate) async fn dispatch(
 /// commit (reading the answer back), so it keeps a record per
 /// target. The refused batch's record keeps the batch's target when
 /// it names one resource, and `recovered`.
+///
+/// A batch that ran records one record per resource it acted on
+/// (`acted`, the resources its answer carries), and ONE refused
+/// record for the resources it names but left as they were
+/// ([audit::record_left_out]): no record claims a write that did not
+/// happen. Without `acted` (an answer that is not a list of
+/// records), every named resource is recorded, as before.
+#[allow(clippy::too_many_arguments)]
 fn record_write(
   operation: Option<LogOperation>,
   method: WriteRequestMethod,
@@ -1393,12 +1430,13 @@ fn record_write(
   WriteTargets { mut targets, batch }: WriteTargets,
   recovered: Option<AuditTarget>,
   error: Option<&mogh_error::Error>,
+  acted: Option<BatchActed>,
 ) {
   let Some(operation) = operation else {
     return;
   };
-  match (batch, error) {
-    (Some(ids), Some(error)) if error.status.is_client_error() => {
+  match (batch, error, acted) {
+    (Some(ids), Some(error), _) if error.status.is_client_error() => {
       if targets.len() > 1 {
         targets.clear();
       }
@@ -1407,11 +1445,84 @@ fn record_write(
         operation, method, client, ip, targets, ids, error,
       );
     }
+    (Some(ids), None, Some(BatchActed { acted, refused })) => {
+      let named = targets.len();
+      let (mut done, left_out): (Vec<_>, Vec<_>) =
+        targets.into_iter().partition(|target| {
+          target.id.is_some_and(|id| acted.contains(&id))
+        });
+      let refused = left_out
+        .iter()
+        .filter(|target| {
+          target.id.is_some_and(|id| refused.contains(&id))
+        })
+        .count();
+      // The resources acted on as every write records them (none
+      // acted on: no such record, unless a recovery key's device
+      // needs one).
+      done.extend(recovered);
+      if !done.is_empty() {
+        audit::record(operation, method, client, ip, done, None);
+      }
+      audit::record_left_out(
+        operation, method, client, ip, left_out, refused, named, ids,
+      );
+    }
     _ => {
       targets.extend(recovered);
       audit::record(operation, method, client, ip, targets, error);
     }
   }
+}
+
+/// The resources a batch write's answer carries (the `id` of each
+/// record of its list), decoded, and the answer rebuilt from the
+/// buffered bytes (as [lift_created_id] does). None for an answer
+/// that is not a list of records with ids: its records then name
+/// every resource the request named, as before.
+async fn lift_batch_ids(
+  res: Response,
+) -> (Response, Option<std::collections::HashSet<uuid::Uuid>>) {
+  use axum::response::IntoResponse as _;
+  #[derive(Deserialize)]
+  struct Record {
+    id: String,
+  }
+  let (parts, bytes) = match crate::api::buffer_response(res.0).await
+  {
+    Ok(buffered) => buffered,
+    // Unreachable for in-memory bodies; the response cannot be
+    // rebuilt without the bytes, so fail the request loudly.
+    Err(e) => {
+      error!("Failed to buffer batch response body: {e:?}");
+      return (
+        Response(
+          (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to buffer batch response body",
+          )
+            .into_response(),
+        ),
+        None,
+      );
+    }
+  };
+  let acted = serde_json::from_slice::<Vec<Record>>(&bytes).ok().map(
+    |records| {
+      records
+        .iter()
+        .filter_map(|record| decode_any(&record.id))
+        .map(uuid::Uuid::from_u128)
+        .collect()
+    },
+  );
+  (
+    Response(axum::response::Response::from_parts(
+      parts,
+      axum::body::Body::from(bytes),
+    )),
+    acted,
+  )
 }
 
 /// The writes an onboarding key or a recovery key may make at all:

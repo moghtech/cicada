@@ -29,7 +29,10 @@ use crate::{
       provider_rules, restore_all_in_tx, same_id, trimmed,
     },
   },
-  db::query::{self, encryption_key::CreateEncryptionKeyQuery},
+  db::query::{
+    self,
+    encryption_key::{CreateEncryptionKeyQuery, KeyPick, KeyRestore},
+  },
   encryption::{
     LoadedKey, MAX_PARTS, MIN_PARTS, adopt_existing_key,
     convert_encryption_key, convert_key_contents,
@@ -123,6 +126,46 @@ pub(super) fn ensure_moves_default(
       .status_code(StatusCode::FORBIDDEN),
     )
   }
+}
+
+/// Whether the client may move the keys picked without a request
+/// naming one (the default key, the key of new app secrets): what
+/// [ensure_moves_default] allows. A restore without it leaves a key
+/// out whose return would move a pick
+/// ([query::encryption_key::restore_encryption_key_guarded]).
+fn may_move_key_picks(access: &Access) -> bool {
+  access.everywhere(Capability::EncryptionKeyUpdate)
+}
+
+/// The 403 of a restore that would move a key pick without
+/// `encryption_key:update` on every key ([may_move_key_picks]): why,
+/// and what to do instead.
+fn restore_moves_pick(
+  name: &str,
+  pick: KeyPick,
+) -> mogh_error::Error {
+  let (role, remedy) = match pick {
+    KeyPick::Default => (
+      "the default key: no key is flagged default, so the oldest \
+      active key is, and this key is older. Every environment and \
+      filesystem created without a key would land under it",
+      "Flag a default key first (then the restore moves nothing), or \
+      have someone holding that capability restore it",
+    ),
+    KeyPick::App => (
+      "the key of new app secrets (TOTP enrollments): no key is the \
+      app key, so the oldest active key loading by itself is, and \
+      this key is older",
+      "Have an admin choose the app key first (then the restore moves \
+      nothing), or have someone holding that capability restore it",
+    ),
+  };
+  anyhow!(
+    "Permission denied: restoring encryption key '{name}' would make \
+    it {role}. That needs 'encryption_key:update' on every key, as \
+    flagging the default key does. {remedy}."
+  )
+  .status_code(StatusCode::FORBIDDEN)
 }
 
 /// `encryption_key:custody` on the key (403 otherwise): moving an
@@ -1993,7 +2036,17 @@ impl Resolve<WriteArgs> for RestoreEncryptionKey {
     access.ensure(Capability::EncryptionKeyRestore, &self.id)?;
     ensure_key_provider_active(&self.id).await?;
     let restored =
-      query::encryption_key::restore_encryption_key(self.id).await?;
+      match query::encryption_key::restore_encryption_key_checked(
+        self.id,
+        may_move_key_picks(&access),
+      )
+      .await?
+      {
+        KeyRestore::Restored(restored) => *restored,
+        KeyRestore::MovesPick { name, pick } => {
+          return Err(restore_moves_pick(&name, pick));
+        }
+      };
     initialize_restored_key(&restored).await;
     encryption_key_entity(restored)
       .await
@@ -2086,13 +2139,25 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
     .collect();
     // Only the transaction's connection: a pool query here would
     // hold it while waiting on a second one. The restore checks the
-    // provider itself, locked ([RestoreEncryptionKey]'s rule).
+    // provider itself, locked ([RestoreEncryptionKey]'s rule). A key
+    // whose return would move a key pick, which the client may not
+    // move, is left out like the ids it may not restore at all
+    // (RestoreEncryptionKey's 403 for one id).
+    let may_move_picks = may_move_key_picks(&access);
     let restored = restore_all_in_tx(ordered, |tx, id| {
-      Box::pin(query::encryption_key::restore_encryption_key_on(
-        tx, id,
+      Box::pin(query::encryption_key::restore_encryption_key_guarded(
+        tx,
+        id,
+        may_move_picks,
       ))
     })
-    .await?;
+    .await?
+    .into_iter()
+    .filter_map(|restore| match restore {
+      KeyRestore::Restored(restored) => Some(*restored),
+      KeyRestore::MovesPick { .. } => None,
+    })
+    .collect::<Vec<_>>();
     // Initialization only once the batch committed: a key
     // initialized for a restore that then rolls back would sit
     // loaded for an archived row.

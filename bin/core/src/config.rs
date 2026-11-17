@@ -77,13 +77,12 @@ pub fn signed_request_hosts(
   config: &CoreConfig,
 ) -> mogh_error::anyhow::Result<Vec<String>> {
   let mut hosts = Vec::new();
-  let host = cicada_client::url_host(&config.host).context(
+  let host = origin_host(&config.host).context(
     "Invalid 'host' config: not an address like https://cicada.example.com",
   )?;
   hosts.push(host);
   for (index, address) in config.extra_hosts.iter().enumerate() {
-    let host =
-      cicada_client::url_host(address).with_context(|| {
+    let host = origin_host(address).with_context(|| {
         format!(
           "Invalid 'extra_hosts' config: entry {} of {} is not an address like http://cicada-core:9220",
           index + 1,
@@ -95,6 +94,26 @@ pub fn signed_request_hosts(
     }
   }
   Ok(hosts)
+}
+
+/// The host a client signs for to reach an origin of the config
+/// ([cicada_client::url_host]). The address a client is given may
+/// carry the credentials of a proxy in front of Core, which
+/// `url_host` leaves out of the host (mogh_auth_client 11.1). An
+/// origin Core is configured with carries none: `user:password@`
+/// there is a mistake, which the auth library refuses for every
+/// signed request, so startup stops on it.
+fn origin_host(origin: &str) -> mogh_error::anyhow::Result<String> {
+  let credentials =
+    reqwest::Url::parse(origin.trim()).is_ok_and(|url| {
+      !url.username().is_empty() || url.password().is_some()
+    });
+  if credentials {
+    mogh_error::anyhow::bail!(
+      "the address carries credentials (user:password@)"
+    );
+  }
+  cicada_client::url_host(origin)
 }
 
 /// Core's config, loaded once: see [load_core_config]. A config

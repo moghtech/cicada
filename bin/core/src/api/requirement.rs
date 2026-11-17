@@ -87,6 +87,10 @@ impl WriteRequest {
       RecoverDevice(_) => SelfService,
 
       // ==== FILESYSTEM ====
+      // A checkpoint retention other than 0 (or, on an update, a
+      // clear) needs `checkpoint:delete` too (see
+      // write::checkpoint::retention_removes), here and on the node,
+      // environment and secret writes below.
       CreateFilesystem(_) => needs(FilesystemCreate),
       // The source fields need `filesystem:source`, a key
       // `encryption_key:attach`.
@@ -102,6 +106,8 @@ impl WriteRequest {
       RefreshFilesystem(_) => needs(FilesystemSource),
 
       // ==== NODE ====
+      // A copy carrying a retention other than 0 needs
+      // `checkpoint:delete` where it lands.
       CreateNode(_) | CopyNode(_) => needs(FileCreate),
       UpdateNode(request) => needs(node_update(request)[0]),
       UpdateNodeData(_)
@@ -262,6 +268,10 @@ fn parts(
 }
 
 /// The capabilities of the parts an UpdateNode sets.
+/// A checkpoint retention other than 0, or its clear, is a part of
+/// the update capability's, and takes `checkpoint:delete` as well,
+/// which the handler checks where the target's checkpoints are
+/// deleted.
 pub(crate) fn node_update(request: &UpdateNode) -> Vec<Capability> {
   parts(
     &[
@@ -281,6 +291,10 @@ pub(crate) fn node_update(request: &UpdateNode) -> Vec<Capability> {
 }
 
 /// The capabilities of the parts an UpdateEnvironment sets.
+/// A checkpoint retention other than 0, or its clear, is a part of
+/// the update capability's, and takes `checkpoint:delete` as well,
+/// which the handler checks where the target's checkpoints are
+/// deleted.
 pub(crate) fn environment_update(
   request: &UpdateEnvironment,
 ) -> Vec<Capability> {
@@ -301,6 +315,10 @@ pub(crate) fn environment_update(
 }
 
 /// The capabilities of the parts an UpdateFilesystem sets.
+/// A checkpoint retention other than 0, or its clear, is a part of
+/// the update capability's, and takes `checkpoint:delete` as well,
+/// which the handler checks where the target's checkpoints are
+/// deleted.
 pub(crate) fn filesystem_update(
   request: &UpdateFilesystem,
 ) -> Vec<Capability> {
@@ -330,6 +348,10 @@ pub(crate) fn filesystem_update(
 }
 
 /// The capabilities of the parts an UpdateSecret sets.
+/// A checkpoint retention other than 0, or its clear, is a part of
+/// the update capability's, and takes `checkpoint:delete` as well,
+/// which the handler checks where the target's checkpoints are
+/// deleted.
 pub(crate) fn secret_update(
   request: &UpdateSecret,
 ) -> Vec<Capability> {
@@ -582,3 +604,7 @@ impl ReadRequest {
     }
   }
 }
+
+// Every request gated here lists 403 in its OpenAPI responses.
+#[cfg(test)]
+mod openapi;
