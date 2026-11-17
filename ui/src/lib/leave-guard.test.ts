@@ -41,3 +41,60 @@ describe("useLeaveGuard", () => {
     expect(unloads(remove)[0][1]).toBe(unloads(add)[0][1]);
   });
 });
+
+/** mogh_ui's account menu asks before a switch or a log out of this
+ * tab's account, which reloads the page (decision C-E-1). Each test
+ * takes the module afresh: a confirmed change leaves the guards
+ * disarmed for good (the page is going away). */
+describe("confirmAccountChange", () => {
+  const fresh = async () => {
+    vi.resetModules();
+    return await import("./leave-guard");
+  };
+
+  it("lets the change through without asking while nothing is unsaved", async () => {
+    const { confirmAccountChange, useLeaveGuard } = await fresh();
+    const confirm = vi.spyOn(window, "confirm");
+    expect(confirmAccountChange({ action: "sign-out-all" })).toBe(true);
+    // An edit saved since asks nothing either.
+    const { rerender, unmount } = renderHook(
+      ({ unsaved }) => useLeaveGuard(unsaved),
+      { initialProps: { unsaved: true } },
+    );
+    rerender({ unsaved: false });
+    expect(confirmAccountChange({ action: "switch", userId: "u2" })).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("asks while an edit is unsaved, and keeps the page as it is when refused", async () => {
+    const { confirmAccountChange, useLeaveGuard } = await fresh();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { unmount } = renderHook(() => useLeaveGuard(true));
+    expect(confirmAccountChange({ action: "switch", userId: "u2" })).toBe(
+      false,
+    );
+    expect(confirm).toHaveBeenLastCalledWith(
+      "This page has unsaved changes. Discard them and switch accounts?",
+    );
+    expect(confirmAccountChange({ action: "sign-out", userId: "u1" })).toBe(
+      false,
+    );
+    expect(confirm).toHaveBeenLastCalledWith(
+      "This page has unsaved changes. Discard them and log out?",
+    );
+    // The guard still asks before an unload.
+    expect(unloadPrevented()).toBe(true);
+    unmount();
+  });
+
+  it("disarms the guards once confirmed, so the reload is not asked again", async () => {
+    const { confirmAccountChange, useLeaveGuard } = await fresh();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { unmount } = renderHook(() => useLeaveGuard(true));
+    expect(unloadPrevented()).toBe(true);
+    expect(confirmAccountChange({ action: "sign-out-all" })).toBe(true);
+    expect(unloadPrevented()).toBe(false);
+    unmount();
+  });
+});

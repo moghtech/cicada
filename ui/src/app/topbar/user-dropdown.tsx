@@ -4,13 +4,16 @@ import { CicadaClient, MoghAuth } from "cicada_client";
 import { CICADA_BASE_URL } from "@/lib/base-url";
 import { purgeDrafts } from "@/lib/drafts";
 import { cicada_client, useUser } from "@/lib/hooks";
+import { confirmAccountChange } from "@/lib/leave-guard";
 
 /**
  * The topbar's account menu (mogh_ui's `AccountsMenu`): this tab's
  * user, every signed in account to switch to or sign out, adding an
  * account, the profile, and "Log Out All". A signed out account's
  * form drafts go with it, and "Log Out All" removes every account's
- * (`purgeDrafts`).
+ * (`purgeDrafts`). A switch or a log out of this tab's account reloads
+ * the page: with an unsaved edit on it, the user confirms first
+ * (`confirmAccountChange`).
  */
 export default function UserDropdown() {
   const user = useUser().data;
@@ -25,6 +28,7 @@ export default function UserDropdown() {
       }
       useAccountInfo={useAccountInfo}
       onSignOut={purgeDrafts}
+      confirmAccountChange={confirmAccountChange}
     />
   );
 }

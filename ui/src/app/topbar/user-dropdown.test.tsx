@@ -12,6 +12,7 @@ import {
 } from "vitest";
 import * as MoghAuth from "mogh_auth_client";
 import type { fakeLoginTokens } from "@/test/login-tokens";
+import { useLeaveGuard } from "@/lib/leave-guard";
 import UserDropdown from "./user-dropdown";
 
 const mocks = vi.hoisted(() => ({
@@ -82,7 +83,60 @@ describe("UserDropdown sign out", () => {
       await screen.findByRole("button", { name: "Log out accounts" }),
     );
     fireEvent.click(await screen.findByRole("button", { name: "Log Out All" }));
-    expect(Object.keys(localStorage)).toEqual(["data-table-users-table-v2"]);
+    // After the menu's confirmation (none asked: nothing is unsaved).
+    await waitFor(() =>
+      expect(Object.keys(localStorage)).toEqual(["data-table-users-table-v2"]),
+    );
+  });
+});
+
+/** The menu asks before a log out of this tab's account (or a switch)
+ * reloads the page over an unsaved edit (`confirmAccountChange`). */
+describe("UserDropdown unsaved edits", () => {
+  /** An editor holding an unsaved edit beside the menu. */
+  function Editing() {
+    useLeaveGuard(true);
+    return null;
+  }
+  const logOutAll = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: /ada/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Log out accounts" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Log Out All" }));
+  };
+  beforeEach(() => {
+    tokens().set("test-jwt");
+    mocks.read.mockImplementation(async (type) =>
+      type === "GetUsername" ? { username: "ada" } : undefined,
+    );
+    // jsdom has no navigation: the reload after a log out is a no-op.
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("keeps the session when the user keeps the edit", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    renderApp(
+      <>
+        <Editing />
+        <UserDropdown />
+      </>,
+    );
+    await logOutAll();
+    await waitFor(() =>
+      expect(confirm).toHaveBeenCalledWith(
+        "This page has unsaved changes. Discard them and log out?",
+      ),
+    );
+    expect(tokens().jwt()).toBe("test-jwt");
+  });
+
+  it("logs out without asking when nothing is unsaved", async () => {
+    const confirm = vi.spyOn(window, "confirm");
+    renderApp(<UserDropdown />);
+    await logOutAll();
+    await waitFor(() => expect(tokens().jwt()).toBe(""));
+    expect(confirm).not.toHaveBeenCalled();
   });
 });
 
