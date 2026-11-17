@@ -321,6 +321,12 @@ describe("FilePage permission", () => {
 });
 
 describe("FilePage checkpoint retention", () => {
+  /** The filesystem with `checkpoint:delete` too, which a count other
+   * than 0, or the clear, takes besides `file:update` (decision C-B-4). */
+  const RETAINING = {
+    ...FILESYSTEM,
+    capabilities: [...ALL_FILE, Types.Capability.CheckpointDelete],
+  } as unknown as Types.FilesystemRecord;
   const retention = () =>
     screen.findByRole("textbox", { name: "Checkpoint Retention" });
   /** Saves the Config (the contents' Save comes first) through its
@@ -340,7 +346,7 @@ describe("FilePage checkpoint retention", () => {
     }));
     renderPage(
       { ...FILE, checkpoint_retention: 5 },
-      { ...FILESYSTEM, checkpoint_retention: 8 },
+      { ...RETAINING, checkpoint_retention: 8 },
     );
     const input = await retention();
     await waitFor(() => expect(input).toBeEnabled());
@@ -392,7 +398,7 @@ describe("FilePage checkpoint retention", () => {
     });
     renderPage(
       { ...FILE, parent: 5 },
-      { ...FILESYSTEM, checkpoint_retention: 8 },
+      { ...RETAINING, checkpoint_retention: 8 },
     );
     await waitFor(async () =>
       expect(await retention()).toHaveAttribute(
@@ -412,12 +418,40 @@ describe("FilePage checkpoint retention", () => {
         ? { title: "Cicada", default_checkpoint_retention: 10 }
         : reads(type, params),
     );
-    renderPage(FILE, FILESYSTEM);
+    renderPage(FILE, RETAINING);
     await waitFor(async () =>
       expect(await retention()).toHaveAttribute(
         "placeholder",
         "Inherit: 10 (Cicada's default)",
       ),
+    );
+  });
+
+  /** `file:update` without `checkpoint:delete`: only 0 (keep all),
+   * since another count, or the clear, would let the next writes
+   * remove the file's checkpoints (Core answers 403). */
+  it("offers only 0 (keep all) without checkpoint:delete, saying why", async () => {
+    serve();
+    mocks.write.mockImplementation(async (_type, params) => ({
+      ...FILE,
+      ...(params as object),
+    }));
+    renderPage({ ...FILE, checkpoint_retention: 5 }, FILESYSTEM);
+    expect(
+      await screen.findByText(
+        "Only 0 (keep all) can be set here: another count, or inheriting, takes checkpoint:delete.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("textbox", { name: "Checkpoint Retention" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Keep all" }));
+    await saveConfig();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateNode", {
+        id: "node-app",
+        checkpoint_retention: 0,
+      }),
     );
   });
 

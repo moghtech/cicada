@@ -6,8 +6,11 @@ import CreateEnvironment from "./index";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   /** Core's implied group access, for users and devices alike. */
   implied: true,
+  /** The keys the client holds `encryption_key:attach` on. */
+  attach: [] as string[],
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -17,8 +20,14 @@ vi.mock("mogh_auth_client", async (importOriginal) => ({
 }));
 vi.mock("cicada_client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("cicada_client")>();
-  return { ...actual, CicadaClient: () => ({ read: mocks.read }) };
+  return {
+    ...actual,
+    CicadaClient: () => ({ read: mocks.read, write: mocks.write }),
+  };
 });
+vi.mock("@mantine/notifications", () => ({
+  notifications: { show: vi.fn() },
+}));
 
 const KEY = { id: "k1", name: "key-one", initialized: true, default: true };
 
@@ -66,6 +75,7 @@ beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
   mocks.implied = true;
+  mocks.attach = [];
 });
 
 async function openForm() {
@@ -81,7 +91,14 @@ async function openForm() {
       case "GetMyAccess":
         return {
           admin: false,
-          grants: [{ capability: "environment:create", all: true, ids: [] }],
+          grants: [
+            { capability: "environment:create", all: true, ids: [] },
+            {
+              capability: "encryption_key:attach",
+              all: false,
+              ids: mocks.attach,
+            },
+          ],
         };
       case "ListEnvironments":
         return ENVIRONMENTS;
@@ -186,5 +203,49 @@ describe("CreateEnvironment parent", () => {
     await waitFor(() => expect(parentOptions()).toEqual(["team"]));
     fireEvent.click(screen.getByRole("option", { name: "team" }));
     expect(await screen.findByText("team/prod")).toBeInTheDocument();
+  });
+});
+
+describe("CreateEnvironment encryption key", () => {
+  /** Core's default needs no `encryption_key:attach` when no key is
+   * sent: a client that may not attach it sends none, and the field
+   * says the default is used. */
+  it("sends no key where the client may not attach Core's default", async () => {
+    mocks.write.mockResolvedValue({ id: "e1" });
+    fireEvent.change(await openForm(), { target: { value: "prod" } });
+    expect(
+      await screen.findByRole("button", {
+        name: "Encryption Key Default key: key-one",
+      }),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateEnvironment",
+        expect.anything(),
+      ),
+    );
+    const params = mocks.write.mock.calls[0][1];
+    expect(JSON.parse(JSON.stringify(params))).not.toHaveProperty(
+      "encryption_key",
+    );
+  });
+
+  it("sends Core's default where the client may attach it", async () => {
+    mocks.attach = ["k1"];
+    mocks.write.mockResolvedValue({ id: "e1" });
+    fireEvent.change(await openForm(), { target: { value: "prod" } });
+    // Picked once the client's access is known.
+    expect(
+      await screen.findByRole("button", { name: "Encryption Key key-one" }),
+    ).toBeInTheDocument();
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateEnvironment",
+        expect.objectContaining({ encryption_key: "k1" }),
+      ),
+    );
   });
 });

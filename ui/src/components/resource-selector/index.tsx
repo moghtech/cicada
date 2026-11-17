@@ -13,7 +13,7 @@ import { Types } from "cicada_client";
 import { ReactNode, useEffect, useId } from "react";
 import { ICONS } from "@/lib/icons";
 import { providerServes } from "@/lib/provider";
-import { allows, useMyAccess } from "@/lib/access";
+import { allows, holdsAll, useMyAccess } from "@/lib/access";
 import type { CapabilityName } from "@/lib/capabilities";
 import ServesBadges from "@/components/provider-serves";
 import {
@@ -192,8 +192,11 @@ interface BaseProps extends ComboboxProps {
   /**
    * Pick an option while nothing is selected: the first option,
    * or with "default" the encryption key Core takes when none is
-   * picked ([defaultOption]). Re-runs when `selected` empties (eg. a
-   * cleared create-form draft), not only when the options change.
+   * picked ([coreDefaultKey]), when it is an option. Where it is not
+   * (the client may not attach it, or does not know it), nothing is
+   * picked and the selector says Core's default key is used: the form
+   * sends no key. Re-runs when `selected` empties (eg. a cleared
+   * create-form draft), not only when the options change.
    */
   autoSelect?: "first" | "default";
   disabled?: boolean;
@@ -217,26 +220,51 @@ interface BaseProps extends ComboboxProps {
 }
 
 /**
- * The option Core takes for new data when no key is picked
- * (`default_encryption_key` in bin/core: the active key flagged
- * default, else the most recently created one). Without the flag
- * (the default key archived, or none ever flagged) the first option
- * by name could be a development Database key or a Memory key
- * awaiting initialization, which a form would then send explicitly.
+ * Orders two `created_at` timestamps (RFC 3339, `Z`, with 0 to 9
+ * fractional digits, as Core sends them) to the nanosecond: two keys
+ * made within one millisecond still compare as Core's `created_at`
+ * column does.
  */
-function defaultOption(items: Item[]): Item | undefined {
-  const flagged = items.find(
-    (item) => (item as Types.EncryptionKeyEntity).default,
-  );
-  if (flagged) return flagged;
-  const createdAt = (item: Item) => {
-    const at = Date.parse((item as { created_at?: string }).created_at ?? "");
-    return Number.isNaN(at) ? -Infinity : at;
+function compareCreatedAt(a: string | undefined, b: string | undefined) {
+  const parts = (at: string | undefined) => {
+    const [whole, fraction = ""] = (at ?? "").replace(/Z$/, "").split(".");
+    const seconds = Date.parse(`${whole}Z`);
+    return [
+      Number.isNaN(seconds) ? -Infinity : seconds,
+      Number(fraction.padEnd(9, "0").slice(0, 9)) || 0,
+    ];
   };
-  // The first of the newest: options sorted by name break a tie.
-  return items.reduce<Item | undefined>(
-    (newest, item) =>
-      !newest || createdAt(item) > createdAt(newest) ? item : newest,
+  const [aSeconds, aNanos] = parts(a);
+  const [bSeconds, bNanos] = parts(b);
+  return aSeconds - bSeconds || aNanos - bNanos;
+}
+
+/**
+ * The key Core encrypts new data under when a create names none
+ * (`maybe_default_encryption_key` in bin/core, decision D-C5): the
+ * active key flagged default, else the OLDEST active key (the
+ * earliest `created_at`, ties by id), so creating a key never moves
+ * it. `listed` is the client's whole key listing (active keys only,
+ * no search terms), `complete` whether it holds `encryption_key:list`
+ * on every key. A flagged key listed is the default whatever the
+ * listing misses (one key at most holds the flag); without one, the
+ * oldest listed key is only known to be Core's pick when the listing
+ * is complete (an older key the client cannot list would be).
+ * Undefined while unknown.
+ */
+export function coreDefaultKey(
+  listed: Types.EncryptionKeyEntity[],
+  complete: boolean,
+): Types.EncryptionKeyEntity | undefined {
+  const flagged = listed.find((key) => key.default);
+  if (flagged || !complete) return flagged;
+  return listed.reduce<Types.EncryptionKeyEntity | undefined>(
+    (oldest, key) =>
+      !oldest ||
+      (compareCreatedAt(key.created_at, oldest.created_at) ||
+        (key.id < oldest.id ? -1 : 1)) < 0
+        ? key
+        : oldest,
     undefined,
   );
 }
@@ -366,13 +394,35 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
     fetched > 0 &&
     fetched >= searchParams.limit;
 
+  // Core's default key, from the whole key listing (the options above
+  // are narrowed by the search and by what the client may attach).
+  const pickDefault = autoSelect === "default" && type === "EncryptionKey";
+  const keys = useRead(
+    "ListEncryptionKeys",
+    { limit: 0 },
+    { enabled: pickDefault },
+  ).data;
+  const coreDefault = pickDefault
+    ? coreDefaultKey(keys ?? [], holdsAll(access, "encryption_key:list"))
+    : undefined;
+  // With "default", Core's default is picked only where it is an
+  // option: otherwise nothing is, the form sends no key, and Core
+  // applies its default, which needs no `encryption_key:attach`
+  // (another key picked in its place would be sent explicitly).
   const autoId =
     autoSelect === "default"
-      ? defaultOption(filtered)?.id
+      ? filtered.find((item) => item.id === coreDefault?.id)?.id
       : autoSelect && filtered[0]?.id;
   useEffect(() => {
     autoId && !selected && onSelect?.(autoId);
   }, [autoId, selected]);
+  // What an unpicked "default" selector sends: no key, so Core's
+  // default (named when the client lists it).
+  const unpicked = pickDefault
+    ? coreDefault
+      ? `Default key: ${coreDefault.name}`
+      : "Default key"
+    : undefined;
 
   // The field's label and description belong to the target button:
   // it is announced as "<label> <value>", not by its value alone.
@@ -416,6 +466,7 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
             <Icon size="1rem" color={hexColorByIntention(intention)} />
             <Text id={valueId} className="text-ellipsis">
               {(selectedItem && itemLabel(selectedItem)) ||
+                unpicked ||
                 (placeholder ?? resource.placeholder)}
             </Text>
           </Group>

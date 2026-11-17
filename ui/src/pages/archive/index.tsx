@@ -347,6 +347,43 @@ export function batchRequests(
   });
 }
 
+/**
+ * Why an encryption key may be left out of a batch restore although
+ * the client holds `encryption_key:restore` on it (decision C-B-1):
+ * while no key is flagged default, the oldest active key is the
+ * default, so restoring a key older than it would make it the default
+ * (or the app key's fallback), which takes `encryption_key:update` on
+ * every key, as flagging the default does. A single restore answers
+ * Core's 403 saying so.
+ */
+export const KEY_RESTORE_HELD =
+  "An encryption key left out may be older than the default key, which its restore would make the default: flag a default key first, or restore it with encryption_key:update on every key.";
+
+/**
+ * The toast of a batch restore or permanent delete over `selected`
+ * rows, of which Core acted on all but `leftOut`: each batch endpoint
+ * leaves out the ids the client may not act on (the batch rule, and
+ * for a node restore the place it comes back to) and answers with the
+ * records it acted on. A left out encryption key in a restore adds
+ * [KEY_RESTORE_HELD].
+ */
+export function archiveBatchMessage(
+  action: "batchRestore" | "batchDelete",
+  selected: number,
+  leftOut: { type: ArchivedType }[],
+): string {
+  const verb = action === "batchRestore" ? "Restored" : "Permanently deleted";
+  const items = `${selected} item${selected === 1 ? "" : "s"}`;
+  if (!leftOut.length) return `${verb} ${items}.`;
+  const left = leftOut.length === 1 ? "1 was" : `${leftOut.length} were`;
+  const what = action === "batchRestore" ? "restore" : "delete";
+  const message = `${verb} ${selected - leftOut.length} of ${items}: ${left} left out, which you may not ${what}.`;
+  return action === "batchRestore" &&
+    leftOut.some((row) => row.type === "Encryption Key")
+    ? `${message} ${KEY_RESTORE_HELD}`
+    : message;
+}
+
 /** Where an archived node comes back to: its filesystem and the
  * folder it restores into, as `<filesystem>/<folder path>` (eg.
  * `configs/certs`), linking to that folder, or to the filesystem root.
@@ -636,26 +673,28 @@ export default function ArchivePage() {
   // (Core would skip them too).
   const restorable = selectedRows.filter(mayRestore);
   const purgeable = selectedRows.filter(canPurge);
-  const batch = async (
-    action: "batchRestore" | "batchDelete",
-    message: (count: number) => string,
-  ) => {
+  const batch = async (action: "batchRestore" | "batchDelete") => {
     // The rows the client can act on alone.
     const rows = action === "batchRestore" ? restorable : purgeable;
     setBatchPending(true);
     try {
+      // The ids Core acted on: every batch endpoint answers with the
+      // records it restored or deleted (a node's whole subtree too),
+      // and leaves out the ids the client may not act on.
+      const done = new Set<string>();
       for (const { type, ids } of batchRequests(action, rows)) {
-        await batchWrite.write(ARCHIVE_KINDS[type][action], { ids });
+        const records = (await batchWrite.write(ARCHIVE_KINDS[type][action], {
+          ids,
+        })) as unknown as { id: string }[];
+        for (const record of records) done.add(record.id);
       }
-      // The count is the rows the client may act on: for non-admins
-      // the batch endpoints silently filter unauthorized ids, so this
-      // can overstate what actually happened. Exact counting is not
-      // possible anyway — node restores return whole subtrees.
+      const leftOut = rows.filter((row) => !done.has(row.id));
       notifications.show({
-        message: message(rows.length),
-        color: "green",
+        message: archiveBatchMessage(action, rows.length, leftOut),
+        color: leftOut.length ? "yellow" : "green",
       });
-      setSelected({});
+      // The rows left out stay selected, to see which they are.
+      setSelected(Object.fromEntries(leftOut.map((row) => [row.id, true])));
     } catch {
       // The failing request already raised its own notification;
       // the invalidation below picks up whatever went through.
@@ -687,12 +726,7 @@ export default function ArchivePage() {
       actions={
         <Group>
           <Button
-            onClick={() =>
-              batch(
-                "batchRestore",
-                (count) => `Restored ${count} item${count === 1 ? "" : "s"}.`,
-              )
-            }
+            onClick={() => batch("batchRestore")}
             loading={batchPending}
             disabled={!restorable.length}
             leftSection={<ICONS.Restore size="1rem" />}
@@ -707,13 +741,7 @@ export default function ArchivePage() {
               items={purgeable}
               selectedIds={purgeable.map((row) => row.id)}
               label={(row) => `${row.type}: ${row.name}`}
-              onDelete={() =>
-                batch(
-                  "batchDelete",
-                  (count) =>
-                    `Permanently deleted ${count} item${count === 1 ? "" : "s"}.`,
-                )
-              }
+              onDelete={() => batch("batchDelete")}
               loading={batchPending}
             />
           )}

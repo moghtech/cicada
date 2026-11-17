@@ -366,12 +366,15 @@ function SecretPage() {
             icon={<ICONS.Config size="1.3rem" />}
             description="The settings of the secret."
           >
-            {/* `secret:update`, as the value. */}
+            {/* `secret:update`, as the value; a count other than 0, or
+                the clear, `checkpoint:delete` in the environment too:
+                the next writes remove checkpoints by it. */}
             <InfoRow label="Checkpoint Retention" align="center">
               <CheckpointRetentionSetting
                 stored={secret.checkpoint_retention}
                 inherit={secretRetentionInherit(environment, defaultRetention)}
                 editable={editable}
+                keepAllOnly={!has(environment, "checkpoint:delete")}
                 onSave={(update) => updateSecret({ id: secret.id, ...update })}
                 saving={updateSecretPending}
               />

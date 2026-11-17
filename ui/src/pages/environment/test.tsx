@@ -541,6 +541,49 @@ describe("EnvironmentPage capabilities", () => {
     mocks.grants = [];
   });
 
+  /** A retention other than 0, or the clear, lets the next writes
+   * remove checkpoints: Core takes `checkpoint:delete` for them too
+   * (decision C-B-4), and the page offers only 0 without it. */
+  it("offers only 0 (keep all) as the retention without checkpoint:delete", async () => {
+    mocks.admin = false;
+    holding([SecretList, SecretRead, EnvironmentUpdate]);
+    ENVIRONMENTS[1] = { ...ENVIRONMENTS[1], checkpoint_retention: 6 };
+    serve();
+    renderPage("/environments/prod-id");
+    const row = await configRow("Checkpoint Retention");
+    expect(
+      row.getByText(
+        "Only 0 (keep all) can be set here: another count, or inheriting, takes checkpoint:delete.",
+      ),
+    ).toBeInTheDocument();
+    expect(row.getByText("6")).toBeInTheDocument();
+    expect(row.queryByRole("textbox")).toBeNull();
+    fireEvent.click(row.getByRole("button", { name: "Keep all" }));
+    await vi.waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateEnvironment", {
+        id: "prod-id",
+        checkpoint_retention: 0,
+      }),
+    );
+  });
+
+  it("offers any retention with environment:update and checkpoint:delete", async () => {
+    mocks.admin = false;
+    holding([
+      SecretList,
+      SecretRead,
+      EnvironmentUpdate,
+      Types.Capability.CheckpointDelete,
+    ]);
+    serve();
+    renderPage("/environments/prod-id");
+    const row = await configRow("Checkpoint Retention");
+    expect(
+      await row.findByRole("textbox", { name: "Checkpoint Retention" }),
+    ).toBeInTheDocument();
+    expect(row.queryByText(/^Only 0 \(keep all\)/)).toBeNull();
+  });
+
   it("offers the description and the key with environment:update", async () => {
     mocks.admin = false;
     holding([SecretList, SecretRead, EnvironmentUpdate]);

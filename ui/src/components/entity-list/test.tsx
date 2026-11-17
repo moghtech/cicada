@@ -99,6 +99,28 @@ describe("countOf / batchDeleteMessage", () => {
       "Deleted 1 device.",
     );
   });
+
+  /** Core leaves out the ids the client may not act on: the toast
+   * says how many of how many, and why where the page knows. */
+  it("says how many of the selected rows the delete left out", () => {
+    expect(
+      batchDeleteMessage({ singular: "Device" }, 2, false, {
+        selected: 3,
+        note: "a trusted issuer's review device takes an admin",
+      }),
+    ).toBe(
+      "Deleted 2 of 3 devices: the other is out of your reach (a trusted issuer's review device takes an admin).",
+    );
+    expect(
+      batchDeleteMessage({ singular: "Secret" }, 1, true, { selected: 3 }),
+    ).toBe(
+      "Moved 1 of 3 secrets to the Archive: the others are out of your reach.",
+    );
+    // Every one acted on: the plain toast.
+    expect(
+      batchDeleteMessage({ singular: "Device" }, 2, false, { selected: 2 }),
+    ).toBe("Deleted 2 devices.");
+  });
 });
 
 describe("useEntityList + ListToolbar", () => {
@@ -135,7 +157,7 @@ describe("useEntityList + ListToolbar", () => {
 
   it("deletes for good, saying so", async () => {
     mocks.read.mockResolvedValue(ROWS);
-    mocks.write.mockResolvedValue(ROWS.slice(0, 1));
+    mocks.write.mockResolvedValue(ROWS);
     renderApp(<Example archives={false} />);
     const { dialog, confirm } = await deleteAll("Delete Devices");
     expect(
@@ -144,9 +166,34 @@ describe("useEntityList + ListToolbar", () => {
     confirm();
     await waitFor(() =>
       expect(mocks.show).toHaveBeenCalledWith(
-        expect.objectContaining({ message: "Deleted 1 device." }),
+        expect.objectContaining({ message: "Deleted 2 devices." }),
       ),
     );
+  });
+
+  /** Core answers with the rows it acted on, leaving out the ones the
+   * client may not delete (a review device for a client which is no
+   * admin, D-C2): the toast says so, and the row left out stays
+   * selected. */
+  it("says which selected rows the delete left out, keeping them selected", async () => {
+    mocks.read.mockResolvedValue(ROWS);
+    mocks.write.mockResolvedValue(ROWS.slice(0, 1));
+    renderApp(<Example archives={false} />);
+    const { confirm } = await deleteAll("Delete Devices");
+    confirm();
+    await waitFor(() =>
+      expect(mocks.show).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: "Deleted 1 of 2 devices: the other is out of your reach.",
+          color: "yellow",
+        }),
+      ),
+    );
+    const selected = () =>
+      screen
+        .getAllByRole("checkbox", { name: "Select row" })
+        .map((box) => (box as HTMLInputElement).checked);
+    await waitFor(() => expect(selected()).toEqual([false, true]));
   });
 });
 

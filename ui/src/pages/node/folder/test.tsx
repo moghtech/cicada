@@ -507,6 +507,69 @@ describe("FolderPage checkpoint retention", () => {
     );
   });
 
+  /** Without `checkpoint:delete` there, only 0 (keep all): another
+   * count, or the clear, lets the next writes remove checkpoints, which
+   * Core takes it for (decision C-B-4). */
+  const KEEP_ALL_ONLY =
+    "Only 0 (keep all) can be set here: another count, or inheriting, takes checkpoint:delete.";
+
+  it("offers only 0 (keep all) as the folder's count without checkpoint:delete", async () => {
+    mocks.write.mockImplementation(async (_type, params) => ({
+      ...FOLDER,
+      ...(params as object),
+    }));
+    renderApp(
+      <FolderPage
+        filesystem={{ ...LOCAL, capabilities: FILE_CAPABILITIES }}
+        node={{ ...FOLDER, checkpoint_retention: 4 }}
+      />,
+    );
+    expect(await screen.findByText(KEEP_ALL_ONLY)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("textbox", { name: "Checkpoint Retention" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Keep all" }));
+    await saveConfig();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateNode", {
+        id: "node-conf",
+        checkpoint_retention: 0,
+      }),
+    );
+  });
+
+  it("offers only 0 (keep all) as the filesystem's count without checkpoint:delete", async () => {
+    mocks.write.mockImplementation(async (_type, params) => ({
+      ...LOCAL,
+      ...(params as object),
+    }));
+    renderApp(
+      <FolderPage
+        filesystem={{
+          ...LOCAL,
+          checkpoint_retention: 7,
+          capabilities: [
+            ...FILE_CAPABILITIES,
+            Types.Capability.FilesystemUpdate,
+          ],
+        }}
+        node={undefined}
+      />,
+    );
+    expect(await screen.findByText(KEEP_ALL_ONLY)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("textbox", { name: "Checkpoint Retention" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Keep all" }));
+    await saveConfig();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateFilesystem", {
+        id: "fs1",
+        checkpoint_retention: 0,
+      }),
+    );
+  });
+
   it("leaves the filesystem's count to filesystem:update", async () => {
     renderApp(
       <FolderPage

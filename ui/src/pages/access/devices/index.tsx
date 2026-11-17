@@ -32,6 +32,10 @@ export default function DevicesPage() {
     noun: { singular: "Device" },
     archives: false,
     invalidate: ["ListGroups"],
+    // Core leaves out the devices a trusted issuer reviews through for
+    // a client which is no admin (decision D-C2): nothing in the row
+    // tells them apart.
+    leftOutNote: "a trusted issuer's review device takes an admin",
   });
   const { table } = list;
   const { mutate: updateDevice } = useWrite("UpdateDevice", {

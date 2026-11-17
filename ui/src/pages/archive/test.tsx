@@ -395,6 +395,140 @@ describe("ArchivePage naming rule", () => {
   });
 });
 
+/** Core answers a batch with the records it acted on, leaving out the
+ * ids the client may not act on; since C-B-1 also an encryption key
+ * whose restore would make it the default key. */
+describe("ArchivePage batch answers", () => {
+  const OFF = { users: false, devices: false };
+  const toast = (message: string, color: string) =>
+    waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith({ message, color }),
+    );
+  /** Whether each listed row is selected, by its name. */
+  const selected = async () =>
+    Object.fromEntries(
+      await Promise.all(
+        ["old-env", "old-files", "kms-key", "plain-key"].map(async (name) => [
+          name,
+          (
+            within(await rowOf(name)).getByRole("checkbox", {
+              name: "Select row",
+            }) as HTMLInputElement
+          ).checked,
+        ]),
+      ),
+    );
+
+  beforeEach(() => {
+    document.title = "";
+  });
+
+  it("counts every row Core restored", async () => {
+    serveNamed(OFF);
+    renderApp(<ArchivePage />);
+    await coreInfoRead();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all rows" }));
+    await waitFor(() => expect(batchRestore()).toBeEnabled());
+    fireEvent.click(batchRestore());
+    await toast("Restored 4 items.", "green");
+  });
+
+  it("says how many Core left out, why a key may be held back, and keeps them selected", async () => {
+    serveNamed(OFF);
+    const answer = mocks.write.getMockImplementation()!;
+    // The plain key is older than the default key: Core leaves it out.
+    mocks.write.mockImplementation(async (type, params) =>
+      type === "BatchRestoreEncryptionKeys"
+        ? [{ id: "key_kms", name: "kms-key" }]
+        : answer(type, params),
+    );
+    renderApp(<ArchivePage />);
+    await coreInfoRead();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all rows" }));
+    await waitFor(() => expect(batchRestore()).toBeEnabled());
+    fireEvent.click(batchRestore());
+    await toast(
+      "Restored 3 of 4 items: 1 was left out, which you may not restore. An encryption key left out may be older than the default key, which its restore would make the default: flag a default key first, or restore it with encryption_key:update on every key.",
+      "yellow",
+    );
+    await waitFor(async () =>
+      expect(await selected()).toEqual({
+        "old-env": false,
+        "old-files": false,
+        "kms-key": false,
+        "plain-key": true,
+      }),
+    );
+  });
+
+  it("says how many a permanent delete left out", async () => {
+    mocks.read.mockImplementation(async (type) => {
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "GetMyAccess":
+          return {
+            admin: false,
+            grants: [
+              "archive:list",
+              "environment:purge",
+              "filesystem:purge",
+              "encryption_key:purge",
+              "encryption_key:custody",
+            ].map((capability) => ({ capability, all: true, ids: [] })),
+          };
+        case "ListArchive":
+          return NAMED;
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+    mocks.write.mockImplementation(async (type, params) =>
+      type === "BatchDeleteEnvironments"
+        ? []
+        : (params as { ids: string[] }).ids.map((id) => ({ id, name: id })),
+    );
+    renderApp(<ArchivePage />);
+    await screen.findByText("old-env");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all rows" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Permanently Delete Items" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /^Permanently Delete/ }),
+    );
+    await toast(
+      "Permanently deleted 3 of 4 items: 1 was left out, which you may not delete.",
+      "yellow",
+    );
+  });
+
+  /** A single restore of such a key answers 403 with Core's reason,
+   * which the page shows as it is. */
+  it("shows Core's refusal of a key's restore as it is", async () => {
+    serveNamed(OFF);
+    const refusal =
+      "Permission denied: restoring encryption key 'plain-key' would make it the default key: no key is flagged default, so the oldest active key is, and this key is older. That needs 'encryption_key:update' on every key, as flagging the default key does. Flag a default key first (then the restore moves nothing), or have someone holding that capability restore it.";
+    mocks.write.mockRejectedValue({ status: 403, result: { error: refusal } });
+    renderApp(<ArchivePage />);
+    await coreInfoRead();
+    const restore = await rowRestore("plain-key");
+    await waitFor(() => expect(restore).toBeEnabled());
+    fireEvent.click(restore);
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith({
+        title: "Write request RestoreEncryptionKey failed",
+        message: `${refusal} | See console for details`,
+        color: "red",
+      }),
+    );
+    expect(notifications.show).not.toHaveBeenCalledWith(
+      expect.objectContaining({ color: "green" }),
+    );
+  });
+});
+
 /** An archived node of the filesystem configs, as `ListArchive` lists
  * it: the root of its archived subtree, with the path it comes back
  * to. */

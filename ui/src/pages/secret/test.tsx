@@ -263,6 +263,9 @@ describe("SecretPage envelope", () => {
 });
 
 describe("SecretPage checkpoint retention", () => {
+  /** The secret capabilities and `checkpoint:delete`, which a count
+   * other than 0, or the clear, takes too (decision C-B-4). */
+  const RETAINING = [...ALL_SECRET, Types.Capability.CheckpointDelete];
   const page = () =>
     renderApp(<SecretPage />, {
       path: "/secrets/:secret",
@@ -277,7 +280,7 @@ describe("SecretPage checkpoint retention", () => {
   }
 
   it("saves the secret's own count, and an emptied field as the clear", async () => {
-    serve({ ...SECRET, checkpoint_retention: 9 }, ALL_SECRET, {
+    serve({ ...SECRET, checkpoint_retention: 9 }, RETAINING, {
       checkpoint_retention: 3,
     });
     page();
@@ -313,7 +316,7 @@ describe("SecretPage checkpoint retention", () => {
   });
 
   it("names Cicada's default where the environment sets none", async () => {
-    serve();
+    serve(SECRET, RETAINING);
     page();
     const input = await (
       await row()
@@ -330,7 +333,7 @@ describe("SecretPage checkpoint retention", () => {
       [10, "Inherit: 10 (Cicada's default)"],
       [0, "Inherit: keeps every checkpoint (Cicada's default)"],
     ] as const) {
-      serve();
+      serve(SECRET, RETAINING);
       const reads = mocks.read.getMockImplementation()!;
       mocks.read.mockImplementation(async (type, params) =>
         type === "GetCoreInfo"
@@ -346,6 +349,44 @@ describe("SecretPage checkpoint retention", () => {
       );
       unmount();
     }
+  });
+
+  /** Without `checkpoint:delete` in the environment, a writer may
+   * only keep every checkpoint: another count, or the clear, would let
+   * the next writes remove checkpoints (Core answers 403). */
+  it("offers only 0 (keep all) to a writer without checkpoint:delete, saying why", async () => {
+    serve({ ...SECRET, checkpoint_retention: 9 }, ALL_SECRET, {
+      checkpoint_retention: 3,
+    });
+    page();
+    const retention = await row();
+    // Once the environment's capabilities are known.
+    expect(
+      await retention.findByText(
+        "Only 0 (keep all) can be set here: another count, or inheriting, takes checkpoint:delete.",
+      ),
+    ).toBeInTheDocument();
+    expect(retention.getByText("9")).toBeInTheDocument();
+    expect(retention.queryByRole("textbox")).toBeNull();
+    expect(retention.queryByRole("button", { name: "Save" })).toBeNull();
+
+    fireEvent.click(retention.getByRole("button", { name: "Keep all" }));
+    await vi.waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateSecret", {
+        id: "secret-id",
+        checkpoint_retention: 0,
+      }),
+    );
+  });
+
+  it("offers nothing more once the secret keeps every checkpoint", async () => {
+    serve({ ...SECRET, checkpoint_retention: 0 }, ALL_SECRET);
+    page();
+    const retention = await row();
+    await retention.findByText(/^Only 0 \(keep all\) can be set here/);
+    expect(retention.getByText("0 (keep all)")).toBeInTheDocument();
+    expect(retention.queryByRole("button", { name: "Keep all" })).toBeNull();
+    expect(retention.queryByRole("textbox")).toBeNull();
   });
 
   it("leaves the count to secret:update", async () => {

@@ -861,6 +861,10 @@ const FolderPage = ({
                           }
                           inherit={filesystemRetentionInherit}
                           disabled={!canUpdateFilesystem}
+                          keepAllOnly={
+                            canUpdateFilesystem &&
+                            !has(filesystem, "checkpoint:delete")
+                          }
                           w={{ base: "100%", sm: "400" }}
                         />
                       </ConfigItem>
@@ -974,6 +978,16 @@ const FolderPage = ({
                         }
                         inherit={folderRetentionInherit}
                         disabled={!canUpdate}
+                        // A folder's count reaches every file below it:
+                        // `checkpoint:delete` on them all.
+                        keepAllOnly={
+                          canUpdate &&
+                          !files.subtree(
+                            "checkpoint:delete",
+                            path,
+                            Types.NodeKind.Folder,
+                          )
+                        }
                         w={{ base: "100%", sm: "400" }}
                       />
                     </ConfigItem>

@@ -542,11 +542,14 @@ function Config({
         </InfoRow>
         {/* A parent's is not inherited: an empty one takes Cicada's
             default. */}
+        {/* A count other than 0, or the clear, lets the next writes
+            remove checkpoints: `checkpoint:delete` here too. */}
         <InfoRow label="Checkpoint Retention" align="center">
           <CheckpointRetentionSetting
             stored={environment.checkpoint_retention}
             inherit={retentionInherit}
             editable={editable}
+            keepAllOnly={!has(environment, "checkpoint:delete")}
             onSave={onSave}
             saving={saving}
           />

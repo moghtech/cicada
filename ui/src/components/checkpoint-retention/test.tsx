@@ -10,6 +10,7 @@ import {
   defaultRetentionInherit,
   INHERIT,
   INHERIT_DEFAULT,
+  KEEP_ALL_ONLY,
   MAX_CHECKPOINT_RETENTION,
   nodeRetentionInherit,
   type RetentionValue,
@@ -246,5 +247,71 @@ describe("CheckpointRetentionSetting", () => {
   it("shows what an inherited setting takes to a client that may not change it", () => {
     renderSetting(undefined, false);
     expect(screen.getByText(INHERIT_DEFAULT)).toBeInTheDocument();
+  });
+});
+
+/** A client holding the update capability but not `checkpoint:delete`
+ * may only set 0 (decision C-B-4): no count to type, no clear, the
+ * value, a "Keep all" button and why. */
+describe("keep all only", () => {
+  it("is one sentence naming the capability", () => {
+    expect(KEEP_ALL_ONLY).toBe(
+      "Only 0 (keep all) can be set here: another count, or inheriting, takes checkpoint:delete.",
+    );
+  });
+
+  it("sets 0 from the input, and offers nothing else", () => {
+    const onChange = vi.fn();
+    render(
+      <MantineProvider env="test">
+        <CheckpointRetentionInput
+          value={INHERIT}
+          onChange={onChange}
+          inherit="Inherit: 3 from the environment"
+          keepAllOnly
+        />
+      </MantineProvider>,
+    );
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(
+      screen.getByText("Inherit: 3 from the environment"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(KEEP_ALL_ONLY)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep all" }));
+    expect(onChange).toHaveBeenCalledWith(0);
+  });
+
+  it("saves 0 from the setting, and nothing once it is 0", () => {
+    const onSave = vi.fn(async () => {});
+    const { rerender } = render(
+      <MantineProvider env="test">
+        <CheckpointRetentionSetting
+          stored={5}
+          inherit={INHERIT_DEFAULT}
+          editable
+          keepAllOnly
+          onSave={onSave}
+        />
+      </MantineProvider>,
+    );
+    expect(screen.getByText("5")).toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Keep all" }));
+    expect(onSave).toHaveBeenCalledWith({ checkpoint_retention: 0 });
+
+    rerender(
+      <MantineProvider env="test">
+        <CheckpointRetentionSetting
+          stored={0}
+          inherit={INHERIT_DEFAULT}
+          editable
+          keepAllOnly
+          onSave={onSave}
+        />
+      </MantineProvider>,
+    );
+    expect(screen.getByText("0 (keep all)")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Keep all" })).toBeNull();
   });
 });

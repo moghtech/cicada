@@ -69,15 +69,32 @@ export function countOf(noun: EntityNoun, count: number): string {
 }
 
 /** The toast after a list page's batch delete: an archiving delete
- * says where the rows went (they can be restored), never "Deleted". */
+ * says where the rows went (they can be restored), never "Deleted".
+ * With `of`, the delete acted on `count` of the `of.selected` rows
+ * sent: Core leaves out the ids the client may not act on (the batch
+ * rule) and answers with the rest, so the toast says how many of how
+ * many, that the others are out of the client's reach, and why where
+ * the page knows a reason the selection cannot show (`of.note`). */
 export function batchDeleteMessage(
   noun: EntityNoun,
   count: number,
   archives: boolean,
+  of?: { selected: number; note?: string },
 ): string {
-  return archives
-    ? `Moved ${countOf(noun, count)} to the Archive.`
-    : `Deleted ${countOf(noun, count)}.`;
+  if (!of || count >= of.selected) {
+    return archives
+      ? `Moved ${countOf(noun, count)} to the Archive.`
+      : `Deleted ${countOf(noun, count)}.`;
+  }
+  const selected = countOf(noun, of.selected);
+  const done = archives
+    ? `Moved ${count} of ${selected} to the Archive`
+    : `Deleted ${count} of ${selected}`;
+  const others =
+    of.selected - count === 1
+      ? "the other is out of your reach"
+      : "the others are out of your reach";
+  return `${done}: ${others}${of.note ? ` (${of.note})` : ""}.`;
 }
 
 /**
@@ -95,6 +112,11 @@ export function batchDeleteMessage(
  *
  * `rows`: where the rows are in an answer that is no array
  * ([RowsOption]); `response` hands the page the whole answer.
+ *
+ * A batch delete Core applied to some of the selected rows only (it
+ * leaves out the ids the client may not act on, and answers with the
+ * rest) says so ([batchDeleteMessage], with `leftOutNote` where the
+ * page knows why), and the rows left out stay selected.
  */
 export function useEntityList<
   L extends ReadType,
@@ -109,6 +131,7 @@ export function useEntityList<
   invalidate = [],
   search = true,
   rows,
+  leftOutNote,
   ...options
 }: ListPageOptions<string> & {
   /** The `List*` read. */
@@ -124,6 +147,10 @@ export function useEntityList<
   invalidate?: ReadType[];
   /** A search input feeding the request's `terms`. */
   search?: boolean;
+  /** Why a selected row may be left out by the batch delete although
+   * the page offered it, for the toast (eg. the devices a trusted
+   * issuer reviews through, which only an admin deletes). */
+  leftOutNote?: string;
 } & RowsOption<L, Row>): EntityList<Row> & {
   /** The read's answer as Core gave it (the previous page's while
    * the next loads), for what it carries beside the rows. */
@@ -183,19 +210,26 @@ export function useEntityList<
       : undefined;
   const { setSelected } = page;
   const { mutateAsync, isPending: deleting } = useWrite(batchDelete, {
-    onSuccess: (deleted) => {
+    onSuccess: (deleted, variables) => {
+      // The answer lists the rows the delete acted on (an environment's
+      // descendants too): a sent id missing from it was left out.
+      const done = new Set((deleted as { id: string }[]).map((row) => row.id));
+      const sent = (variables as { ids: string[] }).ids;
+      const leftOut = sent.filter((id) => !done.has(id));
       notifications.show({
-        message: batchDeleteMessage(
-          noun,
-          (deleted as unknown[]).length,
-          archives,
-        ),
-        color: "green",
+        message: leftOut.length
+          ? batchDeleteMessage(noun, sent.length - leftOut.length, archives, {
+              selected: sent.length,
+              note: leftOutNote,
+            })
+          : batchDeleteMessage(noun, (deleted as unknown[]).length, archives),
+        color: leftOut.length ? "yellow" : "green",
       });
       const reads: ReadType[] = [list, ...invalidate];
       if (archives) reads.push("ListArchive");
       inv(...reads.map((type) => [type] as [ReadType]));
-      setSelected({});
+      // The rows left out stay selected, to see which they are.
+      setSelected(Object.fromEntries(leftOut.map((id) => [id, true])));
     },
   });
   // Every `BatchDelete*` takes `{ ids }`.

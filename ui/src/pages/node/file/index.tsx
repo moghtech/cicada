@@ -248,6 +248,9 @@ export default function FilePage({
   // page offers: `file:update` the contents and settings,
   // `file:rename` the name, `file:delete` the delete.
   const canUpdate = files.on("file:update", path);
+  // A retention other than 0, or its clear, lets the next writes
+  // remove the file's checkpoints: `checkpoint:delete` on its path too.
+  const canDeleteCheckpoints = files.on("checkpoint:delete", path);
   // A filesystem sourced from a provider changes at the source: the
   // file's contents, name and permission are read only here.
   const managed = !!filesystem?.provider;
@@ -601,6 +604,7 @@ export default function FilePage({
                           }
                           inherit={retentionInherit}
                           disabled={!canUpdate}
+                          keepAllOnly={canUpdate && !canDeleteCheckpoints}
                           w={{ base: "100%", sm: "400" }}
                         />
                       </ConfigItem>

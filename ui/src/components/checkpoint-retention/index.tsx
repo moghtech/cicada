@@ -5,6 +5,7 @@ import {
   Group,
   NumberInput,
   type NumberInputProps,
+  Stack,
   Text,
 } from "@mantine/core";
 import { useEffect, useState } from "react";
@@ -59,6 +60,75 @@ export function retentionUpdate(
 /** A count for display: 0 keeps every checkpoint. */
 export const fmtRetention = (count: number) =>
   count === 0 ? "0 (keep all)" : String(count);
+
+/**
+ * Why a client holding the update capability of a retention's layer,
+ * but not `checkpoint:delete` there, may only set 0 (keep all): any
+ * other count, and inheriting (a lower value may come from above),
+ * lets the next write remove checkpoints, which Core takes
+ * `checkpoint:delete` for, where the native delete of the layer's
+ * checkpoints is checked (decision C-B-4). The same value again is no
+ * change. One sentence, shown beside the setting.
+ */
+export const KEEP_ALL_ONLY =
+  "Only 0 (keep all) can be set here: another count, or inheriting, takes checkpoint:delete.";
+
+/** The setting as text: a count, or what an inherited one takes. */
+function RetentionText({
+  value,
+  inherit,
+}: {
+  value: RetentionValue;
+  inherit: string;
+}) {
+  return value === INHERIT ? (
+    <Text c="dimmed">{inherit}</Text>
+  ) : (
+    <Text>{fmtRetention(value)}</Text>
+  );
+}
+
+/**
+ * The setting of a client that may only set 0 ([KEEP_ALL_ONLY]): the
+ * current value as text, a "Keep all" button setting 0 where it is not
+ * 0 already, and the sentence saying why nothing else is offered. No
+ * count to type, and no clear: Core would refuse them (403).
+ */
+function KeepAllOnly({
+  value,
+  inherit,
+  onKeepAll,
+  disabled,
+  loading,
+}: {
+  value: RetentionValue;
+  inherit: string;
+  onKeepAll: () => void;
+  disabled?: boolean;
+  loading?: boolean;
+}) {
+  return (
+    <Stack gap={4}>
+      <Group gap="sm">
+        <RetentionText value={value} inherit={inherit} />
+        {value !== 0 && (
+          <Button
+            size="xs"
+            variant="light"
+            disabled={disabled}
+            loading={loading}
+            onClick={onKeepAll}
+          >
+            Keep all
+          </Button>
+        )}
+      </Group>
+      <Text size="xs" c="dimmed">
+        {KEEP_ALL_ONLY}
+      </Text>
+    </Stack>
+  );
+}
 
 /** What an empty field takes where no layer above sets a count,
  * while Cicada's default is unknown (GetCoreInfo loading, or a Core
@@ -182,22 +252,37 @@ export interface CheckpointRetentionInputProps extends Omit<
   onChange: (value: RetentionValue) => void;
   /** What an empty field inherits: its placeholder. */
   inherit: string;
+  /** The client holds the update capability here but not
+   * `checkpoint:delete`: it may only set 0 ([KEEP_ALL_ONLY]). */
+  keepAllOnly?: boolean;
 }
 
 /**
  * A checkpoint retention input: a whole count up to
  * [MAX_CHECKPOINT_RETENTION], empty to inherit (the placeholder says
  * what). Its accessible name is "Checkpoint Retention" unless given.
+ * With `keepAllOnly`, the value and a "Keep all" button instead.
  */
 export function CheckpointRetentionInput({
   value,
   onChange,
   inherit,
   onBlur,
+  keepAllOnly,
   ...props
 }: CheckpointRetentionInputProps) {
   // The text while it is no value to commit.
   const [draft, setDraft] = useState<string>();
+  if (keepAllOnly) {
+    return (
+      <KeepAllOnly
+        value={value}
+        inherit={inherit}
+        onKeepAll={() => onChange(0)}
+        disabled={props.disabled}
+      />
+    );
+  }
   return (
     <NumberInput
       aria-label="Checkpoint Retention"
@@ -236,6 +321,7 @@ export function CheckpointRetentionSetting({
   stored,
   inherit,
   editable,
+  keepAllOnly,
   onSave,
   saving,
 }: {
@@ -244,6 +330,9 @@ export function CheckpointRetentionSetting({
   /** What an empty field inherits ([secretRetentionInherit], ...). */
   inherit: string;
   editable: boolean;
+  /** Editable, but without `checkpoint:delete` here: only 0 can be
+   * set ([KEEP_ALL_ONLY]). */
+  keepAllOnly?: boolean;
   /** Rejects when the save fails (the write's notification says why). */
   onSave: (update: RetentionUpdate) => Promise<unknown>;
   saving?: boolean;
@@ -253,10 +342,18 @@ export function CheckpointRetentionSetting({
   const current = retentionValue(stored);
 
   if (!editable) {
-    return stored != null ? (
-      <Text>{fmtRetention(stored)}</Text>
-    ) : (
-      <Text c="dimmed">{inherit}</Text>
+    return <RetentionText value={current} inherit={inherit} />;
+  }
+  if (keepAllOnly) {
+    return (
+      <KeepAllOnly
+        value={current}
+        inherit={inherit}
+        loading={saving}
+        onKeepAll={() => {
+          if (!saving) onSave({ checkpoint_retention: 0 }).catch(() => {});
+        }}
+      />
     );
   }
 
