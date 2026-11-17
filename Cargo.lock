@@ -2305,7 +2305,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7518b930f6aeb75e871d32ce873c2ae46e35cef19b5a0b039d4337f651d897cd"
 dependencies = [
  "bstr",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -3788,9 +3788,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "5.0.1"
+version = "5.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5812d0a32fea0dfebca9139317531e3a5fbac23af0227ba4e1362cdce8600666"
+checksum = "4095cf7f4d0082c9289d69ca72c652e607f0239b1e269b6531485ab71fd08115"
 dependencies = [
  "cicada_loader",
  "colored",
