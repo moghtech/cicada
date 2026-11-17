@@ -500,6 +500,9 @@ var (
 // received.
 type signedRequest struct {
 	path, host, timestamp, nonce, signature string
+	// authorization is the request's Authorization header, which
+	// Core passes over unless it holds a jwt.
+	authorization string
 }
 
 // fakeSigningCore answers signed requests as Core does
@@ -541,7 +544,24 @@ func (f *fakeSigningCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse("not signed")
 		return
 	}
-	if r.Header.Get("Authorization") != "" || r.Header.Get("X-Api-Key") != "" || r.Header.Get("X-Api-Secret") != "" {
+	// Core takes a jwt in Authorization (the Bearer scheme, or no
+	// scheme) and an api key over the signature, and passes another
+	// scheme over (mogh_auth_client::signature::authorization_jwt):
+	// the `Basic` credentials of a proxy in front of it. A value which
+	// is not visible ASCII it refuses before the signature.
+	if values, ok := r.Header["Authorization"]; ok {
+		value := strings.Trim(strings.Join(values, ", "), " \t")
+		scheme, _, spaced := strings.Cut(strings.ReplaceAll(value, "\t", " "), " ")
+		switch {
+		case strings.IndexFunc(value, func(r rune) bool { return r != '\t' && (r < 0x20 || r > 0x7e) }) >= 0:
+			refuse("The Authorization header is not visible ASCII")
+			return
+		case !spaced, strings.EqualFold(scheme, "bearer"):
+			refuse("other credentials sent along")
+			return
+		}
+	}
+	if r.Header.Get("X-Api-Key") != "" || r.Header.Get("X-Api-Secret") != "" {
 		refuse("other credentials sent along")
 		return
 	}
@@ -573,6 +593,7 @@ func (f *fakeSigningCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	request := signedRequest{
 		path: r.URL.Path, host: r.Header.Get("X-Api-Host"), timestamp: timestamp,
 		nonce: r.Header.Get("X-Api-Nonce"), signature: r.Header.Get("X-Api-Signature"),
+		authorization: r.Header.Get("Authorization"),
 	}
 	f.mu.Lock()
 	refuseTime := f.refuseTime > 0
@@ -782,6 +803,48 @@ func TestSignedRequests(t *testing.T) {
 	}
 }
 
+// TestSignedRequestsBehindBasicAuth checks a signing key with a
+// `user:password@` in the address, for a proxy in front of Core which
+// asks for basic auth: net/http sends the userinfo as
+// `Authorization: Basic` next to the signature, the request is signed
+// for the host without the userinfo (as Core verifies it), and Core,
+// which passes the Basic scheme over, accepts it. Every request path
+// (read, write, manage) goes through the one send.
+func TestSignedRequestsBehindBasicAuth(t *testing.T) {
+	core, srv, listen := newFakeSigningCore(t)
+	ctx := context.Background()
+	c, err := New(Config{
+		Address:    strings.Replace(srv.URL, "http://", "http://proxy:hunter2@", 1),
+		SigningKey: vectorPrivate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.SigningHost() != listen {
+		t.Fatalf("signs for %q, want %q", c.SigningHost(), listen)
+	}
+	var v Version
+	if err := c.Read(ctx, "GetVersion", nil, &v); err != nil || v.Version != vectorPublic {
+		t.Fatalf("read: %v %s", err, v.Version)
+	}
+	if err := c.Write(ctx, "UpdateNode", map[string]any{"data": "x"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Manage(ctx, "CreateTrustedIssuer", map[string]any{"name": "x"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("proxy:hunter2"))
+	received, accepted := core.requests()
+	if len(received) != 3 || len(accepted) != 3 {
+		t.Fatalf("received %d requests, %d accepted, want 3 of each", len(received), len(accepted))
+	}
+	for _, request := range accepted {
+		if request.authorization != basic || request.host != listen {
+			t.Errorf("%s: Authorization %q, signed for %q", request.path, request.authorization, request.host)
+		}
+	}
+}
+
 // TestSignedAtAnotherTime checks what happens to a request Core
 // refuses for its time, which the connection may have taken to set up:
 // it is sent once more, signed anew. Refused again, it is the clocks,
@@ -919,6 +982,8 @@ func TestFakeSigningCoreHeaders(t *testing.T) {
 		"another nonce":        {func(h http.Header) { h.Set("X-Api-Nonce", newNonce()) }, "Invalid client credentials"},
 		"another type":         {func(h http.Header) { h.Set("X-Api-Type", "Device") }, "x-api-type is not User"},
 		"an api key alongside": {func(h http.Header) { h.Set("X-Api-Key", "K_k_K") }, "other credentials sent along"},
+		"a jwt alongside":      {func(h http.Header) { h.Set("Authorization", "bearer eyJ.x.y") }, "other credentials sent along"},
+		"a bare jwt alongside": {func(h http.Header) { h.Set("Authorization", "eyJ.x.y") }, "other credentials sent along"},
 	} {
 		if answer := send(c.change); !strings.HasPrefix(answer, "401 ") || !strings.Contains(answer, c.says) {
 			t.Errorf("%s: answered %s, want a 401 saying %q", name, answer, c.says)

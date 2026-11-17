@@ -290,7 +290,8 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 					"own service account reviews the tokens of a `TokenReview` issuer: Cicada then stores no " +
 					"cluster credential and needs no reach to the api server. The periphery's service account " +
 					"needs the `system:auth-delegator` cluster role. Only an admin key can change the public " +
-					"keys of this device or delete it (`403` for other keys).",
+					"keys or the `delete_after_disconnect_secs` of this device, or delete it (`403` for other " +
+					"keys).",
 				Optional:   true,
 				Validators: []validator.String{deviceId},
 			},

@@ -139,7 +139,8 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				"that each file on the filesystem keeps, if the file and its folders have no value (see " +
 				"`cicada_node`)." + checkpointRetentionRules + " Without a value, the files use the Cicada " +
 				"default (`default_checkpoint_retention`, `10` if not set). If you remove the attribute from " +
-				"the configuration, the filesystem uses the Cicada default again."),
+				"the configuration, the filesystem uses the Cicada default again." +
+				retentionCapability("filesystem:update", "on the whole filesystem (on a create: on every filesystem)")),
 			"interpolation": schema.StringAttribute{
 				MarkdownDescription: "Default secret interpolation mode for files on the filesystem: " +
 					"`Brackets` (`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`. " +

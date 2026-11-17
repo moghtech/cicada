@@ -1229,6 +1229,18 @@ const checkpointRetentionRules = " Named checkpoints do not count, and Cicada do
 	"keeps the newest checkpoint. Set `0` to keep all checkpoints. The maximum value is `100000`. A decrease " +
 	"deletes checkpoints only when Cicada writes the next checkpoint."
 
+// retentionCapability closes a `checkpoint_retention` description:
+// which capabilities a change takes. `update` is the resource's update
+// capability, `where` the place Core checks `checkpoint:delete`, where
+// the native delete of the target's checkpoints is checked (decision
+// C-B-4): a value other than 0, or removing the attribute (a lower
+// value may be inherited), lets the next write delete checkpoints.
+func retentionCapability(update, where string) string {
+	return " Changing it to `0` takes `" + update + "`, as the other settings do. Any other value (on a " +
+		"create too), or removing the attribute, also takes `checkpoint:delete` " + where + " (`403` " +
+		"without it). An unchanged value is not sent."
+}
+
 // checkpointRetentionAttribute is the `checkpoint_retention` of a
 // secret, an environment, a node and a filesystem: the resource's own
 // value, null to inherit one (the description says from where).
@@ -1556,9 +1568,11 @@ type nameRules struct {
 	secret bool
 	// controls: without control characters (Unicode's Cc category:
 	// line breaks, tabs, escapes) anywhere, as Core's
-	// refuse_control_characters checks node and secret names. A line
-	// break of a secret name keeps the env file syntax's message,
-	// which Core gives first too.
+	// refuse_control_characters checks node, secret, environment and
+	// filesystem names. A line break of a secret name keeps the env
+	// file syntax's message, and one of an environment or filesystem
+	// name the reserved separators' message, which Core gives first
+	// too.
 	controls bool
 	// star: not `*` alone, which a policy's path entry reads as
 	// everything below a folder (Core's validate_node_name).
@@ -1567,9 +1581,9 @@ type nameRules struct {
 
 var (
 	nodeNameRules       = nameRules{kind: "node", component: true, controls: true, star: true}
-	filesystemNameRules = nameRules{kind: "filesystem", component: true, reserved: ",|;?\r\n",
+	filesystemNameRules = nameRules{kind: "filesystem", component: true, reserved: ",|;?\r\n", controls: true,
 		why: "they separate mount specs, their parameters and hook selectors, and start the query of a cicada:// path"}
-	environmentNameRules = nameRules{kind: "environment", component: true, reserved: "+,&|;?=\r\n",
+	environmentNameRules = nameRules{kind: "environment", component: true, reserved: "+,&|;?=\r\n", controls: true,
 		why: "they separate specs, their parameters and the environment lists of mount specs, CICADA_ENVIRONMENTS " +
 			"and cicada:// paths"}
 	secretNameRules = nameRules{kind: "secret", secret: true, controls: true}
@@ -1582,7 +1596,7 @@ func (r nameRules) Description(context.Context) string {
 			"order mark) and must not contain `:` or control characters (tabs, escapes)"
 	case r.reserved != "":
 		return "must be a single path component (not `.` or `..`, without `/` or NUL characters) without any of " +
-			r.listed() + " or line breaks"
+			r.listed() + " or control characters (line breaks, tabs, escapes)"
 	case r.star:
 		return "must be a single path component (not `.` or `..`, without `/` or NUL characters), not `*`, and " +
 			"without control characters (line breaks, tabs, escapes)"
@@ -1930,13 +1944,18 @@ type archivable interface{ IsArchived() bool }
 // readEntity fetches a resource's entity for Read. A 404 — or an
 // archived (soft-deleted, eg. in the UI) record, which must read as
 // gone so the next plan recreates the resource — removes the resource
-// from state; any other error is reported as "Failed to read <label>".
-// The entity is only returned when the resource is still live.
+// from state; a value Core cannot read while its encryption key awaits
+// initialization is reported by unreadableData; any other error is
+// reported as "Failed to read <label>". The entity is only returned
+// when the resource is still live.
 func readEntity[T any](ctx context.Context, c *client.Client, reqType string, params any, label string, res *resource.ReadResponse) (*T, bool) {
 	var out T
 	if err := c.Read(ctx, reqType, params, &out); err != nil {
 		if client.IsNotFound(err) {
 			res.State.RemoveResource(ctx)
+			return nil, false
+		}
+		if unreadableData(err, label, &res.Diagnostics) {
 			return nil, false
 		}
 		res.Diagnostics.AddError("Failed to read "+label, err.Error())
@@ -1947,6 +1966,30 @@ func readEntity[T any](ctx context.Context, c *client.Client, reqType string, pa
 		return nil, false
 	}
 	return &out, true
+}
+
+// unreadableData reports Core's 409 for a secret's value or a file's
+// contents whose encryption key awaits initialization (see
+// client.IsAwaitingKey) as what it is, with Core's message naming the
+// key, and returns whether err was one. The reads serving the value
+// (GetSecret, FindSecret, GetNode, FindNodeWithPath) answer so rather
+// than serve it as empty; the reads of a record whose value Terraform
+// does not track (GetSecretInfo, GetNodeInfo) never do. `label` is
+// "secret" or "node".
+func unreadableData(err error, label string, diags *diag.Diagnostics) bool {
+	if !client.IsAwaitingKey(err) {
+		return false
+	}
+	what := "value"
+	if label == "node" {
+		what = "contents"
+	}
+	diags.AddError(
+		strings.ToUpper(label[:1])+label[1:]+" data is unreadable",
+		"Its encryption key awaits initialization, so its "+what+" cannot be read until the key is "+
+			"initialized. Initialize the key and try again.\n\n"+err.Error(),
+	)
+	return true
 }
 
 // deleteEntity sends a resource's `{"id": id}` delete write for

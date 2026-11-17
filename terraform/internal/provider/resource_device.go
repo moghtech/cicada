@@ -90,7 +90,7 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"so add `lifecycle { ignore_changes = [public_keys] }` to a device whose Periphery rotates " +
 					"(including every device with a nonzero `key_max_age_secs`). If a `cicada_trusted_issuer` " +
 					"names the device as `review_device`, only an admin key can change its `public_keys` or " +
-					"delete it (`403` for other keys).",
+					"`delete_after_disconnect_secs`, or delete it (`403` for other keys).",
 				ElementType: types.StringType,
 				Required:    true,
 				// Core trims keys, drops blanks and stores each in its
@@ -144,7 +144,9 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"in seconds: `0` (default) keeps it, otherwise 600 (ten minutes, past a healthy device's longest reconnect gap) up to 3153600000 (100 years). " +
 					"Counted from the device's last sign of life or Core's own start, whichever is later; a disabled device is kept whatever its window. " +
 					"The device's keys go with it: one that comes back onboards anew. " +
-					"Meant for the pods of a cluster, each onboarded with a new key; Terraform then sees the deleted device as gone and recreates it on the next apply.",
+					"Meant for the pods of a cluster, each onboarded with a new key; Terraform then sees the deleted device as gone and recreates it on the next apply. " +
+					"If a `cicada_trusted_issuer` names the device as `review_device`, only an admin key can change it (`403` for other keys; " +
+					"an unchanged value is sent with every update and passes).",
 				Optional:   true,
 				Computed:   true,
 				Default:    int64default.StaticInt64(0),

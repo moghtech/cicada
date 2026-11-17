@@ -476,9 +476,10 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"default": schema.BoolAttribute{
 				MarkdownDescription: "Make this key the explicit default for newly encrypted data when no key " +
 					"is picked. Only one key can be the default: setting it takes the flag off any key " +
-					"currently holding it. When no key is marked default, the most recently created " +
-					"active key is used. Set it on at most one managed key (two would take it off each " +
-					"other on every apply); a flag set outside Terraform on a managed key is taken back " +
+					"currently holding it. When no key is marked default, the oldest active key (the earliest " +
+					"created) is used, so a new key never becomes the default by itself. Set it on at most " +
+					"one managed key (two would take it off each other on every apply); a flag set outside " +
+					"Terraform on a managed key is taken back " +
 					"by the next apply unless the configuration sets it too. The flag creates no ordering: " +
 					"environments and filesystems in the same apply that omit `encryption_key` resolve their " +
 					"default when they are created, which can be before this key exists — reference this " +
@@ -499,7 +500,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"an update fails. A re-apply does not finish the move (the provider only sends `app` when it " +
 					"changes, and the flag is already set): finish it with the button on the key's page in the UI, " +
 					"or `UpdateEncryptionKey` with `app: true`. Unsetting it moves nothing: new TOTP secrets then " +
-					"go under the default key if it loads by itself, else the most recently created key which " +
+					"go under the default key if it loads by itself, else the oldest active key which " +
 					"does (`Memory` keys, and `External` keys whose chain ends at a `Memory` key, are skipped), " +
 					"while storing a login provider's client secret is refused (409) until an app key is chosen. " +
 					"Changing it needs an **admin** key, so other updates leave it out. Any kind will do, " +

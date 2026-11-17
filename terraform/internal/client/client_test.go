@@ -47,12 +47,12 @@ func TestNewValidation(t *testing.T) {
 		{"api key, address with a fragment", Config{Address: "https://x#f", ApiKey: "k", ApiSecret: "s"}, false},
 		{"jwt, address with an empty fragment", Config{Address: "https://x/#", Jwt: "j"}, false},
 		{"signing key, address with a fragment", Config{Address: "https://x/#f", SigningKey: vectorPrivate}, false},
-		// net/http sends userinfo as an Authorization header, which Core
-		// takes ahead of a signature. Another credential may sit behind
-		// a proxy asking for it.
-		{"signing key, address with userinfo", Config{Address: "https://user:pass@x", SigningKey: vectorPrivate}, false},
-		{"signing key, address with a user", Config{Address: "https://user@x", SigningKey: vectorPrivate}, false},
-		{"signing key, address with empty userinfo", Config{Address: "https://@x", SigningKey: vectorPrivate}, false},
+		// net/http sends userinfo as an `Authorization: Basic` header, for
+		// a proxy in front of Core asking for it, which Core passes over
+		// next to a signature or an api key.
+		{"signing key, address with userinfo", Config{Address: "https://user:pass@x", SigningKey: vectorPrivate}, true},
+		{"signing key, address with a user", Config{Address: "https://user@x", SigningKey: vectorPrivate}, true},
+		{"signing key, address with empty userinfo", Config{Address: "https://@x", SigningKey: vectorPrivate}, true},
 		{"api key, address with userinfo", Config{Address: "https://user:pass@x", ApiKey: "k", ApiSecret: "s"}, true},
 		// A JWT is sent as that header itself: the userinfo would be
 		// dropped without a word.
@@ -88,7 +88,6 @@ func TestAddressInErrors(t *testing.T) {
 		{Address: "https://admin:hunter2@example.com?x=1", Jwt: "j"},
 		{Address: "https://admin:hunter2@example.com#f", ApiKey: "k", ApiSecret: "s"},
 		{Address: "https://ad%min:hunter2@example.com", ApiKey: "k", ApiSecret: "s"},
-		{Address: "https://admin:hunter2@example.com", SigningKey: vectorPrivate},
 		{Address: "https://admin:hunter2@exämple.com", SigningKey: vectorPrivate},
 		{Address: "https://admin:hunter2@example.com", SigningKey: "hunter2-is-no-key"},
 	} {
@@ -96,16 +95,10 @@ func TestAddressInErrors(t *testing.T) {
 			t.Errorf("%s: error %v", cfg.Address, err)
 		}
 	}
-	// With a signing key or a JWT, the refusal says why.
-	for _, cfg := range []Config{
-		{Address: "https://admin:hunter2@example.com", SigningKey: vectorPrivate},
-		{Address: "https://admin:hunter2@example.com", Jwt: "j"},
-	} {
-		_, err := New(cfg)
-		if err == nil || leaks(err) || !strings.Contains(err.Error(), "userinfo") ||
-			!strings.Contains(err.Error(), "Authorization") {
-			t.Errorf("userinfo with a signing key or a jwt: %v", err)
-		}
+	// With a JWT, the refusal says why.
+	if _, err := New(Config{Address: "https://admin:hunter2@example.com", Jwt: "j"}); err == nil || leaks(err) ||
+		!strings.Contains(err.Error(), "userinfo") || !strings.Contains(err.Error(), "Authorization") {
+		t.Errorf("userinfo with a jwt: %v", err)
 	}
 
 	// Nothing listens at the address anymore: the failure names it

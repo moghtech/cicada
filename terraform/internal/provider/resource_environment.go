@@ -110,7 +110,8 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"sharing its `parent`, not globally. With the parent's path it makes up `path`, so " +
 					"renaming changes the paths of the environment and its whole subtree, in place. A single " +
 					"path component (not empty, not `.` / `..`, no `/` or NUL), without the separators of the " +
-					"environment list / spec grammars (`+`, `,`, `&`, `|`, `;`, `?`, `=`, line breaks). At most 255 bytes.",
+					"environment list / spec grammars (`+`, `,`, `&`, `|`, `;`, `?`, `=`), and without control " +
+					"characters (line breaks, tabs, escapes). At most 255 bytes.",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), environmentNameRules},
 			},
@@ -174,7 +175,9 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 				checkpointRetentionRules + " Without a value, the secrets use the Cicada default " +
 				"(`default_checkpoint_retention`, `10` if not set). The environments below this environment do " +
 				"not use its value. If you remove the attribute from the configuration, the environment uses " +
-				"the Cicada default again."),
+				"the Cicada default again." + retentionCapability("environment:update",
+				"on the environment (on a create: on every environment, or by a subtree entry at or above "+
+					"its `parent`)")),
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},

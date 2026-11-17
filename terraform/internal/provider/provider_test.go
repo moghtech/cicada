@@ -622,9 +622,20 @@ func TestConfigureSigningKey(t *testing.T) {
 	core.mu.Unlock()
 	core.requests()
 
+	// A `user:password@` in the address, for a proxy in front of Core
+	// asking for basic auth, goes along with the signature (Core passes
+	// the Basic scheme over), which is made for the host without it.
+	withUserinfo := strings.Replace(srv.URL, "http://", "http://admin:hunter2@", 1)
+	res = configure(map[string]tftypes.Value{"address": tfString(withUserinfo), "signing_key": tfString(testSigningKey)})
+	if res.Diagnostics.HasError() || res.ResourceData == nil {
+		t.Fatalf("a signing key and userinfo: %v", res.Diagnostics)
+	}
+	if got := core.requests(); got != check {
+		t.Errorf("a signing key and userinfo: requests %q, want the credentials check alone", got)
+	}
+
 	// What can not be signed, or requested, is refused before any
 	// request, without repeating the key or the userinfo of the address.
-	withUserinfo := strings.Replace(srv.URL, "http://", "http://admin:hunter2@", 1)
 	for name, c := range map[string]struct {
 		config map[string]tftypes.Value
 		says   string
@@ -637,8 +648,8 @@ func TestConfigureSigningKey(t *testing.T) {
 			map[string]tftypes.Value{"address": tfString(srv.URL), "signing_key": tfString(testPublicKey)},
 			"it is a public key",
 		},
-		"a signing key and userinfo": {
-			map[string]tftypes.Value{"address": tfString(withUserinfo), "signing_key": tfString(testSigningKey)},
+		"a jwt and userinfo": {
+			map[string]tftypes.Value{"address": tfString(withUserinfo), "jwt": tfString("j")},
 			"must not carry userinfo",
 		},
 		"a signing key and a name outside of ASCII": {

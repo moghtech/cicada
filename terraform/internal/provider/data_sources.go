@@ -263,22 +263,18 @@ func (d *nodeDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		}, &node)
 	}
 	if err != nil {
-		res.Diagnostics.AddError("Failed to read node", err.Error())
+		// A file whose encryption key awaits initialization is Core's
+		// 409, never a file served empty: said as such (as the
+		// resource's Read says it).
+		if !unreadableData(err, "node", &res.Diagnostics) {
+			res.Diagnostics.AddError("Failed to read node", err.Error())
+		}
 		return
 	}
 	// An id lookup can land on an archived (soft-deleted) record,
 	// which must not read as live.
 	if node.Archived != nil {
 		archivedError("Node", node.Id, &res.Diagnostics)
-		return
-	}
-	// A file served with null data is an uninitialized encryption
-	// key, not an empty file: an actionable error beats a silent
-	// null (the resource Read raises the same).
-	if node.Kind == "File" && node.Data == nil && node.EncryptionKey != nil {
-		res.Diagnostics.AddError("Node data is unreadable",
-			"The encryption key "+*node.EncryptionKey+" for node "+node.Id+
-				" is not initialized, so its contents cannot be read. Initialize the key and try again.")
 		return
 	}
 	m.Id = types.StringValue(node.Id)
@@ -353,22 +349,18 @@ func (d *secretDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		}, &secret)
 	}
 	if err != nil {
-		res.Diagnostics.AddError("Failed to read secret", err.Error())
+		// A secret whose encryption key awaits initialization is
+		// Core's 409, never a value served empty: said as such (as the
+		// resource's Read says it).
+		if !unreadableData(err, "secret", &res.Diagnostics) {
+			res.Diagnostics.AddError("Failed to read secret", err.Error())
+		}
 		return
 	}
 	// An id lookup can land on an archived (soft-deleted) record,
 	// which must not read as live.
 	if secret.Archived != nil {
 		archivedError("Secret", secret.Id, &res.Diagnostics)
-		return
-	}
-	// A secret served with null data is an uninitialized encryption
-	// key: an actionable error beats a silent null value (the
-	// resource Read raises the same).
-	if secret.Data == nil && secret.EncryptionKey != nil {
-		res.Diagnostics.AddError("Secret data is unreadable",
-			"The encryption key "+*secret.EncryptionKey+" for secret "+secret.Id+
-				" is not initialized, so its value cannot be read. Initialize the key and try again.")
 		return
 	}
 	m.fromApi(&secret)

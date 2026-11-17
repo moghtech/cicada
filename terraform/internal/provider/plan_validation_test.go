@@ -69,11 +69,12 @@ func TestNamesCoreRefuses(t *testing.T) {
 		ok, bad   []string
 		base      map[string]tftypes.Value
 	}{
-		// Filesystem and environment names reserve only their grammars'
-		// separators (a tab passes).
+		// Filesystem and environment names reserve their grammars'
+		// separators, and refuse every control character too (Core's
+		// validate_filesystem_name / validate_environment_name, D-C8).
 		{"cicada_filesystem", &filesystemResource{}, "name",
-			[]string{"app", "my-app.v2_x@eu", "a b", "a\tb"},
-			[]string{".", "..", "a/b", "a\x00b", "a,b", "a|b", "a;b", "a?b"}, nil},
+			[]string{"app", "my-app.v2_x@eu", "a b", "a=b", "*"},
+			controlled(".", "..", "a/b", "a\x00b", "a,b", "a|b", "a;b", "a?b", "a\nb"), nil},
 		// Node and secret names refuse every control character too
 		// (Core's validate_node_name / validate_secret_name), and a node
 		// is not named `*`.
@@ -81,8 +82,8 @@ func TestNamesCoreRefuses(t *testing.T) {
 			[]string{"app.env", ".hidden", "a,b;c?", "a b", "a*", "**"},
 			controlled(".", "..", "a/b", "a\x00b", "*", "a\nb"), map[string]tftypes.Value{"filesystem": tfString("fs_1")}},
 		{"cicada_environment", &environmentResource{}, "name",
-			[]string{"prod", "my-app.v2_x@eu", "a\tb"},
-			[]string{".", "..", "a/b", "c++", "a,b", "a&b", "a|b", "a;b", "a?b", "a=b"}, nil},
+			[]string{"prod", "my-app.v2_x@eu", "a b"},
+			controlled(".", "..", "a/b", "c++", "a,b", "a&b", "a|b", "a;b", "a?b", "a=b", "a\nb"), nil},
 		{"cicada_secret", &secretResource{}, "name",
 			[]string{"DB_PASSWORD", "app/db.password", "a b", "*"},
 			controlled("A:B", "A=B", "#A", "export A", "\uFEFFA", "a\nb", "a\x00b"),

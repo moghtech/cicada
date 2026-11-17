@@ -124,7 +124,9 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"data": schema.StringAttribute{
 				MarkdownDescription: "The secret value. When omitted, the value is not managed by Terraform: " +
 					"it can be set / changed in Cicada without causing a diff, and removing this attribute " +
-					"later leaves the stored value in place.",
+					"later leaves the stored value in place. A refresh then never reads the value (it takes " +
+					"`secret:list`, and passes while the value's encryption key awaits initialization). When " +
+					"set, a refresh reads it (`secret:read`), and fails while the key awaits initialization.",
 				Optional:  true,
 				Sensitive: true,
 			},
@@ -140,7 +142,7 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				" Without a value, the secret uses the value of its environment. If the environment has no " +
 				"value, the secret uses the Cicada default (`default_checkpoint_retention`, `10` if not set). " +
 				"If you remove the attribute from the configuration, the secret uses the value of its " +
-				"environment again."),
+				"environment again." + retentionCapability("secret:update", "on the secret's environment")),
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
@@ -178,14 +180,21 @@ func (r *secretResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
-	secret, ok := readEntity[client.Secret](ctx, r.client, "GetSecret", map[string]any{"id": state.Id.ValueString()}, "secret", res)
-	if !ok {
-		return
+	// A secret whose value Terraform does not track (`data` null: an
+	// app or the UI writes it, or an import) is refreshed from its
+	// info, which reads no value: GetSecret answers 409 while the
+	// value's encryption key awaits initialization (a Memory key after
+	// every Core restart), which would fail every plan over a value
+	// Terraform never compares, and records a read of the value in the
+	// audit log. GetSecretInfo takes `secret:list` where GetSecret
+	// takes `secret:read`. A tracked value is read, and its 409 is
+	// reported as unreadable data (see readEntity).
+	read := "GetSecret"
+	if state.Data.IsNull() {
+		read = "GetSecretInfo"
 	}
-	if secret.Data == nil && secret.EncryptionKey != nil && !state.Data.IsNull() {
-		res.Diagnostics.AddError("Secret data is unreadable",
-			"The encryption key "+*secret.EncryptionKey+" for secret "+secret.Id+
-				" is not initialized, so its value cannot be read. Initialize the key and try again.")
+	secret, ok := readEntity[client.Secret](ctx, r.client, read, map[string]any{"id": state.Id.ValueString()}, "secret", res)
+	if !ok {
 		return
 	}
 	state.fromApi(secret)

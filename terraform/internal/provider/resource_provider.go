@@ -639,7 +639,7 @@ func (r *providerResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 					"encrypted under. Only valid with `credential` / `certificate` (or their twins); null when " +
 					"credential files, a workload identity or (a `Git` host) no credential are used. Left out, " +
 					"Core seals the credential under the key it already rests under, else the default encryption " +
-					"key (the one flagged `default`, else the most recently created), as environments and " +
+					"key (the one flagged `default`, else the oldest active key), as environments and " +
 					"filesystems do, and the chosen key is read back here (unknown in the plan storing the " +
 					"credential first). Removed from the configuration later, the credential stays under the key " +
 					"it rests under (no change is planned). An `External` key chains this provider behind its own " +

@@ -150,7 +150,8 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				"node uses the value of the nearest folder above it that has a value. If no folder has a " +
 				"value, the node uses the value of the filesystem. If the filesystem has no value, the node " +
 				"uses the Cicada default (`default_checkpoint_retention`, `10` if not set). If you remove the " +
-				"attribute from the configuration, the node uses the value of the folders or the filesystem again."),
+				"attribute from the configuration, the node uses the value of the folders or the filesystem again." +
+				retentionCapability("file:update", "on the node's path (a folder's: on it and everything below it)")),
 			"interpolation": schema.StringAttribute{
 				MarkdownDescription: "Secret interpolation mode (files only): `Inherit` (from the filesystem, default), " +
 					"`Brackets` (`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`." +
@@ -164,7 +165,10 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				MarkdownDescription: "File contents (files only), stored un-interpolated. " +
 					"Use `[[SECRET_NAME]]` style placeholders (per the interpolation mode) to reference secrets. " +
 					"When omitted, the contents are not managed by Terraform (eg. files written by devices), " +
-					"and removing this attribute later leaves the stored contents in place.",
+					"and removing this attribute later leaves the stored contents in place. A refresh then never " +
+					"reads the contents (it takes `file:list`, and passes while the file's encryption key awaits " +
+					"initialization). When set, a refresh reads them (`file:read`), and fails while the key awaits " +
+					"initialization.",
 				Optional: true,
 			},
 			"encryption_key": schema.StringAttribute{
@@ -272,14 +276,21 @@ func (r *nodeResource) Read(ctx context.Context, req resource.ReadRequest, res *
 		return
 	}
 
-	node, ok := readEntity[client.Node](ctx, r.client, "GetNode", map[string]any{"id": state.Id.ValueString()}, "node", res)
-	if !ok {
-		return
+	// A folder, or a file whose contents Terraform does not track
+	// (`data` null: devices write it, or an import), is refreshed from
+	// its info, which reads no contents: GetNode answers 409 while the
+	// file's encryption key awaits initialization (a Memory key after
+	// every Core restart), which would fail every plan over contents
+	// Terraform never compares, and records a read of them in the
+	// audit log. GetNodeInfo takes `file:list` where GetNode takes
+	// `file:read`. Tracked contents are read, and their 409 is
+	// reported as unreadable data (see readEntity).
+	read := "GetNode"
+	if state.Data.IsNull() {
+		read = "GetNodeInfo"
 	}
-	if node.Kind == "File" && node.Data == nil && node.EncryptionKey != nil && !state.Data.IsNull() {
-		res.Diagnostics.AddError("Node data is unreadable",
-			"The encryption key "+*node.EncryptionKey+" for node "+node.Id+
-				" is not initialized, so its contents cannot be read. Initialize the key and try again.")
+	node, ok := readEntity[client.Node](ctx, r.client, read, map[string]any{"id": state.Id.ValueString()}, "node", res)
+	if !ok {
 		return
 	}
 	state.fromApi(node)

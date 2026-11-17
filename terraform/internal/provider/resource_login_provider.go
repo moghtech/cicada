@@ -315,7 +315,7 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 				MarkdownDescription: "The encryption key (`enckey_...`) the client secret rests under: the " +
 					"app key (see `cicada_encryption_key`'s `app`). A new or changed secret is sealed under " +
 					"the app key (while none is chosen, under the default key if it loads by itself, else the " +
-					"most recently created key which does), and choosing an app key moves the secret onto " +
+					"oldest active key which does), and choosing an app key moves the secret onto " +
 					"it. Null while no secret is stored.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{clientSecretKeyModifier{}},

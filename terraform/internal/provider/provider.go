@@ -67,8 +67,10 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			"address": schema.StringAttribute{
 				MarkdownDescription: "Base address of Cicada Core, eg. `https://cicada.example.com`: an `http(s)` " +
 					"url, without a query or a fragment (a path prefix is fine when a proxy strips it). With a " +
-					"`signing_key`, requests are signed for its host. It carries no userinfo with a `signing_key` " +
-					"or a `jwt`. A redirect is reported, never followed. Env: `CICADA_ADDRESS`.",
+					"`signing_key`, requests are signed for its host. A `user:password@` in it is sent as " +
+					"`Authorization: Basic`, for a proxy in front of Core which asks for it (Core passes it over next " +
+					"to an api key or a signature), never with a `jwt`, which is sent as that header itself. A redirect " +
+					"is reported, never followed. Env: `CICADA_ADDRESS`.",
 				Optional: true,
 			},
 			"api_key": schema.StringAttribute{

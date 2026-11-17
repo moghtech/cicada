@@ -108,8 +108,9 @@ func retentionCases() []retentionCase {
 	return []retentionCase{
 		{
 			typeName: "cicada_secret", resource: newSecretResource,
+			// No `data`: the refresh reads the secret's info, not its value.
 			config: map[string]tftypes.Value{"name": tfString("DB_PASSWORD"), "environment": tfString("env_1")},
-			create: "CreateSecret", get: "GetSecret", update: "UpdateSecret",
+			create: "CreateSecret", get: "GetSecretInfo", update: "UpdateSecret",
 			record: func(retention *int64) any {
 				return client.Secret{
 					Id: "secret_1", Name: "DB_PASSWORD", Environment: "env_1", EnvironmentName: "app",
@@ -130,10 +131,11 @@ func retentionCases() []retentionCase {
 			},
 		},
 		{
-			// A folder: its value is the one of the files below it.
+			// A folder: its value is the one of the files below it. It
+			// holds no contents, so the refresh reads its info.
 			typeName: "cicada_node", resource: newNodeResource,
 			config: map[string]tftypes.Value{"filesystem": tfString("fs_1"), "name": tfString("config")},
-			create: "CreateNode", get: "GetNode", update: "UpdateNode",
+			create: "CreateNode", get: "GetNodeInfo", update: "UpdateNode",
 			record: func(retention *int64) any {
 				return client.Node{
 					Id: "node_1", Filesystem: "fs_1", Inode: 2, Parent: 1, Name: "config", Kind: "Folder",
@@ -341,6 +343,36 @@ func TestCheckpointRetentionUpdateBody(t *testing.T) {
 		_, _ = runUpdate(t, &filesystemResource{baseResource{client: c}}, fsPrior, fsPlanned)
 		if keys, want := keysOf(fake.sent("/write/UpdateFilesystem")), withOther(uc.keys, "interpolation"); keys != want {
 			t.Errorf("filesystem, %s: body keys %s, want %s", uc.name, keys, want)
+		}
+	}
+}
+
+// TestCheckpointRetentionNamesItsCapabilities checks every
+// `checkpoint_retention` says what a change takes (decision C-B-4):
+// `0` the resource's update capability, any other value or the
+// removal `checkpoint:delete` where Core checks the native delete of
+// the target's checkpoints.
+func TestCheckpointRetentionNamesItsCapabilities(t *testing.T) {
+	for typeName, want := range map[string][2]string{
+		"cicada_secret":      {"`secret:update`", "`checkpoint:delete` on the secret's environment"},
+		"cicada_environment": {"`environment:update`", "`checkpoint:delete` on the environment"},
+		"cicada_node":        {"`file:update`", "`checkpoint:delete` on the node's path"},
+		"cicada_filesystem":  {"`filesystem:update`", "`checkpoint:delete` on the whole filesystem"},
+	} {
+		var r resource.Resource
+		for _, c := range retentionCases() {
+			if c.typeName == typeName {
+				r = c.resource()
+			}
+		}
+		if r == nil {
+			t.Fatalf("no retention case for %s", typeName)
+		}
+		description := resourceSchemaOf(t, r).Attributes["checkpoint_retention"].GetMarkdownDescription()
+		for _, text := range want {
+			if !strings.Contains(description, text) {
+				t.Errorf("%s: the description does not name %s: %s", typeName, text, description)
+			}
 		}
 	}
 }

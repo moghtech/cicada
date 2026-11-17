@@ -130,19 +130,16 @@ func New(cfg Config) (*Client, error) {
 	if kinds > 1 {
 		return nil, fmt.Errorf("provide only one of api_key + api_secret, jwt or signing_key")
 	}
-	// net/http sends the userinfo of a url as an Authorization
-	// header. Core takes that for the credential ahead of a signature
-	// (every signed request would be refused), and a JWT is sent as
-	// that header itself (the userinfo would be dropped without a
-	// word). Next to an api key it is left: a proxy in front of Core
-	// may ask for it, and keep it from Core.
-	if u.User != nil && (hasSigning || hasJwt) {
-		with := "a signing_key: it is sent as an Authorization header, which Core takes for the credential " +
-			"in place of the signature"
-		if hasJwt {
-			with = "a jwt: the jwt is sent as the Authorization header the userinfo would be sent as"
-		}
-		return nil, errors.New("address must not carry userinfo (`user:password@`) with " + with)
+	// net/http sends the userinfo of a url as an `Authorization: Basic`
+	// header, for a proxy in front of Core which asks for it. Core
+	// passes that scheme over, next to a signature as next to an api
+	// key: it takes only a jwt from the header (the Bearer scheme, or
+	// no scheme), and the userinfo is no part of the host a request
+	// is signed for. A JWT is sent as that header itself: the userinfo
+	// would be dropped without a word.
+	if u.User != nil && hasJwt {
+		return nil, errors.New("address must not carry userinfo (`user:password@`) with a jwt: the jwt is sent " +
+			"as the Authorization header the userinfo would be sent as")
 	}
 	shown := *u
 	shown.User = nil
@@ -254,6 +251,32 @@ func (e *Error) Error() string {
 func IsNotFound(err error) bool {
 	if e, ok := err.(*Error); ok {
 		return e.Status == http.StatusNotFound
+	}
+	return false
+}
+
+// keyNotInitialized is the cause Core gives a read refused because the
+// encryption key of what it reads awaits initialization
+// (KEY_NOT_INITIALIZED in bin/core/src/encryption/keys.rs).
+const keyNotInitialized = "Encryption key not initialized"
+
+// IsAwaitingKey reports whether err is Core's 409 for a value it
+// cannot read because its encryption key awaits initialization (a
+// Memory key after every Core restart, a key behind one, a Split key's
+// part): GetSecret / FindSecret / GetNode / FindNodeWithPath answer so
+// rather than serve the value as empty.
+func IsAwaitingKey(err error) bool {
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+		return false
+	}
+	if strings.Contains(apiErr.Error_, "awaits initialization") {
+		return true
+	}
+	for _, cause := range apiErr.Trace {
+		if strings.Contains(cause, keyNotInitialized) {
+			return true
+		}
 	}
 	return false
 }
@@ -376,9 +399,10 @@ func (c *Client) send(ctx context.Context, path string, body []byte) ([]byte, er
 		// Signed last, right before sending: Core refuses a timestamp
 		// further than its tolerance (a second by default) from its
 		// clock. Never alongside the other credentials' headers, which
-		// Core would take instead. Every request is signed anew (a
-		// fresh timestamp and nonce): Core refuses a signature it has
-		// already seen.
+		// Core would take instead; the `Authorization: Basic` net/http
+		// makes of the address's userinfo goes along, which Core passes
+		// over. Every request is signed anew (a fresh timestamp and
+		// nonce): Core refuses a signature it has already seen.
 		c.sign(req, path, body)
 	case c.jwt != "":
 		req.Header.Set("Authorization", c.jwt)
