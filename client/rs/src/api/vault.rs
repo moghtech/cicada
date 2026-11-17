@@ -447,7 +447,7 @@ pub fn undelete_kv_secret() {}
   post,
   path = "/secret/destroy/{path}",
   tag = TAG,
-  description = "Permanently erase the given versions' data, as on Vault: each version stays in the metadata with `destroyed: true` (its checkpoint kept as a tombstone), and reading it back answers 404 with its metadata. Versions already destroyed, or not in the chain, are skipped. The current version is refused — its value lives on the secret itself; delete the secret instead.",
+  description = "Permanently erase the given versions' data, as on Vault: each version stays in the metadata with `destroyed: true` (its checkpoint kept as a tombstone), and reading it back answers 404 with its metadata. Versions already destroyed, or not in the chain, are skipped. The current version is refused — its value lives on the secret itself; delete the secret instead. An archived (soft deleted) secret is refused too, where Vault destroys a deleted version: `undelete/` it first, or `DELETE metadata/` removes it permanently.",
   request_body(content = KvVersionsBody),
   params(
     ("path" = String, Path, description = "`<environment>/<name>`"),
@@ -455,9 +455,9 @@ pub fn undelete_kv_secret() {}
   ),
   responses(
     (status = 204, description = "Versions destroyed"),
-    (status = 400, description = "The current version was targeted, a path over 4096 bytes, or a name with surrounding whitespace", body = VaultErrors),
-    (status = 403, description = "Needs secret:purge on the environment (destroying versions removes their data for good)", body = VaultErrors),
-    (status = 404, description = "No secret at the path", body = VaultErrors),
+    (status = 400, description = "The current version was targeted, the secret is archived (an admin's answer), a path over 4096 bytes, or a name with surrounding whitespace", body = VaultErrors),
+    (status = 403, description = "Needs checkpoint:delete on the environment (destroying versions removes their data for good)", body = VaultErrors),
+    (status = 404, description = "No secret at the path, or an archived secret to a non-admin (empty `errors`)", body = VaultErrors),
   ),
 )]
 pub fn destroy_kv_versions() {}

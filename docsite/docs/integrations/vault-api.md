@@ -45,11 +45,15 @@ flowchart LR
 
 ## Access Control
 
-Access control on vault paths is granted by [capability](../access-control/roles-and-capabilities.md#secrets) on the environment, just like the [native API](../access-control/index.md). Reads need `secret:read`. `LIST` and the metadata reads need `secret:list`. A write needs `secret:create` for a new secret, or `secret:update` for an existing one. Delete needs `secret:delete`, undelete `secret:restore`, and destroy `secret:purge`. [Implied access](../access-control/index.md#implied-access) grants `secret:read`.
+Access control on vault paths is granted by [capability](../access-control/roles-and-capabilities.md#secrets) on the environment, just like the [native API](../access-control/index.md). Reads need `secret:read`. `LIST` and the metadata reads need `secret:list`. A write needs `secret:create` for a new secret, or `secret:update` for an existing one. Delete needs `secret:delete`, undelete `secret:restore`, and destroy `checkpoint:delete`. A metadata delete needs `secret:delete`, and also `secret:purge` for a deleted secret. [Implied access](../access-control/index.md#implied-access) grants `secret:read`.
 
 ## Versions, delete, undelete, destroy
 
 KV v2 versioning maps onto Cicada's [checkpoint and archive features](../checkpoints.md). The secret's checkpoints become versions to vault consumers, delete and undelete become archive and restore, and destroy erases a version's checkpoint data while the version stays listed.
+
+- Vault deletes and destroys one version at a time, but a delete in Cicada archives the whole secret. To delete a secret permanently (purge), first delete the secret, then delete its metadata (`bao kv metadata delete`).
+- The metadata of a secret gives the [checkpoint retention](../checkpoints.md#retention) of the secret as `max_versions`. You cannot set `max_versions` through this API.
+- Secrets inherited from parent environments only pass their current version. To read the other versions, a client must hold `secret:read` on the parent environment holding the secret.
 
 :::info Mapped secrets
 Values resolved through [secret mappings](../environments.md#external-secret-providers) on the environment are included, but don't have versioning. They are served as one version, a number derived from the mapping's remote state, and their metadata only list that version. Because the secret is not actually stored within the environment (it is mapped from _another_ secret store), mapped secrets cannot be deleted, undeleted, or destroyed. Updating a value at a mapped name stores an override value in the environment, which is then versioned with checkpoints like any other local environment secret.
