@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.27.1"
+version = "0.27.2"
 dependencies = [
  "async_timing_util",
  "axum",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.27.1"
+version = "0.27.2"
 dependencies = [
  "anyhow",
  "cicada_client",
@@ -2305,7 +2305,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7518b930f6aeb75e871d32ce873c2ae46e35cef19b5a0b039d4337f651d897cd"
 dependencies = [
  "bstr",
- "hashbrown 0.17.1",
+ "hashbrown 0.16.1",
 ]
 
 [[package]]
