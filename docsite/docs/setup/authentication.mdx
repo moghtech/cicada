@@ -34,10 +34,10 @@ local_auth = true
 
 External login providers can be configured in the config file / environment, or setup in the UI / Terraform and stored on the database.
 
-| Source                    | Providers                                                | Managed                                                                                            |
-| ------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Config file / environment | One of each kind: `oidc`, `github_oauth`, `google_oauth` | In the config. Listed as read-only everywhere else                                                 |
-| Database                  | Any number of each kind                                  | Admins manage on the **Login** tab of the **Settings** page or with the [Terraform provider](../integrations/terraform.md) |
+| Source                    | Providers                                                | Managed                                                                                                                     |
+| ------------------------- | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Config file / environment | One of each kind: `oidc`, `github_oauth`, `google_oauth` | In the config. Listed as read-only everywhere else.                                                                         |
+| Database                  | Any number of each kind                                  | Admins manage on the **Login** tab of the **Settings** page or with the [Terraform provider](../integrations/terraform.md). |
 
 ### From the config file
 
@@ -338,7 +338,7 @@ resource "cicada_trusted_issuer" "cluster" {
 
 Instead of checking a signature, Cicada can check with the cluster's token review API whether each presented token is valid. See [Trust the cluster](../delivery/kubernetes.md#token-review) for configuration and examples.
 
-Two clusters verified by token review cannot share an issuer URL. A cluster mints its service account tokens with the issuer URL set by the `kube-apiserver` flag `--service-account-issuer`, and without the flag every cluster uses the same default issuer `https://kubernetes.default.svc.cluster.local`. Cicada finds the trusted issuer for a presented token by the token's `iss` claim and sends the token to the matching cluster for review, so two clusters on one URL would receive each other's live tokens. Cicada refuses the second token review issuer with the same URL. Set a distinct `--service-account-issuer` on each cluster, or verify one of the clusters by its keys instead. The URL only identifies the cluster and does not need to be reachable.
+A trusted issuer verified by token review cannot share its issuer URL with a different enabled issuer. A cluster mints its service account tokens with the issuer URL set by the `kube-apiserver` flag `--service-account-issuer`, and without the flag every cluster uses the same default issuer `https://kubernetes.default.svc.cluster.local`. Cicada finds the trusted issuer for a presented token by the token's `iss` claim and sends the token to the matching cluster for review, so two clusters on one URL would receive each other's live tokens. Cicada rejects a token review issuer that has the same URL as a different enabled issuer. Set a different `--service-account-issuer` on each cluster, or verify each of these clusters by its keys. The URL only identifies the cluster and does not need to be reachable.
 
 ### Rule matching
 
@@ -447,7 +447,7 @@ Each rule acts as **its own user**, `workload-<rule name>`, created on the rule'
 - **The username and the source IP whitelist** are editable by a client holding `user:update` over the rule's groups.
 - **Cannot have credentials of their own**: no password, 2FA, API keys, signing keys, or linked logins are allowed. They do not count as the first user of a fresh instance.
 - **Running the [Terraform provider](../integrations/terraform.md#authentication) from CI** requires a group whose policy holds the `manager` role over `["*"]` scopes. It then manages everything but the [admin-only powers](../access-control/index.md#admin-only-capabilities), such as managing login providers and trusted issuers themselves.
-- **User management capabilities can still mint credentials.** An issuer rule holding `user:create` can create users with passwords. Those credentials can then outlive the issued tokens themselves. Grant the capability only where to workloads that really need it.
+- **A workload user cannot create credentials for other clients.** Cicada refuses these requests with `403`. These include requests to create a new device, onboarding key, or recovery key, or a new user with a password. It also refuses a change of the public keys of a device or onboarding key. For these resources, use a user with an API key or a signing key.
 - **A rule's `id`**, generated when the issuer is saved, identifies the associated user. Terraform keeps a rule's identity by `name` across updates, so renaming a rule there replaces its user.
 - **The [Vault API](../integrations/vault-api.md#authentication)** can log in workload users through a similar exchange: `POST /vault/v1/auth/jwt/login` to retrieve a short-lived Cicada token, and `POST /vault/v1/auth/kubernetes/login` for Vault's Kubernetes auth method (using a pod's service account token). The exchanged token is accepted as `X-Vault-Token`.
 

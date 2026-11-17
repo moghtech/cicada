@@ -17,6 +17,16 @@ Set `skip_base_policy_creation = true` to skip it, and write every policy yourse
 | `CICADA_SKIP_FIRST_KEY_CREATION`   | `false` | The first encryption key, a Disk key named **Local**     |
 | `CICADA_SKIP_BASE_POLICY_CREATION` | `false` | The base policy, which grants every user the `base` role |
 
+## Implied group access
+
+Group members are able to read the environment and filesystem of the same name, with no additional policy ([implied access](../access-control/index.md#implied-access)). Implied access is on by default, but can be disabled for either users, devices, or both.
+
+```toml title="core.config.toml"
+disable_implied_group_access = false          # CICADA_DISABLE_IMPLIED_GROUP_ACCESS
+# disable_user_implied_group_access = true    # CICADA_DISABLE_USER_IMPLIED_GROUP_ACCESS
+# disable_device_implied_group_access = true  # CICADA_DISABLE_DEVICE_IMPLIED_GROUP_ACCESS
+```
+
 ## Client IP and trusted proxies
 
 The client IP is used with the [rate limiter](#rate-limiting) and the [source IP whitelists](../access-control/index.md#source-ip-whitelists), and is recorded on every [audit log](../access-control/audit-logs.md). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
@@ -139,6 +149,15 @@ Every signed request carries the time it was signed, and Cicada refuses one furt
 signed_request_timestamp_tolerance_ms = 1000
 ```
 
+## Content Security Policy
+
+Cicada sends a `Content-Security-Policy` header by default. With this policy, the UI can load scripts from Cicada only.
+
+```toml title="core.config.toml"
+# Set an empty string to send no header.
+content_security_policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'"
+```
+
 ## Container user
 
 The Cicada Core images run as the non-root user `65532:65532` (distroless's `nonroot`). The following paths require permissions:
@@ -172,17 +191,17 @@ Cicada may apply new versioned migrations to the database in some releases. Down
 
 ```bash
 # 1. Stop Cicada.
-docker compose stop cicada-core
+docker compose -p cicada -f cicada/core.compose.yaml stop cicada-core
 # 2. Drop the 'cicada' database and create it again.
-docker compose exec -T cicada-database \
+docker compose -p cicada -f cicada/core.compose.yaml exec -T cicada-database \
   psql -U cicada -d postgres -v ON_ERROR_STOP=1 \
   -c 'DROP DATABASE cicada' -c 'CREATE DATABASE cicada OWNER cicada'
 # 3. Restore the backup.
-docker compose up -d --wait cicada-database
-gunzip -c cicada-backup.sql.gz | docker compose \
+docker compose -p cicada -f cicada/core.compose.yaml up -d --wait cicada-database
+gunzip -c cicada-backup.sql.gz | docker compose -p cicada -f cicada/core.compose.yaml \
   exec -T cicada-database psql -U cicada -d cicada -v ON_ERROR_STOP=1
 # 4. Deploy Cicada with previous version
-docker compose up -d cicada-core
+docker compose -p cicada -f cicada/core.compose.yaml up -d cicada-core
 ```
 
 Stop the running version before starting another one on the same database. Cicada checks the database when it starts, not while it runs.
@@ -195,7 +214,7 @@ Stop the running version before starting another one on the same database. Cicad
 | An error naming the server version it found                                                                                         | PostgreSQL older than 15. Cicada checks the version before migrating.                                                                                     | Upgrade to 15 or newer.                                                                                                                                                                                                                                                  |
 | `permission denied to create extension "pg_trgm"`                                                                                   | Cicada's user lacks `CREATE` on the **database**, not only on a schema. A database Cicada created is owned by its user, which always has this permission. | Make Cicada's user the owner, grant `CREATE` on the database, or install the extension manually beforehand. Managed services may need it allow-listed first: on Azure Database for PostgreSQL flexible server, add `pg_trgm` to the `azure.extensions` server parameter. |
 | The isolation level is not READ COMMITTED                                                                                           | The pin did not reach Postgres, for example because a pooler dropped it, and the database or role default is another level.                               | Keep the database and role default at READ COMMITTED, the Postgres default.                                                                                                                                                                                              |
-| `unsupported startup parameter: extra_float_digits`, then `unsupported startup parameter in options: default_transaction_isolation` | A stock PgBouncer refuses Cicada's connection.                                                                                                            | List both in `ignore_startup_parameters` (below).                                                                                                                                                                                                                        |
+| `unsupported startup parameter: extra_float_digits`, then `unsupported startup parameter in options: default_transaction_isolation` | A stock PgBouncer refuses Cicada's connection.                                                                                                            | Add the two parameters to `ignore_startup_parameters` in the PgBouncer configuration.                                                                                                                                                                                    |
 | The statement timeout is not the configured one                                                                                     | `statement_timeout_secs` is above `0` (the default is `60`), but a pooler dropped the option Cicada sets it with.                                         | Set the timeout on Cicada's role instead (`ALTER ROLE cicada SET statement_timeout = '60s'`), and `statement_timeout_secs` to `0`.                                                                                                                                       |
 | `This database was migrated by a newer Cicada, to schema compatibility level`                                                       | An older version was started on a database that an upgrade changed in a way the older version would misread (see [Downgrades](#downgrades)).              | Run the newer version again, or restore the database dump from before the upgrade.                                                                                                                                                                                       |
 | `database.max_connections` or `database.statement_timeout_secs` is invalid                                                          | `max_connections` is `0`, or `statement_timeout_secs` is over `2147483`, the most Postgres accepts.                                                       | Correct the value.                                                                                                                                                                                                                                                       |
@@ -225,15 +244,15 @@ Both Cicada and Periphery log their sanitized resolved config on startup, useful
 - The tracing backend lists the spans under `logging.opentelemetry_service_name`, so give each deployment its own name to tell them apart.
 - Each option has its variable: `CICADA_LOGGING_` and the option's name in capitals (`CICADA_LOGGING_PRETTY`, `CICADA_LOGGING_OPENTELEMETRY_SERVICE_NAME`).
 
-## Implied group access
-
-Group members are able to read the environment and filesystem of the same name, with no additional policy ([implied access](../access-control/index.md#implied-access)). Implied access is on by default, but can be disabled for either users, devices, or both.
+## Checkpoint retention
 
 ```toml title="core.config.toml"
-disable_implied_group_access = false          # CICADA_DISABLE_IMPLIED_GROUP_ACCESS
-# disable_user_implied_group_access = true    # CICADA_DISABLE_USER_IMPLIED_GROUP_ACCESS
-# disable_device_implied_group_access = true  # CICADA_DISABLE_DEVICE_IMPLIED_GROUP_ACCESS
+# The number of checkpoints that Cicada keeps for each secret
+# and each file by default. 10 is default. 0 keeps all checkpoints.
+default_checkpoint_retention = 10
 ```
+
+A secret, an environment, a file, a folder, or a filesystem can have its own value, see [Retention](../checkpoints.md#retention).
 
 ## Audit logs
 
