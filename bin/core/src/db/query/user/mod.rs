@@ -72,31 +72,62 @@ mod tests {
     );
   }
 
-  /// A request body of 2 MiB carries ~400,000 short group names,
-  /// every one distinct: deduping them is linear, well under a
-  /// second even in a debug build (the quadratic scan it replaced
-  /// took minutes).
+  /// An entry that counts how often it is compared, so the test
+  /// below measures the work of [dedupe] in comparisons rather than
+  /// in wall clock time, which a loaded machine (the database suites
+  /// run beside the unit tests) stretches at will.
+  struct Counted<'a> {
+    value: usize,
+    comparisons: &'a std::cell::Cell<usize>,
+  }
+
+  impl PartialEq for Counted<'_> {
+    fn eq(&self, other: &Self) -> bool {
+      self.comparisons.set(self.comparisons.get() + 1);
+      self.value == other.value
+    }
+  }
+
+  impl Eq for Counted<'_> {}
+
+  impl std::hash::Hash for Counted<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+      self.value.hash(state);
+    }
+  }
+
+  /// A request body of 2 MiB carries ~400,000 short group names, and
+  /// [dedupe] runs before the checks that would refuse the request,
+  /// so it must be linear: a set of what was kept answers "seen
+  /// before" with about one comparison per entry. The quadratic scan
+  /// it replaced compared each entry with every one kept before it
+  /// (millions of comparisons for this list, minutes for a 2 MiB
+  /// one). Counted, not timed, so the result does not depend on how
+  /// busy the machine is.
   #[test]
   fn dedupe_is_linear_in_the_list() {
-    const COUNT: usize = 200_000;
-    let mut names =
-      (0..COUNT).map(|i| format!("g{i}")).collect::<Vec<_>>();
-    // Every name again, behind the first pass: all dropped.
-    names.extend((0..COUNT).map(|i| format!("g{i}")));
-    let started = std::time::Instant::now();
-    let deduped = dedupe(names);
-    let took = started.elapsed();
+    const COUNT: usize = 2_000;
+    let comparisons = std::cell::Cell::new(0);
+    let entry = |value| Counted {
+      value,
+      comparisons: &comparisons,
+    };
+    let mut items = (0..COUNT).map(entry).collect::<Vec<_>>();
+    // Every entry again, behind the first pass: all dropped.
+    items.extend((0..COUNT).map(entry));
+    let deduped = dedupe(items);
     assert_eq!(deduped.len(), COUNT);
     assert!(
-      deduped
-        .iter()
-        .enumerate()
-        .all(|(i, name)| *name == format!("g{i}"))
+      deduped.iter().enumerate().all(|(i, item)| item.value == i)
     );
+    // One comparison for each repeat, plus the few the set makes on
+    // a tag collision; a scan of the kept entries makes about
+    // COUNT * COUNT here.
     assert!(
-      took < std::time::Duration::from_secs(1),
-      "deduping {} names took {took:?}",
-      2 * COUNT
+      comparisons.get() <= 2 * COUNT,
+      "deduping {} entries made {} comparisons",
+      2 * COUNT,
+      comparisons.get()
     );
   }
 }

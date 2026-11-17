@@ -1041,6 +1041,10 @@ pub async fn batch_delete_secrets_in_with(
       &format!("Secret '{}'", secret.name),
     )? {
       ids.push(secret.id);
+    } else {
+      // A batch leaves it out (the client may not act on it in this
+      // state): its record says why.
+      crate::audit::refused_uuid_in_batch(secret.id);
     }
   }
   let affected = archive_or_purge(

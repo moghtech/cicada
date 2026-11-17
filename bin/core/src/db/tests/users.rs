@@ -296,7 +296,8 @@ pub(super) async fn users_suite() {
       .collect::<Vec<_>>();
     enroll(SECRET, hashes.clone()).await.unwrap();
     assert_eq!(totp_key().await, Some(disk.id.0.clone()));
-    // The fallback an admin's default flag (or newest key) picks
+    // The fallback an admin's default flag (or the oldest active
+    // key loading by itself) picks
     // never takes a login provider's client secret: still 409, and
     // nothing stored.
     no_app_key(

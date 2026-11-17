@@ -874,6 +874,9 @@ pub async fn batch_delete_providers_with(
   for (id, name, purging) in locked {
     let purge = purges.get(&id).copied().unwrap_or(Purge::SKIPPED);
     if !purge.acts_on(purging, &format!("Provider '{name}'"))? {
+      // A batch leaves it out (the client may not act on it in this
+      // state): its record says why.
+      crate::audit::refused_uuid_in_batch(id);
       continue;
     }
     uuids.push(id);

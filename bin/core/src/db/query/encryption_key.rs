@@ -318,13 +318,28 @@ pub async fn ensure_restored_keys_active(
   ensure_keys_active(tx, &keys).await
 }
 
+/// How [maybe_default_encryption_key] picks the default key from
+/// the `encryption_keys` rows: the flagged one, else the oldest
+/// active one. [picked_keys] picks by it too.
+const DEFAULT_KEY_PICK: &str = "WHERE archived IS NULL \
+  ORDER BY is_default DESC, created_at ASC, id ASC LIMIT 1";
+
+/// How [app_encryption_key] picks the key of new app secrets from
+/// the `encryption_keys` rows. [picked_keys] picks by it too.
+const APP_KEY_PICK: &str = "WHERE archived IS NULL \
+  AND (is_app OR encryption_key_self_loading(id)) \
+  ORDER BY is_app DESC, is_default DESC, created_at ASC, id ASC \
+  LIMIT 1";
+
 /// The default key for newly encrypted data when none is picked
 /// explicitly: the key marked default, or the oldest active key
 /// when none is (decision D-C5): creating a key never moves the
 /// effective default, which takes `encryption_key:update` on every
-/// key (see the write api's `ensure_moves_default`), and neither
-/// does restoring one. Archiving the oldest moves it to the next
-/// oldest.
+/// key (see the write api's `ensure_moves_default`). Restoring a key
+/// older than every active key would move it while no key holds the
+/// flag: that restore takes the same capability
+/// ([restore_encryption_key_guarded]). Archiving the oldest moves it
+/// to the next oldest.
 pub async fn default_encryption_key()
 -> mogh_error::Result<EncryptionKeyRecord> {
   maybe_default_encryption_key()
@@ -339,8 +354,7 @@ pub async fn maybe_default_encryption_key()
 -> mogh_error::Result<Option<EncryptionKeyRecord>> {
   query_dyn(format!(
     "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
-    WHERE archived IS NULL \
-    ORDER BY is_default DESC, created_at ASC, id ASC LIMIT 1"
+    {DEFAULT_KEY_PICK}"
   ))
   .fetch_optional(pool())
   .await
@@ -355,7 +369,9 @@ pub async fn maybe_default_encryption_key()
 /// (any kind: a Memory one is the operator's call), else the
 /// instance default key if it loads by itself, else the oldest
 /// active key that does (as [default_encryption_key] falls back:
-/// creating a key never moves the pick). "Loads by itself"
+/// creating a key never moves the pick, restoring one older than the
+/// pick takes `encryption_key:update` on every key, see
+/// [restore_encryption_key_guarded]). "Loads by itself"
 /// (`encryption_key_self_loading` in the schema) means no Memory
 /// or archived key on its load chain, the key itself included, and
 /// no loop: the fallback skips a key nobody chose for app secrets
@@ -368,10 +384,7 @@ pub async fn app_encryption_key()
 -> mogh_error::Result<Option<EncryptionKeyRecord>> {
   query_dyn(format!(
     "SELECT {ENCRYPTION_KEY_RECORD_COLS} FROM encryption_keys \
-    WHERE archived IS NULL \
-      AND (is_app OR encryption_key_self_loading(id)) \
-    ORDER BY is_app DESC, is_default DESC, created_at ASC, id ASC \
-    LIMIT 1"
+    {APP_KEY_PICK}"
   ))
   .fetch_optional(pool())
   .await
@@ -1040,19 +1053,140 @@ pub async fn delete_encryption_key(
 }
 
 /// Restore an archived encryption key, renaming with a
-/// ` (restored)` suffix if an active key took the name.
+/// ` (restored)` suffix if an active key took the name. Whatever it
+/// moves: an admin's restore, the tests' fixture.
+#[cfg(test)]
 pub async fn restore_encryption_key(
   id: EncryptionKeyId,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
+  match restore_encryption_key_checked(id, true).await? {
+    KeyRestore::Restored(restored) => Ok(*restored),
+    KeyRestore::MovesPick { .. } => unreachable!("may move picks"),
+  }
+}
+
+/// [restore_encryption_key_guarded] in a transaction of its own:
+/// committed when the key was restored, rolled back when it was left
+/// archived.
+pub async fn restore_encryption_key_checked(
+  id: EncryptionKeyId,
+  may_move_picks: bool,
+) -> mogh_error::Result<KeyRestore> {
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin encryption key restore transaction")?;
-  let restored = restore_encryption_key_on(&mut tx, id).await?;
-  tx.commit()
+  let restore =
+    restore_encryption_key_guarded(&mut tx, id, may_move_picks)
+      .await?;
+  if matches!(restore, KeyRestore::Restored(_)) {
+    tx.commit().await.context(
+      "Failed to commit encryption key restore transaction",
+    )?;
+  }
+  Ok(restore)
+}
+
+/// A key a request picks without naming it, see [picked_keys].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPick {
+  /// The default key of new data ([default_encryption_key]): what
+  /// every environment, filesystem and inline provider credential
+  /// created without a key lands under.
+  Default,
+  /// The key of new app secrets ([app_encryption_key]): every TOTP
+  /// enrollment while no key is the app key.
+  App,
+}
+
+/// What [restore_encryption_key_guarded] did.
+#[derive(Debug)]
+pub enum KeyRestore {
+  /// The key is active again.
+  Restored(Box<EncryptionKeyRecord>),
+  /// The key stays archived: restored, it would have become the
+  /// key `pick`, which no key's flag decides now.
+  MovesPick { name: String, pick: KeyPick },
+}
+
+/// The ids of the keys [maybe_default_encryption_key] and
+/// [app_encryption_key] pick, as `conn` sees the table (a restore's
+/// transaction sees its own change).
+async fn picked_keys(
+  conn: &mut sqlx::PgConnection,
+) -> mogh_error::Result<(Option<Uuid>, Option<Uuid>)> {
+  sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
+    sqlx::AssertSqlSafe(format!(
+      "SELECT (SELECT id FROM encryption_keys {DEFAULT_KEY_PICK}), \
+      (SELECT id FROM encryption_keys {APP_KEY_PICK})"
+    )),
+  )
+  .fetch_one(conn)
+  .await
+  .context("Failed to query the keys picked by default")
+  .map_err(Into::into)
+}
+
+/// [restore_encryption_key_on], unless the restore would move a key
+/// pick (decision D-C5) and `may_move_picks` is false (the caller
+/// lacks `encryption_key:update` on every key, the capability that
+/// moving the default flag takes).
+///
+/// A restored key comes back without the default and app flags, and
+/// the picks fall back to the oldest active key while no key holds a
+/// flag. So restoring a key older than the current pick moves the
+/// default key of every team's new data (or the key of new app
+/// secrets) onto it, as setting the flag would. Whether it does is
+/// read on the transaction around the restore itself, with the
+/// picks' own queries: the restore runs on a savepoint, which is
+/// rolled back when the key became a pick it was not before
+/// ([KeyRestore::MovesPick], nothing written). A pick that did not
+/// exist before (no active key at all, or none loading by itself)
+/// is not a move, as creating that first key is not.
+pub async fn restore_encryption_key_guarded(
+  tx: &mut Transaction<'_, Postgres>,
+  id: EncryptionKeyId,
+  may_move_picks: bool,
+) -> mogh_error::Result<KeyRestore> {
+  use sqlx::Acquire as _;
+  if may_move_picks {
+    return restore_encryption_key_on(tx, id)
+      .await
+      .map(|restored| KeyRestore::Restored(Box::new(restored)));
+  }
+  let (default_before, app_before) = picked_keys(tx).await?;
+  let mut savepoint = tx
+    .begin()
     .await
-    .context("Failed to commit encryption key restore transaction")?;
-  Ok(restored)
+    .context("Failed to begin encryption key restore savepoint")?;
+  let restored =
+    restore_encryption_key_on(&mut savepoint, id).await?;
+  let (default_after, app_after) =
+    picked_keys(&mut savepoint).await?;
+  let restored_id = Some(id_uuid(&restored.id)?);
+  let moved =
+    if default_before.is_some() && default_after == restored_id {
+      Some(KeyPick::Default)
+    } else if app_before.is_some() && app_after == restored_id {
+      Some(KeyPick::App)
+    } else {
+      None
+    };
+  let Some(pick) = moved else {
+    savepoint.commit().await.context(
+      "Failed to release encryption key restore savepoint",
+    )?;
+    return Ok(KeyRestore::Restored(Box::new(restored)));
+  };
+  savepoint.rollback().await.context(
+    "Failed to roll back encryption key restore savepoint",
+  )?;
+  // A batch leaves it out: its record says why.
+  crate::audit::refused_in_batch(&restored.id);
+  Ok(KeyRestore::MovesPick {
+    name: restored.name,
+    pick,
+  })
 }
 
 /// [restore_encryption_key] on a caller-owned transaction: the
@@ -1340,6 +1474,10 @@ pub async fn batch_delete_encryption_keys_checked(
       &format!("Encryption key '{}'", key.name),
     )? {
       acting.push(key);
+    } else {
+      // A batch leaves it out (the client may not act on it in this
+      // state): its record says why.
+      crate::audit::refused_in_batch(&key.id);
     }
   }
   let locked = acting;

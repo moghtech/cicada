@@ -3119,6 +3119,11 @@ pub(super) async fn logs_id_filter_suite() {
   // predicate planned (which reads the whole trail when the id has
   // no rows). Sequential and bitmap scans off: on the suite's small
   // tables they'd win either way, and the walk is what's measured.
+  // The logs table is analyzed first (in the check's transaction,
+  // rolled back with it): on the statistics the earlier suites leave
+  // stale, and autovacuum refreshes at its own times, the planner
+  // took the created_at walk in some runs (as schema_checks_suite
+  // found for its counts).
   for (filters, index) in [
     (
       LogFilters {
@@ -3138,6 +3143,7 @@ pub(super) async fn logs_id_filter_suite() {
     ),
   ] {
     let mut tx = crate::db::pool().begin().await.unwrap();
+    sqlx::query("ANALYZE logs").execute(&mut *tx).await.unwrap();
     sqlx::query("SET LOCAL enable_seqscan = off")
       .execute(&mut *tx)
       .await

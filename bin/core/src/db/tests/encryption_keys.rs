@@ -270,8 +270,10 @@ pub(super) async fn encryption_keys_suite()
 
 /// The default flag: only one key can hold it, creates / updates
 /// move it, archiving clears it, and selection falls back to the
-/// OLDEST active key when no key holds it (D-C5): creating or
-/// restoring a key never moves the effective default.
+/// OLDEST active key when no key holds it (D-C5): creating a key
+/// never moves the effective default, nor does restoring a key newer
+/// than it; restoring an older one does, and takes what moving the
+/// flag takes (`encryption_key:update` on every key).
 pub(super) async fn default_encryption_key_suite(
   latest: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
 ) {
@@ -352,7 +354,8 @@ pub(super) async fn default_encryption_key_suite(
   assert!(fallback.created_at < a.created_at);
 
   // A restored key comes back non-default, and a created one
-  // unflagged: neither moves the effective default.
+  // unflagged: neither moves the effective default (the restored
+  // key is newer than it; an older one is the case further down).
   let c = ek::restore_encryption_key(c.id.clone()).await.unwrap();
   assert!(!c.default);
   assert_eq!(
@@ -761,6 +764,152 @@ pub(super) async fn default_encryption_key_suite(
       .await
       .unwrap();
     assert!(!unset.default);
+
+    // Restoring a key moves the default too while no key holds the
+    // flag, when the key is older than the oldest active one: it
+    // comes back without the flag, and the oldest active key is the
+    // default. Such a restore takes `encryption_key:update` on every
+    // key as well. The team's key B, archived, dates from before
+    // every active key (its creation time set back as the fixture).
+    use cicada_client::api::write::{
+      BatchRestoreEncryptionKeys, RestoreEncryptionKey,
+    };
+    let pick = || async {
+      sqlx::query_as::<_, (Option<uuid::Uuid>, Option<uuid::Uuid>)>(
+        "SELECT \
+          (SELECT id FROM encryption_keys WHERE archived IS NULL \
+            ORDER BY is_default DESC, created_at, id LIMIT 1), \
+          (SELECT id FROM encryption_keys WHERE archived IS NULL \
+            AND (is_app OR encryption_key_self_loading(id)) \
+            ORDER BY is_app DESC, is_default DESC, created_at, id \
+            LIMIT 1)",
+      )
+      .fetch_one(crate::db::pool())
+      .await
+      .unwrap()
+    };
+    let archived = |id: &cicada_client::entities::encryption_key::EncryptionKeyId| {
+      let id = crate::db::sql::id_uuid(id).unwrap();
+      async move {
+        sqlx::query_scalar::<_, bool>(
+          "SELECT archived IS NOT NULL FROM encryption_keys \
+          WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(crate::db::pool())
+        .await
+        .unwrap()
+      }
+    };
+    assert!(
+      ek::app_encryption_key()
+        .await
+        .unwrap()
+        .is_none_or(|key| !key.app),
+      "no app key: the app pick is a fallback"
+    );
+    for key in [&team_a, &team_b] {
+      ek::delete_encryption_key(key.id.0.clone()).await.unwrap();
+    }
+    sqlx::query(
+      "UPDATE encryption_keys \
+      SET created_at = '2000-01-01T00:00:00Z' WHERE id = $1",
+    )
+    .bind(crate::db::sql::id_uuid(&team_b.id).unwrap())
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+    let before = pick().await;
+    let refused_restore = |e: mogh_error::Error, says: &str| {
+      assert_eq!(e.status, axum::http::StatusCode::FORBIDDEN);
+      let message = format!("{:#}", e.error);
+      assert!(
+        message.contains("default-team-b")
+          && message.contains(says)
+          && message
+            .contains("needs 'encryption_key:update' on every key"),
+        "{message}"
+      );
+    };
+    // No key flagged: B would become the default.
+    refused_restore(
+      RestoreEncryptionKey {
+        id: team_b.id.clone(),
+      }
+      .resolve(&team)
+      .await
+      .map(|_| ())
+      .unwrap_err(),
+      "would make it the default key",
+    );
+    assert!(archived(&team_b.id).await);
+    assert_eq!(pick().await, before);
+    // A batch leaves B out, as an id the client may not act on, and
+    // restores the newer key A, which moves nothing.
+    let batch = BatchRestoreEncryptionKeys {
+      ids: vec![team_b.id.clone(), team_a.id.clone()],
+    }
+    .resolve(&team)
+    .await
+    .unwrap();
+    assert_eq!(
+      batch
+        .iter()
+        .map(|key| key.id.0.as_str())
+        .collect::<Vec<_>>(),
+      [team_a.id.0.as_str()]
+    );
+    assert!(archived(&team_b.id).await);
+    assert!(!archived(&team_a.id).await);
+    assert_eq!(pick().await, before);
+    // A Memory key flagged default (it does not load by itself):
+    // the default stays, but B, loading by itself, would become the
+    // key of new app secrets, which no app flag decides either.
+    set_default_key(&created.id, true)
+      .resolve(&everywhere)
+      .await
+      .unwrap();
+    let before = pick().await;
+    refused_restore(
+      RestoreEncryptionKey {
+        id: team_b.id.clone(),
+      }
+      .resolve(&team)
+      .await
+      .map(|_| ())
+      .unwrap_err(),
+      "would make it the key of new app secrets",
+    );
+    assert!(archived(&team_b.id).await);
+    let batch = BatchRestoreEncryptionKeys {
+      ids: vec![team_b.id.clone()],
+    }
+    .resolve(&team)
+    .await
+    .unwrap();
+    assert!(batch.is_empty());
+    assert!(archived(&team_b.id).await);
+    assert_eq!(pick().await, before);
+    // With a key flagged default that loads by itself (A, a Disk
+    // key), B's return moves neither pick: the team restores it.
+    set_default_key(&team_a.id, true)
+      .resolve(&everywhere)
+      .await
+      .unwrap();
+    let before = pick().await;
+    let restored = RestoreEncryptionKey {
+      id: team_b.id.clone(),
+    }
+    .resolve(&team)
+    .await
+    .unwrap();
+    assert_eq!(restored.id.0, team_b.id.0);
+    assert!(!archived(&team_b.id).await);
+    assert_eq!(pick().await, before);
+    set_default_key(&team_a.id, false)
+      .resolve(&everywhere)
+      .await
+      .unwrap();
 
     for key in [&team_a.id, &team_b.id, &created.id] {
       purge_key(key).await;

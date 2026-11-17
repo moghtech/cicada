@@ -1702,8 +1702,335 @@ pub(super) async fn batch_audit_suite() {
       ["bau-env"]
     );
   }
+
+  // ==== partly permitted ====
+  // The batch rule leaves out the ids the client may not act on and
+  // answers with the rest. The records follow what the batch did:
+  // one per resource it acted on, and ONE refused record for those
+  // it left as they were (no record of a write that did not happen).
+  partly_permitted_batch_audit(&key, &environment).await;
+
   purge_env(&environment.id).await;
   purge_key(&key.id).await;
+}
+
+/// The left out half of a batch: secrets (delete), nodes (delete and
+/// restore) and encryption keys (restore), each named with one id
+/// the client may act on and one it may not; and a batch whose ids
+/// are all left out, and one whose ids are all acted on.
+async fn partly_permitted_batch_audit(
+  key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
+  team_env: &cicada_client::entities::environment::EnvironmentRecord,
+) {
+  use cicada_client::entities::{
+    log::{LogOperation, LogRecord},
+    secret::SecretId,
+  };
+
+  use crate::api::write::{WriteRequest, dispatch};
+
+  let admin = user_client("bau-left-admin", true, Vec::new()).await;
+  let admin_args = write_args(admin.clone());
+  let other_env = query::environment::create_environment(
+    cicada_client::api::write::CreateEnvironment {
+      checkpoint_retention: None,
+      parent: None,
+      name: String::from("bau-other-env"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    },
+  )
+  .await
+  .unwrap();
+  let team_fs = keyed_filesystem("bau-team-fs", &key.id).await;
+  let other_fs = keyed_filesystem("bau-other-fs", &key.id).await;
+  let k1 = query::encryption_key::create_encryption_key(
+    disk_key_query("bau-left-k1"),
+  )
+  .await
+  .unwrap();
+  let k2 = query::encryption_key::create_encryption_key(
+    disk_key_query("bau-left-k2"),
+  )
+  .await
+  .unwrap();
+  let mut policies = Vec::new();
+  for (name, roles, environments, filesystems, keys) in [
+    (
+      "bau-team",
+      vec![String::from("writer")],
+      scope(Some(vec![team_env.id.clone()])),
+      scope(Some(vec![team_fs.id.clone()])),
+      None,
+    ),
+    (
+      "bau-keys",
+      vec![String::from("key-manager")],
+      None,
+      None,
+      scope(Some(vec![k1.id.clone()])),
+    ),
+  ] {
+    let policy = query::policy::create_policy(CreatePolicy {
+      name: String::from(name),
+      enabled: true,
+      groups: Some(vec![String::from(name)]),
+      roles: Some(roles),
+      capabilities: None,
+      environments,
+      filesystems,
+      encryption_keys: keys,
+      providers: None,
+      managed_groups: None,
+    })
+    .await
+    .unwrap();
+    policies.push(policy.id);
+  }
+  let team = user_client(
+    "bau-team-writer",
+    false,
+    vec![String::from("bau-team")],
+  )
+  .await;
+  let keys = user_client(
+    "bau-key-manager",
+    false,
+    vec![String::from("bau-keys")],
+  )
+  .await;
+  let actor = |client: &Client| {
+    crate::db::sql::id_uuid(&client.as_user().unwrap().id).unwrap()
+  };
+  let send = async |request: WriteRequest, client: &Client| {
+    dispatch(request, client.clone(), TEST_IP, None, None, None, None)
+      .await
+      .unwrap()
+  };
+  // The actor's records of `method`, once `count` landed, and no
+  // more a moment later (each record lands on a task of its own).
+  let records = async |client: &Client,
+                       method: &str,
+                       count: usize|
+         -> Vec<LogRecord> {
+    let actor = actor(client);
+    let of_method = async || {
+      actor_logs(actor, 0)
+        .await
+        .into_iter()
+        .filter(|log| log.method == method)
+        .collect::<Vec<_>>()
+    };
+    for _ in 0..250 {
+      if of_method().await.len() >= count {
+        break;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let logs = of_method().await;
+    assert_eq!(logs.len(), count, "{method}: {logs:#?}");
+    logs
+  };
+  let target_id = |log: &LogRecord| {
+    log.target.as_ref().and_then(|target| target.id.clone())
+  };
+  // The one refused record of a batch's left out resources: their
+  // count, why, and the one resource when one was left out.
+  let left_out = |logs: &[LogRecord],
+                  ids: usize,
+                  named: usize,
+                  left: usize,
+                  target: Option<&str>| {
+    let refused = logs
+      .iter()
+      .filter(|log| log.error.is_some())
+      .collect::<Vec<_>>();
+    assert_eq!(refused.len(), 1, "{logs:#?}");
+    let noun = if ids == 1 { "id" } else { "ids" };
+    assert_eq!(
+      refused[0].error.as_deref(),
+      Some(
+        format!(
+          "Batch of {ids} {noun}: {left} of the {named} resources it \
+          names left out unchanged: the client may not act on them"
+        )
+        .as_str()
+      )
+    );
+    assert_eq!(target_id(refused[0]).as_deref(), target);
+  };
+  let acted = |logs: &[LogRecord]| {
+    let mut acted = logs
+      .iter()
+      .filter(|log| log.error.is_none())
+      .map(|log| target_id(log).unwrap())
+      .collect::<Vec<_>>();
+    acted.sort();
+    acted
+  };
+
+  // ==== secrets: delete ====
+  let secret = async |name: &str, environment: &EnvironmentId| {
+    CreateSecret {
+      checkpoint_retention: None,
+      name: String::from(name),
+      environment: environment.clone(),
+      description: String::new(),
+      data: Some(String::from("value")),
+      checkpoint_name: None,
+      checkpoint_description: None,
+    }
+    .resolve(&admin_args)
+    .await
+    .unwrap()
+    .id
+  };
+  let team_secret = secret("BAU_TEAM", &team_env.id).await;
+  let team_secret_2 = secret("BAU_TEAM_2", &team_env.id).await;
+  let other_secret = secret("BAU_OTHER", &other_env.id).await;
+  let delete_secrets = |ids: Vec<SecretId>| {
+    WriteRequest::BatchDeleteSecrets(BatchDeleteSecrets { ids })
+  };
+  let deleted = send(
+    delete_secrets(vec![team_secret.clone(), other_secret.clone()]),
+    &team,
+  )
+  .await;
+  assert_eq!(deleted.status(), axum::http::StatusCode::OK);
+  let logs = records(&team, "BatchDeleteSecrets", 2).await;
+  assert_eq!(acted(&logs), std::slice::from_ref(&team_secret.0));
+  assert!(logs.iter().any(|log| {
+    log.error.is_none() && log.operation == LogOperation::Archive
+  }));
+  left_out(&logs, 2, 2, 1, Some(&other_secret.0));
+  assert!(
+    query::secret::get_secret(&other_secret.0)
+      .await
+      .unwrap()
+      .archived
+      .is_none(),
+    "left as it was"
+  );
+  // Every id acted on: its record alone, no refused one.
+  send(delete_secrets(vec![team_secret_2.clone()]), &team).await;
+  let logs = records(&team, "BatchDeleteSecrets", 3).await;
+  assert_eq!(acted(&logs), {
+    let mut acted =
+      vec![team_secret.0.clone(), team_secret_2.0.clone()];
+    acted.sort();
+    acted
+  });
+  assert_eq!(
+    logs.iter().filter(|log| log.error.is_some()).count(),
+    1
+  );
+  // Every id left out (the capability held elsewhere, so no 403):
+  // one refused record, where each id named had a record of its
+  // own, with no error, before.
+  send(delete_secrets(vec![other_secret.clone()]), &team).await;
+  let logs = records(&team, "BatchDeleteSecrets", 4).await;
+  let refused = logs
+    .iter()
+    .filter(|log| log.error.is_some())
+    .collect::<Vec<_>>();
+  assert_eq!(refused.len(), 2);
+  assert!(refused.iter().any(|log| {
+    log.error.as_deref()
+      == Some(
+        "Batch of 1 id: 1 of the 1 resources it names left out \
+        unchanged: the client may not act on them",
+      )
+  }));
+  assert_eq!(acted(&logs).len(), 2);
+
+  // ==== nodes: delete, then restore ====
+  let team_file =
+    node(&team_fs.id, 1, "bau-team.txt", NodeKind::File)
+      .await
+      .id;
+  let other_file =
+    node(&other_fs.id, 1, "bau-other.txt", NodeKind::File)
+      .await
+      .id;
+  send(
+    WriteRequest::BatchDeleteNodes(BatchDeleteNodes {
+      ids: vec![team_file.clone(), other_file.clone()],
+      interpolated: false,
+      environments: Vec::new(),
+    }),
+    &team,
+  )
+  .await;
+  let logs = records(&team, "BatchDeleteNodes", 2).await;
+  assert_eq!(acted(&logs), std::slice::from_ref(&team_file.0));
+  left_out(&logs, 2, 2, 1, Some(&other_file.0));
+  // The other file archived by an admin: the team restores both.
+  query::node::batch_delete_nodes(vec![(
+    other_file.clone(),
+    other_fs.id.clone(),
+  )])
+  .await
+  .unwrap();
+  send(
+    WriteRequest::BatchRestoreNodes(BatchRestoreNodes {
+      ids: vec![other_file.clone(), team_file.clone()],
+      interpolated: false,
+      environments: Vec::new(),
+    }),
+    &team,
+  )
+  .await;
+  let logs = records(&team, "BatchRestoreNodes", 2).await;
+  assert_eq!(acted(&logs), std::slice::from_ref(&team_file.0));
+  left_out(&logs, 2, 2, 1, Some(&other_file.0));
+  assert!(
+    query::node::get_node_list_item(other_file.clone())
+      .await
+      .unwrap()
+      .archived
+      .is_some(),
+    "left archived"
+  );
+
+  // ==== encryption keys: restore ====
+  for key in [&k1, &k2] {
+    query::encryption_key::delete_encryption_key(key.id.0.clone())
+      .await
+      .unwrap();
+  }
+  send(
+    WriteRequest::BatchRestoreEncryptionKeys(
+      BatchRestoreEncryptionKeys {
+        ids: vec![k1.id.clone(), k2.id.clone()],
+      },
+    ),
+    &keys,
+  )
+  .await;
+  let logs = records(&keys, "BatchRestoreEncryptionKeys", 2).await;
+  assert_eq!(acted(&logs), std::slice::from_ref(&k1.id.0));
+  left_out(&logs, 2, 2, 1, Some(&k2.id.0));
+
+  // Cleanup: the fixtures, and the records (other suites count
+  // records by method).
+  query::encryption_key::delete_encryption_key(k2.id.0.clone())
+    .await
+    .unwrap();
+  purge_key(&k1.id).await;
+  purge_fs(&team_fs.id).await;
+  purge_fs(&other_fs.id).await;
+  purge_env(&other_env.id).await;
+  for client in [&team, &keys] {
+    sqlx::query("DELETE FROM logs WHERE actor_id = $1")
+      .bind(actor(client))
+      .execute(crate::db::pool())
+      .await
+      .unwrap();
+  }
+  for policy in policies {
+    query::policy::delete_policy(policy).await.unwrap();
+  }
 }
 
 /// The archived state lookup of a Delete record's target, one id.

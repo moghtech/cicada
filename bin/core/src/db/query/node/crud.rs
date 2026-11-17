@@ -847,6 +847,37 @@ pub async fn deepest_below(
   Ok(deepest as usize)
 }
 
+/// Whether the node `inode` of `filesystem`, or an active node below
+/// it, holds a retention of its own other than 0 (a finite one): what
+/// a copy of it carries to where it lands, as CopyNode copies each
+/// node's own settings. One recursive query, stopping at the first
+/// such node.
+pub async fn finite_retention_in_tree(
+  filesystem: &FilesystemId,
+  inode: u64,
+) -> mogh_error::Result<bool> {
+  sqlx::query_scalar::<_, bool>(
+    "WITH RECURSIVE tree AS (
+       SELECT inode, checkpoint_retention FROM nodes
+       WHERE filesystem = $1 AND inode = $2
+       UNION ALL
+       SELECT n.inode, n.checkpoint_retention
+       FROM nodes n
+       JOIN tree ON n.filesystem = $1 AND n.parent = tree.inode
+       WHERE n.archived IS NULL
+     )
+     SELECT EXISTS (
+       SELECT 1 FROM tree WHERE checkpoint_retention <> 0
+     )",
+  )
+  .bind(id_uuid(filesystem)?)
+  .bind(inode as i64)
+  .fetch_one(pool())
+  .await
+  .context("Failed to query the retentions of the copied tree")
+  .map_err(Into::into)
+}
+
 /// [node_path] for the nodes `ids` (archived ones included, on any
 /// filesystem), by id, in one query. An unknown id is absent.
 pub async fn node_paths(

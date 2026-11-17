@@ -1178,6 +1178,10 @@ pub async fn batch_delete_environments_with(
     if purge.acts_on(archived, &format!("Environment '{path}'"))? {
       ids.push(id);
       acting.push((id, path, archived));
+    } else {
+      // A batch leaves it out (the client may not act on it in this
+      // state): its record says why.
+      crate::audit::refused_uuid_in_batch(id);
     }
   }
   for (id, path, archived) in acting {

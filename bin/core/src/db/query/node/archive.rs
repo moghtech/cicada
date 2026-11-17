@@ -277,6 +277,10 @@ pub async fn batch_delete_nodes_with(
       &format!("Node '{}'", node.name),
     )? {
       kept.push(node);
+    } else {
+      // A batch leaves it out (the client may not act on it in this
+      // state): its record says why.
+      crate::audit::refused_in_batch(&node.id);
     }
   }
   let (purge, archive): (Vec<_>, Vec<_>) =

@@ -256,7 +256,9 @@ pub(super) async fn checkpoint_retention_suite() {
 
   // ==== THE REQUESTS ====
   // Each sets it with the capability of the resource's other
-  // settings (the update requests open with it).
+  // settings (the update requests open with it); a value other than
+  // 0, or a clear, takes `checkpoint:delete` as well, which the
+  // handlers check (see retention_gate_cases).
   let mut secret_request =
     update_secret(&SecretId(String::from("secret_x")));
   secret_request.checkpoint_retention = Some(1);
@@ -482,6 +484,47 @@ pub(super) async fn checkpoint_retention_suite() {
   write_secret(&args, &own_zero, 3, None).await;
   assert_eq!(versions(&secret_target(&own_zero)).await, [1, 2, 3, 4]);
 
+  // A version destroyed through the Vault API leaves a tombstone in
+  // the chain: the retention neither counts it nor removes it, so
+  // the version keeps showing as destroyed (as on Vault), and the
+  // newest version stays the current one.
+  let tomb = new_secret(&args, &plain, "RET_TOMBSTONE", Some(3))
+    .await
+    .unwrap();
+  let tomb_target = secret_target(&tomb);
+  write_secret(&args, &tomb, 5, None).await;
+  assert_eq!(versions(&tomb_target).await, [4, 5, 6]);
+  let destroyed =
+    query::checkpoint::destroy_versions(&tomb_target, &[5])
+      .await
+      .unwrap();
+  assert_eq!(destroyed.len(), 1);
+  assert_eq!(versions(&tomb_target).await, [4, 6]);
+  // Three live unnamed checkpoints after the write: none goes, the
+  // tombstone is not one of the three.
+  write_secret(&args, &tomb, 1, None).await;
+  assert_eq!(versions(&tomb_target).await, [4, 6, 7]);
+  write_secret(&args, &tomb, 1, None).await;
+  assert_eq!(versions(&tomb_target).await, [6, 7, 8]);
+  let chain_versions = query::checkpoint::list_versions(&tomb_target)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(version, _, destroyed)| (version, destroyed))
+    .collect::<Vec<_>>();
+  assert_eq!(
+    chain_versions,
+    [(5, true), (6, false), (7, false), (8, false)],
+    "the tombstone stays, the pruned version is gone"
+  );
+  assert_eq!(
+    query::checkpoint::current_version(&tomb_target)
+      .await
+      .unwrap()
+      .0,
+    8
+  );
+
   // ==== FILES ====
   let fs = keyed_filesystem("ret-fs", &key.id).await;
   let outer =
@@ -685,6 +728,102 @@ pub(super) async fn checkpoint_retention_suite() {
     [(1, String::new())]
   );
 
+  // ==== A FOLDER SYNC ====
+  // SyncFilesystemFiles writes the files of a chunk in one statement
+  // and applies the retention of all of them in one more: each file
+  // keeps its own resolved value (here from two folders), and no
+  // file's history counts toward another's.
+  let syncer =
+    user_client("keep-sync-operator", true, Vec::new()).await;
+  let sync_fs = keyed_filesystem("ret-sync-fs", &key.id).await;
+  new_node(
+    &args,
+    &sync_fs.id,
+    1,
+    "sync-two",
+    NodeKind::Folder,
+    Some(2),
+  )
+  .await;
+  new_node(
+    &args,
+    &sync_fs.id,
+    1,
+    "sync-three",
+    NodeKind::Folder,
+    Some(3),
+  )
+  .await;
+  let sync = async |generation: u32| {
+    cicada_client::api::write::SyncFilesystemFiles {
+      filesystem: sync_fs.id.clone(),
+      path: String::new(),
+      files: ["sync-two/sync-a.conf", "sync-three/sync-b.conf"]
+        .into_iter()
+        .map(|path| cicada_client::api::write::SyncFilesystemFile {
+          path: String::from(path),
+          data: format!("{path} v{generation}"),
+          perm: None,
+          interpolation: None,
+        })
+        .collect(),
+      delete_unlisted: false,
+    }
+    .resolve(&write_args(syncer.clone()))
+    .await
+    .unwrap()
+  };
+  // The unnamed versions of the synced file `name`.
+  let synced = async |name: &str| -> Vec<i32> {
+    sqlx::query_scalar(
+      "SELECT c.version FROM checkpoints c \
+      JOIN nodes n ON n.id = c.node_id \
+      WHERE n.filesystem = $1 AND n.name = $2 \
+        AND c.destroyed_at IS NULL AND c.name = '' \
+      ORDER BY c.version",
+    )
+    .bind(crate::db::sql::id_uuid(&sync_fs.id).unwrap())
+    .bind(name)
+    .fetch_all(crate::db::pool())
+    .await
+    .unwrap()
+  };
+  // The creates (one batch) and four changes (one batch each).
+  assert_eq!(sync(1).await.created.len(), 2);
+  for generation in 2..=5 {
+    assert_eq!(sync(generation).await.updated.len(), 2);
+  }
+  assert_eq!(synced("sync-a.conf").await, [4, 5], "the folder's 2");
+  assert_eq!(
+    synced("sync-b.conf").await,
+    [3, 4, 5],
+    "the folder's 3"
+  );
+  // The sync's own audit rows (one for each node it created or
+  // changed), once landed: other suites count rows by method.
+  for _ in 0..250 {
+    let landed: i64 = sqlx::query_scalar(
+      "SELECT COUNT(*) FROM logs \
+      WHERE actor_name = 'keep-sync-operator'",
+    )
+    .fetch_one(crate::db::pool())
+    .await
+    .unwrap();
+    if landed >= 10 {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+  }
+  sqlx::query(
+    "DELETE FROM logs WHERE actor_name = 'keep-sync-operator'",
+  )
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+
+  // ==== WHO MAY SET IT ====
+  retention_gate_cases(&key.id).await;
+
   // ==== AUDIT ====
   // A write through the dispatcher records each checkpoint its
   // retention removed: a Delete record under the write's method.
@@ -759,4 +898,419 @@ pub(super) async fn checkpoint_retention_suite() {
     .execute(crate::db::pool())
     .await
     .unwrap();
+}
+
+/// Who may set a retention (decision on C-B-4): a value other than
+/// 0, or a clear, removes checkpoints at the target's next write, so
+/// it also takes `checkpoint:delete` where the target's checkpoints
+/// are deleted; setting 0 (keep every checkpoint), or the value the
+/// target holds already, takes the update capability alone. For
+/// each target kind: a secret, an environment, a file, a folder, a
+/// filesystem, the creates with a value, and a copy carrying one.
+async fn retention_gate_cases(key: &EncryptionKeyId) {
+  use cicada_client::{
+    api::write::{CreateEnvironment, CreateFilesystem, CreatePolicy},
+    entities::capability::Capability,
+  };
+
+  // Everything but `checkpoint:delete` on everything (`writer`, the
+  // environment and filesystem managers), and the same with it
+  // (`checkpoint-manager`).
+  let admin = write_args(admin_client("keep-gate-admin").await);
+  let parent =
+    new_environment(&admin, "keep-gate-parent", key, None).await;
+  for (name, roles, capabilities, environments) in [
+    (
+      "keep-gate-editor",
+      vec!["writer", "environment-manager", "filesystem-manager"],
+      None,
+      scope_all(),
+    ),
+    (
+      "keep-gate-deleter",
+      vec![
+        "writer",
+        "environment-manager",
+        "filesystem-manager",
+        "checkpoint-manager",
+      ],
+      None,
+      scope_all(),
+    ),
+    // `checkpoint:delete` below one environment only.
+    (
+      "keep-gate-subtree",
+      Vec::new(),
+      Some(vec![Capability::CheckpointDelete]),
+      Some(vec![format!("{}/*", parent.0)]),
+    ),
+  ] {
+    query::policy::create_policy(CreatePolicy {
+      name: String::from(name),
+      enabled: true,
+      groups: Some(vec![String::from(name)]),
+      roles: Some(roles.into_iter().map(String::from).collect()),
+      capabilities,
+      environments,
+      filesystems: scope_all(),
+      encryption_keys: scope_all(),
+      providers: None,
+      managed_groups: None,
+    })
+    .await
+    .unwrap();
+  }
+  let editor = write_args(
+    user_client(
+      "keep-gate-editor",
+      false,
+      vec![String::from("keep-gate-editor")],
+    )
+    .await,
+  );
+  let deleter = write_args(
+    user_client(
+      "keep-gate-deleter",
+      false,
+      vec![String::from("keep-gate-deleter")],
+    )
+    .await,
+  );
+  let subtree = write_args(
+    user_client(
+      "keep-gate-subtree",
+      false,
+      vec![
+        String::from("keep-gate-editor"),
+        String::from("keep-gate-subtree"),
+      ],
+    )
+    .await,
+  );
+  let refused = |result: mogh_error::Result<()>, case: &str| {
+    let e = result.expect_err(case);
+    assert_eq!(e.status, StatusCode::FORBIDDEN, "{case}");
+    let message = format!("{:#}", e.error);
+    assert!(
+      message.contains("needs 'checkpoint:delete'"),
+      "{case}: {message}"
+    );
+  };
+  let allowed = |result: mogh_error::Result<()>, case: &str| {
+    if let Err(e) = result {
+      panic!("{case}: {:#}", e.error);
+    }
+  };
+  let set = |mut request: UpdateSecret, value: Option<u32>| {
+    request.checkpoint_retention = value;
+    request.clear_checkpoint_retention = None;
+    request
+  };
+  let clear = |mut request: UpdateSecret| {
+    request.checkpoint_retention = None;
+    request.clear_checkpoint_retention = Some(true);
+    request
+  };
+
+  // ==== a secret ====
+  let environment =
+    new_environment(&admin, "keep-gate-env", key, None).await;
+  let secret = new_secret(&admin, &environment, "KEEP_GATE", None)
+    .await
+    .unwrap();
+  let update = || update_secret(&secret);
+  refused(
+    resolved(set(update(), Some(2)), &editor).await,
+    "secret: 2",
+  );
+  allowed(
+    resolved(set(update(), Some(0)), &editor).await,
+    "secret: 0",
+  );
+  refused(resolved(clear(update()), &editor).await, "secret: clear");
+  allowed(
+    resolved(set(update(), Some(2)), &deleter).await,
+    "secret: 2",
+  );
+  // The value it holds, sent again: no change.
+  allowed(
+    resolved(set(update(), Some(2)), &editor).await,
+    "secret: same",
+  );
+  refused(
+    resolved(clear(update()), &editor).await,
+    "secret: clear of 2",
+  );
+  allowed(resolved(clear(update()), &deleter).await, "secret: clear");
+  // Nothing to clear: no change either.
+  allowed(
+    resolved(clear(update()), &editor).await,
+    "secret: clear none",
+  );
+  refused(
+    new_secret(&editor, &environment, "KEEP_GATE_NEW", Some(3))
+      .await
+      .map(|_| ()),
+    "secret create: 3",
+  );
+  allowed(
+    new_secret(&editor, &environment, "KEEP_GATE_ZERO", Some(0))
+      .await
+      .map(|_| ()),
+    "secret create: 0",
+  );
+  allowed(
+    new_secret(&deleter, &environment, "KEEP_GATE_THREE", Some(3))
+      .await
+      .map(|_| ()),
+    "secret create: 3",
+  );
+
+  // ==== an environment ====
+  let env_update = |value: Option<u32>, clear: Option<bool>| {
+    let mut request = update_environment(&environment);
+    request.checkpoint_retention = value;
+    request.clear_checkpoint_retention = clear;
+    request
+  };
+  refused(
+    resolved(env_update(Some(2), None), &editor).await,
+    "env: 2",
+  );
+  allowed(
+    resolved(env_update(Some(0), None), &editor).await,
+    "env: 0",
+  );
+  refused(
+    resolved(env_update(None, Some(true)), &editor).await,
+    "env: clear",
+  );
+  allowed(
+    resolved(env_update(Some(4), None), &deleter).await,
+    "env: 4",
+  );
+  allowed(
+    resolved(env_update(Some(4), None), &editor).await,
+    "env: same",
+  );
+  allowed(
+    resolved(env_update(None, Some(true)), &deleter).await,
+    "env: clear",
+  );
+  let create_env =
+    |name: &str,
+     parent: Option<&EnvironmentId>,
+     value: Option<u32>| CreateEnvironment {
+      name: String::from(name),
+      parent: parent.cloned(),
+      description: String::new(),
+      // The suite's key, not the instance default: the key usage
+      // suite counts what rests under that one.
+      encryption_key: Some(key.clone()),
+      checkpoint_retention: value,
+    };
+  refused(
+    resolved(create_env("keep-gate-e1", None, Some(3)), &editor)
+      .await,
+    "env create: 3",
+  );
+  allowed(
+    resolved(create_env("keep-gate-e2", None, Some(0)), &editor)
+      .await,
+    "env create: 0",
+  );
+  allowed(
+    resolved(create_env("keep-gate-e3", None, Some(3)), &deleter)
+      .await,
+    "env create: 3",
+  );
+  // A new environment is under `checkpoint:delete` through a subtree
+  // entry above it: below the parent it holds, not at the top.
+  allowed(
+    resolved(
+      create_env("keep-gate-e4", Some(&parent), Some(3)),
+      &subtree,
+    )
+    .await,
+    "env create below the subtree: 3",
+  );
+  refused(
+    resolved(create_env("keep-gate-e5", None, Some(3)), &subtree)
+      .await,
+    "env create at the top: 3",
+  );
+
+  // ==== a filesystem ====
+  let fs = keyed_filesystem("keep-gate-fs", key).await;
+  let fs_update = |value: Option<u32>, clear: Option<bool>| {
+    let mut request = update_filesystem(&fs.id);
+    request.checkpoint_retention = value;
+    request.clear_checkpoint_retention = clear;
+    request
+  };
+  refused(resolved(fs_update(Some(2), None), &editor).await, "fs: 2");
+  allowed(resolved(fs_update(Some(0), None), &editor).await, "fs: 0");
+  refused(
+    resolved(fs_update(None, Some(true)), &editor).await,
+    "fs: clear",
+  );
+  allowed(
+    resolved(fs_update(Some(6), None), &deleter).await,
+    "fs: 6",
+  );
+  allowed(
+    resolved(fs_update(Some(6), None), &editor).await,
+    "fs: same",
+  );
+  allowed(
+    resolved(fs_update(None, Some(true)), &deleter).await,
+    "fs: clear",
+  );
+  let create_fs = |name: &str, value: Option<u32>| CreateFilesystem {
+    checkpoint_retention: value,
+    encryption_key: Some(key.clone()),
+    ..filesystem_body(name)
+  };
+  refused(
+    resolved(create_fs("keep-gate-fs1", Some(3)), &editor).await,
+    "fs create: 3",
+  );
+  allowed(
+    resolved(create_fs("keep-gate-fs2", Some(0)), &editor).await,
+    "fs create: 0",
+  );
+  allowed(
+    resolved(create_fs("keep-gate-fs3", Some(3)), &deleter).await,
+    "fs create: 3",
+  );
+
+  // ==== a file and a folder ====
+  let folder =
+    new_node(&admin, &fs.id, 1, "gate-dir", NodeKind::Folder, None)
+      .await;
+  let file =
+    new_node(&admin, &fs.id, 1, "gate.conf", NodeKind::File, None)
+      .await;
+  let node_update_with =
+    |id: &NodeId, value: Option<u32>, clear: Option<bool>| {
+      let mut request = update_node(id);
+      request.checkpoint_retention = value;
+      request.clear_checkpoint_retention = clear;
+      request
+    };
+  for (node, what) in [(&file, "file"), (&folder, "folder")] {
+    let id = &node.id;
+    refused(
+      resolved(node_update_with(id, Some(2), None), &editor).await,
+      &format!("{what}: 2"),
+    );
+    allowed(
+      resolved(node_update_with(id, Some(0), None), &editor).await,
+      &format!("{what}: 0"),
+    );
+    refused(
+      resolved(node_update_with(id, None, Some(true)), &editor).await,
+      &format!("{what}: clear"),
+    );
+    allowed(
+      resolved(node_update_with(id, Some(2), None), &deleter).await,
+      &format!("{what}: 2"),
+    );
+    allowed(
+      resolved(node_update_with(id, Some(2), None), &editor).await,
+      &format!("{what}: same"),
+    );
+  }
+  let create_node =
+    |name: &str, kind: NodeKind, value: Option<u32>| CreateNode {
+      filesystem: fs.id.clone(),
+      parent: 1,
+      name: String::from(name),
+      perm: None,
+      kind,
+      checkpointing: None,
+      interpolation: None,
+      data: matches!(kind, NodeKind::File)
+        .then(|| String::from("v1")),
+      checkpoint: None,
+      checkpoint_name: None,
+      checkpoint_description: None,
+      interpolated: false,
+      environments: Vec::new(),
+      checkpoint_retention: value,
+    };
+  for (kind, what) in
+    [(NodeKind::File, "file"), (NodeKind::Folder, "folder")]
+  {
+    refused(
+      resolved(
+        create_node(&format!("gate-new-{what}"), kind, Some(3)),
+        &editor,
+      )
+      .await,
+      &format!("{what} create: 3"),
+    );
+    allowed(
+      resolved(
+        create_node(&format!("gate-zero-{what}"), kind, Some(0)),
+        &editor,
+      )
+      .await,
+      &format!("{what} create: 0"),
+    );
+    allowed(
+      resolved(
+        create_node(&format!("gate-three-{what}"), kind, Some(3)),
+        &deleter,
+      )
+      .await,
+      &format!("{what} create: 3"),
+    );
+  }
+  // A copy keeps its source's own retention: one other than 0 put
+  // where it lands takes the same capability; a source without one
+  // copies with the update capabilities alone.
+  let copy = |id: &NodeId, name: &str| CopyNode {
+    id: id.clone(),
+    name: String::from(name),
+    parent: None,
+  };
+  refused(
+    resolved(copy(&file.id, "gate-copy.conf"), &editor).await,
+    "copy of a file holding 2",
+  );
+  refused(
+    resolved(copy(&folder.id, "gate-dir-copy"), &editor).await,
+    "copy of a folder holding 2",
+  );
+  allowed(
+    resolved(copy(&file.id, "gate-copy.conf"), &deleter).await,
+    "copy of a file holding 2",
+  );
+  let plain = new_node(
+    &admin,
+    &fs.id,
+    1,
+    "gate-plain.conf",
+    NodeKind::File,
+    None,
+  )
+  .await;
+  allowed(
+    resolved(copy(&plain.id, "gate-plain-copy.conf"), &editor).await,
+    "copy of a file holding none",
+  );
+}
+
+/// `request` resolved as `args`' client, its answer dropped: the
+/// gate cases look at the refusals alone.
+async fn resolved<R>(
+  request: R,
+  args: &WriteArgs,
+) -> mogh_error::Result<()>
+where
+  R: mogh_resolver::Resolve<WriteArgs>,
+  R::Error: Into<mogh_error::Error>,
+{
+  request.resolve(args).await.map(|_| ()).map_err(Into::into)
 }

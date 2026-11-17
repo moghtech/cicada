@@ -167,6 +167,9 @@ pub async fn batch_delete_permitted<Id: OwnedCredentialId>(
   for (id, owner) in &owners {
     if permitted(owner)? {
       deleting.push(*id);
+    } else {
+      // The batch leaves it out: its record says why.
+      crate::audit::refused_uuid_in_batch(*id);
     }
   }
   let deleted = query_dyn(format!(

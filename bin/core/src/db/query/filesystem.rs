@@ -560,6 +560,10 @@ pub async fn batch_delete_filesystems_with(
       let purge = purges.get(&id).copied().unwrap_or(Purge::SKIPPED);
       if purge.acts_on(archived, &format!("Filesystem '{name}'"))? {
         ids.push(id);
+      } else {
+        // A batch leaves it out (the client may not act on it in
+        // this state): its record says why.
+        crate::audit::refused_uuid_in_batch(id);
       }
     }
   }
