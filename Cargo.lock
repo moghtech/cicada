@@ -686,7 +686,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tracing",
- "typeshare",
+ "typeshare-annotation",
  "utoipa",
 ]
 
@@ -737,7 +737,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
- "typeshare",
+ "typeshare-annotation",
  "ulid",
  "utoipa",
  "uuid",

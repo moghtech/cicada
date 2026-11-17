@@ -88,13 +88,14 @@ chrono = { version = "0.4.45", features = ["serde"] }
 
 # MISC
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
+# Only 'typeshare-annotation' is needed for `#[typeshare]` attribute.
+typeshare = { package = "typeshare-annotation", version = "1.0.5" }
 secrecy = { version = "0.10.3", features = ["serde"] }
 gix = { version = "0.90.0", features = [
   "blocking-network-client",
   "blocking-http-transport-reqwest-rust-tls",
 ] }
 shell-words = "1.1.1"
-typeshare = "1.0.5"
 colored = "3.1.1"
 dashmap = "6.2.1"
 zeroize = "1.9.2"
