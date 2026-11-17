@@ -98,8 +98,8 @@ environments = [
 #### Additional notes
 
 - Secret descriptions become `#` comments above their entries.
-- A value containing `$` is written single quoted (`DB_PASSWORD='pa$$word'`). Compose's `env_file:`, systemd, and many `dotenv` libraries read a single quoted value literally, where compose and the dotenv libraries that expand variables would again substitute `$word` if it was unquoted or double quoted.
-- Cicada writes some line break characters (for example U+2028) as a `\uXXXX` escape in a double quoted value. This is to ensure they load correctly by any parsers which split on these characters.
+- A value containing `$` is written single quoted (`DB_PASSWORD='pa$$word'`) when it holds no `'` and no line break. Compose's `env_file:`, systemd, and many `dotenv` libraries read a single quoted value literally, where compose and the dotenv libraries that expand variables would again substitute `$word` if it was unquoted or double quoted.
+- Cicada writes some line break characters (for example U+2028) as a `\uXXXX` escape in a double quoted value. A parser which splits lines on these characters then does not read the rest of the value as another entry. Cicada's own readers give back the character, and other dotenv parsers read the escape text.
 - Once created, the file is rewritten in place through the same inode, so a bind mount of it into a container keeps seeing updates. A reader may briefly see the file truncated during a rewrite.
 
 ### Secret directory mounts
@@ -316,7 +316,7 @@ sequenceDiagram
 ```
 
 - While the Cicada connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff.
-- If Cicada cuts off access to the environment or filesystem of a mount (eg. by changing permissions or deletion), Periphery clears the mount and triggers any change hooks.
+- If Cicada cuts off access to the environment or filesystem of a mount (eg. by changing permissions or deletion), Periphery clears the mount and triggers any change hooks. When the access comes back, the files are refilled and any change hooks are again triggered.
 - On connection, Periphery always runs a full reconciliatory sync.
 
 ## Change hooks
@@ -634,6 +634,7 @@ flowchart LR
 
 - On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents.
 - With the default `clear=true` option, the shutdown cleared every file. The refill on the next start is not considered a change and no hook runs.
+- The first sync of a target which a revocation emptied runs the hooks. Periphery marks such a target with an empty `.<target>.cicada-revoked` file beside it, or with the `cicada.moghtech.com/revoked` annotation on a Kubernetes object.
 - A Kubernetes Secret is left in place instead, so a restart finds it holding the current values and no hook runs.
 
 ### Run history

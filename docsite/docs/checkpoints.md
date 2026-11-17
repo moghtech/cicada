@@ -23,6 +23,8 @@ Set the retention number on a secret, an environment, a file, a folder, or a fil
 
 The Cicada default is `10`, see [Checkpoint retention](./setup/advanced.mdx#checkpoint-retention). The value `0` keeps all checkpoints. If you decrease the retention, Cicada deletes the other checkpoints of a secret or a file during the next update.
 
+A retention other than `0` can delete checkpoints, so updating retention also requires [`checkpoint:delete`](./access-control/roles-and-capabilities.md#checkpoints) on the target scope.
+
 ### Reading checkpoints
 
 Users may list a secret's checkpoints with [`secret:list`](./access-control/roles-and-capabilities.md#secrets) on its environment, and a file's with [`file:list`](./access-control/roles-and-capabilities.md#files) on its filesystem. Reading a checkpoint's _contents_ requires `secret:read` / `file:read`. Devices may not read checkpoints in any case.
@@ -55,7 +57,7 @@ Deleting an **archived** resource is permanent. That requires the `:purge` capab
 
 - Name collisions on restore get a ` (restored)` suffix.
 - An archived secret, file, or folder cannot be updated. Restore it first to edit it.
-- While implied access is on, restoring an environment requires `secret:read`, and restoring a filesystem requires `file:read`. See [Naming](./access-control/index.md#naming).
+- While implied access is on, restoring an environment or a filesystem require the capabilities of the `reader` role on the target resource's scope. See [Naming](./access-control/index.md#naming).
 - An archived provider resolves no secret mapping and syncs no filesystem. Its sourced filesystems stay locked until it is restored. Deleting it permanently drops its mappings, and releases its filesystems with their synced files in place.
 - An archived filesystem's files stay as they were, but no read serves them (`404`) until the filesystem is restored.
 - A provider with a non-archived encryption key attached can not be archived. [Archive the key first](./encryption.md#archiving-keys).

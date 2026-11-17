@@ -18,7 +18,7 @@ Secrets live in [environments](../environments.md). A policy grants these capabi
 | `secret:move`    | `environments` | Move secrets out to another environment. The client must also hold `secret:create` on the new environment and `secret:read` on the old one.                                                                      |
 | `secret:delete`  | `environments` | Archive secrets. Required for the Vault API's delete.                                                                                                                                                            |
 | `secret:restore` | `environments` | Restore archived secrets. Required for the Vault API's undelete.                                                                                                                                                 |
-| `secret:purge`   | `environments` | Permanently delete archived secrets. Required for the Vault API's destroy.                                                                                                                                       |
+| `secret:purge`   | `environments` | Permanently delete archived secrets. Required for the Vault API's metadata delete of a deleted secret, as doing so purges the secret.                                                                            |
 
 ### Files
 
@@ -86,7 +86,7 @@ The checkpoint capabilities apply to the checkpoint's container resource, ie. a 
 | Capability          | Scope                          | Description                                                                                                                                                            |
 | ------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `checkpoint:update` | `environments` / `filesystems` | Rename checkpoints, change their descriptions, move them to another key, and rotate their envelope keys. Listing and reading checkpoints follows their secret or file. |
-| `checkpoint:delete` | `environments` / `filesystems` | Permanently delete checkpoints.                                                                                                                                        |
+| `checkpoint:delete` | `environments` / `filesystems` | Permanently delete checkpoints, and update checkpoint retention. Required for the Vault API's destroy.                                                                 |
 
 ### Encryption keys
 

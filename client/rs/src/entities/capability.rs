@@ -227,9 +227,7 @@ pub enum Capability {
   #[serde(rename = "checkpoint:update")]
   #[strum(serialize = "checkpoint:update")]
   CheckpointUpdate,
-  /// Permanently delete checkpoints, and set a checkpoint retention
-  /// other than 0 (or clear one), which removes them at the next
-  /// write.
+  /// Permanently delete checkpoints, and update checkpoint retention.
   #[serde(rename = "checkpoint:delete")]
   #[strum(serialize = "checkpoint:delete")]
   CheckpointDelete,

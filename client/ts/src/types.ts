@@ -639,11 +639,7 @@ export enum Capability {
 	 * another key, and rotate their envelope keys.
 	 */
 	CheckpointUpdate = "checkpoint:update",
-	/**
-	 * Permanently delete checkpoints, and set a checkpoint retention
-	 * other than 0 (or clear one), which removes them at the next
-	 * write.
-	 */
+	/** Permanently delete checkpoints, and update checkpoint retention. */
 	CheckpointDelete = "checkpoint:delete",
 	/** List encryption keys with their names and status. */
 	EncryptionKeyList = "encryption_key:list",

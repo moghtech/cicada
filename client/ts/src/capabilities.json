@@ -249,7 +249,7 @@
     "capability": "checkpoint:delete",
     "area": "checkpoint",
     "scope_kind": "container",
-    "description": "Permanently delete checkpoints, and set a checkpoint retention other than 0 (or clear one), which removes them at the next write."
+    "description": "Permanently delete checkpoints, and update checkpoint retention."
   },
   {
     "capability": "encryption_key:list",

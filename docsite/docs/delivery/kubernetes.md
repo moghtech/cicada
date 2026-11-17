@@ -99,7 +99,7 @@ resource "cicada_trusted_issuer" "cluster" {
 
 A Periphery running in the cluster can perform the token reviews with its own service account, named by its device id in `review_device`. This can be used with edge clusters where Cicada Core doesn't have any inbound access.
 
-The review device can accept tokens for all rules of its issuer. Because of this, only an admin can update or delete a review device. If using a dedicated reviewer Periphery, configure it with `run_without_mounts = true` (`CICADA_RUN_WITHOUT_MOUNTS`) so it stays running to serve the reviews without any configured [mounts](./mounts.md).
+The review device can accept tokens for all rules of its issuer. Because of this, only an admin can change its public keys, make a recovery key for it, change when Cicada deletes it after a disconnect, or delete it. Its other settings may still be updated with `device:update`. If using a dedicated reviewer Periphery, configure it with `run_without_mounts = true` (`CICADA_RUN_WITHOUT_MOUNTS`) so it stays running to serve the reviews without any configured [mounts](./mounts.md).
 
 ```hcl title="main.tf"
 resource "cicada_trusted_issuer" "cluster" {

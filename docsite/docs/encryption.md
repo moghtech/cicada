@@ -30,7 +30,7 @@ The kind determines the source of the encryption key.
 
 A Cicada instance may hold only a single key with either of these flags at any given time. Enabling a flag on a new key disables it on the old key. The same key may hold both flags, as the [first key](#the-first-key) does.
 
-- **Default key**: The UI auto selects this encryption key when creating new environments and filesystems. It is also used when no key is passed in the creation request. A client must hold `encryption_key:update` on all keys to change this flag. If no key has the flag, Cicada uses the earliest made key which is still enabled.
+- **Default key**: The UI auto selects this encryption key when creating new environments and filesystems. It is also used when no key is passed in the creation request. A client must hold `encryption_key:update` on all keys to change this flag. If no key has the flag, Cicada uses the earliest made key which is still enabled, and restoring an archived key which is older than that key requires `encryption_key:update` on all keys (because it changes the default key).
 - **App key**: The key used to encrypt the [app secrets](#app-secrets), such as users' TOTP secrets and login provider client secrets.
 
 ## The first key
@@ -724,3 +724,4 @@ Archiving a key is blocked while any non-archived resources reference it. [Bulk 
 - **A part of an active [split key](#split-keys)** counts as in use. A bulk move off the part moves its share onto the target too.
 - **A part of any split key** cannot be deleted permanently, archived split keys included.
 - **Restoring an archived split key** requires its parts to be active. Otherwise the restore is refused with `409`.
+- **Restoring an archived key** which would become the default key, as no key has the [default flag](#key-flags) and it is older than the active keys, requires `encryption_key:update` on all keys. A batch restore leaves such a key out.
