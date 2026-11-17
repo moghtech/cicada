@@ -273,7 +273,7 @@
     "capability": "encryption_key:update",
     "area": "encryption_key",
     "scope_kind": "encryption_key",
-    "description": "Change a key's cipher and relative Disk path. Held on every key: also move the instance's default key flag."
+    "description": "Change a key's cipher and relative Disk path. If held on every key, can also change the instance-wide default key."
   },
   {
     "capability": "encryption_key:rename",

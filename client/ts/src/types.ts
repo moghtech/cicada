@@ -648,8 +648,8 @@ export enum Capability {
 	/** Create encryption keys. */
 	EncryptionKeyCreate = "encryption_key:create",
 	/**
-	 * Change a key's cipher and relative Disk path. Held on every
-	 * key: also move the instance's default key flag.
+	 * Change a key's cipher and relative Disk path. If held on every
+	 * key, can also change the instance-wide default key.
 	 */
 	EncryptionKeyUpdate = "encryption_key:update",
 	/** Rename encryption keys. */

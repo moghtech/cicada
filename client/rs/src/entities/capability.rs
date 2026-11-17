@@ -245,8 +245,8 @@ pub enum Capability {
   #[serde(rename = "encryption_key:create")]
   #[strum(serialize = "encryption_key:create")]
   EncryptionKeyCreate,
-  /// Change a key's cipher and relative Disk path. Held on every
-  /// key: also move the instance's default key flag.
+  /// Change a key's cipher and relative Disk path. If held on every
+  /// key, can also change the instance-wide default key.
   #[serde(rename = "encryption_key:update")]
   #[strum(serialize = "encryption_key:update")]
   EncryptionKeyUpdate,
