@@ -172,6 +172,11 @@ pub(crate) struct CachedToken {
   pub expires_at: Option<Instant>,
   /// When it was minted (see [TokenCache::drop_token_unless_fresh]).
   pub minted_at: Instant,
+  /// Whether the remote ends the token after a number of uses (a
+  /// Vault role's `token_num_uses`): its refusal can be the end of
+  /// its uses at any age, so it is never taken for a policy answer
+  /// (see [TokenCache::drop_token_unless_fresh]).
+  pub use_limited: bool,
 }
 
 impl CachedToken {
@@ -188,7 +193,15 @@ impl CachedToken {
         .then(|| minted_at.checked_add(lease.mul_f64(0.9)))
         .flatten(),
       minted_at,
+      use_limited: false,
     }
+  }
+
+  /// The token marked as one the remote ends after a number of uses
+  /// (see `use_limited`), when `use_limited` holds.
+  pub(crate) fn with_use_limit(mut self, use_limited: bool) -> Self {
+    self.use_limited = use_limited;
+    self
   }
 
   fn valid(&self) -> bool {
@@ -272,8 +285,12 @@ impl<K: Eq + Hash + Clone> TokenCache<K> {
   /// `fresh_for` ago, since a token refused moments after its login
   /// is refused by policy, and a new login would be refused the same
   /// (one more token and, for an AppRole, one more use of its secret
-  /// id per call). Whether a retry can get another token: false only
-  /// when the refused token is the cached one and still fresh.
+  /// id per call). A use limited token is the exception: its uses can
+  /// run out within any time (the token is shared by every call of
+  /// the provider), so its refusal drops it whatever its age, and the
+  /// retry logs in again. Whether a retry can get another token:
+  /// false only when the refused token is the cached one, still
+  /// fresh and not use limited.
   pub(crate) async fn drop_token_unless_fresh(
     &self,
     key: &K,
@@ -287,7 +304,9 @@ impl<K: Eq + Hash + Clone> TokenCache<K> {
     let mut cached = slot.lock().await;
     match cached.as_ref() {
       Some(current) if current.token.expose_secret() == token => {
-        if current.minted_at.elapsed() < fresh_for {
+        if !current.use_limited
+          && current.minted_at.elapsed() < fresh_for
+        {
           return false;
         }
         *cached = None;

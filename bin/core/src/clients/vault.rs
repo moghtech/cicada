@@ -135,7 +135,11 @@ static LOGIN_TOKENS: TokenCache<TokenKey> = TokenCache::new();
 /// fingerprint of a Path mode mapping whose token lacks the metadata
 /// read made one per call), and a policy fixed on the Vault side
 /// reaches the next login within about as long. A token revoked in
-/// its first minute stays refused for what is left of it.
+/// its first minute stays refused for what is left of it. A token
+/// whose login answered a use limit (`auth.num_uses`, a role's
+/// `token_num_uses`) is never taken for fresh: the calls of the
+/// provider share it and can spend its uses in seconds, after which
+/// Vault answers 403 for it, so its refusal logs in again.
 const FRESH_LOGIN: Duration = Duration::from_secs(60);
 
 /// Drop every cached login token of the provider (any
@@ -760,14 +764,14 @@ impl Vault {
   }
 
   /// Send an authenticated request. A 403 on a reused login token
-  /// (revoked, or expired ahead of its lease) drops it from the
-  /// shared cache and retries once with a fresh login, unless the
-  /// token was minted within [FRESH_LOGIN]: Vault answers a policy
-  /// denial with 403 too, and a token refused that soon after its
-  /// login is refused by policy (the 403 is the answer, no second
-  /// login is made). A denial lasting past the window logs in again
-  /// once per window at most, which also picks up a policy fixed
-  /// meanwhile.
+  /// (revoked, its uses spent, or expired ahead of its lease) drops
+  /// it from the shared cache and retries once with a fresh login,
+  /// unless the token was minted within [FRESH_LOGIN] and has no use
+  /// limit: Vault answers a policy denial with 403 too, and a token
+  /// refused that soon after its login is refused by policy (the 403
+  /// is the answer, no second login is made). A denial lasting past
+  /// the window logs in again once per window at most, which also
+  /// picks up a policy fixed meanwhile.
   ///
   /// The endpoint may be another Cicada Core's Vault compatible
   /// API, which resolves the environment's mappings like its
@@ -866,11 +870,14 @@ impl Vault {
     };
     LOGIN_TOKENS
       .get_or_mint(&key, || async {
-        let (token, lease_duration) = self.login().await?;
-        Ok(CachedToken::leased(
-          token,
-          Duration::from_secs(lease_duration),
-        ))
+        let login = self.login().await?;
+        Ok(
+          CachedToken::leased(
+            login.client_token,
+            Duration::from_secs(login.lease_duration),
+          )
+          .with_use_limit(login.num_uses > 0),
+        )
       })
       .await
   }
@@ -904,7 +911,7 @@ impl Vault {
         .await
         .context("Failed to read Vault token");
     }
-    Ok(self.login().await?.0)
+    Ok(self.login().await?.client_token)
   }
 
   /// Log in through `{auth_mount}/login`, in the namespace: the
@@ -913,11 +920,9 @@ impl Vault {
   /// identity token as the credential, the JWT login with the role
   /// and the token read from its file (`auth/kubernetes/login` by
   /// default: the Kubernetes and JWT auth methods take the same
-  /// login). The client token and its lease duration in seconds (0
-  /// when it has none).
-  async fn login(
-    &self,
-  ) -> mogh_error::anyhow::Result<(SecretString, u64)> {
+  /// login). The `auth` of the answer: the client token, its lease
+  /// duration and its use limit, for every login kind alike.
+  async fn login(&self) -> mogh_error::anyhow::Result<LoginAuth> {
     let (body, what) = if self.credential.is_jwt() {
       let role =
         self.role.as_ref().context("Vault JWT login needs a role")?;
@@ -957,7 +962,7 @@ impl Vault {
     if let Some(namespace) = &self.namespace {
       request = request.header(NAMESPACE_HEADER, namespace);
     }
-    let res: ApproleLoginResponse = send_json(
+    let res: LoginResponse = send_json(
       request,
       VAULT,
       &format!("Vault {what} login failed"),
@@ -965,7 +970,7 @@ impl Vault {
       SMALL_ANSWER_CAP,
     )
     .await?;
-    Ok((res.auth.client_token, res.auth.lease_duration))
+    Ok(res.auth)
   }
 }
 
@@ -1078,17 +1083,24 @@ fn json_value(value: serde_json::Value) -> Zeroizing<String> {
   })
 }
 
+/// The answer of every login the client makes (AppRole, and the
+/// Kubernetes / JWT login of a workload identity): Vault answers
+/// them all with the same `auth` object.
 #[derive(Deserialize)]
-struct ApproleLoginResponse {
-  auth: ApproleLoginAuth,
+struct LoginResponse {
+  auth: LoginAuth,
 }
 
 #[derive(Deserialize)]
-struct ApproleLoginAuth {
+struct LoginAuth {
   client_token: SecretString,
   /// Seconds the token is valid for; 0 when it has no lease.
   #[serde(default)]
   lease_duration: u64,
+  /// How many requests Vault serves with the token before it
+  /// revokes it (the role's `token_num_uses`); 0 for no limit.
+  #[serde(default)]
+  num_uses: u64,
 }
 
 #[derive(Deserialize)]
@@ -1859,6 +1871,7 @@ mod tests {
       token: SecretString::from(String::from("t")),
       expires_at: None,
       minted_at,
+      use_limited: false,
     });
     // Another client of the provider sees the token; a rejected
     // stale token leaves a newer one in place, a rejected current
@@ -1878,6 +1891,7 @@ mod tests {
       token: SecretString::from(String::from("fresh")),
       expires_at: None,
       minted_at: std::time::Instant::now(),
+      use_limited: false,
     });
     assert!(!other.forget_reused_token("fresh").await);
     assert_eq!(
@@ -2009,6 +2023,115 @@ mod tests {
     forget_token("policy-provider");
   }
 
+  /// A role with `token_num_uses` (AppRole, and the Kubernetes / JWT
+  /// login of a workload identity alike): Vault revokes the shared
+  /// token once its uses are spent, which the calls of a provider do
+  /// within seconds. Its 403 is that end, not a policy answer, so it
+  /// drops the token and the retry logs in again, however fresh the
+  /// token is (a token without a use limit keeps the minute, see
+  /// [policy_denials_of_fresh_tokens_log_in_once]).
+  #[tokio::test]
+  async fn use_limited_tokens_log_in_again_when_refused() {
+    use crate::db::tests::cicada_mock::MockCore;
+    use axum::http::StatusCode;
+    let dir = std::env::temp_dir().join(format!(
+      "cicada-vault-num-uses-{}",
+      uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token_file = dir.join("token");
+    std::fs::write(&token_file, "eyJ.projected.token\n").unwrap();
+    for jwt in [false, true] {
+      let mock = MockCore::start().await;
+      let (login_path, provider) = if jwt {
+        ("/v1/auth/kubernetes/login", "num-uses-jwt")
+      } else {
+        ("/v1/auth/approle/login", "num-uses-approle")
+      };
+      let login = |token: &str| {
+        mock.script(
+          login_path,
+          StatusCode::OK,
+          &format!(
+            r#"{{"auth": {{"client_token": "{token}", "lease_duration": 3600, "num_uses": 2}}}}"#
+          ),
+        )
+      };
+      let read = |status: StatusCode| {
+        mock.script(
+          "/v1/secret/data/team-a/x",
+          status,
+          if status == StatusCode::OK {
+            r#"{"data": {"data": {"value": "read"}}}"#
+          } else {
+            r#"{"errors": ["permission denied"]}"#
+          },
+        )
+      };
+      login("hvs.first");
+      read(StatusCode::OK);
+      // The first token's uses are spent: Vault refuses it.
+      read(StatusCode::FORBIDDEN);
+      login("hvs.second");
+      read(StatusCode::OK);
+      let mut vault = if jwt {
+        Vault::with_settings(
+          &mock.endpoint(),
+          "secret/team-a",
+          ProviderCredential::Jwt(
+            token_file.to_string_lossy().to_string(),
+          ),
+          None,
+          VaultSettings {
+            role: Some("cicada"),
+            ..Default::default()
+          },
+        )
+      } else {
+        Vault::new(
+          &mock.endpoint(),
+          "secret/team-a",
+          ProviderCredential::Inline("secret-id".into()),
+          Some(String::from("role")),
+        )
+      }
+      .unwrap();
+      vault.token_cache_key = Some(String::from(provider));
+      for _ in 0..2 {
+        let value =
+          vault.fetch_value("x", DEFAULT_FIELD).await.unwrap();
+        assert_eq!(
+          value.as_deref().map(String::as_str),
+          Some("read"),
+          "{provider}"
+        );
+      }
+      // The refusal came seconds after the first login, and still
+      // made the second one: the token was use limited.
+      assert_eq!(mock.seen_at(login_path).len(), 2, "{provider}");
+      let reads = mock.seen_at("/v1/secret/data/team-a/x");
+      assert_eq!(
+        reads
+          .iter()
+          .map(|read| read.header("x-vault-token"))
+          .collect::<Vec<_>>(),
+        [Some("hvs.first"), Some("hvs.first"), Some("hvs.second")],
+        "{provider}"
+      );
+      assert!(
+        token_slot(&vault)
+          .unwrap()
+          .lock()
+          .await
+          .as_ref()
+          .is_some_and(|token| token.use_limited),
+        "{provider}"
+      );
+      forget_token(provider);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
   /// A token is bound to where it was minted: a client of the same
   /// provider at another endpoint (the provider moved, while a
   /// client built from the old record kept logging in at the old
@@ -2034,6 +2157,7 @@ mod tests {
       token: SecretString::from(String::from("old-token")),
       expires_at: None,
       minted_at: std::time::Instant::now(),
+      use_limited: false,
     });
     // Same endpoint (normalized) and role: shared.
     let same = vault("https://old.example/", "r");

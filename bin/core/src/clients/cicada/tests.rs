@@ -1211,6 +1211,9 @@ async fn node_contents_are_validated() {
   );
   assert!(error.contains("answered 8 bytes"), "{error}");
   assert!(error.contains("listed at 4 bytes"), "{error}");
+  // Raw content past its listing changed between the listing and
+  // the fetch: the next sync lists it again.
+  assert!(error.contains("changed meanwhile"), "{error}");
   let grown = "x".repeat(4 + RENDER_GROWTH_BYTES as usize);
   for (data, accepted) in
     [(grown.clone(), true), (grown + "x", false)]
@@ -1229,6 +1232,20 @@ async fn node_contents_are_validated() {
       )
       .await;
     assert_eq!(result.is_ok(), accepted, "{}", data.len());
+    // A render past the allowance is a limit the same file hits on
+    // every sync: the refusal says so, and does not send the
+    // operator to wait for the next one.
+    if !accepted {
+      let error = failure(result);
+      assert!(
+        error.contains(&format!(
+          "rendering added more than {RENDER_GROWTH_BYTES} bytes"
+        )),
+        "{error}"
+      );
+      assert!(error.contains("refused on every sync"), "{error}");
+      assert!(!error.contains("next sync"), "{error}");
+    }
   }
 }
 

@@ -1629,14 +1629,32 @@ impl RemoteCicada {
       (None, None) => Zeroizing::new(String::new()),
     };
     if data.len() as u64 > allowed {
+      let listed = listed_size
+        .map_or(String::from("no size"), |size| {
+          format!("{size} bytes")
+        });
+      // A rendered file grows by what its secrets add, which is the
+      // same on every sync while the template and the secrets stay
+      // as they are: past the allowance it is refused each time, and
+      // the operator must hear that it is a limit, not a file that
+      // changed between the listing and the fetch.
+      if render.is_some() {
+        return Err(anyhow!(
+          "The remote Cicada Core rendered {:?} to {} bytes, listed at \
+          {listed}: rendering added more than {RENDER_GROWTH_BYTES} \
+          bytes, the most a rendered file may grow (at most {allowed} \
+          accepted). This is a limit: the file is refused on every \
+          sync until its rendered content shrinks (fewer or smaller \
+          secrets in it)",
+          name(),
+          data.len(),
+        ));
+      }
       return Err(anyhow!(
         "The remote Cicada Core answered {} bytes of content for a \
-        file listed at {} (at most {allowed} accepted); the next sync \
-        picks up a file that changed meanwhile",
+        file listed at {listed} (at most {allowed} accepted); the next \
+        sync picks up a file that changed meanwhile",
         data.len(),
-        listed_size.map_or(String::from("no size"), |size| format!(
-          "{size} bytes"
-        )),
       ));
     }
     Ok(RemoteContents { node, data })
