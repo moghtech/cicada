@@ -3716,9 +3716,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "11.1.0"
+version = "11.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ba1c58b43fa671b499975c29a38a2904db31bfbad58bcc7f8a5e314ca397179"
+checksum = "46922d6493990e28a1c228984385c36b89511811009d3b50017f979942bf5573"
 dependencies = [
  "anyhow",
  "mogh_error",
@@ -3730,7 +3730,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "strum",
- "typeshare",
+ "typeshare-annotation",
  "utoipa",
  "webauthn-rs-proto",
  "zeroize",
@@ -3738,9 +3738,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "11.1.0"
+version = "11.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17ae2c49c218ce654729a930f07255805e099bd14c06718e0c3e455d8f0698db"
+checksum = "6624043eedcb7161d01bcc7c2737e37451c20747c23244fc0c387a77164983b7"
 dependencies = [
  "anyhow",
  "axum",
@@ -3768,7 +3768,7 @@ dependencies = [
  "totp-rs",
  "tower-sessions",
  "tracing",
- "typeshare",
+ "typeshare-annotation",
  "urlencoding",
  "utoipa",
  "uuid",
@@ -3977,9 +3977,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_supporter"
-version = "5.0.0"
+version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b813456ecc2830238f7dc2c8914943f3ffa04586e586f95fa029e1b879158bff"
+checksum = "6af5e18c22ca23e919cb1ea15b9122c63cad3363ee52eb53de496e925ffefa6f"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3997,7 +3997,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "typeshare",
+ "typeshare-annotation",
  "zeroize",
 ]
 
@@ -6529,18 +6529,6 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
-
-[[package]]
-name = "typeshare"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da1bf9fe204f358ffea7f8f779b53923a20278b3ab8e8d97962c5e1b3a54edb7"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "typeshare-annotation",
-]
 
 [[package]]
 name = "typeshare-annotation"
