@@ -21,8 +21,8 @@ cicada_client = { version = "0.27.1", default-features = false }
 mogh_logger = { version = "2.1.0", default-features = false }
 mogh_server = { version = "4.0.0", features = ["openapi"] }
 async_timing_util = "1.1.0"
-mogh_auth_client = "11.0.0"
-mogh_auth_server = "11.0.0"
+mogh_auth_client = "11.1.0"
+mogh_auth_server = "11.1.0"
 mogh_secret_file = "2.0.0"
 mogh_encryption = "3.1.0"
 mogh_env_parser = "1.1.0"
@@ -87,7 +87,7 @@ ipnet = "2.12.2"
 chrono = { version = "0.4.45", features = ["serde"] }
 
 # MISC
-uuid = { version = "1.29.2", features = ["v7", "serde"] }
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
 gix = { version = "0.90.0", features = [
   "blocking-network-client",
