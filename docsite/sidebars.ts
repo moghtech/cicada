@@ -32,6 +32,7 @@ const sidebars: SidebarsConfig = {
       },
       items: [
         "delivery/mounts",
+        "delivery/change-hooks",
         "delivery/application-loader",
         "delivery/systemd",
         "delivery/kubernetes",

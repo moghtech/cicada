@@ -408,7 +408,7 @@ spec:
 
 ### 4. Deploy the application
 
-The application reads the Secret and the ConfigMap like any other. The Periphery [change hook](./mounts.md#rollout-restart-a-kubernetes-workload) rolls it when these are changed.
+The application reads the Secret and the ConfigMap like any other. The Periphery [change hook](./change-hooks.md#rollout-restart-a-kubernetes-workload) rolls it when these are changed.
 
 ```yaml title="app.yaml"
 apiVersion: apps/v1
@@ -447,11 +447,11 @@ kubectl -n apps rollout history deployment/app                           # one r
 - The device shows on Cicada's **Devices** page under the pod's name, with its mounts, and is deleted fifteen minutes after its pod is gone. A replaced pod onboards as a new device, so the `keys` volume does not need to be persisted. A persistent volume keeps one device identity across restarts instead.
 - The Secret and the ConfigMap are labeled `app.kubernetes.io/managed-by=cicada-periphery` and left in place when Periphery stops.
 
-See [Kubernetes Secret mounts](./mounts.md#kubernetes-secret-mounts), [Kubernetes mounts](./mounts.md#kubernetes-mounts), and the [`rollout=` hook](./mounts.md#rollout-restart-a-kubernetes-workload) for more information.
+See [Kubernetes Secret mounts](./mounts.md#kubernetes-secret-mounts), [Kubernetes mounts](./mounts.md#kubernetes-mounts), and the [`rollout=` hook](./change-hooks.md#rollout-restart-a-kubernetes-workload) for more information.
 
 ## Periphery as a sidecar
 
-Any application that reads files for configuration can get them from a Periphery sidecar via a shared tmpfs (an `emptyDir` in memory). The sidecar runs as a native init container with `restartPolicy: Always`, so the application starts only once every mount has completed its first sync, and a [`process=` hook](./mounts.md#process-signal-a-process-in-a-shared-pid-namespace) signals it to restart on changes.
+Any application that reads files for configuration can get them from a Periphery sidecar via a shared tmpfs (an `emptyDir` in memory). The sidecar runs as a native init container with `restartPolicy: Always`, so the application starts only once every mount has completed its first sync, and a [`process=` hook](./change-hooks.md#process-signal-a-process-in-a-shared-pid-namespace) signals it to restart on changes.
 
 ```yaml title="app-with-sidecar.yaml"
 spec:

@@ -126,7 +126,7 @@ Cicada and Periphery read configuration from environment variables and config fi
 | `CICADA_CONFIG_DEBUG`         | Cicada only. Prints which config files and variables load, to debug config loading. Does not print values for security. Periphery prints the same with `CICADA_LOGGING_LEVEL=debug`. | `false`            |
 
 - An empty environment variable ("") counts as unset. A config file's value will load underneath.
-- List options accept a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`), with each entry trimmed and blank ones dropped. The one exception is Periphery's [mount and hook specs](../delivery/mounts.md), which are separated by `;` instead, as the specs themselves may contain commas.
+- List options accept a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`), with each entry trimmed and blank ones dropped. The one exception is Periphery's [mount](../delivery/mounts.md) and [hook](../delivery/change-hooks.md) specs, which are separated by `;` instead, as the specs themselves may contain commas.
 - Some variables also have a second name (`CICADA_CONFIG_PATH` for `CICADA_CONFIG_PATHS`, `CICADA_GITHUB_OAUTH_ID` for `CICADA_GITHUB_OAUTH_CLIENT_ID`).
 - A `.env` file in the working directory is also loaded.
 

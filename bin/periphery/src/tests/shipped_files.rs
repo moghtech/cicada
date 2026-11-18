@@ -14,10 +14,10 @@ fn repo(path: &str) -> PathBuf {
 
 // No init requirement on the shipped compose: `exec=` hooks are
 // largely incompatible with containers and documented as such
-// (docs/delivery/mounts.md steers container installs at the other
-// hook types; the custom-image exception documents `init: true`
-// itself, and hooks::init warns at runtime when Periphery is PID 1
-// with exec hooks configured).
+// (docs/delivery/change-hooks.md steers container installs at the
+// other hook types; the custom-image exception documents
+// `init: true` itself, and hooks::init warns at runtime when
+// Periphery is PID 1 with exec hooks configured).
 
 /// FUSE mounts are served by the binary on the host only: the
 /// images carry no FUSE userspace or `user_allow_other`, and no

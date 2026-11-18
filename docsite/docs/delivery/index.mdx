@@ -1,6 +1,6 @@
 # Delivery
 
-Cicada can deliver secrets and files to applications in several ways. The Periphery agent writes them to mounts which can be loaded by applications through files. Integrated applications can load them directly over the API. The systemd and Kubernetes pages cover those use cases specifically.
+Cicada can deliver secrets and files to applications in several ways. The Periphery agent writes them to mounts which can be loaded by applications through files. Change hooks reload or restart the applications when a mount changes. Integrated applications can load them directly over the API. The systemd and Kubernetes pages cover those use cases specifically.
 
 ```mdx-code-block
 import DocCardList from '@theme/DocCardList';

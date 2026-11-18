@@ -589,7 +589,7 @@ resource "cicada_policy" "payments_editors" {
 
 ### Single writer, many readers
 
-One client may write a filesystem while many devices read it. This example has a single writer loading TLS certificates via DNS-01 challenge, which storing both certificates and DNS account credentials in the filesystem. The credentials are only for the writers, so a [path entry](#filesystem-path-entries) is used to grant readers only the certificates under `certs/*`. Proxy devices mount this folder on tmpfs and use [change hooks](../delivery/mounts.md#container-restart-or-signal-containers) to reload the reverse proxy when certificates change.
+One client may write a filesystem while many devices read it. This example has a single writer loading TLS certificates via DNS-01 challenge, which storing both certificates and DNS account credentials in the filesystem. The credentials are only for the writers, so a [path entry](#filesystem-path-entries) is used to grant readers only the certificates under `certs/*`. Proxy devices mount this folder on tmpfs and use [change hooks](../delivery/change-hooks.md#container-restart-or-signal-containers) to reload the reverse proxy when certificates change.
 
 ```hcl
 resource "cicada_filesystem" "tls" {

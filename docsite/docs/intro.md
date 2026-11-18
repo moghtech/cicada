@@ -119,7 +119,7 @@ Two prometheus environments hold values for dev and prod:
 | `prometheus/dev`  | `app.dev.internal:8080`  | `dev-scrape-password`  |
 | `prometheus/prod` | `app.prod.internal:8080` | `prod-scrape-password` |
 
-In the example below, Periphery will render the file to tmpfs under `/run/cicada/prometheus`, and from there the file is passed to Prometheus through a bind mount. A Periphery [change hook](./delivery/mounts.md#change-hooks) (`CICADA_HOOKS`) triggers a restart whenever the rendered file changes. The `env=` parameter is the only difference between dev and prod deployments.
+In the example below, Periphery will render the file to tmpfs under `/run/cicada/prometheus`, and from there the file is passed to Prometheus through a bind mount. A Periphery [change hook](./delivery/change-hooks.md) (`CICADA_HOOKS`) triggers a restart whenever the rendered file changes. The `env=` parameter is the only difference between dev and prod deployments.
 
 ```yaml
 services:
@@ -164,7 +164,7 @@ volumes:
 
 - Editing the config or a secret re-renders within a second, and the change hook restarts Prometheus automatically.
 - The hook fires only when the bytes on disk actually changed, so a Periphery restart or upgrade doesn't affect the Prometheus container.
-- Prometheus can also reload with an API call instead of a container restart. Replace `container=prometheus` with `http=http://prometheus:9090/-/reload` and remove the socket mount. Note that Prometheus needs `--web.enable-lifecycle` for this capability. See [change hooks](./delivery/mounts.md#change-hooks) for more information.
+- Prometheus can also reload with an API call instead of a container restart. Replace `container=prometheus` with `http=http://prometheus:9090/-/reload` and remove the socket mount. Note that Prometheus needs `--web.enable-lifecycle` for this capability. See [change hooks](./delivery/change-hooks.md) for more information.
 - The tmpfs lifecycle is independent of Periphery. Mounts to containers survive agent restarts without breaking, and contents clear on shutdown by default.
 
 ## Example 3: Short-lived jobs
@@ -174,7 +174,7 @@ A job needs credentials for a minute, not for the life of a service. One example
 The ACME client [lego](https://go-acme.github.io/lego/) is used here to renew TLS certificates using a DNS-01 challenge.
 This example loads a DNS provider token from a Cicada environment and writes the certificates back to a Cicada filesystem.
 Your reverse proxies can then load the certificates using Cicada Periphery on any host,
-and restart automatically using [change hooks](./delivery/mounts.md#change-hooks), closing the certificate renewal loop.
+and restart automatically using [change hooks](./delivery/change-hooks.md), closing the certificate renewal loop.
 
 ```yaml
 services:

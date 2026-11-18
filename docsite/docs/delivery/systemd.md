@@ -124,7 +124,7 @@ wg show wg0          # Show the interface up with the peers from Cicada
 
 Many log aggregators like [Vector](https://vector.dev) work by tailing `journald` and `/var/log` on the host, and are thus often deployed outside of a container using systemd.
 
-Vector's configuration file, `vector.yaml`, names the log sinks and their credentials. In this case its a Loki basic auth password, an S3 access key, and a Datadog API key. Vector reloads its configuration on `SIGHUP`, and the packaged unit runs it as the `vector` user, so the mount uses a corresponding `uid=`. The change hook [signals the process directly](./mounts.md#process-signal-a-process-in-a-shared-pid-namespace) to reload configuration.
+Vector's configuration file, `vector.yaml`, names the log sinks and their credentials. In this case its a Loki basic auth password, an S3 access key, and a Datadog API key. Vector reloads its configuration on `SIGHUP`, and the packaged unit runs it as the `vector` user, so the mount uses a corresponding `uid=`. The change hook [signals the process directly](./change-hooks.md#process-signal-a-process-in-a-shared-pid-namespace) to reload configuration.
 
 ```hcl title="main.tf"
 resource "cicada_environment" "logging" {
@@ -368,7 +368,7 @@ resource "cicada_onboarding_key" "clients" {
 }
 ```
 
-The HCL files use `"..."` and `{ }` but never `[[...]]`, so the default `[[Brackets]]` [interpolation mode](../templates.md#interpolation-modes) is safe. Consul runs as the `consul` user and needs a restart for a new agent token. Nomad runs as root, and a restart of a client leaves its tasks running (they are reattached when the agent comes back online). [Change hooks](./mounts.md#exec-run-a-command) restart the relevant service if the mounted configuration changes.
+The HCL files use `"..."` and `{ }` but never `[[...]]`, so the default `[[Brackets]]` [interpolation mode](../templates.md#interpolation-modes) is safe. Consul runs as the `consul` user and needs a restart for a new agent token. Nomad runs as root, and a restart of a client leaves its tasks running (they are reattached when the agent comes back online). [Change hooks](./change-hooks.md#exec-run-a-command) restart the relevant service if the mounted configuration changes.
 
 ```toml title="/etc/cicada/periphery.config.toml (server node)"
 address = "https://cicada.example.com"
@@ -436,4 +436,4 @@ nomad node status       # the clients, ready
 - A rotated `NOMAD_CONSUL_TOKEN` changes `/etc/nomad.d/nomad.hcl` alone, so only Nomad restarts.
 - Nomad can run without Consul. Drop its folders, mounts, hook, and the `consul` block, and give the Nomad agents a `server_join` block to find the servers.
 
-See [Environments](../environments.md), [Filesystem mounts](./mounts.md#filesystem-mounts), [Templates](../templates.md), and [Change hooks](./mounts.md#change-hooks) for more information.
+See [Environments](../environments.md), [Filesystem mounts](./mounts.md#filesystem-mounts), [Templates](../templates.md), and [Change hooks](./change-hooks.md) for more information.
