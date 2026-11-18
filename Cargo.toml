@@ -80,7 +80,7 @@ bcrypt = "0.19.3"
 anyhow = "1.0.104"
 
 # DATABASE
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "chrono", "json", "migrate", "macros", "derive", "uuid", "ipnet"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "chrono", "json", "migrate", "macros", "derive", "uuid", "ipnet"] }
 ipnet = "2.12.2"
 
 # TIME
