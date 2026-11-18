@@ -65,10 +65,24 @@ impl Resolve<WriteArgs> for CreateDevice {
       }
       _ => None,
     };
-    // The device's public keys are credentials: from a session, a
-    // recent login (D16; an onboarding key has no login).
-    client.can_mint_credentials()?;
-    args.require_recent_login()?;
+    // Whether the request names a key (blanks are none).
+    let keyed =
+      self.public_keys.iter().any(|key| !key.trim().is_empty());
+    if keyed {
+      // The device's public keys are credentials: a workload user
+      // sets none, and from a session they take a recent login (D16;
+      // an onboarding key has no login).
+      client.can_mint_credentials()?;
+      args.require_recent_login()?;
+    } else if matches!(client, Client::OnboardingKey(_)) {
+      // A device onboards with the key it signs with from then on.
+      query::device::require_public_key(&self.public_keys)?;
+    }
+    // Else a user creates the device without a key, to hand it a
+    // recovery key later. It mints no credential, so a workload user
+    // may (Terraform in CI prepares the devices), and no recent
+    // login is asked: the recovery key giving the device its first
+    // key is held to both.
     // Also the name a periphery onboarding picks for itself
     // (CICADA_DEVICE_NAME).
     self.name = validate_label("device", &self.name)?;

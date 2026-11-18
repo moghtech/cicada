@@ -29,17 +29,33 @@
 //! every checkpoint, which is not the same as none): Core stores
 //! both, and the configuration change removes them, which clears
 //! them (back to inheriting).
+//!
+//! A device of its own test: created with the public key of a key
+//! pair made as the docs say, a Periphery holding the pair connects
+//! as it and rotates the pair, which changes the keys in Core and
+//! nothing in the configuration. The plan stays clean and the apply
+//! of another change keeps the rotated key, the Periphery still
+//! connected. A device prepared without keys holds none until its
+//! recovery key, a resource of the same configuration, gives its
+//! Periphery the first. It plans clean before and after, and the
+//! state then tells that the key is used up. A device that
+//! onboarded by itself is imported and managed without keys. Only a
+//! change of the configured keys replaces a device's keys.
 
 // An integration test links every dependency of the crate.
 #![allow(unused_crate_dependencies)]
 
-use std::{collections::BTreeMap, path::PathBuf, process::Command};
+use std::{
+  collections::BTreeMap, path::PathBuf, process::Command,
+  time::Duration,
+};
 
 use cicada_e2e::{
-  core::{ADMIN_USERNAME, Core, CoreOptions},
+  core::{ADMIN_USERNAME, Core, CoreOptions, device_keys},
+  periphery::{self, Periphery, PeripheryOptions},
   repo_root,
   report::Checks,
-  skip_unless_enabled,
+  skip_unless_enabled, wait,
 };
 use serde_json::{Value, json};
 
@@ -1223,6 +1239,504 @@ output "signed_id" { value = data.cicada_environment.signed.id }
         || plan.stderr.contains("403")
         || plan.stderr.to_lowercase().contains("disabled")),
     || plan.text(),
+  );
+
+  drop(core);
+  checks.finish();
+}
+
+const SECS: Duration = Duration::from_secs(1);
+
+/// The device configuration: `host` is created with the public key
+/// of its own key pair, `prepared` without a key, ahead of its
+/// machine. `onboarded` stands for a device which registered by
+/// itself and is imported: it is added by the test, without keys.
+const DEVICE_TF: &str = r#"
+terraform {
+  required_providers {
+    cicada = { source = "moghtech/cicada" }
+  }
+}
+
+provider "cicada" {}
+
+variable "device_public_key" {
+  type = string
+}
+
+variable "device_groups" {
+  type    = list(string)
+  default = ["tf-devices"]
+}
+
+resource "cicada_device" "host" {
+  name        = "tf-host"
+  public_keys = [var.device_public_key]
+  groups      = var.device_groups
+}
+
+resource "cicada_device" "prepared" {
+  name   = "tf-prepared"
+  groups = ["tf-devices"]
+}
+
+resource "cicada_recovery_key" "prepared" {
+  device = cicada_device.prepared.id
+}
+
+output "recovery_key" {
+  value     = cicada_recovery_key.prepared.private_key
+  sensitive = true
+}
+"#;
+
+/// The onboarded device, as the configuration manages it after the
+/// import: without `public_keys`.
+const ONBOARDED_TF: &str = r#"
+resource "cicada_device" "onboarded" {
+  name   = "tf-onboarded"
+  groups = ["tf-onboarded"]
+}
+"#;
+
+/// A new Ed25519 key pair at `path`, made the way the docs tell an
+/// operator to (`openssl genpkey`, then `openssl pkey -pubout`): the
+/// public key as `public_keys` takes it, the base64 line between the
+/// PEM markers.
+fn openssl_key_pair(path: &std::path::Path) -> String {
+  std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+  let run = |args: &[&str]| {
+    let output = Command::new("openssl")
+      .args(args)
+      .output()
+      .expect("openssl runs");
+    assert!(
+      output.status.success(),
+      "openssl {args:?}: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+  };
+  let path = path.display().to_string();
+  run(&["genpkey", "-algorithm", "ed25519", "-out", &path]);
+  run(&["pkey", "-in", &path, "-pubout"])
+    .lines()
+    .filter(|line| !line.starts_with("-----"))
+    .collect()
+}
+
+/// An attribute of the resource at `address` in the state, as
+/// `tofu show -json` prints it. No output carries the device's keys:
+/// an output of a value the device changes by itself is a change
+/// of every plan after a rotation.
+fn state_attribute(tofu: &Tofu, address: &str, name: &str) -> Value {
+  let shown = tofu.run(&["show", "-json", "-no-color"]);
+  let state: Value =
+    serde_json::from_str(&shown.stdout).unwrap_or_default();
+  state["values"]["root_module"]["resources"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .find(|resource| resource["address"] == address)
+    .map(|resource| resource["values"][name].clone())
+    .unwrap_or_default()
+}
+
+/// Has the device rotate its key pair now, and waits for the
+/// rotation to finish: the device holds one key, another than
+/// `before`, and is connected under it. Only a Periphery which still
+/// authenticates as the device gets there: the command reaches a
+/// connected device (one whose session an update just closed is
+/// back within moments, so it is sent until it is delivered), and
+/// the rotation registers the new key in a request signed with the
+/// current one.
+fn rotate_key(
+  core: &Core,
+  name: &str,
+  before: &[String],
+) -> Option<Value> {
+  let id = core.device_named(name)?["id"].clone();
+  wait::until(30 * SECS, SECS / 2, || {
+    let sent = core
+      .write_raw(
+        "SendDeviceCommand",
+        json!({ "device": id, "command": { "type": "RotateKey", "params": {} } }),
+      )
+      .ok()?;
+    (sent["delivered"] == true).then_some(())
+  })?;
+  wait::until(60 * SECS, SECS / 2, || {
+    core.device_named(name).filter(|device| {
+      let keys = device_keys(device);
+      keys.len() == 1
+        && !before.contains(&keys[0])
+        && device["connected"] == true
+    })
+  })
+}
+
+#[test]
+#[ignore]
+fn device_keys_through_a_rotation() {
+  skip_unless_enabled!();
+  let mut checks = Checks::default();
+  let core =
+    Core::start(CoreOptions::new("terraform_device", 9353)).unwrap();
+  let providers = build_provider(&core);
+  let key = core
+    .manage_raw(
+      "CreateApiKey",
+      json!({ "name": "tofu", "expires": 0, "cidr_whitelist": [] }),
+    )
+    .unwrap();
+
+  // ==== the device's own key pair, and the device ====
+  // The key pair goes where the Periphery of the name reads it.
+  let first_key =
+    openssl_key_pair(&periphery::key_file(&core.scratch, "tf-host"));
+  let mut tofu = Tofu {
+    workspace: workspace(&core, DEVICE_TF),
+    providers,
+    env: vec![
+      (String::from("CICADA_ADDRESS"), core.address.clone()),
+      (
+        String::from("CICADA_API_KEY"),
+        key["key"].as_str().unwrap().to_string(),
+      ),
+      (
+        String::from("CICADA_API_SECRET"),
+        key["secret"].as_str().unwrap().to_string(),
+      ),
+      (String::from("TF_VAR_device_public_key"), first_key.clone()),
+    ],
+  };
+  let applied = tofu.apply();
+  checks.check(
+    "tofu apply creates the device",
+    applied.code == 0,
+    || applied.text(),
+  );
+  let created = core.device_named("tf-host");
+  checks.check(
+    "the device holds the configured key",
+    created
+      .as_ref()
+      .is_some_and(|d| device_keys(d) == [first_key.clone()]),
+    || format!("{created:?}"),
+  );
+
+  // ==== a Periphery holding the key pair is the device ====
+  let start = |name: &str, config: &str| {
+    Periphery::start(PeripheryOptions {
+      name: name.to_string(),
+      scratch: core.scratch.clone(),
+      address: core.address.clone(),
+      config: format!("run_without_mounts = true\n{config}"),
+      env: Vec::new(),
+    })
+    .unwrap()
+  };
+  let connected = |name: &str| {
+    wait::until(60 * SECS, SECS / 2, || {
+      core.device_named(name).filter(|d| d["connected"] == true)
+    })
+  };
+  let tail = |log: String| {
+    log.lines().rev().take(10).collect::<Vec<_>>().join("\n")
+  };
+  let host = start("tf-host", "");
+  let online = connected("tf-host");
+  checks.check(
+    "a Periphery holding the key pair connects as the device, with no onboarding",
+    online.as_ref().is_some_and(|d| {
+      created.as_ref().is_some_and(|created| d["id"] == created["id"])
+    }),
+    || tail(host.log()),
+  );
+
+  // ==== the Periphery rotates its key pair ====
+  let rotated = rotate_key(&core, "tf-host", &[first_key.clone()]);
+  let rotated_keys =
+    rotated.as_ref().map(device_keys).unwrap_or_default();
+  checks.check(
+    "the Periphery rotates its key pair",
+    rotated.is_some(),
+    || tail(host.log()),
+  );
+  let plan = tofu.plan();
+  checks.check(
+    "a plan after the rotation has nothing to do",
+    plan.code == 0,
+    || plan.text(),
+  );
+
+  // ==== another change keeps the rotated key ====
+  tofu.env.push((
+    String::from("TF_VAR_device_groups"),
+    String::from(r#"["tf-devices","tf-extra"]"#),
+  ));
+  let regrouped = tofu.apply();
+  checks.check(
+    "the apply of another change goes through",
+    regrouped.code == 0,
+    || regrouped.text(),
+  );
+  let regrouped = core.device_named("tf-host");
+  checks.check(
+    "the device has the new groups and keeps the rotated key",
+    regrouped.as_ref().is_some_and(|d| {
+      d["groups"] == json!(["tf-devices", "tf-extra"])
+        && !rotated_keys.is_empty()
+        && device_keys(d) == rotated_keys
+    }),
+    || format!("{regrouped:?}"),
+  );
+  let host_keys = |name: &str| {
+    sorted_strings(&state_attribute(
+      &tofu,
+      "cicada_device.host",
+      name,
+    ))
+  };
+  checks.check(
+    "the state keeps the configured key, and current_public_keys reports the rotated one",
+    !rotated_keys.is_empty()
+      && host_keys("public_keys") == [first_key.clone()]
+      && host_keys("current_public_keys") == rotated_keys,
+    || {
+      format!(
+        "public_keys {:?}, current_public_keys {:?}",
+        host_keys("public_keys"),
+        host_keys("current_public_keys")
+      )
+    },
+  );
+  // The update closed the device's session. The Periphery comes
+  // back under its rotated key, and rotates again.
+  let again = rotate_key(&core, "tf-host", &rotated_keys);
+  checks.check(
+    "the Periphery still authenticates as the device, and rotates once more",
+    again.is_some(),
+    || tail(host.log()),
+  );
+  let plan = tofu.plan();
+  checks.check("and the plan is clean again", plan.code == 0, || {
+    plan.text()
+  });
+
+  // ==== a device prepared without keys gets its first from a recovery key ====
+  let prepared = core.device_named("tf-prepared");
+  checks.check(
+    "a device without public_keys is created without a key",
+    prepared.as_ref().is_some_and(|d| {
+      device_keys(d).is_empty()
+        && d["groups"] == json!(["tf-devices"])
+    }),
+    || format!("{prepared:?}"),
+  );
+  let prepared = prepared.unwrap_or_default();
+  // Its recovery key is a resource of the configuration: the
+  // private key comes out of the state.
+  let recovery_key = tofu.output("recovery_key");
+  let recovery_keys = || {
+    core
+      .read_raw(
+        "ListRecoveryKeys",
+        json!({ "device": prepared["id"] }),
+      )
+      .unwrap_or_default()
+  };
+  let listed = recovery_keys();
+  checks.check(
+    "its recovery key is created with it, unused",
+    recovery_key.starts_with("R_")
+      && recovery_key.ends_with("_R")
+      && listed.as_array().is_some_and(|keys| {
+        keys.len() == 1 && keys[0]["consumed_at"].is_null()
+      }),
+    || listed.to_string(),
+  );
+  // Its machine: a Periphery with the recovery key and nothing
+  // else of the device, which generates its key pair.
+  let machine = start(
+    "tf-prepared",
+    &format!("recovery_key = {recovery_key:?}\n"),
+  );
+  let enrolled = connected("tf-prepared");
+  checks.check(
+    "a Periphery with the recovery key connects as the device, under a key of its own",
+    enrolled.as_ref().is_some_and(|d| {
+      d["id"] == prepared["id"] && device_keys(d).len() == 1
+    }),
+    || format!("{enrolled:?}\n{}", tail(machine.log())),
+  );
+  let listed = recovery_keys();
+  checks.check(
+    "the recovery key is used up",
+    listed.as_array().is_some_and(|keys| {
+      keys.len() == 1 && !keys[0]["consumed_at"].is_null()
+    }),
+    || listed.to_string(),
+  );
+  let plan = tofu.plan();
+  checks.check(
+    "the plan stays clean once the device holds its key",
+    plan.code == 0,
+    || plan.text(),
+  );
+  // A refresh records what the device's machine did.
+  let refreshed = tofu.run(&[
+    "apply",
+    "-refresh-only",
+    "-auto-approve",
+    "-no-color",
+    "-input=false",
+  ]);
+  let consumed_at = state_attribute(
+    &tofu,
+    "cicada_recovery_key.prepared",
+    "consumed_at",
+  );
+  checks.check(
+    "the state tells that the recovery key is used up",
+    refreshed.code == 0 && consumed_at.is_string(),
+    || format!("{consumed_at}\n{}", refreshed.text()),
+  );
+
+  // ==== a device which onboarded by itself is imported ====
+  let onboarding_key = core
+    .write_raw(
+      "CreateOnboardingKey",
+      json!({ "name": "tf-onboarded", "private_key": null, "enabled": true, "expires": 0,
+              "device_key_max_age_secs": 0, "groups": ["tf-onboarded"], "cidr_whitelist": null }),
+    )
+    .unwrap()["private_key"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  let onboarded = start(
+    "tf-onboarded",
+    &format!("onboarding_key = {onboarding_key:?}\n"),
+  );
+  let device = connected("tf-onboarded");
+  checks.check(
+    "a Periphery onboards a device of its own",
+    device.is_some(),
+    || tail(onboarded.log()),
+  );
+  let device = device.unwrap_or_default();
+  std::fs::write(
+    tofu.workspace.join("main.tf"),
+    format!("{DEVICE_TF}{ONBOARDED_TF}"),
+  )
+  .unwrap();
+  let imported = tofu.run(&[
+    "import",
+    "-no-color",
+    "-input=false",
+    "cicada_device.onboarded",
+    device["id"].as_str().unwrap_or_default(),
+  ]);
+  checks.check(
+    "tofu import takes the onboarded device",
+    imported.code == 0,
+    || imported.text(),
+  );
+  let plan = tofu.plan();
+  checks.check(
+    "the imported device plans clean without public_keys",
+    plan.code == 0,
+    || plan.text(),
+  );
+  let rotated =
+    rotate_key(&core, "tf-onboarded", &device_keys(&device));
+  checks.check(
+    "the onboarded device rotates its key pair",
+    rotated.is_some(),
+    || tail(onboarded.log()),
+  );
+  let plan = tofu.plan();
+  checks.check("and its plan stays clean", plan.code == 0, || {
+    plan.text()
+  });
+
+  // ==== only the configuration replaces the keys ====
+  // Another key pair for the device: its Periphery, which holds the
+  // rotated one, is stopped first.
+  host.stop();
+  let second_key =
+    openssl_key_pair(&core.scratch.join("second/device.key"));
+  for (name, value) in &mut tofu.env {
+    if name == "TF_VAR_device_public_key" {
+      *value = second_key.clone();
+    }
+  }
+  let plan = tofu.plan();
+  checks.check(
+    "a changed public key plans a change, and warns that it replaces the device's keys",
+    plan.code == 2 && plan.text().contains("Device public keys replaced"),
+    || plan.text(),
+  );
+  let rekeyed = tofu.apply();
+  let keys = core
+    .device_named("tf-host")
+    .as_ref()
+    .map(device_keys)
+    .unwrap_or_default();
+  checks.check(
+    "the apply replaces the device's keys with the configured one",
+    rekeyed.code == 0 && keys == [second_key.clone()],
+    || format!("{keys:?}\n{}", rekeyed.text()),
+  );
+
+  // ==== the keys leave the configuration: the device keeps them ====
+  std::fs::write(
+    tofu.workspace.join("main.tf"),
+    format!(
+      "{}{ONBOARDED_TF}",
+      DEVICE_TF
+        .replace("  public_keys = [var.device_public_key]\n", "")
+    ),
+  )
+  .unwrap();
+  let before = core.device_named("tf-host").unwrap_or_default();
+  let removed = tofu.apply();
+  let after = core.device_named("tf-host").unwrap_or_default();
+  checks.check(
+    "public_keys removed from the configuration keeps the device's key",
+    removed.code == 0 && device_keys(&after) == [second_key.clone()],
+    || format!("{:?}\n{}", device_keys(&after), removed.text()),
+  );
+  // An update closes the device's session, whatever it carries.
+  checks.check(
+    "and sends the device no update: the change is the state's alone",
+    !before["updated_at"].is_null()
+      && before["updated_at"] == after["updated_at"],
+    || format!("{} -> {}", before["updated_at"], after["updated_at"]),
+  );
+  let plan = tofu.plan();
+  checks.check(
+    "and the plan is clean without them",
+    plan.code == 0,
+    || plan.text(),
+  );
+
+  // ==== destroy ====
+  onboarded.stop();
+  machine.stop();
+  let destroyed = tofu.run(&[
+    "destroy",
+    "-auto-approve",
+    "-no-color",
+    "-input=false",
+  ]);
+  checks.check(
+    "tofu destroy deletes the devices",
+    destroyed.code == 0
+      && ["tf-host", "tf-prepared", "tf-onboarded"]
+        .iter()
+        .all(|name| core.device_named(name).is_none()),
+    || destroyed.text(),
   );
 
   drop(core);

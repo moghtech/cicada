@@ -900,9 +900,11 @@ pub(super) async fn workload_sync_audit_suite() {
 
 /// The user of a workload rule whose group holds every capability
 /// (the `manager` role) manages, but creates no credential (C1-3):
-/// onboarding and recovery keys, devices and new public keys of
-/// one, users with a password are refused (403), which would
-/// outlive the rule. Its other writes go through.
+/// onboarding and recovery keys, the public keys of a device (new
+/// or its own), users with a password are refused (403), which
+/// would outlive the rule. Its other writes go through: a device
+/// created without a key among them, which only a recovery key
+/// (refused it) makes a credential.
 pub(super) async fn workload_credentials_suite() {
   use cicada_client::api::write::{
     CreateDevice, CreateOnboardingKey, CreateRecoveryKey,
@@ -998,7 +1000,7 @@ pub(super) async fn workload_credentials_suite() {
     .resolve(&workload)
     .await
     .map(|_| ()),
-    "a device",
+    "a device with a key",
   );
   let update = |public_keys: Option<Vec<String>>| UpdateDevice {
     id: device.id.clone(),
@@ -1034,6 +1036,32 @@ pub(super) async fn workload_credentials_suite() {
   );
   // What creates no credential goes through.
   update(None).resolve(&workload).await.unwrap();
+  // A device without a key: prepared by the workload (Terraform in
+  // CI), given its first key by someone who may mint one.
+  let prepared = CreateDevice {
+    name: String::from("wl-cred-prepared"),
+    public_keys: Vec::new(),
+    enabled: true,
+    groups: Vec::new(),
+    cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
+  }
+  .resolve(&workload)
+  .await
+  .unwrap();
+  assert!(prepared.public_keys.is_empty());
+  forbidden(
+    CreateRecoveryKey {
+      device: prepared.id.clone(),
+      expires: 0,
+    }
+    .resolve(&workload)
+    .await
+    .map(|_| ()),
+    "a recovery key for the device it prepared",
+  );
+  query::device::delete_device(prepared.id.0).await.unwrap();
   CreateUser {
     username: String::from("wl-cred-passwordless"),
     password: None,

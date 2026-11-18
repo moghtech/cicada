@@ -650,6 +650,104 @@ pub(super) async fn recovery_keys_suite() {
     [new_key.as_str()]
   );
 
+  // ==== a device created without a key gets its first from one ====
+
+  // A user prepares the device: its name, groups and settings, and
+  // no key (blanks are none). Nothing authenticates as it.
+  let prepare = |name: &str, public_keys: Vec<String>| CreateDevice {
+    name: String::from(name),
+    public_keys,
+    enabled: true,
+    groups: Vec::new(),
+    cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
+  };
+  let prepared =
+    prepare("recovery-prepared", vec![String::from(" ")])
+      .resolve(&write_args(admin.clone()))
+      .await
+      .unwrap();
+  assert!(prepared.public_keys.is_empty());
+  // An onboarding device registers the key it signs with: without
+  // one it is refused.
+  let onboarding_key = query::onboarding_key::create_onboarding_key(
+    query::onboarding_key::CreateOnboardingKeyQuery {
+      name: String::from("recovery-onboarding-key"),
+      public_key: Some(String::from("recovery-onboarding-key-pk")),
+      enabled: true,
+      expires_at: None,
+      groups: None,
+      cidr_whitelist: Vec::new(),
+      device_key_max_age_secs: 0,
+      device_delete_after_disconnect_secs: 0,
+      issuer_id: None,
+      rule_id: None,
+    },
+  )
+  .await
+  .unwrap();
+  let err = prepare("recovery-onboarded", Vec::new())
+    .resolve(&write_args(Client::OnboardingKey(
+      onboarding_key.clone(),
+    )))
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert_eq!(
+    err.error.to_string(),
+    "A device needs at least one public key"
+  );
+  // And no update leaves a device without a key: an empty list is
+  // refused for this one too.
+  let err = query::device::update_device(UpdateDevice {
+    id: prepared.id.clone(),
+    name: None,
+    public_keys: Some(Vec::new()),
+    enabled: None,
+    groups: None,
+    cidr_whitelist: None,
+    key_max_age_secs: None,
+    delete_after_disconnect_secs: None,
+  })
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  // Its recovery key hands it the first key, which authenticates
+  // as the device from then on.
+  let first = CreateRecoveryKey {
+    device: prepared.id.clone(),
+    expires: 0,
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap()
+  .created;
+  let first_key = test_public_key("recovery-first");
+  let first_client =
+    resolve_recovery(&first.public_key).await.unwrap().client;
+  let enrolled = RecoverDevice {
+    public_key: first_key.clone(),
+  }
+  .resolve(&write_args(first_client))
+  .await
+  .unwrap();
+  assert_eq!(enrolled.id.0, prepared.id.0);
+  assert_eq!(key_list(&enrolled), [first_key.as_str()]);
+  let authenticated = resolve_device(&first_key).await.unwrap();
+  assert!(matches!(
+    &authenticated.client,
+    Client::Device(d) if d.id.0 == prepared.id.0
+  ));
+  query::device::delete_device(prepared.id.0.clone())
+    .await
+    .unwrap();
+  query::onboarding_key::delete_onboarding_key(
+    onboarding_key.id.0.clone(),
+  )
+  .await
+  .unwrap();
+
   // ==== expired keys are unusable ====
 
   let expired = create_key(

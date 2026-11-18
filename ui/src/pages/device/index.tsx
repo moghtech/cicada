@@ -57,8 +57,9 @@ type DeviceUpdate = Partial<
   Omit<Types.DeviceRecord, "public_keys"> & { public_keys: string[] }
 >;
 
-/** A device needs a key to authenticate: Core refuses a list of none
- * (blanks dropped). */
+/** An update never leaves a device without a key: Core refuses a
+ * list of none (blanks dropped). Only a device created without one
+ * holds none, until a recovery key gives it its first. */
 const NO_KEY = "A device needs at least one public key";
 
 function DevicePage() {
@@ -83,6 +84,9 @@ function DevicePage() {
     !!device && manages(access, "device:credential", device);
   const canCommand = !!device && manages(access, "device:command", device);
   const canDelete = !!device && manages(access, "device:delete", device);
+  // Created without a key, and not given one yet (its keys are known
+  // with device:read alone): nothing connects as it.
+  const keyless = canRead && device.public_keys.length === 0;
 
   // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
   // A public key row joins them once it is a key: a private key
@@ -235,7 +239,9 @@ function DevicePage() {
                     ? `Not connected | last seen ${new Date(
                         device.last_seen_at,
                       ).toLocaleString()}`
-                    : "This device has never connected to Core."
+                    : keyless
+                      ? "This device has no key yet. A recovery key gives it its first."
+                      : "This device has never connected to Core."
               }
             >
               <Group>
@@ -404,12 +410,17 @@ function DevicePage() {
                 const keys = public_keys
                   ?.filter((key) => key.trim())
                   .map(publicKeyValue);
-                if (keys?.length === 0) refuse(NO_KEY);
-                await updateDevice({
-                  id: device.id,
-                  ...update,
-                  ...(keys && { public_keys: keys }),
-                });
+                // A device without a key stays one while none is
+                // entered: no keys are sent, and blank rows alone are
+                // nothing to save.
+                if (keys?.length === 0 && !keyless) refuse(NO_KEY);
+                const { public_keys: _rows, ...settings } = update;
+                const changes = {
+                  ...settings,
+                  ...(keys?.length && { public_keys: keys }),
+                };
+                if (Object.keys(changes).length === 0) return;
+                await updateDevice({ id: device.id, ...changes });
               }}
               // The public keys take `device:credential`, the rest
               // `device:update`: each field is disabled without its own.
@@ -455,6 +466,7 @@ function DevicePage() {
                             <PublicKeysInput
                               value={public_keys}
                               added={device.public_keys}
+                              keyless={keyless}
                               onChange={(public_keys) => set({ public_keys })}
                               disabled={!canCredential}
                             />
@@ -557,19 +569,30 @@ function DevicePage() {
 function PublicKeysInput({
   value,
   added,
+  keyless,
   onChange,
   disabled,
 }: {
   value: string[];
   added: Types.DevicePublicKey[];
+  /** The device holds no key: it may stay so. */
+  keyless: boolean;
   onChange: (public_keys: string[]) => void;
   /** View only (without `device:credential`). */
   disabled?: boolean;
 }) {
-  // Blank rows are dropped on save: the first says when none is left.
-  const none = !disabled && value.every((key) => !key.trim());
+  // Blank rows are dropped on save: the first says when none is left
+  // of a device which holds a key. One without a key may stay so.
+  const none = !disabled && !keyless && value.every((key) => !key.trim());
+  // The last row stays, unless the device holds no key to keep.
+  const last = value.length === 1 && !keyless;
   return (
     <Stack gap="md" w={{ base: "100%", md: 580 }}>
+      {disabled && value.length === 0 && (
+        <Text c="dimmed" fz="sm">
+          No keys.
+        </Text>
+      )}
       {value.map((key, i) => {
         const saved = added.find((k) => k.public_key === key);
         return (
@@ -595,7 +618,7 @@ function PublicKeysInput({
               !disabled && (
                 <Tooltip
                   label={
-                    value.length === 1
+                    last
                       ? "A device must have at least one key"
                       : "Remove this key"
                   }
@@ -603,7 +626,7 @@ function PublicKeysInput({
                   <ActionIcon
                     variant="subtle"
                     color="red"
-                    disabled={value.length === 1}
+                    disabled={last}
                     onClick={() =>
                       onChange(value.filter((_, index) => index !== i))
                     }

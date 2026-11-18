@@ -211,12 +211,12 @@ pub fn normalize_public_key(
 
 /// [normalize_public_key] over a device's key list: each entry
 /// normalized (one that is no key refuses the list, 400), blanks
-/// dropped, repeats removed by the canonical form (a pem and its
-/// base64 are the same key; order kept), and at least one key left
-/// (400): a device without a key could never authenticate again,
-/// and only an admin could repair it. Linear in the list (the
-/// repeats go through [dedupe](super::user::dedupe)): an onboarding
-/// key's holder reaches this with no capability at all.
+/// dropped, and repeats removed by the canonical form (a pem and
+/// its base64 are the same key; order kept). None may be left:
+/// whether a device may hold no key is the caller's rule
+/// ([require_public_key]). Linear in the list (the repeats go
+/// through [dedupe](super::user::dedupe)): an onboarding key's
+/// holder reaches this with no capability at all.
 pub fn normalize_public_keys(
   public_keys: Vec<String>,
 ) -> mogh_error::Result<Vec<String>> {
@@ -225,14 +225,25 @@ pub fn normalize_public_keys(
     .filter(|key| !key.trim().is_empty())
     .map(|key| normalize_public_key(PublicKeyKind::Device, key))
     .collect::<mogh_error::Result<Vec<_>>>()?;
-  let keys = super::user::dedupe(keys);
-  if keys.is_empty() {
+  Ok(super::user::dedupe(keys))
+}
+
+/// At least one key in a list, as given or normalized (blanks are
+/// none, 400). The rule of an update, which never leaves a device
+/// without a key (it could not authenticate again), and of an
+/// onboarding device, which registers the key it signs with. Only a
+/// user creates a device without one ([create_device]): a recovery
+/// key gives it its first.
+pub fn require_public_key(
+  public_keys: &[String],
+) -> mogh_error::Result<()> {
+  if public_keys.iter().all(|key| key.trim().is_empty()) {
     return Err(
       anyhow!("A device needs at least one public key")
         .status_code(StatusCode::BAD_REQUEST),
     );
   }
-  Ok(keys)
+  Ok(())
 }
 
 /// The devices whose groups all fall within `managed_groups`
@@ -478,6 +489,9 @@ async fn touch_device(
   Ok(())
 }
 
+/// Creates the device with its keys. Without one it exists, with
+/// its groups and settings, and can't authenticate: a recovery key
+/// (`recover_device`) or an update gives it its first key.
 pub async fn create_device(
   mut body: CreateDevice,
 ) -> mogh_error::Result<DeviceRecord> {
@@ -555,6 +569,9 @@ pub async fn update_device_checked(
     .take()
     .map(normalize_public_keys)
     .transpose()?;
+  if let Some(public_keys) = &public_keys {
+    require_public_key(public_keys)?;
+  }
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
     .begin()
@@ -791,18 +808,40 @@ pub struct DueDevice {
   pub absent_since: chrono::DateTime<chrono::Utc>,
 }
 
+/// Since when a device counts as gone, over `$1` = this Core's
+/// start: the latest of its last sign of life (`last_seen_at`, its
+/// creation before any), the newest of its keys, and Core's start.
+/// A key just registered had no time to be used: the first key of a
+/// device created without one (from a recovery key, or set by a
+/// manager) starts the window, however long ago the device was
+/// created. Core's start gives the devices reconnecting after an
+/// outage of Core's own their whole window again.
+macro_rules! absent_since_sql {
+  () => {
+    "GREATEST(COALESCE(last_seen_at, created_at),
+       (SELECT max(k.created_at) FROM device_public_keys k
+        WHERE k.device_id = devices.id),
+       $1)"
+  };
+}
+
 /// The condition of a device due for deletion, over `$1` = this
 /// Core's start: ephemeral (`delete_after_disconnect_secs` set),
 /// enabled (a disabled device is an admin's hold, kept until the
-/// admin says otherwise), and gone for longer than its window,
-/// counted from the later of its last sign of life (`last_seen_at`,
-/// its creation before any) and Core's start, so the devices
-/// reconnecting after an outage of Core's own get their whole window
-/// again.
-const DUE_SQL: &str = "delete_after_disconnect_secs > 0 AND enabled
-       AND GREATEST(COALESCE(last_seen_at, created_at), $1)
+/// admin says otherwise), holding a key (one created without a key
+/// was never there to be gone), and gone for longer than its
+/// window ([absent_since_sql]).
+const DUE_SQL: &str = concat!(
+  "delete_after_disconnect_secs > 0 AND enabled
+       AND EXISTS (
+         SELECT 1 FROM device_public_keys k WHERE k.device_id = devices.id
+       )
+       AND ",
+  absent_since_sql!(),
+  "
          + make_interval(secs => delete_after_disconnect_secs::double precision)
-         <= now()";
+         <= now()"
+);
 
 /// The devices due for deletion as of `started_at` ([DUE_SQL]).
 /// Connected devices are the caller's to leave out (the registry
@@ -812,11 +851,11 @@ pub async fn devices_due_for_deletion(
   started_at: chrono::DateTime<chrono::Utc>,
 ) -> mogh_error::Result<Vec<DueDevice>> {
   query_dyn(format!(
-    "SELECT id, name,
-       GREATEST(COALESCE(last_seen_at, created_at), $1) AS absent_since
+    "SELECT id, name, {} AS absent_since
      FROM devices
      WHERE {DUE_SQL}
-     ORDER BY absent_since, id"
+     ORDER BY absent_since, id",
+    absent_since_sql!()
   ))
   .bind(started_at)
   .fetch_all(pool())
@@ -1052,15 +1091,21 @@ mod tests {
     ])
     .unwrap();
     assert_eq!(keys, [b.clone(), a.clone()]);
-    // At least one.
+    // None is a list as well: the caller decides whether a device
+    // may hold no key.
     for none in [Vec::new(), vec![String::from(" "), String::new()]] {
-      let err = normalize_public_keys(none).unwrap_err();
+      // As given (blanks are none), and normalized.
+      assert!(require_public_key(&none).is_err());
+      let keys = normalize_public_keys(none).unwrap();
+      assert!(keys.is_empty(), "{keys:?}");
+      let err = require_public_key(&keys).unwrap_err();
       assert_eq!(err.status, StatusCode::BAD_REQUEST);
       assert_eq!(
         err.error.to_string(),
         "A device needs at least one public key"
       );
     }
+    assert!(require_public_key(&keys).is_ok());
     // One entry that is no key refuses the list.
     for (invalid, says) in [
       (

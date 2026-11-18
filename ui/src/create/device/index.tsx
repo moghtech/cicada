@@ -12,13 +12,9 @@ import {
   keyMaxAgeOption,
   keyMaxAgeOptions,
 } from "@/components/key-max-age-selector";
-import {
-  draftPublicKey,
-  KEY_HINTS,
-  requiredPublicKeyError,
-} from "@/lib/signing-key";
+import { draftPublicKey, KEY_HINTS } from "@/lib/signing-key";
 import { labelError } from "@/lib/names";
-import { CidrWhitelistInput, publicKeyValue } from "mogh_ui";
+import { CidrWhitelistInput, publicKeyError, publicKeyValue } from "mogh_ui";
 
 const EMPTY_DRAFT = {
   name: "",
@@ -32,9 +28,12 @@ const EMPTY_DRAFT = {
 
 type DeviceDraft = typeof EMPTY_DRAFT;
 
-/** Create a device by hand, with a public key of its own. Core needs
- * a recent login for it (the reauthentication prompt otherwise: the
- * login page and back), so the form keeps its draft. */
+/** Create a device by hand, with a public key of its own, or without
+ * one: prepared with its groups and settings, it connects once a
+ * recovery key (its page) gives it its first key. Core needs a
+ * recent login for a public key (the reauthentication prompt
+ * otherwise: the login page and back), so the form keeps its
+ * draft. */
 export default function CreateDevice() {
   return (
     <CreateDraftPopover
@@ -62,9 +61,13 @@ function CreateDeviceForm({
   // group.
   const groupsRule = groupsRequired(access, "device:create");
   const { mutate, isPending } = useWrite("CreateDevice", {
-    onSuccess: ({}) => {
+    // What was sent tells a device without a key: the answer holds
+    // its keys with device:read alone.
+    onSuccess: (_, { public_keys }) => {
       notifications.show({
-        message: "Created device.",
+        message: public_keys?.length
+          ? "Created device."
+          : "Created device. Give it a recovery key on its page to connect.",
         color: "green",
       });
       inv(["ListDevices"], ["ListGroups"]);
@@ -86,8 +89,9 @@ function CreateDeviceForm({
     },
     validate: {
       name: labelError,
+      // None creates the device without a key.
       public_key: (public_key: string) =>
-        requiredPublicKeyError(public_key, KEY_HINTS.device),
+        publicKeyError(public_key, KEY_HINTS.device),
       groups: (groups: string[]) => (groups.length ? null : groupsRule),
     },
     onValuesChange: (values) =>
@@ -112,7 +116,9 @@ function CreateDeviceForm({
           onSubmit={form.onSubmit(({ public_key, key_max_age_secs, ...form }) =>
             mutate({
               ...form,
-              public_keys: [publicKeyValue(public_key)],
+              public_keys: public_key.trim()
+                ? [publicKeyValue(public_key)]
+                : [],
               key_max_age_secs: Number(key_max_age_secs),
             }),
           )}
@@ -130,7 +136,7 @@ function CreateDeviceForm({
       <TextInput
         {...form.getInputProps("public_key")}
         label="Public Key"
-        description="More keys can be added on the device page."
+        description="Leave empty to connect the device with a recovery key."
         placeholder="Enter key"
         key={form.key("public_key")}
       />

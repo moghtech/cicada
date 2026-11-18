@@ -798,10 +798,12 @@ pub(super) async fn access_inspection_suite() {
   .await;
   let ci_principal = || AccessPrincipal::User(ci.id.0.clone());
   for (capability, target, allowed) in [
+    // A device created without a key is no credential: the create
+    // stays open to it.
     (
       Capability::DeviceCreate,
       Some(AccessTarget::Device(device.id.0.clone())),
-      false,
+      true,
     ),
     (
       Capability::DeviceCredential,
@@ -831,25 +833,41 @@ pub(super) async fn access_inspection_suite() {
       "{capability}"
     );
   }
-  // The real gate agrees.
+  // The real gate agrees: of the create, the public keys alone are
+  // refused it.
   let workload_client = Client::User(
     query::user::get_user_entity(ci.id.0.clone()).await.unwrap(),
   );
-  let err = CreateDevice {
+  let ci_device = |public_keys: Vec<String>| CreateDevice {
     name: String::from("ai-ci-device"),
-    public_keys: vec![test_public_key("ai-ci-device")],
+    public_keys,
     enabled: true,
     groups: vec![String::from("ai-devs")],
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
     delete_after_disconnect_secs: 0,
-  }
-  .resolve(&write_args(workload_client))
-  .await
-  .unwrap_err();
+  };
+  let err = ci_device(vec![test_public_key("ai-ci-device")])
+    .resolve(&write_args(workload_client.clone()))
+    .await
+    .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
   assert!(
     format!("{:#}", err.error).contains("Workload users"),
+    "{:#}",
+    err.error
+  );
+  // Without a key the create is past that gate (the workload
+  // credentials suite creates one). What stops this workload is the
+  // subset rule: its device would take the grants of a group it
+  // does not hold.
+  let err = ci_device(Vec::new())
+    .resolve(&write_args(workload_client))
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  assert!(
+    !format!("{:#}", err.error).contains("Workload users"),
     "{:#}",
     err.error
   );

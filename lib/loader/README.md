@@ -153,9 +153,10 @@ CICADA_DEVICE_NAME=My-App
 # comma separated). Empty inherits the onboarding key's. Default: none.
 CICADA_DEVICE_CIDR_WHITELIST=
 # A single-use recovery key from the device page, for when Core
-# refuses the device key (expired, or replaced). Used on the first
-# load; remove it once used. Either the key, or a file holding it
-# (the file wins when both are set).
+# refuses the device key (expired, replaced, or a device created
+# without a key). Used on the first load; remove it once used.
+# Either the key, or a file holding it (the file wins when both are
+# set).
 CICADA_RECOVERY_KEY=R_..._R
 CICADA_RECOVERY_KEY_FILE=/run/secrets/recovery_key
 # Rotate the device key once it is this old (30d, 12h; at least 60s).

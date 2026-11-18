@@ -91,7 +91,7 @@ function member(...capabilities: string[]) {
   }));
 }
 
-function serve() {
+function serve(device = DEVICE) {
   mocks.read.mockImplementation(async (type) => {
     switch (type) {
       case "GetCoreInfo":
@@ -99,7 +99,7 @@ function serve() {
       case "GetMyAccess":
         return { admin: false, grants: mocks.grants };
       case "GetDevice":
-        return DEVICE;
+        return device;
       case "ListRecoveryKeys":
         return [];
       default:
@@ -263,6 +263,87 @@ describe("DevicePage public keys", () => {
       expect(mocks.write).toHaveBeenCalledWith("UpdateDevice", {
         id: "dev1",
         public_keys: [PUBLIC, OTHER_PUBLIC],
+      }),
+    );
+  });
+});
+
+/** A device created without a key, prepared with its groups and
+ * settings: nothing connects as it until a recovery key gives it its
+ * first key. */
+describe("DevicePage without a key", () => {
+  const KEYLESS = { ...DEVICE, public_keys: [] } as Types.DeviceRecord;
+  const awaits =
+    "This device has no key yet. A recovery key gives it its first.";
+
+  it("says the device awaits a recovery key", async () => {
+    member("device:read", "device:credential");
+    serve(KEYLESS);
+    await renderPage();
+    expect(await screen.findByText(awaits)).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: "Create Recovery Key" }).length,
+    ).toBeGreaterThan(0);
+    expect(screen.queryByPlaceholderText("Enter public key")).toBeNull();
+  });
+
+  /** Without device:credential there is nothing to add: the empty
+   * list says so. */
+  it("shows a viewer that it holds no keys", async () => {
+    member("device:read");
+    serve(KEYLESS);
+    await renderPage();
+    expect(await screen.findByText(awaits)).toBeInTheDocument();
+    expect(screen.getByText("No keys.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add key" })).toBeNull();
+  });
+
+  /** Core clears the keys without device:read: none listed is then
+   * no device without a key. */
+  it("says nothing of keys it cannot see", async () => {
+    member("device:update");
+    serve(KEYLESS);
+    await renderPage();
+    expect(
+      await screen.findByText("This device has never connected to Core."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(awaits)).toBeNull();
+  });
+
+  /** It may stay without one: a blank row asks for no key, can be
+   * removed, and is nothing to save. */
+  it("needs no key", async () => {
+    member("device:read", "device:credential");
+    serve(KEYLESS);
+    await renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Add key" }));
+    expect(keyInputs()).toHaveLength(1);
+    expect(
+      screen.queryByText("A device needs at least one public key"),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Remove this key" }),
+    ).toBeEnabled();
+    await save();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(notifications.show).not.toHaveBeenCalledWith(
+      expect.objectContaining({ color: "red" }),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("takes a key entered by hand", async () => {
+    member("device:read", "device:credential");
+    serve(KEYLESS);
+    mocks.write.mockResolvedValue(KEYLESS);
+    await renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Add key" }));
+    fireEvent.change(keyInputs()[0], { target: { value: OTHER_PUBLIC } });
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateDevice", {
+        id: "dev1",
+        public_keys: [OTHER_PUBLIC],
       }),
     );
   });

@@ -73,9 +73,10 @@ impl Device {
       // Conflict: the device already exists. Either a concurrent
       // onboarding (the http probe and the ws supervisor can race),
       // after which this key authenticates, or the name is taken by
-      // the device under another key: this one was lost or replaced,
-      // and onboarding can never help (reporting success would loop
-      // the caller straight back here).
+      // a device which does not hold this key: it was created
+      // without one, or this one was lost or replaced, and onboarding
+      // can never help (reporting success would loop the caller
+      // straight back here).
       Err(e)
         if e.downcast_ref::<http::StatusCode>()
           == Some(&http::StatusCode::CONFLICT) =>
@@ -93,7 +94,7 @@ impl Device {
             Ok(())
           }
           CicadaClientState::NotAuthenticated => Err(anyhow!(
-            "A device named '{name}' already exists on Core under another key: this device's key was lost or replaced. Create a recovery key on the device page for recovery_key (CICADA_RECOVERY_KEY), or delete the device so it onboards anew"
+            "A device named '{name}' already exists on Core without this device's key: it was created without a key, or this key was lost or replaced. Create a recovery key on the device page for recovery_key (CICADA_RECOVERY_KEY), or delete the device so it onboards anew"
           )),
           // Whether it is this device, Core did not say.
           CicadaClientState::RateLimited => Err(

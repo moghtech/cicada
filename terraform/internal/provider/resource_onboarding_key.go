@@ -78,8 +78,9 @@ func (m *onboardingKeyModel) fromApi(ctx context.Context, k *client.OnboardingKe
 	m.UpdatedAt = types.StringValue(k.UpdatedAt)
 }
 
-// expiresValue is the `expires` (unix ms) spelling of the record's
-// `expires_at`, which the API only keeps to the second. The prior
+// expiresValue is the `expires` (unix ms) spelling of a key record's
+// `expires_at` (an onboarding key's, a recovery key's), which the API
+// only keeps to the second. The prior
 // (config / state) value is kept while it denotes the same second, so
 // a millisecond remainder never produces a diff; without one (import)
 // it is derived, `0` for no expiry.
@@ -89,7 +90,7 @@ func expiresValue(expiresAt *string, prior types.Int64, diags *diag.Diagnostics)
 	}
 	t, err := time.Parse(time.RFC3339Nano, *expiresAt)
 	if err != nil {
-		diags.AddError("Invalid onboarding key expiry", "Cannot parse expires_at "+*expiresAt+": "+err.Error())
+		diags.AddError("Invalid key expiry", "Cannot parse expires_at "+*expiresAt+": "+err.Error())
 		return prior
 	}
 	secs := t.Unix()

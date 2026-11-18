@@ -73,6 +73,17 @@ impl CoreOptions {
   }
 }
 
+/// The public keys of a device record ([Core::device_named]), as
+/// Core lists them.
+pub fn device_keys(device: &Value) -> Vec<String> {
+  device["public_keys"]
+    .as_array()
+    .into_iter()
+    .flatten()
+    .filter_map(|key| key["public_key"].as_str().map(String::from))
+    .collect()
+}
+
 /// A request Core refused: its status and body, for a test asserting
 /// a refusal.
 #[derive(Debug)]
@@ -377,6 +388,19 @@ impl Core {
   ) -> anyhow::Result<Value> {
     let item = self.manage_raw("CreateTrustedIssuer", issuer)?;
     Ok(item["issuer"].clone())
+  }
+
+  /// The device of the name, as `ListDevices` lists it for the
+  /// admin (with its public keys and its live state), None when
+  /// there is none.
+  pub fn device_named(&self, name: &str) -> Option<Value> {
+    self
+      .read_raw("ListDevices", json!({}))
+      .ok()?
+      .as_array()?
+      .iter()
+      .find(|device| device["name"] == name)
+      .cloned()
   }
 
   /// The audit log rows targeting `name` (`ListLogs` by target name).

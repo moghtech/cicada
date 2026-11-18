@@ -31,11 +31,13 @@ pub fn create_recovery_key() {}
 
 /// Create a single-use recovery key for a device, to hand to its
 /// periphery (`CICADA_RECOVERY_KEY`) when the device's own key no
-/// longer authenticates. Needs `device:credential` on the device
-/// (within the caller's managed groups). The key takes over
-/// everything the device's groups grant, so they must grant nothing
-/// the caller does not hold. The private key is in the response and
-/// nowhere else. Response: [CreateRecoveryKeyResponse].
+/// longer authenticates, or when the device was created without a
+/// key: the recovery then registers its first. Needs
+/// `device:credential` on the device (within the caller's managed
+/// groups). The key takes over everything the device's groups
+/// grant, so they must grant nothing the caller does not hold. The
+/// private key is in the response and nowhere else. Response:
+/// [CreateRecoveryKeyResponse].
 ///
 /// From a session, a login within `reauthentication_window_seconds`
 /// is needed (403 "Reauthentication required" otherwise): the key

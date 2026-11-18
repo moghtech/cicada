@@ -53,6 +53,15 @@ pub(super) async fn ephemeral_devices_suite() {
   let connected = created("ephemeral-connected", 600).await;
   let never_seen = created("ephemeral-never-seen", 600).await;
   let disabled = created("ephemeral-disabled", 600).await;
+  // Created without a key, ahead of its machine.
+  let keyless = CreateDevice {
+    public_keys: Vec::new(),
+    ..create("ephemeral-keyless", 600)
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert!(keyless.public_keys.is_empty());
   UpdateDevice {
     id: disabled.id.clone(),
     name: None,
@@ -67,16 +76,27 @@ pub(super) async fn ephemeral_devices_suite() {
   .await
   .unwrap();
 
+  // Moves a time of the device back, and its keys with it: a key
+  // newer than that would count as its latest sign of life.
   let backdate = async |id: &DeviceId, column: &str, minutes: i64| {
-    query_dyn(format!(
-      "UPDATE devices SET {column} = now() - make_interval(mins => $2::int) \
-       WHERE id = $1"
-    ))
-    .bind(id_uuid(id).unwrap())
-    .bind(minutes)
-    .execute(crate::db::pool())
-    .await
-    .unwrap();
+    for statement in [
+      format!(
+        "UPDATE devices SET {column} = now() - make_interval(mins => $2::int) \
+         WHERE id = $1"
+      ),
+      String::from(
+        "UPDATE device_public_keys \
+         SET created_at = now() - make_interval(mins => $2::int) \
+         WHERE device_id = $1",
+      ),
+    ] {
+      query_dyn(statement)
+        .bind(id_uuid(id).unwrap())
+        .bind(minutes)
+        .execute(crate::db::pool())
+        .await
+        .unwrap();
+    }
   };
   backdate(&gone.id, "last_seen_at", 20).await;
   backdate(&kept.id, "last_seen_at", 20).await;
@@ -85,6 +105,7 @@ pub(super) async fn ephemeral_devices_suite() {
   // Never connected since it was created.
   backdate(&never_seen.id, "created_at", 20).await;
   backdate(&disabled.id, "last_seen_at", 20).await;
+  backdate(&keyless.id, "created_at", 20).await;
   let conn = DeviceConnection::new(
     connected.clone(),
     test_public_key("ephemeral-connected-pk"),
@@ -116,8 +137,76 @@ pub(super) async fn ephemeral_devices_suite() {
   assert!(exists(&fresh.id).await, "within its window");
   assert!(exists(&connected.id).await, "connected");
   assert!(exists(&disabled.id).await, "disabled: an admin's hold");
+  assert!(
+    exists(&keyless.id).await,
+    "without a key: never there to be gone"
+  );
   // Nothing more to do on a second pass.
   assert_eq!(sweep(long_ago).await.unwrap(), 0);
+
+  // ==== a device without a key counts from its first key ====
+  // Its machine recovers it long after the device was created, and
+  // past the window: the key it registers is new, so the device it
+  // just became is not swept away under it.
+  let recovery = query::recovery_key::create_recovery_key(
+    query::recovery_key::CreateRecoveryKeyQuery {
+      device_id: id_uuid(&keyless.id).unwrap(),
+      public_key: test_public_key("ephemeral-keyless-recovery"),
+      expires_at: None,
+    },
+  )
+  .await
+  .unwrap();
+  let recovered = query::device::recover_device(
+    id_uuid(&recovery.id).unwrap(),
+    &test_public_key("ephemeral-keyless-pk"),
+  )
+  .await
+  .unwrap();
+  assert_eq!(recovered.public_keys.len(), 1);
+  // No frame of the device: it was not seen, its key is new.
+  assert!(recovered.last_seen_at.is_none());
+  assert_eq!(sweep(long_ago).await.unwrap(), 0);
+  assert!(exists(&keyless.id).await, "recovered a moment ago");
+  // With a key it is gone like any other, once the key is as old
+  // as its window and nothing was seen of it.
+  backdate(&keyless.id, "created_at", 20).await;
+  assert!(
+    query::device::delete_device_if_due(&keyless.id, long_ago)
+      .await
+      .unwrap()
+      .is_some()
+  );
+  assert!(!exists(&keyless.id).await);
+  // The same for a first key a manager sets (UpdateDevice).
+  let keyed_later = CreateDevice {
+    public_keys: Vec::new(),
+    ..create("ephemeral-keyed-later", 600)
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  backdate(&keyed_later.id, "created_at", 20).await;
+  UpdateDevice {
+    id: keyed_later.id.clone(),
+    name: None,
+    public_keys: Some(vec![test_public_key(
+      "ephemeral-keyed-later-pk",
+    )]),
+    enabled: None,
+    groups: None,
+    cidr_whitelist: None,
+    key_max_age_secs: None,
+    delete_after_disconnect_secs: None,
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(sweep(long_ago).await.unwrap(), 0);
+  assert!(exists(&keyed_later.id).await, "its key is new");
+  query::device::delete_device(keyed_later.id.0)
+    .await
+    .unwrap();
 
   // ==== a Core just started counts from its start ====
   backdate(&fresh.id, "last_seen_at", 20).await;

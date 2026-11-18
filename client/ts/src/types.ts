@@ -98,7 +98,8 @@ export interface DeviceRecord {
 	 * authenticates as this device. More than one exists while a
 	 * key rotation is in flight (the periphery registers its new
 	 * key before retiring the old one), or when a user staged a
-	 * replacement key.
+	 * replacement key. None: the device was created without a key
+	 * and awaits a recovery key, which gives it its first.
 	 */
 	public_keys: DevicePublicKey[];
 	/**
@@ -115,10 +116,12 @@ export interface DeviceRecord {
 	 * Ephemeral devices: Core deletes the device once it has been
 	 * gone (no websocket, no signed request) for this long, in
 	 * seconds (at least ten minutes: longer than a healthy device's
-	 * longest reconnect gap), counted from its last sign of life
-	 * (see `last_seen_at`, its creation before any) or Core's own
-	 * start, whichever is later. A disabled device is kept whatever
-	 * its window: disabling it holds it. For the pods of a cluster,
+	 * longest reconnect gap), counted from the latest of its last
+	 * sign of life (see `last_seen_at`, its creation before any),
+	 * the newest of its keys, and Core's own start. A disabled
+	 * device is kept whatever its window: disabling it holds it. So
+	 * is a device without a key, which was never there: its window
+	 * counts from its first key. For the pods of a cluster,
 	 * onboarded with a new key each: nothing comes back for one. 0:
 	 * kept however long it is gone. A device onboarding with an
 	 * onboarding key gets the key's
@@ -1706,7 +1709,8 @@ export type RecoveryKeyId = string;
  * key stopped authenticating (expired, lost, never rotated) signs
  * [RecoverDevice](crate::api::write::RecoverDevice) with it, which
  * replaces the device's public keys with the periphery's new one
- * and consumes the recovery key.
+ * and consumes the recovery key. A device created without a key
+ * gets its first one the same way.
  */
 export interface RecoveryKeyRecord {
 	/** The unique recovery key id */
@@ -4346,13 +4350,20 @@ export interface CreateApiTokenResponse {
  * Create a device. Needs `device:create` on the device's groups
  * (within the caller's managed groups), which must grant nothing
  * the caller does not hold. An onboarding key creates the device
- * it onboards, with the key's groups.
+ * it onboards, with the key's groups. A user may create the
+ * device without public keys, to prepare its name, groups and
+ * settings: it can't authenticate until a recovery key
+ * ([CreateRecoveryKey]) gives it its first key.
  * Response: [CreateDeviceResponse].
  * 
- * From a session, a login within `reauthentication_window_seconds`
- * is needed (403 "Reauthentication required" otherwise): the
- * device's keys outlive the session. An onboarding key, an api key,
- * its tokens and a signing key pass.
+ * Public keys are credentials. From a session, they need a login
+ * within `reauthentication_window_seconds` (403 "Reauthentication
+ * required" otherwise): the device's keys outlive the session. An
+ * onboarding key, an api key, its tokens and a signing key pass.
+ * From a workload user they are refused (403): it creates devices
+ * without a key alone, which needs neither.
+ * 
+ * [CreateRecoveryKey]: crate::api::write::CreateRecoveryKey
  */
 export interface CreateDevice {
 	/**
@@ -4361,11 +4372,14 @@ export interface CreateDevice {
 	 */
 	name: string;
 	/**
-	 * The public keys of the device (at least one): Ed25519 keys,
-	 * PEM or base64 spki der (400 otherwise). A request signed by
-	 * any of them authenticates as this device.
+	 * The public keys of the device: Ed25519 keys, PEM or base64
+	 * spki der (400 otherwise). A request signed by any of them
+	 * authenticates as this device. Empty or omitted, the device is
+	 * created without a key, which an onboarding key can't do (400):
+	 * a recovery key gives it its first, or [UpdateDevice] sets its
+	 * keys.
 	 */
-	public_keys: string[];
+	public_keys?: string[];
 	/** Whether device is enabled. Default: true */
 	enabled: boolean;
 	/**
@@ -5230,11 +5244,13 @@ export interface CreateProvider {
 /**
  * Create a single-use recovery key for a device, to hand to its
  * periphery (`CICADA_RECOVERY_KEY`) when the device's own key no
- * longer authenticates. Needs `device:credential` on the device
- * (within the caller's managed groups). The key takes over
- * everything the device's groups grant, so they must grant nothing
- * the caller does not hold. The private key is in the response and
- * nowhere else. Response: [CreateRecoveryKeyResponse].
+ * longer authenticates, or when the device was created without a
+ * key: the recovery then registers its first. Needs
+ * `device:credential` on the device (within the caller's managed
+ * groups). The key takes over everything the device's groups
+ * grant, so they must grant nothing the caller does not hold. The
+ * private key is in the response and nowhere else. Response:
+ * [CreateRecoveryKeyResponse].
  * 
  * From a session, a login within `reauthentication_window_seconds`
  * is needed (403 "Reauthentication required" otherwise): the key
@@ -5876,10 +5892,11 @@ export enum AccessDenial {
 	/**
 	 * The grants give it, but the principal is a workload user, and
 	 * the capability mints credentials, which no workload user may
-	 * do: `device:create`, `device:credential` and
-	 * `onboarding_key:create`. (Of `onboarding_key:update` a new
-	 * public key or rule is refused it too, and of `user:create` a
-	 * password, while the rest of those writes stays open to it.)
+	 * do: `device:credential` and `onboarding_key:create`. (Of
+	 * `device:create` the public keys are refused it too, of
+	 * `onboarding_key:update` a new public key or rule, and of
+	 * `user:create` a password, while the rest of those writes stays
+	 * open to it: it creates a device without a key.)
 	 */
 	WorkloadCredential = "WorkloadCredential",
 }

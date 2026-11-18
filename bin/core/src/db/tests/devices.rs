@@ -659,12 +659,16 @@ pub(super) async fn device_keys_suite() {
     assert_eq!(err.error.to_string(), says);
   };
 
-  // ==== create: validated, normalized, at least one ====
+  // ==== create: validated, normalized ====
 
-  let err = query::device::create_device(create("keys-none", &[" "]))
-    .await
-    .unwrap_err();
-  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  // No key (blanks are none) makes a device without one: it awaits
+  // a recovery key (the recovery keys suite).
+  let keyless =
+    query::device::create_device(create("keys-none", &[" "]))
+      .await
+      .unwrap();
+  assert!(keyless.public_keys.is_empty());
+  query::device::delete_device(keyless.id.0).await.unwrap();
   // One entry that is no key refuses the device.
   for (key, says) in invalid {
     let err = query::device::create_device(create(

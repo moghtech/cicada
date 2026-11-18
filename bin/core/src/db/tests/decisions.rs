@@ -1661,6 +1661,19 @@ pub(super) async fn recent_login_suite() {
       .resolve(&stale)
       .await,
   );
+  // A device without a key is no credential: the recovery key
+  // giving it its first asks for the login (below).
+  let keyless = passes(
+    "CreateDevice without a key",
+    CreateDevice {
+      public_keys: Vec::new(),
+      ..device("rl-device-keyless", "rl-device-keyless")
+    }
+    .resolve(&stale)
+    .await,
+  );
+  assert!(keyless.public_keys.is_empty());
+  query::device::delete_device(keyless.id.0).await.unwrap();
   let device = passes(
     "CreateDevice, fresh",
     device("rl-device", "rl-device").resolve(&fresh).await,

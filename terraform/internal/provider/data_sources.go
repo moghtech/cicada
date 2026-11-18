@@ -588,9 +588,12 @@ type deviceDataSource struct{ baseDataSource }
 
 func newDeviceDataSource() datasource.DataSource { return &deviceDataSource{} }
 
-// deviceDataSourceModel extends the resource's fields with the
-// liveness of the device's websocket to Core — live state, exposed
-// on the data source only (it changes outside Terraform's control).
+// deviceDataSourceModel is the device as Core reports it: its
+// `public_keys` are the keys the device holds (the resource's
+// `current_public_keys`, where `public_keys` is what the configuration
+// sets). It extends the resource's fields with the liveness of the
+// device's websocket to Core — live state, exposed on the data source
+// only (it changes outside Terraform's control).
 type deviceDataSourceModel struct {
 	Id                        types.String `tfsdk:"id"`
 	Name                      types.String `tfsdk:"name"`
@@ -639,7 +642,7 @@ func (d *deviceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 		Attributes: map[string]schema.Attribute{
 			"id":                           schema.StringAttribute{MarkdownDescription: "The device id (`dev_...`).", Required: true},
 			"name":                         computedString("The device name."),
-			"public_keys":                  computedStringSet("The device public keys, any of which authenticates it."),
+			"public_keys":                  computedStringSet("The public keys the device holds, any of which authenticates it: what `cicada_device` reports as `current_public_keys`."),
 			"enabled":                      computedBool("Whether the device has access."),
 			"groups":                       computedStringSet("The groups the device belongs to."),
 			"cidr_whitelist":               computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the device's requests; empty allows all ips."),

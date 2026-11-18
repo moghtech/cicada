@@ -99,6 +99,7 @@ resource "cicada_policy" "terraform" {
 | [`cicada_encryption_key`](#encryption-keys-and-rotation)        | A `Memory` / `Disk` / `Database` / `External` / `Split` key. Destroy archives. Always `create_before_destroy`.                     |
 | [`cicada_provider`](#providers)                                 | A connection to a KMS, a secret store, a git host, or another Cicada Core. Destroy archives, refused while active keys live on it. |
 | [`cicada_device`](#devices-and-onboarding-keys)                 | A device with its own key pair. Destroy deletes.                                                                                   |
+| [`cicada_recovery_key`](#devices-and-onboarding-keys)           | A single-use key which gives a device a new key pair. Destroy deletes. `private_key` is returned once.                             |
 | [`cicada_onboarding_key`](#devices-and-onboarding-keys)         | The credential new Periphery devices start with. Destroy deletes. `private_key` is returned once.                                  |
 | [`cicada_user`](#users)                                         | A local user. Destroy deletes. Admin users need an admin key.                                                                      |
 | [`cicada_policy`](#policies)                                    | Grants of roles and capabilities over scopes to groups. Destroy deletes.                                                           |
@@ -383,7 +384,7 @@ resource "cicada_policy" "release" {
 
 ### Devices and onboarding keys
 
-`cicada_onboarding_key` and `cicada_device` help manage your fleet.
+`cicada_onboarding_key`, `cicada_device`, and `cicada_recovery_key` help manage your fleet.
 
 ```hcl
 resource "cicada_onboarding_key" "app" {
@@ -404,13 +405,32 @@ resource "cicada_device" "manual" {
   public_keys      = [var.device_public_key]
   groups           = ["app-servers"]
   key_max_age_secs = 30 * 24 * 60 * 60
-  lifecycle {
-    # Periphery can rotate its own keys after creation,
-    # don't let later applies set it back to the starting key.
-    ignore_changes = [public_keys]
-  }
+}
+
+# A device prepared ahead of its machine, without public_keys.
+# The recovery key gives it its first key.
+resource "cicada_device" "prepared" {
+  name   = "prepared-device"
+  groups = ["app-servers"]
+}
+
+resource "cicada_recovery_key" "prepared" {
+  device  = cicada_device.prepared.id
+  expires = 1798761600000 # unix ms (2027-01-01 UTC); 0 = never
+}
+
+output "recovery_key" {
+  value     = cicada_recovery_key.prepared.private_key # Use as CICADA_RECOVERY_KEY
+  sensitive = true
 }
 ```
+
+- A device created without `public_keys` has no key. It connects once a [recovery key](../setup/connect-devices.mdx#devices-without-a-key) gives it one.
+- A recovery key works once. The machine of the device uses it, and `consumed_at` shows when. A used or expired key stays until it is destroyed or replaced.
+- The recovery key is stored in the Terraform state. Until it is used, whoever reads the state can take over the device. [Protect the state](https://developer.hashicorp.com/terraform/language/manage-sensitive-data) and set `expires`.
+- Terraform sends `public_keys` at creation, and again only when the configuration changes it. The new keys then replace the keys of the device.
+- A recovery key changes the keys in Cicada. So does a Periphery that [rotates its key pair](../setup/connect-devices.mdx#key-rotation). Later applies keep those keys, and `current_public_keys` shows them.
+- A device that onboarded with an onboarding key can be [imported](#importing-existing-resources). It needs no `public_keys`.
 
 ### Users
 
@@ -506,4 +526,6 @@ All resources support `import` by id.
 ```bash
 tofu import cicada_filesystem.app fs_01m0...
 tofu import cicada_encryption_key.local <id>   # the Local first key, from its page
+tofu import cicada_device.app_server dev_01m0... # an onboarded device, from its page
+tofu import cicada_recovery_key.app_server dev_01m0.../reckey_01m0... # the device's id, then the key's
 ```

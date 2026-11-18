@@ -1093,14 +1093,18 @@ CREATE TABLE devices (
   -- For ephemeral devices. Cicada deletes the device after it
   -- receives no data from the device for this number of seconds: no
   -- websocket frame and no signed request. The time starts at the
-  -- newer of two times. The first is the last time that Cicada
+  -- newest of three times. The first is the last time that Cicada
   -- received data from the device (last_seen_at, or created_at if
-  -- last_seen_at is NULL). The second is the start of Cicada.
+  -- last_seen_at is NULL). The second is the created_at of the
+  -- newest key of the device. The third is the start of Cicada.
   --
-  -- Cicada does not delete a disabled device. With 0, Cicada does
-  -- not delete the device. The write API accepts 0, or a value of
-  -- ten minutes or more. That is more than the longest reconnect
-  -- interval of a device that operates correctly.
+  -- Cicada does not delete a disabled device. Cicada also does not
+  -- delete a device that has no key (refer to device_public_keys).
+  -- The time of such a device starts when it gets its first key.
+  -- With 0, Cicada does not delete the device. The write API
+  -- accepts 0, or a value of ten minutes or more. That is more
+  -- than the longest reconnect interval of a device that operates
+  -- correctly.
   delete_after_disconnect_secs BIGINT NOT NULL DEFAULT 0
     CONSTRAINT devices_delete_after_disconnect_nonneg
       CHECK (delete_after_disconnect_secs >= 0),
@@ -1131,8 +1135,14 @@ CREATE INDEX devices_name_trgm
 --   signs.
 --
 -- An admin can also add a replacement key before the device uses
--- it. The write API makes sure that each device keeps a minimum of
--- one key. A query reads a device row together with its keys, as a
+-- it.
+--
+-- A device can have no key. A user can make a device without a
+-- key. A recovery key then gives the device its first key (refer
+-- to recovery_keys). After a device has a key, the write API makes
+-- sure that the device keeps a minimum of one key.
+--
+-- A query reads a device row together with its keys, as a
 -- `public_keys` JSON column (db/query/device.rs).
 CREATE TABLE device_public_keys (
   public_key  TEXT PRIMARY KEY,
@@ -1204,6 +1214,9 @@ CREATE INDEX onboarding_keys_name_trgm
 -- keys of the device with the new key and sets consumed_at. Cicada
 -- stores only the public key of the recovery key. The delete of a
 -- device also deletes its recovery keys.
+--
+-- A recovery key also gives a device that has no key its first key
+-- (refer to device_public_keys).
 CREATE TABLE recovery_keys (
   id          UUID PRIMARY KEY,
   device_id   UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,

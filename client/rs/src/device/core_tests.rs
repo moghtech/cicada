@@ -1304,9 +1304,9 @@ fn an_expired_key_never_onboards() {
   assert_eq!(requests::<N>(), ["Device GetVersion 403"]);
 }
 
-/// A device whose name is taken on Core under another key (its own
-/// was lost or replaced) can't onboard, and is told what can be
-/// done.
+/// A device whose name is taken on Core by a device which does not
+/// hold its key (created without one, or its own was lost or
+/// replaced) can't onboard, and is told what can be done.
 #[test]
 fn a_name_taken_under_another_key_is_no_onboarding() {
   const N: usize = 14;
@@ -1322,7 +1322,7 @@ fn a_name_taken_under_another_key_is_no_onboarding() {
   let e = device.ensure_access().unwrap_err();
   let e = format!("{e:#}");
   assert!(
-    e.contains("already exists on Core under another key"),
+    e.contains("already exists on Core without this device's key"),
     "{e}"
   );
   assert_eq!(
@@ -1340,7 +1340,7 @@ fn a_name_taken_under_another_key_is_no_onboarding() {
     [None, None, Some(StatusCode::BAD_GATEWAY)].into();
   let e = format!("{:#}", device.ensure_access().unwrap_err());
   assert!(e.contains("could not be asked"), "{e}");
-  assert!(!e.contains("under another key"), "{e}");
+  assert!(!e.contains("without this device's key"), "{e}");
 }
 
 /// A device Core refuses, with nothing to regain access with, asks

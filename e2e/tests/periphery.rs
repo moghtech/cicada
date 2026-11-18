@@ -25,7 +25,7 @@ use std::{
 
 use cicada_client::reqwest::blocking::Client;
 use cicada_e2e::{
-  core::{Core, CoreOptions},
+  core::{Core, CoreOptions, device_keys},
   docker::Container,
   periphery::{Periphery, PeripheryOptions},
   report::Checks,
@@ -138,32 +138,7 @@ fn lines(path: &Path) -> Vec<String> {
 }
 
 fn device(core: &Core) -> Option<Value> {
-  device_named(core, DEVICE)
-}
-
-fn device_named(core: &Core, name: &str) -> Option<Value> {
-  core
-    .read_raw("ListDevices", json!({}))
-    .ok()?
-    .as_array()?
-    .iter()
-    .find(|device| device["name"] == name)
-    .cloned()
-}
-
-/// The device's public keys, as Core lists them.
-fn device_keys(device: &Value) -> Vec<String> {
-  device["public_keys"]
-    .as_array()
-    .map(|keys| {
-      keys
-        .iter()
-        .filter_map(|key| {
-          key["public_key"].as_str().map(String::from)
-        })
-        .collect()
-    })
-    .unwrap_or_default()
+  core.device_named(DEVICE)
 }
 
 fn update_secret(core: &Core, id: &str, data: &str) {
@@ -717,7 +692,7 @@ fn path_grant_mounts() {
       )
     },
   );
-  let d = device_named(&core, "certs-device");
+  let d = core.device_named("certs-device");
   checks.check(
     "the device is connected with the key's group",
     d.as_ref().is_some_and(|d| {
@@ -945,7 +920,7 @@ fn resilience_and_transports() {
     env_file(&implied_env).get("IMPLIED").map(String::as_str) == Some("yes"),
     || read(&implied_env),
   );
-  let d = device_named(&core, "resilient");
+  let d = core.device_named("resilient");
   checks.check(
     "the device is connected",
     d.as_ref().is_some_and(|d| d["connected"] == true),
@@ -971,7 +946,8 @@ fn resilience_and_transports() {
     || tail(log.clone()),
   );
   let back = wait::until(30 * SECS, SECS / 2, || {
-    device_named(&core, "resilient")
+    core
+      .device_named("resilient")
       .filter(|d| d["connected"] == true)
   });
   checks.check(
@@ -997,13 +973,14 @@ fn resilience_and_transports() {
     )
     .unwrap();
   let refused = wait::until(60 * SECS, SECS / 2, || {
-    device_named(&core, "resilient")
+    core
+      .device_named("resilient")
       .filter(|d| d["connected"] == false)
   });
   checks.check(
     "a disabled device is disconnected",
     refused.is_some(),
-    || format!("{:?}", device_named(&core, "resilient")),
+    || format!("{:?}", core.device_named("resilient")),
   );
   update_secret(&core, &db_password, "pw3");
   std::thread::sleep(8 * SECS);
@@ -1072,7 +1049,8 @@ fn resilience_and_transports() {
   );
   checks.check(
     "the device stays connected without the grant",
-    device_named(&core, "resilient")
+    core
+      .device_named("resilient")
       .is_some_and(|d| d["connected"] == true),
     String::new,
   );
@@ -1121,7 +1099,7 @@ fn resilience_and_transports() {
       == Some("pw4"),
     || read(&poller_env),
   );
-  let p = device_named(&core, "poller");
+  let p = core.device_named("poller");
   checks.check(
     "it is listed with a last seen time",
     p.as_ref().is_some_and(|p| {
@@ -1175,7 +1153,9 @@ fn resilience_and_transports() {
     || read(&oneshot_env),
   );
   let gone = wait::until(30 * SECS, SECS, || {
-    device_named(&core, "oneshot").filter(|d| d["connected"] == false)
+    core
+      .device_named("oneshot")
+      .filter(|d| d["connected"] == false)
   });
   checks.check(
     "Core shows it disconnected",
@@ -1204,7 +1184,9 @@ fn resilience_and_transports() {
     || tail(reviewer.log()),
   );
   let connected = wait::until(30 * SECS, SECS, || {
-    device_named(&core, "reviewer").filter(|d| d["connected"] == true)
+    core
+      .device_named("reviewer")
+      .filter(|d| d["connected"] == true)
   });
   checks.check(
     "Core shows the reviewer connected",

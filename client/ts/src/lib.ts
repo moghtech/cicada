@@ -391,7 +391,8 @@ export function CicadaClient(url: string, options: InitOptions) {
   /**
    * Restore this device's access (`/write/RecoverDevice`) with a
    * single-use recovery key, when Core refuses the device's key
-   * (expired, lost or replaced): Core makes the new public key the
+   * (expired, lost or replaced, or the device was created without
+   * one): Core makes the new public key the
    * device's only key and consumes the recovery key, in one
    * transaction. The sessions of the replaced keys are closed. A
    * disabled device is refused (`403`) without consuming the key.

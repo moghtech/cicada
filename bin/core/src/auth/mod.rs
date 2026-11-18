@@ -526,7 +526,7 @@ impl AuthUserImpl for AuthUser {
   /// linked logins, ...): a workload must not mint itself a
   /// credential that outlives its rule. Cicada's own requests
   /// creating a credential for anyone (onboarding and recovery keys,
-  /// devices and their keys, users with a password) refuse it too
+  /// the public keys of devices, users with a password) refuse it too
   /// ([Client::can_mint_credentials](middleware::Client::can_mint_credentials)).
   fn is_workload(&self) -> bool {
     self.record.workload.is_some()

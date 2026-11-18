@@ -378,6 +378,28 @@ type CreateOnboardingKeyResponse struct {
 	Created    OnboardingKey `json:"created"`
 }
 
+// RecoveryKey is a single-use recovery key of a device: the device's
+// Periphery, started with it, registers a new key pair as the device's
+// only key.
+type RecoveryKey struct {
+	Id        string `json:"id"`
+	Device    string `json:"device"`
+	PublicKey string `json:"public_key"`
+	// Nil: no expiry.
+	ExpiresAt *string `json:"expires_at"`
+	// When the key recovered its device, nil while it is unused.
+	ConsumedAt *string `json:"consumed_at"`
+	CreatedAt  string  `json:"created_at"`
+	UpdatedAt  string  `json:"updated_at"`
+}
+
+// CreateRecoveryKeyResponse carries the private key, which Core
+// returns once.
+type CreateRecoveryKeyResponse struct {
+	PrivateKey string      `json:"private_key"`
+	Created    RecoveryKey `json:"created"`
+}
+
 type User struct {
 	Id       string `json:"id"`
 	Username string `json:"username"`

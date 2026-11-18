@@ -181,9 +181,10 @@ pub enum AccessDenial {
   Disabled,
   /// The grants give it, but the principal is a workload user, and
   /// the capability mints credentials, which no workload user may
-  /// do: `device:create`, `device:credential` and
-  /// `onboarding_key:create`. (Of `onboarding_key:update` a new
-  /// public key or rule is refused it too, and of `user:create` a
-  /// password, while the rest of those writes stays open to it.)
+  /// do: `device:credential` and `onboarding_key:create`. (Of
+  /// `device:create` the public keys are refused it too, of
+  /// `onboarding_key:update` a new public key or rule, and of
+  /// `user:create` a password, while the rest of those writes stays
+  /// open to it: it creates a device without a key.)
   WorkloadCredential,
 }

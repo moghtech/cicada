@@ -323,6 +323,7 @@ func (p *cicadaProvider) Resources(_ context.Context) []func() resource.Resource
 		newRoleResource,
 		newBuiltinRoleResource,
 		newDeviceResource,
+		newRecoveryKeyResource,
 		newEncryptionKeyResource,
 		newOnboardingKeyResource,
 		newUserResource,

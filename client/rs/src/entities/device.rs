@@ -16,7 +16,8 @@ pub struct DeviceRecord {
   /// authenticates as this device. More than one exists while a
   /// key rotation is in flight (the periphery registers its new
   /// key before retiring the old one), or when a user staged a
-  /// replacement key.
+  /// replacement key. None: the device was created without a key
+  /// and awaits a recovery key, which gives it its first.
   pub public_keys: Vec<DevicePublicKey>,
   /// How long each public key authenticates, in seconds (at least
   /// an hour), counted from the later of the key's creation and
@@ -30,10 +31,12 @@ pub struct DeviceRecord {
   /// Ephemeral devices: Core deletes the device once it has been
   /// gone (no websocket, no signed request) for this long, in
   /// seconds (at least ten minutes: longer than a healthy device's
-  /// longest reconnect gap), counted from its last sign of life
-  /// (see `last_seen_at`, its creation before any) or Core's own
-  /// start, whichever is later. A disabled device is kept whatever
-  /// its window: disabling it holds it. For the pods of a cluster,
+  /// longest reconnect gap), counted from the latest of its last
+  /// sign of life (see `last_seen_at`, its creation before any),
+  /// the newest of its keys, and Core's own start. A disabled
+  /// device is kept whatever its window: disabling it holds it. So
+  /// is a device without a key, which was never there: its window
+  /// counts from its first key. For the pods of a cluster,
   /// onboarded with a new key each: nothing comes back for one. 0:
   /// kept however long it is gone. A device onboarding with an
   /// onboarding key gets the key's

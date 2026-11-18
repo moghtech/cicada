@@ -619,14 +619,29 @@ variable "manual_device_public_key" {
 }
 
 resource "cicada_device" "manual" {
-  name             = "tf-manual-device"
+  name = "tf-manual-device"
+  # Sent at creation, and again only when changed here. A Periphery
+  # rotating its key changes the keys on the server, which no apply
+  # sets back: current_public_keys reports them.
   public_keys      = [var.manual_device_public_key]
   groups           = ["app-servers"]
   key_max_age_secs = 30 * 24 * 60 * 60
-  # A Periphery rotating its key changes the list on the server.
-  lifecycle {
-    ignore_changes = [public_keys]
-  }
+}
+
+# A device prepared ahead of its machine: without public_keys it
+# holds no key until its recovery key gives it one (set as
+# CICADA_RECOVERY_KEY where its Periphery runs).
+resource "cicada_device" "prepared" {
+  name   = "tf-prepared-device"
+  groups = ["app-servers"]
+}
+
+# Single-use: the Periphery started with it registers its own key
+# pair, and consumed_at then says so. Kept in the state (sensitive)
+# until then, so it expires.
+resource "cicada_recovery_key" "prepared" {
+  device  = cicada_device.prepared.id
+  expires = 4102444800000 # 2100-01-01 UTC
 }
 
 resource "cicada_user" "deployer" {
@@ -770,6 +785,10 @@ output "release_manager_policies" { value = data.cicada_role.release_manager.pol
 output "user_admin" { value = data.cicada_user.by_name.admin }
 output "enckey_init" { value = data.cicada_encryption_key.by_name.initialized }
 output "device_connected" { value = data.cicada_device.manual.connected }
+output "prepared_device_recovery_key" {
+  value     = cicada_recovery_key.prepared.private_key
+  sensitive = true
+}
 output "supporter_key_source" { value = data.cicada_supporter_key.current.source }
 output "device_key_max_age" { value = data.cicada_device.manual.key_max_age_secs }
 output "onboarded_key_max_age" { value = data.cicada_onboarding_key.app.device_key_max_age_secs }

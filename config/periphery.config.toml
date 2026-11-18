@@ -154,8 +154,9 @@ private_key = "file:/etc/cicada/keys/cperiphery.key"
 
 ## A single-use recovery key from the device page (Recovery keys),
 ## for when the device's own key no longer authenticates (expired,
-## lost, or replaced): Periphery then generates a new key pair and
-## the recovery key makes it the device's only key on Core.
+## lost, or replaced), or the device was created without a key:
+## Periphery then generates a new key pair and the recovery key
+## makes it the device's only key on Core.
 ## Ignored (with a warning to remove it) while the device key works.
 ## Needs a `file:` private_key.
 ## Env: CICADA_RECOVERY_KEY or CICADA_RECOVERY_KEY_FILE (the file

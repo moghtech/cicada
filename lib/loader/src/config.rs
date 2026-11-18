@@ -96,9 +96,9 @@ pub struct Env {
   pub cicada_onboarding_token_file: Option<PathBuf>,
   /// A single-use recovery key an admin created on the device page,
   /// for when Core refuses the device key (expired under a max age,
-  /// or replaced): the loader generates a new key and recovers with
-  /// it on its first load. Remove it once used. Needs a `file:`
-  /// private key.
+  /// replaced, or the device was created without a key): the loader
+  /// generates a new key and recovers with it on its first load.
+  /// Remove it once used. Needs a `file:` private key.
   #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_recovery_key: Option<String>,
   /// A file holding `CICADA_RECOVERY_KEY` (trimmed). When both are

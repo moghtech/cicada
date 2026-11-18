@@ -115,9 +115,9 @@ function CreateRecoveryKeyForm({
   return (
     <Stack>
       <Text c="dimmed" fz="sm">
-        When the device's own key is refused (expired, lost or replaced), the
-        Periphery holding this key registers a new key pair in place of the
-        device's keys.
+        When the device has no key yet, or its own key is refused (expired, lost
+        or replaced), the Periphery holding this key registers a new key pair in
+        place of the device's keys.
       </Text>
       <Select
         label="Expires"

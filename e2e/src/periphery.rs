@@ -4,7 +4,7 @@
 //! SIGTERM when dropped (a clean stop: the mounts' shutdown path).
 
 use std::{
-  path::PathBuf,
+  path::{Path, PathBuf},
   process::{Child, Command, Stdio},
   time::Duration,
 };
@@ -28,6 +28,15 @@ pub struct PeripheryOptions {
   pub config: String,
   /// Extra environment variables (`CICADA_ONBOARDING_KEY_FILE`, say).
   pub env: Vec<(String, String)>,
+}
+
+/// Where the Periphery of `name` keeps its device key under the
+/// module's `scratch`. A Periphery generates the key on its first
+/// start: a module which registers the device itself (a Terraform
+/// device, created with the public key) puts the key pair there
+/// first.
+pub fn key_file(scratch: &Path, name: &str) -> PathBuf {
+  scratch.join(name).join("keys").join("cperiphery.key")
 }
 
 /// A running Periphery, stopped when dropped.
@@ -58,7 +67,7 @@ impl Periphery {
       options.name,
       format!(
         "file:{}",
-        scratch.join("keys/cperiphery.key").display()
+        key_file(&options.scratch, &options.name).display()
       ),
       scratch.join("root").display().to_string(),
       ready.display().to_string(),

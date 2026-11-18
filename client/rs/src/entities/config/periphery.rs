@@ -154,7 +154,8 @@ pub struct PeripheryConfig {
   /// A single-use recovery key created for this device (device
   /// page, Recovery keys), for when the device's own key
   /// no longer authenticates: expired, lost with its volume, or
-  /// replaced. On a refused key, Periphery generates a new key
+  /// replaced. Also how a device created without a key gets its
+  /// first. On a refused key, Periphery generates a new key
   /// pair, and the recovery key replaces the device's public keys
   /// on Core with the new one. Ignored (with a warning to remove
   /// it) while the device's key authenticates. Needs a `file:`

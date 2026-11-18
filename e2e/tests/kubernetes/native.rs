@@ -205,16 +205,6 @@ fn update_secret(core: &Core, id: &str, data: &str) {
     .unwrap();
 }
 
-fn device(core: &Core, name: &str) -> Option<Value> {
-  core
-    .read_raw("ListDevices", json!({}))
-    .ok()?
-    .as_array()?
-    .iter()
-    .find(|device| device["name"] == name)
-    .cloned()
-}
-
 /// A Periphery on the host, the cluster reached over its API: the
 /// environment's Secret, the filesystem's ConfigMap and Secret, the
 /// Role fixed live, the rollout hooks, the removals, the shutdown,
@@ -724,7 +714,7 @@ fn token_onboarding_and_ephemeral_devices() {
         .join("\n")
     },
   );
-  let d = device(&core, "pod-1");
+  let d = core.device_named("pod-1");
   checks.check(
     "the device exists with the key's groups and window",
     d.as_ref().is_some_and(|d| {
@@ -794,7 +784,7 @@ fn token_onboarding_and_ephemeral_devices() {
   );
   checks.check(
     "no device for it",
-    device(&core, "pod-other").is_none(),
+    core.device_named("pod-other").is_none(),
     String::new,
   );
   stranger.stop();
@@ -803,7 +793,7 @@ fn token_onboarding_and_ephemeral_devices() {
   pod1.stop();
   let gone_since = Clock::start();
   let gone = wait::until(14 * 60 * SECS, 10 * SECS, || {
-    device(&core, "pod-1").is_none().then_some(())
+    core.device_named("pod-1").is_none().then_some(())
   });
   checks.check(
     "the device of the gone pod is deleted after its window",
@@ -874,7 +864,7 @@ fn token_onboarding_and_ephemeral_devices() {
         .join("\n")
     },
   );
-  let d2 = device(&core, "pod-1");
+  let d2 = core.device_named("pod-1");
   checks.check(
     "it is a new device under the same name",
     d2.as_ref().zip(d.as_ref()).is_some_and(|(d2, d)| {
@@ -991,7 +981,9 @@ spec:
     )
     .unwrap_or_default();
   let onboarded = wait::until(90 * SECS, SECS, || {
-    device(&core, &pod_name).filter(|d| d["connected"] == true)
+    core
+      .device_named(&pod_name)
+      .filter(|d| d["connected"] == true)
   });
   checks.check(
     "the pod onboarded with its projected token and connected",

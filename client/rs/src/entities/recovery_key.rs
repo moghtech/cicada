@@ -8,7 +8,8 @@ use crate::entities::{Iso8601Timestamp, device::DeviceId};
 /// key stopped authenticating (expired, lost, never rotated) signs
 /// [RecoverDevice](crate::api::write::RecoverDevice) with it, which
 /// replaces the device's public keys with the periphery's new one
-/// and consumes the recovery key.
+/// and consumes the recovery key. A device created without a key
+/// gets its first one the same way.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

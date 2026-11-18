@@ -22,8 +22,8 @@ use crate::{
   request_body(content = CreateDevice),
   responses(
     (status = 200, description = "The created device", body = CreateDeviceResponse),
-    (status = 400, description = "An invalid name, public key or cidr whitelist, or an onboarding device outside its own whitelist", body = mogh_error::Serror),
-    (status = 403, description = "Needs device:create on the device's groups, or an onboarding key", body = mogh_error::Serror),
+    (status = 400, description = "An invalid name, public key or cidr whitelist, an onboarding device without a public key, or one outside its own whitelist", body = mogh_error::Serror),
+    (status = 403, description = "Needs device:create on the device's groups, or an onboarding key; public keys from a workload user, or from a session without a recent login", body = mogh_error::Serror),
     (status = 409, description = "The name or a public key is taken (a device onboarding again finds out it exists this way)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -33,13 +33,20 @@ pub fn create_device() {}
 /// Create a device. Needs `device:create` on the device's groups
 /// (within the caller's managed groups), which must grant nothing
 /// the caller does not hold. An onboarding key creates the device
-/// it onboards, with the key's groups.
+/// it onboards, with the key's groups. A user may create the
+/// device without public keys, to prepare its name, groups and
+/// settings: it can't authenticate until a recovery key
+/// ([CreateRecoveryKey]) gives it its first key.
 /// Response: [CreateDeviceResponse].
 ///
-/// From a session, a login within `reauthentication_window_seconds`
-/// is needed (403 "Reauthentication required" otherwise): the
-/// device's keys outlive the session. An onboarding key, an api key,
-/// its tokens and a signing key pass.
+/// Public keys are credentials. From a session, they need a login
+/// within `reauthentication_window_seconds` (403 "Reauthentication
+/// required" otherwise): the device's keys outlive the session. An
+/// onboarding key, an api key, its tokens and a signing key pass.
+/// From a workload user they are refused (403): it creates devices
+/// without a key alone, which needs neither.
+///
+/// [CreateRecoveryKey]: crate::api::write::CreateRecoveryKey
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -50,9 +57,13 @@ pub struct CreateDevice {
   /// The name of the device. Stored trimmed; empty or over 255
   /// bytes is refused (400 Bad Request).
   pub name: String,
-  /// The public keys of the device (at least one): Ed25519 keys,
-  /// PEM or base64 spki der (400 otherwise). A request signed by
-  /// any of them authenticates as this device.
+  /// The public keys of the device: Ed25519 keys, PEM or base64
+  /// spki der (400 otherwise). A request signed by any of them
+  /// authenticates as this device. Empty or omitted, the device is
+  /// created without a key, which an onboarding key can't do (400):
+  /// a recovery key gives it its first, or [UpdateDevice] sets its
+  /// keys.
+  #[serde(default)]
   pub public_keys: Vec<String>,
   /// Whether device is enabled. Default: true
   #[serde(default = "default_enabled")]

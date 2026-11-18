@@ -1139,45 +1139,6 @@ func TestPolicyUpdateBody(t *testing.T) {
 	}
 }
 
-// TestDeviceUpdateSendsKeysOnlyWhenChanged checks the whole-list
-// `public_keys` only goes out when the configuration changes it, so an
-// unrelated update never undoes a rotation that landed meanwhile.
-func TestDeviceUpdateSendsKeysOnlyWhenChanged(t *testing.T) {
-	fake, c := newFakeCore(t, map[string]fakeHandler{
-		"/write/UpdateDevice": respond(client.Device{
-			Id: "dev_1", Name: "renamed", Enabled: true,
-			PublicKeys: []client.DevicePublicKey{{PublicKey: "rotated", CreatedAt: testTime}},
-			CreatedAt:  testTime, UpdatedAt: testTime,
-		}),
-	})
-	r := &deviceResource{baseResource{client: c}}
-	prior := deviceModel{
-		Id: types.StringValue("dev_1"), Name: types.StringValue("device"), PublicKeys: mustSet(t, "key"),
-		Enabled: types.BoolValue(true), Groups: mustSet(t), CidrWhitelist: mustSet(t), KeyMaxAgeSecs: types.Int64Value(0),
-		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
-	}
-	renamed := prior
-	renamed.Name = types.StringValue("renamed")
-	out, diags := runUpdate(t, r, prior, renamed)
-	if diags.HasError() {
-		t.Fatal(diags)
-	}
-	if _, sent := fake.sent("/write/UpdateDevice")["public_keys"]; sent {
-		t.Error("unchanged public_keys were sent")
-	}
-	if !out.PublicKeys.Equal(prior.PublicKeys) {
-		t.Errorf("state keys %v, want the planned ones", out.PublicKeys)
-	}
-
-	fake.reset()
-	rekeyed := prior
-	rekeyed.PublicKeys = mustSet(t, "key", "key2")
-	_, _ = runUpdate(t, r, prior, rekeyed)
-	if keys, _ := fake.sent("/write/UpdateDevice")["public_keys"].([]any); len(keys) != 2 {
-		t.Errorf("changed public_keys not sent: %v", fake.sent("/write/UpdateDevice"))
-	}
-}
-
 // TestOnboardingKeyUpdateKeepsPrivateKey checks the private key, only
 // ever returned at creation, survives an update in state.
 func TestOnboardingKeyUpdateKeepsPrivateKey(t *testing.T) {

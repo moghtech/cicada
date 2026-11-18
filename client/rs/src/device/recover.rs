@@ -2,10 +2,13 @@
 //! refuses the device's own key (expired, or unknown because it
 //! was lost with its volume or replaced), a recovery key created
 //! for the device (`recovery_key` / `CICADA_RECOVERY_KEY`)
-//! restores access. The device generates a new key pair and signs
-//! `RecoverDevice` with the recovery key, carrying the new public
-//! key: Core makes it the device's only key and consumes the
-//! recovery key, in one transaction.
+//! restores access. A device created on Core without a key gets
+//! its first key the same way: Core holds no key of it, so the
+//! key this device starts with is refused like a lost one. The
+//! device generates a new key pair and signs `RecoverDevice` with
+//! the recovery key, carrying the new public key: Core makes it
+//! the device's only key and consumes the recovery key, in one
+//! transaction.
 //!
 //! The new key goes through the rotation's files
 //! (`mogh_pki::RotatableKeyPair::begin_rotation`), so a crash

@@ -1,6 +1,7 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { draftStorageKey } from "@/lib/drafts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { notifications } from "@mantine/notifications";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import CreateDevice from "./index";
 
@@ -101,6 +102,31 @@ describe("CreateDevice", () => {
         cidr_whitelist: [],
         public_keys: [PUBLIC],
         key_max_age_secs: 0,
+      }),
+    );
+  });
+
+  /** Prepared with its groups and settings, the device connects
+   * once a recovery key gives it its first key. */
+  it("creates the device without a key, and says what it awaits", async () => {
+    await openForm();
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("CreateDevice", {
+        name: "web-1",
+        enabled: true,
+        groups: [],
+        cidr_whitelist: [],
+        public_keys: [],
+        key_max_age_secs: 0,
+      }),
+    );
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith({
+        message:
+          "Created device. Give it a recovery key on its page to connect.",
+        color: "green",
       }),
     );
   });
