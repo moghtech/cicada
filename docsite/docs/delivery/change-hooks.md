@@ -1,6 +1,6 @@
 # Change hooks
 
-A [mount](./mounts.md) keeps a file current, but the application reading it often needs some additional action taken in order for it to pick up the new configuration. Periphery provides **change hooks** for this purpose. These specify additional actions taken after Periphery [finishes syncing changes](#when-hooks-run), for example to reload or restart the application. Hooks are declared similarly to mounts, in `hooks` or the `CICADA_HOOKS` env var.
+A [mount](./mounts.md) keeps a file current, but the application reading it often needs some additional action taken in order for it to pick up the new configuration. Periphery provides **change hooks** for this purpose. These specify additional actions taken after Periphery [finishes syncing changes](#when-hooks-run), for example to reload or restart the application depending on the mount files. Hooks are declared similarly to mounts, in `hooks` or the `CICADA_HOOKS` env var.
 
 ```toml title="periphery.config.toml"
 hooks = [
