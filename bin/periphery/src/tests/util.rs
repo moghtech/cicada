@@ -1,8 +1,12 @@
 //! Fixtures shared by the tests of several modules.
 
 use std::{
+  cell::RefCell,
   ffi::OsStr,
+  fmt,
+  marker::PhantomData,
   path::{Path, PathBuf},
+  sync::Once,
   time::Duration,
 };
 
@@ -188,4 +192,131 @@ pub fn on_mount_stack<T: Send + 'static>(
     .unwrap()
     .join()
     .unwrap()
+}
+
+/// What this crate logs on this thread from [Logged::start] until
+/// the value is dropped, for the tests of what a module logs. This
+/// thread only: the tests running next to it are not recorded.
+/// Under `#[tokio::test]` (one thread) that takes in the tasks the
+/// test spawns, not what runs on the blocking pool.
+pub struct Logged(
+  /// Bound to its thread, as what it recorded is.
+  PhantomData<*const ()>,
+);
+
+thread_local! {
+  /// The events of the [Logged] alive on this thread, if one is.
+  static LOGGED: RefCell<Option<Vec<(tracing::Level, String)>>> =
+    const { RefCell::new(None) };
+}
+
+impl Logged {
+  pub fn start() -> Logged {
+    // One subscriber for the whole test process, which takes the
+    // events of the threads with a [Logged] alive and nothing else.
+    // Not one for this thread only (`set_default`): tracing would
+    // decide whether anyone listens at a log line from the thread
+    // that reaches the line first, another test's as often as not,
+    // and the line be missing here from then on.
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+      tracing::subscriber::set_global_default(LogRecorder).expect(
+        "the test process has another tracing subscriber already",
+      );
+    });
+    LOGGED.with(|logged| {
+      let earlier = logged.borrow_mut().replace(Vec::new());
+      assert!(
+        earlier.is_none(),
+        "a Logged is alive on this thread already"
+      );
+    });
+    Logged(PhantomData)
+  }
+
+  /// The lines logged so far at `level` or above it (`Level::INFO`
+  /// leaves the debug lines out), in order, each as
+  /// `<LEVEL> <message>`.
+  pub fn lines(&self, level: tracing::Level) -> Vec<String> {
+    LOGGED.with(|logged| {
+      logged
+        .borrow()
+        .iter()
+        .flatten()
+        .filter(|(logged, _)| *logged <= level)
+        .map(|(logged, message)| format!("{logged} {message}"))
+        .collect()
+    })
+  }
+}
+
+impl Drop for Logged {
+  fn drop(&mut self) {
+    let _ = LOGGED.try_with(|logged| logged.borrow_mut().take());
+  }
+}
+
+/// The subscriber behind [Logged]: this crate's events on a thread
+/// with a [Logged] alive, each with its message. Spans are taken
+/// there and ignored.
+struct LogRecorder;
+
+impl tracing::Subscriber for LogRecorder {
+  /// Asked again at every event: the thread logging it decides.
+  fn register_callsite(
+    &self,
+    _: &'static tracing::Metadata<'static>,
+  ) -> tracing::subscriber::Interest {
+    tracing::subscriber::Interest::sometimes()
+  }
+  fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.target().starts_with(env!("CARGO_CRATE_NAME"))
+      && LOGGED
+        .try_with(|logged| logged.borrow().is_some())
+        .unwrap_or(false)
+  }
+  fn new_span(
+    &self,
+    _: &tracing::span::Attributes<'_>,
+  ) -> tracing::span::Id {
+    tracing::span::Id::from_u64(1)
+  }
+  fn record(
+    &self,
+    _: &tracing::span::Id,
+    _: &tracing::span::Record<'_>,
+  ) {
+  }
+  fn record_follows_from(
+    &self,
+    _: &tracing::span::Id,
+    _: &tracing::span::Id,
+  ) {
+  }
+  fn event(&self, event: &tracing::Event<'_>) {
+    // Formatted before the borrow: a `Display` may log itself.
+    let mut message = LogMessage(String::new());
+    event.record(&mut message);
+    let _ = LOGGED.try_with(|logged| {
+      if let Some(events) = logged.borrow_mut().as_mut() {
+        events.push((*event.metadata().level(), message.0));
+      }
+    });
+  }
+  fn enter(&self, _: &tracing::span::Id) {}
+  fn exit(&self, _: &tracing::span::Id) {}
+}
+
+struct LogMessage(String);
+
+impl tracing::field::Visit for LogMessage {
+  fn record_debug(
+    &mut self,
+    field: &tracing::field::Field,
+    value: &dyn fmt::Debug,
+  ) {
+    if field.name() == "message" {
+      self.0 = format!("{value:?}");
+    }
+  }
 }

@@ -839,6 +839,11 @@ impl Dispatcher {
 /// shipped to Core through `report`. Returns what the loop needs to
 /// book the completion: the hook, the launch generation, and the
 /// failure if any.
+///
+/// An attempt that works is logged twice: as it starts, and done,
+/// with its duration. No action adds a line of its own saying the
+/// same (see [spec::ActionSpec::run]). A failure is logged by
+/// [Dispatcher::completed], with what follows it.
 async fn run_once(
   hook: &'static Hook,
   launch: Launch,
@@ -929,12 +934,18 @@ async fn run_once(
 
 #[cfg(test)]
 mod tests {
-  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::{
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+  };
+
+  use tracing::Level;
 
   use super::{
     spec::{ActionSpec, MountSelector},
     *,
   };
+  use crate::tests::util::Logged;
 
   /// A probe that can never tell (every event fires), for the
   /// tests that send no FUSE events.
@@ -1116,6 +1127,116 @@ mod tests {
 
     dispatcher.stop.trigger();
     task.await.unwrap();
+  }
+
+  /// Each attempt is logged as it starts, a failed one with what
+  /// follows it, and the one that works once: by the run, with its
+  /// duration.
+  #[tokio::test(start_paused = true)]
+  async fn each_attempt_is_logged_and_its_success_once() {
+    let (hook, recorder) = Recorder::hook(
+      vec![MountSelector::All],
+      1,
+      Duration::from_millis(10),
+      Some(2),
+    );
+    let dispatcher = Dispatcher::for_test(
+      hooks(vec![hook]),
+      Duration::from_secs(1),
+      Vec::new(),
+      untold(),
+      no_reports(),
+    );
+    let logged = Logged::start();
+    let task = tokio::spawn(dispatcher.clone().run());
+    dispatcher.push(mount("a"), HookTrigger::Sync);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(recorder.calls().len(), 2);
+    dispatcher.stop.trigger();
+    task.await.unwrap();
+
+    let lines = logged.lines(Level::INFO);
+    assert_eq!(lines.len(), 4, "{lines:#?}");
+    assert_eq!(
+      lines[..3],
+      [
+        "INFO [HOOK] Running 'test' for a (/run/cicada/a/.env) (attempt 1)",
+        "WARN [HOOK] 'test' failed, retrying in 1s (attempt 2 of 3) | boom",
+        "INFO [HOOK] Running 'test' for a (/run/cicada/a/.env) (attempt 2)",
+      ]
+    );
+    assert!(
+      lines[3].starts_with("INFO [HOOK] 'test' done in "),
+      "{lines:#?}"
+    );
+  }
+
+  /// The actions add no line of their own to a run that works: it
+  /// is logged as it starts and as it is done, and what the action
+  /// did is in the run's report and a debug line. (`process=` and
+  /// `rollout=` are tested where they send and judge: the first
+  /// logs from the blocking pool, the second needs a cluster.)
+  #[tokio::test]
+  async fn a_run_that_works_is_logged_twice() {
+    let (base, _requests) =
+      testing::serve(vec![(204, ""), (204, "")]).await;
+    let ctx = ParseContext {
+      default_mount_root: Path::new("/run/cicada"),
+      container_host: &base,
+      mountpoints: &[],
+    };
+    for (spec, did) in [
+      ("*|container=app".to_string(), "restart container app: done"),
+      (format!("*|http={base}/reload"), "204 No Content"),
+      ("*|exec=true".to_string(), "exited 0"),
+    ] {
+      let hook: &'static Hook =
+        Box::leak(Box::new(Hook::parse(&spec, &ctx).unwrap()));
+      let (report, reports) = recorded_reports();
+      let launch = Launch {
+        hook: 0,
+        generation: 0,
+        attempt: 1,
+        change: HookChange {
+          mounts: vec![mount("a")],
+          trigger: HookTrigger::Sync,
+        },
+      };
+      let logged = Logged::start();
+      let (_, _, failed) = run_once(hook, launch, report).await;
+      assert_eq!(failed, None, "{spec}");
+
+      let lines = logged.lines(Level::INFO);
+      assert_eq!(lines.len(), 2, "{lines:#?}");
+      assert_eq!(
+        lines[0],
+        format!(
+          "INFO [HOOK] Running '{}' for a (/run/cicada/a/.env) (attempt 1)",
+          hook.label
+        )
+      );
+      assert!(
+        lines[1].starts_with(&format!(
+          "INFO [HOOK] '{}' done in ",
+          hook.label
+        )),
+        "{lines:#?}"
+      );
+      let reported = reports.lock().unwrap()[0].output.clone();
+      assert!(
+        reported
+          .as_deref()
+          .is_some_and(|output| output.contains(did)),
+        "{spec}: {reported:?}"
+      );
+      let debug = logged.lines(Level::DEBUG);
+      assert!(
+        debug.iter().any(|line| {
+          line.starts_with("DEBUG [HOOK] ") && line.ends_with(did)
+        }),
+        "{debug:#?}"
+      );
+    }
   }
 
   #[tokio::test(start_paused = true)]

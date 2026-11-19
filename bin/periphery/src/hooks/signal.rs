@@ -243,7 +243,7 @@ impl KillAction {
     for (pid, check) in targets {
       match send(pid, self.signal.number, &check) {
         Ok(Outcome::Sent) => {
-          info!("[HOOK] kill: sent {} to pid {pid}", self.signal);
+          debug!("[HOOK] kill: sent {} to pid {pid}", self.signal);
           output.push(format!("sent {} to pid {pid}", self.signal));
         }
         Ok(Outcome::Gone) => {
@@ -768,6 +768,33 @@ mod tests {
       Outcome::Sent
     ));
     assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+  }
+
+  /// A signal that went out is the run's to log, with its "done"
+  /// line: here it is a debug line, and a line of the run's report.
+  #[test]
+  fn a_sent_signal_is_left_to_the_run_to_log() {
+    let mut child = std::process::Command::new("sleep")
+      .arg("30")
+      .spawn()
+      .unwrap();
+    let action = KillAction {
+      signal: parse_signal("TERM").unwrap(),
+      target: KillTarget::Pid(child.id() as i32),
+    };
+    let output = RunOutput::new();
+    let logged = crate::tests::util::Logged::start();
+    action.send_all(&[], &output).unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+
+    let sent = format!("sent SIGTERM to pid {}", child.id());
+    assert_eq!(output.text().as_deref(), Some(sent.as_str()));
+    assert!(logged.lines(tracing::Level::INFO).is_empty());
+    assert!(
+      logged
+        .lines(tracing::Level::DEBUG)
+        .contains(&format!("DEBUG [HOOK] kill: {sent}"))
+    );
   }
 
   #[tokio::test]

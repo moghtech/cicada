@@ -128,7 +128,7 @@ fn judge(
 ) -> anyhow::Result<()> {
   match status {
     status if status.is_success() => {
-      info!("[HOOK] {what}: {status}");
+      debug!("[HOOK] {what}: {status}");
       output.push(status.to_string());
       Ok(())
     }
@@ -178,5 +178,30 @@ mod tests {
     for code in [408, 409, 429, 500, 503] {
       assert!(!done(code), "{code}");
     }
+  }
+
+  /// A restart the API took is the run's to log, with its "done"
+  /// line: here it is a debug line. A refusal stays a warning.
+  #[test]
+  fn a_taken_restart_is_left_to_the_run_to_log() {
+    use tracing::Level;
+    let what = "rollout restart deployment/app in apps";
+    let logged = crate::tests::util::Logged::start();
+    judge(what, StatusCode::OK, "{}", &RunOutput::new()).unwrap();
+    assert!(logged.lines(Level::INFO).is_empty());
+    assert_eq!(
+      logged.lines(Level::DEBUG),
+      [format!("DEBUG [HOOK] {what}: 200 OK")]
+    );
+    judge(what, StatusCode::NOT_FOUND, "{}", &RunOutput::new())
+      .unwrap();
+    let lines = logged.lines(Level::INFO);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(
+      lines[0].starts_with(&format!(
+        "WARN [HOOK] {what}: 404 Not Found, not retrying"
+      )),
+      "{lines:#?}"
+    );
   }
 }

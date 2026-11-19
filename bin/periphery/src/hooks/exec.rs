@@ -118,7 +118,7 @@ impl ExecAction {
       output.push(format!("stderr: {stderr}"));
     }
     if status.success() {
-      info!("[HOOK] exec {program}: exited 0");
+      debug!("[HOOK] exec {program}: exited 0");
       output.push("exited 0");
       Ok(())
     } else {

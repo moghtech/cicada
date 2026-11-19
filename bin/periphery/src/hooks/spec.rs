@@ -179,6 +179,12 @@ impl ActionSpec {
   /// attempt has to show for itself (an exec's output, a response,
   /// the containers acted on) goes to `output`, shipped to Core
   /// with the run's report.
+  ///
+  /// An action logs what the run's own lines do not say: a warning,
+  /// a command's output, that there was nothing to do. That it
+  /// worked is logged once, by the run with its duration (see
+  /// [super::run_once]): the action's own line for it is a debug
+  /// one.
   pub async fn run(
     &self,
     change: &HookChange,

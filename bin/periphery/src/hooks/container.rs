@@ -522,7 +522,7 @@ impl ContainerAction {
     let status = response.status();
     match status.as_u16() {
       204 => {
-        info!("[HOOK] container: {what}: done");
+        debug!("[HOOK] container: {what}: done");
         output.push(format!("{what}: done"));
         Ok(())
       }

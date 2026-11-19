@@ -582,7 +582,7 @@ fn classify(
 ) -> anyhow::Result<()> {
   match status.as_u16() {
     200..=299 => {
-      info!("[HOOK] http: {what}: {status}");
+      debug!("[HOOK] http: {what}: {status}");
       output.push(if body.trim().is_empty() {
         status.to_string()
       } else {
