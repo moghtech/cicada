@@ -1,9 +1,10 @@
 import { useRead } from "@/lib/hooks";
+import { CAPABILITIES } from "@/test/catalog";
 import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { GroupPoliciesSection } from "./index";
+import { AccessSection } from "./index";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
@@ -115,6 +116,43 @@ const KEYS = [
   { id: "key-plain", name: "plain", initialized: true, kms: false },
 ];
 
+/** What Core enforces for the principal (GetEffectiveAccess): the
+ * secrets of app1, read by group name. */
+const EFFECTIVE: Types.GetEffectiveAccessResponse = {
+  id: "principal",
+  name: "principal",
+  enabled: true,
+  admin: false,
+  groups: ["app1", "ops"],
+  implied_access: true,
+  capabilities: [
+    {
+      capability: Types.Capability.SecretRead,
+      all: false,
+      ids: ["env-app1"],
+      names: ["app1"],
+      subtrees: [],
+      subtree_names: [],
+      paths: [],
+      path_names: [],
+      all_kinds: [],
+      sources: [
+        {
+          kind: Types.AccessSourceKind.Implied,
+          all: false,
+          ids: ["env-app1"],
+          names: ["app1"],
+          subtrees: [],
+          subtree_names: [],
+          paths: [],
+          path_names: [],
+          all_kinds: [],
+        },
+      ],
+    },
+  ],
+};
+
 /** Core's reads. With implied group access disabled for users and
  * devices alike, Core leaves the groups' implied targets out; off
  * for one kind alone, it still lists them. */
@@ -166,6 +204,20 @@ function serve({
           ? listed
           : listed.map(({ environment, filesystem, ...rest }) => rest);
       }
+      // The reads of the views picked through the switch.
+      case "GetEffectiveAccess":
+        return EFFECTIVE;
+      case "ListCapabilities":
+        return CAPABILITIES;
+      case "ExplainAccess":
+        return {
+          allowed: true,
+          admin: false,
+          enabled: true,
+          matched: [],
+          elsewhere: [],
+          outside_groups: [],
+        };
       default:
         throw new Error(`unexpected read ${type}`);
     }
@@ -194,6 +246,12 @@ function Answered({ groups }: { groups: string[] }) {
   ) : null;
 }
 
+/** The device / user the section is rendered for. */
+const principal = (entity: "device" | "user"): Types.AccessPrincipal =>
+  entity === "device"
+    ? { type: "Device", id: "dev_1" }
+    : { type: "User", id: "user_1" };
+
 async function renderSection(
   groups: string[],
   props: { entity?: "device" | "user"; description?: string } = {},
@@ -201,16 +259,29 @@ async function renderSection(
   renderApp(
     <>
       <Answered groups={groups} />
-      <GroupPoliciesSection
+      <AccessSection
         tableKey="test-access-table"
         groups={groups}
-        entity={props.entity ?? "user"}
+        principal={principal(props.entity ?? "user")}
         description={props.description}
       />
     </>,
   );
   await screen.findByText("reads answered");
 }
+
+/** Picks a view through the section's switch. */
+function pickView(view: "Policies" | "Capabilities" | "Explain") {
+  fireEvent.click(
+    within(screen.getByRole("radiogroup", { name: "Access view" })).getByRole(
+      "radio",
+      { name: view },
+    ),
+  );
+}
+
+/** The reads made, by type. */
+const reads = () => mocks.read.mock.calls.map(([type]) => type);
 
 /** The table rows naming `text`. */
 function rowsWith(text: string) {
@@ -235,7 +306,7 @@ afterEach(() => {
   mocks.grants = [];
 });
 
-describe("GroupPoliciesSection implied access", () => {
+describe("AccessSection implied access", () => {
   it("lists the environment and filesystem a group reaches by its name", async () => {
     serve();
     await renderSection(["app1", "ops", "logs"]);
@@ -365,7 +436,7 @@ describe("GroupPoliciesSection implied access", () => {
   });
 });
 
-describe("GroupPoliciesSection policies", () => {
+describe("AccessSection policies", () => {
   it("lists the policies of the entity's groups, then the implied access", async () => {
     serve();
     await renderSection(["app1", "ops"]);
@@ -584,7 +655,7 @@ describe("GroupPoliciesSection policies", () => {
   });
 });
 
-describe("GroupPoliciesSection everyone", () => {
+describe("AccessSection everyone", () => {
   /** `groups = ["*"]` applies a policy to every user and every
    * device, whatever their groups. */
   const EVERYONE = policy({
@@ -610,7 +681,7 @@ describe("GroupPoliciesSection everyone", () => {
   });
 });
 
-describe("GroupPoliciesSection descriptions", () => {
+describe("AccessSection descriptions", () => {
   it("describes the access through the groups", async () => {
     serve();
     await renderSection(["app1", "ops"], { entity: "device" });
@@ -681,7 +752,7 @@ describe("GroupPoliciesSection descriptions", () => {
   });
 });
 
-describe("GroupPoliciesSection granting nothing", () => {
+describe("AccessSection granting nothing", () => {
   it("marks a policy whose grants reach no scope", async () => {
     serve({
       policies: [
@@ -708,14 +779,14 @@ describe("GroupPoliciesSection granting nothing", () => {
   });
 });
 
-describe("GroupPoliciesSection policy:read", () => {
+describe("AccessSection policy:read", () => {
   /** The section renders alone: its policy listing is never made. */
   const renderAlone = (groups: string[], entity: "device" | "user") =>
     renderApp(
-      <GroupPoliciesSection
+      <AccessSection
         tableKey="test-access-table"
         groups={groups}
-        entity={entity}
+        principal={principal(entity)}
       />,
     );
 
@@ -756,6 +827,23 @@ describe("GroupPoliciesSection policy:read", () => {
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
   });
 
+  /** The capabilities and the explain form are inspection reads,
+   * which take policy:read too. */
+  it("offers no other view without policy:read", async () => {
+    mocks.admin = false;
+    mocks.grants = [{ capability: "user:read", all: true, ids: [] }];
+    serve();
+    renderAlone(["app1", "ops"], "user");
+
+    await screen.findByText(
+      "Listing the policies of this user takes policy:read.",
+    );
+    await waitFor(() => expect(impliedRow("app1")).toBeInTheDocument());
+    expect(screen.queryByRole("radiogroup")).not.toBeInTheDocument();
+    expect(reads()).not.toContain("GetEffectiveAccess");
+    expect(reads()).not.toContain("ListCapabilities");
+  });
+
   it("lists the policies to a member holding policy:read", async () => {
     mocks.admin = false;
     mocks.grants = [{ capability: "policy:read", all: true, ids: [] }];
@@ -766,5 +854,98 @@ describe("GroupPoliciesSection policy:read", () => {
       await screen.findByRole("link", { name: "deploy" }),
     ).toBeInTheDocument();
     expect(screen.queryByText(/takes policy:read/)).not.toBeInTheDocument();
+  });
+});
+
+describe("AccessSection views", () => {
+  /** The policies show first. The other views take reads of their
+   * own, made once the view is picked. */
+  it("shows one view at a time, reading a view once it is picked", async () => {
+    serve();
+    await renderSection(["app1", "ops"], { entity: "device" });
+
+    expect(screen.getByRole("radio", { name: "Policies" })).toBeChecked();
+    expect(screen.getByRole("link", { name: "deploy" })).toBeVisible();
+    expect(reads()).not.toContain("GetEffectiveAccess");
+    expect(reads()).not.toContain("ListCapabilities");
+
+    // What Core enforces, read for the device.
+    pickView("Capabilities");
+    expect(
+      screen.getByText("The capabilities this device holds."),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: /^Secrets/ }),
+    ).toBeVisible();
+    expect(mocks.read).toHaveBeenCalledWith("GetEffectiveAccess", {
+      principal: { type: "Device", id: "dev_1" },
+    });
+    // The policies are out of the way.
+    expect(screen.getByText("deploy")).not.toBeVisible();
+    expect(
+      screen.queryByText(/gets through its groups/),
+    ).not.toBeInTheDocument();
+
+    pickView("Explain");
+    expect(
+      screen.getByText("Check one capability on one target."),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("combobox", { name: "Capability" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: /^Secrets/, hidden: true }),
+    ).not.toBeVisible();
+    expect(screen.getByText("deploy")).not.toBeVisible();
+
+    pickView("Policies");
+    expect(screen.getByRole("link", { name: "deploy" })).toBeVisible();
+    expect(
+      screen.getByText("The access this device gets through its groups."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("combobox", { name: "Capability", hidden: true }),
+    ).not.toBeVisible();
+  });
+
+  it("finds a view as it was left", async () => {
+    serve();
+    await renderSection(["app1", "ops"]);
+
+    // A global capability takes no target: it is answered once picked.
+    pickView("Explain");
+    fireEvent.click(
+      await screen.findByRole("combobox", { name: "Capability" }),
+    );
+    fireEvent.click(await screen.findByRole("option", { name: "search:read" }));
+    expect(await screen.findByText("ALLOWED")).toBeVisible();
+
+    pickView("Policies");
+    expect(screen.getByText("ALLOWED")).not.toBeVisible();
+    pickView("Explain");
+    expect(screen.getByRole("combobox", { name: "Capability" })).toHaveValue(
+      "search:read",
+    );
+    expect(screen.getByText("ALLOWED")).toBeVisible();
+    // Asked once: the form was kept, not made again.
+    expect(reads().filter((type) => type === "ExplainAccess")).toHaveLength(1);
+  });
+
+  it("keeps a given description to the policies", async () => {
+    serve();
+    await renderSection(["app1"], {
+      description: "Listed for reference only.",
+    });
+
+    pickView("Capabilities");
+    expect(
+      screen.getByText("The capabilities this user holds."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Listed for reference only."),
+    ).not.toBeInTheDocument();
+
+    pickView("Policies");
+    expect(screen.getByText("Listed for reference only.")).toBeInTheDocument();
   });
 });

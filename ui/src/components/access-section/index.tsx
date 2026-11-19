@@ -1,3 +1,8 @@
+import {
+  EffectiveAccess,
+  ExplainAccess,
+  NOUNS,
+} from "@/components/effective-access";
 import ResourceLink, {
   EnvironmentLink,
   PathEntryLink,
@@ -12,10 +17,17 @@ import {
   subtreeAnchor,
 } from "@/lib/capabilities";
 import { ICONS } from "@/lib/icons";
-import { Badge, Group, Text, Tooltip } from "@mantine/core";
+import {
+  Badge,
+  Box,
+  Group,
+  SegmentedControl,
+  Text,
+  Tooltip,
+} from "@mantine/core";
 import { Types } from "cicada_client";
 import { DataTable, Section } from "mogh_ui";
-import { useMemo } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 
 /**
  * A row of the access table: a policy applied through the groups,
@@ -27,28 +39,44 @@ type AccessRow =
   | { kind: "Policy"; policy: Types.PolicyRecord }
   | { kind: "Implied"; group: Types.GroupEntity };
 
+/** The views of the access section, as its switch names them. */
+const VIEWS = ["Policies", "Capabilities", "Explain"] as const;
+type View = (typeof VIEWS)[number];
+
 /**
- * The access a device / user gets through its groups: the policies
- * applied through them, then the read access the groups imply by
- * their names. Only the enabled policies grant access; the disabled
- * ones are listed (flagged) so the viewer sees why a policy does not
- * apply. Listing the policies takes policy:read: without it the
- * section says so, and lists the implied access alone.
+ * The access of a device / user, one view at a time:
+ *
+ * - Policies: the access it gets through its groups. The policies
+ *   applied through them, then the read access the groups imply by
+ *   their names. Only the enabled policies grant access; the
+ *   disabled ones are listed (flagged) so the viewer sees why a
+ *   policy does not apply.
+ * - Capabilities: what the grants add up to, as Core enforces it
+ *   ([EffectiveAccess]).
+ * - Explain: one capability checked on one target ([ExplainAccess]).
+ *
+ * Listing the policies takes policy:read, and so do the reads of the
+ * other two views: without it the section says so, and lists the
+ * implied access alone, with no view to switch to. The policies show
+ * first. Each of the other two makes its reads once it is picked
+ * ([ViewPanel]).
  */
-export function GroupPoliciesSection({
+export function AccessSection({
   tableKey,
   groups,
-  entity,
+  principal,
   description,
 }: {
   tableKey: string;
   /** The groups the device / user belongs to. */
   groups: string[];
-  /** Used in the default descriptions. */
-  entity: "device" | "user";
-  /** Overrides the default description. */
+  /** The device / user. */
+  principal: Types.AccessPrincipal;
+  /** Overrides the default description of the policies. */
   description?: string;
 }) {
+  const entity = NOUNS[principal.type];
+  const [picked, setView] = useState<View>("Policies");
   const impliedGroupAccess = useImpliedGroupAccess();
   // Core's config can turn implied group access off for users or
   // devices alone: the entity's own kind decides.
@@ -92,127 +120,187 @@ export function GroupPoliciesSection({
     ],
     [policies, groupEntities, policyGroups, listGroups],
   );
+  // Without policy:read there is no view to switch to.
+  const view = policiesReadable ? picked : "Policies";
   return (
     <Section
       title="Access"
-      icon={<ICONS.Policy size="1.3rem" />}
+      icon={<ICONS.Access size="1.3rem" />}
+      // One header at every width, so the switch is one control.
+      forceHeaderGroup
+      titleRight={
+        policiesReadable && (
+          <SegmentedControl
+            aria-label="Access view"
+            size="xs"
+            value={view}
+            onChange={(view) => setView(view as View)}
+            data={[...VIEWS]}
+          />
+        )
+      }
       description={
-        description ??
-        (settled && !policiesReadable
-          ? // Without the policies it cannot tell the access is none.
-            `Listing the policies of this ${entity} takes policy:read.`
-          : rows.length
-            ? `The access this ${entity} gets through its groups.`
-            : `This ${entity} gets no access through its groups.`)
+        view === "Capabilities"
+          ? `The capabilities this ${entity} holds.`
+          : view === "Explain"
+            ? "Check one capability on one target."
+            : (description ??
+              (settled && !policiesReadable
+                ? // Without the policies it cannot tell the access is none.
+                  `Listing the policies of this ${entity} takes policy:read.`
+                : rows.length
+                  ? `The access this ${entity} gets through its groups.`
+                  : `This ${entity} gets no access through its groups.`))
       }
     >
       {rows.length > 0 && (
-        <DataTable
-          tableKey={tableKey}
-          data={rows}
-          // Keyed by policy / group: a policy change reorders the
-          // rows, and each row's grants are its own components.
-          getRowId={(row) =>
-            row.kind === "Policy"
-              ? `policy:${row.policy.id}`
-              : `implied:${row.group.name}`
-          }
-          columns={[
-            {
-              header: "Policy",
-              id: "name",
-              accessorFn: (row) =>
-                row.kind === "Policy" ? row.policy.name : row.group.name,
-              cell: ({ row: { original: row } }) =>
-                row.kind === "Policy" ? (
-                  <Group gap="xs" wrap="nowrap">
-                    <ResourceLink
-                      type="Policy"
-                      id={row.policy.id}
-                      resource={row.policy}
-                    />
-                    {!row.policy.enabled && (
-                      <Badge variant="light" color="gray" size="sm" tt="none">
-                        Disabled
-                      </Badge>
-                    )}
-                    {/* Its roles and capabilities reach no scope (or
-                        it has none). */}
-                    {row.policy.effective_capabilities.length === 0 && (
-                      <Tooltip
-                        label="The policy grants nothing. None of its roles and capabilities has a scope to apply to."
-                        multiline
-                        maw={300}
-                      >
-                        <Badge variant="light" color="gray" size="sm" tt="none">
-                          No capabilities
-                        </Badge>
-                      </Tooltip>
-                    )}
-                  </Group>
-                ) : (
-                  <Group gap="xs" wrap="nowrap">
-                    <Tooltip
-                      label="The group reads the environment and filesystem named like it, without a policy."
-                      multiline
-                      maw={300}
-                    >
-                      <Badge variant="outline" size="sm" tt="none">
-                        Implied
-                      </Badge>
-                    </Tooltip>
-                    <Text c="dimmed" fz="sm">
-                      by group name
-                    </Text>
-                  </Group>
-                ),
-            },
-            {
-              header: "Matched Groups",
-              id: "groups",
-              cell: ({ row: { original: row } }) =>
-                (row.kind === "Policy"
-                  ? isScopeAll(row.policy.groups)
-                    ? ["Everyone"]
-                    : row.policy.groups.filter((g) => groups.includes(g))
-                  : [row.group.name]
-                ).map((group) => (
-                  <Badge
-                    key={group}
-                    variant="light"
-                    size="sm"
-                    fz="sm"
-                    tt="none"
-                  >
-                    {group}
-                  </Badge>
-                )),
-            },
-            {
-              header: "Filesystems",
-              id: "filesystems",
-              cell: ({ row: { original: row } }) => (
-                <RowFilesystems row={row} />
-              ),
-            },
-            {
-              header: "Environments",
-              id: "environments",
-              cell: ({ row: { original: row } }) => (
-                <RowEnvironments row={row} />
-              ),
-            },
-            kms && {
-              header: "Encryption Keys",
-              id: "encryption_keys",
-              cell: ({ row: { original: row } }) => (
-                <RowEncryptionKeys row={row} />
-              ),
-            },
-          ]}
-        />
+        <ViewPanel shown={view === "Policies"}>
+          <PoliciesTable
+            tableKey={tableKey}
+            rows={rows}
+            groups={groups}
+            kms={kms}
+          />
+        </ViewPanel>
       )}
+      <ViewPanel shown={view === "Capabilities"}>
+        <EffectiveAccess principal={principal} />
+      </ViewPanel>
+      <ViewPanel shown={view === "Explain"}>
+        <ExplainAccess principal={principal} />
+      </ViewPanel>
     </Section>
+  );
+}
+
+/**
+ * One view of the access section. It renders once it is shown, so
+ * its reads are made when it is picked, and stays mounted (hidden)
+ * after: a view is found as it was left, the explain form with its
+ * picks and the capability list with its open areas.
+ */
+function ViewPanel({
+  shown,
+  children,
+}: {
+  shown: boolean;
+  children: ReactNode;
+}) {
+  // Latched by the first render showing it.
+  const [opened, setOpened] = useState(shown);
+  if (shown && !opened) setOpened(true);
+  if (!shown && !opened) return null;
+  return <Box display={shown ? undefined : "none"}>{children}</Box>;
+}
+
+/** The policies view: the policies applied through the groups, then
+ * the access the groups imply by their names. */
+function PoliciesTable({
+  tableKey,
+  rows,
+  groups,
+  kms,
+}: {
+  tableKey: string;
+  rows: AccessRow[];
+  /** The groups the device / user belongs to. */
+  groups: string[];
+  /** Whether the encryption keys a policy grants show (a user's). */
+  kms: boolean;
+}) {
+  return (
+    <DataTable
+      tableKey={tableKey}
+      data={rows}
+      // Keyed by policy / group: a policy change reorders the
+      // rows, and each row's grants are its own components.
+      getRowId={(row) =>
+        row.kind === "Policy"
+          ? `policy:${row.policy.id}`
+          : `implied:${row.group.name}`
+      }
+      columns={[
+        {
+          header: "Policy",
+          id: "name",
+          accessorFn: (row) =>
+            row.kind === "Policy" ? row.policy.name : row.group.name,
+          cell: ({ row: { original: row } }) =>
+            row.kind === "Policy" ? (
+              <Group gap="xs" wrap="nowrap">
+                <ResourceLink
+                  type="Policy"
+                  id={row.policy.id}
+                  resource={row.policy}
+                />
+                {!row.policy.enabled && (
+                  <Badge variant="light" color="gray" size="sm" tt="none">
+                    Disabled
+                  </Badge>
+                )}
+                {/* Its roles and capabilities reach no scope (or
+                        it has none). */}
+                {row.policy.effective_capabilities.length === 0 && (
+                  <Tooltip
+                    label="The policy grants nothing. None of its roles and capabilities has a scope to apply to."
+                    multiline
+                    maw={300}
+                  >
+                    <Badge variant="light" color="gray" size="sm" tt="none">
+                      No capabilities
+                    </Badge>
+                  </Tooltip>
+                )}
+              </Group>
+            ) : (
+              <Group gap="xs" wrap="nowrap">
+                <Tooltip
+                  label="The group reads the environment and filesystem named like it, without a policy."
+                  multiline
+                  maw={300}
+                >
+                  <Badge variant="outline" size="sm" tt="none">
+                    Implied
+                  </Badge>
+                </Tooltip>
+                <Text c="dimmed" fz="sm">
+                  by group name
+                </Text>
+              </Group>
+            ),
+        },
+        {
+          header: "Matched Groups",
+          id: "groups",
+          cell: ({ row: { original: row } }) =>
+            (row.kind === "Policy"
+              ? isScopeAll(row.policy.groups)
+                ? ["Everyone"]
+                : row.policy.groups.filter((g) => groups.includes(g))
+              : [row.group.name]
+            ).map((group) => (
+              <Badge key={group} variant="light" size="sm" fz="sm" tt="none">
+                {group}
+              </Badge>
+            )),
+        },
+        {
+          header: "Filesystems",
+          id: "filesystems",
+          cell: ({ row: { original: row } }) => <RowFilesystems row={row} />,
+        },
+        {
+          header: "Environments",
+          id: "environments",
+          cell: ({ row: { original: row } }) => <RowEnvironments row={row} />,
+        },
+        kms && {
+          header: "Encryption Keys",
+          id: "encryption_keys",
+          cell: ({ row: { original: row } }) => <RowEncryptionKeys row={row} />,
+        },
+      ]}
+    />
   );
 }
 

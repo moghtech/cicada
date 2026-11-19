@@ -1,6 +1,5 @@
 import ConfirmDelete from "@/components/confirm-delete";
-import { EffectiveAccessSection } from "@/components/effective-access";
-import { GroupPoliciesSection } from "@/components/group-policies";
+import { AccessSection } from "@/components/access-section";
 import PrincipalGroupsField from "@/components/principal-groups-field";
 import LogsSection from "@/components/logs-table";
 import {
@@ -193,18 +192,16 @@ export default function UserPage() {
                 )}
             </Section>
 
-            <GroupPoliciesSection
+            <AccessSection
               tableKey={`${user.id}-policy-table-v1`}
               groups={user.groups}
-              entity="user"
+              principal={{ type: "User", id: user.id }}
               description={
                 user.admin
                   ? "An admin: full access, whatever the groups grant."
                   : undefined
               }
             />
-
-            <EffectiveAccessSection principal={{ type: "User", id: user.id }} />
 
             <Config
               title="Config"

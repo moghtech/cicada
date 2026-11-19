@@ -33,12 +33,12 @@ import {
   Tooltip,
 } from "@mantine/core";
 import { Types } from "cicada_client";
-import { Section, StatusBadge } from "mogh_ui";
+import { StatusBadge } from "mogh_ui";
 import { type ReactNode, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 /** The principal kinds, as the sentences name them. */
-const NOUNS = { User: "user", Device: "device" } as const;
+export const NOUNS = { User: "user", Device: "device" } as const;
 type Noun = (typeof NOUNS)[keyof typeof NOUNS];
 
 /** What implied group access gives, users and devices alike: reads
@@ -109,74 +109,102 @@ function targetTypeOf(
 }
 
 /**
+ * The reads the inspection views of the access section share
+ * ([EffectiveAccess], [ExplainAccess]): the principal's access as
+ * Core enforces it (`GetEffectiveAccess`), the catalog naming each
+ * capability's scope kind and what it grants (every client reads
+ * it), and whether the roles link to their pages (the role pages
+ * take role:read: without it the roles show by name).
+ *
+ * The inspection reads take policy:read, so the access section
+ * offers the views only to a viewer holding it. They also take the
+ * principal in sight (user:read or device:read on its groups, an
+ * admin's access an admin's), which Core decides: its refusal is
+ * explained in place of either view ([Unread]).
+ */
+function useInspection(principal: Types.AccessPrincipal) {
+  const access = useMyAccess();
+  const catalog = useRead("ListCapabilities", {}).data;
+  const { data: effective, error } = useRead("GetEffectiveAccess", {
+    principal,
+  });
+  return {
+    noun: NOUNS[principal.type],
+    catalog,
+    roleLinks: holds(access, "role:read"),
+    // A refusal counts over the access read before it.
+    effective: error ? undefined : effective,
+    error,
+  };
+}
+
+/** In place of an inspection view while the principal's access is
+ * not in: a loader, or why Core refused the read. */
+function Unread({ error, noun }: { error: unknown; noun: Noun }) {
+  if (!error) return <Loader size="sm" />;
+  return (
+    <Text c="dimmed" fz="sm">
+      {forbiddenMessage(error)
+        ? `Viewing this ${noun}'s access takes policy:read and ${noun}:read on its groups.` +
+          (noun === "user"
+            ? " Only admins may view another admin's access."
+            : "")
+        : requestErrorMessage(error, "Request failed")}
+    </Text>
+  );
+}
+
+/**
  * What a user or device may do, as Core enforces it
  * (`GetEffectiveAccess`): every capability it holds, where, and the
  * grants it comes from (a policy's own capability, a role a policy
- * grants, implied group access), grouped by area. A form below
- * explains one capability on one target (`ExplainAccess`).
- *
- * The reads take policy:read, so the section shows only to a viewer
- * holding it. They also take the principal in sight (user:read or
- * device:read on its groups, an admin's access an admin's), which
- * Core decides: its refusal is explained in place.
+ * grants, implied group access), grouped by area. The capabilities
+ * view of the access section.
  */
-export function EffectiveAccessSection({
+export function EffectiveAccess({
   principal,
 }: {
   principal: Types.AccessPrincipal;
 }) {
-  const access = useMyAccess();
-  const readable = holds(access, "policy:read");
-  // The catalog names each capability's scope kind and what it
-  // grants. Every client reads it.
-  const catalog = useRead("ListCapabilities", {}, { enabled: readable }).data;
-  // The role pages take role:read: without it the roles show by
-  // name.
-  const roleRead = holds(access, "role:read");
-  const {
-    data: effective,
-    error,
-    isPending,
-  } = useRead("GetEffectiveAccess", { principal }, { enabled: readable });
-  if (!readable) return null;
-  const noun = NOUNS[principal.type];
+  const { noun, catalog, roleLinks, effective, error } =
+    useInspection(principal);
+  if (!effective) return <Unread error={error} noun={noun} />;
   return (
-    <Section
-      title="Effective Access"
-      icon={<ICONS.Access size="1.3rem" />}
-      description={`Inspect the access held by this ${noun}.`}
-    >
-      {error ? (
-        <Text c="dimmed" fz="sm">
-          {forbiddenMessage(error)
-            ? `Viewing this ${noun}'s access takes policy:read and ${noun}:read on its groups.` +
-              (noun === "user"
-                ? " Only admins may view another admin's access."
-                : "")
-            : requestErrorMessage(error, "Request failed")}
-        </Text>
-      ) : isPending || !effective ? (
-        <Loader size="sm" />
-      ) : (
-        <Stack gap="xl">
-          <AccessStatus effective={effective} noun={noun} />
-          {!effective.admin && (
-            <CapabilityAreas
-              capabilities={effective.capabilities}
-              catalog={catalog}
-              roleLinks={roleRead}
-              empty={`This ${noun} holds no capability. No enabled policy${effective.implied_access ? " or implied group access" : ""} grants it one.`}
-            />
-          )}
-          <ExplainAccessForm
-            principal={principal}
-            noun={noun}
-            catalog={catalog}
-            roleLinks={roleRead}
-          />
-        </Stack>
+    <Stack>
+      <AccessStatus effective={effective} noun={noun} />
+      {!effective.admin && (
+        <CapabilityAreas
+          capabilities={effective.capabilities}
+          catalog={catalog}
+          roleLinks={roleLinks}
+          empty={`This ${noun} holds no capability. No enabled policy${effective.implied_access ? " or implied group access" : ""} grants it one.`}
+        />
       )}
-    </Section>
+    </Stack>
+  );
+}
+
+/**
+ * Whether a user or device holds one capability on one target, and
+ * why (`ExplainAccess`, [ExplainAccessForm]). The explain view of
+ * the access section. The form shows once the principal's access is
+ * read: Core refuses to explain a principal it refuses to show.
+ */
+export function ExplainAccess({
+  principal,
+}: {
+  principal: Types.AccessPrincipal;
+}) {
+  const { noun, catalog, roleLinks, effective, error } =
+    useInspection(principal);
+  if (!effective) return <Unread error={error} noun={noun} />;
+  return (
+    <ExplainAccessForm
+      principal={principal}
+      noun={noun}
+      catalog={catalog}
+      roleLinks={roleLinks}
+    />
   );
 }
 
@@ -844,90 +872,81 @@ function ExplainAccessForm({
     : "Filesystem";
 
   return (
-    <Section
-      title="Explain Access"
-      titleFz="h3"
-      icon={<ICONS.Search size="1.1rem" />}
-      description={"Check one capability on one target."}
-    >
-      <Stack gap="sm" maw={560}>
-        <Select
-          ref={capabilityInput}
-          label="Capability"
-          placeholder={catalog ? "Pick a capability" : "Loading..."}
-          description={entry?.description}
-          data={options}
-          value={capability}
-          onChange={setCapability}
-          searchable
-          disabled={!catalog}
+    <Stack gap="sm" maw={560}>
+      <Select
+        ref={capabilityInput}
+        label="Capability"
+        placeholder={catalog ? "Pick a capability" : "Loading..."}
+        description={entry?.description}
+        data={options}
+        value={capability}
+        onChange={setCapability}
+        searchable
+        disabled={!catalog}
+      />
+      {entry && entry.scope_kind === Types.ScopeKind.Global && (
+        <Text c="dimmed" fz="sm">
+          A global capability takes no target.
+        </Text>
+      )}
+      {containers && (
+        <>
+          <SegmentedControl
+            aria-label="Target kind"
+            value={picked}
+            onChange={(value) => setContainer(value as Container)}
+            data={containers}
+          />
+          {picked !== "Environment" && (
+            <Text c="dimmed" fz="xs">
+              {FILE_TARGET_HINTS[picked]}
+            </Text>
+          )}
+        </>
+      )}
+      {targetType === "Node" && (
+        <NodeTargetPicker picked={node} onPick={setNode} />
+      )}
+      {targetType && targetType !== "Node" && (
+        <ResourceSelector
+          // A kind of its own each: the picker lists that kind.
+          key={targetType}
+          {...({ type: targetType } as ResourceSelectorProps)}
+          label="Target"
+          selected={targets[targetType]}
+          onSelect={(id) =>
+            setTargets((targets) => ({ ...targets, [targetType]: id }))
+          }
+          // Explaining references nothing: every key and provider
+          // in sight is an option.
+          attaches={false}
         />
-        {entry && entry.scope_kind === Types.ScopeKind.Global && (
-          <Text c="dimmed" fz="sm">
-            A global capability takes no target.
-          </Text>
-        )}
-        {containers && (
-          <>
-            <SegmentedControl
-              aria-label="Target kind"
-              value={picked}
-              onChange={(value) => setContainer(value as Container)}
-              data={containers}
-            />
-            {picked !== "Environment" && (
-              <Text c="dimmed" fz="xs">
-                {FILE_TARGET_HINTS[picked]}
-              </Text>
-            )}
-          </>
-        )}
-        {targetType === "Node" && (
-          <NodeTargetPicker picked={node} onPick={setNode} />
-        )}
-        {targetType && targetType !== "Node" && (
-          <ResourceSelector
-            // A kind of its own each: the picker lists that kind.
-            key={targetType}
-            {...({ type: targetType } as ResourceSelectorProps)}
-            label="Target"
-            selected={targets[targetType]}
-            onSelect={(id) =>
-              setTargets((targets) => ({ ...targets, [targetType]: id }))
-            }
-            // Explaining references nothing: every key and provider
-            // in sight is an option.
-            attaches={false}
-          />
-        )}
-        {request && entry && (
-          <ExplainAnswer
-            request={request}
-            kind={entry.scope_kind}
-            noun={noun}
-            roleLinks={roleLinks}
-            // The other targets read off their picker; a node's path
-            // heads the answer, as the answer is about that path.
-            target={
-              targetType === "Node" && node ? (
-                <NodeTarget {...node} />
-              ) : undefined
-            }
-          />
-        )}
-        {entry && (
-          <Button
-            variant="default"
-            size="xs"
-            w="fit-content"
-            leftSection={<ICONS.Clear size="0.9rem" />}
-            onClick={clear}
-          >
-            Clear
-          </Button>
-        )}
-      </Stack>
-    </Section>
+      )}
+      {request && entry && (
+        <ExplainAnswer
+          request={request}
+          kind={entry.scope_kind}
+          noun={noun}
+          roleLinks={roleLinks}
+          // The other targets read off their picker; a node's path
+          // heads the answer, as the answer is about that path.
+          target={
+            targetType === "Node" && node ? <NodeTarget {...node} /> : undefined
+          }
+        />
+      )}
+      {entry && (
+        <Button
+          variant="default"
+          size="xs"
+          w="fit-content"
+          leftSection={<ICONS.Clear size="0.9rem" />}
+          onClick={clear}
+        >
+          Clear
+        </Button>
+      )}
+    </Stack>
   );
 }
 

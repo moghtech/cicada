@@ -1,10 +1,9 @@
-import { useMyAccess } from "@/lib/access";
 import { CAPABILITIES } from "@/test/catalog";
 import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { EffectiveAccessSection } from "./index";
+import { EffectiveAccess, ExplainAccess } from "./index";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
@@ -258,18 +257,25 @@ function serve({
   });
 }
 
-/** Shows once the viewer's access is known. */
-function AccessKnown() {
-  return useMyAccess().loaded ? <span>access known</span> : null;
+const ALICE_USER: Types.AccessPrincipal = { type: "User", id: "user_alice" };
+
+/** The capabilities view of the access section. */
+function renderCapabilities(principal = ALICE_USER) {
+  renderApp(<EffectiveAccess principal={principal} />);
 }
 
-function renderSection(
-  principal: Types.AccessPrincipal = { type: "User", id: "user_alice" },
-) {
+/** The explain view of the access section. */
+function renderExplain(principal = ALICE_USER) {
+  renderApp(<ExplainAccess principal={principal} />);
+}
+
+/** Both views, as the access section holds them once each was
+ * picked. */
+function renderBoth(principal = ALICE_USER) {
   renderApp(
     <>
-      <AccessKnown />
-      <EffectiveAccessSection principal={principal} />
+      <EffectiveAccess principal={principal} />
+      <ExplainAccess principal={principal} />
     </>,
   );
 }
@@ -308,10 +314,10 @@ afterEach(() => {
   mocks.grants = [];
 });
 
-describe("EffectiveAccessSection", () => {
+describe("EffectiveAccess", () => {
   it("lists each capability with where it is held and the grants it comes from", async () => {
     serve();
-    renderSection();
+    renderCapabilities();
 
     const list = await row("secret:list");
     // Held on both environments, linked by path.
@@ -384,7 +390,7 @@ describe("EffectiveAccessSection", () => {
    * by a group's name, to users or devices. */
   it("explains implied access without a key", async () => {
     serve();
-    renderSection();
+    renderCapabilities();
     const list = await row("secret:list");
     // The badge is the tooltip's target.
     fireEvent.mouseEnter(
@@ -398,21 +404,18 @@ describe("EffectiveAccessSection", () => {
 
   it("asks for the principal it is given", async () => {
     serve();
-    renderSection({ type: "Device", id: "dev_1" });
+    renderCapabilities({ type: "Device", id: "dev_1" });
     await row("secret:read");
     expect(mocks.read).toHaveBeenCalledWith("GetEffectiveAccess", {
       principal: { type: "Device", id: "dev_1" },
     });
-    expect(
-      screen.getByText("Inspect the access held by this device."),
-    ).toBeInTheDocument();
   });
 
   it("shows an admin as such, without a capability list", async () => {
     serve({
       effective: { ...ALICE, admin: true, groups: [], capabilities: [] },
     });
-    renderSection();
+    renderCapabilities();
     expect(await screen.findByText("Admin")).toBeInTheDocument();
     expect(
       screen.getByText(
@@ -425,7 +428,7 @@ describe("EffectiveAccessSection", () => {
 
   it("lists a disabled user's grants as they apply once it is enabled", async () => {
     serve({ effective: { ...ALICE, enabled: false } });
-    renderSection();
+    renderCapabilities();
     expect(await screen.findByText("Disabled")).toBeInTheDocument();
     expect(
       screen.getByText(
@@ -437,7 +440,7 @@ describe("EffectiveAccessSection", () => {
 
   it("says when nothing is granted", async () => {
     serve({ effective: { ...ALICE, capabilities: [], implied_access: false } });
-    renderSection();
+    renderCapabilities();
     expect(
       await screen.findByText(
         "This user holds no capability. No enabled policy grants it one.",
@@ -448,20 +451,10 @@ describe("EffectiveAccessSection", () => {
     ).toBeInTheDocument();
   });
 
-  it("is hidden without policy:read", async () => {
-    asMember("user:read", "role:read");
-    serve();
-    renderSection();
-    await screen.findByText("access known");
-    expect(screen.queryByText("Effective Access")).not.toBeInTheDocument();
-    expect(reads()).not.toContain("GetEffectiveAccess");
-    expect(reads()).not.toContain("ListCapabilities");
-  });
-
   it("explains Core's refusal of the principal", async () => {
     asMember("policy:read");
     serve({ effective: { status: 403 } });
-    renderSection();
+    renderCapabilities();
     expect(
       await screen.findByText(
         "Viewing this user's access takes policy:read and user:read on its groups. Only admins may view another admin's access.",
@@ -474,7 +467,7 @@ describe("EffectiveAccessSection", () => {
   it("names the roles without linking them without role:read", async () => {
     asMember("policy:read", "user:read");
     serve();
-    renderSection();
+    renderBoth();
     const search = await row("search:read");
     expect(await within(search).findByText("Global")).toBeInTheDocument();
     // The policy links, its role shows by name.
@@ -512,7 +505,7 @@ describe("EffectiveAccessSection", () => {
         ? new Promise(() => {})
         : served(type, params),
     );
-    renderSection();
+    renderBoth();
     const search = await row("search:read");
     expect(within(search).getByText("All")).toBeInTheDocument();
     const where = within(await row("secret:list")).getAllByRole("cell")[1];
@@ -550,7 +543,7 @@ describe("EffectiveAccessSection", () => {
         ].map(held),
       },
     });
-    renderSection();
+    renderCapabilities();
     const secrets = await screen.findByRole("button", { name: /^Secrets/ });
     expect(screen.getByRole("button", { name: /^Files/ })).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
@@ -606,7 +599,7 @@ describe("EffectiveAccessSection", () => {
         ],
       },
     });
-    renderSection();
+    renderCapabilities();
     // A subtree shows right after its anchor.
     const list = within(await row("secret:list")).getAllByRole("cell")[1];
     expect(
@@ -665,7 +658,7 @@ describe("EffectiveAccessSection", () => {
         ],
       },
     });
-    renderSection();
+    renderCapabilities();
     const read = await row("file:read");
     const where = within(read).getAllByRole("cell")[1];
     expect(
@@ -721,7 +714,7 @@ describe("EffectiveAccessSection", () => {
         ],
       },
     });
-    renderSection();
+    renderCapabilities();
     const held = await row("checkpoint:delete");
     expect(within(held).getByText("All environments")).toBeInTheDocument();
     expect(within(held).getByRole("link", { name: "logs" })).toHaveAttribute(
@@ -753,7 +746,7 @@ async function pickTarget(name: string) {
 const theAnswer = async () =>
   within(await screen.findByRole("group", { name: "Answer" }));
 
-describe("EffectiveAccessSection explain", () => {
+describe("ExplainAccess", () => {
   it("sends the principal and the target, each tagged, and shows an allowed answer", async () => {
     serve({
       explain: answer({
@@ -761,7 +754,7 @@ describe("EffectiveAccessSection explain", () => {
         matched: [source({ kind: Role, ...DEPLOY, ...PROD })],
       }),
     });
-    renderSection();
+    renderExplain();
     await pickCapability("secret:read");
     expect(
       screen.getByText(
@@ -804,7 +797,7 @@ describe("EffectiveAccessSection explain", () => {
         ],
       }),
     });
-    renderSection();
+    renderExplain();
     await pickCapability("secret:read");
     await pickTarget("app/prod");
     const result = await theAnswer();
@@ -833,7 +826,7 @@ describe("EffectiveAccessSection explain", () => {
         ],
       }),
     });
-    renderSection();
+    renderExplain();
     await pickCapability("file:read");
     await pickTarget("configs");
     const result = await theAnswer();
@@ -852,7 +845,7 @@ describe("EffectiveAccessSection explain", () => {
         ],
       }),
     });
-    renderSection();
+    renderExplain();
     await pickCapability("log:read");
     expect(
       screen.getByText("A global capability takes no target."),
@@ -880,7 +873,7 @@ describe("EffectiveAccessSection explain", () => {
         elsewhere: [source({ kind: Role, ...DEPLOY, ...PROD })],
       }),
     });
-    renderSection();
+    renderExplain();
     await pickCapability("secret:update");
     await pickTarget("app1");
     const result = await theAnswer();
@@ -912,7 +905,7 @@ describe("EffectiveAccessSection explain", () => {
         outside_groups: ["prod"],
       }),
     });
-    renderSection();
+    renderExplain();
     // An identity capability takes the principal it acts on.
     await pickCapability("user:update");
     await pickTarget("bob");
@@ -951,7 +944,7 @@ describe("EffectiveAccessSection explain", () => {
         outside_groups: ["ops"],
       }),
     });
-    renderSection();
+    renderExplain();
     await pickCapability("policy:update");
     await pickTarget("payments-readers");
     await waitFor(() =>
@@ -994,7 +987,7 @@ describe("EffectiveAccessSection explain", () => {
    * from the filesystem's tree, which heads the answer. */
   it("takes a file or folder for a file capability, naming it by its path", async () => {
     serve({ explain: answer({ allowed: true, matched: [BELOW_CERTS] }) });
-    renderSection();
+    renderExplain();
     await pickCapability("file:read");
     // The filesystem whole, or one of its nodes: no environment.
     expect(screen.getByRole("radio", { name: "Filesystem" })).toBeChecked();
@@ -1079,7 +1072,7 @@ describe("EffectiveAccessSection explain", () => {
         elsewhere: [BELOW_CERTS],
       }),
     });
-    renderSection();
+    renderExplain();
     await pickCapability("file:read");
     expect(
       screen.getByText("The capability on the whole filesystem."),
@@ -1105,7 +1098,7 @@ describe("EffectiveAccessSection explain", () => {
 
   it("takes an environment or a filesystem for a checkpoint capability", async () => {
     serve();
-    renderSection();
+    renderExplain();
     await pickCapability("checkpoint:update");
     fireEvent.click(await screen.findByRole("radio", { name: "Filesystem" }));
     await pickTarget("configs");
@@ -1123,7 +1116,7 @@ describe("EffectiveAccessSection explain", () => {
     serve({
       explain: answer({ denial: Types.AccessDenial.DeviceCapability }),
     });
-    renderSection({ type: "Device", id: "dev_1" });
+    renderExplain({ type: "Device", id: "dev_1" });
     await pickCapability("role:read");
     await waitFor(() =>
       expect(mocks.read).toHaveBeenCalledWith("ExplainAccess", {
@@ -1150,7 +1143,7 @@ describe("EffectiveAccessSection explain", () => {
         ],
       }),
     });
-    renderSection();
+    renderExplain();
     await pickCapability("log:read");
     expect(
       (await theAnswer()).getByText(
@@ -1168,7 +1161,7 @@ describe("EffectiveAccessSection explain", () => {
         ],
       }),
     });
-    renderSection({ type: "User", id: "user_ci" });
+    renderExplain({ type: "User", id: "user_ci" });
     await pickCapability("device:create");
     await pickTarget("build-runner");
     await waitFor(() =>
@@ -1201,7 +1194,7 @@ describe("EffectiveAccessSection explain", () => {
       }
       throw new Error(`unexpected read ${type}`);
     });
-    renderSection();
+    renderExplain();
     await pickCapability("log:read");
     expect(
       await screen.findByText("Permission denied: outside your managed groups"),
@@ -1212,7 +1205,7 @@ describe("EffectiveAccessSection explain", () => {
    * hands the focus to the capability for the next check. */
   it("clears every pick to check something else", async () => {
     serve();
-    renderSection();
+    renderExplain();
     const capability = await screen.findByRole("combobox", {
       name: "Capability",
     });
@@ -1251,7 +1244,7 @@ describe("EffectiveAccessSection explain", () => {
   /** A file or folder target is dropped with its filesystem. */
   it("clears a file or folder pick with its filesystem", async () => {
     serve();
-    renderSection();
+    renderExplain();
     await pickCapability("file:read");
     fireEvent.click(screen.getByRole("radio", { name: "File or folder" }));
     const filesystem = within(

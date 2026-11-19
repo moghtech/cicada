@@ -1,7 +1,6 @@
 import BatchDelete from "@/components/batch-delete";
 import ConfirmDelete from "@/components/confirm-delete";
-import { EffectiveAccessSection } from "@/components/effective-access";
-import { AccessBadge, GroupPoliciesSection } from "@/components/group-policies";
+import { AccessBadge, AccessSection } from "@/components/access-section";
 import PrincipalGroupsField from "@/components/principal-groups-field";
 import DeleteAfterDisconnectSelector from "@/components/delete-after-disconnect-selector";
 import KeyMaxAgeSelector from "@/components/key-max-age-selector";
@@ -366,13 +365,9 @@ function DevicePage() {
               readable={canRead}
             />
 
-            <GroupPoliciesSection
+            <AccessSection
               tableKey={`${device.id}-policy-table-v1`}
               groups={device.groups}
-              entity="device"
-            />
-
-            <EffectiveAccessSection
               principal={{ type: "Device", id: device.id }}
             />
 

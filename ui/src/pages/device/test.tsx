@@ -34,12 +34,9 @@ vi.mock("cicada_client", async (importOriginal) => {
 // The sections around the config have their own reads and no part
 // in these tests.
 vi.mock("@/components/logs-table", () => ({ default: () => null }));
-vi.mock("@/components/group-policies", () => ({
-  GroupPoliciesSection: () => null,
+vi.mock("@/components/access-section", () => ({
+  AccessSection: () => null,
   AccessBadge: () => null,
-}));
-vi.mock("@/components/effective-access", () => ({
-  EffectiveAccessSection: () => null,
 }));
 vi.mock("@/create/recovery-key", () => ({
   default: () => <button>Create Recovery Key</button>,
