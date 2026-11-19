@@ -183,7 +183,11 @@ CICADA_KEY_ROTATION_INTERVAL=30d
 # app handles it, else the exit with 75; a reload signal has no
 # backstop exit, the app carries on. A shutdown signal is sent once (a
 # change found while the app shuts down only logs), a reload signal
-# for every change. Starts the background thread.
+# for every change. The loader logs what it does before it does it,
+# with the entries which changed: a warning under the `cicada_loader`
+# target, or a line on stderr when the app's logger does not take it
+# (none installed yet, or the target left out). Starts the background
+# thread.
 # Default: false
 CICADA_EXIT_ON_CHANGE=true
 # The same setting under the name that reads naturally for a signal.

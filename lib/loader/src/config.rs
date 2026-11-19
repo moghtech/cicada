@@ -151,7 +151,10 @@ pub struct Env {
   /// signal has no backstop exit, the application carries on. A
   /// shutdown signal is sent once: a change found while the
   /// application shuts down only logs. A reload signal is sent for
-  /// every change.
+  /// every change. What the loader does is logged before it is
+  /// done, with the entries which changed: a warning (target
+  /// `cicada_loader`) when the application's `tracing` subscriber
+  /// takes it, a line on stderr when none does.
   /// `false` (default): nothing. Starts the background thread. The
   /// `on_change` callbacks run first, whatever follows. An exit
   /// flushes nothing: an app exporting traces loses the spans still

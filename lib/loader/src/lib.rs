@@ -93,9 +93,12 @@
 //! application when loaded contents changed, which only a real
 //! content change does (or Core refusing an entry it served
 //! before). `CICADA_EXIT_ON_CHANGE` shuts the process down instead,
-//! for restart-managed containers. Everything loaded stays cached
-//! for the process lifetime, so the background can compare and
-//! declare it, unless Core refuses it on a refresh (see [load]).
+//! for restart-managed containers, and logs why first: a warning,
+//! or a line on stderr when the application's `tracing` subscriber
+//! does not take it (none installed yet, this crate's target left
+//! out). Everything loaded stays cached for the process lifetime,
+//! so the background can compare and declare it, unless Core
+//! refuses it on a refresh (see [load]).
 //!
 //! ```no_run
 //! # fn main() -> anyhow::Result<()> {

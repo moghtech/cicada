@@ -21,6 +21,12 @@
 //! `WATCH_TERM_EXIT_CODE=<code>` the example handles `SIGTERM` and
 //! exits with that code, with `WATCH_RELOAD_ON_HUP=true` it handles
 //! `SIGHUP` by loading every path again (printed as `reload:<path>`).
+//! With `WATCH_TERM_EXIT_AT_ONCE=true` too, the `SIGTERM` handler
+//! exits the process itself: an application which is gone the moment
+//! the signal arrives, as one which returns from main on it nearly
+//! is. With `WATCH_NO_LOGGER=true` the example installs no logger,
+//! as an application without `tracing` (the loader then says on
+//! stderr why it exits the process).
 
 // An example links every dependency of the crate; the lint is per
 // target.
@@ -29,16 +35,26 @@
 use std::{
   hash::{Hash as _, Hasher as _},
   path::Path,
-  sync::atomic::{AtomicBool, Ordering},
+  sync::atomic::{AtomicBool, AtomicI32, Ordering},
   time::Duration,
 };
 
 /// Set by the signal handlers, polled by the loop.
 static TERM: AtomicBool = AtomicBool::new(false);
 static HUP: AtomicBool = AtomicBool::new(false);
+/// The code the `SIGTERM` handler exits the process with itself
+/// (`WATCH_TERM_EXIT_AT_ONCE`), [LEFT_TO_THE_LOOP] otherwise.
+static TERM_EXIT_AT_ONCE: AtomicI32 =
+  AtomicI32::new(LEFT_TO_THE_LOOP);
+const LEFT_TO_THE_LOOP: i32 = i32::MIN;
 
 #[cfg(unix)]
 extern "C" fn on_term(_: libc::c_int) {
+  let code = TERM_EXIT_AT_ONCE.load(Ordering::SeqCst);
+  if code != LEFT_TO_THE_LOOP {
+    // SAFETY: `_exit` is async-signal-safe.
+    unsafe { libc::_exit(code) };
+  }
   TERM.store(true, Ordering::SeqCst);
 }
 
@@ -48,10 +64,12 @@ extern "C" fn on_hup(_: libc::c_int) {
 }
 
 fn main() -> anyhow::Result<()> {
-  mogh_logger::init(
-    cicada_client::entities::config::logger::LogConfig::default()
-      .with_app(cicada_client::entities::config::logger::LOG_APP),
-  )?;
+  if !std::env::var("WATCH_NO_LOGGER").is_ok_and(|v| v == "true") {
+    mogh_logger::init(
+      cicada_client::entities::config::logger::LogConfig::default()
+        .with_app(cicada_client::entities::config::logger::LOG_APP),
+    )?;
+  }
 
   let mut paths = Vec::new();
   let mut environments = Vec::new();
@@ -81,6 +99,12 @@ fn main() -> anyhow::Result<()> {
     .transpose()?;
   let reload_on_hup =
     std::env::var("WATCH_RELOAD_ON_HUP").is_ok_and(|v| v == "true");
+  if let Some(code) = term_exit_code
+    && std::env::var("WATCH_TERM_EXIT_AT_ONCE")
+      .is_ok_and(|v| v == "true")
+  {
+    TERM_EXIT_AT_ONCE.store(code, Ordering::SeqCst);
+  }
   #[cfg(unix)]
   {
     // SAFETY: handlers that only set a flag.

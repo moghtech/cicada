@@ -129,6 +129,7 @@ The simplest way to handle changes is for the application to shut down gracefull
 
 - The exit code decides whether the restart policy brings the application back. After a graceful shutdown, the code comes from the application and is often `0`. Docker's `restart: on-failure` does not restart on `0`, so use `unless-stopped` or `always`. Kubernetes restarts a Deployment's container whatever the code. systemd needs `Restart=always`.
 - An application that reloads on a signal will call `ConfigLoader::load` again from its handler. With the background task running the loader already holds the new contents in its cache, so the reload costs no round trips.
+- The reason is logged before the loader sends the change signal or exits the process.
 
 ### Custom change handlers
 

@@ -36,6 +36,11 @@ struct WatchOptions {
   exit_on_change: Option<&'static str>,
   /// The example handles `SIGTERM`, exiting with this code.
   term_exit_code: Option<i32>,
+  /// The `SIGTERM` handler exits the process itself, rather than
+  /// the example's loop a moment later.
+  term_exit_at_once: bool,
+  /// The example installs no logger.
+  no_logger: bool,
   /// The example handles `SIGHUP` by loading every path again.
   reload_on_hup: bool,
 }
@@ -88,6 +93,12 @@ impl Watch {
     }
     if let Some(code) = options.term_exit_code {
       command.env("WATCH_TERM_EXIT_CODE", code.to_string());
+    }
+    if options.term_exit_at_once {
+      command.env("WATCH_TERM_EXIT_AT_ONCE", "true");
+    }
+    if options.no_logger {
+      command.env("WATCH_NO_LOGGER", "true");
     }
     if options.reload_on_hup {
       command.env("WATCH_RELOAD_ON_HUP", "true");
@@ -391,10 +402,88 @@ fn loads_and_follows_changes() {
     "CICADA_EXIT_ON_CHANGE=true sends SIGTERM to an application that handles it, which exits on its own terms",
     code == Some(3)
       && log.contains("[signal] SIGTERM")
-      && log.contains("sent SIGTERM for a graceful shutdown"),
+      && log.contains("sending SIGTERM for a graceful shutdown"),
     || format!("{code:?}\n{}", tail(log.clone())),
   );
   drop(graceful);
+
+  // ==== exit on change, the app gone the moment SIGTERM arrives ====
+  let mut gone_at_once = Watch::start(
+    &core,
+    "loader-at-once",
+    &onboarding_key,
+    WatchOptions {
+      exit_on_change: Some("true"),
+      term_exit_code: Some(4),
+      term_exit_at_once: true,
+      ..Default::default()
+    },
+  );
+  let loaded = wait::until(90 * SECS, SECS / 2, || {
+    gone_at_once
+      .log()
+      .contains("watching for changes")
+      .then_some(())
+  });
+  checks.check(
+    "the exit-at-once run loads and watches",
+    loaded.is_some(),
+    || tail(gone_at_once.log()),
+  );
+  core
+    .write_raw(
+      "UpdateSecretData",
+      json!({ "id": db_password, "data": "pw4b", "checkpoint_name": null, "checkpoint_description": null }),
+    )
+    .unwrap();
+  let code = gone_at_once.wait_exit(60 * SECS);
+  let log = gone_at_once.log();
+  checks.check(
+    "the loader says why before it sends SIGTERM: an application which exits the moment the signal arrives leaves the line behind",
+    code == Some(4)
+      && log.contains("sending SIGTERM for a graceful shutdown"),
+    || format!("{code:?}\n{}", tail(log.clone())),
+  );
+  drop(gone_at_once);
+
+  // ==== exit on change without a logger: the reason is on stderr ====
+  let mut unlogged = Watch::start(
+    &core,
+    "loader-unlogged",
+    &onboarding_key,
+    WatchOptions {
+      exit_on_change: Some("true"),
+      no_logger: true,
+      ..Default::default()
+    },
+  );
+  let loaded = wait::until(90 * SECS, SECS / 2, || {
+    unlogged
+      .log()
+      .contains("watching for changes")
+      .then_some(())
+  });
+  checks.check(
+    "the run without a logger loads and watches",
+    loaded.is_some(),
+    || tail(unlogged.log()),
+  );
+  core
+    .write_raw(
+      "UpdateSecretData",
+      json!({ "id": db_password, "data": "pw4c", "checkpoint_name": null, "checkpoint_description": null }),
+    )
+    .unwrap();
+  let code = unlogged.wait_exit(60 * SECS);
+  let log = unlogged.log();
+  checks.check(
+    "an application without a logger is told on stderr why the loader exits it",
+    code == Some(75)
+      && log.contains("WARN: cicada_loader: Loaded Cicada configuration changed")
+      && log.contains("handles no signal"),
+    || format!("{code:?}\n{}", tail(log.clone())),
+  );
+  drop(unlogged);
 
   // ==== a reload signal: the app reloads in place and keeps running ====
   let mut reloading = Watch::start(
@@ -436,7 +525,7 @@ fn loads_and_follows_changes() {
       hashes["reload:.env"].last() == hashes[".env"].last()
         && hashes[".env"].last() != first[".env"].last()
     }) && reloading.running()
-      && reloading.log().contains("sent SIGHUP"),
+      && reloading.log().contains("sending SIGHUP"),
     || tail(reloading.log()),
   );
   drop(reloading);

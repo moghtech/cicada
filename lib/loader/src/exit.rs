@@ -15,8 +15,19 @@
 //! (and "press again to force" handlers) take for "abort now",
 //! skipping the graceful shutdown. Later changes only log. A reload
 //! signal is sent for every change.
+//!
+//! The loader says what it does to the process before it does it
+//! ([Process::say]): an application may be gone the moment its
+//! shutdown signal arrives (one which returns from main on
+//! `SIGTERM`), and a line written after the signal with it. The
+//! line is a `tracing` warning when the application's subscriber
+//! takes it, and goes to stderr when none does (no logger installed
+//! yet, one which leaves this crate's target out, an application
+//! without `tracing`): a process the loader exits always says why.
 
 use std::{
+  fmt,
+  io::Write as _,
   sync::atomic::{AtomicBool, Ordering},
   time::Duration,
 };
@@ -89,79 +100,162 @@ fn decide(
   Act::ShutDown(signal, code)
 }
 
+/// What the loader does to the process it runs in, apart from
+/// deciding it ([decide]): this process ([ThisProcess]), or a test
+/// which records the steps and their order.
+trait Process {
+  /// Says what the loader does next, where the operator reads it.
+  fn say(&self, message: fmt::Arguments<'_>);
+  /// Sends the signal to the process.
+  fn send(&self, signal: Signal) -> std::io::Result<()>;
+  /// Exits the process with the code. Returns only in a test.
+  fn exit(&self, code: i32);
+  /// Arms the exit with the code after `grace`, for a process still
+  /// running then (`signal` is the one it was sent).
+  fn exit_after(
+    &self,
+    grace: Duration,
+    signal: Signal,
+    code: i32,
+  ) -> std::io::Result<()>;
+}
+
 /// Acts on a change of the loaded configuration (`summary`) per
 /// `exit`. Returns only when a signal was sent (or was before): the
 /// application then shuts down or reloads. For a shutdown signal a
 /// thread exits the process with the code should it still run after
 /// `grace`, and a zero grace skips the signal and exits at once.
-/// The shutdown signal is sent once, see the module docs.
+/// The shutdown signal is sent once, and each step is said before
+/// it is taken, see the module docs.
 pub(crate) fn on_change(
   exit: ExitOnChange,
   grace: Duration,
   summary: &str,
 ) {
-  let (signal, code) = match decide(
-    exit,
-    grace,
-    handled,
-    &SHUTTING_DOWN,
-  ) {
-    Act::Nothing => return,
+  let act = decide(exit, grace, handled, &SHUTTING_DOWN);
+  carry_out(act, grace, summary, &ThisProcess);
+}
+
+/// Carries `act` out on `process`, for a change of the loaded
+/// configuration (`summary`). What is done is said first: nothing
+/// the loader writes after a shutdown signal (or an exit) is sure to
+/// be read.
+fn carry_out(
+  act: Act,
+  grace: Duration,
+  summary: &str,
+  process: &impl Process,
+) {
+  match act {
+    Act::Nothing => {}
     Act::Unhandled(code) => {
-      warn!(
+      process.say(format_args!(
         "Loaded Cicada configuration changed ({summary}) | exiting with code {code} for a restart, the application handles no signal to shut down by (CICADA_EXIT_ON_CHANGE)"
-      );
-      std::process::exit(code);
+      ));
+      process.exit(code);
     }
     Act::NoGrace(code) => {
-      warn!(
+      process.say(format_args!(
         "Loaded Cicada configuration changed ({summary}) | exiting with code {code} for a restart (CICADA_EXIT_ON_CHANGE, CICADA_EXIT_GRACE_SECS=0)"
-      );
-      std::process::exit(code);
+      ));
+      process.exit(code);
     }
-    Act::ShuttingDown(signal) => {
-      warn!(
-        "Loaded Cicada configuration changed ({summary}) | {signal} went out for an earlier change, the application is shutting down: not sent again (CICADA_EXIT_ON_CHANGE)"
-      );
-      return;
+    Act::ShuttingDown(signal) => process.say(format_args!(
+      "Loaded Cicada configuration changed ({summary}) | {signal} went out for an earlier change, the application is shutting down: not sent again (CICADA_EXIT_ON_CHANGE)"
+    )),
+    Act::Reload(signal) => {
+      process.say(format_args!(
+        "Loaded Cicada configuration changed ({summary}) | sending {signal} for the application to reload (CICADA_EXIT_ON_CHANGE)"
+      ));
+      if let Err(e) = process.send(signal) {
+        let code = ExitOnChange::DEFAULT_CODE;
+        exit_unsignalled(process, signal, code, &e);
+      }
     }
-    Act::Reload(signal) => (signal, ExitOnChange::DEFAULT_CODE),
-    Act::ShutDown(signal, code) => (signal, code),
-  };
-  if let Err(e) = send(signal) {
-    warn!(
-      "Loaded Cicada configuration changed ({summary}) | failed to send {signal} to this process ({e}), exiting with code {code} for a restart (CICADA_EXIT_ON_CHANGE)"
-    );
-    std::process::exit(code);
-  }
-  if !signal.shuts_down() {
-    warn!(
-      "Loaded Cicada configuration changed ({summary}) | sent {signal} (CICADA_EXIT_ON_CHANGE), the application reloads"
-    );
-    return;
-  }
-  warn!(
-    "Loaded Cicada configuration changed ({summary}) | sent {signal} for a graceful shutdown (CICADA_EXIT_ON_CHANGE), exiting with code {code} if still running in {}s",
-    grace.as_secs()
-  );
-  // A thread of its own: the application's shutdown may take the
-  // runtime the loader runs on down with it.
-  let armed = std::thread::Builder::new()
-    .name("cicada-loader-exit".into())
-    .spawn(move || {
-      std::thread::sleep(grace);
-      warn!(
-        "Still running {}s after {signal}, exiting with code {code} (CICADA_EXIT_GRACE_SECS)",
+    Act::ShutDown(signal, code) => {
+      process.say(format_args!(
+        "Loaded Cicada configuration changed ({summary}) | sending {signal} for a graceful shutdown (CICADA_EXIT_ON_CHANGE), exiting with code {code} if still running in {}s",
         grace.as_secs()
-      );
-      std::process::exit(code);
-    });
-  if let Err(e) = armed {
-    warn!(
-      "Failed to arm the exit after {signal} ({e}), exiting with code {code} now"
-    );
+      ));
+      if let Err(e) = process.send(signal) {
+        exit_unsignalled(process, signal, code, &e);
+        return;
+      }
+      if let Err(e) = process.exit_after(grace, signal, code) {
+        process.say(format_args!(
+          "Failed to arm the exit after {signal} ({e}), exiting with code {code} now"
+        ));
+        process.exit(code);
+      }
+    }
+  }
+}
+
+/// The signal could not be sent: the exit with the code is what is
+/// left to bring the application back with the new configuration.
+fn exit_unsignalled(
+  process: &impl Process,
+  signal: Signal,
+  code: i32,
+  e: &std::io::Error,
+) {
+  process.say(format_args!(
+    "Failed to send {signal} to this process ({e}), exiting with code {code} for a restart (CICADA_EXIT_ON_CHANGE)"
+  ));
+  process.exit(code);
+}
+
+/// The process the loader runs in.
+struct ThisProcess;
+
+impl Process for ThisProcess {
+  fn say(&self, message: fmt::Arguments<'_>) {
+    if taken_by_tracing() {
+      warn!("{message}");
+    } else {
+      // Not `eprintln!`, which panics on a closed stderr: what was
+      // announced follows whether or not it could be written.
+      let _ =
+        writeln!(std::io::stderr(), "WARN: cicada_loader: {message}");
+    }
+  }
+
+  fn send(&self, signal: Signal) -> std::io::Result<()> {
+    send(signal)
+  }
+
+  fn exit(&self, code: i32) {
     std::process::exit(code);
   }
+
+  fn exit_after(
+    &self,
+    grace: Duration,
+    signal: Signal,
+    code: i32,
+  ) -> std::io::Result<()> {
+    // A thread of its own: the application's shutdown may take the
+    // runtime the loader runs on down with it.
+    std::thread::Builder::new()
+      .name("cicada-loader-exit".into())
+      .spawn(move || {
+        std::thread::sleep(grace);
+        ThisProcess.say(format_args!(
+          "Still running {}s after {signal}, exiting with code {code} (CICADA_EXIT_GRACE_SECS)",
+          grace.as_secs()
+        ));
+        std::process::exit(code);
+      })
+      .map(drop)
+  }
+}
+
+/// Whether the application's `tracing` subscriber takes a warning
+/// of this module. Not when none is installed (yet), nor when it
+/// leaves this crate's target out or logs errors only: what
+/// [ThisProcess::say] has to say goes to stderr then.
+fn taken_by_tracing() -> bool {
+  tracing::event_enabled!(tracing::Level::WARN)
 }
 
 /// Whether the application installed a handler for the signal: not
@@ -275,6 +369,217 @@ mod tests {
       decide(ExitOnChange::Off, grace, all, &AtomicBool::new(false)),
       Act::Nothing
     );
+  }
+
+  /// A process which records the steps taken on it, in order.
+  #[derive(Default)]
+  struct Steps {
+    taken: std::cell::RefCell<Vec<String>>,
+    /// The signal can't be sent.
+    send_fails: bool,
+    /// The exit after the grace can't be armed.
+    arming_fails: bool,
+  }
+
+  impl Steps {
+    fn took(&self, step: String) {
+      self.taken.borrow_mut().push(step);
+    }
+  }
+
+  impl Process for Steps {
+    fn say(&self, message: fmt::Arguments<'_>) {
+      self.took(format!("say: {message}"));
+    }
+
+    fn send(&self, signal: Signal) -> std::io::Result<()> {
+      self.took(format!("send {signal}"));
+      if self.send_fails {
+        return Err(std::io::Error::other("no such process"));
+      }
+      Ok(())
+    }
+
+    fn exit(&self, code: i32) {
+      self.took(format!("exit {code}"));
+    }
+
+    fn exit_after(
+      &self,
+      grace: Duration,
+      signal: Signal,
+      code: i32,
+    ) -> std::io::Result<()> {
+      self.took(format!(
+        "exit {code} in {}s after {signal}",
+        grace.as_secs()
+      ));
+      if self.arming_fails {
+        return Err(std::io::Error::other("no thread to spare"));
+      }
+      Ok(())
+    }
+  }
+
+  /// What the loader does to the process is said before it is done.
+  /// An application which is gone the moment `SIGTERM` arrives (one
+  /// which returns from main on it) takes a line written after the
+  /// signal with it, and the operator finds a restart nothing
+  /// explains.
+  #[test]
+  fn each_step_is_said_before_it_is_taken() {
+    let grace = Duration::from_secs(30);
+    let steps = |act, process: Steps| {
+      carry_out(act, grace, "Event: app/config.yaml", &process);
+      process.taken.into_inner()
+    };
+    let changed = "say: Loaded Cicada configuration changed (Event: app/config.yaml) | ";
+
+    // A graceful shutdown: the line, the signal, the backstop.
+    assert_eq!(
+      steps(Act::ShutDown(Signal::Term, 3), Steps::default()),
+      [
+        format!(
+          "{changed}sending SIGTERM for a graceful shutdown (CICADA_EXIT_ON_CHANGE), exiting with code 3 if still running in 30s"
+        ),
+        String::from("send SIGTERM"),
+        String::from("exit 3 in 30s after SIGTERM"),
+      ]
+    );
+    // A reload: the line, the signal, and the application carries
+    // on (no exit armed).
+    assert_eq!(
+      steps(Act::Reload(Signal::Hup), Steps::default()),
+      [
+        format!(
+          "{changed}sending SIGHUP for the application to reload (CICADA_EXIT_ON_CHANGE)"
+        ),
+        String::from("send SIGHUP"),
+      ]
+    );
+    // The exits: the line, the exit.
+    assert_eq!(
+      steps(Act::Unhandled(75), Steps::default()),
+      [
+        format!(
+          "{changed}exiting with code 75 for a restart, the application handles no signal to shut down by (CICADA_EXIT_ON_CHANGE)"
+        ),
+        String::from("exit 75"),
+      ]
+    );
+    assert_eq!(
+      steps(Act::NoGrace(3), Steps::default()),
+      [
+        format!(
+          "{changed}exiting with code 3 for a restart (CICADA_EXIT_ON_CHANGE, CICADA_EXIT_GRACE_SECS=0)"
+        ),
+        String::from("exit 3"),
+      ]
+    );
+    // A change found while the application shuts down: the line
+    // only.
+    assert_eq!(
+      steps(Act::ShuttingDown(Signal::Term), Steps::default()),
+      [format!(
+        "{changed}SIGTERM went out for an earlier change, the application is shutting down: not sent again (CICADA_EXIT_ON_CHANGE)"
+      )]
+    );
+    assert!(steps(Act::Nothing, Steps::default()).is_empty());
+
+    // A signal which can't be sent: the exit takes its place, with
+    // the code of the shutdown, or the default one for a reload
+    // signal. No exit is armed after it.
+    let unsent = || Steps {
+      send_fails: true,
+      ..Default::default()
+    };
+    let taken = steps(Act::ShutDown(Signal::Term, 3), unsent());
+    assert_eq!(
+      taken[1..],
+      [
+        "send SIGTERM",
+        "say: Failed to send SIGTERM to this process (no such process), exiting with code 3 for a restart (CICADA_EXIT_ON_CHANGE)",
+        "exit 3",
+      ]
+    );
+    let taken = steps(Act::Reload(Signal::Usr1), unsent());
+    assert_eq!(
+      taken[1..],
+      [
+        "send SIGUSR1",
+        "say: Failed to send SIGUSR1 to this process (no such process), exiting with code 75 for a restart (CICADA_EXIT_ON_CHANGE)",
+        "exit 75",
+      ]
+    );
+    // An exit which can't be armed: taken at once.
+    let taken = steps(
+      Act::ShutDown(Signal::Int, 3),
+      Steps {
+        arming_fails: true,
+        ..Default::default()
+      },
+    );
+    assert_eq!(
+      taken[1..],
+      [
+        "send SIGINT",
+        "exit 3 in 30s after SIGINT",
+        "say: Failed to arm the exit after SIGINT (no thread to spare), exiting with code 3 now",
+        "exit 3",
+      ]
+    );
+  }
+
+  /// A subscriber which takes every event, or none.
+  struct Takes(bool);
+
+  impl tracing::Subscriber for Takes {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+      self.0
+    }
+    fn new_span(
+      &self,
+      _: &tracing::span::Attributes<'_>,
+    ) -> tracing::span::Id {
+      tracing::span::Id::from_u64(1)
+    }
+    fn record(
+      &self,
+      _: &tracing::span::Id,
+      _: &tracing::span::Record<'_>,
+    ) {
+    }
+    fn record_follows_from(
+      &self,
+      _: &tracing::span::Id,
+      _: &tracing::span::Id,
+    ) {
+    }
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+  }
+
+  /// What the loader says goes to stderr unless a subscriber takes
+  /// it: an application which loads its configuration before it
+  /// installs its logger (the configuration sets the logger up), or
+  /// whose logger leaves this crate's target out, would otherwise be
+  /// exited without a word. The one test of this crate which
+  /// installs a subscriber (for its thread only): no other test may
+  /// depend on one.
+  #[test]
+  fn what_no_subscriber_takes_goes_to_stderr() {
+    // No logger installed (yet).
+    assert!(!taken_by_tracing());
+    tracing::subscriber::with_default(Takes(true), || {
+      assert!(taken_by_tracing())
+    });
+    // A logger which leaves the line out: another target, errors
+    // only.
+    tracing::subscriber::with_default(Takes(false), || {
+      assert!(!taken_by_tracing())
+    });
+    assert!(!taken_by_tracing());
   }
 
   #[cfg(unix)]
