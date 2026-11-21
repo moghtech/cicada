@@ -31,7 +31,7 @@ ENV CICADA_PRIVATE_KEY="file:/config/keys/cperiphery.key"
 # healthcheck reflects this container alone. Containers consuming the mounts
 # can wait with `depends_on: cperiphery: condition: service_healthy`.
 ENV CICADA_READY_MARKER="/run/cperiphery/ready"
-HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --start-interval=1s \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --start-interval=1s \
   CMD test -f "${CICADA_READY_MARKER:-${CICADA_DEFAULT_MOUNT_ROOT:-/run/cicada}/.cicada-ready}"
 
 ENTRYPOINT [ "entrypoint.sh" ]
