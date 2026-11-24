@@ -128,3 +128,145 @@ fn images_read_the_mounted_root_cas() {
     );
   }
 }
+
+/// The instruction of `dockerfile`'s last stage which starts with
+/// `name`, its continuation lines joined.
+fn instruction(dockerfile: &str, name: &str) -> String {
+  let (_, runtime) =
+    dockerfile.rsplit_once("\nFROM ").expect("a last stage");
+  let mut lines =
+    runtime.lines().skip_while(|line| !line.starts_with(name));
+  let mut instruction = String::new();
+  for line in &mut lines {
+    match line.strip_suffix('\\') {
+      Some(continued) => instruction.push_str(continued),
+      None => {
+        instruction.push_str(line);
+        break;
+      }
+    }
+  }
+  instruction
+}
+
+/// The images' healthcheck waits for the ready marker and stops at
+/// the refused marker, both on container-local paths the images
+/// set: a deploy waiting on `service_healthy` fails at once on a
+/// refusal, and waits out a Cicada which is not up yet (up to the
+/// check's timeout). The three images carry the same check, and it
+/// is run here as the images run it, with `sh`.
+#[test]
+fn images_wait_for_ready_and_stop_at_refused() {
+  use std::process::{Command, Stdio};
+
+  let mut checks = Vec::new();
+  for image in ["aio", "single-arch", "multi-arch"] {
+    let file = format!("bin/periphery/{image}.Dockerfile");
+    let dockerfile = std::fs::read_to_string(repo(&file))
+      .unwrap_or_else(|e| panic!("{file}: {e}"));
+    for env in [
+      r#"ENV CICADA_READY_MARKER="/run/cperiphery/ready""#,
+      r#"ENV CICADA_REFUSED_MARKER="/run/cperiphery/refused""#,
+    ] {
+      assert!(
+        dockerfile.lines().any(|line| line.trim() == env),
+        "{file} must set {env}"
+      );
+    }
+    checks.push(instruction(&dockerfile, "HEALTHCHECK"));
+  }
+  assert!(
+    checks.windows(2).all(|pair| pair[0] == pair[1]),
+    "the images' healthchecks differ: {checks:#?}"
+  );
+  let (_, check) =
+    checks[0].split_once(" CMD ").expect("a shell form check");
+
+  let dir = super::util::temp_root("shipped-healthcheck");
+  let ready = dir.join("state/ready");
+  let refused = dir.join("state/refused");
+  std::fs::create_dir_all(dir.join("state")).unwrap();
+  // The check as a container runs it, on these markers.
+  let run = |vars: &[(&str, &std::path::Path)]| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(check).stdin(Stdio::null());
+    for (name, _) in std::env::vars() {
+      if name.starts_with("CICADA_") {
+        command.env_remove(name);
+      }
+    }
+    for (name, path) in vars {
+      command.env(name, path);
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.spawn().unwrap()
+  };
+  // How the check ended, given ten seconds: one which hangs fails
+  // the test rather than stall it.
+  let ended = |mut check: std::process::Child| {
+    let deadline =
+      std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while check.try_wait().unwrap().is_none() {
+      if std::time::Instant::now() > deadline {
+        let _ = check.kill();
+        panic!("the check did not end");
+      }
+      std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    check.wait_with_output().unwrap()
+  };
+  let markers: [(&str, &std::path::Path); 2] = [
+    ("CICADA_READY_MARKER", &ready),
+    ("CICADA_REFUSED_MARKER", &refused),
+  ];
+
+  // Neither marker: it waits (Docker ends it at the timeout), and
+  // passes as soon as the mounts are ready.
+  let mut waiting = run(&markers);
+  std::thread::sleep(std::time::Duration::from_millis(700));
+  assert!(waiting.try_wait().unwrap().is_none(), "it did not wait");
+  std::fs::write(&ready, "").unwrap();
+  assert!(ended(waiting).status.success());
+  // Ready, whatever was refused since: the files are in place.
+  std::fs::write(&refused, "disabled\n").unwrap();
+  assert!(ended(run(&markers)).status.success());
+
+  // Refused, and not ready: it fails at once, saying why.
+  std::fs::remove_file(&ready).unwrap();
+  std::fs::write(&refused, "no onboarding key\n").unwrap();
+  let failed = ended(run(&markers));
+  assert_eq!(failed.status.code(), Some(1));
+  assert_eq!(
+    String::from_utf8_lossy(&failed.stdout),
+    "no onboarding key\n"
+  );
+
+  // Without the image's paths, the defaults under the mount root.
+  let root: [(&str, &std::path::Path); 1] =
+    [("CICADA_DEFAULT_MOUNT_ROOT", &dir)];
+  std::fs::write(dir.join(".cicada-refused"), "refused\n").unwrap();
+  assert_eq!(ended(run(&root)).status.code(), Some(1));
+  std::fs::write(dir.join(".cicada-ready"), "").unwrap();
+  assert!(ended(run(&root)).status.success());
+
+  // The entrypoint removes both markers before anything slow (the
+  // certificate store): a container which starts again after it
+  // was killed must not be judged by what the run before left,
+  // which Periphery itself removes only once it is up.
+  let entrypoint = std::fs::read_to_string(repo("bin/entrypoint.sh"))
+    .expect("bin/entrypoint.sh");
+  let removes = entrypoint
+    .find("rm -f \"${CICADA_READY_MARKER:-")
+    .expect("entrypoint.sh must remove the ready marker");
+  let slow = entrypoint
+    .find("update-ca-certificates\n")
+    .expect("entrypoint.sh updates the certificate store");
+  assert!(
+    removes < slow
+      && entrypoint[removes..slow]
+        .contains("${CICADA_REFUSED_MARKER:-"),
+    "entrypoint.sh must remove both markers before the certificates"
+  );
+
+  std::fs::remove_dir_all(&dir).unwrap();
+}

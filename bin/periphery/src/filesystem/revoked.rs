@@ -39,7 +39,7 @@ use crate::{
   filesystem::{
     NAME_MAX,
     safe::{Kind, hidden_name, is_absent},
-    target::Target,
+    target::{Target, missing},
   },
 };
 
@@ -136,15 +136,6 @@ fn forget_below(
       format!("Failed to remove {name:?} beside {mountpoint:?}")
     }),
   }
-}
-
-/// Whether reaching the target failed for a directory missing on
-/// the way: nothing was ever written there.
-fn missing(e: &anyhow::Error) -> bool {
-  e.chain().any(|e| {
-    e.downcast_ref::<io::Error>()
-      .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
-  })
 }
 
 #[cfg(test)]

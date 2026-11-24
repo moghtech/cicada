@@ -61,6 +61,17 @@ const TMPFS_MAGIC: i64 = 0x0102_1994;
 /// bits away.
 const DIR_MODE: u32 = 0o755;
 
+/// Whether reaching a target ([Target::resolve]) failed for a
+/// directory missing on the way: no sync ever reached the target,
+/// so nothing was written there (a mount Core refused from its
+/// start, whose target is only made once its source is known).
+pub(crate) fn missing(e: &anyhow::Error) -> bool {
+  e.chain().any(|e| {
+    e.downcast_ref::<io::Error>()
+      .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+  })
+}
+
 /// A mount's target as one step reaches it (the ensure before a
 /// mount, a sync pass, the shutdown clear), see the module docs.
 pub(crate) struct Target {

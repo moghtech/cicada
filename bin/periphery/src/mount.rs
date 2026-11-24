@@ -125,11 +125,11 @@ pub struct SyncLabel<'a> {
 /// What a mount does when Core no longer serves what it delivers,
 /// see [run_sync_loop].
 pub struct Revocation<P, C, F> {
-  /// Asks Core again for the mount's own subject (its filesystem,
-  /// its environments): an `Err` Core refuses it with
-  /// ([crate::api::refused]) confirms the revocation. A pass also
-  /// fails with a `404` when a file goes while it reads the tree,
-  /// which says nothing of the mount.
+  /// Asks Core again for the mount's own subject (its filesystem
+  /// and its `remote=` path in it, its environments): an `Err` Core
+  /// refuses it with ([crate::api::refused]) confirms the
+  /// revocation. A pass also fails with a `404` when a file goes
+  /// while it reads the tree, which says nothing of the mount.
   pub probe: P,
   /// Records the clear where a restart finds it ([Self::cleared]),
   /// then empties the target the way the shutdown does
@@ -177,8 +177,9 @@ pub struct Revocation<P, C, F> {
 ///
 /// A pass Core refuses for what the mount delivers (403 not
 /// granted, 404 gone: a revoked grant, a deleted environment or
-/// filesystem; see [revoked_by_core]) clears the target
-/// ([Revocation]) instead of serving the old secrets on: the
+/// filesystem, a `remote=` path which is not granted any more or
+/// went from the filesystem; see [revoked_by_core]) clears the
+/// target ([Revocation]) instead of serving the old secrets on: the
 /// application loader drops such an entry the same way. The clear
 /// is a change, so the change hooks run (restarting the apps into
 /// the empty target), once per refusal; the loop then waits for the
@@ -331,6 +332,11 @@ fn sync_loop(
           None
         }
       };
+      // Waiting does not bring a grant back: who waits for the
+      // mounts is told (the refused marker), until a pass syncs.
+      ready.refused(&format!(
+        "{desc}: Core refuses what the mount delivers (not granted, or gone) | {error}"
+      ));
       // The clear writes its record first, also when emptying the
       // target failed after it: the pass that syncs removes it.
       if changed.is_some() {
@@ -454,7 +460,10 @@ fn sync_loop(
 /// Whether a failed pass's `error` is Core refusing what the mount
 /// delivers ([crate::api::refused]: 403 not granted, 404 gone, the
 /// device itself not refused), confirmed by `probe` (see
-/// [Revocation::probe]): only then is the target cleared.
+/// [Revocation::probe]): only then is the target cleared. Its
+/// `remote=` path is among what it delivers: Core refuses the lookup
+/// of one it does not serve the same way
+/// ([NoRemotePath](crate::filesystem::NoRemotePath)).
 fn revoked_by_core(
   error: &anyhow::Error,
   probe: impl FnOnce() -> anyhow::Result<()>,
@@ -930,6 +939,14 @@ fn collide(mount: &Mount, other: &Mount) -> bool {
   nests(mount.mountpoint(), other.mountpoint())
 }
 
+/// Whether a mount failed because Core does not serve its `remote=`
+/// path ([NoRemotePath](crate::filesystem::NoRemotePath)): not in
+/// the filesystem, or not granted to the device.
+fn not_served(e: &anyhow::Error) -> bool {
+  e.downcast_ref::<crate::filesystem::NoRemotePath>()
+    .is_some()
+}
+
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// A mount that stays up at least this long is considered healthy,
@@ -983,7 +1000,8 @@ pub async fn mounts() -> anyhow::Result<()> {
   // A spec that failed to parse (a misspelled filesystem name, a
   // bad option) starts the count: its files will never appear
   // either, and exiting 0 for it would keep `restart: on-failure`
-  // from ever retrying. The parse step already logged which spec.
+  // from ever retrying. The parse step already logged which spec,
+  // and told the refused marker.
   let mut given_up = configured_specs.saturating_sub(mounts.len());
   let mut accepted = Vec::new();
   for (i, mount) in mounts.iter().enumerate() {
@@ -995,18 +1013,23 @@ pub async fn mounts() -> anyhow::Result<()> {
             || *other_i < i)
       })
     {
-      error!(
+      let refusing = format!(
         "Refusing to mount {} at {:?} | It is nested inside (or duplicates) the mountpoint {:?} of {}",
         mount.label(),
         mount.mountpoint(),
         other.mountpoint(),
         other.label()
       );
+      error!("{refusing}");
       // Nothing will ever appear at this mountpoint, so it counts
       // as a mount given up for good. The ready marker is dropped
-      // (a consumer waiting on it must not be told it is ready)
-      // and the process reports it when the others stop.
-      crate::ready::given_up();
+      // (a consumer waiting on it must not be told it is ready,
+      // and is told why by the refused marker) and the process
+      // reports it when the others stop.
+      crate::ready::given_up(
+        &format!("{} at {:?}", mount.label(), mount.mountpoint()),
+        &refusing,
+      );
       given_up += 1;
       continue;
     }
@@ -1051,8 +1074,12 @@ pub async fn mounts() -> anyhow::Result<()> {
             .downcast_ref::<crate::filesystem::Unrecoverable>()
             .is_some()
           {
-            error!("Giving up on {label} | {e:#}");
-            crate::ready::given_up();
+            let giving_up = format!("Giving up on {label} | {e:#}");
+            error!("{giving_up}");
+            crate::ready::given_up(
+              &format!("{label} at {:?}", mount.mountpoint()),
+              &giving_up,
+            );
             return true;
           }
           if crate::api::core_unreachable(&e) {
@@ -1060,7 +1087,17 @@ pub async fn mounts() -> anyhow::Result<()> {
             wait_for_link =
               mount.transport() == crate::options::Transport::Ws;
           } else {
-            error!("Failed to mount {label} | {e:#}")
+            let failed = format!("Failed to mount {label} | {e:#}");
+            error!("{failed}");
+            // A `remote=` path Core does not serve: who waits for
+            // the mounts is told (the refused marker) until the
+            // mount is up, as waiting brings neither the grant nor
+            // the path. A FUSE mount keeps looking for it from
+            // here. The synced kinds tell it from their sync loop,
+            // and wait there (see run_sync_loop).
+            if not_served(&e) {
+              ready.refused(&failed);
+            }
           }
         } else if !crate::should_shutdown() {
           warn!("Mount of {label} has finished unexpectedly")
@@ -1216,6 +1253,24 @@ pub(crate) mod tests {
       impl FnMut() -> anyhow::Result<()>,
     >,
   ) -> anyhow::Result<usize> {
+    hook_runs_of(
+      crate::ready::Token::reported("scripted"),
+      passes,
+      revocation,
+    )
+  }
+
+  /// [hook_runs] of the mount `ready` is the token of: what the
+  /// loop tells it is read from it.
+  fn hook_runs_of<'a>(
+    ready: &crate::ready::Token,
+    passes: Vec<ScriptedPass<'a>>,
+    revocation: Revocation<
+      impl FnMut() -> anyhow::Result<()>,
+      impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
+      impl FnMut() -> anyhow::Result<()>,
+    >,
+  ) -> anyhow::Result<usize> {
     let options = crate::tests::util::filesystem_options(
       PathBuf::from("/nonexistent/scripted"),
     );
@@ -1235,7 +1290,7 @@ pub(crate) mod tests {
       Transport::Ws,
       Duration::from_millis(5),
       &trigger,
-      crate::ready::Token::reported("scripted"),
+      ready,
       &mut SyncChanges::default(),
       |changes| {
         ran.set(ran.get() + 1);
@@ -1309,6 +1364,191 @@ pub(crate) mod tests {
     assert_eq!(runs, 2, "the clear and the refill");
     assert_eq!(records.get(), 1, "one clear per refusal");
     assert_eq!(forgotten.get(), 1, "the record goes once");
+  }
+
+  /// A mount whose `remote=` path Core does not serve is told to who
+  /// waits for the mounts, whatever the failure gathered on its way
+  /// up, and names the path. Any other failure is waited out.
+  #[test]
+  fn a_remote_path_which_is_not_served_is_told() {
+    let e = anyhow::anyhow!("Failed to find node at \"creds\"")
+      .context(crate::filesystem::NoRemotePath("creds".into()))
+      .context("Failed to fetch the remote tree");
+    assert!(not_served(&e));
+    assert!(
+      format!("{e:#}").contains(
+        "remote=\"creds\" is not in the filesystem, or not granted to this device"
+      ),
+      "{e:#}"
+    );
+    assert!(!not_served(&anyhow::anyhow!("boom")));
+    assert!(!not_served(
+      &anyhow::anyhow!("boom")
+        .context(crate::filesystem::Unrecoverable)
+    ));
+  }
+
+  /// A mount's `remote=` path Core no longer serves (the grant on it
+  /// went, the folder was deleted or renamed) is a revocation like
+  /// its filesystem's: the target is cleared, the hooks run, and who
+  /// waits for the mounts is told with the path. Core refuses the
+  /// lookup of the path (`404` not there, `403` not granted), which
+  /// the probe's second look confirms. A path which is back by then,
+  /// or a probe which fails otherwise, leaves the target as it is.
+  #[test]
+  fn a_remote_path_no_longer_served_clears_the_mount() {
+    // As the lookup of the path makes it (crate::filesystem::
+    // find_remote), under what a pass adds on its way up.
+    let unlisted = || {
+      cicada_client::answer_error(
+        cicada_client::reqwest::StatusCode::NOT_FOUND,
+        br#"{"error":"Failed to find Node with given parameters.","trace":[]}"#,
+      )
+      .context("Failed to find node at \"certs\"")
+      .context(crate::filesystem::NoRemotePath("certs".into()))
+    };
+    assert!(crate::api::refused(&unlisted()), "Core's own answer");
+    assert!(not_served(&unlisted()));
+    let clear = |changes: &mut SyncChanges| {
+      changes.remove_entry(Path::new(""), true);
+      Ok(())
+    };
+    let mut revoked = false;
+    assert!(matches!(
+      revocation(
+        &unlisted(),
+        &mut revoked,
+        || Err(unlisted()),
+        clear
+      ),
+      Revoked::Cleared(_)
+    ));
+    assert!(revoked);
+    // A folder below the root refused as the pass listed it (the
+    // grant went mid pass): the probe finds the root not served.
+    revoked = false;
+    assert!(matches!(
+      revocation(
+        &not_granted(),
+        &mut revoked,
+        || Err(unlisted()),
+        clear
+      ),
+      Revoked::Cleared(_)
+    ));
+    // The path is back at the second look, or Core is not there to
+    // ask: not a revocation.
+    revoked = false;
+    for probe in [(|| Ok(())) as fn() -> anyhow::Result<()>, || {
+      Err(anyhow::anyhow!("Core is unreachable"))
+    }] {
+      assert!(matches!(
+        revocation(&unlisted(), &mut revoked, probe, clear),
+        Revoked::No
+      ));
+    }
+    assert!(!revoked);
+
+    // In the loop: synced, the path goes, and comes back.
+    let ready = crate::ready::Token::reported("path");
+    let clears = std::cell::Cell::new(0);
+    let runs = hook_runs_of(
+      ready,
+      vec![
+        Box::new(refill),
+        Box::new(|_| Err(unlisted())),
+        Box::new(|_| {
+          let why = ready.refusal().expect("told of the path");
+          assert!(
+            why.contains("remote=\"certs\" is not in the filesystem"),
+            "{why}"
+          );
+          Err(unlisted())
+        }),
+        Box::new(refill),
+      ],
+      Revocation {
+        probe: || Err(unlisted()),
+        clear: |changes: &mut SyncChanges| {
+          clears.set(clears.get() + 1);
+          clear(changes)
+        },
+        cleared: false,
+        forget: || Ok(()),
+      },
+    )
+    .unwrap();
+    assert_eq!(runs, 2, "the clear and the refill");
+    assert_eq!(clears.get(), 1, "one clear while the path is gone");
+    assert_eq!(ready.refusal(), None);
+  }
+
+  /// A mount Core refuses says so to who waits for it (the refused
+  /// marker) from the first refused pass, the first one of a start
+  /// included, until a pass syncs. A pass which fails otherwise is
+  /// no refusal: waiting may still get that mount ready.
+  #[test]
+  fn a_refused_mount_says_so_until_it_syncs() {
+    let ready = crate::ready::Token::reported("refused");
+    let revocation = |granted: bool| Revocation {
+      probe: move || {
+        if granted { Ok(()) } else { Err(not_granted()) }
+      },
+      clear: |_: &mut SyncChanges| Ok(()),
+      cleared: false,
+      forget: || Ok(()),
+    };
+    hook_runs_of(
+      ready,
+      vec![
+        Box::new(|_| {
+          assert_eq!(ready.refusal(), None);
+          Err(not_granted())
+        }),
+        // Still refused: told once, with what Core said.
+        Box::new(|_| {
+          let why = ready.refusal().expect("told of the refusal");
+          assert!(
+            why.starts_with("[TEST] scripted: Core refuses"),
+            "{why}"
+          );
+          assert!(why.contains("secret:read"), "{why}");
+          Err(not_granted())
+        }),
+        // The grant is back.
+        Box::new(|changes| {
+          assert!(ready.refusal().is_some());
+          refill(changes)
+        }),
+        Box::new(|_| {
+          assert_eq!(ready.refusal(), None);
+          Ok(())
+        }),
+      ],
+      revocation(false),
+    )
+    .unwrap();
+    assert_eq!(ready.refusal(), None);
+
+    // A first pass which fails for anything else ends the loop for
+    // the caller's backoff, and tells nobody: Core failing, and a
+    // refusal the probe does not confirm (a file which went while
+    // the pass read the tree).
+    let ready = crate::ready::Token::reported("failing");
+    let failed = hook_runs_of(
+      ready,
+      vec![Box::new(|_| Err(anyhow::anyhow!("boom")))],
+      revocation(false),
+    );
+    assert!(failed.is_err());
+    assert_eq!(ready.refusal(), None);
+    let unconfirmed = hook_runs_of(
+      ready,
+      vec![Box::new(|_| Err(not_granted()))],
+      revocation(true),
+    );
+    assert!(unconfirmed.is_err());
+    assert_eq!(ready.refusal(), None);
   }
 
   /// A revocation clear's record outlives the process: the next

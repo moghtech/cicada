@@ -44,8 +44,17 @@ ENV CICADA_PRIVATE_KEY="file:/config/keys/cperiphery.key"
 # healthcheck reflects this container alone. Containers consuming the mounts
 # can wait with `depends_on: cperiphery: condition: service_healthy`.
 ENV CICADA_READY_MARKER="/run/cperiphery/ready"
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --start-interval=1s \
-  CMD test -f "${CICADA_READY_MARKER:-${CICADA_DEFAULT_MOUNT_ROOT:-/run/cicada}/.cicada-ready}"
+# The refused marker: there while waiting does not get the mounts ready
+# (Cicada refuses the device or a mount). The healthcheck waits for the
+# ready marker and fails at once on this one.
+ENV CICADA_REFUSED_MARKER="/run/cperiphery/refused"
+HEALTHCHECK --interval=5s --timeout=60s --start-period=1s --start-interval=1s --retries=1 \
+  CMD ready="${CICADA_READY_MARKER:-${CICADA_DEFAULT_MOUNT_ROOT:-/run/cicada}/.cicada-ready}"; \
+    refused="${CICADA_REFUSED_MARKER:-${CICADA_DEFAULT_MOUNT_ROOT:-/run/cicada}/.cicada-refused}"; \
+    until test -f "$ready"; do \
+      if test -f "$refused"; then cat "$refused"; exit 1; fi; \
+      sleep 0.2; \
+    done
 
 ENTRYPOINT [ "entrypoint.sh" ]
 CMD [ "cperiphery" ]

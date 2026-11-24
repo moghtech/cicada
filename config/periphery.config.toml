@@ -602,6 +602,26 @@ default_mount_root = "/run/cicada"
 ## Default: empty (`$default_mount_root/.cicada-ready`)
 # ready_marker = "/run/cicada/.cicada-ready"
 
+## Path of the refused marker file. It is there while waiting does
+## not get the mounts ready, and holds the reasons, one per line:
+## Cicada refuses the device (it does not know the device's key and
+## no onboarding or recovery key gets it in, the device is disabled
+## or outside its whitelist, Cicada is not configured with the
+## address the device uses, the onboarding token file can't be read),
+## Cicada refuses what a mount delivers (not granted, or not there,
+## its `remote=` path included), or a mount could not be set up. It is
+## removed once nothing is refused, on start and on shutdown. It is
+## never written while waiting may still help: Cicada can't be
+## reached, is rate limiting, or its clock differs. Who waits for the
+## ready marker stops waiting when this file is there. The path must
+## be as private to this periphery as the ready marker. The periphery
+## images set `CICADA_REFUSED_MARKER=/run/cperiphery/refused`, and
+## their healthcheck fails at once on that file (in a container change
+## it with the env var, like the ready marker).
+## Env: CICADA_REFUSED_MARKER
+## Default: empty (`$default_mount_root/.cicada-refused`)
+# refused_marker = "/run/cicada/.cicada-refused"
+
 ## Shut Periphery down on its own this long after every configured
 ## mount is ready (the moment the ready marker is written). The
 ## shutdown is the same as on SIGTERM: mounts with `clear=true` (the

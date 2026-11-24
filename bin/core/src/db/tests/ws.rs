@@ -538,11 +538,12 @@ async fn referenced_filesystems_resolve_each_reference() {
 /// published):
 /// - A policy write ([crate::ws::events::AccessChange]) sends the
 ///   catch-all event only to the devices whose mounts it grants or
-///   revokes a filesystem or environment for, never to a device
-///   outside the policy's groups (before or after the write), nor
-///   to one whose mounts are served the same (a grant of something
-///   it does not mount, a write toggle). Every resolution also
-///   replaces the connection's interest.
+///   revokes a filesystem or environment for, or a path entry
+///   inside a filesystem they mount, never to a device outside the
+///   policy's groups (before or after the write), nor to one whose
+///   mounts are served the same (a grant of something it does not
+///   mount, a write toggle). Every resolution also replaces the
+///   connection's interest.
 /// - The restore of an archived filesystem reaches, as its own
 ///   event, the devices mounting it (they keep the archived
 ///   filesystem in their interest), while writes to it announce
@@ -655,7 +656,9 @@ async fn ws_policy_change_suite() {
   assert!(pending(&conn_a).is_empty());
   assert!(pending(&conn_b).is_empty());
 
-  // A policy granting device a's mounts: device a only.
+  // A policy granting device a's mounts (a mount lists its files
+  // with `file:list`, and reads them with `file:read`): device a
+  // only.
   dispatch(WriteRequest::CreatePolicy(CreatePolicy {
     name: String::from("ws-pc-policy"),
     enabled: true,
@@ -664,6 +667,7 @@ async fn ws_policy_change_suite() {
     capabilities: Some(vec![
       Capability::SecretRead,
       Capability::FileRead,
+      Capability::FileList,
     ]),
     environments: scope(Some(vec![env_a.clone()])),
     filesystems: scope(Some(vec![fs_a.id.clone()])),
@@ -779,6 +783,62 @@ async fn ws_policy_change_suite() {
   assert_eq!(pending(&conn_a), all);
   assert_eq!(pending(&conn_b), all);
   dispatch(update(|u| u.enabled = Some(true))).await;
+  assert_eq!(pending(&conn_a), all);
+  assert_eq!(pending(&conn_b), all);
+
+  // ==== path entries inside a filesystem the devices mount ====
+
+  let entries = |filesystems: Vec<String>| {
+    WriteRequest::UpdatePolicy(UpdatePolicy {
+      id: policy.id.clone(),
+      name: None,
+      enabled: None,
+      groups: None,
+      roles: None,
+      capabilities: None,
+      environments: None,
+      filesystems: Some(filesystems),
+      encryption_keys: None,
+      providers: Default::default(),
+      managed_groups: Default::default(),
+    })
+  };
+  let folder =
+    |filesystem: &cicada_client::entities::filesystem::FilesystemRecord,
+     name: &str| format!("{}/{name}/*", filesystem.id.0);
+  // One folder of the first filesystem in place of the whole of
+  // it. Both devices mount it: it stays subscribed (a path entry
+  // reaches into it), and its mounts are served that folder alone.
+  dispatch(entries(vec![folder(&fs_a, "certs"), fs_b.id.0.clone()]))
+    .await;
+  assert_eq!(pending(&conn_a), all);
+  assert_eq!(pending(&conn_b), all);
+  assert!(
+    registry::lock(&conn_b.interest)
+      .filesystems
+      .contains(&fs_a.id.0)
+  );
+  // The grant moves to another folder: a `remote=certs` mount holds
+  // what its device reads no more, with nothing else to tell it.
+  dispatch(entries(vec![folder(&fs_a, "creds"), fs_b.id.0.clone()]))
+    .await;
+  assert_eq!(pending(&conn_a), all);
+  assert_eq!(pending(&conn_b), all);
+  // The same entries written again: served the same.
+  dispatch(entries(vec![folder(&fs_a, "creds"), fs_b.id.0.clone()]))
+    .await;
+  assert!(pending(&conn_a).is_empty());
+  assert!(pending(&conn_b).is_empty());
+  // A folder of the second filesystem, which device a alone mounts.
+  dispatch(entries(vec![
+    folder(&fs_a, "creds"),
+    folder(&fs_b, "conf"),
+  ]))
+  .await;
+  assert_eq!(pending(&conn_a), all);
+  assert!(pending(&conn_b).is_empty());
+  // Both whole again.
+  dispatch(entries(vec![fs_a.id.0.clone(), fs_b.id.0.clone()])).await;
   assert_eq!(pending(&conn_a), all);
   assert_eq!(pending(&conn_b), all);
 

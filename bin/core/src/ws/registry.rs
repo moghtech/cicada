@@ -17,7 +17,10 @@ use cicada_client::{
     ChangeEvent, CoreRequest, CoreWsFrame, KICK_SUPERSEDED,
     MountInfo, WsKick, WsRequest, WsResponse,
   },
-  entities::device::{DeviceId, DeviceRecord},
+  entities::{
+    capability::Capability,
+    device::{DeviceId, DeviceRecord},
+  },
 };
 use dashmap::DashMap;
 use mogh_error::{
@@ -77,6 +80,17 @@ pub struct Interest {
   /// `None` when a policy grants every environment
   /// (`environments = ["*"]`).
   pub permitted_environments: Option<HashSet<String>>,
+  /// How far the capabilities a mount reads files with (`file:list`
+  /// for the tree, `file:read` for the contents) reach into each
+  /// filesystem of [Self::filesystems], each entry behind its
+  /// capability: the filesystem's id when it is held whole, else the
+  /// path entries held in it as the policies state them
+  /// ([Access::reach_into]). A filesystem stays subscribed while one
+  /// path entry is held in it, so a write granting, moving or
+  /// revoking another shows here alone.
+  ///
+  /// [Access::reach_into]: crate::permission::Access::reach_into
+  pub file_reach: HashSet<(Capability, String)>,
 }
 
 impl Interest {
@@ -91,13 +105,15 @@ impl Interest {
   }
 
   /// Whether the two interests cover the same served contents:
-  /// the same filesystems and environments. The rest only steers
-  /// which future events match (the wildcard, the permitted set,
-  /// archived filesystems serving nothing), so an access change
-  /// altering only that changes nothing the device's mounts serve
+  /// the same filesystems, read as far into ([Self::file_reach]),
+  /// and the same environments. The rest only steers which future
+  /// events match (the wildcard, the permitted set, archived
+  /// filesystems serving nothing), so an access change altering
+  /// only that changes nothing the device's mounts serve
   /// ([super::events::AccessChange]).
   pub fn serves_same(&self, other: &Interest) -> bool {
     self.filesystems == other.filesystems
+      && self.file_reach == other.file_reach
       && self.environments == other.environments
   }
 
@@ -911,6 +927,47 @@ mod tests {
     ] {
       assert!(!base.serves_same(&changed));
       assert!(!changed.serves_same(&base));
+    }
+    // So is a path entry granted, moved or revoked inside a
+    // filesystem which stays subscribed: its mounts read other
+    // folders now, or the folder of a `remote=` mount no more.
+    let reach = |entries: &[(Capability, &str)]| Interest {
+      file_reach: entries
+        .iter()
+        .map(|(capability, entry)| (*capability, entry.to_string()))
+        .collect(),
+      ..interest(&["fs1"], &["env1"], false, Some(&["env1"]))
+    };
+    let certs = reach(&[
+      (Capability::FileRead, "fs1/certs/*"),
+      (Capability::FileList, "fs1/certs/*"),
+    ]);
+    assert!(certs.serves_same(&reach(&[
+      (Capability::FileList, "fs1/certs/*"),
+      (Capability::FileRead, "fs1/certs/*"),
+    ])));
+    for changed in [
+      // Moved to another folder.
+      reach(&[
+        (Capability::FileRead, "fs1/creds/*"),
+        (Capability::FileList, "fs1/creds/*"),
+      ]),
+      // One more folder.
+      reach(&[
+        (Capability::FileRead, "fs1/certs/*"),
+        (Capability::FileRead, "fs1/creds/*"),
+        (Capability::FileList, "fs1/certs/*"),
+      ]),
+      // The whole filesystem.
+      reach(&[
+        (Capability::FileRead, "fs1"),
+        (Capability::FileList, "fs1"),
+      ]),
+      // The listing gone, the contents still held.
+      reach(&[(Capability::FileRead, "fs1/certs/*")]),
+    ] {
+      assert!(!certs.serves_same(&changed));
+      assert!(!changed.serves_same(&certs));
     }
   }
 

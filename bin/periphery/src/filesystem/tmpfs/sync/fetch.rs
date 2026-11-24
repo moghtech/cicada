@@ -3,13 +3,12 @@
 
 use std::{
   collections::{HashMap, HashSet},
-  ffi::OsStr,
-  path::{Component, Path, PathBuf},
+  path::{Path, PathBuf},
 };
 
 use anyhow::Context as _;
 use cicada_client::{
-  api::read::{FindNodeWithPath, GetFilesystem, GetNode, ListNodes},
+  api::read::{GetFilesystem, GetNode, ListNodes},
   entities::{
     InterpolationMode, Iso8601Timestamp,
     node::{NodeKind, NodeListItem},
@@ -18,6 +17,7 @@ use cicada_client::{
 
 use super::{Node, Remote, RemoteNode, RemoteTree};
 use crate::filesystem::{
+  find_remote, has_components,
   safe::MAX_DEPTH,
   tmpfs::{DEFAULT_FILE_PERM, DEFAULT_FOLDER_PERM},
 };
@@ -210,12 +210,32 @@ pub(crate) fn scope(
   })
 }
 
+/// The node at a synced mount's `remote=` path, by its metadata
+/// (see [find_remote]). Without interpolation: the node may be a
+/// file, whose interpolated size Core would read its contents for.
+pub(crate) fn root_item(
+  options: &FilesystemMountOptions,
+  path: &Path,
+) -> anyhow::Result<NodeListItem> {
+  find_remote(
+    options.transport,
+    &options.filesystem,
+    path,
+    false,
+    &[],
+  )
+}
+
 /// Asks Core for what a filesystem mount delivers again, metadata
-/// only: the filesystem, and with `interpolated` its environments'
-/// fingerprint. The probe confirming a refusal (see
-/// [crate::mount::Revocation]): a pass also fails with a `404` for
-/// a file gone while it read the tree, which says nothing of the
-/// mount.
+/// only: the filesystem, with `interpolated` its environments'
+/// fingerprint, and the mount's root as a pass reaches it first (the
+/// node at its `remote=` path, see [find_remote], and the first
+/// entry of the folder there, or of the filesystem's root). The probe
+/// confirming a refusal (see [crate::mount::Revocation]): a pass
+/// also fails with a `404` for a file gone while it read the tree,
+/// which says nothing of the mount. A device may list a filesystem
+/// and hold nothing of its files, or nothing at the path any more:
+/// the filesystem alone would not tell.
 pub(crate) fn probe(
   options: &FilesystemMountOptions,
 ) -> anyhow::Result<()> {
@@ -230,6 +250,23 @@ pub(crate) fn probe(
       &options.environments,
     )?;
   }
+  let root = match &options.remote_path {
+    Some(path) if has_components(path) => {
+      let item = root_item(options, path)?;
+      if matches!(item.kind, NodeKind::File) {
+        // The one file is the whole mount, and it is listed.
+        return Ok(());
+      }
+      item.inode
+    }
+    _ => 1,
+  };
+  crate::api(options.transport)
+    .read(ListNodes {
+      limit: Some(1),
+      ..ListNodes::all(options.filesystem.clone(), root)
+    })
+    .context("Failed to list the mount's root")?;
   Ok(())
 }
 
@@ -246,50 +283,6 @@ pub(super) fn node_mode(kind: NodeKind, perm: Option<u16>) -> u32 {
     NodeKind::Folder => DEFAULT_FOLDER_PERM,
   };
   perm.map_or(default, |perm| u32::from(perm) & 0o7777)
-}
-
-pub(crate) fn has_components(path: &Path) -> bool {
-  path
-    .components()
-    .any(|component| matches!(component, Component::Normal(_)))
-}
-
-/// Locates the node at `path` without reading its contents (every
-/// direct node lookup returns file contents): the parent folder is
-/// looked up, and the node picked out of its listing.
-pub(crate) fn find_item(
-  options: &FilesystemMountOptions,
-  path: &Path,
-) -> anyhow::Result<NodeListItem> {
-  let name = path
-    .file_name()
-    .and_then(OsStr::to_str)
-    .with_context(|| format!("Invalid path {path:?}"))?;
-  let parent = match path.parent() {
-    Some(parent) if has_components(parent) => {
-      crate::api(options.transport)
-        .read(FindNodeWithPath {
-          filesystem: options.filesystem.clone(),
-          path: parent.to_path_buf(),
-          interpolated: false,
-          environments: Vec::new(),
-        })
-        .with_context(|| {
-          format!("Failed to find node at {parent:?}")
-        })?
-        .inode
-    }
-    _ => 1,
-  };
-  crate::api(options.transport)
-    .read(ListNodes {
-      terms: vec![name.to_string()],
-      ..ListNodes::all(options.filesystem.clone(), parent)
-    })
-    .with_context(|| format!("Failed to find node at {path:?}"))?
-    .into_iter()
-    .find(|item| item.name == name)
-    .with_context(|| format!("Failed to find node at {path:?}"))
 }
 
 /// The contents of a listed file: from the cache when current,
@@ -360,7 +353,7 @@ pub(super) fn fetch(
   let root_inode = if let Some(path) = &options.remote_path
     && has_components(path)
   {
-    let item = find_item(options, path)?;
+    let item = root_item(options, path)?;
     if matches!(item.kind, NodeKind::File) {
       let node = fetch_file(options, cache, &item, path)?;
       seen.insert(item.id.0.clone());

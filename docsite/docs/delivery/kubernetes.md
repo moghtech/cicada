@@ -477,7 +477,7 @@ spec:
       startupProbe:
         exec: { command: ["test", "-f", "/run/cperiphery/ready"] }
         periodSeconds: 1
-        failureThreshold: 300
+        failureThreshold: 15
       volumeMounts:
         - { name: cicada, mountPath: /run/cicada }
         - {

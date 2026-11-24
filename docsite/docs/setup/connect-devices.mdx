@@ -130,11 +130,8 @@ services:
         condition: service_healthy
 ```
 
-- The check tests a ready marker on a container-local path (`CICADA_READY_MARKER=/run/cperiphery/ready`).
-- Cicada connectivity is not part of the health check. Mounts keep their last-synced contents through temporary connection issues. Device liveness is always visible in the UI.
-
 :::info
-Services / containers with `read_only: true` need to give the ready marker path a writable tmpfs (`tmpfs: [/run/cperiphery]`) for the healthcheck to work.
+Services / containers with `read_only: true` need to give the marker directory a writable tmpfs (`tmpfs: [/run/cperiphery]`) for the healthcheck to work.
 :::
 
 ### Auto Shutdown
@@ -269,14 +266,16 @@ ExecStart=/usr/local/bin/cperiphery
 Environment=CICADA_CONFIG_PATH=/etc/cicada/periphery.config.toml
 # Disable logging colors
 Environment=CICADA_LOGGING_ANSI=false
-# Use a fresh ready marker directory on every start, removed on stop
+# Use a fresh marker directory on every start, removed on stop
 RuntimeDirectory=cperiphery
 Environment=CICADA_READY_MARKER=/run/cperiphery/ready
-# Only report started once every mount has completed its first sync
-ExecStartPost=/bin/sh -c 'until [ -e /run/cperiphery/ready ]; do sleep 1; done'
+Environment=CICADA_REFUSED_MARKER=/run/cperiphery/refused
+# Only report started once every mount has completed its first sync.
+# Fail the start immediately if Cicada refuses the device or a mount.
+ExecStartPost=/bin/sh -c 'until [ -e /run/cperiphery/ready ]; do [ -e /run/cperiphery/refused ] && exit 1; sleep 1; done'
 TimeoutStartSec=120
 Restart=on-failure
-RestartSec=5
+RestartSec=15
 
 [Install]
 WantedBy=multi-user.target
@@ -290,6 +289,7 @@ Apart from running outside of a container, Periphery in systemd behaves the same
 
 - Enable it with `systemctl enable --now cperiphery`, and follow the logs with `journalctl -u cperiphery -f`.
 - Services reading the mounted files add `Wants=cperiphery.service` and `After=cperiphery.service` to their `[Unit]` section, so they start once their files are in place, like the [healthcheck](#healthcheck) with `depends_on`. A mount that never gets ready fails the start after `TimeoutStartSec`, and the unit restarts.
+- The refused marker fails the start immediately when Cicada refuses the device or a mount due to some misconfiguration. The unit restarts after `RestartSec`. Keep it at 15 or more, as faster restarts of a refused device can trigger the rate limiter.
 - Periphery runs as root, since mounting a tmpfs and handing files to another `uid=` both need it. Leave out systemd's filesystem sandboxing (`ProtectSystem=`, `PrivateTmp=`, `ReadWritePaths=`, and the like). These give the service its own mount namespace, and tmpfs or FUSE mounts made inside it never reach the applications.
 - The private key file is generated on first run if missing. `private_key` defaults to `file:/etc/cicada/keys/cperiphery.key`. The Docker images use `file:/config/keys/cperiphery.key`.
 - `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`.

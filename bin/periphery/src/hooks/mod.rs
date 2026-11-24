@@ -457,10 +457,11 @@ fn event_mounts<'a>(
       mount: MountRef::filesystem(options),
       filesystem: options.filesystem.clone(),
       interpolated: options.interpolated,
+      // As the mount reads it: `/` and `.` are the root.
       path: options
         .remote_path
         .clone()
-        .filter(|path| path.components().count() > 0),
+        .filter(|path| crate::filesystem::has_components(path)),
       transport: options.transport,
       last: Mutex::default(),
     })

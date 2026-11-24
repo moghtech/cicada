@@ -110,10 +110,23 @@ fn resolve_filesystem_mount_options() -> Vec<FilesystemMountOptions> {
   filesystem_specs()
     .flat_map(|filesystem_spec| {
       FilesystemMountOptions::parse(filesystem_spec, &filesystems)
-        .inspect_err(|e| warn!("Failed to parse options from filesystem spec: '{filesystem_spec}' | {e:#}"))
+        .inspect_err(|e| unparsed("filesystem", filesystem_spec, e))
         .ok()
     })
     .collect()
+}
+
+/// A mount spec which could not be parsed (a bad option, a
+/// filesystem Core does not list for this device): logged, and told
+/// to who waits for the mounts ([crate::ready::refused]). The specs
+/// are read once, at the start: its files never appear, whatever
+/// changes on Core, until Periphery starts again.
+fn unparsed(kind: &str, spec: &str, e: &anyhow::Error) {
+  let failed = format!(
+    "Failed to parse options from {kind} spec: '{spec}' | {e:#}"
+  );
+  warn!("{failed}");
+  crate::ready::refused(&format!("{kind} spec {spec}"), &failed);
 }
 
 /// The mount options, only if they have already been loaded.
@@ -138,7 +151,9 @@ pub fn environment_mount_options()
       environment_specs()
         .flat_map(|environment_spec| {
           EnvironmentMountOptions::parse(environment_spec)
-            .inspect_err(|e| warn!("Failed to parse options from environment spec: '{environment_spec}' | {e:#}"))
+            .inspect_err(|e| {
+              unparsed("environment", environment_spec, e)
+            })
             .ok()
         })
         .collect()

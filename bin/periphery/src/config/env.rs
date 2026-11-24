@@ -32,7 +32,7 @@ pub(super) fn loader_env() -> LoaderEnv {
 /// and the path, uppercased (`logging.level` is
 /// `CICADA_LOGGING_LEVEL`). Listed rather than derived from the
 /// config type, which doesn't serialize.
-const FIELDS: [&str; 44] = [
+const FIELDS: [&str; 45] = [
   "address",
   "tls_insecure_skip_verify",
   "connect_timeout_secs",
@@ -59,6 +59,7 @@ const FIELDS: [&str; 44] = [
   "default_mount_root_user",
   "default_mount_root_group",
   "ready_marker",
+  "refused_marker",
   "auto_shutdown",
   "run_without_mounts",
   "container_host",
@@ -192,6 +193,7 @@ mod tests {
       default_mount_root_user,
       default_mount_root_group,
       ready_marker,
+      refused_marker,
       auto_shutdown,
       run_without_mounts,
       logging,
@@ -322,6 +324,7 @@ mod tests {
     "CICADA_DEFAULT_MOUNT_ROOT_USER" = "1000" => |c| c.default_mount_root_user == "1000";
     "CICADA_DEFAULT_MOUNT_ROOT_GROUP" = "1001" => |c| c.default_mount_root_group == "1001";
     "CICADA_READY_MARKER" = "/env/ready" => |c| c.ready_marker == Path::new("/env/ready");
+    "CICADA_REFUSED_MARKER" = "/env/refused" => |c| c.refused_marker == Path::new("/env/refused");
     "CICADA_AUTO_SHUTDOWN" = "30s" => |c| c.auto_shutdown == "30s";
     "CICADA_RUN_WITHOUT_MOUNTS" = "true" => |c| c.run_without_mounts;
     "CICADA_CONTAINER_HOST" = "tcp://proxy:2375" => |c| c.container_host == "tcp://proxy:2375";

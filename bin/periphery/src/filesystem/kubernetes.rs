@@ -25,8 +25,9 @@ use cicada_client::{
 use zeroize::Zeroizing;
 
 use crate::{
-  filesystem::tmpfs::sync::fetch::{
-    Scope, check_decrypted, find_item, has_components, scope,
+  filesystem::{
+    has_components,
+    tmpfs::sync::fetch::{Scope, check_decrypted, root_item, scope},
   },
   hooks::SyncChanges,
   kubernetes::{self, ObjectEntry, ObjectTarget},
@@ -211,7 +212,7 @@ fn fetch(
   let mut seen = HashSet::new();
   let parent = match &options.remote_path {
     Some(path) if has_components(path) => {
-      let item = find_item(options, path)?;
+      let item = root_item(options, path)?;
       if matches!(item.kind, NodeKind::File) {
         // The one file is the whole mount: with no key for it the
         // pass fails, rather than empty the object of its keys.

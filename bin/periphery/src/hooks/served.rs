@@ -19,7 +19,7 @@ use std::{os::unix::ffi::OsStrExt as _, path::PathBuf};
 
 use anyhow::Context as _;
 use cicada_client::{
-  api::read::{FindNodeWithPath, GetFilesystem, ListNodes},
+  api::read::{GetFilesystem, ListNodes},
   entities::node::NodeKind,
 };
 use sha2::Digest as _;
@@ -80,14 +80,16 @@ fn listing(mount: &EventMount) -> anyhow::Result<Vec<u8>> {
       .context("Failed to get filesystem")?;
     hasher.update(format!("{:?}\0", filesystem.interpolation));
   }
-  let folder = api
-    .read(FindNodeWithPath {
-      filesystem: mount.filesystem.clone(),
-      path: path.clone(),
-      interpolated: false,
-      environments: Vec::new(),
-    })
-    .with_context(|| format!("Failed to find node at {path:?}"))?;
+  // By its metadata, as the mount finds its root: a device granted
+  // the folder's contents (`<folder>/*`) lists the folder, and may
+  // not read it by path. A look which fails counts as a change.
+  let folder = crate::filesystem::find_remote(
+    mount.transport,
+    &mount.filesystem,
+    path,
+    false,
+    &[],
+  )?;
   hasher.update(format!(
     "{:?}|{:?}|{:?}\0",
     folder.perm, folder.interpolation, folder.updated_at

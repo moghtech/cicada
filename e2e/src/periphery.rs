@@ -24,7 +24,8 @@ pub struct PeripheryOptions {
   /// The onboarding credential's config lines (`onboarding_key =
   /// ...` or `onboarding_token = "file:..."`), and the mounts and
   /// hooks: appended to the config the harness writes (the key file,
-  /// mount root, ready marker and logging are the harness's).
+  /// mount root, ready and refused markers and logging are the
+  /// harness's).
   pub config: String,
   /// Extra environment variables (`CICADA_ONBOARDING_KEY_FILE`, say).
   pub env: Vec<(String, String)>,
@@ -42,7 +43,7 @@ pub fn key_file(scratch: &Path, name: &str) -> PathBuf {
 /// A running Periphery, stopped when dropped.
 pub struct Periphery {
   pub name: String,
-  /// Where the config, key, mounts, ready marker and log are.
+  /// Where the config, key, mounts, markers and log are.
   pub scratch: PathBuf,
   child: Child,
 }
@@ -50,8 +51,8 @@ pub struct Periphery {
 impl Periphery {
   /// Starts the process. The device key file is kept across starts
   /// of the same `name` in one run (a pod coming back with its
-  /// volume); the ready marker is removed first, so readiness is
-  /// this start's.
+  /// volume); the markers are removed first, so readiness (or a
+  /// refusal) is this start's.
   pub fn start(
     options: PeripheryOptions,
   ) -> anyhow::Result<Periphery> {
@@ -60,9 +61,11 @@ impl Periphery {
       std::fs::create_dir_all(scratch.join(dir))?;
     }
     let ready = scratch.join("ready");
+    let refused = scratch.join("refused");
     let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_file(&refused);
     let config = format!(
-      "address = {:?}\ndevice_name = {:?}\nprivate_key = {:?}\ndefault_mount_root = {:?}\nready_marker = {:?}\nlogging.ansi = false\n{}",
+      "address = {:?}\ndevice_name = {:?}\nprivate_key = {:?}\ndefault_mount_root = {:?}\nready_marker = {:?}\nrefused_marker = {:?}\nlogging.ansi = false\n{}",
       options.address,
       options.name,
       format!(
@@ -71,6 +74,7 @@ impl Periphery {
       ),
       scratch.join("root").display().to_string(),
       ready.display().to_string(),
+      refused.display().to_string(),
       options.config,
     );
     let config_path = scratch.join("periphery.config.toml");
@@ -106,6 +110,12 @@ impl Periphery {
   /// Whether every mount completed its first sync.
   pub fn ready(&self) -> bool {
     self.scratch.join("ready").exists()
+  }
+
+  /// Why waiting does not get the mounts ready, while that is so:
+  /// what the refused marker holds.
+  pub fn refused(&self) -> Option<String> {
+    std::fs::read_to_string(self.scratch.join("refused")).ok()
   }
 
   /// Waits for the ready marker, for `timeout` at most.

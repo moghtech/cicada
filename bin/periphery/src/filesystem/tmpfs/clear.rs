@@ -4,7 +4,7 @@ use crate::{
   config::periphery_config,
   filesystem::{
     safe::{Dir, Kind, truncate_file},
-    target::{Target, on_tmpfs, truncate_files},
+    target::{Target, missing, on_tmpfs, truncate_files},
   },
 };
 
@@ -30,6 +30,12 @@ pub fn clear(mountpoint: &Path) {
 fn clear_below(mountpoint: &Path, root: &Path) {
   let target = match Target::resolve(mountpoint, root) {
     Ok(target) => target,
+    // No sync ever reached the target (a mount Core refused from
+    // its start): nothing was written there.
+    Err(e) if missing(&e) => {
+      debug!("[TMPFS] Nothing to clear at {mountpoint:?}");
+      return;
+    }
     Err(e) => {
       warn!(
         "[TMPFS] Failed to reach {mountpoint:?}, not clearing | {e:#}"
@@ -116,6 +122,33 @@ fn remove_base(dir: &Dir, name: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A target no sync ever reached holds nothing to clear: a mount
+  /// Core refused from its start is cleared before its directory was
+  /// ever made (the target is only made once its source is known).
+  /// The clear leaves it at that, and makes nothing on the way. A
+  /// file in the way is another matter, and no missing directory.
+  #[test]
+  fn a_target_never_reached_holds_nothing_to_clear() {
+    let base = crate::tests::util::temp_root("clear-never-reached");
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let target = root.join("conf/certs");
+    let e = Target::resolve(&target, &root).err().unwrap();
+    assert!(missing(&e), "{e:#}");
+    clear_below(&target, &root);
+    assert!(!root.join("conf").exists());
+
+    std::fs::write(root.join("file"), "kept").unwrap();
+    let e = Target::resolve(&root.join("file/certs"), &root)
+      .err()
+      .unwrap();
+    assert!(!missing(&e), "{e:#}");
+    clear_below(&root.join("file/certs"), &root);
+    assert_eq!(std::fs::read(root.join("file")).unwrap(), b"kept");
+
+    std::fs::remove_dir_all(&base).unwrap();
+  }
 
   /// The shutdown clear reaches its target the way a sync does: a
   /// symlink below the root, on the way or at the target, is never

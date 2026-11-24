@@ -17,7 +17,7 @@
 
 use std::{
   sync::{
-    Mutex, MutexGuard, TryLockError,
+    Arc, Mutex, MutexGuard, TryLockError,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
   time::{Duration, Instant},
@@ -25,6 +25,7 @@ use std::{
 
 use http::StatusCode;
 use mogh_error::anyhow::{self, anyhow};
+use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 use super::Device;
@@ -323,6 +324,15 @@ impl Denied {
   fn is_answer(&self) -> bool {
     !matches!(self, Denied::Unreachable(_) | Denied::Other(_))
   }
+
+  /// Whether it may end without anybody acting on it: the rate
+  /// limit ends with its window, and clocks which differ agree once
+  /// the device's is set (at boot it may not be yet). Who waits for
+  /// the device may get it by waiting, so they are not told of a
+  /// refusal ([Device::refusal]).
+  fn may_pass(&self) -> bool {
+    matches!(self, Denied::RateLimited | Denied::ClockSkew(_))
+  }
 }
 
 /// How an attempt to regain access ended which another caller (or
@@ -416,6 +426,10 @@ pub(crate) struct AccessState {
   /// ago: who asks next learns nothing by asking again
   /// ([Device::note_refusal], [Device::regain_access]).
   standing: Mutex<Option<Standing>>,
+  /// How the last attempt to regain access ended, where Core's
+  /// answer ended it, for whoever follows [Device::refusal]. Changed
+  /// together with `refused`: there is none while that is false.
+  refusal: watch::Sender<Option<Arc<str>>>,
   /// The tests' clock runs ahead of the real one by this much.
   #[cfg(test)]
   ahead: Mutex<Duration>,
@@ -436,7 +450,7 @@ impl Device {
   /// or the device was registered (onboarding).
   pub(crate) fn access_changed(&self) {
     self.access.epoch.fetch_add(1, Ordering::SeqCst);
-    self.access.refused.store(false, Ordering::SeqCst);
+    self.not_refused();
     self.access.one_at_a_time.store(false, Ordering::SeqCst);
     self.access.new_key.store(false, Ordering::SeqCst);
   }
@@ -449,12 +463,58 @@ impl Device {
     self.access.refused.load(Ordering::SeqCst)
   }
 
+  /// Why Core refuses the device, while it does and only an
+  /// operator can change that: how the device's last attempt to
+  /// regain access ended (Core doesn't know its key and takes no
+  /// onboarding key of its own, the device is disabled, Core is not
+  /// configured with its address, the onboarding token can't be
+  /// read from its file), as the attempt logged it. `None`
+  /// until Core answered such an attempt, and again from when Core
+  /// takes the device: it welcomes the websocket, takes a request
+  /// under the device key, or registers another key. Nothing
+  /// changes either way while waiting may still help: Core gives no
+  /// answer (it can't be reached, or fails), is rate limiting, or
+  /// goes by another time. For an owner which tells the two apart
+  /// to others, as Periphery's refused marker does.
+  pub fn refusal(&self) -> watch::Receiver<Option<Arc<str>>> {
+    self.access.refusal.subscribe()
+  }
+
+  /// An attempt to regain access for the key of `epoch` ended with
+  /// Core's refusal, `why`: whoever follows [Self::refusal] is told.
+  /// Unless the device signs with another key by now (a recovery
+  /// registered it, and failed after): the refusal was of the key
+  /// before. Looked at under the lock [Self::not_refused] takes, so
+  /// a key which changes meanwhile ends what is told here.
+  fn refused_with(&self, epoch: u64, why: &str) {
+    self.access.refusal.send_if_modified(|refusal| {
+      if epoch != self.access_epoch() {
+        return false;
+      }
+      self.access.refused.store(true, Ordering::SeqCst);
+      if refusal.as_deref() == Some(why) {
+        return false;
+      }
+      *refusal = Some(Arc::from(why));
+      true
+    });
+  }
+
+  /// Core refuses the device no longer, as far as known: whoever
+  /// follows [Self::refusal] is told.
+  fn not_refused(&self) {
+    self.access.refusal.send_if_modified(|refusal| {
+      self.access.refused.store(false, Ordering::SeqCst);
+      refusal.take().is_some()
+    });
+  }
+
   /// Core took the device as it is (it welcomed the websocket, or a
   /// request under the device key): whatever it refused before, it
   /// does not now.
   pub(crate) fn access_granted(&self) {
     let mut holding = self.holding_lock();
-    self.access.refused.store(false, Ordering::SeqCst);
+    self.not_refused();
     self.access.one_at_a_time.store(false, Ordering::SeqCst);
     self.access.new_key.store(false, Ordering::SeqCst);
     *holding = None;
@@ -800,7 +860,7 @@ impl Device {
     if held || epoch != self.access_epoch() {
       return;
     }
-    self.access.refused.store(false, Ordering::SeqCst);
+    self.not_refused();
     self.access.one_at_a_time.store(false, Ordering::SeqCst);
     let mut standing = self.standing_lock();
     if standing.as_ref().is_some_and(|said| said.epoch == epoch) {
@@ -1046,7 +1106,11 @@ impl Device {
         // it stands on, for a caller which doesn't wait by itself.
         // Unless it is about a key the device signed with before.
         if denied.is_answer() && epoch == self.access_epoch() {
-          self.access.refused.store(true, Ordering::SeqCst);
+          if denied.may_pass() {
+            self.access.refused.store(true, Ordering::SeqCst);
+          } else {
+            self.refused_with(epoch, &denied.to_string());
+          }
           self.keep_standing(epoch, ATTEMPT_STANDS);
         }
         return Err(denied.into());
@@ -1064,10 +1128,11 @@ impl Device {
       return Err(Stands(failure).into());
     }
     let regained = self.recover_or_onboard(expired, epoch);
-    self
-      .access
-      .refused
-      .store(regained.is_err(), Ordering::SeqCst);
+    if regained.is_ok() {
+      self.not_refused();
+    } else {
+      self.access.refused.store(true, Ordering::SeqCst);
+    }
     if let Err(e) = &regained {
       if unanswered(e) {
         // A Core which could not be reached, or failed, refused
@@ -1103,12 +1168,20 @@ impl Device {
         } else {
           Denied::Unknown
         };
-        self.stand(
-          epoch,
-          denied,
-          Some(format!("{e:#}")),
-          ATTEMPT_STANDS,
-        );
+        let failure = format!("{e:#}");
+        // Core's refusal, for whoever follows it. A recovery which
+        // may have gone through was not refused (no answer came),
+        // and a refusal which may pass is waited out, whichever
+        // request of the attempt got it. An onboarding token file
+        // which can't be read, or is empty, is told like a refusal:
+        // nothing brings the token but whoever configured the file.
+        let waited_out = e.is::<MayHaveGoneThrough>()
+          || e.downcast_ref::<Denied>().is_some_and(Denied::may_pass)
+          || Denied::answer(e).is_some_and(|said| said.may_pass());
+        if !waited_out {
+          self.refused_with(epoch, &failure);
+        }
+        self.stand(epoch, denied, Some(failure), ATTEMPT_STANDS);
       }
     }
     regained
@@ -1516,6 +1589,144 @@ mod tests {
       None,
     );
     assert!(!device.refusal_stands() && !device.access_refused());
+  }
+
+  /// Who follows [Device::refusal] is told of an attempt to regain
+  /// access which Core's answer ended, with how it ended, until Core
+  /// takes the device or another key is registered. A Core which
+  /// gives no answer is not one which refuses: nothing is told.
+  #[test]
+  fn a_refusal_is_told_until_core_takes_the_device() {
+    let told = |device: &Device| {
+      device.refusal().borrow().as_deref().map(String::from)
+    };
+    // Core can't be reached: the onboarding gets no answer.
+    let waiting = device_with(
+      &unreachable_core(),
+      generate().private.into_inner(),
+      None,
+      Some("O_onboard_O"),
+    );
+    let epoch = waiting.access_epoch();
+    assert_eq!(told(&waiting), None);
+    let e =
+      waiting.regain_access(Denied::Unknown, epoch).unwrap_err();
+    assert!(unanswered(&e), "{e:#}");
+    assert_eq!(told(&waiting), None);
+    // Nor did a Core which could not be asked about the key, or
+    // one whose refusal may pass with the wait: the rate limit,
+    // clocks which differ.
+    for denied in [
+      Denied::Unreachable(anyhow!("down")),
+      Denied::Other(anyhow!("boom")),
+      Denied::RateLimited,
+      Denied::ClockSkew(anyhow!("4000ms")),
+    ] {
+      waiting.time_passes();
+      waiting.access_granted();
+      let held = denied.is_answer();
+      let _ = waiting.regain_access(denied, epoch);
+      assert_eq!(told(&waiting), None);
+      // An answer of Core is held against the device all the same:
+      // the websocket supervisor asks over http first.
+      assert_eq!(waiting.access_refused(), held);
+    }
+
+    // Core's answer about the device ends the attempt: told as it
+    // is, once.
+    let device = device(
+      &unreachable_core(),
+      generate().private.into_inner(),
+      None,
+    );
+    let epoch = device.access_epoch();
+    let mut refusal = device.refusal();
+    assert!(!refusal.has_changed().unwrap());
+    device.answered(epoch, &Denied::Disabled);
+    assert_eq!(told(&device), None);
+    let _ = device.regain_access(Denied::Disabled, epoch);
+    assert_eq!(
+      told(&device).as_deref(),
+      Some("This device is disabled on Cicada Core")
+    );
+    assert!(refusal.has_changed().unwrap());
+    refusal.mark_unchanged();
+    let _ = device.regain_access(Denied::Disabled, epoch);
+    assert!(!refusal.has_changed().unwrap());
+    // Core welcomes the device: refused no longer.
+    device.access_granted();
+    assert_eq!(told(&device), None);
+    assert!(refusal.has_changed().unwrap());
+
+    // A key Core does not know, and nothing to onboard with: how
+    // the attempt ended is what is told, also to who asks while
+    // that stands.
+    device.time_passes();
+    let e = device.regain_access(Denied::Unknown, epoch).unwrap_err();
+    let failure = format!("{e:#}");
+    assert!(failure.contains("no onboarding key"), "{failure}");
+    assert_eq!(told(&device), Some(failure.clone()));
+    let e = device.regain_access(Denied::Unknown, epoch).unwrap_err();
+    assert!(e.is::<Stands>(), "{e:#}");
+    assert_eq!(told(&device), Some(failure));
+    // An attempt without an answer after it leaves what Core said.
+    device.time_passes();
+    let _ = device
+      .regain_access(Denied::Unreachable(anyhow!("down")), epoch);
+    assert!(told(&device).is_some());
+    // Another key is registered: the refusal was of the one before,
+    // and so is an answer which arrives late, or an attempt which
+    // ends after it registered the key (a recovery whose last step
+    // failed).
+    device.access_changed();
+    assert_eq!(told(&device), None);
+    let _ = device.regain_access(Denied::Disabled, epoch);
+    assert_eq!(told(&device), None);
+    device.refused_with(epoch, "Device recovery failed");
+    assert_eq!(told(&device), None);
+    assert!(!device.access_refused());
+    // A request Core takes under the key ends a refusal too.
+    let epoch = device.access_epoch();
+    device.answered(epoch, &Denied::Disabled);
+    let _ = device.regain_access(Denied::Disabled, epoch);
+    assert!(told(&device).is_some());
+    device.time_passes();
+    device.taken(epoch);
+    assert_eq!(told(&device), None);
+
+    // An onboarding token file which is not there, or empty: nothing
+    // was presented to Core, and waiting does not write the file.
+    // The attempt waits like one Core refused, and is told like one.
+    let token =
+      temp_key_path("refusal-token").with_file_name("token");
+    let unwritten = Device::new(
+      crate::device::DeviceConfig {
+        address: unreachable_core(),
+        private_key: generate().private.into_inner(),
+        onboarding_token: Some(format!("file:{}", token.display())),
+        device_name: String::from("test-device"),
+        ..Default::default()
+      },
+      crate::device::Shutdown::new(),
+    )
+    .unwrap();
+    for contents in [None, Some("\n")] {
+      if let Some(contents) = contents {
+        std::fs::write(&token, contents).unwrap();
+      }
+      unwritten.time_passes();
+      let e = unwritten
+        .regain_access(Denied::Unknown, unwritten.access_epoch())
+        .unwrap_err();
+      assert!(format!("{e:#}").contains("onboarding token"), "{e:#}");
+      assert!(!unanswered(&e), "{e:#}");
+      assert!(
+        told(&unwritten)
+          .is_some_and(|why| why.contains("onboarding token")),
+        "{:?}",
+        told(&unwritten)
+      );
+    }
   }
 
   /// The waits between attempts to regain access are never shorter

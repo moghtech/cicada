@@ -102,12 +102,13 @@ rules:
 /// An environment `app/prod` with secrets and a filesystem
 /// `app-config` with files, a policy granting both to the group
 /// `k8s`. Returns the ids the tests change later: the `DB_PASSWORD`
-/// and `API_KEY` secrets, the `config.yaml` node.
+/// and `API_KEY` secrets, the `config.yaml` node, the `certs` folder.
 struct Fixtures {
   prod: String,
   db_password: String,
   api_key: String,
   config_yaml: String,
+  certs: String,
 }
 
 fn fixtures(core: &Core, with_filesystem: bool) -> Fixtures {
@@ -140,6 +141,7 @@ fn fixtures(core: &Core, with_filesystem: bool) -> Fixtures {
   secret("nested/name", &prod["id"], "folded");
   let mut filesystems = Vec::new();
   let mut config_yaml = String::new();
+  let mut certs_folder = String::new();
   if with_filesystem {
     let fs = core
       .write_raw(
@@ -179,6 +181,7 @@ fn fixtures(core: &Core, with_filesystem: bool) -> Fixtures {
       "File",
       Some("CERT\n"),
     );
+    certs_folder = certs["id"].as_str().unwrap().to_string();
     filesystems.push(fs["id"].clone());
   }
   core
@@ -193,6 +196,7 @@ fn fixtures(core: &Core, with_filesystem: bool) -> Fixtures {
     db_password,
     api_key,
     config_yaml,
+    certs: certs_folder,
   }
 }
 
@@ -512,6 +516,49 @@ fn secrets_configmaps_and_rollouts() {
     },
   );
 
+  // ==== the folder of a remote= mount goes: its Secret is emptied ====
+  // Cicada no longer serves the path the `app-certs` Secret delivers.
+  // The object is emptied like one whose filesystem grant went, and
+  // marked. The folder back under its name, its files are back too.
+  let rename = |name: &str| {
+    core
+      .write_raw(
+        "UpdateNode",
+        json!({ "id": fx.certs, "name": name }),
+      )
+      .unwrap();
+  };
+  let certs_secret = || {
+    let (object, data) =
+      cluster.secret(NAMESPACE, "app-certs").ok().flatten()?;
+    let revoked = object["metadata"]["annotations"]
+      ["cicada.moghtech.com/revoked"]
+      .is_string();
+    Some((data, revoked))
+  };
+  rename("certs-old");
+  let emptied = wait::until(30 * SECS, SECS / 2, || {
+    certs_secret()
+      .filter(|(data, revoked)| data.is_empty() && *revoked)
+  });
+  checks.check(
+    "a folder renamed away empties the Secret of its path, marked as revoked",
+    emptied.is_some(),
+    || format!("{:?}", certs_secret()),
+  );
+  rename("certs");
+  let refilled = wait::until(30 * SECS, SECS / 2, || {
+    certs_secret().filter(|(data, revoked)| {
+      data.get("tls.crt").map(String::as_str) == Some("CERT\n")
+        && !revoked
+    })
+  });
+  checks.check(
+    "the folder back under its name, the Secret holds its files again",
+    refilled.is_some(),
+    || format!("{:?}", certs_secret()),
+  );
+
   // ==== shutdown ====
   periphery.stop();
   let log = std::fs::read_to_string(
@@ -524,9 +571,14 @@ fn secrets_configmaps_and_rollouts() {
       && log.contains("Wrote the ConfigMap cicada-e2e/app-config"),
     String::new,
   );
+  // The run's one line: the action's own answer is a debug line.
   checks.check(
     "periphery logged the rollout",
-    log.contains("rollout restart deployment/app in cicada-e2e: 200"),
+    log.lines().any(|line| {
+      line.contains(
+        "action=rollout restart deployment/app in cicada-e2e",
+      ) && line.contains("done in")
+    }),
     String::new,
   );
   checks.check(

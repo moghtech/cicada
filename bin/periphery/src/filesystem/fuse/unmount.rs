@@ -1,7 +1,16 @@
 use std::{path::Path, time::Duration};
 
+/// Unmounts the FUSE filesystem at `mountpoint`, for the shutdown:
+/// up to three times, then lazily. Only while its mount thread is
+/// in its session ([super::in_session]): one which ended meanwhile
+/// (unmounted from outside, or by an attempt `fusermount3` reported
+/// as failed) has nothing left mounted.
 pub fn with_retries(mountpoint: &Path) {
   for attempt in 1..=3 {
+    if !super::in_session(mountpoint) {
+      debug!("[FUSE] Nothing mounted at {mountpoint:?} any more");
+      return;
+    }
     info!("[FUSE] Unmounting {mountpoint:?} (attempt {attempt})");
     match unmount(mountpoint, false, false) {
       Ok(status) if status.success() => return,
@@ -18,6 +27,9 @@ pub fn with_retries(mountpoint: &Path) {
       info!("[FUSE] Waiting 2s for retry...");
       std::thread::sleep(Duration::from_secs(2));
     }
+  }
+  if !super::in_session(mountpoint) {
+    return;
   }
   // A normal unmount fails EBUSY while processes hold files inside the
   // mount. Exiting anyway would leave a dead endpoint mounted, so lazily
@@ -113,6 +125,21 @@ fn wait_or_kill(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// The shutdown's unmount of a mountpoint whose mount never came
+  /// up (or ended) asks `fusermount3` for nothing: it used to fail
+  /// three times and once more lazily, two seconds apart, with an
+  /// error line each.
+  #[test]
+  fn a_mount_out_of_its_session_is_not_unmounted() {
+    let start = std::time::Instant::now();
+    with_retries(Path::new("/nonexistent/cicada-fuse-never-up"));
+    assert!(
+      start.elapsed() < Duration::from_secs(1),
+      "waited {:?}",
+      start.elapsed()
+    );
+  }
 
   /// The mountpoint follows `--` in both calls, so a path a
   /// filesystem name could make start with `-` (`-z`, under an

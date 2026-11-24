@@ -800,6 +800,33 @@ impl Access {
       .is_some_and(|scope| scope.touches(filesystem.id_str()))
   }
 
+  /// How far `capability` reaches into `filesystem`, as entries to
+  /// compare: the filesystem's id when it is held whole, else the
+  /// path entries held in it as the policies state them
+  /// (`<id>/<path>`, `<id>/<path>/*`), sorted. Empty when nothing of
+  /// it is held. What a device's mounts of the filesystem are served
+  /// follows it (see `ws::registry::Interest::file_reach`).
+  pub fn reach_into(
+    &self,
+    capability: Capability,
+    filesystem: &FilesystemId,
+  ) -> Vec<String> {
+    let Some(scope) = self.scope(capability) else {
+      return Vec::new();
+    };
+    let id = filesystem.id_str();
+    if scope.contains(id) {
+      return vec![id.to_string()];
+    }
+    scope
+      .paths()
+      .into_iter()
+      .filter(|entry| {
+        path_entry(entry).is_some_and(|entry| entry.filesystem == id)
+      })
+      .collect()
+  }
+
   /// FORBIDDEN unless [Access::touches].
   pub fn ensure_touches(
     &self,
@@ -4041,6 +4068,14 @@ mod tests {
         && !files.covers(&fs, "certs")
     );
     assert_eq!(files.paths.keys().collect::<Vec<_>>(), [&fs]);
+    // How far the reads reach into a filesystem, for a device's
+    // interest: its path entries there, or its id once held whole.
+    assert_eq!(
+      held.reach_into(read, &fs),
+      [entry("certs/*"), entry("notes/readme.md")]
+    );
+    assert!(held.reach_into(read, &other).is_empty());
+    assert!(held.reach_into(Capability::FileUpdate, &fs).is_empty());
 
     // The subset rule.
     let wants = |filesystems: &[&str]| {
@@ -4079,6 +4114,12 @@ mod tests {
     whole
       .ensure_covers(&wants(&[&entry("certs"), &entry("creds/*")]))
       .unwrap();
+    // Held whole, a path entry beside it adds nothing.
+    assert_eq!(whole.reach_into(read, &fs), [fs.0.as_str()]);
+    assert_eq!(
+      wants(&[&fs.0, &entry("certs/*")]).reach_into(read, &fs),
+      [fs.0.as_str()]
+    );
     let children =
       wants(&[&entry("certs/ca.pem"), &entry("certs/sub/*")]);
     assert!(

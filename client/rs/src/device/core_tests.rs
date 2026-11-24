@@ -676,6 +676,12 @@ fn live_key(device: &Device) -> String {
   device.keys().load().public.as_str().to_string()
 }
 
+/// What who follows the device is told right now
+/// ([Device::refusal]).
+fn refusal(device: &Device) -> Option<String> {
+  device.refusal().borrow().as_deref().map(String::from)
+}
+
 /// Leaves a candidate key at `<key>.next`, as a rotation or a
 /// recovery which did not finish does. Returns its public key.
 fn waiting_candidate(device: &Device) -> String {
@@ -927,6 +933,9 @@ fn clocks_which_differ_are_not_a_refused_key() {
     ]
   );
   assert!(state::<N>().recovery_key.is_some());
+  // A clock may be set while the device waits (at boot): who
+  // follows the device is told of no refusal.
+  assert_eq!(refusal(&device), None);
 
   // With the clocks in line the same device recovers.
   state::<N>().clock_offset_ms = 0;
@@ -968,6 +977,10 @@ fn a_rate_limited_device_presents_nothing() {
   assert_eq!(requests::<N>(), ["Device GetVersion 429"]);
   assert!(state::<N>().recovery_key.is_some());
   assert!(!sibling(&key, ".next").exists());
+  // The limit ends with its window: who follows the device is told
+  // of no refusal, waiting may still get them the device.
+  assert!(device.access_refused());
+  assert_eq!(refusal(&device), None);
 }
 
 /// The websocket supervisor of a device Core doesn't know: the
@@ -991,8 +1004,10 @@ fn the_link_onboards_a_device_core_does_not_know() {
       "Device GET /ws 101",
     ]
   );
-  // Core welcomed the device: nothing is held against it.
+  // Core welcomed the device: nothing is held against it, and
+  // nobody was told of a refusal.
   assert!(!device.access_refused() && !device.refusal_stands());
+  assert_eq!(refusal(&device), None);
 }
 
 /// An upgrade Core refuses while the device's key authenticates
@@ -1355,6 +1370,9 @@ fn a_refused_device_waits_before_it_asks_again() {
   supervise(&device, Some(Duration::from_millis(2500)));
   assert_eq!(requests::<N>(), ["Device GET /ws 401"]);
   assert!(device.access_refused());
+  // Who follows the device is told why: nothing to onboard with.
+  let why = refusal(&device).expect("told of the refusal");
+  assert!(why.contains("no onboarding key"), "{why}");
   // One attempt: the supervisor waits, it doesn't come back to be
   // told what stands.
   assert_eq!(device.asked(), 1);
@@ -1493,6 +1511,7 @@ fn waiting_for_access_onboards_and_keeps_its_attempts_apart() {
   std::thread::sleep(Duration::from_millis(2500));
   assert_eq!(requests::<N>(), ["Device GetVersion 401"]);
   assert!(!waiting.is_finished());
+  assert!(refusal(&refused).is_some());
   // It waits, rather than come back to be told what stands.
   assert_eq!(refused.asked(), 1);
   waiting.abort();
@@ -1519,6 +1538,7 @@ fn waiting_for_access_onboards_and_keeps_its_attempts_apart() {
       "Device GetVersion 200",
     ]
   );
+  assert_eq!(refusal(&device), None);
   runtime.shutdown_timeout(Duration::from_secs(2));
 }
 
@@ -2933,6 +2953,9 @@ fn a_taken_name_and_a_rate_limit_are_asked_about_later() {
       "Device GetVersion 429",
     ]
   );
+  // The limit passes, and Core may know the device then: who
+  // follows the device is told of no refusal.
+  assert_eq!(refusal(&device), None);
 }
 
 /// Two callers at once (an application's loads, the http check and
@@ -3316,6 +3339,8 @@ fn a_platform_token_onboards_a_device_core_does_not_know() {
     Duration::ZERO,
   );
   assert!(device.access_refused() && device.refusal_stands());
+  let mut told = device.refusal();
+  assert!(told.borrow_and_update().is_some());
   // ...the platform writes the fresh one, which the next attempt
   // (once the refusal stood its time) reads and Core takes.
   std::fs::write(&token_file, "fresh-token\n").unwrap();
@@ -3336,4 +3361,7 @@ fn a_platform_token_onboards_a_device_core_does_not_know() {
     "{requests:?}"
   );
   assert!(!device.access_refused() && !device.refusal_stands());
+  // Who followed the refusal heard it end.
+  assert!(told.has_changed().unwrap());
+  assert!(told.borrow().is_none());
 }

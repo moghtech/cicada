@@ -1149,13 +1149,23 @@ pub(crate) async fn resolve_interest_checked(
             id,
           )
         };
-      interest.filesystems.extend(
-        referenced
-          .active
-          .into_iter()
-          .filter(permitted)
-          .map(|id| id.0),
-      );
+      for id in referenced.active.into_iter().filter(permitted) {
+        // How far its mounts read into it: a path entry granted,
+        // moved or revoked changes what they are served, while the
+        // filesystem stays subscribed.
+        for capability in [
+          cicada_client::entities::capability::Capability::FileRead,
+          cicada_client::entities::capability::Capability::FileList,
+        ] {
+          interest.file_reach.extend(
+            access
+              .reach_into(capability, &id)
+              .into_iter()
+              .map(|entry| (capability, entry)),
+          );
+        }
+        interest.filesystems.insert(id.0);
+      }
       interest.archived_filesystems.extend(
         referenced
           .archived

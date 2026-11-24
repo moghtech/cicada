@@ -561,7 +561,13 @@ fn mounts_hooks_and_rotation() {
 /// folder and the folder's files, nothing of a sibling folder or a
 /// root file; a `remote=certs` mount delivers the folder directly.
 /// A file added below the folder later lands on both, a file added
-/// to the sibling folder on neither.
+/// to the sibling folder on neither. The grant moved to another
+/// folder, or the folder renamed away, clears the `remote=certs`
+/// mount (and tells who waits for the mounts) until either is back.
+/// The grant also lets a mount of a path below the folder through,
+/// and a FUSE mount of the folder, which a stop unmounts. A folder
+/// which is not granted at the start is told the same way, and the
+/// stop leaves its FUSE mount, which never came up, alone.
 #[test]
 #[ignore]
 fn path_grant_mounts() {
@@ -578,7 +584,7 @@ fn path_grant_mounts() {
               "provider": null, "repo": null, "git_ref": null, "subpath": null, "source_environments": null }),
     )
     .unwrap();
-  let folder = |name: &str| -> u64 {
+  let folder = |name: &str| -> Value {
     core
       .write_raw(
         "CreateNode",
@@ -586,10 +592,9 @@ fn path_grant_mounts() {
                 "checkpointing": null, "interpolation": null, "data": null, "checkpoint": null,
                 "checkpoint_name": null, "checkpoint_description": null, "interpolated": false, "environments": [] }),
       )
-      .unwrap()["inode"]
-      .as_u64()
       .unwrap()
   };
+  let inode = |node: &Value| node["inode"].as_u64().unwrap();
   let file = |parent: u64, name: &str, data: &str| {
     core
       .write_raw(
@@ -600,8 +605,9 @@ fn path_grant_mounts() {
       )
       .unwrap();
   };
-  let certs = folder("certs");
-  let creds = folder("creds");
+  let certs_folder = folder("certs");
+  let certs = inode(&certs_folder);
+  let creds = inode(&folder("creds"));
   file(certs, "ca.pem", "ca\n");
   file(certs, "server.pem", "server\n");
   file(creds, "token", "secret\n");
@@ -611,7 +617,7 @@ fn path_grant_mounts() {
   // `filesystem:list` resolves the mount, `file:list` the way down
   // to the folder and its contents, `file:read` the contents.
   let fs_id = fs["id"].as_str().unwrap();
-  core
+  let policy = core
     .write_raw(
       "CreatePolicy",
       json!({ "name": "certs-readers", "enabled": true, "groups": ["certs-readers"],
@@ -727,7 +733,442 @@ fn path_grant_mounts() {
     errors.is_empty(),
     || errors.join("\n"),
   );
+
+  // ==== the folder's grant goes: its mount is cleared, and filled again ====
+  // The grant moves to the sibling folder. The device keeps reading
+  // the filesystem, so nothing refuses the filesystem of the
+  // remote=certs mount: Core no longer lists it the folder. The mount
+  // is cleared like one whose filesystem grant went (its files
+  // emptied in place), and who waits for the mounts is told. The
+  // whole-filesystem mount follows the grant to the other folder.
+  // The sync interval (60 s) carries none of it: Core tells the
+  // device of the grant.
+  let grant = |folder: &str| {
+    core
+      .write_raw(
+        "UpdatePolicy",
+        json!({ "id": policy["id"], "filesystems": [format!("{fs_id}/{folder}/*")] }),
+      )
+      .unwrap();
+  };
+  let emptied = |path: &Path| {
+    std::fs::metadata(path).is_ok_and(|file| file.len() == 0)
+  };
+  let cleared = || {
+    ["ca.pem", "server.pem", "new.pem"]
+      .iter()
+      .all(|name| emptied(&direct.join(name)))
+  };
+  let filled = || {
+    read(&direct.join("ca.pem")) == "ca\n"
+      && read(&direct.join("server.pem")) == "server\n"
+      && read(&direct.join("new.pem")) == "new\n"
+  };
+  grant("creds");
+  let moved = Instant::now();
+  let emptied_in_place =
+    wait::until(20 * SECS, SECS / 10, || cleared().then_some(()));
+  checks.check(
+    "a folder grant moved away clears the remote=certs mount, its files kept in place",
+    emptied_in_place.is_some(),
+    || {
+      format!(
+        "{:?}\n{}",
+        periphery.mounted_files(),
+        tail(periphery.log())
+      )
+    },
+  );
+  checks.note(format!(
+    "cleared {:.1?} after the grant moved",
+    moved.elapsed()
+  ));
+  checks.check(
+    "periphery logged the clear",
+    periphery.log().contains("cleared the target"),
+    || tail(periphery.log()),
+  );
+  checks.check(
+    "the refused marker names the path Core does not serve",
+    periphery.refused().is_some_and(|why| {
+      why.contains("Core refuses what the mount delivers")
+        && why.contains(
+          "remote=\"certs\" is not in the filesystem, or not granted to this device",
+        )
+    }),
+    || format!("{:?}", periphery.refused()),
+  );
+  let followed = wait::until(20 * SECS, SECS / 10, || {
+    (read(&whole.join("creds/token")) == "secret\n"
+      && !whole.join("certs").exists())
+    .then_some(())
+  });
+  checks.check(
+    "the whole-filesystem mount follows the grant to the other folder",
+    followed.is_some(),
+    || format!("{:?}", periphery.mounted_files()),
+  );
+  file(certs, "late.pem", "late\n");
+  std::thread::sleep(3 * SECS);
+  checks.check(
+    "a file added below the folder no longer reaches the cleared mount",
+    cleared() && !direct.join("late.pem").exists(),
+    || format!("{:?}", periphery.mounted_files()),
+  );
+  grant("certs");
+  let back = Instant::now();
+  let refilled = wait::until(20 * SECS, SECS / 10, || {
+    (filled() && read(&direct.join("late.pem")) == "late\n")
+      .then_some(())
+  });
+  checks.check(
+    "the grant back, the mount is filled again",
+    refilled.is_some(),
+    || {
+      format!(
+        "{:?}\n{}",
+        periphery.mounted_files(),
+        tail(periphery.log())
+      )
+    },
+  );
+  checks.note(format!(
+    "filled again {:.1?} after the grant came back",
+    back.elapsed()
+  ));
+  checks.check(
+    "and the refused marker is gone",
+    periphery.refused().is_none(),
+    || format!("{:?}", periphery.refused()),
+  );
+
+  // ==== the folder goes from the filesystem: cleared the same way ====
+  let rename = |name: &str| {
+    core
+      .write_raw(
+        "UpdateNode",
+        json!({ "id": certs_folder["id"], "name": name }),
+      )
+      .unwrap();
+  };
+  rename("certs-old");
+  let emptied_in_place =
+    wait::until(20 * SECS, SECS / 10, || cleared().then_some(()));
+  checks.check(
+    "the folder renamed away clears the remote=certs mount too",
+    emptied_in_place.is_some() && periphery.refused().is_some(),
+    || {
+      format!(
+        "{:?}\n{}",
+        periphery.mounted_files(),
+        tail(periphery.log())
+      )
+    },
+  );
+  rename("certs");
+  let refilled = wait::until(20 * SECS, SECS / 10, || {
+    (filled() && periphery.refused().is_none()).then_some(())
+  });
+  checks.check(
+    "the folder back under its name, the mount is filled again",
+    refilled.is_some(),
+    || {
+      format!(
+        "{:?}\n{}",
+        periphery.mounted_files(),
+        tail(periphery.log())
+      )
+    },
+  );
+
+  // ==== the file capabilities go, the filesystem stays listed ====
+  // The policy keeps `filesystem:list` alone: Core still shows the
+  // device the filesystem, and none of its files. Both mounts are
+  // cleared, the one of the whole filesystem too.
+  let capabilities = |capabilities: Value| {
+    core
+      .write_raw(
+        "UpdatePolicy",
+        json!({ "id": policy["id"], "capabilities": capabilities }),
+      )
+      .unwrap();
+  };
+  capabilities(json!(["filesystem:list"]));
+  let both = wait::until(20 * SECS, SECS / 10, || {
+    (cleared() && emptied(&whole.join("certs/ca.pem"))).then_some(())
+  });
+  checks.check(
+    "the file capabilities revoked, the filesystem still listed: both mounts are cleared",
+    both.is_some(),
+    || {
+      format!(
+        "{:?}\n{}",
+        periphery.mounted_files(),
+        tail(periphery.log())
+      )
+    },
+  );
+  checks.check(
+    "and both say so in the refused marker",
+    periphery
+      .refused()
+      .is_some_and(|why| why.lines().count() == 2),
+    || format!("{:?}", periphery.refused()),
+  );
+  capabilities(json!(["file:read", "file:list", "filesystem:list"]));
+  let refilled = wait::until(20 * SECS, SECS / 10, || {
+    (filled()
+      && read(&whole.join("certs/ca.pem")) == "ca\n"
+      && periphery.refused().is_none())
+    .then_some(())
+  });
+  checks.check(
+    "the capabilities back, both are filled again",
+    refilled.is_some(),
+    || {
+      format!(
+        "{:?}\n{}",
+        periphery.mounted_files(),
+        tail(periphery.log())
+      )
+    },
+  );
+  let errors = periphery.error_lines(&[]);
+  checks.check(
+    "no error lines in the periphery log over the clears",
+    errors.is_empty(),
+    || errors.join("\n"),
+  );
   periphery.stop();
+
+  // ==== the folder grant also serves a path below it, and a FUSE mount ====
+  // `certs/*` covers what is below the folder, not the folder: its
+  // holder lists the way down. Both kinds of mount find their root
+  // that way: tmpfs mounts of a folder and of a single file below
+  // the granted one, and a FUSE mount of the granted folder itself.
+  let deep = inode(
+    &core
+      .write_raw(
+        "CreateNode",
+        json!({ "filesystem": fs["id"], "parent": certs, "name": "deep", "perm": null, "kind": "Folder",
+                "checkpointing": null, "interpolation": null, "data": null, "checkpoint": null,
+                "checkpoint_name": null, "checkpoint_description": null, "interpolated": false, "environments": [] }),
+      )
+      .unwrap(),
+  );
+  file(deep, "leaf.pem", "leaf\n");
+  let below = PathBuf::from(SHM_PATHS).join("deep");
+  let one_file = PathBuf::from(SHM_PATHS).join("leaf.pem");
+  // A hook on all of them, recording what it ran for.
+  let hook_log = core.scratch.join("folders-hooks.log");
+  let hook_sh = core.scratch.join("folders-hook.sh");
+  let _ = std::fs::remove_file(&hook_log);
+  std::fs::write(
+    &hook_sh,
+    format!(
+      "#!/bin/sh\nprintf '%s|%s\\n' \"$CICADA_HOOK_MOUNTPOINTS\" \"$CICADA_HOOK_TRIGGER\" >> {}\n",
+      hook_log.display()
+    ),
+  )
+  .unwrap();
+  std::fs::set_permissions(
+    &hook_sh,
+    std::fs::Permissions::from_mode(0o755),
+  )
+  .unwrap();
+  let folders = Periphery::start(PeripheryOptions {
+    name: "folders-device".to_string(),
+    scratch: core.scratch.clone(),
+    address: core.address.clone(),
+    config: format!(
+      "onboarding_key = {onboarding_key:?}\nhook_debounce_ms = 500\n\
+       filesystems = [\"tls|kind=tmpfs|remote=certs/deep|mount={}\", \"tls|kind=tmpfs|remote=certs/deep/leaf.pem|mount={}\", \"tls|kind=fuse|remote=certs|mount=certs-fuse\"]\n\
+       hooks = [\"tls|exec={}\"]\n",
+      below.display(),
+      one_file.display(),
+      hook_sh.display(),
+    ),
+    env: Vec::new(),
+  })
+  .unwrap();
+  let fuse = folders.scratch.join("root/tls/certs-fuse");
+  checks.check(
+    "mounts of paths below the granted folder, and a FUSE mount of the folder, get ready",
+    folders.wait_ready(30 * SECS),
+    || format!("{:?}\n{}", folders.refused(), tail(folders.log())),
+  );
+  checks.check(
+    "the tmpfs mounts deliver the folder below the granted one, and the one file in it",
+    read(&below.join("leaf.pem")) == "leaf\n"
+      && read(&one_file) == "leaf\n",
+    || format!("{:?}", std::fs::read_dir(&below).map(|d| d.count())),
+  );
+  checks.check(
+    "the FUSE mount serves the granted folder: its files, and the folder below",
+    read(&fuse.join("ca.pem")) == "ca\n"
+      && read(&fuse.join("deep/leaf.pem")) == "leaf\n",
+    || format!("{:?}", std::fs::read(fuse.join("ca.pem"))),
+  );
+  // The FUSE mount's hook follows the folder it serves: Core's
+  // event comes for any change in the filesystem, and the mount
+  // looks at its folder's listing before the hook runs.
+  file(creds, "elsewhere", "elsewhere\n");
+  std::thread::sleep(3 * SECS);
+  checks.check(
+    "a change outside the granted folder runs no hook",
+    lines(&hook_log).is_empty(),
+    || lines(&hook_log).join("\n"),
+  );
+  file(certs, "more.pem", "more\n");
+  let ran = wait::until(15 * SECS, SECS / 4, || {
+    (!lines(&hook_log).is_empty()).then_some(())
+  });
+  std::thread::sleep(2 * SECS);
+  let runs = lines(&hook_log);
+  checks.check(
+    "a change below it runs the hook once, for the FUSE mount",
+    ran.is_some()
+      && runs.len() == 1
+      && runs[0].contains("certs-fuse"),
+    || runs.join("\n"),
+  );
+  checks.check(
+    "and the FUSE mount serves the new file",
+    read(&fuse.join("more.pem")) == "more\n",
+    || format!("{:?}", std::fs::read(fuse.join("more.pem"))),
+  );
+  let folders_log = folders.scratch.join("periphery.log");
+  let stopping = Instant::now();
+  folders.stop();
+  let log = read(&folders_log);
+  checks.check(
+    "a stop unmounts the FUSE mount, at the first attempt",
+    std::fs::read_dir(&fuse)
+      .is_ok_and(|mut dir| dir.next().is_none())
+      && log.matches("[FUSE] Unmounting").count() == 1
+      && !log.contains("fusermount3 exited"),
+    || tail(log.clone()),
+  );
+  checks.note(format!(
+    "stopped {:.1?} after SIGTERM, the FUSE mount unmounted",
+    stopping.elapsed()
+  ));
+
+  // ==== the sibling folder is not granted: told at the start ====
+  // The filesystem is the device's to read, a folder of it is not.
+  // Who waits for the mounts is told at once: waiting brings neither
+  // the grant nor the folder. The tmpfs mount waits for either as
+  // the cleared one above does, the FUSE mount keeps looking.
+  let ungranted = Periphery::start(PeripheryOptions {
+    name: "creds-device".to_string(),
+    scratch: core.scratch.clone(),
+    address: core.address.clone(),
+    config: format!(
+      "onboarding_key = {onboarding_key:?}\n\
+       filesystems = [\"tls|kind=tmpfs|remote=creds|mount={}\", \"tls|kind=fuse|remote=creds|mount=creds-fuse\"]\n",
+      PathBuf::from(SHM_PATHS).join("creds").display(),
+    ),
+    env: Vec::new(),
+  })
+  .unwrap();
+  let started = Instant::now();
+  let refused = wait::until(30 * SECS, SECS / 10, || {
+    ungranted.refused().filter(|why| why.lines().count() == 2)
+  });
+  checks.check(
+    "both mounts of a folder which is not granted say so in the refused marker",
+    refused.as_ref().is_some_and(|why| {
+      why.lines().all(|line| {
+        line.contains("ilesystem tls")
+          && line.contains(
+            "remote=\"creds\" is not in the filesystem, or not granted to this device",
+          )
+      }) && why.contains("Core refuses what the mount delivers")
+        && why.contains("Failed to mount filesystem tls")
+    }),
+    || format!("{refused:?}\n{}", tail(ungranted.log())),
+  );
+  checks.note(format!(
+    "both told {:.1?} after the start",
+    started.elapsed()
+  ));
+  let looked = wait::until(30 * SECS, SECS / 10, || {
+    (ungranted
+      .log()
+      .matches("Failed to mount filesystem tls")
+      .count()
+      >= 3)
+      .then_some(())
+  });
+  checks.check(
+    "the FUSE mount keeps looking for it, the tmpfs mount waits, and neither is ready",
+    looked.is_some()
+      && ungranted.log().matches("cleared the target").count() == 1
+      && !ungranted.ready(),
+    || tail(ungranted.log()),
+  );
+  // Nothing is mounted for the FUSE mount which never came up: the
+  // stop asks `fusermount3` for nothing (it used to fail four times
+  // over, two seconds apart).
+  let ungranted_log = ungranted.scratch.join("periphery.log");
+  let stopping = Instant::now();
+  ungranted.stop();
+  let stopped = stopping.elapsed();
+  let log = read(&ungranted_log);
+  checks.check(
+    "a stop leaves the FUSE mount which never came up alone, and is quick",
+    stopped < 2 * SECS
+      && !log.contains("[FUSE] Unmounting")
+      && !log.contains("fusermount3"),
+    || format!("stopped after {stopped:.1?}\n{}", tail(log.clone())),
+  );
+  checks.note(format!("stopped {stopped:.1?} after SIGTERM"));
+
+  // ==== the grant comes: the mount syncs, and the marker goes ====
+  // With the default sync interval (300 s): Core tells the device of
+  // the grant.
+  let later = Periphery::start(PeripheryOptions {
+    name: "creds-device-later".to_string(),
+    scratch: core.scratch.clone(),
+    address: core.address.clone(),
+    config: format!(
+      "onboarding_key = {onboarding_key:?}\n\
+       filesystems = [\"tls|kind=tmpfs|remote=creds|mount={}\"]\n",
+      PathBuf::from(SHM_PATHS).join("creds").display(),
+    ),
+    env: Vec::new(),
+  })
+  .unwrap();
+  let refused = wait::until(30 * SECS, SECS / 10, || later.refused());
+  checks.check(
+    "the mount of the folder is told again on the next start",
+    refused.is_some() && !later.ready(),
+    || format!("{refused:?}\n{}", tail(later.log())),
+  );
+  core
+    .write_raw(
+      "CreatePolicy",
+      json!({ "name": "creds-readers", "enabled": true, "groups": ["certs-readers"],
+              "capabilities": ["file:read", "file:list", "filesystem:list"],
+              "filesystems": [format!("{fs_id}/creds/*")] }),
+    )
+    .unwrap();
+  let granted = Instant::now();
+  checks.check(
+    "the mount gets ready once the folder is granted",
+    later.wait_ready(60 * SECS)
+      && read(&PathBuf::from(SHM_PATHS).join("creds/token"))
+        == "secret\n",
+    || tail(later.log()),
+  );
+  checks
+    .note(format!("ready {:.1?} after the grant", granted.elapsed()));
+  checks.check(
+    "and the refused marker is gone",
+    later.refused().is_none(),
+    || format!("{:?}", later.refused()),
+  );
+  later.stop();
   remove_tmpfs_dir(Path::new(SHM_PATHS));
 
   drop(core);
@@ -995,6 +1436,14 @@ fn resilience_and_transports() {
     periphery.log().contains("waiting to retry"),
     || tail(periphery.log()),
   );
+  checks.check(
+    "the refused marker says why, beside the ready marker",
+    periphery
+      .refused()
+      .is_some_and(|why| why.contains("disabled"))
+      && periphery.ready(),
+    || format!("{:?}", periphery.refused()),
+  );
   core
     .write_raw(
       "UpdateDevice",
@@ -1014,6 +1463,11 @@ fn resilience_and_transports() {
     "back {:.0?} after being enabled again",
     started.elapsed()
   ));
+  checks.check(
+    "the refused marker is gone once Core takes the device",
+    periphery.refused().is_none(),
+    || format!("{:?}", periphery.refused()),
+  );
 
   // ==== the grant goes (the file is cleared), and comes back ====
   // Core answers the mount 403 "not granted": the env file is
@@ -1039,6 +1493,14 @@ fn resilience_and_transports() {
     "periphery logged the clear",
     periphery.log().contains("cleared the target"),
     || tail(periphery.log()),
+  );
+  checks.check(
+    "the refused marker names the mount Core refuses",
+    periphery.refused().is_some_and(|why| {
+      why.contains("app/prod")
+        && why.contains("Core refuses what the mount delivers")
+    }),
+    || format!("{:?}", periphery.refused()),
   );
   update_secret(&core, &db_password, "pw4");
   std::thread::sleep(3 * SECS);
@@ -1067,6 +1529,11 @@ fn resilience_and_transports() {
     "the grant restored, the mount catches up",
     landed.is_some(),
     || tail(periphery.log()),
+  );
+  checks.check(
+    "the refused marker is gone once the mount synced",
+    periphery.refused().is_none(),
+    || format!("{:?}", periphery.refused()),
   );
 
   // ==== an upstream change no push carries: the reconcile interval ====
@@ -1129,6 +1596,87 @@ fn resilience_and_transports() {
     || read(&dotenv),
   );
   poller.stop();
+
+  // ==== refused at the start: the refused marker, never the ready one ====
+  // An onboarding key Core does not know, and a mount of an
+  // environment the device is not granted: waiting gets neither its
+  // files, and who waits for the ready marker is told so at once.
+  let stranger = Periphery::start(PeripheryOptions {
+    name: String::from("stranger"),
+    scratch: scratch.clone(),
+    address: address.clone(),
+    config: String::from(
+      "onboarding_key = \"O_0123456789012345678901234567_O\"\nenvironments = [\"app/prod\"]\n",
+    ),
+    env: Vec::new(),
+  })
+  .unwrap();
+  let started = Instant::now();
+  let refused =
+    wait::until(30 * SECS, SECS / 10, || stranger.refused());
+  checks.check(
+    "a device Core does not take writes the refused marker",
+    refused
+      .as_ref()
+      .is_some_and(|why| why.contains("Failed to create device")),
+    || format!("{refused:?}\n{}", tail(stranger.log())),
+  );
+  checks.note(format!(
+    "refused {:.1?} after its start",
+    started.elapsed()
+  ));
+  checks.check(
+    "and never the ready marker",
+    !stranger.ready(),
+    || tail(stranger.log()),
+  );
+  let marker = stranger.scratch.join("refused");
+  stranger.stop();
+  checks.check(
+    "a stop removes the refused marker",
+    !marker.exists(),
+    String::new,
+  );
+  let ungranted = start(
+    "ungranted",
+    "environments = [\"app/prod\", \"private\"]\n",
+  );
+  let refused =
+    wait::until(30 * SECS, SECS / 10, || ungranted.refused());
+  checks.check(
+    "a mount Core does not grant writes the refused marker",
+    refused.as_ref().is_some_and(|why| {
+      why.contains("private")
+        && why.contains("Core refuses what the mount delivers")
+        && !why.contains("app/prod")
+    }),
+    || format!("{refused:?}\n{}", tail(ungranted.log())),
+  );
+  checks.check(
+    "and withholds the ready marker, the granted mount in place",
+    !ungranted.ready()
+      && ungranted
+        .mounted_files()
+        .contains(&String::from("app/prod/.env")),
+    || format!("{:?}", ungranted.mounted_files()),
+  );
+  ungranted.stop();
+  // A filesystem Core does not list for the device (not granted, or
+  // misspelled): the spec is resolved once, at the start.
+  let unlisted = start(
+    "unlisted",
+    "environments = [\"app/prod\"]\nfilesystems = [\"no-such-filesystem\"]\n",
+  );
+  let refused =
+    wait::until(30 * SECS, SECS / 10, || unlisted.refused());
+  checks.check(
+    "a filesystem Core does not list writes the refused marker, naming the spec",
+    refused.as_ref().is_some_and(|why| {
+      why.contains("No filesystem found matching no-such-filesystem")
+    }),
+    || format!("{refused:?}\n{}", tail(unlisted.log())),
+  );
+  unlisted.stop();
 
   // ==== auto shutdown: exits once ready, clearing on the way out ====
   let mut oneshot = start(

@@ -1,19 +1,17 @@
 use std::{
-  collections::HashMap,
+  collections::{BTreeSet, HashMap},
+  path::{Path, PathBuf},
   sync::{
-    Arc, Mutex, Weak,
+    Arc, Mutex, MutexGuard, Weak,
     atomic::{AtomicU64, Ordering},
   },
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context as _;
-use cicada_client::{
-  api::read::FindNodeWithPath,
-  entities::{
-    filesystem::FilesystemId,
-    node::{NodeEntity, NodeKind, NodeListItem},
-  },
+use cicada_client::entities::{
+  filesystem::FilesystemId,
+  node::{NodeEntity, NodeKind, NodeListItem},
 };
 use zeroize::Zeroizing;
 
@@ -24,6 +22,59 @@ pub mod unmount;
 
 /// A file's mode when its node has no `perm` (Core's default).
 const DEFAULT_FILE_PERM: u16 = 0o644;
+
+/// The mountpoints whose mount thread is in its FUSE session:
+/// mounting, or serving. They are what a shutdown unmounts
+/// ([crate::filesystem::unmount_all]), which also ends those
+/// threads. A mount which never came up (Core refused its root,
+/// say) has nothing mounted: `fusermount3` fails for it, and the
+/// shutdown used to ask three times and once more lazily, two
+/// seconds apart.
+static SESSIONS: Mutex<BTreeSet<PathBuf>> =
+  Mutex::new(BTreeSet::new());
+
+fn sessions_lock() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+  SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The mountpoints in a session right now, see [SESSIONS].
+pub fn sessions() -> Vec<PathBuf> {
+  sessions_lock().iter().cloned().collect()
+}
+
+/// Whether the mount at `mountpoint` is in its session.
+pub fn in_session(mountpoint: &Path) -> bool {
+  sessions_lock().contains(mountpoint)
+}
+
+/// A mount thread's stay in [SESSIONS], left when dropped.
+struct Session(PathBuf);
+
+impl Session {
+  /// Enters the session of the mount at `mountpoint`. Not once the
+  /// shutdown began (`shutting_down`): its unmount has read the
+  /// sessions, or reads them now, and a filesystem mounted after
+  /// that would stay behind when the process exits. Asked under the
+  /// lock the shutdown reads them under, which it takes after it
+  /// began: a session it does not see never mounts.
+  fn begin(
+    mountpoint: &Path,
+    shutting_down: impl FnOnce() -> bool,
+  ) -> Option<Session> {
+    let mut sessions = sessions_lock();
+    if shutting_down() {
+      return None;
+    }
+    sessions.insert(mountpoint.to_path_buf());
+    Some(Session(mountpoint.to_path_buf()))
+  }
+}
+
+impl Drop for Session {
+  fn drop(&mut self) {
+    sessions_lock().remove(&self.0);
+  }
+}
 
 pub struct FuseFs {
   /// Core requests over this mount's configured transport.
@@ -418,14 +469,19 @@ impl FuseFs {
     );
 
     let root = if let Some(path) = path
-      && path.components().count() > 0
+      && crate::filesystem::has_components(&path)
     {
-      let node = crate::api(transport).read(FindNodeWithPath {
-        filesystem: id.clone(),
-        path: path.clone(),
+      // By its metadata, like the tmpfs mount's lookup: a device
+      // granted the folder's contents (`<folder>/*`) lists the
+      // folder, and reads nothing of it. With the mount's
+      // interpolation, which Core checks the device is granted.
+      let node = crate::filesystem::find_remote(
+        transport,
+        &id,
+        &path,
         interpolated,
-        environments: environments.clone(),
-      })?;
+        &environments,
+      )?;
       // The root is served as a directory (readdir / lookup go
       // through it), so a file there would be a broken session.
       // Retrying cannot fix the configuration: give up. A single
@@ -436,7 +492,7 @@ impl FuseFs {
         ))
         .context(crate::filesystem::Unrecoverable);
       }
-      node_to_file_attr(&node, uid, gid)
+      item_to_file_attr(&node, uid, gid)
     } else {
       let mounted_at = SystemTime::now();
       fuser::FileAttr {
@@ -493,6 +549,13 @@ impl FuseFs {
     // Without this, the situation would cause the mount to fail.
     unmount::detach_stale(&mountpoint);
 
+    // In its session until the mount ends: what a shutdown
+    // unmounts. One which began mounts nothing any more.
+    let Some(_session) =
+      Session::begin(&mountpoint, crate::should_shutdown)
+    else {
+      return Ok(());
+    };
     fuser::mount(fs, mountpoint, &config)
       .context("Failed to mount FuseFs")
   }
@@ -927,6 +990,25 @@ fn file_attr(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A mount is in its session from just before it mounts until
+  /// its mount ends: only then has a shutdown anything to unmount.
+  /// One which gets there after the shutdown began never mounts.
+  #[test]
+  fn a_mount_is_in_its_session_while_it_mounts_or_serves() {
+    let mountpoint = Path::new("/nonexistent/cicada-fuse-session");
+    assert!(!in_session(mountpoint));
+    let session = Session::begin(mountpoint, || false)
+      .expect("no shutdown began");
+    assert!(in_session(mountpoint));
+    assert!(sessions().contains(&mountpoint.to_path_buf()));
+    drop(session);
+    assert!(!in_session(mountpoint));
+    assert!(!sessions().contains(&mountpoint.to_path_buf()));
+
+    assert!(Session::begin(mountpoint, || true).is_none());
+    assert!(!in_session(mountpoint));
+  }
 
   /// A mount serving `root` as its root inode. No Core request is
   /// made by the handle bookkeeping under test.

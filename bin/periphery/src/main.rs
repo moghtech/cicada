@@ -74,9 +74,9 @@ async fn app() -> anyhow::Result<()> {
     }
 
     // A marker left by a previous run (an unclean exit included)
-    // must not report ready while this run is still starting up,
-    // so clear it before anything below can fail.
-    ready::clear_marker();
+    // must not report ready, or refused, while this run is still
+    // starting up, so clear both before anything below can fail.
+    ready::clear_markers();
 
     // Init the device + log its public key. Crashes here on an
     // invalid private key, address or
@@ -86,6 +86,10 @@ async fn app() -> anyhow::Result<()> {
     // reconnect loop forever.
     let device = device::init()?;
     info!("Public Key: {}", device.keys().load().public);
+
+    // Whether Core refuses the device goes into the refused marker
+    // from here: who waits for the mounts stops waiting on it.
+    tokio::spawn(ready::follow_device(device.refusal()));
 
     cicada_client::device::install_crypto_provider();
 
@@ -264,16 +268,24 @@ async fn run(
   let mut app = tokio::spawn(app());
 
   let res = tokio::select! {
-    res = &mut app => match res {
-      Ok(res) => res,
-      Err(e) => Err(e.into()),
+    res = &mut app => {
+      // It ended on its own (every mount stopped, or was given up
+      // on): the markers report a periphery which runs, and
+      // nothing writes one on the way out.
+      device::SHUTDOWN.trigger();
+      ready::clear_markers();
+      match res {
+        Ok(res) => res,
+        Err(e) => Err(e.into()),
+      }
     },
     _ = shutdown => {
       device::SHUTDOWN.trigger();
       // Wake mount threads waiting on their triggers.
       ws::notify_shutdown();
-      // Mounts are about to be cleared, so stop reporting ready.
-      ready::clear_marker();
+      // Mounts are about to be cleared, so stop reporting ready
+      // (or refused).
+      ready::clear_markers();
       // Unmounting blocks (and may talk to Core), so keep it
       // off the async runtime threads.
       tokio::task::spawn_blocking(filesystem::unmount_all).await?;
@@ -295,7 +307,7 @@ async fn run(
             "Timed out waiting for filesystems to stop | clearing mount contents and exiting"
           );
           tokio::task::block_in_place(mount::clear_all);
-          ready::clear_marker();
+          ready::clear_markers();
           tokio::task::block_in_place(flush_traces_blocking);
           std::process::exit(1);
         }
@@ -303,7 +315,7 @@ async fn run(
       // Once more: a mount's first sync could have ended (and
       // written the marker) between the clear above and its check
       // of the shutdown.
-      ready::clear_marker();
+      ready::clear_markers();
       Ok(())
     },
   };

@@ -660,6 +660,30 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub ready_marker: PathBuf,
 
+  /// Path of the refused marker file. It is there while waiting
+  /// does not get the mounts ready, and holds the reasons, one per
+  /// line: Cicada refuses the device (it does not know the device's
+  /// key and there is no key to onboard or recover with which it
+  /// takes, the device is disabled or outside its whitelist, Cicada
+  /// is not configured with the address the device uses, the
+  /// onboarding token file can't be read), Cicada refuses what a
+  /// mount delivers (not granted, or not there, its `remote=` path
+  /// included), or a mount could not be set up. Removed once
+  /// nothing is refused, on start and on shutdown. Never written
+  /// while waiting may still help: Cicada can't be reached, is rate
+  /// limiting, or its clock differs. Who waits for the ready marker
+  /// stops waiting when this file is there. Parent directories are
+  /// created.
+  ///
+  /// The path must be as private to this periphery as the ready
+  /// marker. The periphery images set
+  /// `CICADA_REFUSED_MARKER=/run/cperiphery/refused`, and their
+  /// healthcheck fails at once on that file.
+  ///
+  /// Default: empty (`$default_mount_root/.cicada-refused`)
+  #[serde(default)]
+  pub refused_marker: PathBuf,
+
   /// Shut Periphery down on its own this long after every
   /// configured mount is ready (the moment the ready marker is
   /// written). Shutdown is the same as on SIGTERM: mounts with
@@ -778,6 +802,7 @@ impl Default for PeripheryConfig {
       default_mount_root_user: Default::default(),
       default_mount_root_group: Default::default(),
       ready_marker: Default::default(),
+      refused_marker: Default::default(),
       auto_shutdown: Default::default(),
       run_without_mounts: Default::default(),
       default_sync_interval: default_sync_interval(),
@@ -831,6 +856,7 @@ impl PeripheryConfig {
       default_mount_root_user: self.default_mount_root_user.clone(),
       default_mount_root_group: self.default_mount_root_group.clone(),
       ready_marker: self.ready_marker.clone(),
+      refused_marker: self.refused_marker.clone(),
       auto_shutdown: self.auto_shutdown.clone(),
       run_without_mounts: self.run_without_mounts,
       default_sync_interval: self.default_sync_interval.clone(),
