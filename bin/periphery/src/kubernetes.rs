@@ -595,6 +595,38 @@ impl Kubernetes {
     Ok(true)
   }
 
+  /// Empties the object of a mount Core no longer serves what it
+  /// delivers to: written without a key, as a sync of nothing
+  /// writes it ([Self::sync_object], recording each key removed),
+  /// and with its record ([REVOKED_ANNOTATION]) in the same write,
+  /// so an emptied object always carries it. The shutdown leaves
+  /// the object as it is, for the pods to keep their contents
+  /// across a restart; a refusal is no restart.
+  ///
+  /// An object which is not there, or holds no key, has nothing to
+  /// empty: it is left as it is, without the record, and nothing is
+  /// recorded. A mount refused from its start so makes no object:
+  /// the pods naming it wait for it, as before any first sync,
+  /// rather than start on an empty one.
+  pub async fn clear_revoked(
+    &self,
+    target: &ObjectTarget,
+    changes: &mut SyncChanges,
+  ) -> anyhow::Result<()> {
+    let holds_keys =
+      self.get_object(target).await?.is_some_and(|object| {
+        !object.data.is_empty() || !object.binary_data.is_empty()
+      });
+    if !holds_keys {
+      debug!("Nothing to empty in the {target}");
+      return Ok(());
+    }
+    if self.sync_object(&revoked(target), &[], changes).await? {
+      info!("Emptied the {target}");
+    }
+    Ok(())
+  }
+
   /// Restarts the workload the way `kubectl rollout restart` does:
   /// a strategic merge patch stamping its pod template's
   /// [RESTARTED_AT_ANNOTATION], on which the workload rolls its
@@ -1085,24 +1117,15 @@ pub fn default_secret_name(
 }
 
 /// The clear of a mount Core no longer serves what it delivers to
-/// (see [crate::mount::Revocation]): the object written without a
-/// key, as a sync of nothing writes it ([Kubernetes::sync_object],
-/// recording each key removed), and with its record
-/// ([REVOKED_ANNOTATION]) in the same write, so an emptied object
-/// always carries it. The shutdown leaves the object as it is, for
-/// the pods to keep their contents across a restart; a refusal is no
-/// restart. A failed write is the error, for the next refused pass
+/// (see [crate::mount::Revocation] and [Kubernetes::clear_revoked]).
+/// A failed read or write is the error, for the next refused pass
 /// to try again.
 pub fn clear_revoked(
   kubernetes: &Kubernetes,
   target: &ObjectTarget,
   changes: &mut SyncChanges,
 ) -> anyhow::Result<()> {
-  if block_on(kubernetes.sync_object(&revoked(target), &[], changes))?
-  {
-    info!("Emptied the {target}");
-  }
-  Ok(())
+  block_on(kubernetes.clear_revoked(target, changes))
 }
 
 /// `target` as its revocation clear writes it: with
@@ -1505,6 +1528,60 @@ mod tests {
     // Refilled, or missing: no record.
     assert!(!kubernetes.check_object(&target()).await.unwrap());
     assert!(!kubernetes.check_object(&target()).await.unwrap());
+  }
+
+  /// A revocation clear empties an object which holds keys, and
+  /// writes nothing where there is nothing to empty: no object (a
+  /// mount refused from its start makes none, so the pods naming it
+  /// wait for it rather than start on an empty one), or one without
+  /// a key. Neither gets the record then, and nothing is recorded
+  /// for the change hooks: the sync which fills the object later is
+  /// the mount's first.
+  #[tokio::test]
+  async fn a_revocation_clear_writes_nothing_where_nothing_is_to_empty()
+   {
+    let empty = secret_json(true, "Opaque", &[]);
+    let filled =
+      secret_json(true, "Opaque", &[("DB_PASSWORD", "pw")]);
+    let (api, mut seen) = serve(vec![
+      // No object, then one without a key: read, and left.
+      (404, r#"{"kind":"Status","code":404}"#),
+      (200, empty),
+      // One holding a key: read, then emptied (its own read, and
+      // the write).
+      (200, filled),
+      (200, filled),
+      (200, "{}"),
+    ])
+    .await;
+    let kubernetes = client(&api, "clear-nothing");
+    for what in ["no object", "no key"] {
+      let mut changes = SyncChanges::default();
+      kubernetes
+        .clear_revoked(&target(), &mut changes)
+        .await
+        .unwrap();
+      assert_eq!(changes, SyncChanges::default(), "{what}");
+      // The read alone: a write would be the next request seen.
+      assert_eq!(seen.recv().await.unwrap().method, "GET", "{what}");
+    }
+    let mut changes = SyncChanges::default();
+    kubernetes
+      .clear_revoked(&target(), &mut changes)
+      .await
+      .unwrap();
+    assert_eq!(changes.removed, 1);
+    assert!(changes.fires(true), "a key which held a value");
+    assert_eq!(seen.recv().await.unwrap().method, "GET");
+    assert_eq!(seen.recv().await.unwrap().method, "GET");
+    let patch = seen.recv().await.unwrap();
+    assert_eq!(patch.method, "PATCH");
+    let body: Value = serde_json::from_str(&patch.body).unwrap();
+    assert_eq!(body["data"], json!({ "DB_PASSWORD": null }));
+    assert!(
+      body["metadata"]["annotations"][REVOKED_ANNOTATION].is_string(),
+      "{body}"
+    );
   }
 
   /// A Secret without the managed-by label is never rewritten, and

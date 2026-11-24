@@ -1168,24 +1168,30 @@ fn read_regular<T>(
 /// the inode as it was. The checks look at the descriptor opened,
 /// before anything is truncated through it (never `O_TRUNC`, which
 /// would truncate at the open).
+///
+/// Returns whether the file held contents: an empty one loses
+/// nothing, which a revocation clear tells the change hooks from a
+/// file it emptied (see [crate::mount::Revocation]).
 pub(crate) fn truncate_file(
   dir: &Dir,
   name: &OsStr,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
   let rel = Path::new(name);
-  // The descriptor's inode, truncated when it is the mount's own.
-  let truncate = |file: &File| -> io::Result<bool> {
+  // The descriptor's inode, truncated when it is the mount's own
+  // (the first answer), and whether it held contents (the second).
+  let truncate = |file: &File| -> io::Result<(bool, bool)> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
       return Err(io::Error::other(
         "not a regular file, refusing to truncate it",
       ));
     }
+    let held = metadata.len() > 0;
     if is_linked(&metadata) {
-      return Ok(false);
+      return Ok((false, held));
     }
     file.set_len(0)?;
-    Ok(true)
+    Ok((true, held))
   };
   match dir.open_file(rel, libc::O_WRONLY, 0) {
     Ok(file) => truncate(&file),
@@ -1199,7 +1205,7 @@ pub(crate) fn truncate_file(
       dir.open_file(rel, libc::O_RDONLY, 0).and_then(|file| {
         let metadata = file.metadata()?;
         if is_linked(&metadata) {
-          return Ok(false);
+          return Ok((false, metadata.len() > 0));
         }
         let hold = WriteHold::hold(&file)?;
         let truncated =
@@ -1210,9 +1216,9 @@ pub(crate) fn truncate_file(
     }
     Err(e) => Err(e),
   }
-  .and_then(|truncated| {
+  .and_then(|(truncated, held)| {
     if truncated {
-      return Ok(());
+      return Ok(held);
     }
     warn_linked(name, "unlinked");
     let hold = if is_root() {
@@ -1221,7 +1227,8 @@ pub(crate) fn truncate_file(
       Some(dir.hold_writable()?)
     };
     dir.unlink(name)?;
-    hold.map_or(Ok(()), WriteHold::release)
+    hold.map_or(Ok(()), WriteHold::release)?;
+    Ok(held)
   })
   .with_context(|| format!("Failed to truncate {name:?}"))
 }
@@ -1387,8 +1394,8 @@ mod tests {
       Some(FileRead::Linked { perm: 0o644 })
     );
 
-    // A truncate unlinks the name.
-    truncate_file(&dir, OsStr::new("pushed")).unwrap();
+    // A truncate unlinks the name, which held contents.
+    assert!(truncate_file(&dir, OsStr::new("pushed")).unwrap());
     assert!(!mount.join("pushed").exists());
     untouched();
 
@@ -1407,7 +1414,7 @@ mod tests {
       mount.join("secret").metadata().unwrap().ino(),
       single
     );
-    truncate_file(&dir, OsStr::new("secret")).unwrap();
+    assert!(truncate_file(&dir, OsStr::new("secret")).unwrap());
     assert_eq!(mount.join("secret").metadata().unwrap().len(), 0);
 
     std::fs::remove_dir_all(&root).unwrap();
@@ -1458,14 +1465,21 @@ mod tests {
 
     // Refilling a file the shutdown clear truncated is told apart
     // from replacing real contents (the change hooks' first-sync
-    // rule), and an empty file wanted empty is untouched.
-    truncate_file(&dir, name).unwrap();
+    // rule), and an empty file wanted empty is untouched. The
+    // truncate says whether the file held contents: an empty one
+    // loses nothing, and keeps its inode all the same.
+    assert!(truncate_file(&dir, name).unwrap());
     assert_eq!(
       dir.stat(name).unwrap(),
       Stat {
         kind: Kind::File,
         size: 0
       }
+    );
+    assert!(!truncate_file(&dir, name).unwrap());
+    assert_eq!(
+      root.join("file").metadata().unwrap().ino(),
+      after.ino()
     );
     assert_eq!(
       write_preserving_inode(&dir, name, b"v3", uid, gid, 0o640)

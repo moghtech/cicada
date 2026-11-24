@@ -66,7 +66,10 @@ pub fn recorded(mountpoint: &Path) -> bool {
 /// refill changes nothing, so no hook runs for it; the other order
 /// would leave an emptied target without one. A target whose
 /// directory does not exist yet was never written, and needs no
-/// record.
+/// record. Neither does one the clear then finds nothing to empty
+/// in (a mount refused from its start): the loop removes the
+/// record again ([forget]), so its first sync runs no hook after a
+/// restart either (see [crate::mount::run_sync_loop]).
 pub fn record(mountpoint: &Path) -> anyhow::Result<()> {
   record_below(mountpoint, &periphery_config().default_mount_root)
 }
@@ -83,7 +86,8 @@ pub fn record_logged(mountpoint: &Path) {
 }
 
 /// Removes the record of the target at `mountpoint` once a pass
-/// synced it: the target holds what Core serves again.
+/// synced it: the target holds what Core serves again. Also after
+/// a clear which emptied nothing, where no earlier clear left it.
 pub fn forget(mountpoint: &Path) -> anyhow::Result<()> {
   forget_below(mountpoint, &periphery_config().default_mount_root)
 }

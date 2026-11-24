@@ -61,10 +61,11 @@ const TMPFS_MAGIC: i64 = 0x0102_1994;
 /// bits away.
 const DIR_MODE: u32 = 0o755;
 
-/// Whether reaching a target ([Target::resolve]) failed for a
-/// directory missing on the way: no sync ever reached the target,
-/// so nothing was written there (a mount Core refused from its
-/// start, whose target is only made once its source is known).
+/// Whether reaching a target ([Target::resolve]), or opening the
+/// file there, failed for a directory or a file which is not there:
+/// no sync ever reached the target, so nothing was written there (a
+/// mount Core refused from its start, whose target is only made
+/// once its source is known).
 pub(crate) fn missing(e: &anyhow::Error) -> bool {
   e.chain().any(|e| {
     e.downcast_ref::<io::Error>()
@@ -436,11 +437,18 @@ fn own_uid() -> u32 {
 /// Best effort: an entry that fails is warned about and the walk
 /// goes on, so every other file is still cleared (one gone by then
 /// needs no clearing); the failures make the error.
+///
+/// `held` is set when a file the walk emptied held contents, also
+/// when another entry failed: a target of empty files (a mount
+/// which never synced, or one the shutdown cleared) loses nothing,
+/// which a revocation clear tells the change hooks from one it
+/// emptied (see [crate::mount::Revocation]).
 pub(crate) fn truncate_files(
   dir: &Dir,
   desc: &Path,
+  held: &mut bool,
 ) -> anyhow::Result<()> {
-  match truncate_all(dir, desc, 1) {
+  match truncate_all(dir, desc, 1, held) {
     0 => Ok(()),
     failed => Err(anyhow::anyhow!(
       "{failed} entries could not be cleared (see the warnings above)"
@@ -451,7 +459,12 @@ pub(crate) fn truncate_files(
 /// [truncate_files] of `dir`, whose entries are `depth` levels
 /// below the walk's start (described as `desc`). Returns how many
 /// entries failed, each warned about.
-fn truncate_all(dir: &Dir, desc: &Path, depth: usize) -> usize {
+fn truncate_all(
+  dir: &Dir,
+  desc: &Path,
+  depth: usize,
+  held: &mut bool,
+) -> usize {
   let entries = match dir.entries() {
     Ok(entries) => entries,
     Err(e) => {
@@ -475,12 +488,14 @@ fn truncate_all(dir: &Dir, desc: &Path, depth: usize) -> usize {
       }
       Ok(Kind::Dir) => match dir.open_dir(Path::new(&name)) {
         Ok(child) => {
-          failed += truncate_all(&child, &path, depth + 1);
+          failed += truncate_all(&child, &path, depth + 1, held);
           Ok(())
         }
         Err(e) => Err(anyhow::Error::from(e)),
       },
-      Ok(Kind::File) => truncate_file(dir, &name),
+      Ok(Kind::File) => {
+        truncate_file(dir, &name).map(|was_held| *held |= was_held)
+      }
       Ok(Kind::Other) => {
         if hold.is_none() {
           hold = dir.hold_writable().map(Some).unwrap_or_else(|e| {
@@ -889,8 +904,10 @@ mod tests {
     };
     mode("sub/locked", 0o000);
 
+    let mut held = false;
     let e =
-      truncate_files(&Dir::open(&root).unwrap(), &root).unwrap_err();
+      truncate_files(&Dir::open(&root).unwrap(), &root, &mut held)
+        .unwrap_err();
     assert!(
       format!("{e:#}").contains("could not be cleared"),
       "{e:#}"
@@ -902,6 +919,14 @@ mod tests {
         "{file}"
       );
     }
+    // What the walk emptied held contents, failure or not. The
+    // emptied files hold none now: a second walk finds nothing to
+    // take (and fails at the same directory).
+    assert!(held);
+    let mut held = false;
+    truncate_files(&Dir::open(&root).unwrap(), &root, &mut held)
+      .unwrap_err();
+    assert!(!held);
 
     mode("sub/locked", 0o755);
     std::fs::remove_dir_all(&root).unwrap();

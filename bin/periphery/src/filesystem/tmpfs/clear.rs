@@ -21,34 +21,39 @@ use crate::{
 /// symlink on the way points at. Does nothing if it is not on a
 /// tmpfs: nothing was ever written there, and a regular directory
 /// must not be emptied.
+///
+/// Returns whether a file it emptied held contents. A target which
+/// held none (never reached, never filled, or cleared before) is
+/// as it was.
 #[instrument("TmpfsClear", skip_all, fields(mountpoint = ?mountpoint))]
-pub fn clear(mountpoint: &Path) {
+pub fn clear(mountpoint: &Path) -> bool {
   clear_below(mountpoint, &periphery_config().default_mount_root)
 }
 
 /// [clear] of a mountpoint, `root` the mount root.
-fn clear_below(mountpoint: &Path, root: &Path) {
+fn clear_below(mountpoint: &Path, root: &Path) -> bool {
   let target = match Target::resolve(mountpoint, root) {
     Ok(target) => target,
     // No sync ever reached the target (a mount Core refused from
     // its start): nothing was written there.
     Err(e) if missing(&e) => {
       debug!("[TMPFS] Nothing to clear at {mountpoint:?}");
-      return;
+      return false;
     }
     Err(e) => {
       warn!(
         "[TMPFS] Failed to reach {mountpoint:?}, not clearing | {e:#}"
       );
-      return;
+      return false;
     }
   };
+  let mut held = false;
   match target.kind() {
     Ok(Some(Kind::Dir)) => match target.open_dir() {
       Ok(dir) => {
         if clears(&dir, mountpoint)
           && remove_base(&dir, &super::sync::base_file_name(None))
-          && let Err(e) = truncate_files(&dir, mountpoint)
+          && let Err(e) = truncate_files(&dir, mountpoint, &mut held)
         {
           error!("[TMPFS] Failed to clear {mountpoint:?} | {e:#}");
         }
@@ -63,9 +68,13 @@ fn clear_below(mountpoint: &Path, root: &Path) {
       let base = super::sync::base_file_name(Some(&target.name));
       if clears(&target.parent, mountpoint)
         && remove_base(&target.parent, &base)
-        && let Err(e) = truncate_file(&target.parent, &target.name)
       {
-        error!("[TMPFS] Failed to clear {mountpoint:?} | {e:#}");
+        match truncate_file(&target.parent, &target.name) {
+          Ok(was_held) => held = was_held,
+          Err(e) => {
+            error!("[TMPFS] Failed to clear {mountpoint:?} | {e:#}")
+          }
+        }
       }
     }
     // Nothing a sync writes.
@@ -76,6 +85,7 @@ fn clear_below(mountpoint: &Path, root: &Path) {
       "[TMPFS] Failed to read metadata of {mountpoint:?}, not clearing | {e}"
     ),
   }
+  held
 }
 
 /// Whether the target in (or at) `dir` is cleared: only on a
@@ -136,7 +146,7 @@ mod tests {
     let target = root.join("conf/certs");
     let e = Target::resolve(&target, &root).err().unwrap();
     assert!(missing(&e), "{e:#}");
-    clear_below(&target, &root);
+    assert!(!clear_below(&target, &root), "nothing was emptied");
     assert!(!root.join("conf").exists());
 
     std::fs::write(root.join("file"), "kept").unwrap();
@@ -144,8 +154,48 @@ mod tests {
       .err()
       .unwrap();
     assert!(!missing(&e), "{e:#}");
-    clear_below(&root.join("file/certs"), &root);
+    assert!(!clear_below(&root.join("file/certs"), &root));
     assert_eq!(std::fs::read(root.join("file")).unwrap(), b"kept");
+
+    std::fs::remove_dir_all(&base).unwrap();
+  }
+
+  /// The clear says whether a file it emptied held contents, which a
+  /// revocation clear tells the change hooks (see
+  /// [crate::mount::Revocation]): a directory target and a single
+  /// file target alike. A target whose files are empty (cleared
+  /// before, by the shutdown or by a refusal, or never filled) loses
+  /// nothing, and neither does its sync state, which is no contents
+  /// of the mount.
+  #[test]
+  fn the_clear_says_whether_it_emptied_contents() {
+    let base = crate::tests::util::temp_root("clear-held");
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("tree/sub")).unwrap();
+    // The clear only touches a tmpfs.
+    if !super::on_tmpfs(Dir::open(&root).unwrap().as_file()).unwrap()
+    {
+      std::fs::remove_dir_all(&base).unwrap();
+      return;
+    }
+    let tree = root.join("tree");
+    let single = root.join("single.pem");
+    std::fs::write(tree.join("sub/empty"), "").unwrap();
+    std::fs::write(tree.join(".cicada-base"), "{}").unwrap();
+    std::fs::write(&single, "").unwrap();
+    assert!(!clear_below(&tree, &root), "empty files, a sync state");
+    assert!(!tree.join(".cicada-base").exists());
+    assert!(!clear_below(&single, &root), "an empty file");
+
+    std::fs::write(tree.join("sub/file"), "synced").unwrap();
+    std::fs::write(&single, "synced").unwrap();
+    assert!(clear_below(&tree, &root));
+    assert!(clear_below(&single, &root));
+    assert_eq!(std::fs::read(tree.join("sub/file")).unwrap(), b"");
+    assert_eq!(std::fs::read(&single).unwrap(), b"");
+    // Cleared: nothing more to empty.
+    assert!(!clear_below(&tree, &root));
+    assert!(!clear_below(&single, &root));
 
     std::fs::remove_dir_all(&base).unwrap();
   }
@@ -176,7 +226,8 @@ mod tests {
 
     let on_tmpfs =
       super::on_tmpfs(Dir::open(&root).unwrap().as_file()).unwrap();
-    clear_below(&root.join("real"), &root);
+    let held = clear_below(&root.join("real"), &root);
+    assert_eq!(held, on_tmpfs, "emptied only on a tmpfs");
     if on_tmpfs {
       assert_eq!(
         std::fs::read(root.join("real/sub/file")).unwrap(),

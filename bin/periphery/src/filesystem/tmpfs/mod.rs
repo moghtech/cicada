@@ -161,8 +161,11 @@ pub fn mount(
 /// persisted one), so the truncated files are never taken for local
 /// edits and pushed back to Cicada, emptying its files once the
 /// grant comes back, and the refill pulls; the contents read go with
-/// it. Then the shutdown's clear, recorded as a change of the target
-/// for the change hooks.
+/// it. Then the shutdown's clear. One which emptied contents is
+/// recorded as a change of the target, for the change hooks. One
+/// which found none to empty (a mount refused from its start, whose
+/// target was never made, or a target cleared before) records
+/// nothing: the target is as it was.
 fn clear_revoked<'a>(
   options: &'a FilesystemMountOptions,
   syncer: &std::cell::RefCell<sync::Syncer<'a>>,
@@ -174,8 +177,9 @@ fn clear_revoked<'a>(
     &options.local_mountpoint,
   );
   *syncer.borrow_mut() = sync::Syncer::new(options, uid, gid);
-  clear::clear(&options.local_mountpoint);
-  changes.remove_entry(Path::new(""), true);
+  if clear::clear(&options.local_mountpoint) {
+    changes.remove_entry(Path::new(""), true);
+  }
 }
 
 /// Ensures the mountpoint is a RAM backed directory, mounting a

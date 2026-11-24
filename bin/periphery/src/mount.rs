@@ -79,7 +79,7 @@ impl Mount {
         }
       }
       Mount::Environment(options) => {
-        crate::environment::clear(options)
+        crate::environment::clear(options);
       }
     }
   }
@@ -135,11 +135,14 @@ pub struct Revocation<P, C, F> {
   /// then empties the target the way the shutdown does
   /// ([Mount::clear]: files truncated in place; a Kubernetes object,
   /// which the shutdown leaves, written empty), forgets what the
-  /// mount holds of it in memory, and records the change. An `Err`
-  /// (the object could not be written) leaves the clear to the next
-  /// refused pass. A record that cannot be written is logged, and
-  /// the clear goes on: it only decides the hooks of a refill after
-  /// a restart.
+  /// mount holds of it in memory, and records what it emptied: a
+  /// file which held contents, a key of an object. A target with
+  /// nothing to empty (a mount refused from its start, a target
+  /// cleared before) is as it was, and the clear records nothing.
+  /// An `Err` (the object could not be written) leaves the clear to
+  /// the next refused pass. A record that cannot be written is
+  /// logged, and the clear goes on: it only decides the hooks of a
+  /// refill after a restart.
   pub clear: C,
   /// Whether a revocation clear emptied the target and no pass
   /// synced it since, in this process or one before it: the record
@@ -151,8 +154,11 @@ pub struct Revocation<P, C, F> {
   /// shutdown clear leaves no record, so the refill after it runs
   /// no hook (see [SyncChanges::fires]).
   pub cleared: bool,
-  /// Removes that record once a pass synced the target. An `Err` is
-  /// logged, and tried again after the next pass that syncs.
+  /// Removes that record: once a pass synced the target, and after
+  /// a clear which emptied nothing where none was before it (the
+  /// record of a file target is written ahead of the clear). An
+  /// `Err` is logged. After a pass it is tried again after the next
+  /// one that syncs.
   pub forget: F,
 }
 
@@ -180,14 +186,23 @@ pub struct Revocation<P, C, F> {
 /// filesystem, a `remote=` path which is not granted any more or
 /// went from the filesystem; see [revoked_by_core]) clears the
 /// target ([Revocation]) instead of serving the old secrets on: the
-/// application loader drops such an entry the same way. The clear
-/// is a change, so the change hooks run (restarting the apps into
-/// the empty target), once per refusal; the loop then waits for the
-/// grant to come back (a change event, or the reconcile interval),
-/// whose sync fills the target again and runs the hooks again, also
-/// after a restart in between ([Revocation::cleared]). A refused
-/// device, an expired key, an unreachable Core and every other
-/// failure keep the last synced contents, as before.
+/// application loader drops such an entry the same way. A clear
+/// which emptied the target is a change, so the change hooks run
+/// (restarting the apps into the empty target), once per refusal;
+/// the loop then waits for the grant to come back (a change event,
+/// or the reconcile interval), whose sync fills the target again
+/// and runs the hooks again, also after a restart in between
+/// ([Revocation::cleared]). A refused device, an expired key, an
+/// unreachable Core and every other failure keep the last synced
+/// contents, as before.
+///
+/// A clear with nothing to empty changes nothing: a mount Core
+/// refuses from its start (its target fresh, or cleared by the
+/// shutdown before) runs no hook for it and keeps no record, and
+/// the pass which fills it later is its first sync, judged as one
+/// (see [SyncChanges::fires]). The apps waiting for the mount were
+/// not started on it, and a hook would start them: a container the
+/// deploy left created is started by its restart.
 #[allow(clippy::too_many_arguments)]
 pub fn run_sync_loop(
   label: SyncLabel<'_>,
@@ -250,6 +265,10 @@ fn sync_loop(
   stop: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
   let mut synced = false;
+  // Whether a refusal was answered before any pass synced: the loop
+  // then goes on as after a first sync, though none happened yet
+  // (see after_pass).
+  let mut answered = false;
   // Whether the target was cleared for a refusal since the last
   // successful pass: one clear (and one hook run) per refusal.
   let mut revoked = false;
@@ -337,25 +356,44 @@ fn sync_loop(
       ready.refused(&format!(
         "{desc}: Core refuses what the mount delivers (not granted, or gone) | {error}"
       ));
-      // The clear writes its record first, also when emptying the
-      // target failed after it: the pass that syncs removes it.
-      if changed.is_some() {
-        recorded = true;
-      }
-      // What the clear changed, also part way: the apps restart
-      // into it.
-      if changed.is_some_and(|changed| changed.changed() > 0)
-        && !crate::should_shutdown()
-      {
-        notify();
+      match changed {
+        // What the clear emptied, also part way. Its record stands
+        // (written first, also when emptying the target failed
+        // after it) until a pass syncs: the refill is a change, in
+        // this process or the next. The hooks run by the rule of a
+        // sync's changes: once the mount synced the apps restart
+        // into the emptied target, before that only when it held
+        // contents (left by an earlier run), never for a key
+        // without a value.
+        Some(changed) if changed.changed() > 0 => {
+          recorded = true;
+          if changed.fires(!synced) && !crate::should_shutdown() {
+            notify();
+          }
+        }
+        // Nothing to empty: the target is as it was, and no app saw
+        // a change. The record a file target's clear wrote ahead
+        // says nothing then, and would run the hooks at the refill
+        // after a restart: it goes, unless an earlier clear left it
+        // (a restart while the refusal lasts). Left behind, the
+        // hooks run once too often.
+        Some(_) if !recorded => {
+          if let Err(e) = forget() {
+            warn!(
+              "{desc}: Failed to remove the record of a clear which emptied nothing | should Periphery restart before the access comes back, the first sync will run the change hooks | {e:#}"
+            );
+          }
+        }
+        _ => {}
       }
       // The target holds the answer now, an empty one, rather than
       // stale contents to hide behind the caller's backoff: the
-      // loop goes on, and the refill is no first sync (the apps
-      // saw the target emptied, the hooks run for it). It waits
-      // for the grant to come back: a change event, or the
-      // reconcile interval.
-      synced = true;
+      // loop goes on. Whether the refill is news to the apps is
+      // the record's to say (a clear which emptied the target),
+      // else it is judged as the pass it is: a first sync when no
+      // pass synced before. It waits for the grant to come back: a
+      // change event, or the reconcile interval.
+      answered = true;
       wake = match trigger.wait(sync_interval) {
         crate::ws::WakeReason::Shutdown => break,
         crate::ws::WakeReason::Triggered => {
@@ -373,6 +411,7 @@ fn sync_loop(
     // disconnection instead waits for the reconnect wake.
     let retry_soon = match after_pass(
       &mut synced,
+      answered,
       pending,
       result,
       transport,
@@ -538,7 +577,9 @@ enum Pass {
 /// Books a pass's result: `synced` becomes true on the first
 /// success, `pending` is taken for the report on a success and kept
 /// on a failure. An error before the first success is returned, for
-/// the caller's backoff. On a success, the hooks are notified when
+/// the caller's backoff, unless a refusal was `answered` before it
+/// (the target cleared, see [run_sync_loop]): the loop then stays,
+/// as after a first sync. On a success, the hooks are notified when
 /// [SyncChanges::fires] (the first-sync rule) and the process is
 /// not shutting down. The first sync of a target a revocation
 /// emptied (`revoked`, see [Revocation::cleared]) is held to the
@@ -548,6 +589,7 @@ enum Pass {
 /// whose reconnect wakes the loop instead.
 fn after_pass(
   synced: &mut bool,
+  answered: bool,
   pending: &mut SyncChanges,
   result: anyhow::Result<()>,
   transport: crate::options::Transport,
@@ -555,7 +597,7 @@ fn after_pass(
   revoked: bool,
 ) -> anyhow::Result<Pass> {
   match result {
-    Err(e) if !*synced => Err(e),
+    Err(e) if !*synced && !answered => Err(e),
     Err(error) => {
       let unreachable = crate::api::core_unreachable(&error);
       Ok(Pass::Failed {
@@ -1366,6 +1408,160 @@ pub(crate) mod tests {
     assert_eq!(forgotten.get(), 1, "the record goes once");
   }
 
+  /// A mount Core refuses from its start holds nothing to clear, so
+  /// the clear changes nothing: no hook runs for it, the record
+  /// written ahead of it goes at once, and the pass which fills the
+  /// mount once the grant is there is its first sync, with no hook
+  /// either. The apps waiting for the mount were never started on
+  /// it, and a hook would start them (the restart of a container
+  /// the deploy left created starts it). The hooks run from the
+  /// first change after the fill. The clear used to count as a
+  /// change whatever it found: one hook run at the refused start,
+  /// and one more at the fill.
+  #[test]
+  fn a_mount_refused_from_its_start_runs_no_hook() {
+    use std::cell::Cell;
+    let refused =
+      || -> ScriptedPass<'_> { Box::new(|_| Err(not_granted())) };
+    let change = |changes: &mut SyncChanges| {
+      changes.record(
+        Path::new(""),
+        WriteOutcome::Replaced {
+          previous_empty: false,
+        },
+        9,
+      );
+      Ok(())
+    };
+    let (clears, forgotten) = (Cell::new(0), Cell::new(0));
+    // A target with nothing to empty: its clear records nothing.
+    let nothing_to_empty = |cleared: bool| Revocation {
+      probe: || Err(not_granted()),
+      clear: |_: &mut SyncChanges| {
+        clears.set(clears.get() + 1);
+        Ok(())
+      },
+      cleared,
+      forget: || {
+        forgotten.set(forgotten.get() + 1);
+        Ok(())
+      },
+    };
+
+    // Refused, still refused, filled, unchanged, changed: one hook
+    // run, for the change.
+    let runs = hook_runs(
+      vec![
+        refused(),
+        refused(),
+        Box::new(refill),
+        Box::new(|_| Ok(())),
+        Box::new(change),
+      ],
+      nothing_to_empty(false),
+    )
+    .unwrap();
+    assert_eq!(runs, 1, "the change, not the refusal nor the fill");
+    assert_eq!(clears.get(), 1, "one clear per refusal");
+    assert_eq!(forgotten.get(), 1, "the record goes with the clear");
+
+    // The refusal answered, the loop stays through a pass failing
+    // otherwise, as after a first sync: the grant's pass fills the
+    // mount, as its first sync.
+    let runs = hook_runs(
+      vec![
+        refused(),
+        Box::new(|_| Err(anyhow::anyhow!("boom"))),
+        Box::new(refill),
+      ],
+      nothing_to_empty(false),
+    )
+    .unwrap();
+    assert_eq!(runs, 0);
+
+    // Restarted while a refusal lasts which emptied the target in
+    // the run before (its record is there): nothing more to empty,
+    // so no hook for this start's clear, and the record stays for
+    // the refill, which is news to the apps restarted into the
+    // emptied target.
+    forgotten.set(0);
+    let runs =
+      hook_runs(vec![refused(), refused()], nothing_to_empty(true))
+        .unwrap();
+    assert_eq!(runs, 0);
+    assert_eq!(forgotten.get(), 0, "the record stays");
+    let runs = hook_runs(
+      vec![refused(), Box::new(refill)],
+      nothing_to_empty(true),
+    )
+    .unwrap();
+    assert_eq!(runs, 1, "the refill after the earlier run's clear");
+    assert_eq!(forgotten.get(), 1, "once a pass synced");
+
+    // Refused from the start over contents an earlier run left
+    // (`clear=false`): the clear empties them, a change for the
+    // apps reading them, and the refill is another.
+    let emptied = |changes: &mut SyncChanges| {
+      changes.remove_entry(Path::new(""), true);
+      Ok(())
+    };
+    forgotten.set(0);
+    let runs = hook_runs(
+      vec![refused(), Box::new(refill)],
+      Revocation {
+        probe: || Err(not_granted()),
+        clear: emptied,
+        cleared: false,
+        forget: || {
+          forgotten.set(forgotten.get() + 1);
+          Ok(())
+        },
+      },
+    )
+    .unwrap();
+    assert_eq!(runs, 2, "the clear and the refill");
+    assert_eq!(forgotten.get(), 1, "once a pass synced");
+
+    // A key without a value taken from a Kubernetes object changes
+    // the object, so the refill is news, yet no contents went: no
+    // hook before the mount's first sync, one after it.
+    let key_without_value = || Revocation {
+      probe: || Err(not_granted()),
+      clear: |changes: &mut SyncChanges| {
+        changes.remove_entry(Path::new("KEY"), false);
+        Ok(())
+      },
+      cleared: false,
+      forget: || Ok(()),
+    };
+    let runs = hook_runs(
+      vec![refused(), Box::new(refill)],
+      key_without_value(),
+    )
+    .unwrap();
+    assert_eq!(runs, 1, "the refill alone");
+    let runs = hook_runs(
+      vec![Box::new(refill), refused()],
+      key_without_value(),
+    )
+    .unwrap();
+    assert_eq!(runs, 1, "the clear, once the mount synced");
+
+    // A record which cannot be removed after a clear with nothing
+    // to empty never fails the mount.
+    let runs = hook_runs(
+      vec![refused(), Box::new(refill)],
+      Revocation {
+        probe: || Err(not_granted()),
+        clear: |_: &mut SyncChanges| Ok(()),
+        cleared: false,
+        forget: || Err(anyhow::anyhow!("read-only file system")),
+      },
+    )
+    .unwrap();
+    assert_eq!(runs, 0);
+  }
+
   /// A mount whose `remote=` path Core does not serve is told to who
   /// waits for the mounts, whatever the failure gathered on its way
   /// up, and names the path. Any other failure is waited out.
@@ -1634,6 +1830,7 @@ pub(crate) mod tests {
   ) -> Pass {
     after_pass(
       synced,
+      false,
       pending,
       result,
       transport,
@@ -1656,6 +1853,7 @@ pub(crate) mod tests {
     created(&mut pending, "a");
     let err = after_pass(
       &mut synced,
+      false,
       &mut pending,
       Err(anyhow::anyhow!("boom")),
       Transport::Ws,
@@ -1709,6 +1907,52 @@ pub(crate) mod tests {
       pass(&mut synced, &mut pending, Ok(()), Transport::Ws, true),
       Pass::Synced { notify: false, .. }
     ));
+  }
+
+  /// A refusal answered before any pass synced keeps the loop going
+  /// through a later failure, as a first sync does, and leaves the
+  /// next success the mount's first sync.
+  #[test]
+  fn an_answered_refusal_keeps_the_loop_and_the_first_sync() {
+    let (mut synced, mut pending) = (false, SyncChanges::default());
+    let failed = after_pass(
+      &mut synced,
+      true,
+      &mut pending,
+      Err(anyhow::anyhow!("boom")),
+      Transport::Ws,
+      false,
+      false,
+    )
+    .unwrap();
+    assert!(matches!(
+      failed,
+      Pass::Failed {
+        retry_soon: true,
+        ..
+      }
+    ));
+    assert!(!synced);
+    created(&mut pending, "a");
+    let filled = after_pass(
+      &mut synced,
+      true,
+      &mut pending,
+      Ok(()),
+      Transport::Ws,
+      false,
+      false,
+    )
+    .unwrap();
+    assert!(matches!(
+      filled,
+      Pass::Synced {
+        first: true,
+        notify: false,
+        ..
+      }
+    ));
+    assert!(synced);
   }
 
   #[test]

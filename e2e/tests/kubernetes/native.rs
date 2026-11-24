@@ -643,6 +643,88 @@ fn secrets_configmaps_and_rollouts() {
   );
   foreign.stop();
 
+  // ==== a mount Core refuses from its start makes no Secret ====
+  // An environment the device is not granted: there is nothing to
+  // empty, so no object is written (the pods naming the Secret wait
+  // for it, rather than start on an empty one), and no rollout
+  // runs. Once granted, the sync makes the Secret as the mount's
+  // first: without the record of a revocation, and without a
+  // rollout. With the default sync interval (300 s): Core tells the
+  // device of the grant.
+  let private = core
+    .write_raw(
+      "CreateEnvironment",
+      json!({ "name": "private", "encryption_key": null }),
+    )
+    .unwrap();
+  core
+    .write_raw(
+      "CreateSecret",
+      json!({ "name": "TOKEN", "environment": private["id"], "data": "t1" }),
+    )
+    .unwrap();
+  let rolled = cluster.restarted_at(NAMESPACE, "config-reader");
+  let refused = Periphery::start(PeripheryOptions {
+    name: String::from("k8s-refused"),
+    scratch: core.scratch.clone(),
+    address: core.address.clone(),
+    config: format!(
+      "hook_debounce_ms = 500\nonboarding_key = {onboarding_key:?}\n\
+       environments = [\"private|kind=kubernetes|secret=private|namespace={NAMESPACE}\"]\n\
+       hooks = [\"private|rollout=deployment/config-reader|namespace={NAMESPACE}\"]\n\
+       kubernetes_api = {api:?}\nkubernetes_token_path = {:?}\nkubernetes_ca_path = {:?}\nkubernetes_namespace = {NAMESPACE:?}\n",
+      token.display().to_string(),
+      ca.display().to_string()
+    ),
+    env: Vec::new(),
+  })
+  .unwrap();
+  let told = wait::until(30 * SECS, SECS / 10, || refused.refused());
+  // Past the hooks' debounce, several times over.
+  std::thread::sleep(3 * SECS);
+  let none = cluster.secret(NAMESPACE, "private");
+  checks.check(
+    "a mount refused from its start makes no Secret, and runs no rollout",
+    told.is_some()
+      && matches!(none, Ok(None))
+      && cluster.restarted_at(NAMESPACE, "config-reader") == rolled,
+    || {
+      format!(
+        "{told:?}\n{none:?}\n{}",
+        cluster.restarted_at(NAMESPACE, "config-reader")
+      )
+    },
+  );
+  core
+    .write_raw(
+      "CreatePolicy",
+      json!({ "name": "k8s-private", "enabled": true, "groups": ["k8s"], "filesystems": [], "roles": ["reader"],
+              "environments": [private["id"]] }),
+    )
+    .unwrap();
+  let made = wait::until(60 * SECS, SECS / 2, || {
+    cluster.secret(NAMESPACE, "private").ok().flatten()
+  });
+  let ready = refused.wait_ready(30 * SECS);
+  std::thread::sleep(3 * SECS);
+  let (object, data) = made.unwrap_or_default();
+  checks.check(
+    "granted, its first sync makes the Secret: no record of a revocation, and no rollout",
+    ready
+      && data.get("TOKEN").map(String::as_str) == Some("t1")
+      && object["metadata"]["annotations"]["cicada.moghtech.com/revoked"]
+        .is_null()
+      && cluster.restarted_at(NAMESPACE, "config-reader") == rolled,
+    || {
+      format!(
+        "ready: {ready}\n{data:?}\n{}\n{}",
+        object["metadata"],
+        cluster.restarted_at(NAMESPACE, "config-reader")
+      )
+    },
+  );
+  refused.stop();
+
   drop(cluster);
   drop(core);
   checks.finish();

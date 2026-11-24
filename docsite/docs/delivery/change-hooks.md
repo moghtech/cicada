@@ -314,6 +314,7 @@ flowchart LR
 - On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents.
 - With the default `clear=true` option, the shutdown cleared every file. The refill on the next start is not considered a change and no hook runs.
 - The first sync of a target which a revocation emptied runs the hooks. Periphery marks such a target with an empty `.<target>.cicada-revoked` file beside it, or with the `cicada.moghtech.com/revoked` annotation on a Kubernetes object.
+- A refusal after the first sync (eg. environment deleted, permission revoked) runs the hooks if contents are cleared. A mount refused from the start with an empty target does not trigger change hooks.
 - A Kubernetes Secret is left in place instead, so a restart finds it holding the current values and no hook runs.
 
 ## Run history

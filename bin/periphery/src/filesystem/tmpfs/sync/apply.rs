@@ -958,7 +958,7 @@ mod tests {
     let dir = Dir::open(&root).unwrap();
     let mount = root.clone();
     let dir = on_mount_stack(move || {
-      truncate_files(&dir, &mount).unwrap();
+      truncate_files(&dir, &mount, &mut false).unwrap();
       let local = scan_local(&dir, LIMIT).unwrap();
       assert_eq!(local.len(), MAX_DEPTH);
       let pruned =
@@ -1053,7 +1053,7 @@ mod tests {
     let a_ino = ino(&root.join("sub/a.txt"));
     let b_ino = ino(&root.join("b.txt"));
 
-    truncate_files(&dir, &root).unwrap();
+    truncate_files(&dir, &root, &mut false).unwrap();
     assert!(root.join("sub").is_dir());
     assert_eq!(std::fs::read(root.join("sub/a.txt")).unwrap(), b"");
     assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"");
@@ -1386,7 +1386,7 @@ mod tests {
       .unwrap();
     assert!(root.join(".cicada-base").is_file());
     assert_eq!(mode(""), 0o500);
-    truncate_files(&dir, &root).unwrap();
+    truncate_files(&dir, &root, &mut false).unwrap();
     assert_eq!(read("config.yaml"), b"");
     assert_eq!(read("conf.d/other.yaml"), b"");
     assert_eq!(ino(&root.join("config.yaml")), config_ino);
@@ -1427,7 +1427,7 @@ mod tests {
     assert_eq!(ino(&target), first_ino);
 
     // Shutdown clear keeps the inode, refill restores it.
-    truncate_files(&reached.parent, &root).unwrap();
+    truncate_files(&reached.parent, &root, &mut false).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"");
     apply_file(&options, &reached, &v2, uid, gid).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"a: 2");

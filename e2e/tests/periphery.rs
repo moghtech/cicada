@@ -1126,15 +1126,37 @@ fn path_grant_mounts() {
 
   // ==== the grant comes: the mount syncs, and the marker goes ====
   // With the default sync interval (300 s): Core tells the device of
-  // the grant.
+  // the grant. The mount's change hook stays silent through the
+  // refused start, which emptied nothing, and through the sync
+  // which fills the mount, its first: an app waiting for the mount
+  // was never started on it, and a hook would start it. The first
+  // change after that runs the hook.
+  let later_hooks = core.scratch.join("later-hooks.log");
+  let later_hook_sh = core.scratch.join("later-hook.sh");
+  let _ = std::fs::remove_file(&later_hooks);
+  std::fs::write(
+    &later_hook_sh,
+    format!(
+      "#!/bin/sh\nprintf '%s|%s\\n' \"$CICADA_HOOK_MOUNTPOINTS\" \"$CICADA_HOOK_TRIGGER\" >> {}\n",
+      later_hooks.display()
+    ),
+  )
+  .unwrap();
+  std::fs::set_permissions(
+    &later_hook_sh,
+    std::fs::Permissions::from_mode(0o755),
+  )
+  .unwrap();
   let later = Periphery::start(PeripheryOptions {
     name: "creds-device-later".to_string(),
     scratch: core.scratch.clone(),
     address: core.address.clone(),
     config: format!(
-      "onboarding_key = {onboarding_key:?}\n\
-       filesystems = [\"tls|kind=tmpfs|remote=creds|mount={}\"]\n",
+      "onboarding_key = {onboarding_key:?}\nhook_debounce_ms = 500\n\
+       filesystems = [\"tls|kind=tmpfs|remote=creds|mount={}\"]\n\
+       hooks = [\"tls|exec={}\"]\n",
       PathBuf::from(SHM_PATHS).join("creds").display(),
+      later_hook_sh.display(),
     ),
     env: Vec::new(),
   })
@@ -1144,6 +1166,13 @@ fn path_grant_mounts() {
     "the mount of the folder is told again on the next start",
     refused.is_some() && !later.ready(),
     || format!("{refused:?}\n{}", tail(later.log())),
+  );
+  // Past the hooks' debounce, several times over.
+  std::thread::sleep(3 * SECS);
+  checks.check(
+    "a mount refused from its start runs no change hook: nothing was emptied",
+    lines(&later_hooks).is_empty(),
+    || format!("{:?}\n{}", lines(&later_hooks), tail(later.log())),
   );
   core
     .write_raw(
@@ -1167,6 +1196,25 @@ fn path_grant_mounts() {
     "and the refused marker is gone",
     later.refused().is_none(),
     || format!("{:?}", later.refused()),
+  );
+  std::thread::sleep(3 * SECS);
+  checks.check(
+    "the sync which fills the mount is its first: no change hook",
+    lines(&later_hooks).is_empty(),
+    || format!("{:?}\n{}", lines(&later_hooks), tail(later.log())),
+  );
+  file(creds, "rotated", "next\n");
+  let hooked = wait::until(30 * SECS, SECS / 10, || {
+    (!lines(&later_hooks).is_empty()).then_some(())
+  });
+  std::thread::sleep(2 * SECS);
+  checks.check(
+    "the first change after that runs the hook, once",
+    hooked.is_some()
+      && lines(&later_hooks).len() == 1
+      && read(&PathBuf::from(SHM_PATHS).join("creds/rotated"))
+        == "next\n",
+    || format!("{:?}\n{}", lines(&later_hooks), tail(later.log())),
   );
   later.stop();
   remove_tmpfs_dir(Path::new(SHM_PATHS));
@@ -1637,9 +1685,31 @@ fn resilience_and_transports() {
     !marker.exists(),
     String::new,
   );
+  // A hook on the mount which is not granted, to see that it stays
+  // silent: the refusal empties nothing.
+  let ungranted_hooks = scratch.join("ungranted-hooks.log");
+  let ungranted_hook_sh = scratch.join("ungranted-hook.sh");
+  let _ = std::fs::remove_file(&ungranted_hooks);
+  std::fs::write(
+    &ungranted_hook_sh,
+    format!(
+      "#!/bin/sh\nprintf '%s\\n' \"$CICADA_HOOK_MOUNTPOINTS\" >> {}\n",
+      ungranted_hooks.display()
+    ),
+  )
+  .unwrap();
+  std::fs::set_permissions(
+    &ungranted_hook_sh,
+    std::fs::Permissions::from_mode(0o755),
+  )
+  .unwrap();
   let ungranted = start(
     "ungranted",
-    "environments = [\"app/prod\", \"private\"]\n",
+    &format!(
+      "environments = [\"app/prod\", \"private\", \"private|kind=dir|mount=private-dir\"]\n\
+       hooks = [\"private|exec={}\"]\n",
+      ungranted_hook_sh.display()
+    ),
   );
   let refused =
     wait::until(30 * SECS, SECS / 10, || ungranted.refused());
@@ -1652,13 +1722,33 @@ fn resilience_and_transports() {
     }),
     || format!("{refused:?}\n{}", tail(ungranted.log())),
   );
+  // The granted mount syncs beside the refused ones, a moment
+  // before or after the marker is written.
+  let in_place = wait::until(30 * SECS, SECS / 10, || {
+    ungranted
+      .mounted_files()
+      .contains(&String::from("app/prod/.env"))
+      .then_some(())
+  });
   checks.check(
     "and withholds the ready marker, the granted mount in place",
-    !ungranted.ready()
-      && ungranted
-        .mounted_files()
-        .contains(&String::from("app/prod/.env")),
+    in_place.is_some() && !ungranted.ready(),
     || format!("{:?}", ungranted.mounted_files()),
+  );
+  // Past the hooks' debounce (500 ms), several times over.
+  std::thread::sleep(3 * SECS);
+  let ungranted_log = ungranted.log();
+  checks.check(
+    "its change hook does not run, for the env file or the secret directory: the refusal emptied nothing",
+    lines(&ungranted_hooks).is_empty()
+      && !ungranted_log.contains("Failed to clear"),
+    || {
+      format!(
+        "{:?}\n{}",
+        lines(&ungranted_hooks),
+        tail(ungranted_log.clone())
+      )
+    },
   );
   ungranted.stop();
   // A filesystem Core does not list for the device (not granted, or

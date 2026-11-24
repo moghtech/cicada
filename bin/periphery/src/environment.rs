@@ -44,7 +44,7 @@ use crate::{
       Dir, Kind, WriteHold, set_owner_perm, truncate_file,
       write_preserving_inode,
     },
-    target::{Target, on_tmpfs, truncate_files},
+    target::{Target, missing, on_tmpfs, truncate_files},
   },
   hooks::SyncChanges,
   options::{EnvironmentFormat, EnvironmentMountOptions},
@@ -188,15 +188,19 @@ fn probe(options: &EnvironmentMountOptions) -> anyhow::Result<()> {
 /// (see [crate::mount::Revocation]): its record beside the target
 /// first ([revoked::record_logged], so a refill after a restart
 /// runs the hooks), then [clear], the shutdown's, which truncates the file
-/// (or every secret file of a directory) in place, recorded as a
-/// change of the target so the change hooks run.
+/// (or every secret file of a directory) in place. A clear which
+/// emptied contents is recorded as a change of the target, so the
+/// change hooks run. One which found none to empty (a mount refused
+/// from its start, a target cleared before) records nothing: the
+/// target is as it was.
 fn clear_revoked(
   options: &EnvironmentMountOptions,
   changes: &mut SyncChanges,
 ) {
   revoked::record_logged(&options.local_mountpoint);
-  clear(options);
-  changes.remove_entry(Path::new(""), true);
+  if clear(options) {
+    changes.remove_entry(Path::new(""), true);
+  }
 }
 
 /// Empties the mount's file (or every secret file of a directory
@@ -206,12 +210,15 @@ fn clear_revoked(
 /// shutdown-budget path (see [crate::mount::clear_all]), so it is
 /// safe to run twice. The target is reached the way a sync reaches
 /// it (see [crate::filesystem::target]).
+///
+/// Returns whether a file it emptied held contents. A target which
+/// held none (never written, or cleared before) is as it was.
 #[instrument(
   "EnvironmentClear",
   skip_all,
   fields(environment = options.name)
 )]
-pub fn clear(options: &EnvironmentMountOptions) {
+pub fn clear(options: &EnvironmentMountOptions) -> bool {
   let mountpoint = &options.local_mountpoint;
   if options.kubernetes.is_some() {
     // Nothing on the device: the Secret stays, the pods reading
@@ -220,28 +227,37 @@ pub fn clear(options: &EnvironmentMountOptions) {
       "[ENV] Leaving the Kubernetes Secret {} in place",
       mountpoint.display()
     );
-    return;
+    return false;
   }
   info!("[ENV] Clearing contents of {mountpoint:?}");
   let root = &periphery_config().default_mount_root;
+  let mut held = false;
   let result =
     Target::resolve(mountpoint, root).and_then(
       |target| match options.format {
         EnvironmentFormat::EnvFile => {
           truncate_file(&target.parent, &target.name)
+            .map(|was_held| held = was_held)
         }
         EnvironmentFormat::Dir => {
           let dir = target.open_dir().with_context(|| {
             format!("Failed to open directory {mountpoint:?}")
           })?;
-          truncate_files(&dir, mountpoint)
+          truncate_files(&dir, mountpoint, &mut held)
         }
         EnvironmentFormat::Kubernetes => Ok(()),
       },
     );
-  if let Err(e) = result {
-    warn!("[ENV] Failed to clear {mountpoint:?} | {e:#}");
+  match result {
+    Ok(()) => {}
+    // No sync ever wrote the target (a mount Core refused from its
+    // start: the env file is only made by the first sync).
+    Err(e) if missing(&e) => {
+      debug!("[ENV] Nothing to clear at {mountpoint:?}")
+    }
+    Err(e) => warn!("[ENV] Failed to clear {mountpoint:?} | {e:#}"),
   }
+  held
 }
 
 /// Ensures the target exists as far as it can before the first
@@ -1437,8 +1453,12 @@ mod tests {
     .unwrap();
     let ino = std::fs::metadata(mount.join("A")).unwrap().ino();
 
-    // The shutdown clear truncates in place.
-    truncate_files(&Dir::open(&mount).unwrap(), &mount).unwrap();
+    // The shutdown clear truncates in place, and says the files
+    // held contents.
+    let mut held = false;
+    truncate_files(&Dir::open(&mount).unwrap(), &mount, &mut held)
+      .unwrap();
+    assert!(held);
     assert_eq!(std::fs::read_to_string(mount.join("A")).unwrap(), "");
     assert_eq!(
       std::fs::metadata(mount.join("A")).unwrap().ino(),
@@ -1508,6 +1528,55 @@ mod tests {
       ino
     );
     assert!(changes.changed() > 0);
+
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
+  /// A revocation clear with nothing to empty is no change of the
+  /// target: an env file which no sync ever wrote (a mount refused
+  /// from its start) is not made, and one emptied before (by the
+  /// shutdown, or by this refusal in the run before) loses nothing.
+  /// A secret directory likewise, empty or holding empty files. The
+  /// clear used to count as a change whatever it found, so the
+  /// change hook ran for a mount Core refused from its start.
+  #[test]
+  fn a_revocation_clear_with_nothing_to_empty_is_no_change() {
+    let root = temp_root("revoked-nothing");
+    std::fs::create_dir_all(&root).unwrap();
+    let spec = |kind: &str, rel: &str| {
+      Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&format!(
+          "app/prod|kind={kind}|mount={}",
+          root.join(rel).display()
+        ))
+        .unwrap(),
+      ))
+    };
+    let cleared = |options: &EnvironmentMountOptions| {
+      let mut changes = SyncChanges::default();
+      clear_revoked(options, &mut changes);
+      changes
+    };
+
+    let env_file = spec("env", "app.env");
+    ensure_target(env_file).unwrap();
+    assert!(!clear(env_file), "never written");
+    assert_eq!(cleared(env_file), SyncChanges::default());
+    assert!(!root.join("app.env").exists(), "and not made");
+    std::fs::write(root.join("app.env"), "").unwrap();
+    assert_eq!(cleared(env_file), SyncChanges::default(), "empty");
+    std::fs::write(root.join("app.env"), "DB_PASSWORD=pw\n").unwrap();
+    assert!(cleared(env_file).fires(true), "contents an app read");
+    assert_eq!(cleared(env_file), SyncChanges::default(), "cleared");
+
+    let dir = spec("dir", "secrets");
+    ensure_target(dir).unwrap();
+    assert_eq!(cleared(dir), SyncChanges::default(), "an empty dir");
+    std::fs::write(root.join("secrets/DB_PASSWORD"), "").unwrap();
+    assert_eq!(cleared(dir), SyncChanges::default(), "empty files");
+    std::fs::write(root.join("secrets/DB_PASSWORD"), "pw").unwrap();
+    assert!(cleared(dir).fires(true));
+    assert_eq!(cleared(dir), SyncChanges::default(), "cleared");
 
     crate::tests::util::remove_tree(&root).unwrap();
   }
@@ -1589,6 +1658,18 @@ mod tests {
       };
       let record = root.join(format!(".{rel}.cicada-revoked"));
 
+      // Refused from the start, the target fresh: nothing to
+      // empty, so no hook, and no record stays. The grant's sync
+      // fills the target as the mount's first sync: no hook.
+      let runs = hook_runs(
+        vec![Box::new(|_| Err(not_granted())), write()],
+        revocation(),
+      )
+      .unwrap();
+      assert_eq!(runs, 0, "{kind}: refused from the start");
+      assert_ne!(std::fs::read(secret()).unwrap(), b"", "{kind}");
+      assert!(!record.exists(), "{kind}");
+
       // Filled (a fresh target: no hook), then refused: cleared in
       // place, the hooks told, the record beside the target.
       let runs = hook_runs(
@@ -1607,6 +1688,17 @@ mod tests {
         );
       }
 
+      // Restarted while the refusal lasts: the target holds nothing
+      // more to empty, so this start's clear runs no hook. The
+      // record of the clear which emptied it stays.
+      let runs = hook_runs(
+        vec![Box::new(|_| Err(not_granted()))],
+        revocation(),
+      )
+      .unwrap();
+      assert_eq!(runs, 0, "{kind}: still refused after a restart");
+      assert!(record.is_file(), "{kind}");
+
       // Restarted with the grant back: the refill runs the hooks,
       // and the record goes.
       let runs = hook_runs(vec![write()], revocation()).unwrap();
@@ -1620,6 +1712,18 @@ mod tests {
       assert_eq!(std::fs::read(secret()).unwrap(), b"", "{kind}");
       let runs = hook_runs(vec![write()], revocation()).unwrap();
       assert_eq!(runs, 0, "{kind}: the refill after a shutdown");
+      assert!(!record.exists(), "{kind}");
+
+      // Refused at the start after the shutdown's clear (the files
+      // are there, empty): as a fresh target, no hook and no record.
+      clear(options);
+      let runs = hook_runs(
+        vec![Box::new(|_| Err(not_granted())), write()],
+        revocation(),
+      )
+      .unwrap();
+      assert_eq!(runs, 0, "{kind}: refused after a shutdown's clear");
+      assert_ne!(std::fs::read(secret()).unwrap(), b"", "{kind}");
       assert!(!record.exists(), "{kind}");
     }
     crate::tests::util::remove_tree(&root).unwrap();
