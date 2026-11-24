@@ -586,12 +586,8 @@ impl FuseFs {
     req: &fuser::Request,
     write_required: bool,
   ) -> bool {
-    trace!("[FUSE] GOT CHECK ACCESS FROM UID: {}", req.uid());
-    match (self.allowed_uids.get(&req.uid()), write_required) {
-      (None, _) => false,
-      (Some(_), false) => true,
-      (Some(rw), true) => *rw,
-    }
+    trace!("[FUSE] GOT CHECK ACCESS FROM UID: {}", Caller(req));
+    uid_allowed(&self.allowed_uids, req.uid(), write_required)
   }
 
   /// The Cicada inode the kernel means by `ino`. The kernel always
@@ -888,6 +884,37 @@ impl FuseFs {
 /// filesystem and environment the mounts use (see [SharedSnapshots]).
 fn change_events_live() -> bool {
   crate::ws::is_connected() && crate::ws::declaration_complete()
+}
+
+/// See [FuseFs::check_access]: whether a request from `uid` passes
+/// the mount's allow list, for a write when `write_required`. A
+/// request without a uid (see [Caller]) is on no list: refused.
+fn uid_allowed(
+  allowed_uids: &HashMap<u32, bool>,
+  uid: Option<u32>,
+  write_required: bool,
+) -> bool {
+  let allowed = uid.and_then(|uid| allowed_uids.get(&uid));
+  match (allowed, write_required) {
+    (None, _) => false,
+    (Some(_), false) => true,
+    (Some(rw), true) => *rw,
+  }
+}
+
+/// The uid a request came from, for the logs. The kernel leaves it
+/// out only on an idmapped mount, which takes a capability
+/// (`FUSE_ALLOW_IDMAP`) these mounts do not ask for (see
+/// `FuseFs::init`): every request is expected to carry one.
+struct Caller<'a>(&'a fuser::Request);
+
+impl std::fmt::Display for Caller<'_> {
+  fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    match self.0.uid() {
+      Some(uid) => write!(f, "{uid}"),
+      None => f.write_str("unknown uid"),
+    }
+  }
 }
 
 /// See [FuseFs::resolve_ino]: the kernel's root inode (1) is the
@@ -1276,6 +1303,21 @@ mod tests {
       ]
     );
     assert_eq!(config.acl, fuser::SessionACL::All);
+  }
+
+  /// A uid passes the allow list it is on, for a write only with
+  /// write access. A request without a uid passes none.
+  #[test]
+  fn requests_pass_the_allow_list_by_uid() {
+    let allowed = HashMap::from([(1000, true), (1001, false)]);
+    assert!(uid_allowed(&allowed, Some(1000), false));
+    assert!(uid_allowed(&allowed, Some(1000), true));
+    assert!(uid_allowed(&allowed, Some(1001), false));
+    assert!(!uid_allowed(&allowed, Some(1001), true));
+    for write_required in [false, true] {
+      assert!(!uid_allowed(&allowed, Some(1002), write_required));
+      assert!(!uid_allowed(&allowed, None, write_required));
+    }
   }
 
   /// The changing handlers of one inode run one at a time, those of

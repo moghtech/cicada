@@ -446,7 +446,7 @@ fn open_cache(
 /// scheme, host and port with the token as the basic-auth password
 /// (any username works for forge tokens), and nothing for any other
 /// url. gix follows the first redirect of a handshake and asks again
-/// for the url it led to (dropping the identity when the host
+/// for the url it led to (dropping the credentials when the host
 /// changed): the token must not follow it to another host.
 fn credentials(
   endpoint: &str,
@@ -466,11 +466,12 @@ fn credentials(
       }
       Ok(token.as_ref().map(|token| {
         gix::credentials::protocol::Outcome {
-          identity: gix::sec::identity::Account {
-            username: String::from("cicada"),
-            password: token.expose_secret().to_string(),
-            oauth_refresh_token: None,
-          },
+          credentials:
+            gix::sec::identity::Credentials::UsernamePassword {
+              username: String::from("cicada"),
+              password: token.expose_secret().to_string(),
+              oauth_refresh_token: None,
+            },
           next: context.into(),
         }
       }))
@@ -1681,7 +1682,15 @@ mod tests {
         ..Default::default()
       }))
       .unwrap()
-      .map(|outcome| outcome.identity.password)
+      .map(|outcome| match outcome.credentials {
+        gix::sec::identity::Credentials::UsernamePassword {
+          password,
+          ..
+        } => password,
+        gix::sec::identity::Credentials::Encoded { .. } => {
+          panic!("the token is not a basic-auth password")
+        }
+      })
     };
     for url in [
       "https://git.example.com/org/repo.git",

@@ -12,7 +12,8 @@ use cicada_client::{
 use fuser::*;
 
 use crate::filesystem::fuse::{
-  FuseFs, HeldTail, PendingSave, incomplete_utf8_tail, overlay_held,
+  Caller, FuseFs, HeldTail, PendingSave, incomplete_utf8_tail,
+  overlay_held,
 };
 
 /// The errno for a failed Core request: ENOTCONN when Core is
@@ -320,6 +321,11 @@ impl Filesystem for FuseFs {
         "[FUSE] Kernel lacks {unsupported:?} | open(O_TRUNC) records a checkpoint of the emptied file"
       );
     }
+    // Not asked for: `FUSE_HANDLE_KILLPRIV_V2` (the kernel keeps
+    // clearing suid / sgid itself, so the `kill_suid_gid` of `open`,
+    // `create` and `setattr` is never set) and `FUSE_ALLOW_IDMAP`
+    // (every request carries its caller's uid, see [Caller]).
+
     // The kernel session is up: the filesystem is being served.
     self.ready.ready();
     Ok(())
@@ -332,11 +338,11 @@ impl Filesystem for FuseFs {
     mask: AccessFlags,
     reply: ReplyEmpty,
   ) {
-    trace!("GOT ACCESS FROM UID: {}", req.uid());
+    trace!("GOT ACCESS FROM UID: {}", Caller(req));
     // `test -w` / access(W_OK) must agree with what a write
     // would get: a uid granted read-only access is refused.
     if !self.check_access(req, mask.contains(AccessFlags::W_OK)) {
-      debug!("DENY ACCESS to {}", req.uid());
+      debug!("DENY ACCESS to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
@@ -348,7 +354,7 @@ impl Filesystem for FuseFs {
         Ok(perm) => {
           debug!(
             "DENY ACCESS(X_OK) to {} | mode {perm:o} | inode: {ino}",
-            req.uid()
+            Caller(req)
           );
           reply.error(Errno::EACCES);
           return;
@@ -375,7 +381,7 @@ impl Filesystem for FuseFs {
     mut reply: fuser::ReplyDirectory,
   ) {
     if !self.check_access(req, false) {
-      debug!("DENY READDIR to {}", req.uid());
+      debug!("DENY READDIR to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
@@ -427,7 +433,7 @@ impl Filesystem for FuseFs {
     reply: fuser::ReplyEntry,
   ) {
     if !self.check_access(req, false) {
-      debug!("DENY LOOKUP to {}", req.uid());
+      debug!("DENY LOOKUP to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
@@ -468,7 +474,7 @@ impl Filesystem for FuseFs {
     reply: fuser::ReplyAttr,
   ) {
     if !self.check_access(req, false) {
-      debug!("DENY GETATTR to {}", req.uid());
+      debug!("DENY GETATTR to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
@@ -516,7 +522,7 @@ impl Filesystem for FuseFs {
     reply: fuser::ReplyData,
   ) {
     if !self.check_access(req, false) {
-      debug!("DENY READ to {}", req.uid());
+      debug!("DENY READ to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
@@ -600,6 +606,7 @@ impl Filesystem for FuseFs {
     req: &fuser::Request,
     INodeNo(ino): INodeNo,
     flags: OpenFlags,
+    _kill_suid_gid: bool,
     reply: ReplyOpen,
   ) {
     // O_TRUNC reaches `open` (FUSE_ATOMIC_O_TRUNC, see `init`),
@@ -609,7 +616,7 @@ impl Filesystem for FuseFs {
     let writing =
       truncate || !matches!(flags.acc_mode(), OpenAccMode::O_RDONLY);
     if !self.check_access(req, writing) {
-      debug!("DENY OPEN to {}", req.uid());
+      debug!("DENY OPEN to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
@@ -766,10 +773,14 @@ impl Filesystem for FuseFs {
     mode: u32,
     _umask: u32,
     _flags: i32,
+    _kill_suid_gid: bool,
+    // Nodes have no owner of their own: each is listed as the
+    // mount's (see [FuseFs::node_to_file_attr]).
+    _owner: Owner,
     reply: ReplyCreate,
   ) {
     if !self.check_access(req, true) {
-      debug!("DENY CREATE to {}", req.uid());
+      debug!("DENY CREATE to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
@@ -825,10 +836,11 @@ impl Filesystem for FuseFs {
     name: &std::ffi::OsStr,
     mode: u32,
     _umask: u32,
+    _owner: Owner,
     reply: fuser::ReplyEntry,
   ) {
     if !self.check_access(req, true) {
-      debug!("DENY MKDIR to {}", req.uid());
+      debug!("DENY MKDIR to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
@@ -875,7 +887,7 @@ impl Filesystem for FuseFs {
     reply: ReplyWrite,
   ) {
     if !self.check_access(req, true) {
-      debug!("DENY WRITE to {}", req.uid());
+      debug!("DENY WRITE to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
@@ -961,10 +973,11 @@ impl Filesystem for FuseFs {
     _chgtime: Option<std::time::SystemTime>,
     _bkuptime: Option<std::time::SystemTime>,
     _flags: Option<fuser::BsdFileFlags>,
+    _kill_suid_gid: bool,
     reply: fuser::ReplyAttr,
   ) {
     if !self.check_access(req, true) {
-      debug!("DENY SETATTR to {}", req.uid());
+      debug!("DENY SETATTR to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
@@ -1085,10 +1098,12 @@ impl Filesystem for FuseFs {
     INodeNo(newparent): INodeNo,
     newname: &std::ffi::OsStr,
     flags: RenameFlags,
+    // The owner of a whiteout (`RENAME_WHITEOUT`), refused below.
+    _owner: Option<Owner>,
     reply: fuser::ReplyEmpty,
   ) {
     if !self.check_access(req, true) {
-      debug!("DENY RENAME to {}", req.uid());
+      debug!("DENY RENAME to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
@@ -1645,7 +1660,7 @@ impl FuseFs {
   ) {
     let op = if rmdir { "RMDIR" } else { "UNLINK" };
     if !self.check_access(req, true) {
-      debug!("DENY {op} to {}", req.uid());
+      debug!("DENY {op} to {}", Caller(req));
       reply.error(Errno::EACCES);
       return;
     }
