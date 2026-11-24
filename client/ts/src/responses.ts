@@ -54,6 +54,7 @@ export type ReadResponses = {
   FindNode: Types.FindNodeResponse;
   FindNodeMetadata: Types.FindNodeMetadataResponse;
   FindNodeWithPath: Types.FindNodeWithPathResponse;
+  FindNodeMetadataWithPath: Types.FindNodeMetadataWithPathResponse;
   GetFilesystemFiles: Types.GetFilesystemFilesResponse;
   ListArchivedNodes: Types.ListArchivedNodesResponse;
 

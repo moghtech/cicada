@@ -2480,6 +2480,9 @@ export interface NodeListItem {
 /** Response for [FindNodeMetadata]. */
 export type FindNodeMetadataResponse = NodeListItem;
 
+/** Response for [FindNodeMetadataWithPath]. */
+export type FindNodeMetadataWithPathResponse = NodeListItem;
+
 /** Response for [FindNode]. */
 export type FindNodeResponse = NodeEntity;
 
@@ -5937,9 +5940,10 @@ export interface ExplainAccessResponse {
  * neither an inode nor a name is a 400. Only active nodes of an
  * active filesystem are found (404 otherwise). A file whose
  * encryption key awaits initialization is a 409, as on [GetNode].
- * Needs `file:read` on the node (403): on a filesystem the client
- * reads somewhere, a folder on the way down to a path entry it
- * holds is served too, as a mount resolves its folders by path.
+ * Needs `file:read` on the node (403). A path entry does not
+ * cover the folders on the way down to it: those are found by
+ * their metadata ([FindNodeMetadata], [FindNodeMetadataWithPath],
+ * [GetNodeInfo]), which needs `file:list`.
  */
 export interface FindNode {
 	/** Filesystem id */
@@ -5971,9 +5975,10 @@ export interface FindNode {
  * Find a node's metadata, without its contents.
  * Response: [NodeListItem].
  * 
- * The same lookup as [FindNode] (inode, or parent inode + name),
- * for attribute reads that need the file's size but not its data
- * (a FUSE `stat`). With `interpolated`, a file's `size` is the
+ * The same lookup as [FindNode] (inode, or parent inode + name;
+ * by path: [FindNodeMetadataWithPath]), for attribute reads that
+ * need the file's size but not its data (a FUSE `stat`). With
+ * `interpolated`, a file's `size` is the
  * byte length of its contents *after* secret interpolation: the
  * server decrypts and interpolates to measure, and returns only
  * the length — so a mount serving interpolated contents reports
@@ -6014,14 +6019,53 @@ export interface FindNodeMetadata {
 }
 
 /**
+ * Find a node's metadata using the path, without its contents.
+ * Response: [NodeListItem].
+ * 
+ * The lookup of [FindNodeWithPath], served as [FindNodeMetadata]
+ * serves its own: it needs `file:list` on the node, or on the way
+ * down to a path the client holds (403). The holder of `certs/*`
+ * finds the folder `certs` with it, in one request, where
+ * [FindNodeWithPath] is refused (the entry does not cover the
+ * folder). A path the client does not list is a 403 whether or not
+ * a node is there. With `interpolated`, a file's `size` is
+ * measured after secret interpolation, which needs `file:read` on
+ * the file. Only active nodes of an active filesystem are found
+ * (404 otherwise). Reveals no contents, so it is not audited like
+ * the content reads are.
+ */
+export interface FindNodeMetadataWithPath {
+	/** Filesystem id */
+	filesystem: FilesystemId;
+	/** The path to the node. `/path/to/node` */
+	path: string;
+	/**
+	 * Whether `size` measures the file contents after secret
+	 * interpolation (see [FindNodeMetadata]).
+	 */
+	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
+	 * The client must be granted every environment.
+	 * At most 64, of at most 4096 bytes each: more is a 400.
+	 */
+	environments?: string[];
+}
+
+/**
  * Find a node using the path. Response: [NodeEntity].
  * 
  * Only active nodes of an active filesystem are found (404
  * otherwise). A file whose encryption key awaits initialization
  * is a 409, as on [GetNode].
- * Needs `file:read` on the node (403): on a filesystem the client
- * reads somewhere, a folder on the way down to a path entry it
- * holds is served too, as a mount resolves its folders by path.
+ * Needs `file:read` on the node (403). A path entry does not
+ * cover the folders on the way down to it: those are found by
+ * their metadata ([FindNodeMetadata], [FindNodeMetadataWithPath],
+ * [GetNodeInfo]), which needs `file:list`.
  */
 export interface FindNodeWithPath {
 	/** Filesystem id */
@@ -6718,9 +6762,10 @@ export interface GetMyAccessResponse {
  * could be taken for an empty one (so are [FindNode] and
  * [FindNodeWithPath]); [FindNodeMetadata] and [GetNodeInfo] serve
  * it as usual.
- * Needs `file:read` on the node (403): on a filesystem the client
- * reads somewhere, a folder on the way down to a path entry it
- * holds is served too, as a mount resolves its folders by path.
+ * Needs `file:read` on the node (403). A path entry does not
+ * cover the folders on the way down to it: those are found by
+ * their metadata ([FindNodeMetadata], [FindNodeMetadataWithPath],
+ * [GetNodeInfo]), which needs `file:list`.
  */
 export interface GetNode {
 	/** The node id */
@@ -10783,6 +10828,7 @@ export type ReadRequest =
 	| { type: "FindNode", params: FindNode }
 	| { type: "FindNodeMetadata", params: FindNodeMetadata }
 	| { type: "FindNodeWithPath", params: FindNodeWithPath }
+	| { type: "FindNodeMetadataWithPath", params: FindNodeMetadataWithPath }
 	| { type: "GetFilesystemFiles", params: GetFilesystemFiles }
 	| { type: "ListArchivedNodes", params: ListArchivedNodes }
 	| { type: "ListCheckpoints", params: ListCheckpoints }

@@ -1095,7 +1095,7 @@ pub(super) async fn node_writes_suite() {
 pub(super) async fn node_size_suite() {
   use cicada_client::{
     api::{
-      read::FindNodeMetadata,
+      read::{FindNodeMetadata, FindNodeMetadataWithPath},
       write::{
         CopyNode, CreateNode, RotateNodeEnvelopeKey, UpdateNodeData,
         UpdateNodeDataBytes,
@@ -1374,6 +1374,33 @@ pub(super) async fn node_size_suite() {
   .unwrap();
   assert_eq!(folder_meta.kind, NodeKind::Folder);
   assert_eq!(folder_meta.size, 0);
+  // By path: the same node, and the same sizes.
+  let at =
+    |path: &str, interpolated: bool| FindNodeMetadataWithPath {
+      filesystem: fs.id.clone(),
+      path: std::path::PathBuf::from(path),
+      interpolated,
+      environments: if interpolated {
+        vec![String::from("size-env")]
+      } else {
+        Vec::new()
+      },
+    };
+  let stored_at =
+    at("size-a.txt", false).resolve(&reader).await.unwrap();
+  assert_eq!(
+    serde_json::to_value(&stored_at).unwrap(),
+    serde_json::to_value(&stored).unwrap()
+  );
+  let interpolated_at =
+    at("/size-a.txt", true).resolve(&reader).await.unwrap();
+  assert_eq!(interpolated_at.size, interpolated.size);
+  let folder_at =
+    at("size-folder", true).resolve(&reader).await.unwrap();
+  assert_eq!(
+    serde_json::to_value(&folder_at).unwrap(),
+    serde_json::to_value(&folder_meta).unwrap()
+  );
 
   purge_fs(&fs.id).await;
   purge_env(&env).await;

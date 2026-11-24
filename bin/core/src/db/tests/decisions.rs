@@ -280,13 +280,14 @@ pub(super) async fn node_perm_range_suite() {
 /// `is_not_initialized` sees), as the secret exports and
 /// GetFilesystemFiles refuse: `data: null` with a 200 could be taken
 /// for an empty file. The metadata reads (FindNodeMetadata,
-/// GetNodeInfo, ListNodes), folders, and a write's answer stay as
+/// FindNodeMetadataWithPath, GetNodeInfo, ListNodes), folders, and
+/// a write's answer stay as
 /// they were; once the key is initialized the contents read again.
 pub(super) async fn uninitialized_key_node_read_suite() {
   use cicada_client::{
     api::read::{
-      FindNode, FindNodeMetadata, FindNodeWithPath, GetNode,
-      GetNodeInfo, ListNodes,
+      FindNode, FindNodeMetadata, FindNodeMetadataWithPath,
+      FindNodeWithPath, GetNode, GetNodeInfo, ListNodes,
     },
     entities::{encryption_key::EncryptionKeyKind, node::NodeKind},
   };
@@ -399,6 +400,12 @@ pub(super) async fn uninitialized_key_node_read_suite() {
   .await
   .unwrap();
   assert_eq!(metadata.id.0, file.id.0);
+  let by_path =
+    FindNodeMetadataWithPath::new(fs.id.clone(), "cold.conf")
+      .resolve(&reads)
+      .await
+      .unwrap();
+  assert_eq!(by_path.id.0, file.id.0);
   GetNodeInfo {
     id: file.id.clone(),
   }

@@ -3,11 +3,13 @@ use std::collections::HashMap;
 use cicada_client::{
   api::read::{
     FilesystemFileEntry, FindNode, FindNodeMetadata,
-    FindNodeWithPath, GetFilesystemFiles, GetNode, GetNodeInfo,
-    ListArchivedNodes, ListNodes,
+    FindNodeMetadataWithPath, FindNodeWithPath, GetFilesystemFiles,
+    GetNode, GetNodeInfo, ListArchivedNodes, ListNodes,
   },
   entities::{
-    capability::Capability, filesystem::FilesystemId, node::NodeKind,
+    capability::Capability,
+    filesystem::FilesystemId,
+    node::{NodeKind, NodeListItem},
   },
 };
 use mogh_error::{
@@ -21,6 +23,7 @@ use crate::{
   auth::middleware::Client,
   db::{
     query,
+    records::NodeRecord,
     sql::{Page, Sort},
   },
   encryption::{
@@ -129,6 +132,24 @@ fn requested_path(path: &std::path::Path) -> Option<String> {
     }
   }
   Some(components.join("/"))
+}
+
+/// The list item of `node`, found for an interpolated metadata
+/// read: a file is sized by its contents after interpolation (the
+/// server decrypts and interpolates to measure, the length alone is
+/// served). A folder holds none, and is served as stored.
+async fn interpolated_item(
+  node: NodeRecord,
+  interpolation: &Interpolation,
+) -> mogh_error::Result<NodeListItem> {
+  let mut item = node.to_list_item();
+  if node.kind == NodeKind::File
+    && node.data.is_some()
+    && let Some(data) = decrypt_node(node, interpolation).await?.data
+  {
+    item.size = data.len() as u64;
+  }
+  Ok(item)
 }
 
 /// The preamble of the reads serving a node (shared, so no read can
@@ -367,15 +388,66 @@ impl Resolve<ReadArgs> for FindNodeMetadata {
       node.inode,
     )
     .await?;
-    let mut item = node.to_list_item();
-    if node.kind == NodeKind::File
-      && node.data.is_some()
-      && let Some(data) =
-        decrypt_node(node, &interpolation).await?.data
+    interpolated_item(node, &interpolation).await
+  }
+}
+
+impl Resolve<ReadArgs> for FindNodeMetadataWithPath {
+  async fn resolve(
+    mut self,
+    ReadArgs { client, .. }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let (access, interpolation) = readable_interpolation(
+      client,
+      Capability::FileList,
+      &self.filesystem,
+      self.interpolated,
+      std::mem::take(&mut self.environments),
+    )
+    .await?;
+    // The path is the request's: checked before the lookup, so a
+    // path the client does not list is a 403 whether or not a node
+    // is there. Listed: held, or on the way down to a held path
+    // (the folder of a `certs/*` entry, which no content read finds
+    // for its holder).
+    let requested = requested_path(&self.path);
+    if let Some(path) = &requested
+      && !reads_path(
+        &access,
+        Capability::FileList,
+        &self.filesystem,
+        path,
+      )
     {
-      item.size = data.len() as u64;
+      return Err(denied(Capability::FileList));
     }
-    Ok(item)
+    // As for FindNodeMetadata: only an interpolated read needs the
+    // contents (of a file, to measure them). Without interpolation
+    // the node is looked up without them.
+    if !matches!(interpolation, Interpolation::Enabled { .. }) {
+      return query::node::find_node_list_item_with_path(
+        self.into_find_node_with_path(),
+      )
+      .await;
+    }
+    let node = query::node::find_node_with_path(
+      self.into_find_node_with_path(),
+    )
+    .await?;
+    // A file's interpolated size is a content read: `file:read` on
+    // it (see FindNodeMetadata), at the path the request named. The
+    // lookup refuses (400) a path which names no node, so the node
+    // found has one: without it, the read is refused all the same.
+    if node.kind == NodeKind::File {
+      let path =
+        requested.ok_or_else(|| denied(Capability::FileRead))?;
+      access.ensure_path(
+        Capability::FileRead,
+        &node.filesystem,
+        &path,
+      )?;
+    }
+    interpolated_item(node, &interpolation).await
   }
 }
 

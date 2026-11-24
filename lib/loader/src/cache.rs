@@ -26,8 +26,7 @@
 
 use std::{
   collections::{HashMap, HashSet},
-  ffi::OsStr,
-  path::{Component, PathBuf},
+  path::PathBuf,
   sync::{
     Mutex,
     atomic::{AtomicU64, Ordering},
@@ -39,9 +38,9 @@ use cicada_client::{
   answered_by_core,
   api::{
     read::{
-      FindNodeMetadata, FindNodeWithPath, GetEnvironmentEnvFile,
-      GetEnvironmentSecrets, GetEnvironmentsFingerprint,
-      GetFilesystem,
+      FindNodeMetadataWithPath, FindNodeWithPath,
+      GetEnvironmentEnvFile, GetEnvironmentSecrets,
+      GetEnvironmentsFingerprint, GetFilesystem,
     },
     ws::{ChangeEvent, MountInfo, MountKind},
   },
@@ -292,9 +291,8 @@ pub(crate) trait Fetch {
     known_id: Option<&FilesystemId>,
   ) -> anyhow::Result<(FilesystemId, Zeroizing<String>)>;
   /// The file's metadata, see [FileMetadata]: the filesystem by its
-  /// reference, then the node by its path (its folder, then the
-  /// node by name under it), reading no contents. None of it is
-  /// audited.
+  /// reference, then the node by its path, reading no contents.
+  /// None of it is audited.
   fn file_metadata(&self, key: &Key) -> anyhow::Result<FileMetadata>;
   fn env_file(
     &self,
@@ -419,39 +417,15 @@ impl Fetch for CicadaClient {
         id: filesystem.clone(),
       })
       .context("Failed to get filesystem")?;
-    let name = path
-      .file_name()
-      .and_then(OsStr::to_str)
-      .with_context(|| format!("Invalid path {path:?}"))?;
-    // The folder's lookup returns no contents (a folder has none)
-    // and the node's metadata lookup reads none: neither is audited.
-    let parent = match path.parent() {
-      Some(parent)
-        if parent.components().any(|component| {
-          matches!(component, Component::Normal(_))
-        }) =>
-      {
-        self
-          .read(FindNodeWithPath {
-            filesystem: record.id.clone(),
-            path: parent.to_path_buf(),
-            interpolated: false,
-            environments: Vec::new(),
-          })
-          .context("Failed to find the file's folder")?
-          .inode
-      }
-      _ => 1,
-    };
+    // By the file's metadata, in one request: no contents are read,
+    // and nothing is audited. Core serves it to a device which lists
+    // the file: one granted the file alone, or its folder's contents
+    // (a path entry), reads no folder on the way.
     let item = self
-      .read(FindNodeMetadata {
-        filesystem: record.id.clone(),
-        inode: None,
-        parent: Some(parent),
-        name: Some(name.to_string()),
-        interpolated: false,
-        environments: Vec::new(),
-      })
+      .read(FindNodeMetadataWithPath::new(
+        record.id.clone(),
+        path.clone(),
+      ))
       .context("Failed to find file")?;
     Ok(FileMetadata {
       filesystem_id: record.id,

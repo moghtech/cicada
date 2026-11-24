@@ -538,7 +538,10 @@ impl ReadRequest {
       // Interpolating a size or contents needs `secret:read` on each
       // environment as well, and a file's interpolated size
       // `file:read` on the file (checked once it is found).
-      ListNodes(_) | GetNodeInfo(_) | FindNodeMetadata(_)
+      ListNodes(_)
+      | GetNodeInfo(_)
+      | FindNodeMetadata(_)
+      | FindNodeMetadataWithPath(_)
       | ListArchivedNodes(_) => needs(FileList),
       GetNode(_)
       | FindNode(_)

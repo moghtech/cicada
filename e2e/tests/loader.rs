@@ -43,6 +43,9 @@ struct WatchOptions {
   no_logger: bool,
   /// The example handles `SIGHUP` by loading every path again.
   reload_on_hup: bool,
+  /// The arguments of the example in place of the default ones
+  /// (the file, the environment stack and the `cicada://` path).
+  args: Option<&'static [&'static str]>,
 }
 
 /// A run of the `watch` example, its output captured.
@@ -78,13 +81,13 @@ impl Watch {
       .env("CICADA_ONBOARDING_KEY", onboarding_key)
       .env("CICADA_DEVICE_NAME", name)
       .env("CICADA_LOGGING_ANSI", "false")
-      .args([
+      .args(options.args.unwrap_or(&[
         "app/config.yaml",
         ".env",
         CICADA_PATH,
         "--env",
         "app/prod",
-      ])
+      ]))
       .stdout(Stdio::from(file.try_clone().unwrap()))
       .stderr(Stdio::from(file))
       .stdin(Stdio::null());
@@ -160,6 +163,21 @@ impl Drop for Watch {
 
 fn tail(log: String) -> String {
   log.lines().rev().take(12).collect::<Vec<_>>().join("\n")
+}
+
+/// The first lines of `log` the logger wrote at one of `levels`
+/// (`WARN`, `ERROR`): the level as a word of its own, with the
+/// logger's colors around it or without.
+fn lines_at<'a>(log: &'a str, levels: &[&str]) -> Vec<&'a str> {
+  log
+    .lines()
+    .filter(|line| {
+      line
+        .split(|c: char| !c.is_ascii_uppercase())
+        .any(|word| levels.contains(&word))
+    })
+    .take(3)
+    .collect()
 }
 
 #[test]
@@ -324,11 +342,7 @@ fn loads_and_follows_changes() {
     || tail(watch.log()),
   );
   let log = watch.log();
-  let errors = log
-    .lines()
-    .filter(|line| line.contains(" ERROR "))
-    .take(3)
-    .collect::<Vec<_>>();
+  let errors = lines_at(&log, &["ERROR"]);
   checks.check(
     "no error lines in the loader's output",
     errors.is_empty(),
@@ -529,6 +543,142 @@ fn loads_and_follows_changes() {
     || tail(reloading.log()),
   );
   drop(reloading);
+
+  // ==== path entries alone: files in folders are followed, not dropped ====
+  // The device holds nothing of the filesystem but what is below
+  // `conf` and the one file `single/only.yaml`: the folders on the
+  // way are listed to it, never read.
+  let node = |parent: u64, name: &str, data: Option<&str>| {
+    core
+      .write_raw(
+        "CreateNode",
+        json!({ "filesystem": fs["id"], "parent": parent, "name": name, "perm": null,
+                "kind": if data.is_some() { "File" } else { "Folder" },
+                "checkpointing": null, "interpolation": null, "data": data, "checkpoint": null,
+                "checkpoint_name": null, "checkpoint_description": null, "interpolated": false, "environments": [] }),
+      )
+      .unwrap()
+  };
+  let update = |id: &Value, data: &str| {
+    core
+      .write_raw(
+        "UpdateNodeData",
+        json!({ "id": id, "data": data, "checkpoint": null, "checkpoint_name": null,
+                "checkpoint_description": null, "interpolated": false, "environments": [] }),
+      )
+      .unwrap();
+  };
+  let conf = node(1, "conf", None);
+  let nested = node(
+    conf["inode"].as_u64().unwrap(),
+    "nested.yaml",
+    Some("level: info\n"),
+  );
+  let single = node(1, "single", None);
+  let only = node(
+    single["inode"].as_u64().unwrap(),
+    "only.yaml",
+    Some("only: 1\n"),
+  );
+  let fs_id = fs["id"].as_str().unwrap();
+  core
+    .write_raw(
+      "CreatePolicy",
+      json!({ "name": "loader-paths", "enabled": true, "groups": ["loader-paths"],
+              "capabilities": ["file:read", "file:list", "filesystem:list"],
+              "filesystems": [format!("{fs_id}/conf/*"), format!("{fs_id}/single/only.yaml")] }),
+    )
+    .unwrap();
+  let paths_key = core
+    .write_raw(
+      "CreateOnboardingKey",
+      json!({ "name": "loader-paths", "private_key": null, "enabled": true, "expires": 0, "device_key_max_age_secs": 0,
+              "groups": ["loader-paths"], "cidr_whitelist": null }),
+    )
+    .unwrap()["private_key"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  const NESTED: &str = "app/conf/nested.yaml";
+  const ONLY: &str = "app/single/only.yaml";
+  let mut scoped = Watch::start(
+    &core,
+    "loader-paths",
+    &paths_key,
+    WatchOptions {
+      args: Some(&[NESTED, ONLY]),
+      ..Default::default()
+    },
+  );
+  let loaded = wait::until(90 * SECS, SECS / 2, || {
+    let hashes = scoped.hashes();
+    (hashes.contains_key(NESTED)
+      && hashes.contains_key(ONLY)
+      && scoped.log().contains("watching for changes"))
+    .then_some(hashes)
+  });
+  checks.check(
+    "path entries: a file below a granted folder and a file granted alone load",
+    loaded.is_some(),
+    || tail(scoped.log()),
+  );
+  let first = loaded.unwrap_or_default();
+  // A change elsewhere in the filesystem refreshes its entries: the
+  // two files did not move, so nothing is to change. Then each file
+  // changes, and is to be the one change reported.
+  update(&json!(config_yaml), "db: [[DB_PASSWORD]]\nlog: info\n");
+  std::thread::sleep(3 * SECS);
+  let quiet = scoped.changes();
+  update(&nested["id"], "level: debug\n");
+  let followed = wait::until(60 * SECS, SECS / 2, || {
+    scoped
+      .hashes()
+      .get(NESTED)
+      .is_some_and(|h| {
+        h.last() != first.get(NESTED).and_then(|h| h.last())
+      })
+      .then_some(())
+  });
+  let after_nested = scoped.changes();
+  update(&only["id"], "only: 2\n");
+  let followed_only = wait::until(60 * SECS, SECS / 2, || {
+    scoped
+      .hashes()
+      .get(ONLY)
+      .is_some_and(|h| {
+        h.last() != first.get(ONLY).and_then(|h| h.last())
+      })
+      .then_some(())
+  });
+  // Any late notification has arrived by now.
+  std::thread::sleep(2 * SECS);
+  let log = scoped.log();
+  checks.check(
+    "path entries: a change elsewhere in the filesystem changes neither file",
+    quiet == 0,
+    || format!("{quiet} changes\n{}", tail(log.clone())),
+  );
+  checks.check(
+    "path entries: each file's own change is followed, as the one change reported",
+    followed.is_some()
+      && followed_only.is_some()
+      && after_nested == 1
+      && scoped.changes() == 2,
+    || {
+      format!(
+        "{after_nested} changes after the first, {} in all\n{}",
+        scoped.changes(),
+        tail(log.clone())
+      )
+    },
+  );
+  let troubles = lines_at(&log, &["WARN", "ERROR"]);
+  checks.check(
+    "path entries: no entry is dropped from the cache, and nothing is refused",
+    troubles.is_empty() && scoped.running(),
+    || troubles.join("\n"),
+  );
+  drop(scoped);
 
   drop(core);
   checks.finish();

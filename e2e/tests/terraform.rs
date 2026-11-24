@@ -1093,6 +1093,156 @@ fn apply_plan_drift_and_destroy() {
   checks.finish();
 }
 
+/// A folder synced by a client which holds nothing of the
+/// filesystem but the folder's contents (a `<path>/*` entry, which
+/// does not cover the folder itself): the apply syncs into the
+/// folder, the plan is clean, and the destroy finds the folder by
+/// its metadata, which the entry lists and does not let it read.
+#[test]
+#[ignore]
+fn a_folder_under_a_path_grant() {
+  skip_unless_enabled!();
+  let mut checks = Checks::default();
+  let core =
+    Core::start(CoreOptions::new("terraform_paths", 9354)).unwrap();
+  let providers = build_provider(&core);
+
+  // ==== the admin's part: the filesystem, the folder, a writer of what is below it ====
+  let fs_id = core
+    .write_raw(
+      "CreateFilesystem",
+      json!({ "name": "tf-mirror", "checkpointing": null, "interpolation": null, "encryption_key": null,
+              "provider": null, "repo": null, "git_ref": null, "subpath": null, "source_environments": null }),
+    )
+    .unwrap()["id"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  let node = |parent: u64, name: &str, data: Option<&str>| {
+    core
+      .write_raw(
+        "CreateNode",
+        json!({ "filesystem": fs_id, "parent": parent, "name": name, "perm": null,
+                "kind": if data.is_some() { "File" } else { "Folder" },
+                "checkpointing": null, "interpolation": null, "data": data, "checkpoint": null,
+                "checkpoint_name": null, "checkpoint_description": null, "interpolated": false, "environments": [] }),
+      )
+      .unwrap()
+  };
+  node(1, "mirror", None);
+  // Beside the folder, and none of the writer's.
+  node(1, "elsewhere.txt", Some("kept\n"));
+  core
+    .write_raw(
+      "CreatePolicy",
+      json!({ "name": "tf-mirror-writers", "enabled": true, "groups": ["tf-mirror-writers"],
+              "roles": ["writer"], "filesystems": [format!("{fs_id}/mirror/*")] }),
+    )
+    .unwrap();
+  const PASSWORD: &str = "changeme-e2e-mirror";
+  core
+    .write_raw(
+      "CreateUser",
+      json!({ "username": "tf-mirror-writer", "password": PASSWORD, "avatar": null, "enabled": true,
+              "groups": ["tf-mirror-writers"], "admin": false, "cidr_whitelist": null }),
+    )
+    .unwrap();
+  let jwt = core.login_as("tf-mirror-writer", PASSWORD);
+  checks
+    .check("the writer logs in", jwt.is_ok(), || format!("{jwt:?}"));
+
+  // ==== the writer's configuration ====
+  let tofu = Tofu {
+    workspace: workspace(
+      &core,
+      &format!(
+        r#"
+terraform {{
+  required_providers {{
+    cicada = {{ source = "moghtech/cicada" }}
+  }}
+}}
+
+provider "cicada" {{}}
+
+resource "cicada_filesystem_folder" "mirror" {{
+  filesystem = "{fs_id}"
+  path       = "mirror"
+  files = {{
+    "a.txt"     = "A\n"
+    "sub/b.txt" = "B\n"
+  }}
+  delete_unlisted = true
+}}
+"#
+      ),
+    ),
+    providers,
+    env: vec![
+      (String::from("CICADA_ADDRESS"), core.address.clone()),
+      (String::from("CICADA_JWT"), jwt.unwrap_or_default()),
+    ],
+  };
+  // The files of the filesystem, as the admin reads them.
+  let files = || -> Vec<String> {
+    core
+      .read_raw(
+        "GetFilesystemFiles",
+        json!({ "filesystem": fs_id, "path": "" }),
+      )
+      .ok()
+      .and_then(|entries| entries.as_array().cloned())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|entry| entry["path"].as_str().map(String::from))
+      .collect()
+  };
+  let applied = tofu.apply();
+  checks.check(
+    "the writer's apply syncs the files into the folder",
+    applied.code == 0
+      && files()
+        == ["elsewhere.txt", "mirror/a.txt", "mirror/sub/b.txt"],
+    || format!("{:?}\n{}", files(), applied.text()),
+  );
+  let plan = tofu.plan();
+  checks.check("a re-plan has nothing to do", plan.code == 0, || {
+    plan.text()
+  });
+  let destroyed = tofu.run(&[
+    "destroy",
+    "-auto-approve",
+    "-no-color",
+    "-input=false",
+  ]);
+  checks.check(
+    "the writer's destroy removes the files it declared",
+    destroyed.code == 0 && files() == ["elsewhere.txt"],
+    || format!("{:?}\n{}", files(), destroyed.text()),
+  );
+  let root = core
+    .read_raw(
+      "ListNodes",
+      json!({ "filesystem": fs_id, "parent": 1, "limit": 0 }),
+    )
+    .unwrap_or_default();
+  let mut names = root
+    .as_array()
+    .into_iter()
+    .flatten()
+    .filter_map(|node| node["name"].as_str().map(String::from))
+    .collect::<Vec<_>>();
+  names.sort();
+  checks.check(
+    "and leaves the folder itself, and what is beside it",
+    names == ["elsewhere.txt", "mirror"],
+    || root.to_string(),
+  );
+
+  drop(core);
+  checks.finish();
+}
+
 /// The provider with a signing key instead of an api key: every
 /// request signed for Core's host, the key created through the
 /// auth api with its private key handed out once, a disabled key

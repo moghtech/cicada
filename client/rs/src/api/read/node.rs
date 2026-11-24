@@ -132,9 +132,10 @@ pub fn get_node() {}
 /// could be taken for an empty one (so are [FindNode] and
 /// [FindNodeWithPath]); [FindNodeMetadata] and [GetNodeInfo] serve
 /// it as usual.
-/// Needs `file:read` on the node (403): on a filesystem the client
-/// reads somewhere, a folder on the way down to a path entry it
-/// holds is served too, as a mount resolves its folders by path.
+/// Needs `file:read` on the node (403). A path entry does not
+/// cover the folders on the way down to it: those are found by
+/// their metadata ([FindNodeMetadata], [FindNodeMetadataWithPath],
+/// [GetNodeInfo]), which needs `file:list`.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -233,9 +234,10 @@ pub fn find_node() {}
 /// neither an inode nor a name is a 400. Only active nodes of an
 /// active filesystem are found (404 otherwise). A file whose
 /// encryption key awaits initialization is a 409, as on [GetNode].
-/// Needs `file:read` on the node (403): on a filesystem the client
-/// reads somewhere, a folder on the way down to a path entry it
-/// holds is served too, as a mount resolves its folders by path.
+/// Needs `file:read` on the node (403). A path entry does not
+/// cover the folders on the way down to it: those are found by
+/// their metadata ([FindNodeMetadata], [FindNodeMetadataWithPath],
+/// [GetNodeInfo]), which needs `file:list`.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -328,9 +330,10 @@ pub fn find_node_metadata() {}
 /// Find a node's metadata, without its contents.
 /// Response: [NodeListItem].
 ///
-/// The same lookup as [FindNode] (inode, or parent inode + name),
-/// for attribute reads that need the file's size but not its data
-/// (a FUSE `stat`). With `interpolated`, a file's `size` is the
+/// The same lookup as [FindNode] (inode, or parent inode + name;
+/// by path: [FindNodeMetadataWithPath]), for attribute reads that
+/// need the file's size but not its data (a FUSE `stat`). With
+/// `interpolated`, a file's `size` is the
 /// byte length of its contents *after* secret interpolation: the
 /// server decrypts and interpolates to measure, and returns only
 /// the length — so a mount serving interpolated contents reports
@@ -465,9 +468,10 @@ pub fn find_node_with_path() {}
 /// Only active nodes of an active filesystem are found (404
 /// otherwise). A file whose encryption key awaits initialization
 /// is a 409, as on [GetNode].
-/// Needs `file:read` on the node (403): on a filesystem the client
-/// reads somewhere, a folder on the way down to a path entry it
-/// holds is served too, as a mount resolves its folders by path.
+/// Needs `file:read` on the node (403). A path entry does not
+/// cover the folders on the way down to it: those are found by
+/// their metadata ([FindNodeMetadata], [FindNodeMetadataWithPath],
+/// [GetNodeInfo]), which needs `file:list`.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -497,6 +501,96 @@ pub struct FindNodeWithPath {
 /// Response for [FindNodeWithPath].
 #[typeshare]
 pub type FindNodeWithPathResponse = NodeEntity;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/FindNodeMetadataWithPath",
+  description = "Find a node's metadata (no contents) by filesystem and path",
+  request_body(content = FindNodeMetadataWithPath),
+  responses(
+    (status = 200, description = "The filesystem node's metadata", body = FindNodeMetadataWithPathResponse),
+    (status = 400, description = "The path names no node (empty, or with '..'), more than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
+    (status = 403, description = "Needs file:list on the node (with interpolated, a file: file:read)", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find a node at the given path", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn find_node_metadata_with_path() {}
+
+/// Find a node's metadata using the path, without its contents.
+/// Response: [NodeListItem].
+///
+/// The lookup of [FindNodeWithPath], served as [FindNodeMetadata]
+/// serves its own: it needs `file:list` on the node, or on the way
+/// down to a path the client holds (403). The holder of `certs/*`
+/// finds the folder `certs` with it, in one request, where
+/// [FindNodeWithPath] is refused (the entry does not cover the
+/// folder). A path the client does not list is a 403 whether or not
+/// a node is there. With `interpolated`, a file's `size` is
+/// measured after secret interpolation, which needs `file:read` on
+/// the file. Only active nodes of an active filesystem are found
+/// (404 otherwise). Reveals no contents, so it is not audited like
+/// the content reads are.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(FindNodeMetadataWithPathResponse)]
+#[error(mogh_error::Error)]
+pub struct FindNodeMetadataWithPath {
+  /// Filesystem id
+  pub filesystem: FilesystemId,
+  /// The path to the node. `/path/to/node`
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub path: PathBuf,
+  /// Whether `size` measures the file contents after secret
+  /// interpolation (see [FindNodeMetadata]).
+  #[serde(default)]
+  pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
+  /// The client must be granted every environment.
+  /// At most 64, of at most 4096 bytes each: more is a 400.
+  #[serde(default)]
+  pub environments: Vec<String>,
+}
+
+impl FindNodeMetadataWithPath {
+  /// The metadata of the node at `path`, its stored size: nothing
+  /// is interpolated.
+  pub fn new(
+    filesystem: FilesystemId,
+    path: impl Into<PathBuf>,
+  ) -> FindNodeMetadataWithPath {
+    FindNodeMetadataWithPath {
+      filesystem,
+      path: path.into(),
+      interpolated: false,
+      environments: Vec::new(),
+    }
+  }
+
+  /// The equivalent [FindNodeWithPath] lookup (the server resolves
+  /// both through the same walk).
+  pub fn into_find_node_with_path(self) -> FindNodeWithPath {
+    FindNodeWithPath {
+      filesystem: self.filesystem,
+      path: self.path,
+      interpolated: self.interpolated,
+      environments: self.environments,
+    }
+  }
+}
+
+/// Response for [FindNodeMetadataWithPath].
+#[typeshare]
+pub type FindNodeMetadataWithPathResponse = NodeListItem;
 
 //
 
@@ -685,5 +779,44 @@ mod tests {
     );
     assert_eq!(json(&metadata), by_name);
     assert_eq!(json(&metadata.into_find_node()), by_name);
+  }
+
+  /// The lookup by path, for the metadata and for the contents: the
+  /// same fields, the one converting into the other.
+  #[test]
+  fn find_node_with_path_lookups() {
+    let filesystem = FilesystemId(String::from("fs_test"));
+    let by_path = json!({
+      "filesystem": "fs_test",
+      "path": "certs/ca.pem",
+      "interpolated": false,
+      "environments": [],
+    });
+    let metadata = FindNodeMetadataWithPath::new(
+      filesystem.clone(),
+      "certs/ca.pem",
+    );
+    assert_eq!(serde_json::to_value(&metadata).unwrap(), by_path);
+    let find = metadata.into_find_node_with_path();
+    assert_eq!(serde_json::to_value(&find).unwrap(), by_path);
+    let interpolated = FindNodeMetadataWithPath {
+      filesystem,
+      path: PathBuf::from("/app/config.yaml"),
+      interpolated: true,
+      environments: vec![String::from("prod")],
+    };
+    let expected = serde_json::to_value(&interpolated).unwrap();
+    assert_eq!(
+      serde_json::to_value(interpolated.into_find_node_with_path())
+        .unwrap(),
+      expected
+    );
+    // `interpolated` and `environments` may be left out.
+    let short: FindNodeMetadataWithPath = serde_json::from_value(
+      json!({ "filesystem": "fs_test", "path": "certs" }),
+    )
+    .unwrap();
+    assert!(!short.interpolated && short.environments.is_empty());
+    assert_eq!(short.path, PathBuf::from("certs"));
   }
 }

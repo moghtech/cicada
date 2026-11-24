@@ -37,6 +37,7 @@ use crate::api::read;
     read::find_node,
     read::find_node_metadata,
     read::find_node_with_path,
+    read::find_node_metadata_with_path,
     read::list_archived_nodes,
     read::get_filesystem_files,
     // CHECKPOINT

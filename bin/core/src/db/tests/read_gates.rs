@@ -184,6 +184,7 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
     | M::FindNode
     | M::FindNodeMetadata
     | M::FindNodeWithPath
+    | M::FindNodeMetadataWithPath
     | M::GetFilesystemFiles
     | M::ListArchivedNodes => Other,
     // ==== CHECKPOINT ====
@@ -606,7 +607,8 @@ fn requirements_match_the_gates() {
   );
 }
 
-/// FindNodeMetadata with `interpolated` sizes a file by its
+/// FindNodeMetadata (and FindNodeMetadataWithPath, the same read
+/// by path) with `interpolated` sizes a file by its
 /// interpolated contents: a content read, `file:read` on the file
 /// (403 for a client listing it only, whose answer would otherwise
 /// carry the size the secrets give it, or through an interpolation
@@ -708,54 +710,99 @@ pub(super) async fn interpolated_metadata_gate_suite() {
     vec![String::from("imd-readers")],
   )
   .await;
-  let metadata = |client: &Client, name: &str, interpolated: bool| {
-    let request = FindNodeMetadata {
-      filesystem: fs.id.clone(),
-      inode: None,
-      parent: Some(1),
-      name: Some(String::from(name)),
-      interpolated,
-      environments: if interpolated {
-        vec![String::from("imd-env")]
-      } else {
-        Vec::new()
-      },
+  // The read in both its forms: by parent and name, and by path
+  // (the files are at the root, so the name is the path).
+  let metadata = |client: &Client,
+                  name: &str,
+                  interpolated: bool,
+                  by_path: bool| {
+    let filesystem = fs.id.clone();
+    let name = String::from(name);
+    let environments = if interpolated {
+      vec![String::from("imd-env")]
+    } else {
+      Vec::new()
     };
     let args = read_args(client.clone());
-    async move { request.resolve(&args).await }
+    async move {
+      if by_path {
+        FindNodeMetadataWithPath {
+          filesystem,
+          path: name.into(),
+          interpolated,
+          environments,
+        }
+        .resolve(&args)
+        .await
+      } else {
+        FindNodeMetadata {
+          filesystem,
+          inode: None,
+          parent: Some(1),
+          name: Some(name),
+          interpolated,
+          environments,
+        }
+        .resolve(&args)
+        .await
+      }
+    }
   };
 
-  // The plain size: a listing.
-  assert_eq!(
-    metadata(&lister, "ok.env", false).await.unwrap().size,
-    "port=[[PORT]]".len() as u64
-  );
-  // Interpolated: the reader gets the size the secret gives it, the
-  // lister a 403 telling nothing of the file.
-  assert_eq!(
-    metadata(&reader, "ok.env", true).await.unwrap().size,
-    "port=5432".len() as u64
-  );
-  for name in ["ok.env", "missing.env"] {
-    let err = metadata(&lister, name, true).await.unwrap_err();
-    assert_eq!(err.status, StatusCode::FORBIDDEN, "{name}");
-    let message = format!("{:#}", err.error);
-    assert!(
-      !message.contains("DB_PASSWORD")
-        && !message.contains("imd password"),
-      "{name}: {message}"
+  for by_path in [false, true] {
+    // The plain size: a listing.
+    assert_eq!(
+      metadata(&lister, "ok.env", false, by_path)
+        .await
+        .unwrap()
+        .size,
+      "port=[[PORT]]".len() as u64,
+      "by path: {by_path}"
     );
-  }
-  // The reader's failed interpolation is its own to see (400: the
-  // file does not resolve with the environments named).
-  let err = metadata(&reader, "missing.env", true).await.unwrap_err();
-  assert_eq!(err.status, StatusCode::BAD_REQUEST);
-  assert!(format!("{:#}", err.error).contains("DB_PASSWORD"));
-  // A folder holds no contents: listed, interpolated or not.
-  for interpolated in [false, true] {
-    let folder =
-      metadata(&lister, "imd-folder", interpolated).await.unwrap();
-    assert_eq!(folder.kind, NodeKind::Folder);
+    // Interpolated: the reader gets the size the secret gives it,
+    // the lister a 403 telling nothing of the file.
+    assert_eq!(
+      metadata(&reader, "ok.env", true, by_path)
+        .await
+        .unwrap()
+        .size,
+      "port=5432".len() as u64,
+      "by path: {by_path}"
+    );
+    for name in ["ok.env", "missing.env"] {
+      let err =
+        metadata(&lister, name, true, by_path).await.unwrap_err();
+      assert_eq!(
+        err.status,
+        StatusCode::FORBIDDEN,
+        "{name}, by path: {by_path}"
+      );
+      let message = format!("{:#}", err.error);
+      assert!(
+        !message.contains("DB_PASSWORD")
+          && !message.contains("imd password"),
+        "{name}, by path: {by_path}: {message}"
+      );
+    }
+    // The reader's failed interpolation is its own to see (400: the
+    // file does not resolve with the environments named).
+    let err = metadata(&reader, "missing.env", true, by_path)
+      .await
+      .unwrap_err();
+    assert_eq!(
+      err.status,
+      StatusCode::BAD_REQUEST,
+      "by path: {by_path}"
+    );
+    assert!(format!("{:#}", err.error).contains("DB_PASSWORD"));
+    // A folder holds no contents: listed, interpolated or not.
+    for interpolated in [false, true] {
+      let folder =
+        metadata(&lister, "imd-folder", interpolated, by_path)
+          .await
+          .unwrap();
+      assert_eq!(folder.kind, NodeKind::Folder);
+    }
   }
 
   for policy in [listers.id, readers.id] {

@@ -1,6 +1,6 @@
 {
   "name": "cicada_client",
-  "version": "0.28.1",
+  "version": "0.28.2",
   "description": "Cicada client package",
   "homepage": "https://mogh.tech/cicada",
   "main": "dist/lib.js",

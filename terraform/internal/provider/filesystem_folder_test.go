@@ -450,14 +450,14 @@ func TestFilesystemFolderDelete(t *testing.T) {
 		t.Errorf("conf children: %v", tree[2])
 	}
 	for _, p := range fake.paths() {
-		if p == "/read/FindNodeWithPath" {
+		if p == "/read/FindNodeMetadataWithPath" {
 			t.Error("root destroy should not resolve a target folder")
 		}
 	}
 
 	// A target folder already gone leaves nothing to delete.
 	gone, c := newFakeCore(t, map[string]fakeHandler{
-		"/read/FindNodeWithPath": apiError(http.StatusNotFound, "no node"),
+		"/read/FindNodeMetadataWithPath": apiError(http.StatusNotFound, "no node"),
 	})
 	r = &filesystemFolderResource{baseResource{client: c}}
 	state = stateOf(t, s, filesystemFolderModel{

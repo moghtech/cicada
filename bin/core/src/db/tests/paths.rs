@@ -7,9 +7,9 @@
 use cicada_client::{
   api::{
     read::{
-      ExplainAccess, FindNodeWithPath, GetEffectiveAccess,
-      GetFilesystemFiles, GetMyAccess, GetNodeInfo,
-      ListArchivedNodes, ListNodes,
+      ExplainAccess, FindNodeMetadataWithPath, FindNodeWithPath,
+      GetEffectiveAccess, GetFilesystemFiles, GetMyAccess,
+      GetNodeInfo, ListArchivedNodes, ListNodes,
     },
     write::{
       BatchRestoreNodes, CopyNode, CreateNode, CreatePolicy,
@@ -279,6 +279,143 @@ pub(super) async fn path_scopes_suite() {
   forbidden(
     find("certs").resolve(&rargs()).await,
     "the folder's contents",
+  );
+  // The metadata by path, in one request: a node the client lists
+  // (held, or on the way down to a held path: the folder a folder
+  // entry is anchored at, which the content read above refuses) is
+  // found, a path inside what is held and of no node is the
+  // lookup's 404, and any other path is a 403 whether or not a node
+  // is there. A path which is none (empty, with `..`) is a 400
+  // before anything is looked up.
+  let metadata_at = |client: &crate::auth::middleware::Client,
+                     path: &str| {
+    let request = FindNodeMetadataWithPath::new(fs.id.clone(), path);
+    let args = read_args(client.clone());
+    async move { request.resolve(&args).await }
+  };
+  for (path, expected) in [
+    ("certs", Ok(&certs.id.0)),
+    ("/certs/", Ok(&certs.id.0)),
+    ("./certs/./ca.pem", Ok(&ca.id.0)),
+    ("certs/sub", Ok(&sub.id.0)),
+    ("certs/sub/leaf.pem", Ok(&leaf.id.0)),
+    ("certs/none.pem", Err(StatusCode::NOT_FOUND)),
+    ("certs/sub/none/deeper", Err(StatusCode::NOT_FOUND)),
+    ("certs/ca.pem/below-a-file", Err(StatusCode::NOT_FOUND)),
+    ("creds", Err(StatusCode::FORBIDDEN)),
+    ("creds/key.pem", Err(StatusCode::FORBIDDEN)),
+    ("creds/none.pem", Err(StatusCode::FORBIDDEN)),
+    ("none", Err(StatusCode::FORBIDDEN)),
+    ("certs2", Err(StatusCode::FORBIDDEN)),
+    ("certs2/x.pem", Err(StatusCode::FORBIDDEN)),
+    ("readme", Err(StatusCode::FORBIDDEN)),
+    ("", Err(StatusCode::BAD_REQUEST)),
+    ("/", Err(StatusCode::BAD_REQUEST)),
+    ("certs/../creds/key.pem", Err(StatusCode::BAD_REQUEST)),
+    ("certs/../none", Err(StatusCode::BAD_REQUEST)),
+  ] {
+    let found = metadata_at(&reader, path).await;
+    match (found, expected) {
+      (Ok(item), Ok(id)) => {
+        assert_eq!(&item.id.0, id, "{path}");
+        assert_eq!(item.filesystem, fs.id, "{path}");
+      }
+      (Err(e), Err(status)) => {
+        assert_eq!(e.status, status, "{path}: {:#}", e.error)
+      }
+      (found, expected) => panic!(
+        "FindNodeMetadataWithPath {path:?}: {:?}, expected {expected:?}",
+        found.map(|item| item.id.0).map_err(|e| e.status),
+      ),
+    }
+  }
+  // A file entry: the file, and the folders on the way down to it.
+  // Its siblings and the rest of the filesystem are a 403.
+  let one_file = policy(
+    "pth-one-file",
+    &["pth-one-file"],
+    &[Capability::FileList, Capability::FilesystemList],
+    vec![entry("certs/sub/leaf.pem")],
+  )
+  .resolve(&aargs())
+  .await
+  .unwrap();
+  let lister = user_client(
+    "pth-one-file",
+    false,
+    vec![String::from("pth-one-file")],
+  )
+  .await;
+  for (path, expected) in [
+    ("certs", Ok(&certs.id.0)),
+    ("certs/sub", Ok(&sub.id.0)),
+    ("certs/sub/leaf.pem", Ok(&leaf.id.0)),
+    ("certs/ca.pem", Err(StatusCode::FORBIDDEN)),
+    ("certs/sub/none.pem", Err(StatusCode::FORBIDDEN)),
+    ("creds", Err(StatusCode::FORBIDDEN)),
+  ] {
+    let found = metadata_at(&lister, path).await;
+    assert_eq!(
+      found.map(|item| item.id.0).map_err(|e| e.status),
+      expected.cloned(),
+      "a file entry: {path}"
+    );
+  }
+  // It lists, it does not read: the contents by the same path are a
+  // 403, and so is the file's size after interpolation (a content
+  // read, see interpolated_metadata_gate_suite).
+  forbidden(
+    FindNodeWithPath {
+      filesystem: fs.id.clone(),
+      path: std::path::PathBuf::from("certs/sub/leaf.pem"),
+      interpolated: false,
+      environments: Vec::new(),
+    }
+    .resolve(&read_args(lister.clone()))
+    .await,
+    "the contents, to a client which lists the file",
+  );
+  query::policy::delete_policy(one_file.id).await.unwrap();
+  // No capability implies a list: the holder of `file:read` alone
+  // reads the file by its path, and does not find its metadata.
+  let read_only = policy(
+    "pth-read-only",
+    &["pth-read-only"],
+    &[Capability::FileRead, Capability::FilesystemList],
+    vec![entry("certs/*")],
+  )
+  .resolve(&aargs())
+  .await
+  .unwrap();
+  let unlisted = user_client(
+    "pth-read-only",
+    false,
+    vec![String::from("pth-read-only")],
+  )
+  .await;
+  find("certs/ca.pem")
+    .resolve(&read_args(unlisted.clone()))
+    .await
+    .unwrap();
+  for path in ["certs/ca.pem", "certs", "creds"] {
+    forbidden(
+      metadata_at(&unlisted, path).await,
+      "the metadata, to a client which does not list",
+    );
+  }
+  query::policy::delete_policy(read_only.id).await.unwrap();
+  // A client holding the filesystem whole finds every node, and
+  // gets the lookup's 404 for a path of none.
+  assert_eq!(
+    metadata_at(&admin, "creds/key.pem").await.unwrap().id.0,
+    key.id.0
+  );
+  assert_eq!(
+    metadata_at(&admin, "creds/none.pem")
+      .await
+      .unwrap_err()
+      .status,
+    StatusCode::NOT_FOUND
   );
   // By inode, or by parent and name, a node of no node is the same
   // 403 as one outside the entries (contents and metadata alike):

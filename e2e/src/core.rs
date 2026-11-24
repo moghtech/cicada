@@ -280,10 +280,20 @@ impl Core {
   /// A fresh session of the admin (a recent login, for the requests
   /// which need one).
   pub fn login(&self) -> anyhow::Result<String> {
+    self.login_as(ADMIN_USERNAME, ADMIN_PASSWORD)
+  }
+
+  /// A session of the local user `username`: for a client which is
+  /// to act with that user's grants, not the admin's.
+  pub fn login_as(
+    &self,
+    username: &str,
+    password: &str,
+  ) -> anyhow::Result<String> {
     let response = self
       .http
       .post(format!("{}/auth/login/LoginLocalUser", self.address))
-      .json(&json!({ "username": ADMIN_USERNAME, "password": ADMIN_PASSWORD }))
+      .json(&json!({ "username": username, "password": password }))
       .send()?;
     let status = response.status().as_u16();
     let body: Value = response.json().context("the login answer")?;

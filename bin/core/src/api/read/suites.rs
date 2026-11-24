@@ -9,10 +9,11 @@ use cicada_client::{
   api::{
     read::{
       EnvironmentSecretEntry, FindNode, FindNodeMetadata,
-      FindNodeWithPath, GetCounts, GetEncryptionKeyUsage,
-      GetEncryptionKeyUsageResponse, GetEnvironmentEnvFile,
-      GetEnvironmentSecrets, GetEnvironmentsFingerprint, GetHealth,
-      GetNode, ListArchive, ListSecrets, ListUsers, Search,
+      FindNodeMetadataWithPath, FindNodeWithPath, GetCounts,
+      GetEncryptionKeyUsage, GetEncryptionKeyUsageResponse,
+      GetEnvironmentEnvFile, GetEnvironmentSecrets,
+      GetEnvironmentsFingerprint, GetHealth, GetNode, ListArchive,
+      ListSecrets, ListUsers, Search,
     },
     write::{
       CreateEnvironment, CreateFilesystem, CreatePolicy,
@@ -424,8 +425,16 @@ pub(crate) async fn environment_list_suite() {
         filesystem: fs.clone(),
         path: std::path::PathBuf::from("/app.env"),
         interpolated: true,
-        environments,
+        environments: environments.clone(),
       }),
+      ReadRequest::FindNodeMetadataWithPath(
+        FindNodeMetadataWithPath {
+          filesystem: fs.clone(),
+          path: std::path::PathBuf::from("/app.env"),
+          interpolated: true,
+          environments,
+        },
+      ),
     ]
   };
   let too_long = vec![format!(
@@ -910,6 +919,12 @@ pub(crate) async fn grant_resolution_suite() {
       environments: environments.clone(),
     }),
     ReadRequest::FindNodeWithPath(FindNodeWithPath {
+      filesystem: fs.id.clone(),
+      path: std::path::PathBuf::from("/app.env"),
+      interpolated: true,
+      environments: environments.clone(),
+    }),
+    ReadRequest::FindNodeMetadataWithPath(FindNodeMetadataWithPath {
       filesystem: fs.id.clone(),
       path: std::path::PathBuf::from("/app.env"),
       interpolated: true,

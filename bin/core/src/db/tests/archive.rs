@@ -2429,11 +2429,11 @@ pub(super) async fn archive_visibility_suite() {
   use axum::http::StatusCode;
   use cicada_client::{
     api::read::{
-      ArchiveItem, FindNode, FindNodeMetadata, FindNodeWithPath,
-      GetFilesystemFiles, GetNode, ListArchive,
-      ListArchivedEnvironments, ListArchivedFilesystems,
-      ListArchivedNodes, ListArchivedProviders, ListArchivedSecrets,
-      ListNodes,
+      ArchiveItem, FindNode, FindNodeMetadata,
+      FindNodeMetadataWithPath, FindNodeWithPath, GetFilesystemFiles,
+      GetNode, ListArchive, ListArchivedEnvironments,
+      ListArchivedFilesystems, ListArchivedNodes,
+      ListArchivedProviders, ListArchivedSecrets, ListNodes,
     },
     entities::{filesystem::FilesystemId, provider::ProviderKind},
   };
@@ -3052,6 +3052,17 @@ pub(super) async fn archive_visibility_suite() {
             interpolated: false,
             environments: Vec::new(),
           }
+          .resolve(args)
+          .await,
+        ),
+      ),
+      (
+        "FindNodeMetadataWithPath",
+        status(
+          FindNodeMetadataWithPath::new(
+            filesystem.clone(),
+            format!("/{}/{}", folder.name, file.name),
+          )
           .resolve(args)
           .await,
         ),

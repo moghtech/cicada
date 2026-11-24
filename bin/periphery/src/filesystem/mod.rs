@@ -1,8 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::Context as _;
 use cicada_client::{
-  api::read::FindNodeMetadata,
+  api::read::FindNodeMetadataWithPath,
   entities::{filesystem::FilesystemId, node::NodeListItem},
 };
 
@@ -76,24 +75,22 @@ pub(crate) fn has_components(path: &Path) -> bool {
 }
 
 /// Locates the node at `path`, a mount's `remote=` path, by its
-/// metadata ([FindNodeMetadata]: no contents are read, and nothing
-/// is audited). Each component is looked up by its name in the
-/// folder before it, from the filesystem's root down. Core serves
-/// such a lookup to a device which lists the node, the way down to
-/// a path it holds included: a grant on `certs/*` finds `certs`. A
-/// read of the folder itself (a lookup by path) is refused to that
-/// device, as the entry does not cover the folder. A leading `/`
-/// and `.` mean nothing. A `..` is refused for good
-/// ([Unrecoverable]): dropped, it would read `a/../b` as `a/b`.
+/// metadata ([FindNodeMetadataWithPath]: one request, no contents
+/// are read, and nothing is audited). Core serves it to a device
+/// which lists the node, the way down to a path it holds included:
+/// a grant on `certs/*` finds `certs`. A read of the folder itself
+/// is refused to that device, as the entry does not cover the
+/// folder. A leading `/` and `.` mean nothing. A `..` is refused
+/// for good ([Unrecoverable]) before Core is asked: Core answers it
+/// with a `400`, which the mount would retry without end.
 ///
-/// The last component is looked up with `interpolated` and
-/// `environments`, which Core checks the device is granted. They
-/// are a FUSE mount's (its root is a folder: nothing is
-/// interpolated for it); a synced mount, which may name a file,
-/// asks without.
+/// `interpolated` and `environments` go with the request, and Core
+/// checks the device is granted them. They are a FUSE mount's (its
+/// root is a folder: nothing is interpolated for it); a synced
+/// mount, which may name a file, asks without.
 ///
-/// A component Core does not serve the device (`403` not granted,
-/// `404` not there) makes the path a [NoRemotePath].
+/// A path Core does not serve the device (`403` not granted, `404`
+/// not there) is a [NoRemotePath].
 pub(crate) fn find_remote(
   transport: Transport,
   filesystem: &FilesystemId,
@@ -101,55 +98,32 @@ pub(crate) fn find_remote(
   interpolated: bool,
   environments: &[String],
 ) -> anyhow::Result<NodeListItem> {
-  let mut names = Vec::new();
-  for component in path.components() {
-    match component {
-      Component::Normal(name) => names.push(
-        name
-          .to_str()
-          .with_context(|| format!("Invalid path {path:?}"))?,
-      ),
-      Component::RootDir | Component::CurDir => {}
-      Component::ParentDir | Component::Prefix(_) => {
-        return Err(
-          anyhow::anyhow!(
-            "remote={path:?} is not a path inside the filesystem | name the folder or file without '..'"
-          )
-          .context(Unrecoverable),
-        );
+  if path.components().any(|component| {
+    matches!(component, Component::ParentDir | Component::Prefix(_))
+  }) {
+    return Err(
+      anyhow::anyhow!(
+        "remote={path:?} is not a path inside the filesystem | name the folder or file without '..'"
+      )
+      .context(Unrecoverable),
+    );
+  }
+  crate::api(transport)
+    .read(FindNodeMetadataWithPath {
+      filesystem: filesystem.clone(),
+      path: path.to_path_buf(),
+      interpolated,
+      environments: environments.to_vec(),
+    })
+    .map_err(|e| {
+      let refused = crate::api::refused(&e);
+      let e = e.context(format!("Failed to find node at {path:?}"));
+      if refused {
+        e.context(NoRemotePath(path.to_path_buf()))
+      } else {
+        e
       }
-    }
-  }
-  let mut found: Option<NodeListItem> = None;
-  let mut at = PathBuf::new();
-  for (i, name) in names.iter().enumerate() {
-    at.push(name);
-    let parent = found.as_ref().map_or(1, |item| item.inode);
-    let last = i + 1 == names.len();
-    let item = crate::api(transport)
-      .read(FindNodeMetadata::with_parent_name(
-        filesystem.clone(),
-        parent,
-        *name,
-        last && interpolated,
-        if last {
-          environments.to_vec()
-        } else {
-          Vec::new()
-        },
-      ))
-      .map_err(|e| {
-        let refused = crate::api::refused(&e);
-        let e = e.context(format!("Failed to find node at {at:?}"));
-        if refused {
-          e.context(NoRemotePath(path.to_path_buf()))
-        } else {
-          e
-        }
-      })?;
-    found = Some(item);
-  }
-  found.with_context(|| format!("Invalid path {path:?}"))
+    })
 }
 
 /// Mounts the filesystem and blocks until it is

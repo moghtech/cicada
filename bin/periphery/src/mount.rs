@@ -1402,7 +1402,7 @@ pub(crate) mod tests {
     let unlisted = || {
       cicada_client::answer_error(
         cicada_client::reqwest::StatusCode::NOT_FOUND,
-        br#"{"error":"Failed to find Node with given parameters.","trace":[]}"#,
+        br#"{"error":"No node found at given path","trace":[]}"#,
       )
       .context("Failed to find node at \"certs\"")
       .context(crate::filesystem::NoRemotePath("certs".into()))

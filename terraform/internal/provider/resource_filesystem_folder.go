@@ -608,12 +608,14 @@ func (r *filesystemFolderResource) Delete(ctx context.Context, req resource.Dele
 	}
 	filesystem := state.Filesystem.ValueString()
 
-	// The target folder. Gone (or no longer a folder): nothing of
+	// The target folder, by its metadata: a client granted the
+	// folder's contents alone (a `<path>/*` entry) lists the folder,
+	// and may not read it. Gone (or no longer a folder): nothing of
 	// ours is left under it.
 	base := uint64(1)
 	if folder := state.Path.ValueString(); folder != "" {
 		var node client.Node
-		if err := r.client.Read(ctx, "FindNodeWithPath", map[string]any{
+		if err := r.client.Read(ctx, "FindNodeMetadataWithPath", map[string]any{
 			"filesystem": filesystem,
 			"path":       "/" + folder,
 		}, &node); err != nil {

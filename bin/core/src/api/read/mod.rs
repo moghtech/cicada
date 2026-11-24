@@ -303,6 +303,7 @@ pub(crate) enum ReadRequest {
   FindNode(FindNode),
   FindNodeMetadata(FindNodeMetadata),
   FindNodeWithPath(FindNodeWithPath),
+  FindNodeMetadataWithPath(FindNodeMetadataWithPath),
   GetFilesystemFiles(GetFilesystemFiles),
   ListArchivedNodes(ListArchivedNodes),
 
@@ -419,6 +420,9 @@ impl ReadRequest {
       // when asked), never its contents: the FUSE attribute reads
       // go through it precisely so they stay off the audit trail.
       | FindNodeMetadata(_)
+      // The same by path: how a mount finds its `remote=` root, and
+      // the application loader the file it follows.
+      | FindNodeMetadataWithPath(_)
       // The same list info by id: the node links of the UI (audit
       // log targets, notifications) resolve through it.
       | GetNodeInfo(_)
@@ -544,6 +548,9 @@ impl ReadRequest {
         check_environment_references(&r.environments)
       }
       FindNodeWithPath(r) => {
+        check_environment_references(&r.environments)
+      }
+      FindNodeMetadataWithPath(r) => {
         check_environment_references(&r.environments)
       }
 
@@ -1242,6 +1249,14 @@ mod tests {
         interpolated: true,
         environments: vec![String::from("prod")],
       }),
+      ReadRequest::FindNodeMetadataWithPath(
+        FindNodeMetadataWithPath {
+          filesystem: FilesystemId::from_u128(1),
+          path: std::path::PathBuf::from("certs/ca.pem"),
+          interpolated: true,
+          environments: vec![String::from("prod")],
+        },
+      ),
       ReadRequest::ListNodes(ListNodes {
         filesystem: FilesystemId::from_u128(1),
         parent: 1,
