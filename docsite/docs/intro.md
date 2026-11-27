@@ -12,7 +12,7 @@ Cicada is an application for managing encrypted secrets and configuration files,
 - [**Encrypted at rest**](./encryption.md): Control how data is encrypted with named encryption keys. Manage encryption keys held only in memory or anchored to an [external KMS](./encryption.md#external-keys). [Split keys](./encryption.md#split-keys) require multiple parties to supply key parts first in order to access data.
 - [**Deliver in memory**](./delivery/mounts.md): Files are delivered to applications through RAM-backed tmpfs (or live over FUSE), so raw secrets are never written to any disk.
 - [**Manage access centrally**](./access-control/index.md): Granular control for client access and capabilities. All sensitive reads and writes are [recorded for auditing](./access-control/audit-logs.md).
-- [**SSO and workload authentication**](./setup/authentication.mdx): User sign-on supports **username/password**, **2FA**, **OIDC w/ group mapping**, and **platform login**.
+- [**Supports SSO and workload authentication**](./setup/authentication.mdx): Users can sign in with **username/password** (including **2FA**), **OIDC and group mapping**, and **machine based login flows**.
 
 It works well alongside [Komodo](https://komo.do) for container management, but can be used with a wide range of tooling, including first-class support for [systemd services](./delivery/systemd.md), [Kubernetes](./delivery/kubernetes.md), and [Docker Swarm](./delivery/swarm.mdx).
 
