@@ -19,6 +19,15 @@
 //! do (`POST=1 ALLOW_RESTARTS=1` permits exactly stop, restart and
 //! kill by name; `label:` targeting also needs `CONTAINERS=1`, which
 //! opens the container list, inspect, create and exec).
+//!
+//! A container a label matches is not restarted when it is a task
+//! of a Docker Swarm service: the engine starts it again while
+//! Swarm, which saw its task end, starts a replacement, and the old
+//! one keeps running beside it, a task of no service. Restarting a
+//! service is asked of Swarm (`service=`, see [super::service]). A
+//! signal reaches a task like any other container. A container
+//! named is not looked up: a task's name ends with its id, which no
+//! hook names for long.
 
 use std::{
   fmt, os::unix::fs::FileTypeExt as _, path::PathBuf, sync::OnceLock,
@@ -71,6 +80,9 @@ const RESTART_CEILING: Duration = Duration::from_secs(300);
 const RESTART_CEILING: Duration = Duration::from_secs(6);
 /// `tcp://host` without a port, as the docker CLI reads it.
 const DEFAULT_PORT: u16 = 2375;
+/// The label Swarm puts on the container of a task: the name of the
+/// task's service.
+const SWARM_SERVICE_LABEL: &str = "com.docker.swarm.service.name";
 
 #[derive(Debug, Clone)]
 pub struct ContainerAction {
@@ -91,7 +103,15 @@ pub struct ContainerAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerTarget {
   Name(String),
-  Label { key: String, value: Option<String> },
+  Label {
+    key: String,
+    value: Option<String>,
+  },
+  /// The tasks of a Swarm service which run on the engine's own
+  /// node, found by the label Swarm puts on them: what a `service=`
+  /// hook signals (see [ContainerAction::signal_tasks]). No
+  /// `container=` spec parses to it.
+  Tasks(String),
 }
 
 impl fmt::Display for ContainerTarget {
@@ -104,6 +124,9 @@ impl fmt::Display for ContainerTarget {
       } => write!(f, "label:{key}={value}"),
       ContainerTarget::Label { key, value: None } => {
         write!(f, "label:{key}")
+      }
+      ContainerTarget::Tasks(service) => {
+        write!(f, "the tasks of service {service}")
       }
     }
   }
@@ -201,6 +224,18 @@ impl ContainerHost {
     ))
   }
 
+  /// The host of a hook: its spec's `host=`, else the configured
+  /// one ([Self::configured]).
+  pub(super) fn of(
+    params: &mut HookParams<'_>,
+    ctx: &ParseContext<'_>,
+  ) -> anyhow::Result<ContainerHost> {
+    match params.one("host") {
+      Some(host) => ContainerHost::parse(host),
+      None => ContainerHost::configured(ctx.container_host),
+    }
+  }
+
   /// The base of every request url: the host part is ignored on a
   /// unix socket, but the url needs one.
   fn base(&self) -> &str {
@@ -208,6 +243,29 @@ impl ContainerHost {
       ContainerHost::Unix(_) => "http://docker",
       ContainerHost::Http(base) => base,
     }
+  }
+
+  /// The url of an API path (`/containers/json`) on this host.
+  pub(super) fn url(&self, path: &str) -> String {
+    format!("{}{API_PREFIX}{path}", self.base())
+  }
+
+  /// A client for the API on this host, `timeout` bounding each of
+  /// its requests which sets no other.
+  pub(super) fn client(
+    &self,
+    timeout: Duration,
+  ) -> anyhow::Result<Client> {
+    let mut builder = Client::builder()
+      .timeout(timeout)
+      .connect_timeout(CONNECT_TIMEOUT)
+      .redirect(reqwest::redirect::Policy::none());
+    if let ContainerHost::Unix(path) = self {
+      builder = builder.unix_socket(path.clone());
+    }
+    builder
+      .build()
+      .context("Failed to build the container API client")
   }
 }
 
@@ -266,6 +324,29 @@ struct ContainerSummary {
   id: String,
   #[serde(rename = "Names", default)]
   names: Vec<String>,
+  /// Read for one label alone: whatever else an engine answers here
+  /// (`null` for a container without labels) is no label.
+  #[serde(rename = "Labels", default)]
+  labels: serde_json::Value,
+}
+
+/// What [ContainerAction::resolve] came to.
+enum Listed {
+  Found(Vec<Found>),
+  /// The engine refused the list in a way a retry would not change
+  /// (warned about): what it answered.
+  Refused(String),
+}
+
+/// A container to act on.
+struct Found {
+  /// What the API is asked by: the id a list gave, else the name.
+  id: String,
+  /// For the log lines.
+  name: String,
+  /// The Swarm service it is a task of, when a list told its
+  /// labels.
+  service: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -307,10 +388,7 @@ impl ContainerAction {
         ContainerTarget::Name(target.to_string())
       }
     };
-    let host = match params.one("host") {
-      Some(host) => ContainerHost::parse(host)?,
-      None => ContainerHost::configured(ctx.container_host)?,
-    };
+    let host = ContainerHost::of(params, ctx)?;
     let signal =
       params.one("signal").map(parse_signal).transpose()?;
     // Both consumed, so neither is reported as unknown.
@@ -328,17 +406,7 @@ impl ContainerAction {
       },
     };
     let all = params.bool("all", false);
-
-    let mut builder = Client::builder()
-      .timeout(CLIENT_TIMEOUT)
-      .connect_timeout(CONNECT_TIMEOUT)
-      .redirect(reqwest::redirect::Policy::none());
-    if let ContainerHost::Unix(path) = &host {
-      builder = builder.unix_socket(path.clone());
-    }
-    let client = builder
-      .build()
-      .context("Failed to build the container API client")?;
+    let client = host.client(CLIENT_TIMEOUT)?;
 
     Ok(ContainerAction {
       target,
@@ -348,6 +416,25 @@ impl ContainerAction {
       host,
       client,
     })
+  }
+
+  /// What a `service=` hook with `signal=` runs: `signal` to the
+  /// tasks of the Swarm service which run on the node of the engine
+  /// at `host`, its other nodes' tasks being their own Periphery's.
+  pub(super) fn signal_tasks(
+    service: &str,
+    signal: Signal,
+    host: ContainerHost,
+    client: Client,
+  ) -> ContainerAction {
+    ContainerAction {
+      target: ContainerTarget::Tasks(service.to_string()),
+      signal: Some(signal),
+      stop_timeout: None,
+      all: false,
+      host,
+      client,
+    }
   }
 
   pub fn describe(&self) -> String {
@@ -364,25 +451,59 @@ impl ContainerAction {
     _change: &HookChange,
     output: &RunOutput,
   ) -> anyhow::Result<()> {
-    let containers = self.resolve().await?;
+    let containers = match (self.resolve().await?, &self.target) {
+      (Listed::Found(containers), _) => containers,
+      // Whether a task runs here was not told.
+      (Listed::Refused(answer), ContainerTarget::Tasks(service)) => {
+        output.push(format!(
+          "the engine refused to list the tasks of service {service} on its node ({answer})"
+        ));
+        return Ok(());
+      }
+      (Listed::Refused(_), _) => Vec::new(),
+    };
     if containers.is_empty() {
-      warn!(
-        "[HOOK] container: no container matches {} | nothing to {}",
-        self.target,
-        self.verb()
-      );
-      output.push(format!(
-        "no container matches {}, nothing to {}",
-        self.target,
-        self.verb()
-      ));
+      match &self.target {
+        // Every node's Periphery runs the hook, and a service has
+        // tasks on some of the nodes: nothing is wrong here.
+        ContainerTarget::Tasks(service) => info!(
+          "[HOOK] service: no task of {service} runs on this node, nothing to {}",
+          self.verb()
+        ),
+        target => warn!(
+          "[HOOK] container: no container matches {target} | nothing to {}",
+          self.verb()
+        ),
+      }
+      output.push(match &self.target {
+        ContainerTarget::Tasks(service) => format!(
+          "no task of service {service} runs on this node, nothing to {}",
+          self.verb()
+        ),
+        target => format!(
+          "no container matches {target}, nothing to {}",
+          self.verb()
+        ),
+      });
       return Ok(());
     }
     // One after another, a rolling restart of label-matched
     // replicas. Each request carries its own timeout, which bounds
     // the attempt (the dispatcher sets none for container).
     let mut failed = None;
-    for (id, name) in containers {
+    for Found { id, name, service } in containers {
+      // A task of a Swarm service: see the module docs. Told by the
+      // labels of a list; a task named in full (`app.1.<task id>`,
+      // a name which goes with the task) is not looked up for them.
+      if let (None, Some(service)) = (&self.signal, &service) {
+        warn!(
+          "[HOOK] container: {name} is a task of the Swarm service {service}, not restarting it | the engine would start it again beside the replacement Swarm starts for it: restart the service with service={service}, or signal its tasks with signal="
+        );
+        output.push(format!(
+          "container {name} is a task of the Swarm service {service}, not restarted | use service={service}"
+        ));
+        continue;
+      }
       if let Err(e) = self.act(&id, &name, output).await {
         failed.get_or_insert(e);
       }
@@ -410,20 +531,28 @@ impl ContainerAction {
   }
 
   fn url(&self, path: &str) -> String {
-    format!("{}{API_PREFIX}{path}", self.host.base())
+    self.host.url(path)
   }
 
-  /// The containers to act on, as `(id or name, display name)`.
-  async fn resolve(&self) -> anyhow::Result<Vec<(String, String)>> {
-    let ContainerTarget::Label { key, value } = &self.target else {
-      let ContainerTarget::Name(name) = &self.target else {
-        unreachable!();
-      };
-      return Ok(vec![(name.clone(), name.clone())]);
-    };
-    let filter = match value {
-      Some(value) => format!("{key}={value}"),
-      None => key.clone(),
+  /// The containers to act on: the one named, or the ones a list
+  /// by label gives.
+  async fn resolve(&self) -> anyhow::Result<Listed> {
+    let filter = match &self.target {
+      ContainerTarget::Name(name) => {
+        return Ok(Listed::Found(vec![Found {
+          id: name.clone(),
+          name: name.clone(),
+          service: None,
+        }]));
+      }
+      ContainerTarget::Label {
+        key,
+        value: Some(value),
+      } => format!("{key}={value}"),
+      ContainerTarget::Label { key, value: None } => key.clone(),
+      ContainerTarget::Tasks(service) => {
+        format!("{SWARM_SERVICE_LABEL}={service}")
+      }
     };
     let filters =
       serde_json::json!({ "label": [filter] }).to_string();
@@ -446,18 +575,37 @@ impl ContainerAction {
     let status = response.status();
     if !status.is_success() {
       let message = error_message(response).await;
+      // An answer without a body has its status for a message.
+      let answer = if message == status.to_string() {
+        message.clone()
+      } else {
+        format!("{status}: {message}")
+      };
       return match status.as_u16() {
         403 => {
-          warn!(
-            "[HOOK] container: listing containers by label denied ({status}: {message}) | a socket proxy must allow it for label targeting (tecnativa/docker-socket-proxy: CONTAINERS=1), or target the container by name"
-          );
-          Ok(Vec::new())
+          match &self.target {
+            // The manager's proxy, as likely as not, which a
+            // restart asks. Opening it up would signal the tasks
+            // of the manager's node from every node.
+            ContainerTarget::Tasks(service) => warn!(
+              "[HOOK] service: listing the tasks of {service} denied ({status}: {message}) | a signal reaches the tasks on the node of the engine asked, so ask this node's own: bind its socket and give the hook host=unix:///var/run/docker.sock (a proxy in front of it must allow CONTAINERS=1)"
+            ),
+            _ => warn!(
+              "[HOOK] container: listing containers by label denied ({status}: {message}) | a socket proxy must allow it for label targeting (tecnativa/docker-socket-proxy: CONTAINERS=1), or target the container by name"
+            ),
+          }
+          Ok(Listed::Refused(answer))
         }
         400..=499 => {
-          warn!(
-            "[HOOK] container: listing containers failed ({status}: {message}), not retrying"
-          );
-          Ok(Vec::new())
+          match &self.target {
+            ContainerTarget::Tasks(service) => warn!(
+              "[HOOK] service: listing the tasks of {service} failed ({status}: {message}), not retrying"
+            ),
+            _ => warn!(
+              "[HOOK] container: listing containers failed ({status}: {message}), not retrying"
+            ),
+          }
+          Ok(Listed::Refused(answer))
         }
         _ => Err(anyhow!(
           "container: listing containers failed | {status}: {message}"
@@ -473,7 +621,7 @@ impl ContainerAction {
         e.without_url()
       )
     })?;
-    Ok(
+    Ok(Listed::Found(
       containers
         .into_iter()
         .map(|container| {
@@ -484,10 +632,19 @@ impl ContainerAction {
             .unwrap_or_else(|| {
               container.id.chars().take(12).collect()
             });
-          (container.id, name)
+          let service = container
+            .labels
+            .get(SWARM_SERVICE_LABEL)
+            .and_then(serde_json::Value::as_str)
+            .map(String::from);
+          Found {
+            id: container.id,
+            name,
+            service,
+          }
         })
         .collect(),
-    )
+    ))
   }
 
   async fn act(
@@ -543,6 +700,19 @@ impl ContainerAction {
         ));
         Ok(())
       }
+      // A task listed a moment ago: Swarm replaced it meanwhile,
+      // and its replacement started into the files as they are.
+      404 if matches!(self.target, ContainerTarget::Tasks(_)) => {
+        info!(
+          "[HOOK] service: the task {name} is gone, nothing to {}",
+          self.verb()
+        );
+        output.push(format!(
+          "the task {name} is gone, nothing to {}",
+          self.verb()
+        ));
+        Ok(())
+      }
       404 => {
         warn!(
           "[HOOK] container: no such container: {name} | check the name / label of the hook"
@@ -578,13 +748,21 @@ impl ContainerAction {
 
 /// The engine's `{"message": ...}` error body (Docker's and Podman's
 /// alike), or an excerpt of whatever came back.
-async fn error_message(response: Response) -> String {
+pub(super) async fn error_message(response: Response) -> String {
   let status: StatusCode = response.status();
   let body = body_start(response).await;
-  match serde_json::from_str::<ApiError>(&body) {
+  error_message_of(status, &body)
+}
+
+/// [error_message] of a body already read.
+pub(super) fn error_message_of(
+  status: StatusCode,
+  body: &str,
+) -> String {
+  match serde_json::from_str::<ApiError>(body) {
     Ok(error) => error.message,
     Err(_) if body.trim().is_empty() => status.to_string(),
-    Err(_) => excerpt(&body),
+    Err(_) => excerpt(body),
   }
 }
 
@@ -622,7 +800,7 @@ mod tests {
   use super::{
     super::{
       HookTrigger,
-      http::testing::{serve, serve_after},
+      http::testing::{received, serve, serve_after},
       spec::HookParams,
     },
     *,
@@ -896,6 +1074,86 @@ mod tests {
     requests.recv().await.unwrap();
     action.run(&change(), &RunOutput::new()).await.unwrap();
     requests.recv().await.unwrap();
+    assert!(requests.try_recv().is_err());
+  }
+
+  /// A container a label matches is not restarted when it is a
+  /// task of a Swarm service: the engine would start it again
+  /// beside the replacement Swarm starts for it. The hook says so,
+  /// naming the action which restarts the service, and restarts
+  /// what else the label matches, whatever an engine answers for
+  /// such a container's labels. A signal reaches a task like any
+  /// container.
+  #[tokio::test]
+  async fn a_swarm_task_is_signaled_but_never_restarted() {
+    const LIST: &str = r#"[
+      {"Id":"aaaa","Names":["/stack_web.1.x1"],"Labels":{"cicada.reload":"true","com.docker.swarm.service.name":"stack_web","com.docker.swarm.task.id":"x1"}},
+      {"Id":"bbbb","Names":["/plain"],"Labels":{"cicada.reload":"true"}},
+      {"Id":"cccc","Names":["/bare"],"Labels":null},
+      {"Id":"dddd","Names":["/odd"],"Labels":["no","map"]}
+    ]"#;
+    let (base, mut requests) = serve(vec![
+      (200, LIST),
+      (204, ""),
+      (204, ""),
+      (204, ""),
+      (200, LIST),
+      (204, ""),
+      (204, ""),
+      (204, ""),
+      (204, ""),
+    ])
+    .await;
+
+    let restart = action("label:cicada.reload", "", &base);
+    let logged = crate::tests::util::Logged::start();
+    let output = RunOutput::new();
+    restart.run(&change(), &output).await.unwrap();
+    assert!(
+      received(&mut requests)
+        .await
+        .path
+        .starts_with("/containers/json?")
+    );
+    assert_eq!(
+      received(&mut requests).await.path,
+      "/containers/bbbb/restart"
+    );
+    assert_eq!(
+      received(&mut requests).await.path,
+      "/containers/cccc/restart"
+    );
+    assert_eq!(
+      received(&mut requests).await.path,
+      "/containers/dddd/restart"
+    );
+    let warned = logged.lines(tracing::Level::WARN);
+    assert_eq!(warned.len(), 1, "{warned:#?}");
+    assert!(
+      warned[0].starts_with(
+        "WARN [HOOK] container: stack_web.1.x1 is a task of the Swarm service stack_web, not restarting it"
+      ) && warned[0].contains("service=stack_web"),
+      "{warned:#?}"
+    );
+    let reported = output.text().unwrap();
+    assert!(
+      reported.contains(
+        "container stack_web.1.x1 is a task of the Swarm service stack_web, not restarted | use service=stack_web"
+      ) && reported.contains("restart container plain: done")
+        && reported.contains("restart container bare: done"),
+      "{reported}"
+    );
+    drop(logged);
+
+    let signal = action("label:cicada.reload", "signal=HUP", &base);
+    signal.run(&change(), &RunOutput::new()).await.unwrap();
+    received(&mut requests).await;
+    for id in ["aaaa", "bbbb", "cccc", "dddd"] {
+      assert_eq!(
+        received(&mut requests).await.path,
+        format!("/containers/{id}/kill?signal=SIGHUP")
+      );
+    }
     assert!(requests.try_recv().is_err());
   }
 

@@ -8,10 +8,11 @@
 //! filesystem names, environment mount names (the environments
 //! joined with `+`, eg. `app+prod`), absolute mountpoints, paths
 //! relative to `default_mount_root`, or `*` for every mount. Exactly
-//! one action follows: `container=` ([super::container]), `http=`
-//! ([super::http]), `exec=` ([super::exec]), `process=`
-//! ([super::signal]) or `rollout=` ([super::rollout]), each with its
-//! own parameters, plus the common `debounce=` and `retries=`.
+//! one action follows: `container=` ([super::container]), `service=`
+//! ([super::service]), `http=` ([super::http]), `exec=`
+//! ([super::exec]), `process=` ([super::signal]) or `rollout=`
+//! ([super::rollout]), each with its own parameters, plus the common
+//! `debounce=` and `retries=`.
 
 use std::{
   fmt,
@@ -27,7 +28,7 @@ use cicada_client::entities::config::{
 use super::{
   HookChange, MountRef, RunOutput, container::ContainerAction,
   exec::ExecAction, http::HttpAction, rollout::RolloutAction,
-  signal::KillAction,
+  service::ServiceAction, signal::KillAction,
 };
 use crate::options::{
   parse_bool_value, parse_duration, parse_kv_pairs, reads_as_key,
@@ -91,6 +92,7 @@ impl MountSelector {
 #[derive(Clone)]
 pub enum ActionSpec {
   Container(ContainerAction),
+  Service(ServiceAction),
   Http(HttpAction),
   Exec(ExecAction),
   Kill(KillAction),
@@ -109,13 +111,14 @@ pub(super) type TestAction = std::sync::Arc<
     + Sync,
 >;
 
-const ACTION_KEYS: [&str; 5] =
-  ["container", "http", "exec", "process", "rollout"];
+const ACTION_KEYS: [&str; 6] =
+  ["container", "service", "http", "exec", "process", "rollout"];
 
 /// Every key a hook spec takes: the actions, their parameters (see
 /// [ActionSpec::params_hint]) and the common ones.
-const SPEC_KEYS: [&str; 21] = [
+const SPEC_KEYS: [&str; 22] = [
   "container",
+  "service",
   "http",
   "exec",
   "process",
@@ -194,6 +197,7 @@ impl ActionSpec {
       ActionSpec::Container(action) => {
         action.run(change, output).await
       }
+      ActionSpec::Service(action) => action.run(change, output).await,
       ActionSpec::Http(action) => action.run(change, output).await,
       ActionSpec::Exec(action) => action.run(change, output).await,
       ActionSpec::Kill(action) => action.run(change, output).await,
@@ -203,10 +207,22 @@ impl ActionSpec {
     }
   }
 
+  /// A change of a mount the hook selects is on disk: told as the
+  /// dispatcher takes the change's report, before the wave it joins
+  /// runs. For an action which compares what it finds at its run
+  /// with what was there at the change, which a `service=` restart
+  /// does (see [ServiceAction::changed]).
+  pub fn changed(&self) {
+    if let ActionSpec::Service(action) = self {
+      action.changed();
+    }
+  }
+
   /// One line for logs and spans, eg. `container restart app`.
   pub fn describe(&self) -> String {
     match self {
       ActionSpec::Container(action) => action.describe(),
+      ActionSpec::Service(action) => action.describe(),
       ActionSpec::Http(action) => action.describe(),
       ActionSpec::Exec(action) => action.describe(),
       ActionSpec::Kill(action) => action.describe(),
@@ -221,11 +237,13 @@ impl ActionSpec {
   /// of what it does (reading token and url files). None for
   /// container, whose requests each carry their own timeout: an
   /// attempt takes one restart per container a label matches, and
-  /// how many is only known once it runs.
+  /// how many is only known once it runs. The same for the tasks a
+  /// service hook signals.
   pub fn timeout_bound(&self) -> Option<Duration> {
     let slack = Duration::from_secs(5);
     match self {
       ActionSpec::Container(_) => None,
+      ActionSpec::Service(action) => action.timeout_bound(slack),
       ActionSpec::Http(action) => Some(action.timeout + slack),
       ActionSpec::Exec(action) => Some(action.timeout + slack),
       ActionSpec::Kill(_) => Some(super::signal::TIMEOUT_BOUND),
@@ -240,6 +258,9 @@ impl ActionSpec {
     match self {
       ActionSpec::Container(_) => {
         "container= hooks take signal=, timeout= (or t=), host=, all=, debounce=, retries="
+      }
+      ActionSpec::Service(_) => {
+        "service= hooks take signal=, timeout=, host=, debounce=, retries="
       }
       ActionSpec::Http(_) => {
         "http= hooks take method=, header=, bearer=, body=, content_type=, timeout=, insecure=, ca=, unix=, debounce=, retries="
@@ -406,7 +427,7 @@ impl Hook {
     let key = match actions.as_slice() {
       [] => {
         return Err(anyhow!(
-          "No action in hook spec | one of container=, http=, exec=, process= or rollout= is required"
+          "No action in hook spec | one of container=, service=, http=, exec=, process= or rollout= is required"
         ));
       }
       [key] => *key,
@@ -426,6 +447,11 @@ impl Hook {
     }
     let action = match key {
       "container" => ActionSpec::Container(ContainerAction::parse(
+        target,
+        &mut params,
+        ctx,
+      )?),
+      "service" => ActionSpec::Service(ServiceAction::parse(
         target,
         &mut params,
         ctx,
@@ -489,6 +515,9 @@ impl Hook {
 fn target_hint(key: &str) -> &'static str {
   match key {
     "container" => "give it a container name, or label:<key>=<value>",
+    "service" => {
+      "give it the name of a Swarm service, a stack's being <stack>_<service>"
+    }
     "http" => {
       "give it the url to call, or file:<path> of a file holding it"
     }
@@ -603,6 +632,83 @@ mod tests {
     ] {
       assert!(parse(spec).is_err(), "{spec}");
     }
+  }
+
+  /// `service=` names a Swarm service, held to Swarm's name rule:
+  /// restarted through the engine's API, or with `signal=` its
+  /// tasks signaled. Its `host=` is the container one's, and is
+  /// shown as that one is.
+  #[test]
+  fn service_specs_name_a_swarm_service() {
+    use super::super::container::ContainerHost;
+    let hook = parse("app+prod|service=stack_app").unwrap();
+    let ActionSpec::Service(action) = &hook.action else {
+      panic!("{:?}", hook.action)
+    };
+    assert_eq!(action.name, "stack_app");
+    assert!(action.signal.is_none());
+    assert_eq!(action.timeout, Duration::from_secs(10));
+    assert_eq!(
+      action.host,
+      ContainerHost::Unix(PathBuf::from("/var/run/docker.sock"))
+    );
+    assert_eq!(hook.action.describe(), "service restart stack_app");
+    assert_eq!(hook.label, "app+prod|service=stack_app");
+    // Three times the read and the update, each at its timeout.
+    assert_eq!(
+      hook.action.timeout_bound(),
+      Some(Duration::from_secs(65))
+    );
+
+    let hook = parse(
+      "*|service= stack_app |signal=usr1|timeout=3s|host=tcp://u:p@proxy|debounce=10s|retries=1",
+    )
+    .unwrap();
+    let ActionSpec::Service(action) = &hook.action else {
+      panic!("{:?}", hook.action)
+    };
+    assert_eq!(action.name, "stack_app");
+    assert_eq!(action.signal.as_ref().unwrap().name, "SIGUSR1");
+    assert_eq!(action.timeout, Duration::from_secs(3));
+    assert_eq!(
+      action.host,
+      ContainerHost::Http("http://proxy:2375".into())
+    );
+    assert_eq!(
+      hook.action.describe(),
+      "service kill -s SIGUSR1 stack_app"
+    );
+    // One request for each task: no bound over them all.
+    assert_eq!(hook.action.timeout_bound(), None);
+    assert_eq!(hook.debounce, Some(Duration::from_secs(10)));
+    assert_eq!(hook.retries, Some(1));
+    let marker = sanitize_hook_spec("x|bearer=y")
+      ["x|bearer=".len()..]
+      .to_string();
+    assert_eq!(
+      hook.label,
+      format!(
+        "*|service=stack_app|signal=usr1|timeout=3s|host=tcp://{marker}@proxy|debounce=10s|retries=1"
+      )
+    );
+
+    for spec in [
+      "app|service=stack.app",
+      "app|service=-app",
+      "app|service=app-",
+      "app|service=stack/app",
+      "app|service=label:cicada.reload=true",
+      "app|service=app|signal=WHATEVER",
+      "app|service=app|host=proxy:2375",
+      "app|service=app|container=app",
+      "app|service=",
+    ] {
+      assert!(parse(spec).is_err(), "{spec}");
+    }
+    assert!(
+      format!("{:#}", parse("app|service=").unwrap_err())
+        .contains("<stack>_<service>")
+    );
   }
 
   fn ctx() -> ParseContext<'static> {

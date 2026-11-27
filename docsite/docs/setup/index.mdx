@@ -1,6 +1,6 @@
 # Setup Cicada Core
 
-Cicada Core can be deployed with [Docker Compose](#deploy-with-docker-compose) or on a [Kubernetes cluster](#deploy-on-a-kubernetes-cluster).
+Cicada Core can be deployed with [Docker Compose](#deploy-with-docker-compose), on a [Kubernetes cluster](#deploy-on-a-kubernetes-cluster), or on [Docker Swarm](#deploy-on-docker-swarm).
 
 ## Deploy with Docker Compose
 
@@ -113,17 +113,84 @@ spec:
 - Pods inside the cluster can use the Service address as their `CICADA_ADDRESS`, [since it is in `CICADA_EXTRA_HOSTS`](./advanced.mdx#signed-request-hosts).
 - All configuration options accept `CICADA_*` variables, including `*_FILE` forms for values mounted from Secrets.
 
+## Deploy on Docker Swarm
+
+This example operates Cicada Core and its database as services of one stack pinned to a specific node with the `cicada=core` label. The `keys` and `database` volumes are placed on this node. Set `CICADA_HOST` and the database password the same as for Docker Compose. Refer to [Docker Swarm](../delivery/swarm.mdx) for the procedure to supply configuration to the services of a swarm.
+
+```bash
+docker node update --label-add cicada=core <node>
+docker stack deploy -c core.stack.yaml cicada-core
+```
+
+```yaml title="core.stack.yaml"
+services:
+  cicada-core:
+    image: ghcr.io/moghtech/cicada-core:0
+    ports:
+      # The node publishes this port directly. Cicada then sees the addresses of the clients.
+      - target: 9220
+        published: 9220
+        mode: host
+    volumes:
+      - keys:/config/keys
+    networks:
+      - default
+      - cicada
+    environment:
+      CICADA_HOST: https://cicada.example.com
+      # Devices in the swarm connect to Cicada with its service name.
+      CICADA_EXTRA_HOSTS: http://cicada-core:9220
+      CICADA_DATABASE_URI: postgres://cicada:cicada-db-password@cicada-database:5432/cicada
+      CICADA_LOCAL_AUTH: "true"
+      # This example has no reverse proxy. If you use a reverse proxy, set its address here.
+      CICADA_TRUSTED_PROXIES: none
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.labels.cicada == core]
+
+  cicada-database:
+    image: postgres:18
+    volumes:
+      - database:/var/lib/postgresql
+    environment:
+      POSTGRES_USER: cicada
+      POSTGRES_PASSWORD: cicada-db-password
+      POSTGRES_DB: cicada
+    deploy:
+      placement:
+        constraints: [node.labels.cicada == core]
+
+networks:
+  # The stacks of the devices in the swarm also use this network.
+  # The requests of the devices are HTTP without TLS, and the network
+  # encrypts them between the nodes.
+  cicada:
+    name: cicada
+    driver: overlay
+    driver_opts:
+      encrypted: "true"
+
+volumes:
+  keys:
+  database:
+```
+
+:::warning
+Publish the port with `mode: host`, the same as in the example. The routing mesh of Swarm does not show the addresses of the clients to Cicada. Cicada then sees an address of the ingress network of the swarm for each client. The [rate limiter](./advanced.mdx#rate-limiting) and the [source IP whitelists](../access-control/index.md#source-ip-whitelists) then cannot identify the clients.
+:::
+
 ## Configuration
 
 Cicada and Periphery read configuration from environment variables and config files, with environment variables taking priority. Every config file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`, `database.uri` becomes `CICADA_DATABASE_URI`). Additionally, every environment variable also has a `_FILE` form, which accepts paths: `CICADA_DATABASE_PASSWORD_FILE=/run/secrets/db_password`.
 
-| Variable                      | Meaning                                                                                                                                                                              | Default            |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ |
-| `CICADA_CONFIG_PATHS`         | The files or folders to load config from. TOML, JSON, and YAML are all supported. Cicada also supports `cicada://` paths to load [from another Cicada](../delivery/application-loader.md)     | `/config` (Cicada) |
-| `CICADA_CONFIG_KEYWORDS`      | Inside folder paths: only files matching these wildcard patterns load.                                                                                                               | `*config.*`        |
-| `CICADA_MERGE_NESTED_CONFIG`  | How several config files combine: nested tables are merged.                                                                                                                          | `true`             |
-| `CICADA_EXTEND_CONFIG_ARRAYS` | How several config files combine: arrays are extended.                                                                                                                               | `true`             |
-| `CICADA_CONFIG_DEBUG`         | Cicada only. Prints which config files and variables load, to debug config loading. Does not print values for security. Periphery prints the same with `CICADA_LOGGING_LEVEL=debug`. | `false`            |
+| Variable                      | Meaning                                                                                                                                                                                   | Default            |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| `CICADA_CONFIG_PATHS`         | The files or folders to load config from. TOML, JSON, and YAML are all supported. Cicada also supports `cicada://` paths to load [from another Cicada](../delivery/application-loader.md) | `/config` (Cicada) |
+| `CICADA_CONFIG_KEYWORDS`      | Inside folder paths: only files matching these wildcard patterns load.                                                                                                                    | `*config.*`        |
+| `CICADA_MERGE_NESTED_CONFIG`  | How several config files combine: nested tables are merged.                                                                                                                               | `true`             |
+| `CICADA_EXTEND_CONFIG_ARRAYS` | How several config files combine: arrays are extended.                                                                                                                                    | `true`             |
+| `CICADA_CONFIG_DEBUG`         | Cicada only. Prints which config files and variables load, to debug config loading. Does not print values for security. Periphery prints the same with `CICADA_LOGGING_LEVEL=debug`.      | `false`            |
 
 - An empty environment variable ("") counts as unset. A config file's value will load underneath.
 - List options accept a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`), with each entry trimmed and blank ones dropped. The one exception is Periphery's [mount](../delivery/mounts.md) and [hook](../delivery/change-hooks.md) specs, which are separated by `;` instead, as the specs themselves may contain commas.

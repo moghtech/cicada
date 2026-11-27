@@ -408,7 +408,25 @@ pub struct PeripheryConfig {
   ///   restart up to that timeout plus 30s (5 minutes without
   ///   `timeout=`), for label matches one container after another.
   ///   `host=` overrides `container_host`, `all=true` lets a label
-  ///   match stopped containers too (a restart starts them).
+  ///   match stopped containers too (a restart starts them). A
+  ///   container a label matches is not restarted when it is a task
+  ///   of a Docker Swarm service (the hook warns, and names
+  ///   `service=`): the engine would start it again beside the
+  ///   replacement Swarm starts. A signal reaches it like any
+  ///   container.
+  /// - `service=<service name>` (a stack's service is
+  ///   `<stack>_<service>`): restarts a Docker Swarm service the
+  ///   way `docker service update --force` does, through the
+  ///   engine's API at `container_host`, which has to be a Swarm
+  ///   manager's. Swarm replaces the tasks as the service's own
+  ///   `update_config` says. Every node's Periphery may run the
+  ///   hook: a run leaves the service alone when a restart was
+  ///   asked for since its own node's files changed, so nodes
+  ///   whose files change together restart the service once. With
+  ///   `signal=HUP` the service's tasks are signaled instead: the
+  ///   ones on the node of the engine asked, which has to be the
+  ///   hook's own node's, and no manager. `timeout=` bounds each
+  ///   request (default `10s`), `host=` overrides `container_host`.
   /// - `http=<url>`: a request, `POST` unless `method=` says
   ///   otherwise. `header=Name: value` (repeatable), `bearer=` for
   ///   an `Authorization: Bearer` header, `body=`, `content_type=`,
@@ -457,8 +475,8 @@ pub struct PeripheryConfig {
   /// Common parameters: `debounce=` (a duration: `500ms`, `2s`,
   /// `1m`; a bare number is seconds) overrides `hook_debounce_ms`
   /// for the hook, `retries=` how often a failed run is retried
-  /// (default 3, with backoff). The `timeout=` of `http=`, `exec=`
-  /// and `rollout=` takes the same durations.
+  /// (default 3, with backoff). The `timeout=` of `service=`,
+  /// `http=`, `exec=` and `rollout=` takes the same durations.
   ///
   /// A hook fires when a sync pass wrote different bytes, and for
   /// FUSE mounts (which write nothing) once what the mount serves
@@ -473,9 +491,9 @@ pub struct PeripheryConfig {
   /// does. Values may not contain `|`; in `CICADA_HOOKS` they may
   /// not contain `;` either. The startup config log and the hook
   /// log lines redact `bearer=` and `header=` values, and the
-  /// credentials and query of the `http=` url and the container
-  /// `host=` (see [sanitize_hook_spec]). A literal url's path is
-  /// logged, and traced, verbatim.
+  /// credentials and query of the `http=` url and of `host=` (see
+  /// [sanitize_hook_spec]). A literal url's path is logged, and
+  /// traced, verbatim.
   ///
   /// Example:
   ///
@@ -484,6 +502,7 @@ pub struct PeripheryConfig {
   ///   "app+prod|container=app",                              # restart the container 'app' when the app+prod env file changes
   ///   "app+prod,app-config|container=app|signal=HUP",        # send it SIGHUP instead, once per wave over both mounts
   ///   "*|container=label:cicada.reload=true|signal=HUP",     # every container with that label, on any change
+  ///   "app+prod|service=mystack_app",                        # restart the Swarm service 'app' of the stack 'mystack', task by task
   ///   "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
   ///   "app|http=file:/etc/cicada/portainer-webhook.url",  # a webhook whose token is in its path (a Portainer stack redeploy)
   ///   "nginx|exec=systemctl reload nginx",                # on a bare host
@@ -504,7 +523,8 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub disable_hook_reports: bool,
 
-  /// Where the container engine's API is for `container=` hooks: the
+  /// Where the container engine's API is for `container=` and
+  /// `service=` hooks: the
   /// Docker Engine API, which Docker serves and Podman serves as its
   /// compatibility API (`podman.socket`). In `DOCKER_HOST` /
   /// `CONTAINER_HOST` syntax: `unix:///var/run/docker.sock` or
@@ -514,7 +534,10 @@ pub struct PeripheryConfig {
   /// `tcp://host:2375` or `http://host:2375` (a socket proxy such
   /// as tecnativa/docker-socket-proxy with `POST=1
   /// ALLOW_RESTARTS=1`, which permits exactly stop, restart and
-  /// kill by name; `label:` targets also need `CONTAINERS=1`).
+  /// kill by name; `label:` targets also need `CONTAINERS=1`). A
+  /// `service=` restart is asked of a Docker Swarm manager: the
+  /// socket of a manager node, or such a proxy placed on the
+  /// managers with `SERVICES=1 POST=1`.
   /// Individual hooks override it with `host=`. The engine takes
   /// no credentials: any in the url are dropped with a warning,
   /// and the startup config log hides them.
@@ -564,6 +587,57 @@ pub struct PeripheryConfig {
   /// (`/var/run/secrets/kubernetes.io/serviceaccount/namespace`)
   #[serde(default)]
   pub kubernetes_namespace: String,
+
+  /// The name of the Docker Swarm secret driver that this Periphery
+  /// is. With a name, Periphery opens the socket
+  /// `<swarm_plugin_directory>/<name>.sock`, and the container
+  /// engine of the node finds the driver through this socket. A
+  /// Swarm secret with `driver: <name>` has no value in the swarm.
+  /// When a task starts, the engine of the manager gets the value
+  /// from Periphery. Swarm sends the value only to the node of that
+  /// task.
+  ///
+  /// The label `cicada.file` of the secret gives the path of a file
+  /// that a mount of this Periphery writes. A relative path starts
+  /// at `default_mount_root`: `app/prod/DB_PASSWORD` for a secret of
+  /// the mount `app/prod|kind=dir`, `app-config/config.yaml` for a
+  /// file of the filesystem mount `app-config`. Only the files of
+  /// tmpfs mounts and of environment mounts are available. Swarm
+  /// does not accept an empty file, or a file of 512000 bytes or
+  /// more.
+  ///
+  /// Periphery must operate on each manager node, because the
+  /// manager that is the leader gets the values. Mount the plugin
+  /// directory of the node into the container. Each Periphery on a
+  /// node must have a different name. A task gets the contents that
+  /// the file has when the task starts. Use a `service=` hook to
+  /// restart the tasks after a change.
+  ///
+  /// One driver gives the secrets of many services. Because of
+  /// this, a mount that Cicada rejects stops only the secrets of
+  /// that mount. The driver rejects them, and Periphery writes the
+  /// ready marker without that mount (refer to `ready_marker` and
+  /// `refused_marker`). This is also applicable to a mount with a
+  /// first sync that stops with a different error. Periphery
+  /// writes the ready marker only if one or more mounts are in
+  /// sync. If Periphery started without access to a filesystem,
+  /// the mount of that filesystem starts only after a restart of
+  /// Periphery.
+  ///
+  /// The name can contain ASCII letters, digits, `-`, `_`, and `.`.
+  /// The first character must be a letter or a digit. The maximum
+  /// length is 64 characters.
+  ///
+  /// Default: empty (Periphery is not a secret driver)
+  #[serde(default)]
+  pub swarm_secret_driver: String,
+
+  /// The directory where the container engine looks for the sockets
+  /// of its plugins. Periphery does not make this directory.
+  ///
+  /// Default: `/run/docker/plugins`
+  #[serde(default = "default_swarm_plugin_directory")]
+  pub swarm_plugin_directory: PathBuf,
 
   /// The reconcile interval for tmpfs and environment file mounts
   /// which do not specify their own `sync` parameter: the maximum
@@ -656,6 +730,12 @@ pub struct PeripheryConfig {
   /// that file, so containers consuming the mounts can wait with
   /// `depends_on: condition: service_healthy`.
   ///
+  /// A Swarm secret driver (`swarm_secret_driver`) does not wait
+  /// for a mount that Cicada rejects. It also does not wait for a
+  /// mount with a first sync that stopped with an error. It writes
+  /// the file when each mount has a result, and one mount is in
+  /// sync.
+  ///
   /// Default: empty (`$default_mount_root/.cicada-ready`)
   #[serde(default)]
   pub ready_marker: PathBuf,
@@ -679,6 +759,10 @@ pub struct PeripheryConfig {
   /// marker. The periphery images set
   /// `CICADA_REFUSED_MARKER=/run/cperiphery/refused`, and their
   /// healthcheck fails at once on that file.
+  ///
+  /// For a Swarm secret driver (`swarm_secret_driver`), the file
+  /// tells the mounts that Cicada rejects only if Cicada rejects
+  /// all the mounts.
   ///
   /// Default: empty (`$default_mount_root/.cicada-refused`)
   #[serde(default)]
@@ -765,6 +849,10 @@ fn default_kubernetes_ca_path() -> PathBuf {
   )
 }
 
+fn default_swarm_plugin_directory() -> PathBuf {
+  PathBuf::from("/run/docker/plugins")
+}
+
 fn default_private_key() -> String {
   String::from("file:/etc/cicada/keys/cperiphery.key")
 }
@@ -815,6 +903,8 @@ impl Default for PeripheryConfig {
       kubernetes_token_path: default_kubernetes_token_path(),
       kubernetes_ca_path: default_kubernetes_ca_path(),
       kubernetes_namespace: Default::default(),
+      swarm_secret_driver: Default::default(),
+      swarm_plugin_directory: default_swarm_plugin_directory(),
       logging: Default::default(),
       pretty_startup_config: Default::default(),
       unsafe_unsanitized_startup_config: Default::default(),
@@ -873,6 +963,8 @@ impl PeripheryConfig {
       kubernetes_token_path: self.kubernetes_token_path.clone(),
       kubernetes_ca_path: self.kubernetes_ca_path.clone(),
       kubernetes_namespace: self.kubernetes_namespace.clone(),
+      swarm_secret_driver: self.swarm_secret_driver.clone(),
+      swarm_plugin_directory: self.swarm_plugin_directory.clone(),
       logging: super::logger::sanitized(&self.logging),
       pretty_startup_config: self.pretty_startup_config,
       unsafe_unsanitized_startup_config: self
@@ -932,8 +1024,9 @@ pub(crate) fn split_filesystem_specs(raw: &str) -> Vec<String> {
 /// A hook spec with its credentials redacted, for logs: `bearer=`
 /// values (unless a `file:` path), `header=` values (the name is
 /// kept, a `file:` path too), and the credentials and query of the
-/// `http=` url (unless an `http=file:` path) and of the container
-/// `host=` (see [redact_url_credentials]). Everything else, the body
+/// `http=` url (unless an `http=file:` path) and of the `host=` of
+/// `container=` and `service=` (see [redact_url_credentials]).
+/// Everything else, the body
 /// and a url's path included, is kept as is.
 ///
 /// Periphery's hook parser (`bin/periphery/src/hooks/spec.rs`)

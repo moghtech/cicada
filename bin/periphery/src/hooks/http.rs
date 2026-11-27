@@ -743,6 +743,18 @@ pub(crate) mod testing {
     (format!("https://{addr}"), rx)
   }
 
+  /// The next request a server captured. A request which never
+  /// comes fails the test, where waiting on the channel would hang
+  /// it: the server keeps its end while it has answers left.
+  pub(crate) async fn received(
+    requests: &mut mpsc::UnboundedReceiver<Captured>,
+  ) -> Captured {
+    tokio::time::timeout(Duration::from_secs(10), requests.recv())
+      .await
+      .expect("the request was never made")
+      .expect("the server is gone")
+  }
+
   /// Accepts connections and never answers them.
   pub(crate) async fn serve_silent() -> String {
     let listener =

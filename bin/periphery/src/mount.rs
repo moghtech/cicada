@@ -326,7 +326,23 @@ fn sync_loop(
 
     let revoked_now = match &result {
       Err(error) => {
-        revocation(error, &mut revoked, &mut probe, &mut clear)
+        // Told before the target is emptied, and again below (the
+        // same words, told once): who reads the mount's state gives
+        // nothing of it from the moment Core's refusal stands, not
+        // from the end of the clear. A Swarm secret driver asked
+        // for a file in between would hand it out.
+        let refusal = format!(
+          "{desc}: Core refuses what the mount delivers (not granted, or gone) | {error:#}"
+        );
+        revocation(
+          error,
+          &mut revoked,
+          &mut probe,
+          |changes: &mut SyncChanges| {
+            ready.refused(&refusal);
+            clear(changes)
+          },
+        )
       }
       Ok(()) => Revoked::No,
     };
@@ -989,6 +1005,41 @@ fn not_served(e: &anyhow::Error) -> bool {
     .is_some()
 }
 
+/// Logs the error `e` that stopped the mount `label`, and tells the
+/// result to the token of the mount (`ready`). The error is not
+/// [crate::filesystem::Unrecoverable]: Periphery tries the mount
+/// again. The result is `true` if Periphery could not connect to
+/// Core.
+fn stopped(
+  ready: &crate::ready::Token,
+  label: &str,
+  e: &anyhow::Error,
+) -> bool {
+  if crate::api::core_unreachable(e) {
+    let unreachable =
+      format!("Core is unreachable, cannot mount {label} | {e:#}");
+    warn!("{unreachable}");
+    // The mount has its first result, a failure: a Swarm secret
+    // driver does not wait for it any more (see
+    // crate::ready::Token::failed).
+    ready.failed(&unreachable);
+    return true;
+  }
+  let failed = format!("Failed to mount {label} | {e:#}");
+  error!("{failed}");
+  // A `remote=` path Core does not serve: who waits for the mounts
+  // is told (the refused marker) until the mount is up, as waiting
+  // brings neither the grant nor the path. A FUSE mount keeps
+  // looking for it from here. The synced kinds tell it from their
+  // sync loop, and wait there (see run_sync_loop).
+  if not_served(e) {
+    ready.refused(&failed);
+  } else {
+    ready.failed(&failed);
+  }
+  false
+}
+
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// A mount that stays up at least this long is considered healthy,
@@ -1043,7 +1094,9 @@ pub async fn mounts() -> anyhow::Result<()> {
   // bad option) starts the count: its files will never appear
   // either, and exiting 0 for it would keep `restart: on-failure`
   // from ever retrying. The parse step already logged which spec,
-  // and told the refused marker.
+  // and told the refused marker (a filesystem Core does not list is
+  // a mount Core refuses for a Swarm secret driver, which is ready
+  // without it: see crate::ready::rejected_at_start).
   let mut given_up = configured_specs.saturating_sub(mounts.len());
   let mut accepted = Vec::new();
   for (i, mount) in mounts.iter().enumerate() {
@@ -1078,6 +1131,21 @@ pub async fn mounts() -> anyhow::Result<()> {
     accepted.push(*mount);
   }
 
+  // A filesystem Core did not list has no mount, and a Swarm secret
+  // driver is ready without it. Its spec still says where its mount
+  // goes once Core lists the filesystem: a place which collides
+  // with another spec's is a mistake in the specs whatever Core
+  // lists. It is told now, like the collision of two mounts, and
+  // not at the restart which follows the grant. (Any other
+  // periphery is told of the unlisted filesystem itself.)
+  if crate::swarm::is_driver() {
+    let unlisted = crate::config::unlisted_filesystem_mounts();
+    for (what, refusing) in unlisted_collisions(&mounts, &unlisted) {
+      error!("{refusing}");
+      crate::ready::given_up(&what, &refusing);
+    }
+  }
+
   ACCEPTED.set(accepted.clone()).ok();
 
   // The change hooks learn which mounts exist (the refused ones
@@ -1097,6 +1165,10 @@ pub async fn mounts() -> anyhow::Result<()> {
 
   for mount in accepted {
     let ready = crate::ready::Token::new(mount.label());
+    TOKENS
+      .lock()
+      .expect("mount tokens lock poisoned")
+      .push((mount.mountpoint(), ready));
     handles.push(tokio::task::spawn_blocking(move || {
       let label = mount.label();
       let mut backoff = INITIAL_BACKOFF;
@@ -1124,23 +1196,8 @@ pub async fn mounts() -> anyhow::Result<()> {
             );
             return true;
           }
-          if crate::api::core_unreachable(&e) {
-            warn!("Core is unreachable, cannot mount {label} | {e:#}");
-            wait_for_link =
-              mount.transport() == crate::options::Transport::Ws;
-          } else {
-            let failed = format!("Failed to mount {label} | {e:#}");
-            error!("{failed}");
-            // A `remote=` path Core does not serve: who waits for
-            // the mounts is told (the refused marker) until the
-            // mount is up, as waiting brings neither the grant nor
-            // the path. A FUSE mount keeps looking for it from
-            // here. The synced kinds tell it from their sync loop,
-            // and wait there (see run_sync_loop).
-            if not_served(&e) {
-              ready.refused(&failed);
-            }
-          }
+          wait_for_link = stopped(ready, &label, &e)
+            && mount.transport() == crate::options::Transport::Ws;
         } else if !crate::should_shutdown() {
           warn!("Mount of {label} has finished unexpectedly")
         }
@@ -1215,6 +1272,51 @@ pub async fn mounts() -> anyhow::Result<()> {
   }
 }
 
+/// Finds the specs in `unlisted` with a mountpoint that is in the
+/// mountpoint of a different spec, or that contains it. `unlisted`
+/// has the filesystem mount specs with a filesystem that Core did
+/// not list. Each spec comes with the options that it gives
+/// ([crate::config::unlisted_filesystem_mounts]). `mounts` has the
+/// mounts of the other specs.
+///
+/// The result has one entry for each such spec: the name of the
+/// entry for the refused marker, and the message. Such a spec is
+/// incorrect, also after Core lists its filesystem.
+fn unlisted_collisions(
+  mounts: &[Mount],
+  unlisted: &[(String, &'static FilesystemMountOptions)],
+) -> Vec<(String, String)> {
+  unlisted
+    .iter()
+    .enumerate()
+    .filter_map(|(i, (spec, options))| {
+      let later = Mount::Filesystem(options);
+      let other = mounts
+        .iter()
+        .copied()
+        .chain(
+          unlisted
+            .iter()
+            .enumerate()
+            .filter(|(other_i, _)| *other_i != i)
+            .map(|(_, (_, options))| Mount::Filesystem(options)),
+        )
+        .find(|other| {
+          collide(&later, other) || collide(other, &later)
+        })?;
+      Some((
+        format!("filesystem spec {spec} mountpoint"),
+        format!(
+          "Refusing the filesystem spec '{spec}' | Core does not list its filesystem, and its mountpoint {:?} is nested with (or duplicates) the mountpoint {:?} of {}",
+          later.mountpoint(),
+          other.mountpoint(),
+          other.label()
+        ),
+      ))
+    })
+    .collect()
+}
+
 /// The mounts accepted at startup ([mounts]): the only ones that
 /// run. Not the ones refused there, nested in (or duplicating)
 /// another.
@@ -1270,11 +1372,382 @@ fn clear_set_up(mounts: &[Mount]) {
   }
 }
 
+/// The result of [mount_of] for a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MountOf {
+  /// The mounts did not start: Periphery does not know them at
+  /// this time.
+  NotStarted,
+  /// No mount writes at this path.
+  NoMount,
+  /// The mount with this label contains the path, but it writes no
+  /// files that Periphery can read. It is a FUSE mount, or a mount
+  /// that writes a Kubernetes object.
+  NoFiles(String),
+  /// The mount with this label contains the path, but Core rejects
+  /// the mount at this time. The value after the label is the cause
+  /// that the mount gave ([crate::ready::Token::refusal]). The
+  /// mount keeps no files while Core rejects it.
+  Rejected(String, String),
+  /// The mount with this label contains the path, but it did not
+  /// complete a sync after this Periphery started. The files at its
+  /// mountpoint are possibly not the files of the mount. The mount
+  /// did not make its target, or a previous Periphery wrote the
+  /// files. The value after the label is the error, if a sync of
+  /// the mount stopped with one ([crate::ready::Token::failure]).
+  NotSynced(String, Option<String>),
+  /// The mount with this label writes its files at this
+  /// mountpoint, and the path is the mountpoint or is below it.
+  Files {
+    label: String,
+    mountpoint: &'static Path,
+  },
+}
+
+/// The token of each mount that operates ([crate::ready::Token]),
+/// with the mountpoint of the mount. The function [mount_of] uses
+/// the tokens to tell if a mount completed a sync.
+static TOKENS: Mutex<
+  Vec<(&'static Path, &'static crate::ready::Token)>,
+> = Mutex::new(Vec::new());
+
+/// The state of the sync of a mount, for [mount_of_in].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Synced {
+  /// The mount did not complete a sync after this Periphery
+  /// started. The value is the error, if a sync of the mount
+  /// stopped with one.
+  No(Option<String>),
+  /// Core rejects the mount at this time, with this cause.
+  Rejected(String),
+  /// The mount completed a sync, and Core does not reject it.
+  Yes,
+}
+
+impl Synced {
+  /// Gets the state of the mount of `token`. A mount that Core
+  /// rejects is [Synced::Rejected], also after it completed a sync.
+  fn of(token: &crate::ready::Token) -> Synced {
+    match token.refusal() {
+      Some(why) => Synced::Rejected(why),
+      None if token.synced() => Synced::Yes,
+      None => Synced::No(token.failure()),
+    }
+  }
+}
+
+/// Finds the mount that contains `path`, for the Swarm secret
+/// driver (refer to [crate::swarm]). The function examines only
+/// the mounts that started. A mount that Periphery rejected when it
+/// started writes no files. A mount gives its files only after it
+/// completed a sync, and not while Core rejects it.
+pub(crate) fn mount_of(path: &Path) -> MountOf {
+  mount_of_in(ACCEPTED.get().map(Vec::as_slice), path, |mountpoint| {
+    TOKENS
+      .lock()
+      .expect("mount tokens lock poisoned")
+      .iter()
+      .find(|(of, _)| *of == mountpoint)
+      .map_or(Synced::No(None), |(_, token)| Synced::of(token))
+  })
+}
+
+/// [mount_of] for a list of mounts. `None` is the list before the
+/// mounts start. `synced` gives the state of the sync of the mount
+/// at a mountpoint.
+fn mount_of_in(
+  mounts: Option<&[Mount]>,
+  path: &Path,
+  synced: impl Fn(&Path) -> Synced,
+) -> MountOf {
+  let Some(mounts) = mounts else {
+    return MountOf::NotStarted;
+  };
+  // Mounts do not nest (a nested one is refused at startup), so at
+  // most one holds the path.
+  let Some(mount) = mounts
+    .iter()
+    .find(|mount| path.starts_with(mount.mountpoint()))
+  else {
+    return MountOf::NoMount;
+  };
+  let files = match mount {
+    Mount::Filesystem(options) => {
+      matches!(options.kind, crate::options::MountKind::Tmpfs)
+    }
+    Mount::Environment(options) => options.kubernetes.is_none(),
+  };
+  if !files {
+    return MountOf::NoFiles(mount.label());
+  }
+  match synced(mount.mountpoint()) {
+    Synced::Rejected(why) => MountOf::Rejected(mount.label(), why),
+    Synced::No(why) => MountOf::NotSynced(mount.label(), why),
+    Synced::Yes => MountOf::Files {
+      label: mount.label(),
+      mountpoint: mount.mountpoint(),
+    },
+  }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
   use super::*;
 
   use crate::{filesystem::safe::WriteOutcome, options::Transport};
+
+  /// The Swarm secret driver gets the files of a mount only from a
+  /// mount that started, that writes files, and that completed a
+  /// sync. A mount that Core rejects gives its cause, and not its
+  /// files.
+  #[test]
+  fn a_path_is_in_a_mount_which_writes_files() {
+    let environment =
+      |spec: &str| -> &'static EnvironmentMountOptions {
+        Box::leak(Box::new(
+          EnvironmentMountOptions::parse(spec).unwrap(),
+        ))
+      };
+    let filesystem =
+      |mountpoint: &str, kind| -> &'static FilesystemMountOptions {
+        Box::leak(Box::new(FilesystemMountOptions {
+          kind,
+          ..crate::tests::util::filesystem_options(PathBuf::from(
+            mountpoint,
+          ))
+        }))
+      };
+    let mounts = [
+      Mount::Environment(environment(
+        "app/prod|kind=dir|mount=/mounts/app/prod",
+      )),
+      Mount::Environment(environment("db|mount=/mounts/db/.env")),
+      Mount::Environment(environment(
+        "api|kind=kubernetes|namespace=apps",
+      )),
+      Mount::Filesystem(filesystem(
+        "/mounts/app-config",
+        crate::options::MountKind::Tmpfs,
+      )),
+      Mount::Filesystem(filesystem(
+        "/mounts/served",
+        crate::options::MountKind::Fuse,
+      )),
+      // A mount which did not sync: given up before it made its
+      // target (the directory of something else), or not yet there.
+      Mount::Environment(environment(
+        "web|kind=dir|mount=/etc/nginx",
+      )),
+      // A mount Core refuses: from its start, or after a sync.
+      Mount::Environment(environment(
+        "billing|kind=dir|mount=/mounts/billing",
+      )),
+      // A mount whose first sync failed, and is tried again.
+      Mount::Environment(environment(
+        "metrics|kind=dir|mount=/mounts/metrics",
+      )),
+    ];
+    let of = |path: &str| {
+      mount_of_in(Some(&mounts), Path::new(path), |mountpoint| {
+        if mountpoint == Path::new("/etc/nginx") {
+          Synced::No(None)
+        } else if mountpoint == Path::new("/mounts/metrics") {
+          Synced::No(Some("Core gave an error".to_string()))
+        } else if mountpoint == Path::new("/mounts/billing") {
+          Synced::Rejected("not granted".to_string())
+        } else {
+          Synced::Yes
+        }
+      })
+    };
+    let files =
+      |label: &str, mountpoint: &'static str| MountOf::Files {
+        label: label.to_string(),
+        mountpoint: Path::new(mountpoint),
+      };
+
+    assert_eq!(
+      of("/mounts/app/prod/DB_PASSWORD"),
+      files("secret directory app/prod", "/mounts/app/prod")
+    );
+    // The file of an environment file mount is its mountpoint.
+    assert_eq!(
+      of("/mounts/db/.env"),
+      files("environment file db", "/mounts/db/.env")
+    );
+    assert_eq!(
+      of("/mounts/app-config/nested/config.yaml"),
+      files("filesystem test", "/mounts/app-config")
+    );
+    assert_eq!(
+      of("/mounts/served/config.yaml"),
+      MountOf::NoFiles("filesystem test".to_string())
+    );
+    // The "mountpoint" of a Kubernetes mount names its object.
+    assert_eq!(
+      of("apps/api"),
+      MountOf::NoFiles("kubernetes secret api".to_string())
+    );
+    // Whole components: `app-config2` is not in `app-config`.
+    assert_eq!(
+      of("/mounts/app-config2/config.yaml"),
+      MountOf::NoMount
+    );
+    assert_eq!(of("/mounts/app"), MountOf::NoMount);
+    assert_eq!(of("/etc/shadow"), MountOf::NoMount);
+    assert_eq!(
+      of("/etc/nginx/nginx.conf"),
+      MountOf::NotSynced("secret directory web".to_string(), None)
+    );
+    assert_eq!(
+      of("/mounts/metrics/TOKEN"),
+      MountOf::NotSynced(
+        "secret directory metrics".to_string(),
+        Some("Core gave an error".to_string())
+      )
+    );
+    assert_eq!(
+      of("/mounts/billing/API_KEY"),
+      MountOf::Rejected(
+        "secret directory billing".to_string(),
+        "not granted".to_string()
+      )
+    );
+    assert_eq!(
+      mount_of_in(
+        None,
+        Path::new("/mounts/app/prod/DB_PASSWORD"),
+        |_| Synced::Yes
+      ),
+      MountOf::NotStarted
+    );
+  }
+
+  /// The Swarm secret driver reads the state of a mount from its
+  /// token. A mount gives its files after its first sync. A mount
+  /// that Core rejects gives the cause, also after a sync, until it
+  /// completes one more sync.
+  #[test]
+  fn the_token_gives_the_state_of_the_sync() {
+    let token =
+      crate::ready::Token::unreported("secret directory app");
+    assert_eq!(Synced::of(token), Synced::No(None));
+    // A sync that failed gives its cause, until the mount has a
+    // different result.
+    token.failed("Core gave an error");
+    assert_eq!(
+      Synced::of(token),
+      Synced::No(Some("Core gave an error".to_string()))
+    );
+    token.refused("not granted");
+    assert_eq!(
+      Synced::of(token),
+      Synced::Rejected("not granted".to_string())
+    );
+    token.ready();
+    assert_eq!(Synced::of(token), Synced::Yes);
+    token.refused("gone");
+    assert_eq!(
+      Synced::of(token),
+      Synced::Rejected("gone".to_string())
+    );
+    token.ready();
+    assert_eq!(Synced::of(token), Synced::Yes);
+  }
+
+  /// A filesystem that Core did not list has no mount, but its spec
+  /// gives the mountpoint of the mount. A mountpoint that is in the
+  /// mountpoint of a different spec, or that contains it, is an
+  /// error of the specs.
+  #[test]
+  fn the_mountpoint_of_an_unlisted_filesystem_must_not_collide() {
+    let environment =
+      |spec: &str| -> &'static EnvironmentMountOptions {
+        Box::leak(Box::new(
+          EnvironmentMountOptions::parse(spec).unwrap(),
+        ))
+      };
+    let filesystem =
+      |mountpoint: &str| -> &'static FilesystemMountOptions {
+        Box::leak(Box::new(crate::tests::util::filesystem_options(
+          PathBuf::from(mountpoint),
+        )))
+      };
+    let mounts = [
+      Mount::Environment(environment(
+        "app/prod|kind=dir|mount=/mounts/app/prod",
+      )),
+      Mount::Filesystem(filesystem("/mounts/app-config")),
+    ];
+    let unlisted = |entries: &[(&str, &str)]| {
+      entries
+        .iter()
+        .map(|(spec, mountpoint)| {
+          (spec.to_string(), filesystem(mountpoint))
+        })
+        .collect::<Vec<_>>()
+    };
+    let refused = |entries: &[(&str, &str)]| {
+      unlisted_collisions(&mounts, &unlisted(entries))
+        .into_iter()
+        .map(|(what, _)| what)
+        .collect::<Vec<_>>()
+    };
+
+    // A place of its own.
+    assert!(refused(&[("billing", "/mounts/billing")]).is_empty());
+    assert!(
+      refused(&[
+        ("billing", "/mounts/billing"),
+        ("certs", "/mounts/certs")
+      ])
+      .is_empty()
+    );
+    // In the mountpoint of a mount, at it, or around it.
+    for mountpoint in [
+      "/mounts/app-config/billing",
+      "/mounts/app-config",
+      "/mounts",
+    ] {
+      assert_eq!(
+        refused(&[("billing", mountpoint)]),
+        ["filesystem spec billing mountpoint"],
+        "{mountpoint}"
+      );
+    }
+    assert_eq!(
+      refused(&[("billing", "/mounts/app")]),
+      ["filesystem spec billing mountpoint"]
+    );
+    // Two filesystems that Core did not list, at one place: each of
+    // the two specs is told.
+    assert_eq!(
+      refused(&[
+        ("billing", "/mounts/billing"),
+        ("certs", "/mounts/billing/certs"),
+        ("other", "/mounts/other")
+      ]),
+      [
+        "filesystem spec billing mountpoint",
+        "filesystem spec certs mountpoint"
+      ]
+    );
+    let told = unlisted_collisions(
+      &mounts,
+      &unlisted(&[(
+        "billing|local=/mounts/app-config/b",
+        "/mounts/app-config/b",
+      )]),
+    );
+    assert_eq!(told.len(), 1);
+    assert!(
+      told[0].1.contains("Refusing the filesystem spec 'billing|local=/mounts/app-config/b'")
+        && told[0].1.contains("\"/mounts/app-config/b\"")
+        && told[0].1.contains("the mountpoint \"/mounts/app-config\" of filesystem test"),
+      "{}",
+      told[0].1
+    );
+  }
 
   /// One pass of a scripted mount: what its sync does.
   pub(crate) type ScriptedPass<'a> =
@@ -1677,6 +2150,97 @@ pub(crate) mod tests {
     assert_eq!(runs, 2, "the clear and the refill");
     assert_eq!(clears.get(), 1, "one clear while the path is gone");
     assert_eq!(ready.refusal(), None);
+  }
+
+  /// A mount that stopped with an error tells its result to the
+  /// token of the mount. If Periphery could not connect to Core, or
+  /// if Core gave an error, the first sync of the mount stopped
+  /// with an error. If Core does not have the `remote=` path, Core
+  /// rejects the mount.
+  #[test]
+  fn a_run_that_stopped_tells_its_result() {
+    let token = || crate::ready::Token::unreported("billing");
+    let label = "filesystem billing";
+
+    let down = token();
+    assert!(stopped(
+      down,
+      label,
+      &anyhow::Error::new(cicada_client::ws::WsDisconnected)
+    ));
+    assert_eq!(down.refusal(), None);
+    assert_eq!(
+      down.failure().as_deref(),
+      Some(
+        "Core is unreachable, cannot mount filesystem billing | The Core websocket connection is down"
+      )
+    );
+
+    let error = token();
+    assert!(!stopped(
+      error,
+      label,
+      &anyhow::anyhow!("409 Conflict").context("Failed to read")
+    ));
+    assert_eq!(error.refusal(), None);
+    assert_eq!(
+      error.failure().as_deref(),
+      Some(
+        "Failed to mount filesystem billing | Failed to read: 409 Conflict"
+      )
+    );
+
+    let no_path = token();
+    assert!(!stopped(
+      no_path,
+      label,
+      &not_granted().context(crate::filesystem::NoRemotePath(
+        PathBuf::from("conf")
+      ))
+    ));
+    assert_eq!(no_path.failure(), None);
+    let why = no_path.refusal().expect("Core rejects the mount");
+    assert!(
+      why.starts_with(
+        "Failed to mount filesystem billing | remote=\"conf\" is not in the filesystem"
+      ),
+      "{why}"
+    );
+  }
+
+  /// The sync loop tells that Core rejects a mount before it clears
+  /// the target of the mount. As a result, the Swarm secret driver
+  /// gives no file of the mount while the clear operates.
+  #[test]
+  fn a_refused_mount_says_so_before_its_target_is_emptied() {
+    let ready = crate::ready::Token::reported("early");
+    let told_at_the_clear = std::cell::RefCell::new(None);
+    hook_runs_of(
+      ready,
+      vec![Box::new(|_| {
+        assert_eq!(ready.refusal(), None);
+        Err(not_granted())
+      })],
+      Revocation {
+        probe: || Err(not_granted()),
+        clear: |_: &mut SyncChanges| {
+          *told_at_the_clear.borrow_mut() = Some(ready.refusal());
+          Ok(())
+        },
+        cleared: false,
+        forget: || Ok(()),
+      },
+    )
+    .unwrap();
+    let told = told_at_the_clear
+      .take()
+      .expect("the clear did not operate")
+      .expect("the mount was not told before the clear");
+    assert!(
+      told.starts_with("[TEST] scripted: Core refuses"),
+      "{told}"
+    );
+    assert_eq!(ready.refusal(), Some(told));
   }
 
   /// A mount Core refuses says so to who waits for it (the refused

@@ -1,0 +1,76 @@
+## Periphery as the secret driver of a swarm. The stacks of the
+## applications get their configuration from Cicada as Swarm secrets.
+## Swarm sends each secret only to the nodes that have a task with
+## that secret. Deploy this stack before the stacks that use it:
+##   docker stack deploy -c periphery.stack.yaml cicada
+
+services:
+
+  cperiphery:
+    image: ghcr.io/moghtech/cicada-periphery:0
+    volumes:
+      ## This volume contains the key pair that Periphery makes.
+      ## Each manager node has a different key pair.
+      - keys:/config/keys
+      ## The mounts are in the memory of this task, and not on a
+      ## volume of the node.
+      - type: tmpfs
+        target: /run/cicada
+      ## The plugin directory of the node. The container engine finds
+      ## the secret driver through a socket in this directory. A
+      ## container with this bind can add plugins to the engine.
+      - /run/docker/plugins:/run/docker/plugins
+      ## The engine of the node. `service=` hooks use it to restart
+      ## a service. This bind gives control of the engine and of the
+      ## swarm, also with `:ro`.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      ## Optional: Mount an additional root CA to trust
+      # - /path/to/root_ca.crt:/usr/local/share/ca-certificates/root_ca.crt
+    secrets:
+      - cicada_onboarding_key
+    environment:
+      CICADA_ADDRESS: https://cicada.example.com
+      ## The files of these mounts are the values of the secrets. If
+      ## Cicada rejects a mount, only the secrets of that mount are
+      ## not available. A filesystem mount with `env=` also uses
+      ## that environment.
+      CICADA_ENVIRONMENTS: "my-environment|kind=dir"
+      CICADA_FILESYSTEMS: "my-filesystem|env=my-environment"
+      ## Onboarding: Each manager node onboards as a different device.
+      CICADA_ONBOARDING_KEY_FILE: /run/secrets/cicada_onboarding_key
+      CICADA_DEVICE_NAME: "swarm-{{.Node.Hostname}}"
+      ## The name of the secret driver that this Periphery is. A
+      ## secret with this name as its `driver` gets its value from
+      ## this Periphery.
+      CICADA_SWARM_SECRET_DRIVER: cicada
+      ## Restart a service when the contents of its mounts change.
+      ## The new tasks get the new contents. The name of a service
+      ## in a stack is <stack>_<service>.
+      # CICADA_HOOKS: "my-environment,my-filesystem|service=my-stack_my-app"
+    deploy:
+      ## One task on each manager node. The manager that is the
+      ## leader gets the values of the secrets from its Periphery.
+      mode: global
+      placement:
+        constraints: [node.role == manager]
+      restart_policy:
+        ## Swarm restarts a task that is unhealthy. If Cicada rejects
+        ## the device and the restarts are too fast, the rate limiter
+        ## of Cicada also rejects the device.
+        delay: 15s
+      update_config:
+        ## If a change makes the task of the first node unhealthy,
+        ## Swarm does a rollback. Swarm waits between two nodes.
+        ## Without this interval, Swarm can continue with the next
+        ## node before it examines the task that stopped.
+        failure_action: rollback
+        delay: 5s
+
+secrets:
+  ## The onboarding key. Make this secret before you deploy the stack:
+  ## printf '%s' 'O_..._O' | docker secret create cicada_onboarding_key -
+  cicada_onboarding_key:
+    external: true
+
+volumes:
+  keys:

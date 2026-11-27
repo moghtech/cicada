@@ -1,0 +1,833 @@
+//! The stack file `compose/periphery.stack.yaml` on the swarm, with
+//! the Periphery image of this tree: Periphery is the secret driver
+//! of the swarm, and the stack of an application uses it.
+//!
+//! The test makes sure of these properties:
+//!
+//! * Swarm makes a secret only if its driver operates. As a result,
+//!   the stack of the driver is necessary before the stack of an
+//!   application.
+//! * Periphery operates only on the manager node. The task of the
+//!   application is on the worker node, and gets its secrets there.
+//! * The worker node has no Periphery, no device, and no volume
+//!   with the configuration.
+//! * A change in Cicada restarts the application one time, and the
+//!   new task gets the new contents.
+//! * When the test deploys the same stack files again, no task
+//!   restarts.
+//! * A secret that Periphery rejects does not start its task, and
+//!   the log of Periphery gives the cause.
+//! * While Periphery is not there, an update of the application
+//!   keeps the previous task (`order: start-first`).
+//! * On a manager with the availability `drain`, a Periphery that
+//!   is a container of the node is the driver.
+//! * One more manager node gets a Periphery task and is a different
+//!   device. The Periphery of the leader gives the secrets, and a
+//!   change restarts the application one time for the two managers.
+
+use std::time::Duration;
+
+use cicada_e2e::{
+  core::{Core, CoreOptions},
+  report::Checks,
+  skip_unless_enabled, wait,
+};
+use serde_json::json;
+
+use crate::{
+  cluster::{Node, Swarm, build_periphery_image},
+  fixtures::{
+    fixtures, hook_runs, service_logs, service_ps, task_container,
+  },
+};
+
+const SECS: Duration = Duration::from_secs(1);
+const STACK_FILE: &str = "compose/periphery.stack.yaml";
+/// The stack of the driver, and its Periphery service.
+const STACK: &str = "cicada";
+const PERIPHERY: &str = "cicada_cperiphery";
+/// The driver name in the stack file.
+const DRIVER: &str = "cicada";
+const SOCKET: &str = "/run/docker/plugins/cicada.sock";
+/// The device of the manager node.
+const DEVICE: &str = "swarm-node1";
+/// The stack of the application, and its service.
+const APP_STACK_NAME: &str = "apps";
+const APP: &str = "apps_app";
+
+/// The stack of an application as the docs page shows it: each
+/// secret has the driver and its file. The task is on `node2`, the
+/// worker, and writes the contents of its secrets when it starts.
+const APP_STACK: &str = r#"
+services:
+  app:
+    image: alpine:3
+    command: ["sh", "-c", "trap 'exit 0' TERM; echo \"read $$(cat /run/secrets/db_password) | $$(cat /run/secrets/config.yaml)\"; stat -c 'mode %a %n' /run/secrets/db_password; grep ' /run/secrets/db_password ' /proc/mounts; while true; do sleep 1 & wait $$!; done"]
+    stop_grace_period: 2s
+    secrets:
+      - source: db_password
+        target: db_password
+      - source: app_config
+        target: config.yaml
+    deploy:
+      placement:
+        constraints: [node.hostname == node2]
+      update_config:
+        order: start-first
+
+secrets:
+  db_password:
+    driver: cicada
+    labels:
+      cicada.file: app/prod/DB_PASSWORD
+  app_config:
+    driver: cicada
+    labels:
+      cicada.file: app-config/config.yaml
+"#;
+
+/// Gets the text that the task of the application on `node` wrote
+/// when it started: the contents of its secrets.
+fn app_read(node: &Node) -> String {
+  task_container(node, APP)
+    .map(|container| node.logs(&container))
+    .unwrap_or_default()
+}
+
+#[test]
+#[ignore]
+fn periphery_is_the_secret_driver_of_a_stack() {
+  skip_unless_enabled!();
+  let mut checks = Checks::default();
+  let mut options = CoreOptions::new("swarm_secrets", 9384);
+  options.reachable_from_containers = true;
+  let core = Core::start(options).unwrap();
+  let address = core.container_address.clone().unwrap();
+  let swarm = Swarm::up().unwrap();
+  let image = build_periphery_image(&core.scratch).unwrap();
+  // Periphery runs on the manager alone: the worker never gets its
+  // image.
+  swarm.manager.load_image(&image).unwrap();
+  let (db_password, onboarding_key) = fixtures(&core);
+  let worker_id = swarm
+    .worker
+    .get("/info")
+    .ok()
+    .and_then(|info| {
+      info["Swarm"]["NodeID"].as_str().map(String::from)
+    })
+    .unwrap_or_default();
+  checks.note(format!(
+    "periphery image {image} loaded into the manager, Core at {address}, worker {worker_id}"
+  ));
+
+  checks.check(
+    "the engine of a manager has its plugin directory without any set-up",
+    swarm
+      .manager
+      .container
+      .exec(&["test", "-d", "/run/docker/plugins"])
+      .is_ok(),
+    || {
+      swarm
+        .manager
+        .container
+        .exec(&["ls", "-la", "/run/docker"])
+        .unwrap_or_default()
+    },
+  );
+
+  // ==== the application's stack needs its driver first ====
+  swarm
+    .manager
+    .write_file("/app.stack.yaml", APP_STACK)
+    .unwrap();
+  let deploy_app = || {
+    swarm.manager.docker(&[
+      "stack",
+      "deploy",
+      "-d",
+      "-c",
+      "/app.stack.yaml",
+      APP_STACK_NAME,
+    ])
+  };
+  let too_early = deploy_app();
+  checks.check(
+    "without its driver, the stack of an application is not deployed: Swarm makes no secret of a driver which is not there",
+    too_early.as_ref().is_err_and(|e| {
+      format!("{e:#}").contains(&format!("plugin \"{DRIVER}\" not found"))
+    }) && swarm.service(APP).is_err(),
+    || format!("{too_early:?}"),
+  );
+
+  // ==== the shipped stack file, with what a deployment sets ====
+  // The image built from the tree, Cicada's address, the mounts,
+  // and the hook which restarts the application.
+  let stack =
+    std::fs::read_to_string(cicada_e2e::repo_root().join(STACK_FILE))
+      .unwrap();
+  let own = format!(
+    r#"
+services:
+  cperiphery:
+    image: {image}
+    environment:
+      CICADA_ADDRESS: {address}
+      CICADA_ENVIRONMENTS: "app/prod|kind=dir"
+      CICADA_FILESYSTEMS: "app-config|env=app/prod"
+      CICADA_HOOKS: "app/prod,app-config|service={APP}"
+      CICADA_LOGGING_ANSI: "false"
+"#
+  );
+  swarm
+    .manager
+    .write_file("/periphery.stack.yaml", &stack)
+    .unwrap();
+  swarm.manager.write_file("/own.yaml", &own).unwrap();
+  swarm
+    .manager
+    .container
+    .exec_with_stdin(
+      &["docker", "secret", "create", "cicada_onboarding_key", "-"],
+      onboarding_key.as_bytes(),
+    )
+    .unwrap();
+  let deploy = || {
+    swarm.manager.docker(&[
+      "stack",
+      "deploy",
+      "-d",
+      "--resolve-image",
+      "never",
+      "-c",
+      "/periphery.stack.yaml",
+      "-c",
+      "/own.yaml",
+      STACK,
+    ])
+  };
+  let deployed = deploy();
+  checks.check(
+    "docker stack deploy takes the stack file of the driver",
+    deployed.is_ok(),
+    || format!("{:#}", deployed.as_ref().unwrap_err()),
+  );
+
+  // ==== Periphery on the manager, the application on the worker ====
+  let periphery_tasks =
+    swarm.settled(PERIPHERY, 1, 120 * SECS).unwrap_or_default();
+  checks.check(
+    "one Periphery task runs, on the manager, healthy once its mounts are in place",
+    periphery_tasks.len() == 1
+      && task_container(&swarm.manager, PERIPHERY).is_some_and(
+        |container| swarm.manager.health(&container) == "healthy",
+      )
+      && swarm.worker.task_containers(PERIPHERY).is_empty(),
+    || service_ps(&swarm, PERIPHERY),
+  );
+  let app_deployed = deploy_app();
+  let started = swarm.settled(APP, 1, 90 * SECS);
+  checks.check(
+    "with the driver up, the stack of the application is deployed: its task starts on the worker and reads its two secrets",
+    app_deployed.is_ok()
+      && started.is_some()
+      && app_read(&swarm.worker)
+        .contains("read pw1 | db: postgres://app:pw1@db/app")
+      && swarm.manager.task_containers(APP).is_empty(),
+    || {
+      format!(
+        "{}\n{}",
+        service_ps(&swarm, APP),
+        app_read(&swarm.worker)
+      )
+    },
+  );
+  checks.check(
+    "a secret is a file on a tmpfs of the task, with the mode 444",
+    app_read(&swarm.worker)
+      .contains("mode 444 /run/secrets/db_password")
+      && app_read(&swarm.worker)
+        .contains("tmpfs /run/secrets/db_password tmpfs ro,"),
+    || app_read(&swarm.worker),
+  );
+  let devices = core
+    .read_raw("ListDevices", json!({}))
+    .ok()
+    .and_then(|devices| devices.as_array().cloned())
+    .unwrap_or_default();
+  checks.check(
+    "the manager is the one device, named after its node, with the group of the key in the swarm secret",
+    devices.len() == 1
+      && devices[0]["name"] == DEVICE
+      && devices[0]["connected"] == true
+      && devices[0]["groups"] == json!(["swarm"]),
+    || format!("{devices:#?}"),
+  );
+  let on_worker = |command: &str| {
+    swarm
+      .worker
+      .container
+      .exec(&["sh", "-c", command])
+      .unwrap_or_else(|e| format!("{e:#}"))
+  };
+  let worker_volumes = on_worker("docker volume ls -q");
+  let worker_images =
+    on_worker("docker image ls --format '{{.Repository}}'");
+  checks.check(
+    "the worker holds nothing of Periphery: no volume, no image, and no mount root",
+    worker_volumes.trim().is_empty()
+      && !worker_images.contains("periphery")
+      && on_worker("test ! -e /run/cicada && echo none").trim() == "none",
+    || format!("volumes: {worker_volumes}\nimages: {worker_images}"),
+  );
+  let in_periphery = |command: &str| {
+    task_container(&swarm.manager, PERIPHERY)
+      .and_then(|container| {
+        swarm
+          .manager
+          .docker(&["exec", &container, "sh", "-c", command])
+          .ok()
+      })
+      .unwrap_or_default()
+  };
+  checks.check(
+    "the mounts are on a tmpfs of the Periphery task, not on a volume of the node",
+    in_periphery("grep ' /run/cicada ' /proc/mounts")
+      .starts_with("tmpfs /run/cicada tmpfs ")
+      && in_periphery("cat /run/cicada/app/prod/DB_PASSWORD") == "pw1"
+      && swarm
+        .manager
+        .docker(&["volume", "ls", "-q"])
+        .unwrap_or_default()
+        .trim()
+        == "cicada_keys",
+    || {
+      format!(
+        "{}\nvolumes: {}",
+        in_periphery("grep ' /run/cicada ' /proc/mounts; ls -la /run/cicada"),
+        swarm.manager.docker(&["volume", "ls", "-q"]).unwrap_or_default()
+      )
+    },
+  );
+  let logs = service_logs(&swarm, PERIPHERY);
+  checks.check(
+    "Periphery logs each secret it gives: the secret, the task, its service and its node",
+    ["apps_db_password", "apps_app_config"].iter().all(|secret| {
+      logs.lines().any(|line| {
+        line.contains(&format!("[SWARM] Secret {secret} given to task apps_app.1."))
+          && line.contains(&format!("of service {APP} on node {worker_id}"))
+      })
+    }),
+    || logs.clone(),
+  );
+
+  // ==== a change: the hook restarts the application, once ====
+  core
+    .write_raw(
+      "UpdateSecretData",
+      json!({ "id": db_password, "data": "pw2", "checkpoint_name": null, "checkpoint_description": null }),
+    )
+    .unwrap();
+  let forced = wait::until(30 * SECS, SECS / 4, || {
+    (swarm.force_update(APP) >= 1).then_some(())
+  });
+  let rolled = swarm.restarted(
+    APP,
+    1,
+    &started.clone().unwrap_or_default(),
+    60 * SECS,
+  );
+  checks.check(
+    "a change in Cicada restarts the application, and its new task gets the new contents of both secrets",
+    forced.is_some()
+      && rolled.is_some()
+      && app_read(&swarm.worker)
+        .contains("read pw2 | db: postgres://app:pw2@db/app"),
+    || {
+      format!(
+        "{}\n{}\n{}",
+        service_ps(&swarm, APP),
+        app_read(&swarm.worker),
+        service_logs(&swarm, PERIPHERY)
+          .lines()
+          .rev()
+          .take(15)
+          .collect::<Vec<_>>()
+          .join("\n")
+      )
+    },
+  );
+  wait::until(20 * SECS, SECS / 4, || {
+    (!hook_runs(&core, DEVICE).is_empty()).then_some(())
+  });
+  let runs = hook_runs(&core, DEVICE);
+  checks.check(
+    "the hook ran once for the change of the two mounts, and restarted the service once",
+    swarm.force_update(APP) == 1
+      && runs.len() == 1
+      && runs[0]["error"].is_null()
+      && runs[0]["action"] == format!("service restart {APP}")
+      && runs[0]["output"]
+        == format!("restart of service {APP} requested"),
+    || format!("ForceUpdate {}, runs {runs:#?}", swarm.force_update(APP)),
+  );
+
+  // ==== a second deploy of the same files changes nothing ====
+  let before = swarm.running(APP);
+  let periphery_before = swarm.running(PERIPHERY);
+  let again = deploy().and_then(|_| deploy_app());
+  std::thread::sleep(10 * SECS);
+  checks.check(
+    "a second deploy of the two stack files restarts neither service: the secrets keep their names",
+    again.is_ok()
+      && swarm.running(APP) == before
+      && swarm.running(PERIPHERY) == periphery_before
+      && swarm.force_update(APP) == 1,
+    || {
+      format!(
+        "{again:?}\n{}\n{}",
+        service_ps(&swarm, APP),
+        service_ps(&swarm, PERIPHERY)
+      )
+    },
+  );
+
+  // ==== secrets Periphery refuses ====
+  for (name, file) in [
+    ("no-file", "app/prod/NOT_THERE"),
+    ("outside", "../../etc/passwd"),
+    ("internal", "app-config/.cicada-base"),
+    ("no-mount", "other/config.yaml"),
+  ] {
+    swarm
+      .manager
+      .docker(&[
+        "secret",
+        "create",
+        "--driver",
+        DRIVER,
+        "-l",
+        &format!("cicada.file={file}"),
+        name,
+      ])
+      .unwrap();
+  }
+  swarm
+    .manager
+    .docker(&["secret", "create", "--driver", DRIVER, "no-label"])
+    .unwrap();
+  swarm
+    .create_service(
+      "refused",
+      &[
+        "--constraint",
+        "node.role==worker",
+        "--secret",
+        "no-file",
+        "--secret",
+        "outside",
+        "--secret",
+        "internal",
+        "--secret",
+        "no-mount",
+        "--secret",
+        "no-label",
+      ],
+      &["sleep", "3600"],
+    )
+    .unwrap();
+  let refused = wait::until(40 * SECS, SECS, || {
+    let logs = service_logs(&swarm, PERIPHERY);
+    [
+      "Secret no-file refused to task refused.1.",
+      "Secret outside refused to task refused.1.",
+      "Secret internal refused to task refused.1.",
+      "Secret no-mount refused to task refused.1.",
+      "Secret no-label refused to task refused.1.",
+    ]
+    .iter()
+    .all(|line| logs.contains(line))
+    .then_some(logs)
+  });
+  let why = |secret: &str| {
+    refused
+      .as_deref()
+      .unwrap_or_default()
+      .lines()
+      .find(|line| line.contains(&format!("Secret {secret} refused")))
+      .unwrap_or_default()
+      .to_string()
+  };
+  checks.check(
+    "Periphery refuses a secret whose file is not there, is outside the mounts, is the sync's own, or is not named, and its log gives each cause",
+    why("no-file").contains("there is no file at \"/run/cicada/app/prod/NOT_THERE\"")
+      && why("outside").contains("is not a plain path")
+      && why("internal").contains("keeps for its own use")
+      && why("no-mount").contains("no mount of this Periphery writes \"/run/cicada/other/config.yaml\"")
+      && why("no-label").contains("the secret has no label cicada.file"),
+    || service_logs(&swarm, PERIPHERY),
+  );
+  let not_started = wait::until(40 * SECS, SECS, || {
+    (service_ps(&swarm, "refused")
+      .matches("unable to get secret from secret store")
+      .count()
+      >= 2)
+      .then_some(())
+  });
+  checks.check(
+    "the task of a refused secret does not start, and Swarm tries again",
+    not_started.is_some() && swarm.running("refused").is_empty(),
+    || service_ps(&swarm, "refused"),
+  );
+  swarm.manager.docker(&["service", "rm", "refused"]).unwrap();
+
+  // ==== Periphery is replaced: the next one serves the same socket ====
+  let old_periphery = swarm.running(PERIPHERY);
+  swarm
+    .manager
+    .docker(&["service", "update", "-q", "-d", "--force", PERIPHERY])
+    .unwrap();
+  let replaced =
+    swarm.restarted(PERIPHERY, 1, &old_periphery, 120 * SECS);
+  let before = swarm.running(APP);
+  swarm
+    .manager
+    .docker(&["service", "update", "-q", "-d", "--force", APP])
+    .unwrap();
+  let after_replace = swarm.restarted(APP, 1, &before, 60 * SECS);
+  checks.check(
+    "a new Periphery task takes the socket over, and a task which starts after gets its secrets from it",
+    replaced.is_some()
+      && after_replace.is_some()
+      && app_read(&swarm.worker)
+        .contains("read pw2 | db: postgres://app:pw2@db/app"),
+    || {
+      format!(
+        "{}\n{}\n{}",
+        service_ps(&swarm, PERIPHERY),
+        service_ps(&swarm, APP),
+        service_logs(&swarm, PERIPHERY)
+          .lines()
+          .rev()
+          .take(20)
+          .collect::<Vec<_>>()
+          .join("\n")
+      )
+    },
+  );
+
+  // ==== no Periphery: an update keeps the old task ====
+  let serving = swarm.running(APP);
+  swarm
+    .manager
+    .docker(&[
+      "service",
+      "update",
+      "-q",
+      "-d",
+      "--constraint-add",
+      "node.labels.nowhere==true",
+      PERIPHERY,
+    ])
+    .unwrap();
+  let gone = wait::until(60 * SECS, SECS, || {
+    (swarm.manager.task_containers(PERIPHERY).is_empty()
+      && swarm
+        .manager
+        .container
+        .exec(&["test", "!", "-e", SOCKET])
+        .is_ok())
+    .then_some(())
+  });
+  checks.check(
+    "a Periphery which stops takes its socket with it",
+    gone.is_some(),
+    || {
+      swarm
+        .manager
+        .container
+        .exec(&["ls", "-la", "/run/docker/plugins"])
+        .unwrap_or_default()
+    },
+  );
+  swarm
+    .manager
+    .docker(&["service", "update", "-q", "-d", "--force", APP])
+    .unwrap();
+  let failing = wait::until(60 * SECS, SECS, || {
+    service_ps(&swarm, APP)
+      .contains("unable to get secret from secret store")
+      .then_some(())
+  });
+  std::thread::sleep(5 * SECS);
+  checks.check(
+    "without Periphery a new task of the application cannot start, and the task which ran keeps running (order: start-first)",
+    failing.is_some() && swarm.running(APP) == serving,
+    || service_ps(&swarm, APP),
+  );
+  swarm
+    .manager
+    .docker(&[
+      "service",
+      "update",
+      "-q",
+      "-d",
+      "--constraint-rm",
+      "node.labels.nowhere==true",
+      PERIPHERY,
+    ])
+    .unwrap();
+  let back = swarm.settled(PERIPHERY, 1, 120 * SECS);
+  // The update which failed is paused: asked for again, it goes
+  // through.
+  swarm
+    .manager
+    .docker(&["service", "update", "-q", "-d", "--force", APP])
+    .unwrap();
+  let recovered = wait::until(90 * SECS, SECS, || {
+    let tasks = swarm.running(APP);
+    (tasks.len() == 1
+      && tasks != serving
+      && swarm.update_state(APP) == "completed")
+      .then_some(())
+  });
+  checks.check(
+    "with Periphery back, the application's update goes through",
+    back.is_some()
+      && recovered.is_some()
+      && app_read(&swarm.worker)
+        .contains("read pw2 | db: postgres://app:pw2@db/app"),
+    || {
+      format!(
+        "update {}\n{}\n{}",
+        swarm.update_state(APP),
+        service_ps(&swarm, APP),
+        service_ps(&swarm, PERIPHERY)
+      )
+    },
+  );
+
+  // ==== a drained manager: Periphery as a container of the node ====
+  swarm
+    .manager
+    .docker(&["node", "update", "--availability", "drain", "node1"])
+    .unwrap();
+  let drained = wait::until(60 * SECS, SECS, || {
+    (swarm.manager.task_containers(PERIPHERY).is_empty()
+      && swarm
+        .manager
+        .container
+        .exec(&["test", "!", "-e", SOCKET])
+        .is_ok())
+    .then_some(())
+  });
+  // The settings of the stack file, for a container which is no
+  // task of the swarm.
+  let plain = swarm.manager.docker(&[
+    "run",
+    "-d",
+    "--name",
+    "periphery-plain",
+    "-v",
+    "plain-keys:/config/keys",
+    "--tmpfs",
+    "/run/cicada",
+    "-v",
+    "/run/docker/plugins:/run/docker/plugins",
+    "-v",
+    "/var/run/docker.sock:/var/run/docker.sock:ro",
+    "-e",
+    &format!("CICADA_ADDRESS={address}"),
+    "-e",
+    "CICADA_ENVIRONMENTS=app/prod|kind=dir",
+    "-e",
+    "CICADA_FILESYSTEMS=app-config|env=app/prod",
+    "-e",
+    &format!("CICADA_ONBOARDING_KEY={onboarding_key}"),
+    "-e",
+    "CICADA_DEVICE_NAME=plain-node1",
+    "-e",
+    &format!("CICADA_SWARM_SECRET_DRIVER={DRIVER}"),
+    "-e",
+    "CICADA_LOGGING_ANSI=false",
+    &image,
+  ]);
+  let plain_healthy = wait::until(60 * SECS, SECS, || {
+    (swarm.manager.health("periphery-plain") == "healthy")
+      .then_some(())
+  });
+  let before = swarm.running(APP);
+  swarm
+    .manager
+    .docker(&["service", "update", "-q", "-d", "--force", APP])
+    .unwrap();
+  let with_plain = swarm.restarted(APP, 1, &before, 60 * SECS);
+  checks.check(
+    "on a drained manager Swarm runs no Periphery task, and a Periphery which is a container of the node is the driver: a new task gets its secrets from it",
+    drained.is_some()
+      && plain.is_ok()
+      && plain_healthy.is_some()
+      && with_plain.is_some()
+      && swarm
+        .manager
+        .logs("periphery-plain")
+        .contains("[SWARM] Secret apps_db_password given to task apps_app.1.")
+      && app_read(&swarm.worker)
+        .contains("read pw2 | db: postgres://app:pw2@db/app"),
+    || {
+      format!(
+        "{plain:?}\n{}\n{}\n{}",
+        service_ps(&swarm, PERIPHERY),
+        service_ps(&swarm, APP),
+        swarm.manager.logs("periphery-plain")
+      )
+    },
+  );
+  swarm
+    .manager
+    .docker(&["rm", "-f", "-v", "periphery-plain"])
+    .unwrap();
+  swarm
+    .manager
+    .docker(&["node", "update", "--availability", "active", "node1"])
+    .unwrap();
+  let active_again = swarm.settled(PERIPHERY, 1, 120 * SECS);
+  checks.check(
+    "with the manager active again, the Periphery task of the stack comes back",
+    active_again.is_some()
+      && swarm
+        .manager
+        .container
+        .exec(&["test", "-S", SOCKET])
+        .is_ok(),
+    || service_ps(&swarm, PERIPHERY),
+  );
+
+  // ==== a second manager ====
+  swarm.worker.load_image(&image).unwrap();
+  swarm.manager.docker(&["node", "promote", "node2"]).unwrap();
+  let two = swarm.settled(PERIPHERY, 2, 120 * SECS);
+  let second_device = wait::until(30 * SECS, SECS, || {
+    core
+      .device_named("swarm-node2")
+      .filter(|device| device["connected"] == true)
+  });
+  checks.check(
+    "a node which becomes a manager gets a Periphery task, and is a device of its own",
+    two.is_some()
+      && second_device.is_some()
+      && task_container(&swarm.worker, PERIPHERY).is_some(),
+    || service_ps(&swarm, PERIPHERY),
+  );
+  let given = |node: &Node| {
+    task_container(node, PERIPHERY)
+      .map(|container| node.logs(&container))
+      .unwrap_or_default()
+      .lines()
+      .filter(|line| {
+        line.contains("[SWARM] Secret") && line.contains("given to")
+      })
+      .count()
+  };
+  let node1_leads = swarm
+    .manager
+    .docker(&[
+      "node",
+      "ls",
+      "--format",
+      "{{.Hostname}} {{.ManagerStatus}}",
+    ])
+    .unwrap_or_default()
+    .lines()
+    .any(|line| line.trim() == "node1 Leader");
+  let (leader, other) = if node1_leads {
+    (&swarm.manager, &swarm.worker)
+  } else {
+    (&swarm.worker, &swarm.manager)
+  };
+  let (given_by_leader, given_by_other, serving, forced_before) = (
+    given(leader),
+    given(other),
+    swarm.running(APP),
+    swarm.force_update(APP),
+  );
+  let requested = |runs: &[serde_json::Value]| {
+    runs
+      .iter()
+      .filter(|run| {
+        run["output"] == format!("restart of service {APP} requested")
+      })
+      .count()
+  };
+  let requested_before = requested(&hook_runs(&core, DEVICE));
+  core
+    .write_raw(
+      "UpdateSecretData",
+      json!({ "id": db_password, "data": "pw3", "checkpoint_name": null, "checkpoint_description": null }),
+    )
+    .unwrap();
+  let rolled = swarm.restarted(APP, 1, &serving, 90 * SECS);
+  let both_ran = wait::until(30 * SECS, SECS / 4, || {
+    (hook_runs(&core, DEVICE).len() >= 2
+      && !hook_runs(&core, "swarm-node2").is_empty())
+    .then_some(())
+  });
+  let runs = hook_runs(&core, DEVICE)
+    .into_iter()
+    .chain(hook_runs(&core, "swarm-node2"))
+    .collect::<Vec<_>>();
+  checks.check(
+    "with two managers a change restarts the application once: both ran the hook, one asked for the restart",
+    rolled.is_some()
+      && both_ran.is_some()
+      && swarm.force_update(APP) == forced_before + 1
+      && requested(&runs) == requested_before + 1
+      && runs
+        .iter()
+        .filter(|run| {
+          run["output"]
+            == format!(
+              "service {APP} was restarted since the change: nothing to do"
+            )
+        })
+        .count()
+        == 1
+      && app_read(&swarm.worker)
+        .contains("read pw3 | db: postgres://app:pw3@db/app"),
+    || {
+      format!(
+        "ForceUpdate {} (before {forced_before})\n{}\nruns {runs:#?}",
+        swarm.force_update(APP),
+        app_read(&swarm.worker)
+      )
+    },
+  );
+  checks.check(
+    "the Periphery of the leader gave the new task its secrets, the other manager's was not asked",
+    given(leader) == given_by_leader + 2 && given(other) == given_by_other,
+    || {
+      format!(
+        "leader {} {} (before {given_by_leader}), other manager {} (before {given_by_other})",
+        leader.hostname,
+        given(leader),
+        given(other)
+      )
+    },
+  );
+
+  let errors = service_logs(&swarm, PERIPHERY)
+    .lines()
+    .filter(|line| line.contains(" ERROR "))
+    .map(String::from)
+    .collect::<Vec<_>>();
+  checks.check(
+    "no error lines in the Periphery tasks' logs",
+    errors.is_empty(),
+    || errors.join("\n"),
+  );
+
+  drop(swarm);
+  drop(core);
+  checks.finish();
+}

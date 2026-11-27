@@ -197,7 +197,7 @@ run test-terraform-provider-local
 
 ### End to end
 
-Tests Cicada Core, Periphery, the Vault API, the Terraform provider, and the Kubernetes integrations all against live dependencies. The run needs a live Postgres, docker, and an internet connection for the images and charts. The Kubernetes module also requires kubectl and helm, and the Terraform module requires Go. See [`e2e/README.md`](https://github.com/moghtech/cicada/blob/main/e2e/README.md) for more information.
+Tests Cicada Core, Periphery, the Vault API, the Terraform provider, and the Kubernetes / Docker Swarm integrations all against live dependencies. The run needs a live Postgres, docker, and an internet connection for the images and charts. The Kubernetes module also requires kubectl and helm, and the Terraform module requires Go. See [`e2e/README.md`](https://github.com/moghtech/cicada/blob/main/e2e/README.md) for more information.
 
 ```sh
 run test-e2e

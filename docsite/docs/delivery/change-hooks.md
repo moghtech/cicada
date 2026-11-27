@@ -10,14 +10,16 @@ hooks = [
   "app+prod,app-config|container=app|signal=HUP",
   # Target every container carrying that label
   "*|container=label:cicada.reload=true|signal=HUP",
+  # Roll a Kubernetes Deployment reading the Secret or volume
+  "app/prod|rollout=deployment/app",
+  # Restart a Docker Swarm service
+  "app+prod|service=mystack_app",
   # Call an http reload endpoint
   "prometheus|http=http://prometheus:9090/-/reload",
   # Execute command on a bare host
   "nginx|exec=systemctl reload nginx",
   # A Periphery sidecar sharing the application PID namespace
   "app|process=app|signal=HUP",
-  # Roll a Kubernetes Deployment reading the Secret or volume
-  "app/prod|rollout=deployment/app",
 ]
 ```
 
@@ -54,6 +56,7 @@ The mounts are then followed by `|`-separated `key=value` parameters in any orde
 | [`http=`](#http-send-an-http-request)                             | Send a request to a url, such as a reload endpoint or webhook.                                                                                                 |
 | [`container=`](#container-restart-or-signal-containers)           | Restart container(s) named or matched by label through the container engine's API (Docker, Podman), or signal them with `signal=`.                             |
 | [`rollout=`](#rollout-restart-a-kubernetes-workload)              | Roll a Kubernetes Deployment, StatefulSet, or DaemonSet, akin to `kubectl rollout restart`.                                                                    |
+| [`service=`](#service-restart-or-signal-a-swarm-service)          | Restart a Docker Swarm service, the same as `docker service update --force`. With `signal=`, send a signal to the service tasks.                               |
 | [`process=`](#process-signal-a-process-in-a-shared-pid-namespace) | Signal a process in a PID namespace Periphery shares, by command name, pid, or pidfile.                                                                        |
 | [`exec=`](#exec-run-a-command)                                    | Execute a shell command. Only for Periphery installs that [run on the directly host](../setup/connect-devices.mdx#run-the-binary-directly), with no container. |
 
@@ -240,6 +243,7 @@ podman run -d --name cicada-periphery \
 - Compose's `env_file:` is only read when the container is _created_. A container restart never picks up a changed env file. Instead, bind mount files into the container and have the application read them directly (a `.env` loader, `*_FILE` variables with a [secret directory](./mounts.md#secret-directory-mounts)).
 - A signal reaches the container's PID 1. Applications running as PID 1 must intentionally listen for and handle the signal, which applications may not handle natively. With `init: true` on the container, [`tini`](https://github.com/krallin/tini) is given PID 1 instead of the application, which handles the signals using default signal handling behavior. `HUP` then terminates an application without a handler, and the restart policy on the container brings it back.
 - containerd (`nerdctl`) and CRI-O serve no such API. Under Kubernetes, use [`rollout=`](#rollout-restart-a-kubernetes-workload). On a [binary periphery install](../setup/connect-devices.mdx#run-the-binary-directly), can use [`exec=`](#exec-run-a-command) to invoke the engine's CLI: `exec=nerdctl restart app`.
+- If a `label:` target finds a container that is a task of a Docker Swarm service, the hook does not restart this container. The engine starts such a container again, and Swarm also starts a new task for it. The hook gives a warning with the name of the [`service=`](#service-restart-or-signal-a-swarm-service) hook that restarts the service. A signal goes to a task the same as to other containers.
 
 ## `rollout=`: Restart a Kubernetes workload
 
@@ -270,6 +274,32 @@ hooks = [
 - Both `pid:1` and Periphery's own PID are refused. A pidfile holding either is skipped with a warning.
 - Periphery needs the same uid as the process, or with `CAP_KILL`.
 - A command name may match PID 1. If this is the case, the application receiving the signal must explicitly handle it in order to have any effect. You can give containers `init: true` so the application is not PID 1.
+
+## `service=`: Restart or signal a Swarm service
+
+`service=<service-name>` restarts a Docker Swarm service through the API of the container engine, the same as `docker service update --force`. Swarm then obeys the `update_config` of the service when it replaces the tasks. With `signal=`, the hook sends a signal to the service's tasks instead of restarting the service.
+
+```toml title="periphery.config.toml"
+hooks = [
+  # Restart the service 'app' of the stack 'mystack'
+  "app+prod|service=mystack_app",
+  # Send SIGHUP to the tasks of the service 'web'
+  "app-config|service=mystack_web|signal=HUP",
+]
+```
+
+| Parameter  | Default                                              | Meaning                                                                                                                                                           |
+| ---------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `signal=`  | none (restart)                                       | Send this signal to the tasks of the service, and do not restart the service: `signal=HUP`.                                                                       |
+| `timeout=` | `10s`                                                | The time limit for each API request. Write the time the same as for `http=`.                                                                                      |
+| `host=`    | `container_host`, or the socket that Periphery finds | The location of the API of the engine, the same as for [`container=`](#container-restart-or-signal-containers). For a restart, this must be the API of a manager. |
+
+- A restart is only possible through a manager node. The engine of a worker rejects the restart. The hook then gives a warning and stops. Set `container_host` or `host=` to a manager. This can be the socket of the manager or a [socket proxy on the managers](./swarm.mdx#restart-and-reload-services). The proxy must have `SERVICES=1` and `POST=1`.
+- A service restarts one time for a change, also when Periphery operates on more than one node. Each Periphery starts the hook when the files of its node change. The first hook restarts the service. The other hooks find that the service restarted after their files changed, and do not restart it. If the files of a node change after the restart, the hook of that node restarts the service again. To prevent this, increase `debounce=`.
+- With `signal=`, each Periphery sends the signal only to the tasks on its node. These tasks read the files that this Periphery writes. The hook must use the engine of the node where Periphery operates, which does _not_ need to be a manager. If `host=` or `container_host` is the engine of a different node, the tasks of that node get the signal. A node with no task of the service sends no signal.
+- A task that gets its configuration as [Swarm secrets](./swarm.mdx#swarm-secrets) reads a file only when it starts. For such a service, the restart supplies each change to the tasks.
+
+Refer to [Docker Swarm](./swarm.mdx) for a full example.
 
 ## `exec=`: Run a command
 

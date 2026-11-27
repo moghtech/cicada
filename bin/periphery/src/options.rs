@@ -5,7 +5,7 @@ use std::{
   time::Duration,
 };
 
-use anyhow::{Context as _, anyhow};
+use anyhow::anyhow;
 use cicada_client::entities::filesystem::{
   FilesystemId, FilesystemRecord,
 };
@@ -703,6 +703,40 @@ impl FromStr for MountKind {
   }
 }
 
+/// The error of a filesystem mount spec with a filesystem that is
+/// not in the list from Core. Core lists a filesystem for a device
+/// only if the device has access to it. As a result, Periphery
+/// cannot tell if the device has no access, or if the name is
+/// incorrect.
+///
+/// The other parts of such a spec are correct: an error in them
+/// comes before this error ([FilesystemMountOptions::parse]).
+#[derive(Debug)]
+pub struct NotListed {
+  /// The name or the id that the spec gives.
+  pub filesystem: String,
+  /// The options that the spec gives, if the filesystem has the
+  /// name that is in the spec. Its mountpoint is the mountpoint of
+  /// the mount after Core lists the filesystem. If the spec gives
+  /// an id, the default mountpoint is possibly different, because
+  /// the name of the filesystem is not known.
+  pub options: Box<FilesystemMountOptions>,
+}
+
+impl std::fmt::Display for NotListed {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "No filesystem found matching {}", self.filesystem)
+  }
+}
+
+impl std::error::Error for NotListed {}
+
+/// The filesystem of a mount spec: its id and its name.
+struct SpecFilesystem {
+  id: FilesystemId,
+  name: String,
+}
+
 impl FilesystemMountOptions {
   pub fn parse(
     filesystem_spec: &str,
@@ -722,14 +756,48 @@ impl FilesystemMountOptions {
     // enough to rename a filesystem. Matched in one pass (in Core's
     // list order, by name), a filesystem renamed to another's id
     // would take over that one's mounts.
-    let filesystem = filesystems
-      .iter()
-      .find(|fs| fs.id.0 == name_or_id)
-      .or_else(|| filesystems.iter().find(|fs| fs.name == name_or_id))
-      .with_context(|| {
-        format!("No filesystem found matching {name_or_id}")
-      })?;
+    let listed =
+      filesystems.iter().find(|fs| fs.id.0 == name_or_id).or_else(
+        || filesystems.iter().find(|fs| fs.name == name_or_id),
+      );
+    let Some(listed) = listed else {
+      // The rest of the spec is parsed as for a filesystem with the
+      // name the spec gives: a spec which is wrong whatever Core
+      // lists says so now, not once the filesystem is granted.
+      let options = Self::parse_options(
+        name_or_id,
+        rest,
+        &SpecFilesystem {
+          id: FilesystemId(name_or_id.to_string()),
+          name: name_or_id.to_string(),
+        },
+      )?;
+      return Err(
+        NotListed {
+          filesystem: name_or_id.to_string(),
+          options: Box::new(options),
+        }
+        .into(),
+      );
+    };
+    Self::parse_options(
+      name_or_id,
+      rest,
+      &SpecFilesystem {
+        id: listed.id.clone(),
+        name: listed.name.clone(),
+      },
+    )
+  }
 
+  /// Reads the options of a filesystem mount spec: `rest` is the
+  /// text after the name or the id (`name_or_id`), and `filesystem`
+  /// is the filesystem of the spec.
+  fn parse_options(
+    name_or_id: &str,
+    rest: &str,
+    filesystem: &SpecFilesystem,
+  ) -> anyhow::Result<FilesystemMountOptions> {
     let kv_map = parse_kv_map(rest);
 
     let path =
@@ -876,7 +944,7 @@ impl FilesystemMountOptions {
   /// refused, and the file parameters (owner, allowed uids, the
   /// shutdown clear) are ignored with a warning.
   fn parse_kubernetes(
-    filesystem: &FilesystemRecord,
+    filesystem: &SpecFilesystem,
     path: Option<PathBuf>,
     kv_map: &HashMap<&str, &str>,
   ) -> anyhow::Result<FilesystemMountOptions> {
@@ -1477,6 +1545,64 @@ mod tests {
     let resolved =
       FilesystemMountOptions::parse("app", &filesystems).unwrap();
     assert_eq!(resolved.filesystem.0, "id-1");
+  }
+
+  /// A spec with a filesystem that is not in the list from Core
+  /// gives the error [NotListed]. The error has the options that
+  /// the spec gives for a filesystem of that name. An error in a
+  /// different part of the spec comes first: such a spec is
+  /// incorrect with each list. An error in the options of a
+  /// filesystem that is in the list is not [NotListed].
+  #[test]
+  fn a_filesystem_not_in_the_list_is_its_own_error() {
+    let filesystems = filesystems();
+    let root = periphery_config().default_mount_root.clone();
+    for (spec, mountpoint) in [
+      ("billing", root.join("billing")),
+      ("billing|uid=1000", root.join("billing")),
+      (
+        " billing | remote=conf/app.yaml ",
+        root.join("billing/app.yaml"),
+      ),
+      ("id-9|local=/etc/app", PathBuf::from("/etc/app")),
+    ] {
+      let err = FilesystemMountOptions::parse(spec, &filesystems)
+        .unwrap_err();
+      let name = spec.split('|').next().unwrap().trim();
+      let not_listed = err
+        .downcast_ref::<NotListed>()
+        .unwrap_or_else(|| panic!("{spec}: {err:#}"));
+      assert_eq!(not_listed.filesystem, name, "{spec}");
+      assert_eq!(not_listed.options.name, name, "{spec}");
+      assert_eq!(
+        not_listed.options.local_mountpoint, mountpoint,
+        "{spec}"
+      );
+      assert_eq!(
+        format!("{err:#}"),
+        format!("No filesystem found matching {name}")
+      );
+    }
+    // An error that does not come from the list: the spec is
+    // incorrect also after Core lists the filesystem.
+    for (spec, why) in [
+      ("billing|kind=nfs", "Unexpected mount kind"),
+      ("billing|rw=true|interpolated=true", "cannot combine"),
+      ("billing|local=../up", "local="),
+      ("bill/ing", "bill/ing"),
+    ] {
+      let err = FilesystemMountOptions::parse(spec, &filesystems)
+        .unwrap_err();
+      assert!(
+        err.downcast_ref::<NotListed>().is_none(),
+        "{spec}: {err:#}"
+      );
+      assert!(format!("{err:#}").contains(why), "{spec}: {err:#}");
+    }
+    let err =
+      FilesystemMountOptions::parse("app|kind=nfs", &filesystems)
+        .unwrap_err();
+    assert!(err.downcast_ref::<NotListed>().is_none(), "{err:#}");
   }
 
   #[test]

@@ -14,7 +14,7 @@ Cicada is an application for managing encrypted secrets and configuration files,
 - [**Manage access centrally**](./access-control/index.md): Granular control for client access and capabilities. All sensitive reads and writes are [recorded for auditing](./access-control/audit-logs.md).
 - [**SSO and workload authentication**](./setup/authentication.mdx): User sign-on supports **username/password**, **2FA**, **OIDC w/ group mapping**, and **platform login**.
 
-It works well alongside [Komodo](https://komo.do) for container management, but can be used with a wide range of tooling, including first-class support for [systemd services](./delivery/systemd.md) and [Kubernetes](./delivery/kubernetes.md).
+It works well alongside [Komodo](https://komo.do) for container management, but can be used with a wide range of tooling, including first-class support for [systemd services](./delivery/systemd.md), [Kubernetes](./delivery/kubernetes.md), and [Docker Swarm](./delivery/swarm.mdx).
 
 ## Architecture
 
@@ -40,7 +40,7 @@ flowchart LR
 
 ## Example 1: Deliver secrets
 
-Suppose a `grafana` environment in Cicada holds `ADMIN_PASSWORD` and `SECRET_KEY`. 
+Suppose a `grafana` environment in Cicada holds `ADMIN_PASSWORD` and `SECRET_KEY`:
 
 ```bash
 # The environment stored in Cicada
@@ -48,8 +48,7 @@ ADMIN_PASSWORD=admin123
 SECRET_KEY=8738c1c84d230c1d28c0d98c5ac5114ddd70c5a102be557c1b7640c3c0d57f36
 ```
 
-The Cicada periphery service can mount the environment as a directory in tmpfs, with a named file for each secret.
-This directory is mounted into the grafana container and used to source secrets through its environment `__FILE` syntax.
+The Cicada periphery service can mount the environment as a directory in tmpfs, with a named file for each secret. This directory is mounted into the grafana container and used to source secrets through its environment `__FILE` syntax.
 
 ```yaml
 services:

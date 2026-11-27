@@ -121,12 +121,58 @@ fn resolve_filesystem_mount_options() -> Vec<FilesystemMountOptions> {
 /// to who waits for the mounts ([crate::ready::refused]). The specs
 /// are read once, at the start: its files never appear, whatever
 /// changes on Core, until Periphery starts again.
+///
+/// A filesystem that Core does not list is a mount that Core
+/// rejects ([crate::ready::rejected_at_start]). A Swarm secret
+/// driver writes the ready marker without such a mount, and rejects
+/// only the secrets of that mount ([unlisted_filesystem_specs]).
 fn unparsed(kind: &str, spec: &str, e: &anyhow::Error) {
   let failed = format!(
     "Failed to parse options from {kind} spec: '{spec}' | {e:#}"
   );
   warn!("{failed}");
-  crate::ready::refused(&format!("{kind} spec {spec}"), &failed);
+  let what = format!("{kind} spec {spec}");
+  match e.downcast_ref::<crate::options::NotListed>() {
+    Some(not_listed) => {
+      // Leaked to `'static`, as the options of the mounts are.
+      let options: &'static FilesystemMountOptions =
+        Box::leak(not_listed.options.clone());
+      NOT_LISTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((spec.to_string(), options));
+      crate::ready::rejected_at_start(&what, &failed);
+    }
+    None => crate::ready::refused(&what, &failed),
+  }
+}
+
+/// The filesystem mount specs with a filesystem that Core did not
+/// list when Periphery read the specs ([unparsed]). Each spec has
+/// the options that it gives for a filesystem of its name
+/// ([crate::options::NotListed]).
+static NOT_LISTED: std::sync::Mutex<
+  Vec<(String, &'static FilesystemMountOptions)>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// Gets the filesystem mount specs with a filesystem that Core did
+/// not list for this device when Periphery started. Such a spec has
+/// no mount. Periphery reads the specs one time, and a filesystem
+/// that Core lists subsequently gets its mount only when Periphery
+/// starts again.
+pub fn unlisted_filesystem_specs() -> Vec<String> {
+  unlisted_filesystem_mounts()
+    .into_iter()
+    .map(|(spec, _)| spec)
+    .collect()
+}
+
+/// Gets the specs of [unlisted_filesystem_specs], each with the
+/// options of the mount that the spec gives after Core lists its
+/// filesystem.
+pub fn unlisted_filesystem_mounts()
+-> Vec<(String, &'static FilesystemMountOptions)> {
+  NOT_LISTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The mount options, only if they have already been loaded.

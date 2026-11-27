@@ -28,11 +28,36 @@ use std::{
     },
   },
   path::{Component, Path},
+  sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use anyhow::Context as _;
 
 use crate::filesystem::NAME_MAX;
+
+/// The lock that keeps the contents of a file stable for a reader.
+/// A function that rewrites a file or truncates it holds this lock
+/// for write ([contents_change]). [read_file_whole] holds it for
+/// read. As a result, that reader gets the full contents from
+/// before the write or from after the write, and not a part of
+/// them.
+static CONTENTS: RwLock<()> = RwLock::new(());
+
+/// Holds [CONTENTS] for write while a function rewrites a file or
+/// truncates it. If a thread stops while it holds the lock, the
+/// lock has no incorrect state, because the lock contains no data.
+fn contents_change() -> RwLockWriteGuard<'static, ()> {
+  CONTENTS
+    .write()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Holds [CONTENTS] for read. Refer to [contents_change].
+fn contents_stable() -> RwLockReadGuard<'static, ()> {
+  CONTENTS
+    .read()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Prefix of the temporary names used while moving entries: a
 /// tmpfs sync's moves, and the directories [Dir::remove_all] moves
@@ -858,11 +883,18 @@ fn rewrite(
   }
   // A comparison may have moved the cursor; truncation does not
   // move it back.
-  file
+  let _contents = contents_change();
+  let written = file
     .set_len(0)
     .and_then(|()| file.seek(SeekFrom::Start(0)))
-    .and_then(|_| file.write_all(data))
-    .with_context(|| format!("Failed to write {name:?}"))?;
+    .and_then(|_| file.write_all(data));
+  if written.is_err() {
+    // A write which stops part way (a full tmpfs) leaves no part of
+    // the contents behind: whoever reads the file next would take
+    // the part for the file. Empty, it is what a clear leaves.
+    let _ = file.set_len(0);
+  }
+  written.with_context(|| format!("Failed to write {name:?}"))?;
   Ok(WriteOutcome::Replaced {
     previous_empty: current.size == 0,
   })
@@ -901,12 +933,17 @@ fn rewrite_read_only(
   let Ok(hold) = WriteHold::hold(&file) else {
     return Ok(None);
   };
+  let contents = contents_change();
   let mut file = dir
     .open_file(rel, libc::O_WRONLY | libc::O_TRUNC, 0)
     .with_context(|| format!("Failed to open {name:?}"))?;
-  file
-    .write_all(data)
-    .with_context(|| format!("Failed to write {name:?}"))?;
+  let written = file.write_all(data);
+  if written.is_err() {
+    // As in [rewrite]: no part of the contents is left behind.
+    let _ = file.set_len(0);
+  }
+  written.with_context(|| format!("Failed to write {name:?}"))?;
+  drop(contents);
   set_owner_perm(&file, uid, gid, perm).with_context(|| {
     format!("Failed to set owner / mode of {name:?}")
   })?;
@@ -1068,6 +1105,32 @@ pub(crate) fn read_file(
   })
 }
 
+/// [read_file], but not while a function rewrites or truncates
+/// the file (refer to [CONTENTS]). The Swarm secret driver reads
+/// the files of the mounts with this function. A part of a file
+/// must not become a secret of a task: after a write that stops
+/// with an error, the file is empty.
+///
+/// The buffer has its full capacity before the read, and
+/// `Zeroizing` erases the buffer when it drops.
+pub(crate) fn read_file_whole(
+  dir: &Dir,
+  name: &Path,
+  limit: u64,
+) -> anyhow::Result<Option<FileRead<zeroize::Zeroizing<Vec<u8>>>>> {
+  let _contents = contents_stable();
+  read_regular(dir, name, limit, |reader, _| {
+    // One byte over the limit, where the reader stops: the vector
+    // never grows, so no copy of the contents is left unwiped.
+    let mut data = zeroize::Zeroizing::new(Vec::with_capacity(
+      limit.saturating_add(1) as usize,
+    ));
+    reader.read_to_end(&mut data)?;
+    let read = data.len() as u64;
+    Ok((data, read))
+  })
+}
+
 /// [read_file], keeping only the length and SHA-256 of the
 /// contents ([Hashed]): read a chunk at a time into a buffer wiped
 /// afterwards (the file may hold a secret), never held whole. What
@@ -1190,6 +1253,7 @@ pub(crate) fn truncate_file(
     if is_linked(&metadata) {
       return Ok((false, held));
     }
+    let _contents = contents_change();
     file.set_len(0)?;
     Ok((true, held))
   };
@@ -1241,6 +1305,185 @@ mod tests {
 
   fn temp_root(name: &str) -> PathBuf {
     crate::tests::util::temp_root(&format!("fs-{name}"))
+  }
+
+  /// A reader that uses [read_file_whole] gets the full contents
+  /// of a file from before a rewrite or from after it. The reader
+  /// does not get the file that is empty or not full during the
+  /// rewrite. The clear at the shutdown is also a write of this
+  /// type.
+  #[test]
+  fn a_whole_read_never_sees_a_write_in_place() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const SIZE: usize = 1024 * 1024;
+    let root = temp_root("whole-read");
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let name = OsStr::new("secret");
+    let write = |dir: &Dir, fill: u8| {
+      write_preserving_inode(
+        dir,
+        name,
+        &vec![fill; SIZE],
+        uid,
+        gid,
+        0o600,
+      )
+      .unwrap()
+    };
+    write(&Dir::open(&root).unwrap(), b'a');
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+      let writer = scope.spawn(|| {
+        let dir = Dir::open(&root).unwrap();
+        for round in 0..200 {
+          let outcome =
+            write(&dir, if round % 2 == 0 { b'b' } else { b'a' });
+          assert_eq!(
+            outcome,
+            WriteOutcome::Replaced {
+              previous_empty: round % 20 == 10
+            }
+          );
+          // Every twentieth round empties the file first, as the
+          // shutdown clear does.
+          if round % 20 == 9 {
+            assert!(truncate_file(&dir, name).unwrap());
+          }
+        }
+        done.store(true, Ordering::SeqCst);
+      });
+      let dir = Dir::open(&root).unwrap();
+      let mut reads = 0u32;
+      while !done.load(Ordering::SeqCst) {
+        let Some(FileRead::Read { data, .. }) =
+          read_file_whole(&dir, Path::new(name), 2 * SIZE as u64)
+            .unwrap()
+        else {
+          panic!("the file is a regular file below the limit");
+        };
+        // Whole and of one write: or empty, between a clear and the
+        // refill.
+        assert!(
+          data.is_empty() || data.len() == SIZE,
+          "read {} bytes of a file of {SIZE}",
+          data.len()
+        );
+        assert!(
+          data.iter().all(|byte| *byte == data[0]),
+          "read the bytes of two writes"
+        );
+        reads += 1;
+      }
+      writer.join().unwrap();
+      assert!(reads > 0);
+    });
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
+  /// The variable that starts the test
+  /// [each_write_in_place_waits_for_the_reader_child].
+  const LOCK_SITES_CHILD: &str = "CICADA_TEST_LOCK_SITES_CHILD";
+
+  /// Each function that rewrites or truncates a file waits for a
+  /// reader that holds the lock. The file does not change before
+  /// the reader releases the lock.
+  ///
+  /// The test operates in a different process (the test binary
+  /// again). The lock is the lock of the full process. In the same
+  /// process, the tests that operate at the same time must wait for
+  /// the lock too.
+  #[test]
+  fn each_write_in_place_waits_for_the_reader() {
+    let child = format!(
+      "{}::each_write_in_place_waits_for_the_reader_child",
+      module_path!().split_once("::").unwrap().1
+    );
+    let output =
+      std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+          child.as_str(),
+          "--exact",
+          "--ignored",
+          "--test-threads=1",
+        ])
+        .env(LOCK_SITES_CHILD, "1")
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{report}\n{errors}");
+    assert!(report.contains("1 passed"), "{report}\n{errors}");
+  }
+
+  /// Refer to [each_write_in_place_waits_for_the_reader].
+  #[test]
+  #[ignore = "run by each_write_in_place_waits_for_the_reader"]
+  fn each_write_in_place_waits_for_the_reader_child() {
+    use std::time::Duration;
+    if std::env::var_os(LOCK_SITES_CHILD).is_none() {
+      return;
+    }
+    let root = temp_root("whole-read-sites");
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let read = |name: &str| std::fs::read(root.join(name)).unwrap();
+    type Write = Box<dyn Fn(&Dir) + Send + Sync>;
+    let rewrite = |name: &'static str, mode: u32| -> Write {
+      Box::new(move |dir: &Dir| {
+        write_preserving_inode(
+          dir,
+          OsStr::new(name),
+          b"new",
+          uid,
+          gid,
+          mode,
+        )
+        .unwrap();
+      })
+    };
+    // The three places which change a file's contents in place: a
+    // rewrite, a truncate, and the rewrite of a file without a
+    // write bit (not as root, which opens it for writing anyway).
+    let sites: [(&str, u32, Write, &[u8]); 3] = [
+      ("rewritten", 0o600, rewrite("rewritten", 0o600), b"new"),
+      (
+        "truncated",
+        0o600,
+        Box::new(|dir: &Dir| {
+          truncate_file(dir, OsStr::new("truncated")).unwrap();
+        }),
+        b"",
+      ),
+      ("read-only", 0o400, rewrite("read-only", 0o400), b"new"),
+    ];
+    for (name, mode, write, after) in &sites {
+      if *mode == 0o400 && is_root() {
+        continue;
+      }
+      std::fs::write(root.join(name), "old").unwrap();
+      std::fs::set_permissions(
+        root.join(name),
+        Permissions::from_mode(*mode),
+      )
+      .unwrap();
+      let reader = contents_stable();
+      std::thread::scope(|scope| {
+        let writer =
+          scope.spawn(|| write(&Dir::open(&root).unwrap()));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+          !writer.is_finished(),
+          "{name}: the write did not wait for the reader"
+        );
+        assert_eq!(read(name), b"old", "{name}");
+        drop(reader);
+        writer.join().unwrap();
+      });
+      assert_eq!(read(name), *after, "{name}");
+    }
+    crate::tests::util::remove_tree(&root).unwrap();
   }
 
   #[test]

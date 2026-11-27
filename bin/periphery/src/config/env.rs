@@ -32,7 +32,7 @@ pub(super) fn loader_env() -> LoaderEnv {
 /// and the path, uppercased (`logging.level` is
 /// `CICADA_LOGGING_LEVEL`). Listed rather than derived from the
 /// config type, which doesn't serialize.
-const FIELDS: [&str; 45] = [
+const FIELDS: [&str; 47] = [
   "address",
   "tls_insecure_skip_verify",
   "connect_timeout_secs",
@@ -67,6 +67,8 @@ const FIELDS: [&str; 45] = [
   "kubernetes_token_path",
   "kubernetes_ca_path",
   "kubernetes_namespace",
+  "swarm_secret_driver",
+  "swarm_plugin_directory",
   "logging.level",
   "logging.stdio",
   "logging.pretty",
@@ -187,6 +189,8 @@ mod tests {
       kubernetes_token_path,
       kubernetes_ca_path,
       kubernetes_namespace,
+      swarm_secret_driver,
+      swarm_plugin_directory,
       default_sync_interval,
       default_mount_root,
       default_mount_root_perm,
@@ -332,6 +336,8 @@ mod tests {
     "CICADA_KUBERNETES_TOKEN_PATH" = "/var/run/token" => |c| c.kubernetes_token_path == Path::new("/var/run/token");
     "CICADA_KUBERNETES_CA_PATH" = "/var/run/ca.crt" => |c| c.kubernetes_ca_path == Path::new("/var/run/ca.crt");
     "CICADA_KUBERNETES_NAMESPACE" = "apps" => |c| c.kubernetes_namespace == "apps";
+    "CICADA_SWARM_SECRET_DRIVER" = "cicada-app" => |c| c.swarm_secret_driver == "cicada-app";
+    "CICADA_SWARM_PLUGIN_DIRECTORY" = "/env/plugins" => |c| c.swarm_plugin_directory == Path::new("/env/plugins");
     "CICADA_LOGGING_LEVEL" = "debug" => |c| c.logging.level == LogLevel::Debug;
     "CICADA_LOGGING_STDIO" = "json" => |c| c.logging.stdio == StdioLogMode::Json;
     "CICADA_LOGGING_PRETTY" = "true" => |c| c.logging.pretty;
@@ -766,7 +772,8 @@ mod tests {
   }
 
   /// Every variable the docs name for Periphery (the config
-  /// template's `Env:` lines, the compose file, the images'
+  /// template's `Env:` lines, the compose file and the stack file,
+  /// the images'
   /// Dockerfiles, the variable table of the device setup docs) is one
   /// Periphery reads: a variable of the table or the loader's, an
   /// other name, or the `_FILE` of one of them.
@@ -782,6 +789,12 @@ mod tests {
     };
     let template = read("config/periphery.config.toml");
     let compose = read("compose/periphery.compose.yaml");
+    let stack = [
+      "compose/periphery.stack.yaml",
+      "compose/periphery.volume.stack.yaml",
+    ]
+    .map(read)
+    .join("\n");
     let dockerfiles = ["aio", "single-arch", "multi-arch"]
       .map(|image| read(&format!("bin/periphery/{image}.Dockerfile")))
       .join("\n");
@@ -801,6 +814,7 @@ mod tests {
       .filter(|line| line.contains("Env:"))
       .flat_map(variables_in)
       .chain(variables_in(&compose))
+      .chain(variables_in(&stack))
       .chain(variables_in(&dockerfiles))
       // The first cells of the variable table (`| `CICADA_...` |`).
       .chain(

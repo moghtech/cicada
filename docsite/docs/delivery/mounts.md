@@ -296,6 +296,7 @@ services:
 
 - Because the tmpfs survives Periphery restarts, the container's view of the file stays stable.
 - The Periphery images ship a healthcheck that reports healthy once **every** configured mount has completed its first successful sync, so dependent containers gate startup with `depends_on: condition: service_healthy`.
+- Docker Swarm services get the files as [Swarm secrets](./swarm.mdx#swarm-secrets), or read them from a [volume on their node](./swarm.mdx#files-on-a-volume).
 
 ## Syncing
 

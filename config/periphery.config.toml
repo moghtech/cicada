@@ -375,7 +375,23 @@ environments = []
 ##   restart up to that timeout plus 30s (5 minutes without
 ##   `timeout=`), for label matches one container after another.
 ##   `host=` overrides `container_host`, `all=true` lets a label match
-##   stopped containers too (a restart starts them).
+##   stopped containers too (a restart starts them). A container a
+##   label matches is not restarted when it is a task of a Docker Swarm
+##   service (the hook warns, and names `service=`): the engine would
+##   start it again beside the replacement Swarm starts. A signal
+##   reaches it like any container.
+## - `service=<service name>` (a stack's service is `<stack>_<service>`):
+##   restarts a Docker Swarm service the way `docker service update
+##   --force` does, through the engine's API at `container_host`, which
+##   has to be a Swarm manager's. Swarm replaces the tasks as the
+##   service's own `update_config` says. Every node's Periphery may run
+##   the hook: a run leaves the service alone when a restart was asked
+##   for since its own node's files changed, so nodes whose files
+##   change together restart the service once. With `signal=HUP` the
+##   service's tasks are signaled instead: the ones on the node of the
+##   engine asked, which has to be the hook's own node's, and no
+##   manager. `timeout=` bounds each request (default `10s`), `host=`
+##   overrides `container_host`.
 ## - `http=<url>`: a request, `POST` unless `method=` says otherwise.
 ##   `header=Name: value` (repeatable), `bearer=` for an
 ##   `Authorization: Bearer` header, `body=`, `content_type=`,
@@ -422,8 +438,8 @@ environments = []
 ## Common parameters: `debounce=` (a duration: `500ms`, `2s`, `1m`; a
 ## bare number is seconds) overrides `hook_debounce_ms` for the hook,
 ## `retries=` how often a failed run is retried (default 3, with
-## backoff). The `timeout=` of `http=`, `exec=` and `rollout=` takes
-## the same durations.
+## backoff). The `timeout=` of `service=`, `http=`, `exec=` and
+## `rollout=` takes the same durations.
 ##
 ## A hook fires when a sync pass wrote different bytes, and for FUSE
 ## mounts (which write nothing) once what the mount serves moved, as
@@ -437,8 +453,8 @@ environments = []
 ## while periphery was down does. Values may not contain `|`; in
 ## CICADA_HOOKS they may not contain `;` either. The startup config log
 ## and the hook log lines redact `bearer=` and `header=` values, and the
-## credentials and query of the `http=` url and the container `host=`. A
-## literal url's path is logged, and traced, verbatim.
+## credentials and query of the `http=` url and of `host=`. A literal
+## url's path is logged, and traced, verbatim.
 ##
 ## Example:
 ##
@@ -447,6 +463,7 @@ environments = []
 ##   "app+prod|container=app",                              # restart the container 'app' when the app+prod env file changes
 ##   "app+prod,app-config|container=app|signal=HUP",        # send it SIGHUP instead, once per wave over both mounts
 ##   "*|container=label:cicada.reload=true|signal=HUP",     # every container with that label, on any change
+##   "app+prod|service=mystack_app",                        # restart the Swarm service 'app' of the stack 'mystack', task by task
 ##   "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
 ##   "app|http=file:/etc/cicada/portainer-webhook.url",  # a webhook whose token is in its path (a Portainer stack redeploy)
 ##   "nginx|exec=systemctl reload nginx",                # on a bare host
@@ -468,7 +485,8 @@ hooks = []
 ## Default: false
 # disable_hook_reports = false
 
-## Where the container engine's API is for `container=` hooks: the
+## Where the container engine's API is for `container=` and `service=`
+## hooks: the
 ## Docker Engine API, which Docker serves and Podman serves as its
 ## compatibility API (`podman.socket`). In DOCKER_HOST / CONTAINER_HOST
 ## syntax: `unix:///var/run/docker.sock` or
@@ -478,7 +496,10 @@ hooks = []
 ## `http://host:2375` (a socket proxy such as
 ## tecnativa/docker-socket-proxy with `POST=1 ALLOW_RESTARTS=1`, which
 ## permits exactly stop, restart and kill by name; `label:` targets
-## also need `CONTAINERS=1`). Individual hooks override it with `host=`.
+## also need `CONTAINERS=1`). A `service=` restart is asked of a Docker
+## Swarm manager: the socket of a manager node, or such a proxy placed
+## on the managers with `SERVICES=1 POST=1`. Individual hooks override
+## it with `host=`.
 ## The engine takes no credentials: any in the url are dropped with a
 ## warning, and the startup config log hides them.
 ## Unset, Periphery reads CONTAINER_HOST then DOCKER_HOST from its own
@@ -517,6 +538,48 @@ hooks = []
 ## Default: empty, the pod's own
 ## (/var/run/secrets/kubernetes.io/serviceaccount/namespace)
 # kubernetes_namespace = ""
+
+## The name of the Docker Swarm secret driver that this Periphery is.
+## With a name, Periphery opens the socket
+## `<swarm_plugin_directory>/<name>.sock`, and the container engine of
+## the node finds the driver through this socket. A Swarm secret with
+## `driver: <name>` has no value in the swarm. When a task starts, the
+## engine of the manager gets the value from Periphery. Swarm sends
+## the value only to the node of that task.
+## The label `cicada.file` of the secret gives the path of a file that
+## a mount of this Periphery writes. A relative path starts at
+## `default_mount_root`: `app/prod/DB_PASSWORD` for a secret of the
+## mount `app/prod|kind=dir`, `app-config/config.yaml` for a file of
+## the filesystem mount `app-config`. Only the files of tmpfs mounts
+## and of environment mounts are available. Swarm does not accept an
+## empty file, or a file of 512000 bytes or more.
+## Periphery must operate on each manager node, because the manager
+## that is the leader gets the values. Mount the plugin directory of
+## the node into the container. Each Periphery on a node must have a
+## different name. A task gets the contents that the file has when the
+## task starts. Use a `service=` hook to restart the tasks after a
+## change.
+## One driver gives the secrets of many services. Because of this, a
+## mount that Cicada rejects stops only the secrets of that mount. The
+## driver rejects them, and Periphery writes the ready marker without
+## that mount (refer to `ready_marker` and `refused_marker`). This is
+## also applicable to a mount with a first sync that stops with a
+## different error. Periphery writes the ready marker only if one or
+## more mounts are in sync. If Periphery started without access to a
+## filesystem, the mount of that filesystem starts only after a
+## restart of Periphery.
+## The name can contain ASCII letters, digits, `-`, `_`, and `.`. The
+## first character must be a letter or a digit. The maximum length is
+## 64 characters.
+## Env: CICADA_SWARM_SECRET_DRIVER
+## Default: empty (Periphery is not a secret driver)
+# swarm_secret_driver = "cicada"
+
+## The directory where the container engine looks for the sockets of
+## its plugins. Periphery does not make this directory.
+## Env: CICADA_SWARM_PLUGIN_DIRECTORY
+## Default: `/run/docker/plugins`
+# swarm_plugin_directory = "/run/docker/plugins"
 
 ## The reconcile interval for tmpfs and environment file mounts
 ## which do not specify their own `sync` parameter: the maximum
@@ -598,6 +661,10 @@ default_mount_root = "/run/cicada"
 ## container, and their healthcheck tests that file (the env var wins
 ## over this file, and the healthcheck only sees the env var, so in a
 ## container change it with the env var).
+## A Swarm secret driver (`swarm_secret_driver`) does not wait for a
+## mount that Cicada rejects. It also does not wait for a mount with a
+## first sync that stopped with an error. It writes the file when each
+## mount has a result, and one mount is in sync.
 ## Env: CICADA_READY_MARKER
 ## Default: empty (`$default_mount_root/.cicada-ready`)
 # ready_marker = "/run/cicada/.cicada-ready"
@@ -618,6 +685,9 @@ default_mount_root = "/run/cicada"
 ## images set `CICADA_REFUSED_MARKER=/run/cperiphery/refused`, and
 ## their healthcheck fails at once on that file (in a container change
 ## it with the env var, like the ready marker).
+## For a Swarm secret driver (`swarm_secret_driver`), the file tells
+## the mounts that Cicada rejects only if Cicada rejects all the
+## mounts.
 ## Env: CICADA_REFUSED_MARKER
 ## Default: empty (`$default_mount_root/.cicada-refused`)
 # refused_marker = "/run/cicada/.cicada-refused"

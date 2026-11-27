@@ -45,6 +45,7 @@ mod http;
 mod rollout;
 mod schedule;
 mod served;
+mod service;
 mod signal;
 mod spec;
 
@@ -739,6 +740,12 @@ impl Dispatcher {
           .filter(|(_, hook)| hook.matches(&mount))
           .map(|(i, _)| i)
           .collect::<Vec<_>>();
+        // The change is on disk now: an action which compares
+        // what it finds at its run with what was there at the
+        // change takes its look (see [spec::ActionSpec::changed]).
+        for hook in &matching {
+          self.hooks[*hook].action.changed();
+        }
         scheduler.changed(matching, &mount, trigger, now);
       }
       for launch in scheduler.due(now) {
@@ -1053,6 +1060,91 @@ mod tests {
       })
       .collect::<Vec<_>>();
     Box::leak(owned.into_boxed_slice())
+  }
+
+  /// A `service=` restart compares the service as its run finds it
+  /// with the service as it was when the change was on disk: the
+  /// dispatcher tells the action of a change as it takes the
+  /// report, a debounce before the wave runs. The run then finds a
+  /// restart which was asked for in between, and leaves the service
+  /// alone. Each of a wave's changes is told, and the last one's
+  /// look is the one the run goes by.
+  #[tokio::test]
+  async fn a_change_is_told_to_the_action_before_its_wave_runs() {
+    use super::http::testing::{received, serve};
+    fn service(counter: u64) -> &'static str {
+      Box::leak(
+        format!(
+          r#"{{"Version":{{"Index":5}},"Spec":{{"Name":"stack_app","TaskTemplate":{{"ForceUpdate":{counter}}}}}}}"#
+        )
+        .into_boxed_str(),
+      )
+    }
+    let (base, mut requests) = serve(vec![
+      // The looks of two changes, then the run of their wave.
+      (200, service(1)),
+      (200, service(1)),
+      (200, service(2)),
+    ])
+    .await;
+    let hook: &'static Hook = Box::leak(Box::new(
+      Hook::parse(
+        &format!("*|service=stack_app|host={base}"),
+        &ParseContext {
+          default_mount_root: Path::new("/run/cicada"),
+          container_host: "",
+          mountpoints: &[],
+        },
+      )
+      .unwrap(),
+    ));
+    let (report, reports) = recorded_reports();
+    let dispatcher = Dispatcher::for_test(
+      hooks(vec![hook]),
+      Duration::from_secs(1),
+      Vec::new(),
+      untold(),
+      report,
+    );
+    let task = tokio::spawn(dispatcher.clone().run());
+
+    dispatcher.push(mount("a"), HookTrigger::Sync);
+    let look = received(&mut requests).await;
+    assert_eq!(
+      (look.method.as_str(), look.path.as_str()),
+      ("GET", "/services/stack_app")
+    );
+    // Not the run's read: the wave is still settling.
+    assert!(reports.lock().unwrap().is_empty());
+    dispatcher.push(mount("b"), HookTrigger::Sync);
+    received(&mut requests).await;
+    assert!(reports.lock().unwrap().is_empty());
+
+    // The run: one read, and no update.
+    received(&mut requests).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+      while reports.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+    })
+    .await
+    .expect("the run was never reported");
+    {
+      let reports = reports.lock().unwrap();
+      assert_eq!(reports.len(), 1);
+      assert_eq!(reports[0].action, "service restart stack_app");
+      assert_eq!(reports[0].mounts, ["a", "b"]);
+      assert_eq!(reports[0].error, None);
+      assert_eq!(
+        reports[0].output.as_deref(),
+        Some(
+          "service stack_app was restarted since the change: nothing to do"
+        )
+      );
+    }
+    assert!(requests.try_recv().is_err());
+    dispatcher.stop.trigger();
+    task.await.unwrap();
   }
 
   #[tokio::test(start_paused = true)]

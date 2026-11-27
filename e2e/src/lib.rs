@@ -1,7 +1,8 @@
 //! The end to end suite: Cicada against live dependencies, one test
-//! binary per module under `tests/` (`kubernetes`, `vault_api`,
-//! `terraform`, `periphery`, `loader`, `split_keys`: what each
-//! covers is in the table of `e2e/README.md`), sharing this harness. Every test is
+//! binary per module under `tests/` (`kubernetes`, `swarm`,
+//! `vault_api`, `terraform`, `periphery`, `loader`, `split_keys`:
+//! what each covers is in the table of `e2e/README.md`), sharing
+//! this harness. Every test is
 //! `#[ignore]` and runs only when asked for (`--ignored`) with the
 //! [gate] set, so `cargo test --workspace` never touches a container
 //! or a database:

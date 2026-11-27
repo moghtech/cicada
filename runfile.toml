@@ -64,3 +64,8 @@ cmd = "CICADA_E2E=1 cargo test -p cicada_e2e --no-fail-fast -- --ignored --test-
 alias = "e2ek"
 description = "runs the Kubernetes module of the end to end suite against k3s in docker"
 cmd = "CICADA_E2E=1 cargo test -p cicada_e2e --test kubernetes -- --ignored --test-threads=1"
+
+[e2e-swarm]
+alias = "e2es"
+description = "runs the Docker Swarm module of the end to end suite against a two-node swarm in docker"
+cmd = "CICADA_E2E=1 cargo test -p cicada_e2e --test swarm -- --ignored --test-threads=1"

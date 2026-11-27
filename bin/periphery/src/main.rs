@@ -25,6 +25,7 @@ mod mount;
 mod options;
 mod ready;
 mod secrets;
+mod swarm;
 mod ws;
 
 #[cfg(test)]
@@ -77,6 +78,13 @@ async fn app() -> anyhow::Result<()> {
     // must not report ready, or refused, while this run is still
     // starting up, so clear both before anything below can fail.
     ready::clear_markers();
+
+    // The Swarm secret driver, when one is configured, opens its
+    // socket before anything slow: a plugin directory which is not
+    // there, or a name another periphery of the node serves, fails
+    // the start at once. What it is asked for before the mounts
+    // hold their files is refused, and the engine asks again.
+    let driver = swarm::start()?;
 
     // Init the device + log its public key. Crashes here on an
     // invalid private key, address or
@@ -136,14 +144,21 @@ async fn app() -> anyhow::Result<()> {
       key_max_age,
     ));
 
-    anyhow::Ok(())
+    anyhow::Ok(driver)
   }
   .instrument(startup_span)
   .await;
 
   // Mount the configured filesystems and environment files
   let res = match startup {
-    Ok(()) => mount::mounts().await,
+    Ok(driver) => {
+      let res = mount::mounts().await;
+      // The driver stopped answering when the shutdown began,
+      // before the mounts cleared their files. Its socket goes
+      // here on every other way out too.
+      drop(driver);
+      res
+    }
     Err(e) => Err(e),
   };
 

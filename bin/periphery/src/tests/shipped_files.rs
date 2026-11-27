@@ -270,3 +270,303 @@ fn images_wait_for_ready_and_stop_at_refused() {
 
   std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The lines of a stack file that are not comments: the settings
+/// that are in effect.
+fn active(stack: &str) -> String {
+  stack
+    .lines()
+    .filter(|line| !line.trim_start().starts_with('#'))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// Makes sure that a stack file has the settings that are the same
+/// in the two stack files of the repository. Each setting is
+/// necessary on a swarm. The `swarm` module of the end to end suite
+/// deploys the two files, with the values of a deployment in one
+/// more file.
+///
+/// - One Periphery task for each node of the service. Each node is
+///   a different device, with the name of the node in its name
+///   after `device_prefix`. The onboarding key comes from a swarm
+///   secret.
+/// - An interval between the restarts of an unhealthy task. Swarm
+///   replaces such a task. If Cicada rejects the device, each start
+///   counts for the rate limiter of Cicada.
+/// - A rollback of an update that makes a task unhealthy, with an
+///   interval between two nodes. Without this interval, Swarm can
+///   give the update to the next node before it examines the task
+///   that stopped. On an engine, this occurred 1 time in 16 without
+///   the interval, and 0 times in 16 with it.
+/// - No `depends_on`: `docker stack deploy` rejects it when it has
+///   a `condition`.
+/// - No `restart:`: a swarm ignores it.
+/// - No bind of `/run/cicada`: Swarm does not make a bind source,
+///   and a restart of the node removes `/run/cicada`.
+fn fits_a_swarm(file: &str, active: &str, device_prefix: &str) {
+  let device_name = format!(
+    "      CICADA_DEVICE_NAME: \"{device_prefix}-{{{{.Node.Hostname}}}}\"\n"
+  );
+  for (needs, why) in [
+    ("      mode: global\n", "a task on each node of the service"),
+    (device_name.as_str(), "a device name with the node in it"),
+    (
+      "      CICADA_ONBOARDING_KEY_FILE: /run/secrets/cicada_onboarding_key\n",
+      "the onboarding key from the swarm secret",
+    ),
+    (
+      "  cicada_onboarding_key:\n    external: true\n",
+      "the swarm secret with the onboarding key",
+    ),
+    (
+      "      - keys:/config/keys\n",
+      "the volume with the device key",
+    ),
+    (
+      "      restart_policy:\n        delay: 15s\n",
+      "15s between the restarts of an unhealthy task",
+    ),
+    (
+      "      update_config:\n        failure_action: rollback\n        delay: 5s\n",
+      "the rollback of an update that makes a task unhealthy",
+    ),
+  ] {
+    assert!(active.contains(needs), "{file} lost {why}");
+  }
+  for (rejected, why) in [
+    ("depends_on", "docker stack deploy rejects its long form"),
+    ("\n    restart:", "a swarm ignores it for restart_policy"),
+    ("container_name", "a swarm gives the names of its tasks"),
+    (
+      "/run/cicada:/run/cicada",
+      "a swarm does not make a bind source",
+    ),
+  ] {
+    assert!(!active.contains(rejected), "{file}: {rejected}: {why}");
+  }
+}
+
+/// The names of the mounts in a stack file: the first part of each
+/// entry of `CICADA_ENVIRONMENTS` and `CICADA_FILESYSTEMS`, with
+/// the line of each variable.
+fn mounts_of(active: &str) -> Vec<(String, String)> {
+  active
+    .lines()
+    .filter_map(|line| {
+      let line = line.trim();
+      let value = line
+        .strip_prefix("CICADA_ENVIRONMENTS:")
+        .or_else(|| line.strip_prefix("CICADA_FILESYSTEMS:"))?;
+      let name = value.trim().trim_matches('"').split('|').next()?;
+      Some((name.to_string(), line.to_string()))
+    })
+    .collect()
+}
+
+/// The stack file with a volume (`compose/periphery.volume.stack.yaml`)
+/// has the settings for an application that reads the files of
+/// Periphery on each node of its stack:
+///
+/// - The mounts are on a volume, and not on a bind of `/run/cicada`.
+///   The volume is a tmpfs with `mode=0755`: without a mode, all
+///   users can write to a tmpfs. The volume has no `name`. As a
+///   result, its name contains the name of the stack, and a
+///   different stack does not get it with the name `cicada`.
+/// - Each mount has `clear=false`. During usual operation Swarm
+///   replaces Periphery tasks, and a Periphery that stops removes
+///   the contents of its files without this option. A task of the
+///   application then starts with empty files, and a change during
+///   this time starts no hook.
+/// - The application mounts the folder of one mount with `subpath`.
+/// - The proxy for `service=` hooks is an option in the file. The
+///   proxy is only on the managers, gives only the service API,
+///   and is on a network that only Periphery is on. A client of
+///   the proxy can make services, and this gives the client
+///   control of the swarm.
+#[test]
+fn the_volume_stack_file_fits_a_swarm() {
+  let file = "compose/periphery.volume.stack.yaml";
+  let stack = std::fs::read_to_string(repo(file))
+    .unwrap_or_else(|e| panic!("{file}: {e}"));
+  let active = active(&stack);
+  fits_a_swarm(file, &active, "my-stack");
+  assert!(
+    active.contains("      - cicada:/run/cicada\n"),
+    "{file} lost the mounts on the volume"
+  );
+
+  let mounts = mounts_of(&active);
+  assert_eq!(mounts.len(), 2, "{mounts:?}");
+  for (_, line) in &mounts {
+    assert!(
+      line.ends_with("|clear=false\""),
+      "a mount of {file} must keep its files while Swarm replaces the task: {line}"
+    );
+  }
+
+  // The volume: a tmpfs of each node, with the stack's name.
+  let volume = active
+    .split_once("\nvolumes:\n")
+    .map(|(_, volumes)| volumes.trim_end())
+    .expect("the stack file has its volumes");
+  assert_eq!(
+    volume,
+    "  keys:\n  cicada:\n    driver: local\n    driver_opts:\n      type: tmpfs\n      device: tmpfs\n      o: \"nosuid,nodev,mode=0755\""
+  );
+
+  // The application reads the folder of a mount of the file.
+  let subpath = active
+    .lines()
+    .find_map(|line| line.trim().strip_prefix("subpath: "))
+    .expect("the application mounts a folder of the volume");
+  assert!(
+    active.contains("        source: cicada\n")
+      && mounts.iter().any(|(name, _)| name == subpath),
+    "the application must mount the folder of a mount: {subpath}"
+  );
+
+  // The proxy a `service=` hook restarts a service through is
+  // there to switch on: on the managers, serving the service API.
+  let proxy = stack
+    .split_once("\n  # swarm-proxy:\n")
+    .map(|(_, proxy)| {
+      proxy
+        .lines()
+        .take_while(|line| line.starts_with("  # "))
+        .collect::<Vec<_>>()
+        .join("\n")
+    })
+    .expect("the stack file carries the proxy to switch on");
+  for needs in [
+    "image: tecnativa/docker-socket-proxy",
+    "networks:\n  #     - swarm-proxy",
+    "SERVICES: 1",
+    "POST: 1",
+    "/var/run/docker.sock:/var/run/docker.sock:ro",
+    "mode: global",
+    "constraints: [node.role == manager]",
+  ] {
+    assert!(
+      proxy.contains(needs),
+      "the proxy lost {needs}:\n{proxy}"
+    );
+  }
+  assert!(
+    stack.contains(
+      "      # CICADA_CONTAINER_HOST: tcp://swarm-proxy:2375\n"
+    ) && stack.contains("|service=my-stack_app\"\n"),
+    "{file} must show the hook and the proxy it asks"
+  );
+  // Periphery is on the network of the proxy, the application is
+  // not: it has no `networks` of its own.
+  assert!(
+    active.contains(
+      "  cperiphery:\n    image: ghcr.io/moghtech/cicada-periphery:0\n    networks:\n      - default\n      - swarm-proxy\n"
+    ) && active.contains("\nnetworks:\n  swarm-proxy:\n")
+      && active.matches("    networks:\n").count() == 1,
+    "{file}: only Periphery is on the network of the proxy"
+  );
+}
+
+/// The stack file with the secret driver
+/// (`compose/periphery.stack.yaml`) has the settings that make
+/// Periphery the secret driver of a swarm:
+///
+/// - Periphery operates on the manager nodes only, because the
+///   manager that is the leader gets the values of the secrets.
+/// - The plugin directory of the node is in the container: the
+///   engine finds the driver through a socket in this directory.
+/// - The mounts are on a tmpfs of the task, and not on a volume.
+/// - Periphery has a driver name, and the socket of the manager
+///   for the hook that restarts a service. A task gets the contents
+///   of a file only when it starts.
+/// - The file contains no secret with a driver. Swarm makes such a
+///   secret only if its driver operates (seen on an engine: `plugin
+///   "cicada" not found`), and `docker stack deploy` makes the
+///   secrets of a file before its services.
+///
+/// The docs page shows the stack of an application that uses the
+/// driver: its secrets have the driver name of this file.
+#[test]
+fn the_secret_stack_file_fits_a_swarm() {
+  let file = "compose/periphery.stack.yaml";
+  let stack = std::fs::read_to_string(repo(file))
+    .unwrap_or_else(|e| panic!("{file}: {e}"));
+  let active = active(&stack);
+  fits_a_swarm(file, &active, "swarm");
+  for (needs, why) in [
+    (
+      "      placement:\n        constraints: [node.role == manager]\n",
+      "Periphery on the manager nodes only",
+    ),
+    (
+      "      - /run/docker/plugins:/run/docker/plugins\n",
+      "the plugin directory of the node",
+    ),
+    (
+      "      - type: tmpfs\n        target: /run/cicada\n",
+      "the mounts on a tmpfs of the task",
+    ),
+    (
+      "      - /var/run/docker.sock:/var/run/docker.sock:ro\n",
+      "the engine of the manager for the hook",
+    ),
+  ] {
+    assert!(active.contains(needs), "{file} lost {why}");
+  }
+  assert!(
+    !active.contains("cicada:/run/cicada"),
+    "{file}: the mounts of a secret driver are on no volume"
+  );
+  assert!(
+    !active.contains("driver:"),
+    "{file}: a secret with a driver cannot be in the stack of its driver"
+  );
+  let driver = active
+    .lines()
+    .find_map(|line| {
+      line.trim().strip_prefix("CICADA_SWARM_SECRET_DRIVER: ")
+    })
+    .expect("Periphery has a driver name");
+
+  // The hook the file shows restarts a service for each mount.
+  let mounts = mounts_of(&active);
+  assert_eq!(mounts.len(), 2, "{mounts:?}");
+  let hook = format!(
+    "      # CICADA_HOOKS: \"{}|service=my-stack_my-app\"\n",
+    mounts
+      .iter()
+      .map(|(mount, _)| mount.as_str())
+      .collect::<Vec<_>>()
+      .join(",")
+  );
+  assert!(
+    stack.contains(&hook),
+    "{file} must show the hook that restarts a service: {hook}"
+  );
+
+  // The docs page shows the two files, and the stack of an
+  // application whose secrets name this driver and their files.
+  let docs =
+    std::fs::read_to_string(repo("docsite/docs/delivery/swarm.mdx"))
+      .unwrap();
+  for shown in [
+    "/compose/periphery.stack.yaml",
+    "/compose/periphery.volume.stack.yaml",
+  ] {
+    assert!(docs.contains(shown), "the docs page must show {shown}");
+  }
+  let label = format!("      {}: ", crate::swarm::FILE_LABEL);
+  let drivers = docs
+    .lines()
+    .filter_map(|line| line.strip_prefix("    driver: "))
+    .collect::<Vec<_>>();
+  assert!(
+    !drivers.is_empty()
+      && drivers.iter().all(|name| *name == driver)
+      && docs.lines().filter(|line| line.starts_with(&label)).count()
+        == drivers.len(),
+    "the secrets of the docs page must name the driver {driver} and a file each: {drivers:?}"
+  );
+}

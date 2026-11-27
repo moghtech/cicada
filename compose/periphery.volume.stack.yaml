@@ -1,0 +1,130 @@
+## A stack with an application that reads its configuration from
+## files. Periphery writes the files to a volume on each node of the
+## stack, and updates them when they change in Cicada.
+
+services:
+
+  ## The application. Replace this service with the services of the
+  ## stack.
+  app:
+    image: your-org/app
+    volumes:
+      ## The folder of one mount, from the volume of the node of the
+      ## task. The task starts after Periphery writes this folder.
+      ## For `subpath`, these versions are necessary: Docker CLI 28.0
+      ## or a subsequent version for `docker stack deploy`, and
+      ## Docker Engine 26.1 or a subsequent version on each node.
+      - type: volume
+        source: cicada
+        target: /etc/app
+        read_only: true
+        volume:
+          subpath: my-filesystem
+    ## Optional: Keep the stack on a group of nodes. Then only these
+    ## nodes have the files. Give Periphery the same constraints.
+    # deploy:
+    #   placement:
+    #     constraints: [node.labels.my-stack == true]
+
+  cperiphery:
+    image: ghcr.io/moghtech/cicada-periphery:0
+    networks:
+      - default
+      ## The network of the socket proxy. The application is not on
+      ## this network.
+      - swarm-proxy
+    volumes:
+      ## This volume contains the key pair that Periphery makes.
+      ## Each node has a different key pair.
+      - keys:/config/keys
+      ## This volume contains the mounts. It is a tmpfs on each node
+      ## (refer to `volumes` at the end of this file).
+      - cicada:/run/cicada
+      ## Optional: Mount an additional root CA to trust
+      # - /path/to/root_ca.crt:/usr/local/share/ca-certificates/root_ca.crt
+      ## Optional: The socket of the engine on the node of this task.
+      ## `container=` hooks and `service=|signal=` hooks use this
+      ## socket. On a swarm with one node, `service=` hooks can also
+      ## restart a service through it.
+      # - /var/run/docker.sock:/var/run/docker.sock:ro
+    secrets:
+      - cicada_onboarding_key
+    environment:
+      CICADA_ADDRESS: https://cicada.example.com
+      ## With `clear=false`, the files stay while Swarm replaces this
+      ## task. The tasks that read the files can then continue. If a
+      ## change occurs during this time, the hooks start after the
+      ## new task starts.
+      CICADA_ENVIRONMENTS: "my-environment|kind=dir|clear=false"
+      CICADA_FILESYSTEMS: "my-filesystem|env=my-environment|uid=1000|clear=false"
+      ## Onboarding: Each node onboards as a different device.
+      CICADA_ONBOARDING_KEY_FILE: /run/secrets/cicada_onboarding_key
+      CICADA_DEVICE_NAME: "my-stack-{{.Node.Hostname}}"
+      ## Restart the application when the contents of the mounts
+      ## change. Only a Swarm manager can restart a service. For this,
+      ## set CICADA_CONTAINER_HOST to the `swarm-proxy` service. A
+      ## hook that sends a signal to the tasks must use the engine of
+      ## its node. For this, mount the socket of the node in the
+      ## `volumes` of this service, and add
+      ## `host=unix:///var/run/docker.sock` to the hook.
+      # CICADA_HOOKS: "my-filesystem|service=my-stack_app"
+      # CICADA_CONTAINER_HOST: tcp://swarm-proxy:2375
+    deploy:
+      ## One task on each node where a task of the application can
+      ## start.
+      mode: global
+      # placement:
+      #   constraints: [node.labels.my-stack == true]
+      restart_policy:
+        ## Swarm restarts a task that is unhealthy. If Cicada rejects
+        ## the device and the restarts are too fast, the rate limiter
+        ## of Cicada also rejects the device.
+        delay: 15s
+      update_config:
+        ## If a change makes the task of the first node unhealthy,
+        ## Swarm does a rollback. Swarm waits between two nodes.
+        ## Without this interval, Swarm can continue with the next
+        ## node before it examines the task that stopped.
+        failure_action: rollback
+        delay: 5s
+
+  ## Optional: A proxy on the manager nodes that gives access only
+  ## to the service API. `service=` hooks restart a service through
+  ## this proxy. A client of the proxy can make services, and this
+  ## gives the client control of the swarm. Because of this, only
+  ## Periphery is on the network of the proxy.
+  # swarm-proxy:
+  #   image: tecnativa/docker-socket-proxy
+  #   networks:
+  #     - swarm-proxy
+  #   environment:
+  #     SERVICES: 1
+  #     POST: 1
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock:ro
+  #   deploy:
+  #     mode: global
+  #     placement:
+  #       constraints: [node.role == manager]
+
+secrets:
+  ## The onboarding key. Make this secret before you deploy the stack:
+  ## printf '%s' 'O_..._O' | docker secret create cicada_onboarding_key -
+  cicada_onboarding_key:
+    external: true
+
+networks:
+  ## The network of Periphery and the socket proxy. Do not connect
+  ## the services of the application to this network.
+  swarm-proxy:
+
+volumes:
+  keys:
+  ## A tmpfs on each node. The name of the volume on a node contains
+  ## the name of the stack: my-stack_cicada.
+  cicada:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "nosuid,nodev,mode=0755"

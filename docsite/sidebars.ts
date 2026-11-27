@@ -36,6 +36,7 @@ const sidebars: SidebarsConfig = {
         "delivery/application-loader",
         "delivery/systemd",
         "delivery/kubernetes",
+        "delivery/swarm",
       ],
     },
     {
