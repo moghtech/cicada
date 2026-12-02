@@ -686,6 +686,7 @@ mod tests {
     }
     let stack = Key::Env {
       environments: vec!["app/prod".into()],
+      keys: Vec::new(),
     };
     cache.store_env(
       stack.clone(),

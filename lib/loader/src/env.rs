@@ -4,6 +4,7 @@
 
 use anyhow::Context as _;
 use cicada_client::entities::config::REDACTED;
+use mogh_env_parser::EnvFileEntry;
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
@@ -45,7 +46,7 @@ impl std::fmt::Debug for EnvVar {
 /// must be granted them.
 pub fn load_env(environments: Vec<String>) -> anyhow::Result<String> {
   let loader = loader()?;
-  loader.load_env_file(environments)
+  loader.load_env_file(environments, Vec::new())
 }
 
 /// [load_env] as name / value pairs, values verbatim, ordered by
@@ -54,7 +55,7 @@ pub fn load_env_vars(
   environments: Vec<String>,
 ) -> anyhow::Result<Vec<EnvVar>> {
   let loader = loader()?;
-  loader.load_env_vars(environments)
+  loader.load_env_vars(environments, Vec::new())
 }
 
 /// [load_env] deserialized into `T`, the way `mogh_config` reads a
@@ -100,8 +101,109 @@ pub fn load_env_as<T: DeserializeOwned>(
   environments: Vec<String>,
 ) -> anyhow::Result<T> {
   let loader = loader()?;
-  let file = loader.env_file(environments.clone())?;
+  let file = loader.env_file(environments.clone(), Vec::new())?;
   deserialize_env(&environments, &file)
+}
+
+/// The environments do not have a secret that `keys=` names. A load
+/// of the entry gives this error. A refresh drops the entry from the
+/// cache, the same as when Cicada rejects the entry, and the change
+/// notification lists the entry. The loader does not load only some
+/// of the named secrets, and it does not keep a secret that Cicada
+/// does not have.
+#[derive(Debug)]
+pub(crate) struct MissingSecrets {
+  /// The environments of the entry, in sequence.
+  environments: Vec<String>,
+  /// The names that have no secret.
+  names: Vec<String>,
+}
+
+impl std::fmt::Display for MissingSecrets {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(
+      f,
+      "The environments {} have no secret {} | add the secret in Cicada, or correct keys=",
+      self.environments.join("+"),
+      self
+        .names
+        .iter()
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+    )
+  }
+}
+
+impl std::error::Error for MissingSecrets {}
+
+/// Tells if the error is [MissingSecrets].
+pub(crate) fn lacks_secrets(e: &anyhow::Error) -> bool {
+  e.downcast_ref::<MissingSecrets>().is_some()
+}
+
+/// Selects the secrets that `keys` names from `vars`, the secrets of
+/// `environments`. Cicada selects them too. The selection here is
+/// for a Cicada that does not know `keys`, and it finds the names
+/// that have no secret: the result is then [MissingSecrets]. With no
+/// `keys`, the result is `vars`.
+pub(crate) fn select(
+  vars: Vec<EnvVar>,
+  environments: &[String],
+  keys: &[String],
+) -> anyhow::Result<Vec<EnvVar>> {
+  if keys.is_empty() {
+    return Ok(vars);
+  }
+  let names = keys
+    .iter()
+    .filter(|name| !vars.iter().any(|var| &&var.name == name))
+    .cloned()
+    .collect::<Vec<_>>();
+  if !names.is_empty() {
+    return Err(
+      MissingSecrets {
+        environments: environments.to_vec(),
+        names,
+      }
+      .into(),
+    );
+  }
+  Ok(
+    vars
+      .into_iter()
+      .filter(|var| keys.contains(&var.name))
+      .collect(),
+  )
+}
+
+/// Writes `vars` as an env file, with the function that Cicada uses
+/// for its env file ([mogh_env_parser::serialize_env_file]). The
+/// description of a secret is a `#` comment above its line. The
+/// function clears the values of its copies from memory after it
+/// wrote them.
+///
+/// The loader writes the env file of `keys=` from the secrets
+/// ([select]), because the env file of Cicada does not tell which
+/// names have no secret.
+pub(crate) fn render(
+  vars: &[EnvVar],
+) -> anyhow::Result<Zeroizing<String>> {
+  let mut entries = vars
+    .iter()
+    .map(|var| EnvFileEntry {
+      name: var.name.clone(),
+      value: var.value.to_string(),
+      description: var.description.clone(),
+      ..Default::default()
+    })
+    .collect::<Vec<_>>();
+  let written =
+    mogh_env_parser::serialize_env_file(&entries).map(Zeroizing::new);
+  for entry in &mut entries {
+    drop(Zeroizing::new(std::mem::take(&mut entry.value)));
+  }
+  written.context("The secrets cannot be written as an env file")
 }
 
 /// Core's rendering of `environments` read into `T`, see
@@ -192,6 +294,73 @@ mod tests {
       assert!(!message.contains("hunter2"), "{message}");
       assert!(!format!("{err:?}").contains("hunter2"), "{err:?}");
     }
+  }
+
+  fn var(name: &str, value: &str, description: &str) -> EnvVar {
+    EnvVar {
+      name: name.into(),
+      value: Zeroizing::new(value.into()),
+      description: description.into(),
+    }
+  }
+
+  /// `keys=` selects the named secrets, in the sequence of Cicada.
+  /// A name with no secret gives [MissingSecrets] with all such
+  /// names. No `keys=` selects all secrets.
+  #[test]
+  fn select_takes_the_named_secrets() {
+    let environments = vec!["base".to_string(), "prod".to_string()];
+    let vars = || {
+      vec![var("A", "1", ""), var("B", "2", ""), var("C", "3", "")]
+    };
+    // A Cicada that does not know keys sends all secrets.
+    let selected =
+      select(vars(), &environments, &["C".into(), "A".into()])
+        .unwrap();
+    assert_eq!(
+      selected
+        .iter()
+        .map(|var| var.name.as_str())
+        .collect::<Vec<_>>(),
+      ["A", "C"]
+    );
+    assert_eq!(select(vars(), &environments, &[]).unwrap().len(), 3);
+    let e = select(
+      vars(),
+      &environments,
+      &["A".into(), "X".into(), "Y".into()],
+    )
+    .unwrap_err();
+    assert!(lacks_secrets(&e));
+    assert_eq!(
+      e.to_string(),
+      "The environments base+prod have no secret \"X\", \"Y\" | add the secret in Cicada, or correct keys="
+    );
+  }
+
+  /// The loader writes the env file of `keys=` with the function of
+  /// Cicada: a description is a comment above its line, and the
+  /// parser reads the values back as they are.
+  #[test]
+  fn render_writes_an_env_file_as_cicada_does() {
+    let vars = vec![
+      var("DB_PASSWORD", "p$ss word", "The database password"),
+      var("DB_USER", "app", ""),
+    ];
+    let file = render(&vars).unwrap();
+    assert!(
+      file.starts_with("# The database password\nDB_PASSWORD="),
+      "{}",
+      file.as_str()
+    );
+    let parsed = mogh_env_parser::parse_env_file(&file).unwrap();
+    assert_eq!(
+      parsed
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.value.as_str()))
+        .collect::<Vec<_>>(),
+      [("DB_PASSWORD", "p$ss word"), ("DB_USER", "app")]
+    );
   }
 
   #[test]

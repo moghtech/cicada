@@ -20,7 +20,9 @@ pub struct Change {
   /// notified) before, sorted as displayed. An entry Core refused
   /// on the refresh (its grant revoked, the file or environment
   /// gone) is listed too: it left the cache, and loading it again
-  /// returns Core's refusal.
+  /// returns Core's refusal. The list also has an environment stack
+  /// if its environments do not have a secret that its `keys=`
+  /// names. A load of it gives an error until the secret is back.
   pub loaded: Vec<Loaded>,
   /// What caused the refresh that found the change.
   pub trigger: Trigger,
@@ -53,6 +55,10 @@ pub enum Loaded {
   Environments {
     /// The environments, in order.
     environments: Vec<String>,
+    /// The names of the secrets that `keys=` selects, in alphabetical
+    /// sequence. Empty if the entry has all secrets of the
+    /// environments.
+    keys: Vec<String>,
   },
 }
 
@@ -70,8 +76,12 @@ impl std::fmt::Display for Loaded {
         }
         Ok(())
       }
-      Loaded::Environments { environments } => {
-        write!(f, ".env?env={}", environments.join("+"))
+      Loaded::Environments { environments, keys } => {
+        write!(f, ".env?env={}", environments.join("+"))?;
+        if !keys.is_empty() {
+          write!(f, "&keys={}", keys.join(","))?;
+        }
+        Ok(())
       }
     }
   }
@@ -80,13 +90,17 @@ impl std::fmt::Display for Loaded {
 impl Loaded {
   /// The mountpoint of the entry in the declaration to Cicada:
   /// `<filesystem>/<path>` for a file, or `.env` for a stack of
-  /// environments. The device page shows the entry with this
-  /// mountpoint.
+  /// environments. A stack with `keys=` has the names after it, the
+  /// same as in the label of a Periphery mount: `.env (keys=A,B)`.
+  /// The device page shows the entry with this mountpoint.
   pub(crate) fn mountpoint(&self) -> String {
     match self {
       Loaded::File {
         filesystem, path, ..
       } => format!("{filesystem}/{}", path.display()),
+      Loaded::Environments { keys, .. } if !keys.is_empty() => {
+        format!(".env (keys={})", keys.join(","))
+      }
       Loaded::Environments { .. } => String::from(".env"),
     }
   }
@@ -95,7 +109,7 @@ impl Loaded {
   pub(crate) fn environments(&self) -> &[String] {
     match self {
       Loaded::File { environments, .. }
-      | Loaded::Environments { environments } => environments,
+      | Loaded::Environments { environments, .. } => environments,
     }
   }
 }
@@ -347,8 +361,23 @@ mod tests {
   fn display_keeps_environment_paths() {
     let loaded = Loaded::Environments {
       environments: vec!["app/prod".into(), "app2/prod".into()],
+      keys: Vec::new(),
     };
     assert_eq!(loaded.to_string(), ".env?env=app/prod+app2/prod");
+    assert_eq!(loaded.mountpoint(), ".env");
+    // The names of keys=, as the path spells them.
+    let loaded = Loaded::Environments {
+      environments: vec!["app/prod".into()],
+      keys: vec!["DB_PASSWORD".into(), "DB_USER".into()],
+    };
+    assert_eq!(
+      loaded.to_string(),
+      ".env?env=app/prod&keys=DB_PASSWORD,DB_USER"
+    );
+    assert_eq!(
+      loaded.mountpoint(),
+      ".env (keys=DB_PASSWORD,DB_USER)"
+    );
     let loaded = Loaded::File {
       filesystem: "app".into(),
       path: PathBuf::from("config.yaml"),
@@ -418,6 +447,7 @@ mod tests {
       Change {
         loaded: vec![Loaded::Environments {
           environments: vec!["base".into(), "prod".into()],
+          keys: Vec::new(),
         }],
         trigger: Trigger::Reconnect,
       },

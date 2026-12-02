@@ -260,6 +260,7 @@ parses it, `cicada_loader::is_cicada_path` tells one by its scheme):
 ```text
 cicada://my-app/config.yaml?env=app/prod+eu
 cicada://.env?env=app/prod
+cicada://.env?env=app/prod&keys=DB_PASSWORD,DB_USER
 cicada://fs_01K6.../config.yaml
 ```
 
@@ -279,6 +280,14 @@ cicada://fs_01K6.../config.yaml
   later wins on collisions. A file without one loads as written, and
   `.env` needs at least one. Any other parameter is an error, as is a
   path which doesn't hold up, before anything is asked of Core.
+- For `.env`, `keys=` selects the secrets to load, with `,` between
+  their names (`key=` is a second spelling). Cicada sends only these
+  secrets. A change of a different secret does not change the entry
+  and does not give a change notification. If the environments do
+  not have a named secret, the load gives an error. A refresh then
+  drops the entry, and the change notification lists it. `keys=` on
+  a file is an error, because Cicada interpolates a file with all
+  secrets of its environments.
 - Surrounding whitespace is ignored. Core refuses `?`, `+`, `&` and
   `=` in environment names and `?` in filesystem names, so those need
   no escaping. A file or folder may hold a `?` in its name though,

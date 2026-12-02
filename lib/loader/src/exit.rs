@@ -641,6 +641,7 @@ mod tests {
         loaded: vec![
           Loaded::Environments {
             environments: vec!["app/prod".into()],
+            keys: Vec::new(),
           },
           Loaded::File {
             filesystem: "app".into(),

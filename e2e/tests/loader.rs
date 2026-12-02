@@ -10,6 +10,7 @@
 
 use std::{
   collections::BTreeMap,
+  hash::{Hash as _, Hasher as _},
   path::PathBuf,
   process::{Child, Command, Stdio},
   time::Duration,
@@ -28,6 +29,10 @@ const SECS: Duration = Duration::from_secs(1);
 /// The file as one `cicada://` path, the form a `mogh_config` path
 /// list takes: the same file and environment as the split arguments.
 const CICADA_PATH: &str = "cicada://app/config.yaml?env=app/prod";
+
+/// The environment stack with one secret selected, as the canonical
+/// spelling writes it (the example names a reloaded entry so).
+const KEYED_PATH: &str = "cicada://.env?env=app/prod&keys=API_TOKEN";
 
 /// How a run is configured, beyond the shared environment.
 #[derive(Default, Clone, Copy)]
@@ -812,6 +817,148 @@ fn loads_and_follows_changes() {
   );
   drop(scoped);
 
+  // ==== keys=: the stack has only the named secrets, and follows only them ====
+  let api_token = core
+    .write_raw(
+      "CreateSecret",
+      json!({ "name": "API_TOKEN", "environment": prod["id"], "data": "t1" }),
+    )
+    .unwrap()["id"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  // The env file Cicada writes for the keys, as the example hashes
+  // what it loads.
+  let keyed_file = || {
+    core
+      .read_raw(
+        "GetEnvironmentEnvFile",
+        json!({ "environments": ["app/prod"], "keys": ["API_TOKEN"] }),
+      )
+      .ok()
+      .and_then(|res| res["env_file"].as_str().map(hash))
+  };
+  let mut keyed = Watch::start(
+    &core,
+    "loader-keys",
+    &onboarding_key,
+    WatchOptions {
+      args: Some(&[".env", KEYED_PATH, "--env", "app/prod"]),
+      ..Default::default()
+    },
+  );
+  let loaded = wait::until(90 * SECS, SECS / 2, || {
+    let hashes = keyed.hashes();
+    (hashes.contains_key(".env")
+      && hashes.contains_key(KEYED_PATH)
+      && keyed.log().contains("watching for changes"))
+    .then_some(hashes)
+  });
+  checks.check(
+    "keys=: the run loads the full stack and the stack of one secret",
+    loaded.is_some(),
+    || tail(keyed.log()),
+  );
+  let first = loaded.unwrap_or_default();
+  let last = |hashes: &BTreeMap<String, Vec<String>>, path: &str| {
+    hashes.get(path).and_then(|h| h.last()).cloned()
+  };
+  let expected = keyed_file();
+  checks.check(
+    "keys=: the loader gets only the named secret, the same env file Cicada writes for these keys",
+    expected.is_some()
+      && last(&first, KEYED_PATH) == expected
+      && last(&first, ".env") != expected,
+    || format!("{expected:?}\n{first:?}"),
+  );
+  let d = device("loader-keys");
+  checks.check(
+    "keys=: the device page shows the stack of one secret as a mount of its own",
+    d.as_ref().is_some_and(|d| {
+      d["mounts"].as_array().is_some_and(|mounts| {
+        mounts.iter().any(|m| m["mountpoint"] == ".env")
+          && mounts
+            .iter()
+            .any(|m| m["mountpoint"] == ".env (keys=API_TOKEN)")
+      })
+    }),
+    || format!("{d:?}"),
+  );
+  // A different secret changes: the full stack reloads, the keyed
+  // one does not change.
+  core
+    .write_raw(
+      "UpdateSecretData",
+      json!({ "id": db_password, "data": "pw-keys", "checkpoint_name": null, "checkpoint_description": null }),
+    )
+    .unwrap();
+  let reloaded = wait::until(60 * SECS, SECS / 2, || {
+    let hashes = keyed.hashes();
+    hashes.get(".env").is_some_and(|h| h.len() >= 2).then_some(hashes)
+  });
+  let log = keyed.log();
+  checks.check(
+    "keys=: a change of a different secret gives no change of the keyed stack",
+    reloaded.as_ref().is_some_and(|hashes| {
+      hashes.get(KEYED_PATH).is_some_and(|h| h.len() == 1)
+    }) && log.contains("[change]")
+      && !log
+        .lines()
+        .any(|line| line.contains("[change]") && line.contains("keys=")),
+    || tail(log.clone()),
+  );
+  // The named secret changes: the keyed stack reloads with it.
+  core
+    .write_raw(
+      "UpdateSecretData",
+      json!({ "id": api_token, "data": "t2", "checkpoint_name": null, "checkpoint_description": null }),
+    )
+    .unwrap();
+  let reloaded = wait::until(60 * SECS, SECS / 2, || {
+    let hashes = keyed.hashes();
+    hashes
+      .get(KEYED_PATH)
+      .is_some_and(|h| h.len() >= 2)
+      .then_some(hashes)
+  });
+  let expected = keyed_file();
+  checks.check(
+    "keys=: a change of the named secret changes the keyed stack, to what Cicada writes now",
+    reloaded.as_ref().is_some_and(|hashes| {
+      last(hashes, KEYED_PATH) == expected
+        && last(hashes, KEYED_PATH) != last(&first, KEYED_PATH)
+    }) && keyed.running(),
+    || format!("{expected:?}\n{}", tail(keyed.log())),
+  );
+  drop(keyed);
+  // A name that the environments do not have: the load gives an
+  // error that names it.
+  let mut missing = Watch::start(
+    &core,
+    "loader-keys-missing",
+    &onboarding_key,
+    WatchOptions {
+      args: Some(&["cicada://.env?env=app/prod&keys=API_TOKEN,NOPE"]),
+      ..Default::default()
+    },
+  );
+  let code = missing.wait_exit(90 * SECS);
+  let log = missing.log();
+  checks.check(
+    "keys=: a name with no secret is an error of the load, which names it",
+    code.is_some_and(|code| code != 0)
+      && log.contains("The environments app/prod have no secret \"NOPE\""),
+    || format!("{code:?}\n{}", tail(log.clone())),
+  );
+  drop(missing);
+
   drop(core);
   checks.finish();
+}
+
+/// The hash the `watch` example prints for what it loaded.
+fn hash(contents: &str) -> String {
+  let mut hasher = std::hash::DefaultHasher::new();
+  contents.hash(&mut hasher);
+  format!("{:016x}", hasher.finish())
 }

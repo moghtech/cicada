@@ -170,9 +170,19 @@ fn main() -> anyhow::Result<()> {
           } => {
             (format!("{filesystem}/{}", path.display()), environments)
           }
-          cicada_loader::Loaded::Environments { environments } => {
-            (String::from(".env"), environments)
-          }
+          // A stack with keys= is loaded as the `cicada://` path that
+          // the example got: the change names it the same.
+          cicada_loader::Loaded::Environments {
+            environments,
+            keys,
+          } if !keys.is_empty() => (
+            format!("{}//{loaded}", cicada_loader::SCHEME),
+            environments,
+          ),
+          cicada_loader::Loaded::Environments {
+            environments,
+            ..
+          } => (String::from(".env"), environments),
           _ => continue,
         };
         report(&path, environments, "")?;

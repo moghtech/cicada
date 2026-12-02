@@ -23,6 +23,10 @@
 //! is remembered with the refused fetch's ticket, so a load that
 //! started before the refusal (and fetched what Core served then)
 //! does not cache it again.
+//!
+//! The cache also drops an environment stack if its environments do
+//! not have a secret that its `keys=` names
+//! ([MissingSecrets](crate::env::MissingSecrets)).
 
 use std::{
   collections::{HashMap, HashSet},
@@ -55,7 +59,10 @@ use cicada_client::{
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
-use crate::{Loaded, env::EnvVar};
+use crate::{
+  Loaded,
+  env::{EnvVar, lacks_secrets},
+};
 
 /// One loaded thing: a file interpolated with a stack of
 /// environments, or a stack of environments itself. The
@@ -72,15 +79,17 @@ pub(crate) enum Key {
   },
   Env {
     environments: Vec<String>,
+    /// The names of `keys=`, in alphabetical sequence, each one
+    /// time. Empty for all secrets of the environments.
+    keys: Vec<String>,
   },
 }
 
 impl Key {
   pub(crate) fn environments(&self) -> &[String] {
     match self {
-      Key::File { environments, .. } | Key::Env { environments } => {
-        environments
-      }
+      Key::File { environments, .. }
+      | Key::Env { environments, .. } => environments,
     }
   }
 
@@ -95,8 +104,9 @@ impl Key {
         path: path.clone(),
         environments: environments.clone(),
       },
-      Key::Env { environments } => Loaded::Environments {
+      Key::Env { environments, keys } => Loaded::Environments {
         environments: environments.clone(),
+        keys: keys.clone(),
       },
     }
   }
@@ -234,6 +244,14 @@ fn refused(e: &anyhow::Error) -> bool {
   }
 }
 
+/// Tells if the device cannot get the entry: Cicada rejects it
+/// ([refused]), or its environments do not have a secret that its
+/// `keys=` names ([MissingSecrets](crate::env::MissingSecrets)). The
+/// cache drops such an entry.
+fn gone(e: &anyhow::Error) -> bool {
+  refused(e) || lacks_secrets(e)
+}
+
 /// Which entries a burst of notifications concerns, mirroring how
 /// periphery routes change events to its mounts: filesystem events
 /// reach the files of that filesystem, environment events every
@@ -285,20 +303,57 @@ pub(crate) trait Fetch {
   /// reference, then the node by its path, reading no contents.
   /// None of it is audited.
   fn file_metadata(&self, key: &Key) -> anyhow::Result<FileMetadata>;
+  /// The env file of the environments, as Cicada writes it, with
+  /// all secrets.
   fn env_file(
     &self,
     environments: &[String],
   ) -> anyhow::Result<Zeroizing<String>>;
+  /// The secrets of the environments. With `keys`, Cicada sends only
+  /// the secrets that `keys` names ([GetEnvironmentSecrets]).
+  /// [fetch_env_vars] also does the selection on the device.
   fn env_vars(
     &self,
     environments: &[String],
+    keys: &[String],
   ) -> anyhow::Result<Vec<EnvVar>>;
   /// `(fingerprint, volatile)`, see
-  /// [GetEnvironmentsFingerprint].
+  /// [GetEnvironmentsFingerprint]. With `keys`, a change of a
+  /// different local secret does not move the fingerprint.
   fn fingerprint(
     &self,
     environments: &[String],
+    keys: &[String],
   ) -> anyhow::Result<(String, bool)>;
+}
+
+/// The secrets of an environment stack: all secrets of the
+/// environments, or only the secrets that `keys` names. A name that
+/// has no secret gives the error
+/// [MissingSecrets](crate::env::MissingSecrets).
+pub(crate) fn fetch_env_vars(
+  fetch: &impl Fetch,
+  environments: &[String],
+  keys: &[String],
+) -> anyhow::Result<Vec<EnvVar>> {
+  let vars = fetch.env_vars(environments, keys)?;
+  crate::env::select(vars, environments, keys)
+}
+
+/// The env file of an environment stack. With no `keys`, it is the
+/// env file of Cicada. With `keys`, the loader writes the file from
+/// the selected secrets ([fetch_env_vars], [crate::env::render]),
+/// because the env file of Cicada does not tell which names have no
+/// secret.
+pub(crate) fn fetch_env_file(
+  fetch: &impl Fetch,
+  environments: &[String],
+  keys: &[String],
+) -> anyhow::Result<Zeroizing<String>> {
+  if keys.is_empty() {
+    return fetch.env_file(environments);
+  }
+  crate::env::render(&fetch_env_vars(fetch, environments, keys)?)
 }
 
 /// Through the device ([Device::request]): while Core refuses it,
@@ -327,15 +382,17 @@ impl Fetch for Device {
   fn env_vars(
     &self,
     environments: &[String],
+    keys: &[String],
   ) -> anyhow::Result<Vec<EnvVar>> {
-    self.request(|client| client.env_vars(environments))
+    self.request(|client| client.env_vars(environments, keys))
   }
 
   fn fingerprint(
     &self,
     environments: &[String],
+    keys: &[String],
   ) -> anyhow::Result<(String, bool)> {
-    self.request(|client| client.fingerprint(environments))
+    self.request(|client| client.fingerprint(environments, keys))
   }
 }
 
@@ -445,13 +502,14 @@ impl Fetch for CicadaClient {
   fn env_vars(
     &self,
     environments: &[String],
+    keys: &[String],
   ) -> anyhow::Result<Vec<EnvVar>> {
     Ok(
       self
         .read(GetEnvironmentSecrets {
           environments: environments.to_vec(),
           local_only: false,
-          keys: Vec::new(),
+          keys: keys.to_vec(),
         })
         .context("Failed to get the environments' secrets")?
         .into_iter()
@@ -467,11 +525,12 @@ impl Fetch for CicadaClient {
   fn fingerprint(
     &self,
     environments: &[String],
+    keys: &[String],
   ) -> anyhow::Result<(String, bool)> {
     let res = self
       .read(GetEnvironmentsFingerprint {
         environments: environments.to_vec(),
-        keys: Vec::new(),
+        keys: keys.to_vec(),
       })
       .context("Failed to get the environments' fingerprint")?;
     Ok((res.fingerprint, res.volatile))
@@ -733,7 +792,7 @@ impl Cache {
       match self.refresh_one(fetch, key, ticket) {
         Ok(true) => refreshed.changed.push(key.loaded()),
         Ok(false) => {}
-        Err(e) if refused(&e) => {
+        Err(e) if gone(&e) => {
           let dropped = self.evict_refused(key, ticket, &e);
           if dropped.is_empty() {
             continue;
@@ -741,6 +800,11 @@ impl Cache {
           if device_refused(&e) {
             warn!(
               "Core refused this device, dropped every loaded entry from the cache: loading one again asks Core | {e:#}"
+            );
+          } else if lacks_secrets(&e) {
+            warn!(
+              "{} lost a secret that keys= names, dropped it from the cache: loading it again asks Core | {e:#}",
+              key.loaded()
             );
           } else {
             warn!(
@@ -779,7 +843,7 @@ impl Cache {
   }
 
   /// A load which fetched `key` under `ticket` failed with `e`:
-  /// when it is Core refusing the entry ([refused]), the entry is
+  /// when it is Core refusing the entry ([gone]), the entry is
   /// dropped as a refresh drops it ([Self::evict_refused]: every
   /// entry, where Core refused the device itself), so the cache
   /// doesn't serve it once the link is back, before the refresh which
@@ -791,7 +855,7 @@ impl Cache {
     ticket: Ticket,
     e: &anyhow::Error,
   ) -> bool {
-    refused(e) && !self.evict_refused(key, ticket, e).is_empty()
+    gone(e) && !self.evict_refused(key, ticket, e).is_empty()
   }
 
   /// Drops what Core's refusal `e` of `key`, fetched under `ticket`,
@@ -862,8 +926,9 @@ impl Cache {
         let (fingerprint, volatile) = if environments.is_empty() {
           (None, false)
         } else {
+          // A file is interpolated with all secrets.
           let (fingerprint, volatile) =
-            fetch.fingerprint(environments)?;
+            fetch.fingerprint(environments, &[])?;
           (Some(fingerprint), volatile)
         };
         let inputs = FileInputs {
@@ -908,9 +973,9 @@ impl Cache {
         }
         Ok(changed)
       }
-      Key::Env { environments } => {
+      Key::Env { environments, keys } => {
         let (fingerprint, volatile) =
-          fetch.fingerprint(environments)?;
+          fetch.fingerprint(environments, keys)?;
         let (want_file, want_vars) = match self.lock().get(key) {
           Some(Entry::Env {
             fingerprint: cached,
@@ -931,12 +996,24 @@ impl Cache {
           }
           _ => return Ok(false),
         };
-        let env_file = want_file
-          .then(|| fetch.env_file(environments))
-          .transpose()?;
-        let vars = want_vars
-          .then(|| fetch.env_vars(environments))
-          .transpose()?;
+        let (env_file, vars) = if keys.is_empty() {
+          (
+            want_file
+              .then(|| fetch.env_file(environments))
+              .transpose()?,
+            want_vars
+              .then(|| fetch.env_vars(environments, keys))
+              .transpose()?,
+          )
+        } else {
+          // One read for the two forms: the loader writes the env
+          // file from the selected secrets.
+          let vars = fetch_env_vars(fetch, environments, keys)?;
+          let env_file = want_file
+            .then(|| crate::env::render(&vars))
+            .transpose()?;
+          (env_file, want_vars.then_some(vars))
+        };
         let mut entries = self.lock();
         let Some(Entry::Env {
           fingerprint: cached_fingerprint,
@@ -1120,13 +1197,20 @@ mod tests {
       Ok(Zeroizing::new(self.env_file.borrow().clone()))
     }
 
-    fn env_vars(&self, _: &[String]) -> anyhow::Result<Vec<EnvVar>> {
+    /// As Cicada answers: with `keys`, only the named secrets that
+    /// are there.
+    fn env_vars(
+      &self,
+      _: &[String],
+      keys: &[String],
+    ) -> anyhow::Result<Vec<EnvVar>> {
       *self.fetches.borrow_mut() += 1;
       Ok(
         self
           .vars
           .borrow()
           .iter()
+          .filter(|(name, _)| keys.is_empty() || keys.contains(name))
           .map(|(name, value)| EnvVar {
             name: name.clone(),
             value: Zeroizing::new(value.clone()),
@@ -1136,13 +1220,28 @@ mod tests {
       )
     }
 
+    /// The fingerprint the test sets. With `keys`, as Cicada makes
+    /// it: only the named secrets are a part of it.
     fn fingerprint(
       &self,
       _: &[String],
+      keys: &[String],
     ) -> anyhow::Result<(String, bool)> {
       *self.fingerprints.borrow_mut() += 1;
       self.refusal()?;
-      Ok(self.fingerprint.borrow().clone())
+      let (fingerprint, volatile) = self.fingerprint.borrow().clone();
+      if keys.is_empty() {
+        return Ok((fingerprint, volatile));
+      }
+      let named = self
+        .vars
+        .borrow()
+        .iter()
+        .filter(|(name, _)| keys.contains(name))
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join(";");
+      Ok((named, volatile))
     }
   }
 
@@ -1157,6 +1256,7 @@ mod tests {
   fn env_key() -> Key {
     Key::Env {
       environments: vec!["base".into(), "prod".into()],
+      keys: Vec::new(),
     }
   }
 
@@ -1655,15 +1755,17 @@ mod tests {
     fn env_vars(
       &self,
       environments: &[String],
+      keys: &[String],
     ) -> anyhow::Result<Vec<EnvVar>> {
-      self.ask(|fake| fake.env_vars(environments))
+      self.ask(|fake| fake.env_vars(environments, keys))
     }
 
     fn fingerprint(
       &self,
       environments: &[String],
+      keys: &[String],
     ) -> anyhow::Result<(String, bool)> {
-      self.ask(|fake| fake.fingerprint(environments))
+      self.ask(|fake| fake.fingerprint(environments, keys))
     }
   }
 
@@ -1828,5 +1930,129 @@ mod tests {
     assert!(cache.cached_env_file(&env_key()).is_some());
     assert_eq!(cache.cached_env_vars(&env_key()).unwrap().len(), 1);
     assert_eq!(cache.keys().len(), 1);
+  }
+
+  /// A stack with `keys=` gets only the named secrets, in its two
+  /// forms. A change of a different secret does not move its
+  /// fingerprint: the refresh does not read the secrets, and the
+  /// entry does not change. A change of a named secret changes it.
+  /// If a named secret goes, the refresh drops the entry, as for a
+  /// refusal of Cicada, and the change lists it.
+  #[test]
+  fn a_keyed_stack_follows_only_its_secrets() {
+    let fake = Fake::default();
+    *fake.vars.borrow_mut() =
+      vec![("A".into(), "1".into()), ("B".into(), "2".into())];
+    let environments = vec!["prod".to_string()];
+    let keys = vec!["A".to_string()];
+    let key = Key::Env {
+      environments: environments.clone(),
+      keys: keys.clone(),
+    };
+    let vars = fetch_env_vars(&fake, &environments, &keys).unwrap();
+    assert_eq!(
+      vars.iter().map(|var| var.name.as_str()).collect::<Vec<_>>(),
+      ["A"]
+    );
+    let file = fetch_env_file(&fake, &environments, &keys).unwrap();
+    assert_eq!(file.as_str(), "A=1\n");
+    // The env file of Cicada is not read for keys=.
+    assert_eq!(*fake.fetches.borrow(), 2);
+    let cache = Cache::default();
+    cache.store_env(
+      key.clone(),
+      cache.ticket(),
+      EnvForm::File,
+      Some(file),
+      None,
+    );
+    cache.store_env(
+      key.clone(),
+      cache.ticket(),
+      EnvForm::Vars,
+      None,
+      Some(vars),
+    );
+    let keyed = std::slice::from_ref(&key);
+    // The first pass reads one time for the two forms, and finds
+    // nothing new.
+    assert!(cache.refresh(&fake, keyed).changed.is_empty());
+    assert_eq!(*fake.fetches.borrow(), 3);
+
+    // A different secret changes: no read, no change.
+    fake.vars.borrow_mut()[1].1 = "3".into();
+    assert!(cache.refresh(&fake, keyed).changed.is_empty());
+    assert_eq!(*fake.fetches.borrow(), 3);
+
+    // The named secret changes: one read, a change, the two forms
+    // with the new value.
+    fake.vars.borrow_mut()[0].1 = "4".into();
+    let refreshed = cache.refresh(&fake, keyed);
+    assert_eq!(refreshed.changed, [key.loaded()]);
+    assert_eq!(*fake.fetches.borrow(), 4);
+    assert_eq!(
+      cache.cached_env_file(&key).unwrap().as_str(),
+      "A=4\n"
+    );
+    assert_eq!(
+      cache.cached_env_vars(&key).unwrap()[0].value.as_str(),
+      "4"
+    );
+
+    // The named secret goes: the entry is dropped and listed.
+    fake.vars.borrow_mut().remove(0);
+    let refreshed = cache.refresh(&fake, keyed);
+    assert_eq!(refreshed.changed, [key.loaded()]);
+    assert_eq!(refreshed.evicted, std::slice::from_ref(&key));
+    assert!(refreshed.failed.is_empty());
+    assert!(cache.keys().is_empty());
+    // A load of it gives the error, which names what is missing.
+    let e = fetch_env_file(&fake, &environments, &keys).unwrap_err();
+    assert!(lacks_secrets(&e));
+    assert_eq!(
+      e.to_string(),
+      "The environments prod have no secret \"A\" | add the secret in Cicada, or correct keys="
+    );
+    // A load which gets the error drops a cached entry.
+    let ticket = cache.ticket();
+    cache.store_env(
+      key.clone(),
+      ticket,
+      EnvForm::File,
+      Some(Zeroizing::new("A=4\n".into())),
+      None,
+    );
+    assert!(cache.refused_load(&key, cache.ticket(), &e));
+    assert!(cache.keys().is_empty());
+  }
+
+  /// Two stacks of the same environments, one with `keys=`, are two
+  /// entries, declared under two mountpoints.
+  #[test]
+  fn a_keyed_stack_is_an_entry_of_its_own() {
+    let cache = Cache::default();
+    let keyed = Key::Env {
+      environments: vec!["prod".into()],
+      keys: vec!["A".into(), "B".into()],
+    };
+    let all = Key::Env {
+      environments: vec!["prod".into()],
+      keys: Vec::new(),
+    };
+    for key in [&keyed, &all] {
+      assert!(cache.store_env(
+        key.clone(),
+        cache.ticket(),
+        EnvForm::File,
+        Some(Zeroizing::new(String::new())),
+        None,
+      ));
+    }
+    let mountpoints = cache
+      .mount_infos()
+      .into_iter()
+      .map(|mount| mount.mountpoint)
+      .collect::<Vec<_>>();
+    assert_eq!(mountpoints, [".env", ".env (keys=A,B)"]);
   }
 }

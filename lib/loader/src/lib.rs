@@ -25,7 +25,9 @@
 //! parents, so `app/prod` alone covers `app` too; `+` layers several
 //! in order, later wins (a child always over its ancestors). The
 //! reserved path `.env` is the environments themselves, rendered as
-//! an env file.
+//! an env file. For `.env`, `&keys=DB_PASSWORD,DB_USER` loads only
+//! the named secrets, and a change of a different secret does not
+//! change the entry.
 //!
 //! ```no_run
 //! # fn main() -> anyhow::Result<()> {
@@ -287,7 +289,7 @@ pub fn load(
 ) -> anyhow::Result<String> {
   let target = Target::parse(path)
     .with_context(|| format!("Invalid path {path:?}"))?;
-  load_target(&target, environments)
+  load_target(&target, environments, Vec::new())
 }
 
 /// [load] read into `T` by the file's format, the way `mogh_config`
@@ -315,18 +317,22 @@ pub fn load_as<T: DeserializeOwned>(
 ) -> anyhow::Result<T> {
   let target = Target::parse(path)
     .with_context(|| format!("Invalid path {path:?}"))?;
-  load_target_as(&target, environments)
+  load_target_as(&target, environments, Vec::new())
 }
 
-/// [load] of a parsed path, see there.
+/// [load] of a parsed path, see there. `keys` selects the secrets
+/// of `.env` ([CicadaPath::keys]). [CicadaPath::parse] rejects
+/// `keys=` on a file.
 pub(crate) fn load_target(
   target: &Target,
   environments: Vec<String>,
+  keys: Vec<String>,
 ) -> anyhow::Result<String> {
   let loader = loader()?;
   match target {
-    Target::EnvFile => loader.load_env_file(environments),
+    Target::EnvFile => loader.load_env_file(environments, keys),
     Target::File { filesystem, path } => {
+      debug_assert!(keys.is_empty(), "keys= on a file");
       loader.load_file(Key::File {
         filesystem: filesystem.clone(),
         path: path.clone(),
@@ -344,14 +350,16 @@ pub(crate) fn load_target(
 pub(crate) fn load_target_as<T: DeserializeOwned>(
   target: &Target,
   environments: Vec<String>,
+  keys: Vec<String>,
 ) -> anyhow::Result<T> {
   let loader = loader()?;
   match target {
     Target::EnvFile => {
-      let file = loader.env_file(environments.clone())?;
+      let file = loader.env_file(environments.clone(), keys)?;
       env::deserialize_env(&environments, &file)
     }
     Target::File { filesystem, path } => {
+      debug_assert!(keys.is_empty(), "keys= on a file");
       let contents = Zeroizing::new(loader.load_file(Key::File {
         filesystem: filesystem.clone(),
         path: path.clone(),
@@ -528,6 +536,11 @@ impl Loader {
         warn!(
           "Core refused this device, dropped every loaded entry from the cache | {e:#}"
         );
+      } else if env::lacks_secrets(e) {
+        warn!(
+          "{} lost a secret that keys= names, dropped it from the cache | {e:#}",
+          key.loaded()
+        );
       } else {
         warn!(
           "Core refused {}, dropped it from the cache | {e:#}",
@@ -565,8 +578,9 @@ impl Loader {
   fn load_env_file(
     &self,
     environments: Vec<String>,
+    keys: Vec<String>,
   ) -> anyhow::Result<String> {
-    Ok(self.env_file(environments)?.to_string())
+    Ok(self.env_file(environments, keys)?.to_string())
   }
 
   /// The environments in `.env` syntax, in a buffer zeroized when
@@ -575,19 +589,22 @@ impl Loader {
   fn env_file(
     &self,
     environments: Vec<String>,
+    keys: Vec<String>,
   ) -> anyhow::Result<Zeroizing<String>> {
     no_environments(&environments)?;
-    let key = Key::Env { environments };
+    let key = Key::Env {
+      environments,
+      keys: keys.clone(),
+    };
     if self.cache_serves()
       && let Some(contents) = self.cache.cached_env_file(&key)
     {
       return Ok(contents);
     }
     let ticket = self.cache.ticket();
-    let contents = self
-      .device
-      .env_file(key.environments())
-      .inspect_err(|e| self.refused(&key, ticket, e))?;
+    let contents =
+      cache::fetch_env_file(&*self.device, key.environments(), &keys)
+        .inspect_err(|e| self.refused(&key, ticket, e))?;
     if self.cache.store_env(
       key.clone(),
       ticket,
@@ -603,19 +620,22 @@ impl Loader {
   fn load_env_vars(
     &self,
     environments: Vec<String>,
+    keys: Vec<String>,
   ) -> anyhow::Result<Vec<EnvVar>> {
     no_environments(&environments)?;
-    let key = Key::Env { environments };
+    let key = Key::Env {
+      environments,
+      keys: keys.clone(),
+    };
     if self.cache_serves()
       && let Some(vars) = self.cache.cached_env_vars(&key)
     {
       return Ok(vars);
     }
     let ticket = self.cache.ticket();
-    let vars = self
-      .device
-      .env_vars(key.environments())
-      .inspect_err(|e| self.refused(&key, ticket, e))?;
+    let vars =
+      cache::fetch_env_vars(&*self.device, key.environments(), &keys)
+        .inspect_err(|e| self.refused(&key, ticket, e))?;
     if self.cache.store_env(
       key.clone(),
       ticket,
