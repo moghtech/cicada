@@ -1452,6 +1452,7 @@ mod connection_tests {
       .read(crate::api::read::GetEnvironmentEnvFile {
         environments: vec!["e".repeat(MAX_MESSAGE_BYTES)],
         local_only: false,
+        keys: Vec::new(),
       })
       .await
       .unwrap_err();

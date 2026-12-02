@@ -20,9 +20,10 @@ services:
       ## the secret driver through a socket in this directory. A
       ## container with this bind can add plugins to the engine.
       - /run/docker/plugins:/run/docker/plugins
-      ## The engine of the node. `service=` hooks use it to restart
-      ## a service. This bind gives control of the engine and of the
-      ## swarm, also with `:ro`.
+      ## The engine of the node. Periphery uses it to restart a
+      ## service, and to read the list of the secrets of the swarm.
+      ## This bind gives control of the engine and of the swarm, also
+      ## with `:ro`.
       - /var/run/docker.sock:/var/run/docker.sock:ro
       ## Optional: Mount an additional root CA to trust
       # - /path/to/root_ca.crt:/usr/local/share/ca-certificates/root_ca.crt
@@ -30,23 +31,17 @@ services:
       - cicada_onboarding_key
     environment:
       CICADA_ADDRESS: https://cicada.example.com
-      ## The files of these mounts are the values of the secrets. If
-      ## Cicada rejects a mount, only the secrets of that mount are
-      ## not available. A filesystem mount with `env=` also uses
-      ## that environment.
-      CICADA_ENVIRONMENTS: "my-environment|kind=dir"
-      CICADA_FILESYSTEMS: "my-filesystem|env=my-environment"
       ## Onboarding: Each manager node onboards as a different device.
       CICADA_ONBOARDING_KEY_FILE: /run/secrets/cicada_onboarding_key
       CICADA_DEVICE_NAME: "swarm-{{.Node.Hostname}}"
       ## The name of the secret driver that this Periphery is. A
       ## secret with this name as its `driver` gets its value from
-      ## this Periphery.
+      ## this Periphery. The labels of the secret give its source:
+      ## `cicada.environment` with `cicada.secret`, or
+      ## `cicada.filesystem` with `cicada.file`. With the label
+      ## `cicada.restart: "true"`, Periphery restarts the services
+      ## that use the secret when the secret gets a new value.
       CICADA_SWARM_SECRET_DRIVER: cicada
-      ## Restart a service when the contents of its mounts change.
-      ## The new tasks get the new contents. The name of a service
-      ## in a stack is <stack>_<service>.
-      # CICADA_HOOKS: "my-environment,my-filesystem|service=my-stack_my-app"
     deploy:
       ## One task on each manager node. The manager that is the
       ## leader gets the values of the secrets from its Periphery.
@@ -67,7 +62,9 @@ services:
         delay: 5s
 
 secrets:
-  ## The onboarding key. Make this secret before you deploy the stack:
+  ## The onboarding key of the manager nodes. Its groups must give
+  ## access to the source of each secret of this driver. Make this
+  ## secret before you deploy the stack:
   ## printf '%s' 'O_..._O' | docker secret create cicada_onboarding_key -
   cicada_onboarding_key:
     external: true

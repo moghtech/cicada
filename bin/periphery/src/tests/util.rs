@@ -22,11 +22,31 @@ use crate::{
 /// behind). Tests run in parallel, so `name` must be unique across
 /// the crate: callers prefix it with their module.
 pub fn temp_root(name: &str) -> PathBuf {
-  let root = std::env::temp_dir()
-    .join(format!("cicada-{name}-{}", std::process::id()));
+  let root =
+    temp_base().join(format!("cicada-{name}-{}", std::process::id()));
   let _ = remove_tree(&root);
   std::fs::create_dir_all(&root).unwrap();
   root
+}
+
+/// Gets the directory for the directories of [temp_root]. Periphery
+/// keeps each mount on a tmpfs, and a test cannot mount one. The
+/// result is the temp dir of the system if it is a tmpfs, and
+/// `/dev/shm` if not. With no tmpfs, the result is the temp dir, and
+/// the tests that write a mount stop with an error.
+fn temp_base() -> PathBuf {
+  let ram = |path: &Path| {
+    Dir::open(path).is_ok_and(|dir| {
+      crate::filesystem::target::on_tmpfs(dir.as_file())
+        .unwrap_or(false)
+    })
+  };
+  let temp = std::env::temp_dir();
+  let shm = PathBuf::from("/dev/shm");
+  if !ram(&temp) && ram(&shm) {
+    return shm;
+  }
+  temp
 }
 
 /// Removes `root` with everything below it, making every directory

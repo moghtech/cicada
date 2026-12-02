@@ -13,13 +13,13 @@ use super::{HookChange, HookTrigger, MountRef};
 
 /// A wave runs at the latest this many debounces after its first
 /// change, however many changes keep arriving.
-pub(super) const MAX_WAIT_FACTOR: u32 = 5;
+pub(crate) const MAX_WAIT_FACTOR: u32 = 5;
 /// The first retry's delay; each further one doubles it.
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// A debounce beyond this is a typo; keeps the instant arithmetic
 /// below from ever overflowing.
-const MAX_DEBOUNCE: Duration = Duration::from_secs(3600);
+pub(crate) const MAX_DEBOUNCE: Duration = Duration::from_secs(3600);
 
 pub(super) struct SlotConfig {
   pub debounce: Duration,

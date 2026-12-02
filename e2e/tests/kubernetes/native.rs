@@ -82,6 +82,18 @@ spec:
     spec:
       containers:
         - { name: app, image: rancher/mirrored-pause:3.6 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: picker, namespace: cicada-e2e }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: picker } }
+  template:
+    metadata: { labels: { app: picker } }
+    spec:
+      containers:
+        - { name: app, image: rancher/mirrored-pause:3.6 }
 "#;
 
 /// The Role with `patch` on secrets and configmaps, as the docs ship
@@ -102,9 +114,11 @@ rules:
 /// An environment `app/prod` with secrets and a filesystem
 /// `app-config` with files, a policy granting both to the group
 /// `k8s`. Returns the ids the tests change later: the `DB_PASSWORD`
-/// and `API_KEY` secrets, the `config.yaml` node, the `certs` folder.
+/// and `API_KEY` secrets, the `SHARED` secret of the parent
+/// environment, the `config.yaml` node, the `certs` folder.
 struct Fixtures {
   prod: String,
+  shared: String,
   db_password: String,
   api_key: String,
   config_yaml: String,
@@ -135,7 +149,7 @@ fn fixtures(core: &Core, with_filesystem: bool) -> Fixtures {
       .unwrap()
       .to_string()
   };
-  secret("SHARED", &app["id"], "parent");
+  let shared = secret("SHARED", &app["id"], "parent");
   let db_password = secret("DB_PASSWORD", &prod["id"], "pw1");
   let api_key = secret("API_KEY", &prod["id"], "k1");
   secret("nested/name", &prod["id"], "folded");
@@ -193,6 +207,7 @@ fn fixtures(core: &Core, with_filesystem: bool) -> Fixtures {
     .unwrap();
   Fixtures {
     prod: prod["id"].as_str().unwrap().to_string(),
+    shared,
     db_password,
     api_key,
     config_yaml,
@@ -242,9 +257,9 @@ fn secrets_configmaps_and_rollouts() {
   let config = |secret: &str| {
     format!(
       "default_sync_interval = \"60s\"\nhook_debounce_ms = 500\nonboarding_key = {onboarding_key:?}\n\
-       environments = [\"app/prod|kind=kubernetes|secret={secret}|namespace={NAMESPACE}\"]\n\
+       environments = [\n  \"app/prod|kind=kubernetes|secret={secret}|namespace={NAMESPACE}\",\n  \"app/prod|kind=kubernetes|secret=picked|keys=DB_PASSWORD,API_KEY|namespace={NAMESPACE}\",\n]\n\
        filesystems = [\n  \"app-config|kind=kubernetes|configmap=app-config|env=app/prod|namespace={NAMESPACE}\",\n  \"app-config|kind=kubernetes|secret=app-certs|path=certs|namespace={NAMESPACE}\",\n]\n\
-       hooks = [\"app/prod|rollout=deployment/app|namespace={NAMESPACE}\", \"app-config|rollout=deployment/config-reader|namespace={NAMESPACE}\"]\n\
+       hooks = [\"app/prod|rollout=deployment/app|namespace={NAMESPACE}\", \"app-config|rollout=deployment/config-reader|namespace={NAMESPACE}\", \"{NAMESPACE}/picked|rollout=deployment/picker|namespace={NAMESPACE}\"]\n\
        kubernetes_api = {api:?}\nkubernetes_token_path = {:?}\nkubernetes_ca_path = {:?}\nkubernetes_namespace = {NAMESPACE:?}\n",
       token.display().to_string(),
       ca.display().to_string()
@@ -308,6 +323,77 @@ fn secrets_configmaps_and_rollouts() {
     "a fresh Secret on the first sync runs no rollout",
     cluster.restarted_at(NAMESPACE, "app").is_empty(),
     || cluster.restarted_at(NAMESPACE, "app"),
+  );
+
+  // ==== a Secret with only the secrets that keys= names ====
+  // The data of the Secret `picked`, and whether a revocation
+  // emptied it.
+  let picked = || {
+    let (object, data) =
+      cluster.secret(NAMESPACE, "picked").ok().flatten()?;
+    let revoked = object["metadata"]["annotations"]
+      ["cicada.moghtech.com/revoked"]
+      .is_string();
+    Some((object, data, revoked))
+  };
+  let pairs = |pairs: &[(&str, &str)]| {
+    pairs
+      .iter()
+      .map(|(k, v)| (k.to_string(), v.to_string()))
+      .collect::<std::collections::BTreeMap<_, _>>()
+  };
+  let selected = wait::until(10 * SECS, SECS / 2, || {
+    picked().filter(|(_, data, _)| !data.is_empty())
+  });
+  let (picked_object, picked_data, _) = selected.unwrap_or_default();
+  let picked_annotations = &picked_object["metadata"]["annotations"];
+  checks.check(
+    "a mount with keys= makes a Secret with only the secrets it names, annotated with their names",
+    picked_data == pairs(&[("DB_PASSWORD", "pw1"), ("API_KEY", "k1")])
+      && picked_annotations["cicada.moghtech.com/keys"]
+        == "DB_PASSWORD,API_KEY"
+      && picked_annotations["cicada.moghtech.com/environments"]
+        == "app/prod",
+    || format!("{picked_data:?}\n{picked_annotations}"),
+  );
+  // The number of versions of the pod template of a Deployment: 1
+  // for a new Deployment, and one more for each rollout.
+  let revision = |deployment: &str| {
+    cluster
+      .kubectl_in(
+        NAMESPACE,
+        &[
+          "get",
+          "deployment",
+          deployment,
+          "-o",
+          "jsonpath={.metadata.annotations.deployment\\.kubernetes\\.io/revision}",
+        ],
+      )
+      .ok()
+      .and_then(|revision| revision.parse::<u64>().ok())
+      .unwrap_or_default()
+  };
+  // The hook `cicada-e2e/picked|rollout=deployment/picker` selects
+  // the Secret of the keys= mount. The Deployment has its first
+  // version when the controller of the new cluster saw it. A rollout
+  // for the first sync then has the time to come.
+  let seen = wait::until(60 * SECS, SECS / 2, || {
+    (revision("picker") == 1).then_some(())
+  });
+  std::thread::sleep(3 * SECS);
+  checks.check(
+    "the first sync of the Secret of the keys= mount rolls nothing",
+    seen.is_some()
+      && cluster.restarted_at(NAMESPACE, "picker").is_empty()
+      && revision("picker") == 1,
+    || {
+      format!(
+        "restartedAt {:?}, template version {}",
+        cluster.restarted_at(NAMESPACE, "picker"),
+        revision("picker")
+      )
+    },
   );
 
   // ==== the filesystem's ConfigMap and Secret ====
@@ -420,6 +506,16 @@ fn secrets_configmaps_and_rollouts() {
     "secret updated {:.1?} after the write",
     started.elapsed()
   ));
+  let selected = wait::until(20 * SECS, SECS / 2, || {
+    picked().filter(|(_, data, _)| {
+      *data == pairs(&[("DB_PASSWORD", "pw3"), ("API_KEY", "k1")])
+    })
+  });
+  checks.check(
+    "the Secret of the keys= mount follows the change, still with its two keys only",
+    selected.is_some(),
+    || format!("{:?}", picked().map(|(_, data, _)| data)),
+  );
   let again = wait::until(20 * SECS, SECS / 2, || {
     Some(cluster.restarted_at(NAMESPACE, "app"))
       .filter(|now| !now.is_empty() && *now != stamp)
@@ -486,6 +582,126 @@ fn secrets_configmaps_and_rollouts() {
     started.elapsed()
   ));
 
+  // ==== the hook of the keys= mount runs only for its secrets ====
+  // The changes of `DB_PASSWORD` rolled the Deployment of the hook
+  // that selects the Secret of the keys= mount. Its first sync
+  // rolled nothing.
+  let rolled = wait::until(30 * SECS, SECS / 2, || {
+    (revision("picker") > 1).then_some(())
+  });
+  // The rollout for the last change of `DB_PASSWORD` has the time
+  // to come.
+  std::thread::sleep(3 * SECS);
+  let picker = cluster.restarted_at(NAMESPACE, "picker");
+  checks.check(
+    "a change of a secret that keys= names rolls the Deployment of the hook that selects the Secret of that mount",
+    rolled.is_some() && !picker.is_empty(),
+    || {
+      format!(
+        "restartedAt {picker:?}, template version {}",
+        revision("picker")
+      )
+    },
+  );
+  // Cicada records each read of the secrets: the reads of one
+  // device are one record with their number. The device has two
+  // Kubernetes Secret mounts of the environment.
+  let device = core
+    .device_named("k8s-e2e-periphery")
+    .map(|device| device["id"].clone())
+    .unwrap_or_default();
+  let secret_reads = || {
+    core
+      .read_raw(
+        "ListLogs",
+        json!({ "actors": [&device], "methods": ["GetEnvironmentSecrets"], "limit": 1000 }),
+      )
+      .ok()
+      .and_then(|logs| {
+        Some(
+          logs
+            .as_array()?
+            .iter()
+            .filter_map(|log| log["count"].as_u64())
+            .sum::<u64>(),
+        )
+      })
+      .unwrap_or_default()
+  };
+  // `SHARED` is a secret of the environment that keys= does not
+  // name. Its change is in the Secret with each secret, and rolls
+  // the Deployment of that hook. The Secret of the keys= mount gets
+  // no write, and the Deployment of its hook does not roll.
+  let written = || {
+    picked().map(|(object, data, _)| {
+      (object["metadata"]["resourceVersion"].to_string(), data)
+    })
+  };
+  let before = written();
+  let picker_revision = revision("picker");
+  let reads_before = secret_reads();
+  let started = Instant::now();
+  update_secret(&core, &fx.shared, "parent2");
+  let shared = wait::until(90 * SECS, SECS / 2, || {
+    (cluster
+      .secret(NAMESPACE, "app")
+      .ok()
+      .flatten()?
+      .1
+      .get("SHARED")?
+      == "parent2")
+      .then(|| started.elapsed())
+  });
+  let again = wait::until(20 * SECS, SECS / 2, || {
+    Some(cluster.restarted_at(NAMESPACE, "app"))
+      .filter(|now| !now.is_empty() && *now != stamp)
+  });
+  checks.check(
+    "a change of a secret that keys= does not name is in the Secret with each secret, and rolls the Deployment of that hook",
+    shared.is_some() && again.is_some(),
+    || {
+      format!(
+        "{shared:?}, {stamp} -> {}",
+        cluster.restarted_at(NAMESPACE, "app")
+      )
+    },
+  );
+  checks.note(format!(
+    "the change of the secret of the parent environment is in the Secret after {shared:.1?}"
+  ));
+  if let Some(again) = again {
+    stamp = again;
+  }
+  // The mount with each secret reads the secrets again for the
+  // change. The fingerprint of the keys= mount does not move: that
+  // mount reads no secrets.
+  let looked = wait::until(20 * SECS, SECS / 2, || {
+    (secret_reads() > reads_before).then_some(())
+  });
+  // A rollout of the Deployment of the keys= mount has the time to
+  // come.
+  std::thread::sleep(5 * SECS);
+  let after = written();
+  checks.check(
+    "the device reads the secrets one more time for that change, for its mount with each secret: the keys= mount reads no secrets. The Secret of the keys= mount gets no write, and the Deployment of its hook does not roll",
+    looked.is_some()
+      && reads_before > 0
+      && secret_reads() == reads_before + 1
+      && before.is_some()
+      && before == after
+      && picker_revision > 1
+      && revision("picker") == picker_revision
+      && cluster.restarted_at(NAMESPACE, "picker") == picker,
+    || {
+      format!(
+        "reads of the secrets {reads_before} -> {}\n{before:?} -> {after:?}\nrestartedAt {picker} -> {}, template version {picker_revision} -> {}",
+        secret_reads(),
+        cluster.restarted_at(NAMESPACE, "picker"),
+        revision("picker")
+      )
+    },
+  );
+
   // ==== a deleted secret's key goes, rolling again ====
   core
     .write_raw("DeleteSecret", json!({ "id": fx.api_key }))
@@ -513,6 +729,75 @@ fn secrets_configmaps_and_rollouts() {
     again.is_some(),
     || {
       format!("{stamp} -> {}", cluster.restarted_at(NAMESPACE, "app"))
+    },
+  );
+  // The keys= mount names the deleted secret. Periphery does not
+  // leave a Secret with one of its two keys: it empties the Secret,
+  // as for a remote= path that is gone, and tells which secret is
+  // missing. The secret restored, the Secret has its keys again.
+  let emptied = wait::until(30 * SECS, SECS / 2, || {
+    picked().filter(|(_, data, revoked)| data.is_empty() && *revoked)
+  });
+  let told = periphery
+    .log()
+    .lines()
+    .filter(|line| {
+      line.contains("Kubernetes Secret cicada-e2e/picked")
+        && line.contains("have no secret \"API_KEY\"")
+    })
+    .map(String::from)
+    .collect::<Vec<_>>();
+  checks.check(
+    "a secret named by keys= is deleted: the Secret of that mount is emptied and marked as revoked, and Periphery tells which secret is missing",
+    emptied.is_some() && !told.is_empty(),
+    || {
+      format!(
+        "{:?}\n{told:?}",
+        picked().map(|(_, data, revoked)| (data, revoked))
+      )
+    },
+  );
+  let rolled = wait::until(20 * SECS, SECS / 2, || {
+    (revision("picker") == picker_revision + 1).then_some(())
+  });
+  // A second rollout has the time to come.
+  std::thread::sleep(3 * SECS);
+  checks.check(
+    "the Secret that Periphery emptied is a change for the hook of the keys= mount: its Deployment rolls one time",
+    rolled.is_some() && revision("picker") == picker_revision + 1,
+    || {
+      format!(
+        "template version {picker_revision} -> {}",
+        revision("picker")
+      )
+    },
+  );
+  let restored = core
+    .write_raw("RestoreSecret", json!({ "id": fx.api_key }))
+    .map(|_| ());
+  let refilled = wait::until(30 * SECS, SECS / 2, || {
+    picked().filter(|(_, data, revoked)| {
+      *data == pairs(&[("DB_PASSWORD", "pw3"), ("API_KEY", "k1")])
+        && !revoked
+    })
+  });
+  let rolled = wait::until(20 * SECS, SECS / 2, || {
+    (revision("picker") == picker_revision + 2).then_some(())
+  });
+  // A second rollout has the time to come.
+  std::thread::sleep(3 * SECS);
+  checks.check(
+    "the secret restored, the Secret of the keys= mount holds its two keys again, and the Deployment of its hook rolls one more time",
+    restored.is_ok()
+      && refilled.is_some()
+      && rolled.is_some()
+      && revision("picker") == picker_revision + 2,
+    || {
+      format!(
+        "{restored:?}\n{:?}\ntemplate version {picker_revision} -> {}",
+        picked().map(|(_, data, revoked)| (data, revoked)),
+        revision("picker")
+      )
     },
   );
 
@@ -825,7 +1110,7 @@ fn token_onboarding_and_ephemeral_devices() {
       scratch: scratch.clone(),
       address: address.clone(),
       config: format!(
-        "onboarding_token = {:?}\ndefault_sync_interval = \"60s\"\nenvironments = [\"app/prod|kind=dir\"]\n",
+        "onboarding_token = {:?}\ndefault_sync_interval = \"60s\"\nenvironments = [\"app/prod\"]\n",
         format!("file:{}", scratch.join(token_file).display())
       ),
       env: Vec::new(),

@@ -200,6 +200,7 @@ pub(crate) fn scope(
   let (fingerprint, volatile) = crate::secrets::fingerprint(
     options.transport,
     &options.environments,
+    &[],
   )?;
   if volatile {
     return Ok(Scope::Live);
@@ -248,6 +249,7 @@ pub(crate) fn probe(
     crate::secrets::fingerprint(
       options.transport,
       &options.environments,
+      &[],
     )?;
   }
   let root = match &options.remote_path {

@@ -3,6 +3,7 @@ use std::{ffi::OsStr, path::Path};
 use crate::{
   config::periphery_config,
   filesystem::{
+    owned,
     safe::{Dir, Kind, truncate_file},
     target::{Target, missing, on_tmpfs, truncate_files},
   },
@@ -30,6 +31,83 @@ pub fn clear(mountpoint: &Path) -> bool {
   clear_below(mountpoint, &periphery_config().default_mount_root)
 }
 
+/// Tells if a previous start of Periphery made the target at
+/// `mountpoint`: the target is there, and it is the target of its
+/// mount ([ours]).
+///
+/// A mount of a filesystem knows the kind of its target only after a
+/// fetch, and it sets up the target at that time. With this
+/// function, the mount knows before its first fetch that a stop must
+/// clear the target. Cicada possibly gives no response in this start.
+pub(crate) fn left_by_a_previous_start(mountpoint: &Path) -> bool {
+  left_below(mountpoint, &periphery_config().default_mount_root)
+}
+
+/// [left_by_a_previous_start], with the mount root `root`.
+fn left_below(mountpoint: &Path, root: &Path) -> bool {
+  Target::resolve(mountpoint, root).is_ok_and(|target| {
+    target.kind().is_ok_and(|kind| kind.is_some()) && ours(&target)
+  })
+}
+
+/// Gets the cause for which a clear does not change the target at
+/// `mountpoint`. The target is not in the mount root, it is not the
+/// target of its mount ([ours]), and it has contents. The result is
+/// `None` for a target that a clear can change, and for a target
+/// with no contents.
+pub(super) fn kept(mountpoint: &Path) -> Option<String> {
+  kept_below(mountpoint, &periphery_config().default_mount_root)
+}
+
+/// [kept], with the mount root `root`.
+fn kept_below(mountpoint: &Path, root: &Path) -> Option<String> {
+  let target = Target::resolve(mountpoint, root).ok()?;
+  if ours(&target) {
+    return None;
+  }
+  // A target that cannot be read is not changed.
+  let held = match target.kind().ok()?? {
+    Kind::Dir => {
+      let dir = target.open_dir().ok()?;
+      dir.entries().map_or(true, |entries| {
+        entries
+          .iter()
+          .any(|name| dir.holds_contents(name).unwrap_or(true))
+      })
+    }
+    Kind::File => {
+      std::fs::metadata(mountpoint).is_ok_and(|file| file.len() > 0)
+    }
+    Kind::Other => false,
+  };
+  held.then(|| {
+    format!(
+      "[TMPFS] Not clearing {mountpoint:?} | it is outside the mount root and has contents that no sync of this start wrote, and no record of a previous start is beside it: the contents are possibly not the mount's own | if a previous start of Periphery left them, remove them"
+    )
+  })
+}
+
+/// Tells if the target is the target of its mount, for a clear. This
+/// is so when the record of ownership tells it ([owned::own]), or
+/// when the sync state of a previous start is there. The sync state
+/// of a directory is in the directory. The sync state of a file is
+/// adjacent to the file.
+fn ours(target: &Target) -> bool {
+  if owned::own(target) {
+    return true;
+  }
+  match target.kind() {
+    Ok(Some(Kind::Dir)) => target.open_dir().is_ok_and(|dir| {
+      super::sync::has_base(&dir, &super::sync::base_file_name(None))
+    }),
+    Ok(Some(Kind::File)) => super::sync::has_base(
+      &target.parent,
+      &super::sync::base_file_name(Some(&target.name)),
+    ),
+    _ => false,
+  }
+}
+
 /// [clear] of a mountpoint, `root` the mount root.
 fn clear_below(mountpoint: &Path, root: &Path) -> bool {
   let target = match Target::resolve(mountpoint, root) {
@@ -47,6 +125,18 @@ fn clear_below(mountpoint: &Path, root: &Path) -> bool {
       return false;
     }
   };
+  // No sync of this start wrote the target, and no record of a
+  // previous start names it: what is there is possibly not the
+  // mount's.
+  if !ours(&target) {
+    match kept_below(mountpoint, root) {
+      Some(why) => warn!("{why}"),
+      None => debug!(
+        "[TMPFS] Nothing of this start to clear at {mountpoint:?}"
+      ),
+    }
+    return false;
+  }
   let mut held = false;
   match target.kind() {
     Ok(Some(Kind::Dir)) => match target.open_dir() {
@@ -196,6 +286,121 @@ mod tests {
     // Cleared: nothing more to empty.
     assert!(!clear_below(&tree, &root));
     assert!(!clear_below(&single, &root));
+
+    std::fs::remove_dir_all(&base).unwrap();
+  }
+
+  /// A previous start made the target if the target is there and it
+  /// is the target of its mount. This is so in the mount root, with
+  /// the record, and with the sync state. A target that is not there
+  /// is not such a target, and the directory of a different
+  /// application is not one.
+  #[test]
+  fn a_target_of_a_previous_start_is_known_before_a_fetch() {
+    let base = crate::tests::util::temp_root("clear-previous");
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::write(root.join("leaf.pem"), "").unwrap();
+
+    // In the mount root: a directory, a file, and nothing.
+    assert!(left_below(&root.join("app"), &root));
+    assert!(left_below(&root.join("leaf.pem"), &root));
+    assert!(!left_below(&root.join("missing"), &root));
+
+    // Not in the mount root: the directory of something else.
+    let site = base.join("run/site");
+    std::fs::create_dir_all(&site).unwrap();
+    assert!(!left_below(&site, &root));
+    assert!(!left_below(&base.join("run/missing"), &root));
+    // With the record of a previous start.
+    let target = || Target::resolve(&site, &root).unwrap();
+    owned::adopt(&target());
+    owned::restarted(&target());
+    assert!(left_below(&site, &root));
+    // With the sync state of a previous start, and no record.
+    let synced = base.join("run/synced");
+    std::fs::create_dir_all(&synced).unwrap();
+    std::fs::write(synced.join(".cicada-base"), "{}").unwrap();
+    assert!(left_below(&synced, &root));
+    // A folder with the name of the sync state is not the sync
+    // state.
+    let folder = base.join("run/folder");
+    std::fs::create_dir_all(folder.join(".cicada-base")).unwrap();
+    assert!(!left_below(&folder, &root));
+
+    crate::tests::util::remove_tree(&base).unwrap();
+  }
+
+  /// A clear does not change a target that is not in the mount root
+  /// and that is not the target of its mount. Such a target is a
+  /// directory of a different application on a tmpfs, or a file that
+  /// the operator made. The record of ownership makes the target the
+  /// mount's own. The sync state of a previous start has the same
+  /// effect.
+  #[test]
+  fn a_clear_keeps_a_target_that_is_not_the_mounts_own() {
+    let base = crate::tests::util::temp_root("clear-not-own");
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    // The clear only touches a tmpfs.
+    if !super::on_tmpfs(Dir::open(&root).unwrap().as_file()).unwrap()
+    {
+      std::fs::remove_dir_all(&base).unwrap();
+      return;
+    }
+    let tree = base.join("run/nginx");
+    let single = base.join("run/app.pem");
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    std::fs::write(tree.join("sub/nginx.pid"), "4242").unwrap();
+    std::fs::write(&single, "by hand").unwrap();
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+
+    for target in [&tree, &single] {
+      let why = kept_below(target, &root).unwrap();
+      assert!(
+        why.contains("Not clearing")
+          && why.contains("that no sync of this start wrote"),
+        "{why}"
+      );
+      assert!(!clear_below(target, &root));
+    }
+    assert_eq!(read(&tree.join("sub/nginx.pid")), "4242");
+    assert_eq!(read(&single), "by hand");
+
+    // The sync state of a previous start: in the directory, and
+    // beside the file.
+    std::fs::write(tree.join(".cicada-base"), "{}").unwrap();
+    std::fs::write(base.join("run/.app.pem.cicada-base"), "{}")
+      .unwrap();
+    for target in [&tree, &single] {
+      assert!(kept_below(target, &root).is_none());
+      assert!(clear_below(target, &root));
+    }
+    assert_eq!(read(&tree.join("sub/nginx.pid")), "");
+    assert_eq!(read(&single), "");
+
+    // The record of ownership.
+    std::fs::write(tree.join("sub/nginx.pid"), "4242").unwrap();
+    std::fs::write(&single, "by hand").unwrap();
+    for target in [&tree, &single] {
+      assert!(kept_below(target, &root).is_some());
+      owned::adopt(&Target::resolve(target, &root).unwrap());
+      assert!(kept_below(target, &root).is_none());
+      assert!(clear_below(target, &root));
+    }
+    assert_eq!(read(&tree.join("sub/nginx.pid")), "");
+    assert_eq!(read(&single), "");
+
+    // A target with no contents has nothing to keep, and the clear
+    // changes nothing there: also no socket of a different
+    // application.
+    let empty = base.join("run/empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", empty.join("link"))
+      .unwrap();
+    assert!(kept_below(&empty, &root).is_none());
+    assert!(!clear_below(&empty, &root));
+    assert!(empty.join("link").symlink_metadata().is_ok());
 
     std::fs::remove_dir_all(&base).unwrap();
   }

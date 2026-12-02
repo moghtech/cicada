@@ -229,17 +229,44 @@ impl ServiceAction {
     let name = target.trim();
     if !valid_service_name(name) {
       return Err(anyhow!(
-        "Invalid service={name} | a service name is letters, digits, '-' and '_', at most 63 characters, starting and ending with a letter or digit; a stack's service is named <stack>_<service>"
+        "Invalid service={} | a service name is letters, digits, '-' and '_', at most 63 characters, starting and ending with a letter or digit; a stack's service is named <stack>_<service>",
+        crate::options::shown(name)
       ));
     }
     let host = ContainerHost::of(params, ctx)?;
     let signal =
       params.one("signal").map(parse_signal).transpose()?;
-    let timeout = params.duration("timeout", DEFAULT_TIMEOUT);
+    let timeout = params.duration("timeout", DEFAULT_TIMEOUT)?;
     let client = host.client(timeout)?;
     Ok(ServiceAction {
       name: name.to_string(),
       signal,
+      timeout,
+      host,
+      client,
+      seen: Arc::default(),
+    })
+  }
+
+  /// Makes the [ServiceAction] that restarts the service `name`
+  /// through the container engine of the configuration
+  /// (`container_host`). `timeout` is the time limit of each
+  /// request. A declared mount uses it (refer to
+  /// [crate::declared::restart]): no hook spec gives the service.
+  pub(crate) fn restart_of(
+    name: &str,
+    timeout: Duration,
+  ) -> anyhow::Result<ServiceAction> {
+    if !valid_service_name(name) {
+      return Err(anyhow!("{name:?} is not the name of a service"));
+    }
+    let host = ContainerHost::configured(
+      &crate::config::periphery_config().container_host,
+    )?;
+    let client = host.client(timeout)?;
+    Ok(ServiceAction {
+      name: name.to_string(),
+      signal: None,
       timeout,
       host,
       client,
@@ -578,7 +605,7 @@ mod tests {
       container_host: host,
       mountpoints: &[],
     };
-    let mut params = HookParams::new(rest);
+    let mut params = HookParams::new(rest).unwrap();
     ServiceAction::parse("stack_app", &mut params, &ctx).unwrap()
   }
 

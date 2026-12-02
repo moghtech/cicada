@@ -1,27 +1,35 @@
-//! The secret driver with mounts that Cicada rejects, on the swarm.
+//! The secret driver with sources that Cicada rejects, on the swarm.
 //!
-//! One Periphery is the secret driver of many services. The test
-//! makes sure that a mount that Cicada rejects stops only the
-//! secrets of that mount:
+//! One Periphery is the secret driver of many services, and each
+//! secret gives its source in its labels. The test makes sure that a
+//! source that Cicada rejects stops only the secrets of that source.
+//! The configuration of the driver has three mounts that cannot
+//! start, and the driver must be healthy without them: its markers
+//! do not follow mounts.
 //!
-//! * The driver task is healthy when Cicada rejects some of its
-//!   mounts, and Swarm does not replace the task. A service that
-//!   uses the other mounts gets its secrets the first time that its
-//!   task starts.
-//! * A task that uses a secret of a rejected mount does not start,
+//! * The driver task is healthy with the three mounts of its
+//!   configuration that cannot start, and its log tells each of
+//!   them.
+//! * The driver task is healthy when Cicada rejects the sources of
+//!   some secrets, and Swarm does not replace the task. A service
+//!   that uses the other sources gets its secrets the first time
+//!   that its task starts.
+//! * A task that uses a secret of a rejected source does not start,
 //!   and the log of Periphery gives the cause.
-//! * After the device gets access, an environment mount gives its
-//!   secrets without a restart of the driver. For a filesystem, a
-//!   restart of the driver task is necessary, because Periphery
-//!   looks for a filesystem only when it starts.
-//! * When Cicada removes the access to a mount while the driver
-//!   operates, the next driver task is healthy too.
-//! * The driver task is healthy when the first sync of a mount
+//! * After the device gets access, the driver gives the secret of an
+//!   environment and the file of a filesystem without a restart.
+//! * When Cicada removes the access to a source while the driver
+//!   operates, the driver task stays healthy. The next driver task
+//!   is healthy too.
+//! * The driver task is healthy when the first sync of a source
 //!   stops with a different error. The driver gives the error, and
-//!   the mount gets its files when Cicada can give them again.
-//! * When Cicada rejects all the mounts, the driver task is not
-//!   healthy and Swarm replaces it. This is the same as for a
-//!   Periphery that is not a driver.
+//!   the secret is available when Cicada can give it again.
+//! * When Cicada rejects all the sources, the driver task stays
+//!   healthy, and a driver task that starts at that time is healthy
+//!   too. After the device gets access again, the driver gives the
+//!   secrets without a restart.
+//! * The process of a driver continues when no mount of its
+//!   configuration is in operation.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -59,10 +67,22 @@ const NO_SECRET: &str = "unable to get secret from secret store";
 /// container becomes healthy or unhealthy only when a check of the
 /// healthcheck completes.
 const PROBE: Duration = Duration::from_secs(7);
+/// The text in the log of the driver when a sync finds that Cicada
+/// rejects the source of a mount. The log has this text at the first
+/// sync of such a mount. It also has this text when Cicada removes
+/// the access to a mount that was in sync.
+const REVOKED: &str = "Core no longer serves what the mount delivers";
 
-/// The stack of an application that uses the mounts that the
-/// device has access to. The task is on `node2`, the worker, and
-/// writes the contents of its secrets when it starts.
+/// The text in the same line of the log when the mount also removed
+/// its files.
+const CLEARED: &str = "cleared the target";
+/// The directory of the mounts of the secrets in the driver task.
+const DECLARED: &str = "/run/cicada/.cicada-declared/cicada";
+
+/// The stack of an application that uses the sources that the
+/// device has access to. Each secret gives its source in its labels.
+/// The task is on `node2`, the worker, and writes the contents of
+/// its secrets when it starts.
 const APP_STACK: &str = r#"
 services:
   app:
@@ -82,11 +102,13 @@ secrets:
   db_password:
     driver: cicada
     labels:
-      cicada.file: app/prod/DB_PASSWORD
+      cicada.environment: app/prod
+      cicada.secret: DB_PASSWORD
   app_config:
     driver: cicada
     labels:
-      cicada.file: app-config/config.yaml
+      cicada.filesystem: "app-config|env=app/prod"
+      cicada.file: config.yaml
 "#;
 
 /// The text that the task of the application writes when it has
@@ -187,6 +209,39 @@ fn enable(core: &Core, policy: &Value, enabled: bool) {
     .unwrap();
 }
 
+/// Makes a secret of the driver in the swarm, with these labels.
+/// The function tries again for a short time: Swarm makes a secret
+/// only while its driver operates.
+fn create_secret(swarm: &Swarm, name: &str, labels: &[&str]) {
+  let mut create = vec!["secret", "create", "--driver", DRIVER];
+  for label in labels {
+    create.extend(["-l", label]);
+  }
+  create.push(name);
+  let created = wait::until(60 * SECS, 2 * SECS, || {
+    swarm.manager.docker(&create).ok()
+  });
+  assert!(created.is_some(), "the secret {name} was not made");
+}
+
+/// Makes a service on the worker node with one secret. Its task
+/// writes the contents of the secret when it starts.
+fn create_reader(swarm: &Swarm, service: &str, secret: &str) {
+  swarm
+    .create_service(
+      service,
+      &["--constraint", "node.role==worker", "--secret", secret],
+      &[
+        "sh",
+        "-c",
+        &format!(
+          "echo \"read $(cat /run/secrets/{secret})\"; sleep 3600"
+        ),
+      ],
+    )
+    .unwrap();
+}
+
 /// Gets the ids of all the tasks of the driver that the manager
 /// has. The manager keeps some of the tasks that stopped.
 fn driver_tasks(swarm: &Swarm) -> BTreeSet<String> {
@@ -216,34 +271,6 @@ fn watch(
     std::thread::sleep(SECS);
   }
   seen
-}
-
-/// Counts the lines in the log of the driver that tell that Cicada
-/// rejects the mount with this text in its name.
-fn rejections(swarm: &Swarm, mount: &str) -> usize {
-  service_logs(swarm, PERIPHERY)
-    .lines()
-    .filter(|line| {
-      line.contains(mount)
-        && line
-          .contains("Core no longer serves what the mount delivers")
-    })
-    .count()
-}
-
-/// Waits until the log of the driver has more lines than `before`
-/// for each of the mounts ([rejections]).
-fn rejected_since(
-  swarm: &Swarm,
-  mounts: [&str; 2],
-  before: [usize; 2],
-) -> bool {
-  wait::until(120 * SECS, SECS, || {
-    (rejections(swarm, mounts[0]) > before[0]
-      && rejections(swarm, mounts[1]) > before[1])
-      .then_some(())
-  })
-  .is_some()
 }
 
 /// Tells if the one task of the driver is healthy and is `task`.
@@ -281,14 +308,6 @@ fn stays_ready(swarm: &Swarm, task: &[String]) -> bool {
   ready && markers(swarm) == (true, false) && healthy(swarm, task)
 }
 
-/// Counts the lines in the log of the driver that contain `text`.
-fn lines_with(swarm: &Swarm, text: &str) -> usize {
-  service_logs(swarm, PERIPHERY)
-    .lines()
-    .filter(|line| line.contains(text))
-    .count()
-}
-
 /// Gets the time of the newest line in the log of the driver. Each
 /// line of Periphery starts with its time, and the times have the
 /// same sequence as their text.
@@ -302,18 +321,96 @@ fn newest(swarm: &Swarm) -> String {
     .to_string()
 }
 
-/// Tells if the log of the driver has a line with `text` that is
-/// newer than the time `since` ([newest]). The manager keeps the
-/// log of only some of the tasks that stopped. As a result, the
-/// number of lines with a text can decrease.
-fn logged_since(swarm: &Swarm, since: &str, text: &str) -> bool {
-  service_logs(swarm, PERIPHERY).lines().any(|line| {
-    line.contains(text)
-      && line
-        .split_whitespace()
-        .next()
-        .is_some_and(|time| time > since)
+/// Gets the newest line in the log of the driver that contains all
+/// of `texts` and is newer than the time `since` ([newest]). An
+/// empty `since` gets a line of all times. The manager keeps the
+/// log of only some of the tasks that stopped. The log has the lines
+/// of one task after the lines of a different task. As a result,
+/// the test compares times, and does not count lines.
+fn logged_since(
+  swarm: &Swarm,
+  since: &str,
+  texts: &[&str],
+) -> Option<String> {
+  service_logs(swarm, PERIPHERY)
+    .lines()
+    .filter(|line| {
+      texts.iter().all(|text| line.contains(text))
+        && line
+          .split_whitespace()
+          .next()
+          .is_some_and(|time| time > since)
+    })
+    .max()
+    .map(String::from)
+}
+
+/// Waits until the log of the driver has a line for each of
+/// `mounts` that is newer than the time `since`. The line tells that
+/// Cicada removed the access to the source of the mount, and that
+/// the mount removed its files.
+fn revoked_since(
+  swarm: &Swarm,
+  since: &str,
+  mounts: &[&str],
+) -> bool {
+  wait::until(120 * SECS, SECS, || {
+    mounts
+      .iter()
+      .all(|mount| {
+        logged_since(swarm, since, &[mount, REVOKED, CLEARED])
+          .is_some()
+      })
+      .then_some(())
   })
+  .is_some()
+}
+
+/// Gets the names of the files with contents in the mounts of the
+/// secrets, in the driver task. The result has the sequence of the
+/// names. The internal files of the sync are not in the result.
+fn files_of_secrets(swarm: &Swarm) -> Vec<String> {
+  let mut files = task_container(&swarm.manager, PERIPHERY)
+    .and_then(|container| {
+      swarm
+        .manager
+        .docker(&[
+          "exec",
+          &container,
+          "sh",
+          "-c",
+          &format!(
+            "cd {DECLARED} && find . -type f -size +0c -not -path '*/.*' -exec basename {{}} ';'"
+          ),
+        ])
+        .ok()
+    })
+    .unwrap_or_default()
+    .lines()
+    .map(String::from)
+    .collect::<Vec<_>>();
+  files.sort();
+  files
+}
+
+/// Waits until the driver rejects `secret` for a task of `service`
+/// with a cause that contains `cause`, in a line that is newer than
+/// `since`. The first line of a secret can tell that its mount has
+/// no result. The result is the newest line that tells the secret,
+/// also if it does not have the cause.
+fn refused_with(
+  swarm: &Swarm,
+  since: &str,
+  secret: &str,
+  service: &str,
+  cause: &str,
+) -> String {
+  let told = format!("Secret {secret} refused to task {service}.1.");
+  wait::until(60 * SECS, SECS, || {
+    logged_since(swarm, since, &[&told, cause])
+  })
+  .or_else(|| logged_since(swarm, since, &[&told]))
+  .unwrap_or_default()
 }
 
 /// Gets the text that the task of a service on `node` wrote when it
@@ -322,6 +419,27 @@ fn read_by(node: &Node, service: &str) -> String {
   task_container(node, service)
     .map(|container| node.logs(&container))
     .unwrap_or_default()
+}
+
+/// Tells if the task of a service on `node` wrote `text` when it
+/// started. The engine has the line a short time after the task
+/// starts, and the function waits for it.
+fn reads(node: &Node, service: &str, text: &str) -> bool {
+  wait::until(10 * SECS, SECS / 4, || {
+    read_by(node, service).contains(text).then_some(())
+  })
+  .is_some()
+}
+
+/// Gets the newest lines of the log of the driver. The message of
+/// a check shows these lines.
+fn log_tail(swarm: &Swarm, count: usize) -> String {
+  let mut lines = service_logs(swarm, PERIPHERY)
+    .lines()
+    .map(String::from)
+    .collect::<Vec<_>>();
+  lines.sort();
+  lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
 /// Stops the container of the driver task with the signal
@@ -339,7 +457,7 @@ fn replace_killed(
 
 #[test]
 #[ignore]
-fn a_rejected_mount_stops_only_its_own_secrets() {
+fn a_rejected_source_stops_only_its_own_secrets() {
   skip_unless_enabled!();
   let mut checks = Checks::default();
   let mut options = CoreOptions::new("swarm_rejected", 9385);
@@ -363,10 +481,10 @@ fn a_rejected_mount_stops_only_its_own_secrets() {
     .map(|policy| policy["id"].clone())
     .unwrap();
 
-  // ==== the driver, with two mounts that Cicada rejects ====
-  // The group of the device has a grant for `app/prod` and
-  // `app-config`. It has no grant for `billing` and
-  // `billing-config`.
+  // ==== the driver, with three mounts that cannot start ====
+  // The mounts of the configuration give no secrets. Cicada rejects
+  // the environment of the first, and does not list the filesystem
+  // of the second for the device. The third has an incorrect option.
   let stack =
     std::fs::read_to_string(cicada_e2e::repo_root().join(STACK_FILE))
       .unwrap();
@@ -377,9 +495,9 @@ services:
     image: {image}
     environment:
       CICADA_ADDRESS: {address}
-      CICADA_ENVIRONMENTS: "app/prod|kind=dir; billing|kind=dir; metrics|kind=dir"
-      CICADA_FILESYSTEMS: "app-config|env=app/prod; billing-config"
       CICADA_LOGGING_ANSI: "false"
+      CICADA_ENVIRONMENTS: "billing|kind=file"
+      CICADA_FILESYSTEMS: "billing-config;app-config|kind=nfs"
 "#
   );
   swarm
@@ -412,12 +530,86 @@ services:
     .unwrap();
   let first =
     swarm.settled(PERIPHERY, 1, 60 * SECS).unwrap_or_default();
+  let lines: [&[&str]; 5] = [
+    &[
+      "its configuration has 3 mount spec(s) | these mounts give no secrets",
+    ],
+    &[
+      "Failed to parse options from filesystem spec: 'billing-config' | No filesystem found matching billing-config",
+    ],
+    &[
+      "Failed to parse options from filesystem spec: 'app-config|kind=nfs' | Unexpected mount kind",
+    ],
+    &["nvironment file billing", REVOKED],
+    &[
+      "The Swarm secret driver is ready, and it waits for no mount | wrote ready marker",
+    ],
+  ];
+  let told = wait::until(60 * SECS, SECS, || {
+    lines
+      .iter()
+      .all(|texts| logged_since(&swarm, "", texts).is_some())
+      .then_some(())
+  });
+  checks.check(
+    "the driver task is healthy with three mounts in its configuration that cannot start (an environment that Cicada rejects, a filesystem that Cicada does not list, a spec with an incorrect option): its log tells each of them, and it has the ready marker and no refused marker",
+    told.is_some()
+      && healthy(&swarm, &first)
+      && markers(&swarm) == (true, false),
+    || {
+      format!(
+        "markers (ready, refused): {:?}\n{}\n{}",
+        markers(&swarm),
+        service_ps(&swarm, PERIPHERY),
+        log_tail(&swarm, 40)
+      )
+    },
+  );
+
+  // ==== two secrets with sources that Cicada rejects ====
+  // The group of the device has access to `app/prod` and
+  // `app-config`. It has no access to `billing` and
+  // `billing-config`. The driver reads the secrets of the swarm
+  // from the container engine, and starts their mounts before a
+  // task asks for a secret.
+  create_secret(
+    &swarm,
+    "billing-key",
+    &["cicada.environment=billing", "cicada.secret=API_KEY"],
+  );
+  create_secret(
+    &swarm,
+    "billing-file",
+    &[
+      "cicada.filesystem=billing-config",
+      "cicada.file=billing.yaml",
+    ],
+  );
+  // The wait is longer than the interval at which the driver reads
+  // the list of the secrets: the events of the engine tell a new
+  // secret, and the list at intervals finds a secret with no event.
+  let found = wait::until(90 * SECS, SECS, || {
+    logged_since(&swarm, "", &["Secret directory billing", REVOKED])
+      .zip(logged_since(
+      &swarm,
+      "",
+      &[
+        "No mount for the secret billing-file",
+        "Core lists no filesystem \"billing-config\" for this device",
+      ],
+    ))
+  });
   let seen = watch(&swarm, WATCH, &BTreeSet::new());
   checks.note(format!(
-    "the manager had {} driver task(s) by the end of the {}s after the driver stack settled (or did not, in 60s)",
+    "the manager had {} driver task(s) by the end of the {}s after the two secrets were made",
     seen.len(),
     WATCH.as_secs()
   ));
+  checks.check(
+    "the driver finds the two secrets in the swarm before a task asks for them, and its log tells that Cicada rejects their sources",
+    found.is_some(),
+    || log_tail(&swarm, 40),
+  );
   checks.check(
     "with an environment and a filesystem that Cicada rejects, the driver task is healthy with no refused marker, and Swarm does not replace it",
     healthy(&swarm, &first)
@@ -425,30 +617,16 @@ services:
       && markers(&swarm) == (true, false),
     || {
       format!(
-        "{} driver task(s)\n{}\n{}",
+        "{} driver task(s), markers (ready, refused): {:?}\n{}\n{}",
         seen.len(),
+        markers(&swarm),
         service_ps(&swarm, PERIPHERY),
-        service_logs(&swarm, PERIPHERY)
-          .lines()
-          .rev()
-          .take(25)
-          .collect::<Vec<_>>()
-          .join("\n")
+        log_tail(&swarm, 25)
       )
     },
   );
-  let logs = service_logs(&swarm, PERIPHERY);
-  checks.check(
-    "the log of the driver tells which mounts it is ready without",
-    logs.lines().any(|line| {
-      line.contains("ready without 2 mount(s) that Core refuses")
-        && line.contains("secret directory billing")
-        && line.contains("billing-config")
-    }),
-    || logs.clone(),
-  );
 
-  // ==== an application on the mounts with a grant ====
+  // ==== an application on the sources with access ====
   swarm
     .manager
     .write_file("/app.stack.yaml", APP_STACK)
@@ -474,11 +652,11 @@ services:
     clock.elapsed().as_secs_f32()
   ));
   checks.check(
-    "the application on the other mounts starts at its first attempt, and reads its two secrets",
+    "the application on the other sources starts at its first attempt, and reads its two secrets",
     deployed.is_some()
       && started.is_some()
       && failed == 0
-      && read_by(&swarm.worker, APP).contains(APP_READ),
+      && reads(&swarm.worker, APP, APP_READ),
     || {
       format!(
         "{}\n{}",
@@ -488,77 +666,34 @@ services:
     },
   );
 
-  // ==== the secrets of the rejected mounts ====
-  for (name, file) in [
-    ("billing-key", "billing/API_KEY"),
-    ("billing-file", "billing-config/billing.yaml"),
-  ] {
-    let created = wait::until(60 * SECS, 2 * SECS, || {
-      swarm
-        .manager
-        .docker(&[
-          "secret",
-          "create",
-          "--driver",
-          DRIVER,
-          "-l",
-          &format!("cicada.file={file}"),
-          name,
-        ])
-        .ok()
-    });
-    assert!(created.is_some(), "the secret {name} was not made");
-  }
-  for (service, secret) in [
-    ("billing-env", "billing-key"),
-    ("billing-fs", "billing-file"),
-  ] {
-    swarm
-      .create_service(
-        service,
-        &["--constraint", "node.role==worker", "--secret", secret],
-        &[
-          "sh",
-          "-c",
-          &format!(
-            "echo \"read $(cat /run/secrets/{secret})\"; sleep 3600"
-          ),
-        ],
-      )
-      .unwrap();
-  }
-  // The newest line: the log of a service has the lines of one task
-  // after the lines of another, not in the order of their times,
-  // and each line starts with its time.
-  let refusal = |secret: &str, service: &str| {
-    let wanted =
-      format!("Secret {secret} refused to task {service}.1.");
-    service_logs(&swarm, PERIPHERY)
-      .lines()
-      .filter(|line| line.contains(&wanted))
-      .max()
-      .map(String::from)
-  };
-  let refused = wait::until(60 * SECS, SECS, || {
-    refusal("billing-key", "billing-env")
-      .zip(refusal("billing-file", "billing-fs"))
-  });
-  let (key_refused, file_refused) = refused.unwrap_or_default();
+  // ==== the tasks of the secrets with rejected sources ====
+  create_reader(&swarm, "billing-env", "billing-key");
+  create_reader(&swarm, "billing-fs", "billing-file");
+  let key_refused = refused_with(
+    &swarm,
+    "",
+    "billing-key",
+    "billing-env",
+    "Core refuses secret directory billing | ",
+  );
+  let file_refused = refused_with(
+    &swarm,
+    "",
+    "billing-file",
+    "billing-fs",
+    "Core lists no filesystem \"billing-config\" for this device | it is not there, or the device has no access to it",
+  );
   checks.check(
     "the driver refuses the secret of the rejected environment, and its log gives the cause",
-    key_refused.contains(
-      "Core refuses secret directory billing, and \"/run/cicada/billing/API_KEY\" is in it",
-    ),
-    || format!("{key_refused}\n{}", service_logs(&swarm, PERIPHERY)),
+    key_refused.contains("Core refuses secret directory billing | "),
+    || format!("{key_refused}\n{}", log_tail(&swarm, 30)),
   );
   checks.check(
     "the driver refuses the secret of the filesystem that Cicada does not list, and its log gives the cause",
     file_refused.contains(
-      "no mount of this Periphery writes \"/run/cicada/billing-config/billing.yaml\"",
-    ) && file_refused.contains(
-      "Core did not list the filesystem of the mount spec 'billing-config' when this Periphery started",
-    ) && file_refused.contains("needs a restart of Periphery"),
-    || format!("{file_refused}\n{}", service_logs(&swarm, PERIPHERY)),
+      "Core lists no filesystem \"billing-config\" for this device | it is not there, or the device has no access to it",
+    ),
+    || format!("{file_refused}\n{}", log_tail(&swarm, 30)),
   );
   let not_started = wait::until(60 * SECS, SECS, || {
     (service_ps(&swarm, "billing-env").contains(NO_SECRET)
@@ -581,7 +716,7 @@ services:
     },
   );
 
-  // ==== the grant comes later ====
+  // ==== the device gets access ====
   let clock = wait::Clock::start();
   let billing_policy = core
     .write_raw(
@@ -593,13 +728,13 @@ services:
     .clone();
   let environment_task = swarm.settled("billing-env", 1, 120 * SECS);
   checks.note(format!(
-    "the task of the environment secret ran {:.1}s after the grant",
+    "the task of the environment secret ran {:.1}s after the device got access",
     clock.elapsed().as_secs_f32()
   ));
   checks.check(
-    "after the grant, the environment mount gives its secret without a restart of the driver",
+    "after the device gets access, the driver gives the secret of the environment without a restart",
     environment_task.is_some()
-      && read_by(&swarm.worker, "billing-env").contains("read key1")
+      && reads(&swarm.worker, "billing-env", "read key1")
       && healthy(&swarm, &first),
     || {
       format!(
@@ -610,113 +745,82 @@ services:
       )
     },
   );
-  // The filesystem has its grant too, but Periphery looked for it
-  // when it started.
-  let refusals_before = service_logs(&swarm, PERIPHERY)
-    .matches("Secret billing-file refused to task billing-fs.1.")
-    .count();
-  let still_refused = wait::until(60 * SECS, SECS, || {
-    (service_logs(&swarm, PERIPHERY)
-      .matches("Secret billing-file refused to task billing-fs.1.")
-      .count()
-      > refusals_before)
-      .then_some(())
-  });
-  checks.check(
-    "the filesystem that got its grant later stays refused until the driver task starts again",
-    still_refused.is_some()
-      && swarm.running("billing-fs").is_empty()
-      && refusal("billing-file", "billing-fs")
-        .is_some_and(|line| line.contains("needs a restart of Periphery")),
-    || {
-      format!(
-        "{}\n{:?}",
-        service_ps(&swarm, "billing-fs"),
-        refusal("billing-file", "billing-fs")
-      )
-    },
-  );
-  swarm
-    .manager
-    .docker(&["service", "update", "-q", "-d", "--force", PERIPHERY])
-    .unwrap();
-  let second = swarm
-    .restarted(PERIPHERY, 1, &first, 120 * SECS)
-    .unwrap_or_default();
   let filesystem_task = swarm.settled("billing-fs", 1, 120 * SECS);
+  checks.note(format!(
+    "the task of the filesystem secret ran {:.1}s after the device got access",
+    clock.elapsed().as_secs_f32()
+  ));
   checks.check(
-    "the next driver task has the filesystem, and gives its secret",
-    healthy(&swarm, &second)
-      && filesystem_task.is_some()
-      && read_by(&swarm.worker, "billing-fs")
-        .contains("read plan: gold"),
+    "after the device gets access, the driver gives the file of the filesystem without a restart: a secret with a source needs no restart of the driver",
+    filesystem_task.is_some()
+      && reads(&swarm.worker, "billing-fs", "read plan: gold")
+      && healthy(&swarm, &first)
+      && driver_tasks(&swarm).len() == 1,
     || {
       format!(
         "{}\n{}\n{}",
-        service_ps(&swarm, PERIPHERY),
         service_ps(&swarm, "billing-fs"),
-        read_by(&swarm.worker, "billing-fs")
+        read_by(&swarm.worker, "billing-fs"),
+        service_ps(&swarm, PERIPHERY)
       )
     },
   );
 
-  // ==== a grant goes away while the driver operates ====
+  // ==== the access goes away while the driver operates ====
   let mounts =
     ["Secret directory billing", "Filesystem billing-config"];
-  let before = mounts.map(|mount| rejections(&swarm, mount));
+  let since = newest(&swarm);
+  let had = files_of_secrets(&swarm);
   enable(&core, &billing_policy, false);
-  let revoked = rejected_since(&swarm, mounts, before);
+  let revoked = revoked_since(&swarm, &since, &mounts);
+  let left = files_of_secrets(&swarm);
   checks.check(
-    "when the grant goes away, the driver clears the two mounts and its task stays healthy, with the ready marker and no refused marker",
-    revoked && stays_ready(&swarm, &second),
+    "when the access goes away, the driver clears the two mounts (their files are gone, the files of the other sources stay), and its task stays healthy, with the ready marker and no refused marker",
+    revoked
+      && had == ["API_KEY", "DB_PASSWORD", "billing.yaml", "config.yaml"]
+      && left == ["DB_PASSWORD", "config.yaml"]
+      && stays_ready(&swarm, &first),
     || {
       format!(
-        "markers (ready, refused): {:?}\n{}\n{}",
+        "files before {had:?}, after {left:?}, markers (ready, refused): {:?}\n{}\n{}",
         markers(&swarm),
         service_ps(&swarm, PERIPHERY),
-        service_logs(&swarm, PERIPHERY)
-          .lines()
-          .rev()
-          .take(25)
-          .collect::<Vec<_>>()
-          .join("\n")
+        log_tail(&swarm, 25)
       )
     },
   );
-  // A task that starts at this time gets no secret of a mount that
-  // lost its grant after a sync.
-  let refusals = |secret: &str| {
-    lines_with(&swarm, &format!("Secret {secret} refused to task"))
-  };
-  let before = [refusals("billing-key"), refusals("billing-file")];
+  // A task that starts at this time gets no secret of a source that
+  // lost its access after a sync.
+  let since = newest(&swarm);
   for service in ["billing-env", "billing-fs"] {
     swarm
       .manager
       .docker(&["service", "update", "-q", "-d", "--force", service])
       .unwrap();
   }
-  let refused_again = wait::until(60 * SECS, SECS, || {
-    (refusals("billing-key") > before[0]
-      && refusals("billing-file") > before[1])
-      .then_some(())
-  });
-  let (key_refused, file_refused) = (
-    refusal("billing-key", "billing-env").unwrap_or_default(),
-    refusal("billing-file", "billing-fs").unwrap_or_default(),
+  let key_refused = refused_with(
+    &swarm,
+    &since,
+    "billing-key",
+    "billing-env",
+    "Core refuses secret directory billing | ",
+  );
+  let file_refused = refused_with(
+    &swarm,
+    &since,
+    "billing-file",
+    "billing-fs",
+    "Core refuses filesystem billing-config | ",
   );
   checks.check(
-    "the driver refuses the secrets of the two mounts that lost their grant, and its log gives the cause",
-    refused_again.is_some()
-      && key_refused.contains(
-        "Core refuses secret directory billing, and \"/run/cicada/billing/API_KEY\" is in it",
-      )
-      && file_refused.contains(
-        "Core refuses filesystem billing-config, and \"/run/cicada/billing-config/billing.yaml\" is in it",
-      ),
+    "the driver refuses the secrets of the two sources that lost their access, and its log gives the cause",
+    key_refused.contains("Core refuses secret directory billing | ")
+      && file_refused
+        .contains("Core refuses filesystem billing-config | "),
     || format!("{key_refused}\n{file_refused}"),
   );
   let known = driver_tasks(&swarm);
-  let third = replace_killed(&swarm, &second).unwrap_or_default();
+  let second = replace_killed(&swarm, &first).unwrap_or_default();
   let seen = watch(&swarm, WATCH, &known);
   checks.note(format!(
     "Swarm started {} driver task(s) by the end of the {}s after the killed one was replaced (or was not, in 120s)",
@@ -724,19 +828,17 @@ services:
     WATCH.as_secs()
   ));
   checks.check(
-    "the driver task that starts after the grant went away is healthy, and Swarm does not replace it",
-    healthy(&swarm, &third) && seen.len() == 1,
+    "the driver task that starts after the access went away is healthy with no refused marker, and Swarm does not replace it",
+    healthy(&swarm, &second)
+      && seen.len() == 1
+      && markers(&swarm) == (true, false),
     || {
       format!(
-        "{} new task(s)\n{}\n{}",
+        "{} new task(s), markers (ready, refused): {:?}\n{}\n{}",
         seen.len(),
+        markers(&swarm),
         service_ps(&swarm, PERIPHERY),
-        service_logs(&swarm, PERIPHERY)
-          .lines()
-          .rev()
-          .take(25)
-          .collect::<Vec<_>>()
-          .join("\n")
+        log_tail(&swarm, 25)
       )
     },
   );
@@ -747,9 +849,8 @@ services:
     .unwrap();
   let app_again = swarm.restarted(APP, 1, &before, 90 * SECS);
   checks.check(
-    "a new task of the application on the other mounts gets its secrets from that driver task",
-    app_again.is_some()
-      && read_by(&swarm.worker, APP).contains(APP_READ),
+    "a new task of the application on the other sources gets its secrets from that driver task",
+    app_again.is_some() && reads(&swarm.worker, APP, APP_READ),
     || {
       format!(
         "{}\n{}",
@@ -759,9 +860,9 @@ services:
     },
   );
 
-  // ==== the first sync of a mount fails ====
+  // ==== the first sync of a source stops with a different error ====
   // After its restart, Cicada cannot read the environment
-  // `metrics`. It answers an error for this mount, and does not
+  // `metrics`. It answers an error for this source, and does not
   // reject it.
   core.restart().unwrap();
   let reconnected = wait::until(60 * SECS, SECS, || {
@@ -771,7 +872,7 @@ services:
   });
   checks.check(
     "after a restart of Cicada, the driver task stays healthy, with the ready marker and no refused marker",
-    reconnected.is_some() && stays_ready(&swarm, &third),
+    reconnected.is_some() && stays_ready(&swarm, &second),
     || {
       format!(
         "markers (ready, refused): {:?}\n{}",
@@ -780,80 +881,61 @@ services:
       )
     },
   );
+  create_secret(
+    &swarm,
+    "metrics-token",
+    &["cicada.environment=metrics", "cicada.secret=TOKEN"],
+  );
+  create_reader(&swarm, "metrics", "metrics-token");
+  let token_refused = refused_with(
+    &swarm,
+    "",
+    "metrics-token",
+    "metrics",
+    "secret directory metrics did not complete its first sync | ",
+  );
+  checks.note(format!(
+    "the cause of the first sync that stopped: {}",
+    token_refused
+      .split_once(" | ")
+      .map_or("", |(_, cause)| cause)
+  ));
+  checks.check(
+    "the driver refuses the secret of the source whose first sync stops with an error, and its log gives the error",
+    token_refused.contains(
+      "secret directory metrics did not complete its first sync | ",
+    ) && token_refused
+      .contains("Failed to mount secret directory metrics"),
+    || {
+      format!(
+        "{token_refused}\n{}\n{}",
+        service_ps(&swarm, "metrics"),
+        log_tail(&swarm, 30)
+      )
+    },
+  );
   let known = driver_tasks(&swarm);
   let clock = wait::Clock::start();
-  let fourth = replace_killed(&swarm, &third).unwrap_or_default();
+  let third = replace_killed(&swarm, &second).unwrap_or_default();
   checks.note(format!(
     "the driver task that starts while Cicada cannot read one environment was healthy {:.1}s after the kill of the task before (or was not, in 120s)",
     clock.elapsed().as_secs_f32()
   ));
-  let failed = wait::until(30 * SECS, SECS, || {
-    (lines_with(&swarm, "Failed to mount secret directory metrics")
-      > 0)
-      .then_some(())
-  });
-  let new_tasks = driver_tasks(&swarm)
-    .into_iter()
-    .filter(|task| !known.contains(task))
-    .count();
-  let logs = service_logs(&swarm, PERIPHERY);
+  let seen = watch(&swarm, WATCH, &known);
   checks.check(
-    "with a mount whose first sync fails, the next driver task is healthy with the ready marker and no refused marker, and its log tells the mount",
-    failed.is_some()
-      && healthy(&swarm, &fourth)
+    "with a source whose first sync stops with an error, the next driver task is healthy with the ready marker and no refused marker, and Swarm does not replace it",
+    healthy(&swarm, &third)
       && markers(&swarm) == (true, false)
-      && new_tasks == 1
-      && logs.lines().any(|line| {
-        line.contains("mount(s) whose first sync failed")
-          && line.contains("secret directory metrics")
-      }),
+      && seen.len() == 1,
     || {
       format!(
-        "{new_tasks} new task(s), markers (ready, refused): {:?}\n{}\n{}",
+        "{} new task(s), markers (ready, refused): {:?}\n{}\n{}",
+        seen.len(),
         markers(&swarm),
         service_ps(&swarm, PERIPHERY),
-        logs.lines().rev().take(30).collect::<Vec<_>>().join("\n")
+        log_tail(&swarm, 30)
       )
     },
-  );
-  swarm
-    .manager
-    .docker(&[
-      "secret",
-      "create",
-      "--driver",
-      DRIVER,
-      "-l",
-      "cicada.file=metrics/TOKEN",
-      "metrics-token",
-    ])
-    .unwrap();
-  swarm
-    .create_service(
-      "metrics",
-      &[
-        "--constraint",
-        "node.role==worker",
-        "--secret",
-        "metrics-token",
-      ],
-      &[
-        "sh",
-        "-c",
-        "echo \"read $(cat /run/secrets/metrics-token)\"; sleep 3600",
-      ],
-    )
-    .unwrap();
-  let token_refused = wait::until(60 * SECS, SECS, || {
-    refusal("metrics-token", "metrics")
-  })
-  .unwrap_or_default();
-  checks.check(
-    "the driver refuses the secret of the mount whose first sync failed, and its log gives the cause",
-    token_refused.contains(
-      "secret directory metrics did not complete its first sync, and \"/run/cicada/metrics/TOKEN\" is in it | Failed to mount secret directory metrics",
-    ),
-    || format!("{token_refused}\n{}", service_ps(&swarm, "metrics")),
   );
   let clock = wait::Clock::start();
   initialize(&core, &metrics_key, &metrics_material);
@@ -863,10 +945,10 @@ services:
     clock.elapsed().as_secs_f32()
   ));
   checks.check(
-    "when Cicada can read the environment again, the mount gets its files without a restart of the driver, and the task starts",
+    "when Cicada can read the environment again, the driver gives the secret without a restart, and the task starts",
     metrics_task.is_some()
-      && read_by(&swarm.worker, "metrics").contains("read token1")
-      && healthy(&swarm, &fourth),
+      && reads(&swarm.worker, "metrics", "read token1")
+      && healthy(&swarm, &third),
     || {
       format!(
         "{}\n{}\n{}",
@@ -877,115 +959,193 @@ services:
     },
   );
 
-  // ==== Cicada rejects all the mounts ====
-  let mounts = ["Secret directory app/prod", "Filesystem app-config"];
-  let before = mounts.map(|mount| rejections(&swarm, mount));
-  let metrics_before = rejections(&swarm, "Secret directory metrics");
+  // ==== Cicada rejects all the sources ====
+  let mounts = [
+    "Secret directory app/prod",
+    "Filesystem app-config",
+    "Secret directory metrics",
+  ];
+  let since = newest(&swarm);
   enable(&core, &granted, false);
   enable(&core, &metrics_policy, false);
-  let all_revoked = rejected_since(&swarm, mounts, before)
-    && wait::until(120 * SECS, SECS, || {
-      (rejections(&swarm, "Secret directory metrics")
-        > metrics_before)
-        .then_some(())
-    })
-    .is_some();
+  let all_revoked = revoked_since(&swarm, &since, &mounts);
   checks.check(
-    "a driver task that was ready stays healthy when its last grant goes away, with the ready marker and no refused marker",
-    all_revoked && stays_ready(&swarm, &fourth),
+    "when the last access goes away, the driver task stays healthy, with the ready marker and no refused marker",
+    all_revoked && stays_ready(&swarm, &third),
     || {
       format!(
-        "markers (ready, refused): {:?}\n{}",
+        "markers (ready, refused): {:?}\n{}\n{}",
         markers(&swarm),
-        service_ps(&swarm, PERIPHERY)
+        service_ps(&swarm, PERIPHERY),
+        log_tail(&swarm, 30)
       )
     },
   );
   let known = driver_tasks(&swarm);
-  // What the log of a driver task has when Core rejects all its
-  // mounts: the refused marker, and the cause of each mount.
-  let causes = [
-    "Wrote refused marker",
-    "Secret directory app/prod: Core no longer serves what the mount delivers",
-    "Secret directory billing: Core no longer serves what the mount delivers",
-    "Secret directory metrics: Core no longer serves what the mount delivers",
-    "No filesystem found matching app-config",
-    "No filesystem found matching billing-config",
+  let since_fourth = newest(&swarm);
+  let fourth = replace_killed(&swarm, &third).unwrap_or_default();
+  let seen = watch(&swarm, WATCH, &known);
+  // The three mounts of the configuration in this task: Cicada
+  // rejects the environment of the first, and the two other specs
+  // have no mount.
+  let unusable: [&[&str]; 3] = [
+    &["nvironment file billing", REVOKED],
+    &[
+      "Failed to parse options from filesystem spec: 'billing-config' | ",
+    ],
+    &[
+      "Failed to parse options from filesystem spec: 'app-config|kind=nfs' | ",
+    ],
   ];
-  let before_the_kill = newest(&swarm);
-  if let Some(container) = task_container(&swarm.manager, PERIPHERY) {
-    swarm.manager.docker(&["kill", &container]).unwrap();
-  }
-  let clock = wait::Clock::start();
-  let mut replaced = BTreeSet::new();
-  let mut ran = false;
-  while clock.elapsed() < 70 * SECS {
-    replaced.extend(
-      driver_tasks(&swarm)
-        .into_iter()
-        .filter(|task| !known.contains(task)),
-    );
-    ran |= swarm
-      .running(PERIPHERY)
-      .iter()
-      .any(|task| !known.contains(task));
-    std::thread::sleep(SECS);
-  }
-  let logs = service_logs(&swarm, PERIPHERY);
-  let missing = causes
-    .iter()
-    .filter(|cause| !logged_since(&swarm, &before_the_kill, cause))
-    .collect::<Vec<_>>();
+  let none_started = unusable.iter().all(|texts| {
+    logged_since(&swarm, &since_fourth, texts).is_some()
+  });
   checks.note(format!(
-    "with all the mounts rejected, Swarm started {} driver task(s) in 70s",
-    replaced.len()
+    "with all the sources rejected, Swarm started {} driver task(s) by the end of the {}s after the killed one was replaced (or was not, in 120s)",
+    seen.len(),
+    WATCH.as_secs()
   ));
   checks.check(
-    "when Cicada rejects all the mounts, the driver task is not healthy: Swarm replaces it, and the log gives the refused marker and the cause of each mount",
-    replaced.len() >= 2
-      && !ran
-      && !before_the_kill.is_empty()
-      && missing.is_empty(),
+    "a driver task that starts while Cicada rejects all the sources is healthy with no refused marker, and Swarm does not replace it: no mount can stop it, and its log tells that no mount of its configuration started",
+    healthy(&swarm, &fourth)
+      && seen.len() == 1
+      && markers(&swarm) == (true, false)
+      && none_started,
     || {
       format!(
-        "{} task(s), one ran: {ran}, not in the log since {before_the_kill}: {missing:?}\n{}\n{}",
-        replaced.len(),
+        "{} new task(s), markers (ready, refused): {:?}\n{}\n{}",
+        seen.len(),
+        markers(&swarm),
         service_ps(&swarm, PERIPHERY),
-        logs.lines().rev().take(40).collect::<Vec<_>>().join("\n")
+        log_tail(&swarm, 40)
       )
     },
   );
-  // The grant comes back while no driver task operates. A task
-  // that reads the list of the filesystems before the grant, and
-  // its environment after it, is ready without the filesystem
-  // until it starts again.
-  let between_tasks = wait::until(60 * SECS, SECS / 4, || {
-    swarm
-      .manager
-      .task_containers(PERIPHERY)
-      .is_empty()
-      .then_some(())
-  });
-  enable(&core, &granted, true);
-  let recovered = swarm.settled(PERIPHERY, 1, 120 * SECS);
-  let before = swarm.running(APP);
+  // A new task of the application gets no secret at this time.
+  let since = newest(&swarm);
   swarm
     .manager
     .docker(&["service", "update", "-q", "-d", "--force", APP])
     .unwrap();
-  let app_again = swarm.restarted(APP, 1, &before, 120 * SECS);
+  let password_refused = refused_with(
+    &swarm,
+    &since,
+    "apps_db_password",
+    "apps_app",
+    "Core refuses secret directory app/prod | ",
+  );
+  // The driver task started after the access went away: Cicada
+  // does not list the filesystem for it.
+  let config_refused = refused_with(
+    &swarm,
+    &since,
+    "apps_app_config",
+    "apps_app",
+    "Core lists no filesystem \"app-config\" for this device",
+  );
+  let stopped = wait::until(60 * SECS, SECS, || {
+    (service_ps(&swarm, APP).contains(NO_SECRET)
+      && swarm.running(APP).is_empty())
+    .then_some(())
+  });
   checks.check(
-    "with one grant back, the next driver task is healthy and gives the application its secrets",
-    between_tasks.is_some()
-      && recovered.as_ref().is_some_and(|task| healthy(&swarm, task))
-      && app_again.is_some()
-      && read_by(&swarm.worker, APP).contains(APP_READ),
+    "the driver refuses the two secrets of the application, its log gives the cause of each, and the driver task stays",
+    password_refused
+      .contains("Core refuses secret directory app/prod | ")
+      && config_refused.contains(
+        "Core lists no filesystem \"app-config\" for this device",
+      )
+      && stopped.is_some()
+      && healthy(&swarm, &fourth),
+    || {
+      format!(
+        "{password_refused}\n{config_refused}\n{}\n{}",
+        service_ps(&swarm, APP),
+        service_ps(&swarm, PERIPHERY)
+      )
+    },
+  );
+  let clock = wait::Clock::start();
+  enable(&core, &granted, true);
+  // The update that stopped with the error is paused: the test asks
+  // for it again.
+  swarm
+    .manager
+    .docker(&["service", "update", "-q", "-d", "--force", APP])
+    .unwrap();
+  let app_back = swarm.restarted(APP, 1, &[], 120 * SECS);
+  checks.note(format!(
+    "the application ran {:.1}s after the device got its access again",
+    clock.elapsed().as_secs_f32()
+  ));
+  checks.check(
+    "with the access back, the driver gives the application its secrets without a restart",
+    app_back.is_some()
+      && reads(&swarm.worker, APP, APP_READ)
+      && healthy(&swarm, &fourth),
     || {
       format!(
         "{}\n{}\n{}",
         service_ps(&swarm, PERIPHERY),
         service_ps(&swarm, APP),
         read_by(&swarm.worker, APP)
+      )
+    },
+  );
+
+  // ==== no mount of the configuration in operation ====
+  // Without the environment mount, the configuration has two specs,
+  // and none of them has a mount. A Periphery that is not a driver
+  // stops with an error at this point. The process of a driver
+  // continues.
+  let known = driver_tasks(&swarm);
+  let since = newest(&swarm);
+  swarm
+    .manager
+    .docker(&[
+      "service",
+      "update",
+      "-q",
+      "-d",
+      "--env-rm",
+      "CICADA_ENVIRONMENTS",
+      PERIPHERY,
+    ])
+    .unwrap();
+  let fifth = swarm
+    .restarted(PERIPHERY, 1, &fourth, 120 * SECS)
+    .unwrap_or_default();
+  let seen = watch(&swarm, WATCH, &known);
+  let continues = logged_since(
+    &swarm,
+    &since,
+    &[
+      "No mount of the configuration is in operation (2 could not be set up) | the Swarm secret driver continues to give its secrets",
+    ],
+  );
+  let before = app_back.clone().unwrap_or_default();
+  swarm
+    .manager
+    .docker(&["service", "update", "-q", "-d", "--force", APP])
+    .unwrap();
+  let app_again = swarm.restarted(APP, 1, &before, 120 * SECS);
+  checks.check(
+    "the process of a driver continues with no mount of its configuration in operation: its task is healthy, Swarm does not replace it, and it gives the application its secrets",
+    healthy(&swarm, &fifth)
+      && seen.len() == 1
+      && markers(&swarm) == (true, false)
+      && continues.is_some()
+      && app_again.is_some()
+      && reads(&swarm.worker, APP, APP_READ),
+    || {
+      format!(
+        "{} new task(s), markers (ready, refused): {:?}\n{}\n{}\n{}\n{}",
+        seen.len(),
+        markers(&swarm),
+        service_ps(&swarm, PERIPHERY),
+        service_ps(&swarm, APP),
+        read_by(&swarm.worker, APP),
+        log_tail(&swarm, 40)
       )
     },
   );

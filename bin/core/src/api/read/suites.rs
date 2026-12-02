@@ -17,7 +17,8 @@ use cicada_client::{
     },
     write::{
       CreateEnvironment, CreateFilesystem, CreatePolicy,
-      CreateSecret, CreateUser,
+      CreateSecret, CreateUser, DeleteSecret, UpdateSecret,
+      UpdateSecretData,
     },
   },
   entities::{
@@ -48,7 +49,7 @@ use crate::{
 
 use super::{
   MAX_ENVIRONMENT_REFERENCE_BYTES, MAX_REQUEST_ENVIRONMENTS,
-  ReadRequest, dispatch,
+  MAX_REQUEST_KEYS, ReadRequest, dispatch,
 };
 
 /// A freshly created user client (usernames are unique across the
@@ -309,6 +310,7 @@ fn env_file(
   ReadRequest::GetEnvironmentEnvFile(GetEnvironmentEnvFile {
     environments,
     local_only,
+    keys: Vec::new(),
   })
 }
 
@@ -319,7 +321,374 @@ fn env_secrets(
   ReadRequest::GetEnvironmentSecrets(GetEnvironmentSecrets {
     environments,
     local_only,
+    keys: Vec::new(),
   })
+}
+
+/// The three reads of environments with `keys`: the structured
+/// export, the env file export, and the fingerprint.
+fn reads_with_keys(
+  environments: &[String],
+  keys: &[String],
+) -> [ReadRequest; 3] {
+  [
+    ReadRequest::GetEnvironmentSecrets(GetEnvironmentSecrets {
+      environments: environments.to_vec(),
+      local_only: false,
+      keys: keys.to_vec(),
+    }),
+    ReadRequest::GetEnvironmentEnvFile(GetEnvironmentEnvFile {
+      environments: environments.to_vec(),
+      local_only: false,
+      keys: keys.to_vec(),
+    }),
+    ReadRequest::GetEnvironmentsFingerprint(
+      GetEnvironmentsFingerprint {
+        environments: environments.to_vec(),
+        keys: keys.to_vec(),
+      },
+    ),
+  ]
+}
+
+/// The answers of [reads_with_keys] as `client`: the names and the
+/// values of the entries, the env file, and the fingerprint.
+async fn read_with_keys(
+  client: &Client,
+  environments: &[String],
+  keys: &[&str],
+) -> (Vec<(String, String)>, String, String) {
+  let keys =
+    keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+  let mut bodies = Vec::new();
+  for request in reads_with_keys(environments, &keys) {
+    let response = read(request, client).await.unwrap();
+    bodies.push(
+      axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap(),
+    );
+  }
+  let entries =
+    serde_json::from_slice::<Vec<EnvironmentSecretEntry>>(&bodies[0])
+      .unwrap()
+      .into_iter()
+      .map(|entry| (entry.name, entry.value))
+      .collect();
+  let text = |body: &[u8], field: &str| {
+    serde_json::from_slice::<serde_json::Value>(body).unwrap()[field]
+      .as_str()
+      .unwrap()
+      .to_string()
+  };
+  (
+    entries,
+    text(&bodies[1], "env_file"),
+    text(&bodies[2], "fingerprint"),
+  )
+}
+
+/// The `keys` of the environment exports and of the fingerprint:
+///
+/// - an export with `keys` has only the entries with these names.
+///   The entries come from the environment and from its parent, in
+///   the sequence of an export with no `keys`. A name with no
+///   secret gives no entry, and no error;
+/// - the env file export with `keys` has the lines of the same
+///   entries;
+/// - the fingerprint with `keys` does not move for a change of a
+///   secret that `keys` does not name. It moves for a change of a
+///   named secret, for a new secret with a named name, and when
+///   that secret goes to the archive. A secret of the parent
+///   environment and a new name of a secret are the same;
+/// - a name must be the same as the name of the secret, also in
+///   its capital letters. `local_only` and two environments in one
+///   request have the same selection;
+/// - MAX_REQUEST_KEYS names are served. One more name is a 400 for
+///   each of the three reads. A name that is longer than the name
+///   of a secret is also a 400, and a name with a NUL character.
+///   The error does not contain a name.
+pub(crate) async fn environment_keys_suite() {
+  let key = seeded_memory_key("rkeys-key", 68).await;
+  let admin = user_client("rkeys-admin", true, Vec::new()).await;
+  let app = environment_with(
+    &admin,
+    &key,
+    "rkeys-app",
+    &[("PARENT_ONLY", "p"), ("SHARED", "parent")],
+  )
+  .await;
+  let prod =
+    query::environment::create_environment(CreateEnvironment {
+      checkpoint_retention: None,
+      parent: Some(app.clone()),
+      name: String::from("prod"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap()
+    .id;
+  let create = async |name: &str, value: &str| {
+    CreateSecret {
+      checkpoint_retention: None,
+      name: String::from(name),
+      environment: prod.clone(),
+      description: String::new(),
+      data: Some(String::from(value)),
+      checkpoint_name: None,
+      checkpoint_description: None,
+    }
+    .resolve(&write_args(&admin))
+    .await
+    .unwrap()
+  };
+  let update =
+    async |id: &cicada_client::entities::secret::SecretId,
+           value: &str| {
+      UpdateSecretData {
+        id: id.clone(),
+        data: String::from(value),
+        checkpoint_name: None,
+        checkpoint_description: None,
+      }
+      .resolve(&write_args(&admin))
+      .await
+      .unwrap();
+    };
+  let api_key = create("API_KEY", "k1").await;
+  let db_password = create("DB_PASSWORD", "pw1").await;
+  create("SHARED", "child").await;
+  let environments = vec![String::from("rkeys-app/prod")];
+  let pairs = |pairs: &[(&str, &str)]| {
+    pairs
+      .iter()
+      .map(|(name, value)| (name.to_string(), value.to_string()))
+      .collect::<Vec<_>>()
+  };
+
+  // No keys: each entry, of the environment and of its parent.
+  let (each, each_file, each_print) =
+    read_with_keys(&admin, &environments, &[]).await;
+  assert_eq!(
+    each,
+    pairs(&[
+      ("API_KEY", "k1"),
+      ("DB_PASSWORD", "pw1"),
+      ("PARENT_ONLY", "p"),
+      ("SHARED", "child"),
+    ])
+  );
+  // Keys: only these entries, in the same sequence. `NOPE` has no
+  // secret: no entry, and no error.
+  let (selected, selected_file, selected_print) = read_with_keys(
+    &admin,
+    &environments,
+    &["SHARED", "NOPE", "DB_PASSWORD"],
+  )
+  .await;
+  assert_eq!(
+    selected,
+    pairs(&[("DB_PASSWORD", "pw1"), ("SHARED", "child")])
+  );
+  assert_eq!(selected_file, "DB_PASSWORD=pw1\nSHARED=child\n");
+  assert!(each_file.contains("API_KEY=k1\n"), "{each_file}");
+  assert_ne!(selected_print, each_print);
+  // An entry that comes from the parent environment.
+  let (inherited, inherited_file, _) =
+    read_with_keys(&admin, &environments, &["PARENT_ONLY"]).await;
+  assert_eq!(inherited, pairs(&[("PARENT_ONLY", "p")]));
+  assert!(
+    inherited_file.ends_with("PARENT_ONLY=p\n")
+      && !inherited_file.contains("SHARED"),
+    "{inherited_file}"
+  );
+  // Only names with no secret: an export with no entry.
+  let (none, none_file, late_print) =
+    read_with_keys(&admin, &environments, &["LATE"]).await;
+  assert!(none.is_empty(), "{none:?}");
+  assert_eq!(none_file, "");
+
+  // The fingerprint with keys does not move for a change of a
+  // secret that the keys do not name.
+  update(&api_key.id, "k2").await;
+  let (_, _, each_after) =
+    read_with_keys(&admin, &environments, &[]).await;
+  let (selected, _, selected_after) = read_with_keys(
+    &admin,
+    &environments,
+    &["SHARED", "NOPE", "DB_PASSWORD"],
+  )
+  .await;
+  assert_ne!(each_after, each_print, "a change of a secret");
+  assert_eq!(
+    selected_after, selected_print,
+    "a change of a secret that the keys do not name"
+  );
+  assert_eq!(selected.len(), 2);
+  // It moves for a change of a named secret.
+  update(&db_password.id, "pw2").await;
+  let (selected, _, moved) = read_with_keys(
+    &admin,
+    &environments,
+    &["SHARED", "NOPE", "DB_PASSWORD"],
+  )
+  .await;
+  assert_ne!(moved, selected_print, "a change of a named secret");
+  assert_eq!(
+    selected,
+    pairs(&[("DB_PASSWORD", "pw2"), ("SHARED", "child")])
+  );
+  // It moves for a new secret with a named name, and when that
+  // secret goes to the archive.
+  let late = create("LATE", "l1").await;
+  let (with_late, _, late_after) =
+    read_with_keys(&admin, &environments, &["LATE"]).await;
+  assert_eq!(with_late, pairs(&[("LATE", "l1")]));
+  assert_ne!(
+    late_after, late_print,
+    "a new secret with a named name"
+  );
+  DeleteSecret {
+    id: late.id.clone(),
+  }
+  .resolve(&write_args(&admin))
+  .await
+  .unwrap();
+  let (gone, _, late_archived) =
+    read_with_keys(&admin, &environments, &["LATE"]).await;
+  assert!(gone.is_empty(), "{gone:?}");
+  assert_eq!(
+    late_archived, late_print,
+    "the secret is in the archive"
+  );
+
+  // A secret of the parent environment that the keys name: its
+  // change moves the fingerprint of the child with these keys, and
+  // not the fingerprint with different keys.
+  let parent_only = query::secret::find_secret("PARENT_ONLY", &app)
+    .await
+    .unwrap();
+  let (_, _, of_parent) =
+    read_with_keys(&admin, &environments, &["PARENT_ONLY"]).await;
+  let (_, _, of_db) =
+    read_with_keys(&admin, &environments, &["DB_PASSWORD"]).await;
+  update(&parent_only.id, "p2").await;
+  let (inherited, _, of_parent_after) =
+    read_with_keys(&admin, &environments, &["PARENT_ONLY"]).await;
+  let (_, _, of_db_after) =
+    read_with_keys(&admin, &environments, &["DB_PASSWORD"]).await;
+  assert_eq!(inherited, pairs(&[("PARENT_ONLY", "p2")]));
+  assert_ne!(
+    of_parent_after, of_parent,
+    "a named secret of the parent"
+  );
+  assert_eq!(
+    of_db_after, of_db,
+    "a secret of the parent with a different name"
+  );
+
+  // A secret gets a name that the keys name, and then a different
+  // name: the fingerprint moves each time.
+  let (none, _, of_token) =
+    read_with_keys(&admin, &environments, &["TOKEN"]).await;
+  assert!(none.is_empty(), "{none:?}");
+  let rename = async |name: &str| {
+    UpdateSecret {
+      checkpoint_retention: None,
+      clear_checkpoint_retention: None,
+      id: api_key.id.clone(),
+      name: Some(String::from(name)),
+      environment: None,
+      description: None,
+    }
+    .resolve(&write_args(&admin))
+    .await
+    .unwrap();
+  };
+  rename("TOKEN").await;
+  let (renamed, _, of_token_named) =
+    read_with_keys(&admin, &environments, &["TOKEN"]).await;
+  assert_eq!(renamed, pairs(&[("TOKEN", "k2")]));
+  assert_ne!(of_token_named, of_token, "a secret got a named name");
+  rename("API_KEY").await;
+  let (gone, _, of_token_after) =
+    read_with_keys(&admin, &environments, &["TOKEN"]).await;
+  assert!(gone.is_empty(), "{gone:?}");
+  assert_eq!(
+    of_token_after, of_token,
+    "the secret has a different name"
+  );
+
+  // A name is exact: capital letters count.
+  let (lower, lower_file, _) =
+    read_with_keys(&admin, &environments, &["db_password"]).await;
+  assert!(lower.is_empty() && lower_file.is_empty(), "{lower:?}");
+
+  // `local_only` has only the secrets of the environment itself,
+  // also with keys.
+  let own = read(
+    ReadRequest::GetEnvironmentSecrets(GetEnvironmentSecrets {
+      environments: environments.clone(),
+      local_only: true,
+      keys: vec![String::from("PARENT_ONLY"), String::from("SHARED")],
+    }),
+    &admin,
+  )
+  .await
+  .unwrap();
+  let own = axum::body::to_bytes(own.into_body(), usize::MAX)
+    .await
+    .unwrap();
+  let own =
+    serde_json::from_slice::<Vec<EnvironmentSecretEntry>>(&own)
+      .unwrap()
+      .into_iter()
+      .map(|entry| (entry.name, entry.value))
+      .collect::<Vec<_>>();
+  assert_eq!(own, pairs(&[("SHARED", "child")]));
+
+  // Two environments: the later environment has the value of a name
+  // that the two have, as in an export with no keys.
+  environment_with(
+    &admin,
+    &key,
+    "rkeys-other",
+    &[("DB_PASSWORD", "other"), ("OTHER_ONLY", "o")],
+  )
+  .await;
+  let two =
+    vec![String::from("rkeys-app/prod"), String::from("rkeys-other")];
+  let (merged, _, _) =
+    read_with_keys(&admin, &two, &["DB_PASSWORD", "SHARED"]).await;
+  assert_eq!(
+    merged,
+    pairs(&[("DB_PASSWORD", "other"), ("SHARED", "child")])
+  );
+
+  // The bounds of the keys.
+  let at_the_cap =
+    vec![String::from("DB_PASSWORD"); MAX_REQUEST_KEYS];
+  for request in reads_with_keys(&environments, &at_the_cap) {
+    read(request, &admin).await.unwrap();
+  }
+  let one_more =
+    vec![String::from("DB_PASSWORD"); MAX_REQUEST_KEYS + 1];
+  let too_long =
+    vec!["k".repeat(crate::names::MAX_SECRET_NAME_BYTES + 1)];
+  let with_nul = vec![String::from("DB_PASSWORD\0")];
+  for keys in [one_more, too_long, with_nul] {
+    for request in reads_with_keys(&environments, &keys) {
+      let method = super::ReadRequestMethod::from(&request);
+      let e = read(request, &admin).await.unwrap_err();
+      assert_eq!(e.status, StatusCode::BAD_REQUEST, "{method}");
+      let message = format!("{:#}", e.error);
+      assert!(
+        !message.contains("DB_PASSWORD") && !message.contains("kkkk"),
+        "{method}: {message}"
+      );
+    }
+  }
 }
 
 /// The environment lists of the reads naming environments are
@@ -398,6 +767,7 @@ pub(crate) async fn environment_list_suite() {
       ReadRequest::GetEnvironmentsFingerprint(
         GetEnvironmentsFingerprint {
           environments: environments.clone(),
+          keys: Vec::new(),
         },
       ),
       ReadRequest::GetNode(GetNode {

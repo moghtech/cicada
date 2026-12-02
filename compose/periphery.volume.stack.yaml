@@ -55,7 +55,7 @@ services:
       ## task. The tasks that read the files can then continue. If a
       ## change occurs during this time, the hooks start after the
       ## new task starts.
-      CICADA_ENVIRONMENTS: "my-environment|kind=dir|clear=false"
+      CICADA_ENVIRONMENTS: "my-environment|clear=false"
       CICADA_FILESYSTEMS: "my-filesystem|env=my-environment|uid=1000|clear=false"
       ## Onboarding: Each node onboards as a different device.
       CICADA_ONBOARDING_KEY_FILE: /run/secrets/cicada_onboarding_key
@@ -108,10 +108,13 @@ services:
   #       constraints: [node.role == manager]
 
 secrets:
-  ## The onboarding key. Make this secret before you deploy the stack:
-  ## printf '%s' 'O_..._O' | docker secret create cicada_onboarding_key -
+  ## The onboarding key of this stack. Use a different key for each
+  ## stack, with groups that give access only to the mounts of the
+  ## stack. Make this secret before you deploy the stack:
+  ## printf '%s' 'O_..._O' | docker secret create my-stack_onboarding_key -
   cicada_onboarding_key:
     external: true
+    name: my-stack_onboarding_key
 
 networks:
   ## The network of Periphery and the socket proxy. Do not connect

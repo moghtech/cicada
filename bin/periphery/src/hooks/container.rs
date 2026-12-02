@@ -36,7 +36,6 @@ use std::{
 
 use anyhow::{Context as _, anyhow};
 use cicada_client::reqwest::{self, Client, Response, StatusCode};
-use mogh_logger::redact_url_credentials;
 use serde::Deserialize;
 
 use super::{
@@ -184,6 +183,26 @@ impl ContainerHost {
     )
   }
 
+  /// Gets the API of the container engine, if this Periphery has
+  /// one: the configured `container_host`, or the first engine
+  /// socket that is there. The result is `None` when the setting
+  /// is empty and no engine socket is there. This function gives
+  /// no warning for that, because the API is not necessary for
+  /// the caller.
+  pub(crate) fn available(
+    value: &str,
+  ) -> anyhow::Result<Option<ContainerHost>> {
+    if value.trim().is_empty() {
+      let candidates = candidate_sockets(
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+      );
+      if autodetect(&candidates).is_none() {
+        return Ok(None);
+      }
+    }
+    ContainerHost::configured(value).map(Some)
+  }
+
   /// `DOCKER_HOST` / `CONTAINER_HOST` syntax: `unix:///path.sock` (or
   /// a bare absolute path), `tcp://host[:2375]`, `http(s)://host:port`.
   pub fn parse(host: &str) -> anyhow::Result<ContainerHost> {
@@ -204,7 +223,7 @@ impl ContainerHost {
       if rest.is_empty() {
         return Err(anyhow!(
           "Invalid container host {:?} | no address",
-          redact_url_credentials(host)
+          crate::options::shown_url(host)
         ));
       }
       let address = rest.rsplit_once('@').map_or(rest, |(_, a)| a);
@@ -220,7 +239,7 @@ impl ContainerHost {
     }
     Err(anyhow!(
       "Invalid container host {:?} | expected unix:///path/to/engine.sock, tcp://host:2375 or http://host:2375",
-      redact_url_credentials(host)
+      crate::options::shown_url(host)
     ))
   }
 
@@ -246,13 +265,13 @@ impl ContainerHost {
   }
 
   /// The url of an API path (`/containers/json`) on this host.
-  pub(super) fn url(&self, path: &str) -> String {
+  pub(crate) fn url(&self, path: &str) -> String {
     format!("{}{API_PREFIX}{path}", self.base())
   }
 
   /// A client for the API on this host, `timeout` bounding each of
   /// its requests which sets no other.
-  pub(super) fn client(
+  pub(crate) fn client(
     &self,
     timeout: Duration,
   ) -> anyhow::Result<Client> {
@@ -277,13 +296,13 @@ fn http_base(url: &str, host: &str) -> anyhow::Result<String> {
   let mut url = reqwest::Url::parse(url).map_err(|e| {
     anyhow!(
       "Invalid container host {:?} | {e}",
-      redact_url_credentials(host)
+      crate::options::shown_url(host)
     )
   })?;
   if !url.username().is_empty() || url.password().is_some() {
     warn!(
       "Ignoring the credentials in container host {:?} | the engine's API takes none, and they would be logged",
-      redact_url_credentials(host)
+      crate::options::shown_url(host)
     );
   }
   let _ = url.set_username("");
@@ -354,6 +373,25 @@ struct ApiError {
   message: String,
 }
 
+/// Reads the stop timeout of a container hook, in seconds: the
+/// value of `timeout=` or of `t=` (`key`). A value that is not a
+/// time is an error, with the name that the spec gives.
+fn stop_timeout(key: &str, value: &str) -> anyhow::Result<u64> {
+  crate::options::parse_duration(value)
+    .map(|timeout| timeout.as_secs())
+    .map_err(|e| {
+      anyhow!(
+        "Invalid hook spec parameter {key}={} | {}",
+        crate::options::shown(value),
+        crate::options::cause(
+          value,
+          &e,
+          "expected a time like 30s or 5m"
+        )
+      )
+    })
+}
+
 impl ContainerAction {
   pub(super) fn parse(
     target: &str,
@@ -371,7 +409,7 @@ impl ContainerAction {
         };
         if key.is_empty() {
           return Err(anyhow!(
-            "Invalid container=label:{label} | expected label:<key>=<value> or label:<key>"
+            "Invalid container=label: | the label has no key: expected label:<key>=<value> or label:<key>"
           ));
         }
         ContainerTarget::Label {
@@ -382,7 +420,8 @@ impl ContainerAction {
       None => {
         if !valid_container_name(target) {
           return Err(anyhow!(
-            "Invalid container={target} | a container name is letters, digits, '_', '.' and '-', or use label:<key>=<value>"
+            "Invalid container={} | a container name is letters, digits, '_', '.' and '-', or use label:<key>=<value>",
+            crate::options::shown(target)
           ));
         }
         ContainerTarget::Name(target.to_string())
@@ -391,21 +430,19 @@ impl ContainerAction {
     let host = ContainerHost::of(params, ctx)?;
     let signal =
       params.one("signal").map(parse_signal).transpose()?;
-    // Both consumed, so neither is reported as unknown.
-    let timeout = params.one("timeout");
-    let stop_timeout = match timeout.or(params.one("t")) {
-      None => None,
-      Some(value) => match crate::options::parse_duration(value) {
-        Ok(duration) => Some(duration.as_secs()),
-        Err(e) => {
-          warn!(
-            "Invalid hook spec parameter timeout={value}, using the container's own stop timeout | {e:#}"
-          );
-          None
-        }
-      },
+    // `timeout=` and `t=` are two names of one parameter.
+    let stop_timeout = match (params.one("timeout"), params.one("t"))
+    {
+      (Some(_), Some(_)) => {
+        return Err(anyhow!(
+          "Invalid hook spec | timeout= and t= are two names of one parameter: give one of them"
+        ));
+      }
+      (Some(value), None) => Some(stop_timeout("timeout", value)?),
+      (None, Some(value)) => Some(stop_timeout("t", value)?),
+      (None, None) => None,
     };
-    let all = params.bool("all", false);
+    let all = params.bool("all", false)?;
     let client = host.client(CLIENT_TIMEOUT)?;
 
     Ok(ContainerAction {
@@ -812,7 +849,7 @@ mod tests {
       container_host: host,
       mountpoints: &[],
     };
-    let mut params = HookParams::new(rest);
+    let mut params = HookParams::new(rest).unwrap();
     ContainerAction::parse(target, &mut params, &ctx).unwrap()
   }
 

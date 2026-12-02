@@ -9,6 +9,7 @@ use crate::options::{FilesystemMountOptions, MountKind, Transport};
 
 pub mod fuse;
 pub mod kubernetes;
+pub mod owned;
 pub mod revoked;
 pub mod safe;
 pub mod target;

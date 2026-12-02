@@ -534,13 +534,16 @@ impl ReadRequest {
       ),
 
       GetEnvironmentEnvFile(r) => {
-        check_environment_references(&r.environments)
+        check_environment_references(&r.environments)?;
+        check_secret_keys(&r.keys)
       }
       GetEnvironmentSecrets(r) => {
-        check_environment_references(&r.environments)
+        check_environment_references(&r.environments)?;
+        check_secret_keys(&r.keys)
       }
       GetEnvironmentsFingerprint(r) => {
-        check_environment_references(&r.environments)
+        check_environment_references(&r.environments)?;
+        check_secret_keys(&r.keys)
       }
       GetNode(r) => check_environment_references(&r.environments),
       FindNode(r) => check_environment_references(&r.environments),
@@ -694,6 +697,47 @@ fn check_environment_references(
         {MAX_ENVIRONMENT_REFERENCE_BYTES} bytes"
       )
       .status_code(axum::http::StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+/// The maximum number of secret names in the `keys` of an
+/// environment export or of a fingerprint.
+pub(crate) const MAX_REQUEST_KEYS: usize = 1024;
+
+/// Refuses (400) the `keys` of an environment read with more than
+/// [MAX_REQUEST_KEYS] names. A name that is longer than the name of
+/// a secret is also a 400 ([crate::names::MAX_SECRET_NAME_BYTES]).
+/// A name with a NUL character is a 400: the database cannot
+/// compare such a name. The error does not contain a name.
+fn check_secret_keys(keys: &[String]) -> mogh_error::Result<()> {
+  use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
+  if keys.len() > MAX_REQUEST_KEYS {
+    return Err(
+      anyhow!(
+        "Too many keys: {}, at most {MAX_REQUEST_KEYS}",
+        keys.len()
+      )
+      .status_code(axum::http::StatusCode::BAD_REQUEST),
+    );
+  }
+  if keys
+    .iter()
+    .any(|key| key.len() > crate::names::MAX_SECRET_NAME_BYTES)
+  {
+    return Err(
+      anyhow!(
+        "A key is too long: at most {} bytes",
+        crate::names::MAX_SECRET_NAME_BYTES
+      )
+      .status_code(axum::http::StatusCode::BAD_REQUEST),
+    );
+  }
+  if keys.iter().any(|key| key.contains('\0')) {
+    return Err(
+      anyhow!("A key has a NUL character")
+        .status_code(axum::http::StatusCode::BAD_REQUEST),
     );
   }
   Ok(())
@@ -1073,6 +1117,7 @@ mod tests {
         ReadRequest::GetEnvironmentEnvFile(GetEnvironmentEnvFile {
           environments: environments.clone(),
           local_only: false,
+          keys: Vec::new(),
         }),
         2,
       ),
@@ -1081,6 +1126,7 @@ mod tests {
           environments: [environments.clone(), environments.clone()]
             .concat(),
           local_only: true,
+          keys: Vec::new(),
         }),
         2,
       ),
@@ -1088,6 +1134,7 @@ mod tests {
         ReadRequest::GetEnvironmentSecrets(GetEnvironmentSecrets {
           environments: environments.clone(),
           local_only: true,
+          keys: Vec::new(),
         }),
         2,
       ),
@@ -1280,6 +1327,7 @@ mod tests {
       ReadRequest::GetEnvironmentsFingerprint(
         GetEnvironmentsFingerprint {
           environments: vec![String::from("prod")],
+          keys: Vec::new(),
         },
       ),
       ReadRequest::GetEnvironment(GetEnvironment {

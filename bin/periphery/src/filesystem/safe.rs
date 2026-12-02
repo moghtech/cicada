@@ -1049,15 +1049,25 @@ fn replace(
         .with_context(|| format!("Failed to create {tmp:?}"));
     }
   };
-  file
+  let staged = file
     .write_all(data)
-    .with_context(|| format!("Failed to write {tmp:?}"))?;
-  set_owner_perm(&file, uid, gid, perm).with_context(|| {
-    format!("Failed to set owner / mode of {tmp:?}")
-  })?;
-  dir.rename(&tmp, dir, name).with_context(|| {
-    format!("Failed to rename {tmp:?} to {name:?}")
-  })?;
+    .with_context(|| format!("Failed to write {tmp:?}"))
+    .and_then(|()| {
+      set_owner_perm(&file, uid, gid, perm).with_context(|| {
+        format!("Failed to set owner / mode of {tmp:?}")
+      })
+    })
+    .and_then(|()| {
+      dir.rename(&tmp, dir, name).with_context(|| {
+        format!("Failed to rename {tmp:?} to {name:?}")
+      })
+    });
+  if staged.is_err() {
+    // The temp file has the contents, and the clear of a file
+    // target does not find it: it goes with the write that failed.
+    let _ = dir.unlink(&tmp);
+  }
+  staged?;
   Ok(WriteOutcome::Created)
 }
 
@@ -1660,6 +1670,33 @@ mod tests {
     assert!(truncate_file(&dir, OsStr::new("secret")).unwrap());
     assert_eq!(mount.join("secret").metadata().unwrap().len(), 0);
 
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A write that makes a file and then stops with an error removes
+  /// its staging file. That file has the contents, and the clear of
+  /// a file target does not find it.
+  #[test]
+  fn a_write_that_stops_leaves_no_staging_file() {
+    if is_root() {
+      // Root can give a file to each user.
+      return;
+    }
+    let root = temp_root("staging-gone");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let err = write_preserving_inode(
+      &dir,
+      OsStr::new("token"),
+      b"secret",
+      uid + 1,
+      gid,
+      0o400,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("owner"), "{err:#}");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     std::fs::remove_dir_all(&root).unwrap();
   }
 

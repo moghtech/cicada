@@ -6592,6 +6592,13 @@ export interface GetEnvironmentEnvFile {
 	 * environment env file resource). Default: `false`.
 	 */
 	local_only?: boolean;
+	/**
+	 * The names of the secrets to export. A name that the
+	 * environments do not have gives no line, and no error. If the
+	 * list is empty, the file has each secret. Default: empty.
+	 * At most 1024 names, of at most 1024 bytes each: more is a 400.
+	 */
+	keys?: string[];
 }
 
 /** Response for [GetEnvironmentEnvFile]. */
@@ -6631,6 +6638,13 @@ export interface GetEnvironmentSecrets {
 	 * Default: `false`.
 	 */
 	local_only?: boolean;
+	/**
+	 * The names of the secrets to export. A name that the
+	 * environments do not have gives no entry, and no error. If the
+	 * list is empty, the result has each secret. Default: empty.
+	 * At most 1024 names, of at most 1024 bytes each: more is a 400.
+	 */
+	keys?: string[];
 }
 
 /**
@@ -6642,7 +6656,8 @@ export interface GetEnvironmentSecrets {
  * a content read). Any change that can alter what
  * GetEnvironmentEnvFile or interpolation would serve moves the
  * fingerprint, so pollers (periphery mounts) skip content reads
- * while it holds still.
+ * while it holds still. With `keys`, the fingerprint is only for
+ * an export with the same `keys`.
  * Remote state is cached per mapping for the provider's
  * `cache_ttl_secs`, the same freshness content reads have.
  * Response: [GetEnvironmentsFingerprintResponse].
@@ -6655,6 +6670,16 @@ export interface GetEnvironmentsFingerprint {
 	 * At most 64, of at most 4096 bytes each: more is a 400.
 	 */
 	environments?: string[];
+	/**
+	 * The names of the local secrets that are a part of the
+	 * fingerprint. The fingerprint is then for an export with the
+	 * same `keys`: a change of a different local secret does not
+	 * move it. The secret mappings and their remote state are a part
+	 * of each fingerprint. If the list is empty, each local secret
+	 * is a part of the fingerprint. Default: empty.
+	 * At most 1024 names, of at most 1024 bytes each: more is a 400.
+	 */
+	keys?: string[];
 }
 
 /** Response for [GetEnvironmentsFingerprint]. */

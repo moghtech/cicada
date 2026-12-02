@@ -886,6 +886,7 @@ pub(super) async fn fingerprint_suite(
   let child_fp = |client: crate::auth::middleware::Client| async move {
     GetEnvironmentsFingerprint {
       environments: vec![String::from("fp-a/child")],
+      keys: Vec::new(),
     }
     .resolve(&read_args(client))
     .await
@@ -948,6 +949,7 @@ pub(super) async fn fingerprint_suite(
   .unwrap();
   let err = GetEnvironmentsFingerprint {
     environments: vec![String::from("fp-a/child")],
+    keys: Vec::new(),
   }
   .resolve(&read_args(scoped))
   .await
@@ -1009,6 +1011,7 @@ pub(super) async fn env_file_suite() {
     GetEnvironmentEnvFile {
       environments: vec![String::from("envfile-env")],
       local_only: true,
+      keys: Vec::new(),
     }
     .resolve(&read_args(client))
     .await
@@ -1019,6 +1022,7 @@ pub(super) async fn env_file_suite() {
     GetEnvironmentSecrets {
       environments: vec![String::from("envfile-env")],
       local_only: true,
+      keys: Vec::new(),
     }
     .resolve(&read_args(client))
     .await
@@ -1127,6 +1131,7 @@ pub(super) async fn env_file_suite() {
     let file = GetEnvironmentEnvFile {
       environments: vec![String::from("envfile-described")],
       local_only: true,
+      keys: Vec::new(),
     }
     .resolve(&read_args(admin.clone()))
     .await
@@ -1241,6 +1246,7 @@ pub(super) async fn env_file_suite() {
       GetEnvironmentEnvFile {
         environments: vec![String::from("envfile-env/child")],
         local_only,
+        keys: Vec::new(),
       }
       .resolve(&read_args(client))
       .await
@@ -1289,6 +1295,7 @@ pub(super) async fn env_file_suite() {
       GetEnvironmentEnvFile {
         environments,
         local_only: false,
+        keys: Vec::new(),
       }
       .resolve(&read_args(client))
       .await
@@ -1303,6 +1310,7 @@ pub(super) async fn env_file_suite() {
   let structured = GetEnvironmentSecrets {
     environments: vec![String::from("envfile-env/child")],
     local_only: false,
+    keys: Vec::new(),
   }
   .resolve(&read_args(scoped.clone()))
   .await
@@ -1321,6 +1329,7 @@ pub(super) async fn env_file_suite() {
   let err = GetEnvironmentEnvFile {
     environments: vec![String::from("envfile-env/nope")],
     local_only: false,
+    keys: Vec::new(),
   }
   .resolve(&read_args(admin.clone()))
   .await
@@ -1557,6 +1566,7 @@ pub(super) async fn env_file_suite() {
         .map(|e| e.to_string())
         .collect(),
       local_only,
+      keys: Vec::new(),
     }
     .resolve(&read_args(admin.clone()))
     .await
@@ -1592,6 +1602,7 @@ pub(super) async fn env_file_suite() {
   let err = GetEnvironmentSecrets {
     environments: Vec::new(),
     local_only: false,
+    keys: Vec::new(),
   }
   .resolve(&read_args(admin.clone()))
   .await

@@ -1454,22 +1454,37 @@ pub async fn list_environment_secrets(
 /// [list_environment_secrets] for several environments in one
 /// query: the active secrets grouped by environment id, each group
 /// in the same (LOWER(name), name) order.
+///
+/// With `names`, the result has only the secrets with these names.
+/// If `names` is empty, the result has each secret.
 pub async fn list_environments_secrets(
   environments: &[EnvironmentId],
+  names: &[String],
 ) -> mogh_error::Result<HashMap<String, Vec<SecretRecord>>> {
   if environments.is_empty() {
     return Ok(HashMap::new());
   }
-  let rows = query_dyn(format!(
+  // The name filter is only in the SQL when there is one, as the
+  // environment filter of [list_secrets].
+  let names_sql = if names.is_empty() {
+    ""
+  } else {
+    " AND name = ANY($2)"
+  };
+  let mut query = query_dyn(format!(
     "SELECT {} FROM secrets
-     WHERE environment = ANY($1) AND archived IS NULL
+     WHERE environment = ANY($1) AND archived IS NULL{names_sql}
      ORDER BY LOWER(name), name",
     record_cols(),
   ))
-  .bind(ids_uuid(environments)?)
-  .fetch_all(pool())
-  .await
-  .context("Failed to query database for secrets")?;
+  .bind(ids_uuid(environments)?);
+  if !names.is_empty() {
+    query = query.bind(names.to_vec());
+  }
+  let rows = query
+    .fetch_all(pool())
+    .await
+    .context("Failed to query database for secrets")?;
   let mut grouped = HashMap::<String, Vec<SecretRecord>>::new();
   for row in &rows {
     let secret = secret_record(row)?;

@@ -22,7 +22,7 @@ impl Container {
     docker_args: &[&str],
     args: &[&str],
   ) -> anyhow::Result<Container> {
-    let _ = process::run("docker", &["rm", "-f", name]);
+    let _ = process::run("docker", &["rm", "-f", "-v", name]);
     let mut command = vec!["run", "-d", "--name", name];
     command.extend_from_slice(docker_args);
     command.push(image);
@@ -95,7 +95,9 @@ impl Container {
 
 impl Drop for Container {
   fn drop(&mut self) {
-    // Best effort: the run is over either way.
-    let _ = process::run("docker", &["rm", "-f", &self.name]);
+    // Best effort: the run is over either way. With the anonymous
+    // volumes of the container (the state of a k3s node or of a
+    // docker engine), which nothing uses after it.
+    let _ = process::run("docker", &["rm", "-f", "-v", &self.name]);
   }
 }

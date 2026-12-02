@@ -92,7 +92,7 @@ impl Cache {
 /// [crate::filesystem::tmpfs::mount] for [crate::options::MountKind::Kubernetes].
 pub fn mount(
   options: FilesystemMountOptions,
-  ready: &'static crate::ready::Token,
+  ready: &crate::ready::Token,
   pending: &mut SyncChanges,
 ) -> anyhow::Result<()> {
   let target = options
@@ -124,6 +124,7 @@ pub fn mount(
     Some(options.filesystem.0.clone()),
     options.interpolated,
   );
+  ready.woken_by(&trigger);
   let cache = std::cell::RefCell::new(Cache::default());
   let mount_ref = crate::hooks::MountRef::filesystem(&options);
   crate::mount::run_sync_loop(
@@ -145,6 +146,7 @@ pub fn mount(
         kubernetes,
         &mut cache.borrow_mut(),
         changes,
+        ready,
       )
     },
     || {},
@@ -155,7 +157,7 @@ pub fn mount(
       clear: |changes: &mut SyncChanges| {
         // The contents read go with the object's.
         *cache.borrow_mut() = Cache::default();
-        kubernetes::clear_revoked(kubernetes, target, changes)
+        kubernetes::clear_revoked(kubernetes, target, changes, ready)
       },
       cleared,
       // The record is an annotation of the object, which the sync
@@ -179,10 +181,11 @@ fn sync(
   kubernetes: &kubernetes::Kubernetes,
   cache: &mut Cache,
   changes: &mut SyncChanges,
+  ready: &crate::ready::Token,
 ) -> anyhow::Result<()> {
   let entries = fetch(options, cache)?;
   let written = kubernetes::block_on(
-    kubernetes.sync_object(target, &entries, changes),
+    kubernetes.sync_object(target, &entries, changes, ready),
   )?;
   if written {
     info!(

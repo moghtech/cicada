@@ -39,7 +39,8 @@ impl RolloutAction {
       Some((kind, name)) => (
         WorkloadKind::parse(kind).ok_or_else(|| {
           anyhow!(
-            "Invalid rollout={target} | expected deployment/<name>, statefulset/<name> or daemonset/<name>"
+            "Invalid rollout={} | expected deployment/<name>, statefulset/<name> or daemonset/<name>",
+            crate::options::shown(target)
           )
         })?,
         name.trim(),
@@ -48,7 +49,8 @@ impl RolloutAction {
     };
     if !valid_name(name) {
       return Err(anyhow!(
-        "Invalid rollout={target} | the name must be a lowercase DNS subdomain name (alphanumerics, '-' and '.')"
+        "Invalid rollout={} | the name must be a lowercase DNS subdomain name (alphanumerics, '-' and '.')",
+        crate::options::shown(target)
       ));
     }
     let namespace = params
@@ -59,7 +61,8 @@ impl RolloutAction {
           Ok(namespace.to_string())
         } else {
           Err(anyhow!(
-            "Invalid namespace={namespace} | a namespace is a lowercase DNS label (alphanumerics and '-', at most 63 characters)"
+            "Invalid namespace={} | a namespace is a lowercase DNS label (alphanumerics and '-', at most 63 characters)",
+            crate::options::shown(namespace)
           ))
         }
       })
@@ -69,7 +72,7 @@ impl RolloutAction {
       name: name.to_string(),
       namespace,
       timeout: params
-        .duration("timeout", kubernetes::DEFAULT_TIMEOUT),
+        .duration("timeout", kubernetes::DEFAULT_TIMEOUT)?,
     })
   }
 

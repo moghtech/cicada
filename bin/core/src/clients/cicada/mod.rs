@@ -1340,6 +1340,7 @@ impl RemoteCicada {
         &GetEnvironmentSecrets {
           environments: vec![environment.to_string()],
           local_only: false,
+          keys: Vec::new(),
         },
         SECRETS_CAP,
         TIMEOUT,
@@ -1364,6 +1365,7 @@ impl RemoteCicada {
       .read(
         &GetEnvironmentsFingerprint {
           environments: environments.to_vec(),
+          keys: Vec::new(),
         },
         METADATA_CAP,
         TIMEOUT,

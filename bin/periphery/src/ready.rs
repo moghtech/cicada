@@ -16,24 +16,29 @@
 //! place) is for who waits on the ready marker: it is there while
 //! waiting does not get the mounts ready, and holds why, a line
 //! each. Core refuses the device, Core refuses what a mount
-//! delivers, or a mount was given up on. Neither marker is written
-//! while waiting may still help: Core can't be reached or fails, is
-//! rate limiting, or goes by another time. The images' healthcheck
+//! delivers, or a mount was given up on. The marker also has a line
+//! for a mount with `keys=`, if the environments do not have a
+//! secret that `keys=` names. The marker also has a line for a
+//! mount spec or a hook spec of the configuration that Periphery
+//! cannot read. It has a line for a request of a mount that Core
+//! cannot read. Neither marker is written
+//! while waiting may still help: Core can't be reached or fails, or
+//! is rate limiting. Clocks that are different are told only when
+//! they stay different: a host possibly sets its clock a short time
+//! after it starts. The images' healthcheck
 //! waits for the ready marker, and fails at once on this one.
 //!
-//! A Swarm secret driver (`swarm_secret_driver`) uses a different
-//! procedure for its mounts. One Periphery gives the secrets of many
-//! services, and Swarm stops a task that is not healthy. For such a
-//! Periphery, the ready marker does not wait for a mount that Core
-//! rejects, and the refused marker does not tell that mount. The
-//! driver then rejects only the secrets of that mount. If Core
-//! rejects all the mounts, the refused marker tells them, the same
-//! as for a Periphery that is not a driver.
-//!
-//! The ready marker of a driver also does not wait for a mount with
-//! a first sync that stopped with a different error. Periphery
-//! tries such a mount again. The driver writes the ready marker
-//! when each mount has a result and one mount is in sync.
+//! The markers of a Swarm secret driver (`swarm_secret_driver`) do
+//! not follow mounts. One Periphery gives the secrets of many
+//! services, and Swarm stops a task that is not healthy. A mount
+//! that cannot start must not stop the secrets of all the services.
+//! The driver writes the ready marker after it connects to Core,
+//! when it can start the mounts of the secrets ([init]). Its
+//! refused marker tells no mount. It tells a device that Core
+//! rejects. The rule is the same for the mounts of the secrets
+//! ([Token::detached]) and for the mounts in the configuration of
+//! the driver ([Token::new]). A mount in the configuration gives no
+//! secrets.
 
 use std::{
   path::{Path, PathBuf},
@@ -83,34 +88,6 @@ fn resolve_marker_path(
   }
 }
 
-/// The count of the mounts for the ready marker.
-#[derive(Debug)]
-struct Count {
-  /// The number of mount specs in the configuration.
-  total: usize,
-  /// The number of mounts that the ready marker waits for. Before
-  /// [Readiness::init], the value is `usize::MAX`. As a result, a
-  /// token that reports before that time cannot decrease the number
-  /// to zero.
-  pending: usize,
-  /// The number of mounts that are in sync at this time: the
-  /// mount completed a sync, and Core does not reject it.
-  in_sync: usize,
-  /// The mounts with a first sync that stopped with an error
-  /// ([Token::failed]): the mount did not complete a sync, and Core
-  /// does not reject it. Each entry is the key of the token of the
-  /// mount. Only a Swarm secret driver has such entries.
-  failed: Vec<String>,
-  /// The number of mount specs that Core rejected before
-  /// [Readiness::init] ([Readiness::rejected_at_start]).
-  rejected_at_start: usize,
-  /// `true` after [Readiness::init].
-  initialized: bool,
-  /// `true` after the count started the write of the ready marker.
-  /// The count does this one time.
-  written: bool,
-}
-
 /// The state of the markers of one Periphery. It has the ready
 /// marker, the refused marker, and the count of the mounts that the
 /// ready marker waits for.
@@ -119,11 +96,14 @@ struct Readiness {
   ready: PathBuf,
   /// The refused marker.
   refused: RefusedMarker,
-  /// `true` for a Swarm secret driver. The ready marker then does
-  /// not wait for a mount that Core rejects. The refused marker
-  /// tells such mounts only if Core rejects all the mounts.
-  isolate: bool,
-  count: Mutex<Count>,
+  /// `false` for a Swarm secret driver: the markers do not follow
+  /// the mounts of the configuration.
+  follows_mounts: bool,
+  /// The number of mounts that the ready marker waits for. Before
+  /// [Readiness::init], the value is `usize::MAX`. As a result, a
+  /// token that reports before that time cannot decrease the number
+  /// to zero.
+  pending: Mutex<usize>,
   /// Set once every mount first reported ready, and never reset:
   /// a mount giving up later still leaves the contents which were
   /// served (see [wait_ready]).
@@ -137,88 +117,46 @@ impl Readiness {
   fn at(
     ready: PathBuf,
     refused: PathBuf,
-    isolate: bool,
+    follows_mounts: bool,
     shutting_down: fn() -> bool,
   ) -> Readiness {
     Readiness {
       ready,
       refused: RefusedMarker::at(refused),
-      isolate,
-      count: Mutex::new(Count {
-        total: 0,
-        pending: usize::MAX,
-        in_sync: 0,
-        failed: Vec::new(),
-        rejected_at_start: 0,
-        initialized: false,
-        written: false,
-      }),
+      follows_mounts,
+      pending: Mutex::new(usize::MAX),
       is_ready: AtomicBool::new(false),
       notify: Notify::new(),
       shutting_down,
     }
   }
 
-  fn count(&self) -> MutexGuard<'_, Count> {
-    self.count.lock().unwrap_or_else(|e| e.into_inner())
+  fn pending(&self) -> MutexGuard<'_, usize> {
+    self.pending.lock().unwrap_or_else(|e| e.into_inner())
   }
 
   /// Refer to [init].
   fn init(&self, total: usize) {
-    let mut count = self.count();
-    // The specs that Core rejected count only for a Swarm secret
-    // driver (see rejected_at_start).
-    let rejected = count.rejected_at_start.min(total);
-    count.total = total;
-    count.pending = total - rejected;
-    count.initialized = true;
-    self.settle(&mut count);
-  }
-
-  /// Does the step that is necessary when the ready marker waits
-  /// for no more mounts. The function then writes the ready marker
-  /// one time. A Swarm secret driver is different when no mount is
-  /// in sync at that time. The function then does not write the
-  /// ready marker. If Core rejects all the mounts, the refused
-  /// marker tells them. If the first sync of a mount stopped with a
-  /// different error, the function writes no marker: Periphery
-  /// tries that mount again.
-  ///
-  /// After the write of the ready marker, the function makes no
-  /// change: a mount that Core rejects subsequently does not change
-  /// the markers.
-  ///
-  /// This function operates with the lock of the count. As a
-  /// result, the steps of two mounts cannot occur at the same time.
-  fn settle(&self, count: &mut Count) {
-    if count.pending != 0 || count.written {
-      return;
-    }
-    // Without the driver's rule no mount is counted before its
-    // first sync: all of them synced.
-    if !self.isolate || count.in_sync > 0 || count.total == 0 {
-      count.written = true;
-      self.write_marker(&count.failed);
-      // A driver that is ready does not tell the mounts that Core
-      // rejects (see RefusedMarker::hold).
-      self.refused.withhold(self.shutting_down);
-    } else if count.failed.is_empty() {
-      self.refused.release(self.shutting_down);
+    let mut pending = self.pending();
+    *pending = if self.follows_mounts { total } else { 0 };
+    if *pending == 0 {
+      self.write_marker();
     }
   }
 
-  /// Writes the ready marker. `failed` gives the mounts with a
-  /// first sync that stopped with an error, for the log line of a
-  /// Swarm secret driver.
-  fn write_marker(&self, failed: &[String]) {
-    let rejected = self.refused.held();
-    let failed =
-      failed.iter().map(|key| label_of(key)).collect::<Vec<_>>();
+  /// Writes the ready marker. The caller has the lock of the count.
+  /// As a result, the steps of two mounts cannot occur at the same
+  /// time.
+  fn write_marker(&self) {
+    let ready = if self.follows_mounts {
+      "All mounts are ready"
+    } else {
+      "The Swarm secret driver is ready, and it waits for no mount"
+    };
     if !write_marker_unless(
       &self.ready,
       (self.shutting_down)(),
-      &rejected,
-      &failed,
+      ready,
     ) {
       return;
     }
@@ -226,96 +164,19 @@ impl Readiness {
     self.notify.notify_waiters();
   }
 
-  /// Counts the first sync of the mount of `token`.
+  /// Counts the first sync of the mount of `token`. The function
+  /// writes the ready marker when the marker waits for no more
+  /// mounts.
   fn synced(&self, token: &Token) {
-    let mut count = self.count();
-    count.in_sync += 1;
-    let failed_before = count.failed.contains(&token.key);
-    count.failed.retain(|key| *key != token.key);
-    if token.counted.swap(true, Ordering::SeqCst) {
-      // Only a Swarm secret driver counts a mount before its first
-      // sync: Core rejected the mount, or its first sync failed.
+    let mut pending = self.pending();
+    *pending = pending.saturating_sub(1);
+    if *pending == 0 {
+      self.write_marker();
+    } else {
       info!(
-        "Mount of {} is ready | {} before",
-        token.label,
-        if failed_before {
-          "its first sync failed"
-        } else {
-          "Core refused it"
-        }
+        "Mount of {} is ready | waiting on {} more mount(s)",
+        token.label, *pending
       );
-    } else {
-      count.pending = count.pending.saturating_sub(1);
-      if count.pending != 0 {
-        info!(
-          "Mount of {} is ready | waiting on {} more mount(s)",
-          token.label, count.pending
-        );
-      }
-    }
-    self.settle(&mut count);
-  }
-
-  /// Counts the mount of `token` as a mount that Core rejects.
-  /// `newly` is `true` if Core did not reject the mount before. For
-  /// a Swarm secret driver, the ready marker then does not wait for
-  /// the mount.
-  fn rejected(&self, token: &Token, newly: bool) {
-    let mut count = self.count();
-    if newly && token.marked.load(Ordering::SeqCst) {
-      count.in_sync = count.in_sync.saturating_sub(1);
-    }
-    count.failed.retain(|key| *key != token.key);
-    if self.isolate && !token.counted.swap(true, Ordering::SeqCst) {
-      count.pending = count.pending.saturating_sub(1);
-    }
-    self.settle(&mut count);
-  }
-
-  /// Counts the mount of `token` as a mount with a first sync that
-  /// stopped with an error. Only a Swarm secret driver counts such
-  /// a mount: the ready marker then does not wait for it. A mount
-  /// that completed a sync, or that Core rejects, is not such a
-  /// mount.
-  fn failed(&self, token: &Token) {
-    if !self.isolate {
-      return;
-    }
-    let mut count = self.count();
-    if token.marked.load(Ordering::SeqCst)
-      || token.refusal().is_some()
-    {
-      return;
-    }
-    if !count.failed.contains(&token.key) {
-      count.failed.push(token.key.clone());
-    }
-    if !token.counted.swap(true, Ordering::SeqCst) {
-      count.pending = count.pending.saturating_sub(1);
-    }
-    self.settle(&mut count);
-  }
-
-  /// Counts a mount that is in sync again: Core rejected the mount
-  /// after a sync, and the mount completed one more sync.
-  fn resumed(&self) {
-    let mut count = self.count();
-    count.in_sync += 1;
-    self.settle(&mut count);
-  }
-
-  /// Refer to [rejected_at_start].
-  fn rejected_at_start(&self, what: &str, why: &str) {
-    if !self.isolate {
-      return self.refused.refused(what, why, self.shutting_down);
-    }
-    self.refused.hold(what, why, self.shutting_down);
-    let mut count = self.count();
-    if count.initialized {
-      count.pending = count.pending.saturating_sub(1);
-      self.settle(&mut count);
-    } else {
-      count.rejected_at_start += 1;
     }
   }
 
@@ -324,11 +185,25 @@ impl Readiness {
     {
       // With the lock of the count, no mount writes the ready
       // marker again after this removal.
-      let mut count = self.count();
-      count.pending = count.pending.saturating_add(1);
+      let mut pending = self.pending();
+      *pending = pending.saturating_add(1);
       clear_marker_at("ready", &self.ready);
     }
     self.refused.refused(what, why, self.shutting_down);
+  }
+
+  /// Refer to [mount_given_up].
+  fn mount_given_up(&self, what: &str, why: &str) {
+    if self.follows_mounts {
+      self.given_up(what, why);
+    }
+  }
+
+  /// Refer to [spec_refused].
+  fn spec_refused(&self, what: &str, why: &str) {
+    if self.follows_mounts {
+      self.refused.refused(what, why, self.shutting_down);
+    }
   }
 
   fn clear_markers(&self) {
@@ -356,7 +231,7 @@ static READINESS: LazyLock<Readiness> = LazyLock::new(|| {
   Readiness::at(
     marker_path(),
     refused_marker_path(),
-    crate::swarm::is_driver(),
+    !crate::swarm::is_driver(),
     crate::should_shutdown,
   )
 });
@@ -365,10 +240,13 @@ static READINESS: LazyLock<Readiness> = LazyLock::new(|| {
 /// configured specs rather than the successfully parsed mounts, so
 /// a spec that cannot be parsed or mounted withholds the marker:
 /// files a consumer expects will never appear, which is exactly
-/// what an unhealthy container should signal.
+/// what an unhealthy container should signal. The count also has
+/// each hook spec that Periphery cannot read
+/// ([crate::config::refused_hook_specs]). Without the hook, a change
+/// does not get to the application.
 ///
-/// A Swarm secret driver does not wait for a spec that Core
-/// rejected ([rejected_at_start]).
+/// A Swarm secret driver waits for no mount. For such a Periphery,
+/// this function writes the ready marker immediately.
 pub fn init(total: usize) {
   READINESS.init(total);
 }
@@ -399,83 +277,44 @@ pub fn given_up(what: &str, why: &str) {
   READINESS.given_up(what, why);
 }
 
-/// Counts a mount spec that Core rejected when Periphery read the
-/// specs: `what` is the spec, and `why` is the cause. Such a spec
-/// has no mount, and no token reports for it.
-///
-/// For a Swarm secret driver, the spec is a mount that Core
-/// rejects: the ready marker does not wait for it. For a Periphery
-/// that is not such a driver, the refused marker tells the spec
-/// ([refused]), and Periphery does not write the ready marker.
-pub fn rejected_at_start(what: &str, why: &str) {
-  READINESS.rejected_at_start(what, why);
+/// Tells the markers that Periphery gave up the mount `what` of the
+/// configuration, with the cause `why` ([given_up]). The markers of
+/// a Swarm secret driver do not follow its mounts. For such a
+/// Periphery, this function makes no change.
+pub fn mount_given_up(what: &str, why: &str) {
+  READINESS.mount_given_up(what, why);
+}
+
+/// Tells the refused marker that Periphery cannot use the mount spec
+/// or the hook spec `what` of the configuration, with the cause
+/// `why`. Such a spec has no mount or no hook, and no token reports
+/// for it. As a result, Periphery does not write the ready marker
+/// ([init]). The markers of a Swarm secret driver do not follow its
+/// mounts, and its hooks are for these mounts. For such a Periphery,
+/// this function makes no change.
+pub fn spec_refused(what: &str, why: &str) {
+  READINESS.spec_refused(what, why);
 }
 
 /// A refused marker: what is refused right now, and the file which
 /// says so, a line for each reason in the order they came. One
 /// entry for each thing that can be refused: the device ([DEVICE]),
 /// a mount (by its token, or by its mountpoint for one given up on),
-/// a mount spec which could not be parsed.
+/// a mount spec or a hook spec which could not be parsed.
 struct RefusedMarker {
   path: PathBuf,
-  refusals: Mutex<Refusals>,
-}
-
-/// The entries of a refused marker. Each entry has two parts: the
-/// item that Core or Periphery rejects, and the cause.
-#[derive(Default)]
-struct Refusals {
-  /// The entries that the file always tells, in the sequence in
-  /// which they came.
-  told: Vec<(String, String)>,
-  /// The mounts that Core rejects ([RefusedMarker::hold]), in the
-  /// sequence in which they came. Only a Swarm secret driver has
-  /// such entries. The file tells them only while `released` is
-  /// `true`, after the entries of `told`.
-  held: Vec<(String, String)>,
-  /// `true` from [RefusedMarker::release] to
-  /// [RefusedMarker::withhold].
-  released: bool,
-}
-
-impl Refusals {
-  /// Gets the entries that the file tells at this time.
-  fn lines(&self) -> Vec<&(String, String)> {
-    let held = self.released.then_some(&self.held);
-    self.told.iter().chain(held.into_iter().flatten()).collect()
-  }
-}
-
-/// Puts the entry (`what`, `why`) into `entries`, or changes the
-/// cause of the entry for `what`. The result tells if `entries`
-/// changed.
-fn put(
-  entries: &mut Vec<(String, String)>,
-  what: &str,
-  why: String,
-) -> bool {
-  match entries.iter_mut().find(|(refused, _)| refused == what) {
-    Some((_, known)) if *known == why => false,
-    Some((_, known)) => {
-      *known = why;
-      true
-    }
-    None => {
-      entries.push((what.to_string(), why));
-      true
-    }
-  }
+  refusals: Mutex<Vec<(String, String)>>,
 }
 
 impl RefusedMarker {
   fn at(path: PathBuf) -> RefusedMarker {
     RefusedMarker {
       path,
-      refusals: Mutex::new(Refusals::default()),
+      refusals: Mutex::new(Vec::new()),
     }
   }
 
-  fn refusals(&self) -> MutexGuard<'_, Refusals> {
+  fn refusals(&self) -> MutexGuard<'_, Vec<(String, String)>> {
     self.refusals.lock().unwrap_or_else(|e| e.into_inner())
   }
 
@@ -492,78 +331,23 @@ impl RefusedMarker {
     // A line of the marker each.
     let why = why.lines().collect::<Vec<_>>().join(" ");
     let mut refusals = self.refusals();
-    if put(&mut refusals.told, what, why) && !shutting_down() {
+    match refusals.iter_mut().find(|(refused, _)| refused == what) {
+      Some((_, known)) if *known == why => return,
+      Some((_, known)) => *known = why,
+      None => refusals.push((what.to_string(), why)),
+    }
+    if !shutting_down() {
       self.write(&refusals);
     }
-  }
-
-  /// Keeps the entry (`what`, `why`) for a mount that Core rejects,
-  /// until [Self::lifted]. The file has a line for such an entry
-  /// only from [Self::release] to [Self::withhold].
-  fn hold(
-    &self,
-    what: &str,
-    why: &str,
-    shutting_down: impl FnOnce() -> bool,
-  ) {
-    let why = why.lines().collect::<Vec<_>>().join(" ");
-    let mut refusals = self.refusals();
-    if put(&mut refusals.held, what, why)
-      && refusals.released
-      && !shutting_down()
-    {
-      self.write(&refusals);
-    }
-  }
-
-  /// Starts to tell the entries that [Self::hold] keeps: the file
-  /// gets a line for each of them. The Swarm secret driver uses
-  /// this function when Core rejects all its mounts.
-  fn release(&self, shutting_down: impl FnOnce() -> bool) {
-    let mut refusals = self.refusals();
-    if refusals.released {
-      return;
-    }
-    refusals.released = true;
-    if !refusals.held.is_empty() && !shutting_down() {
-      self.write(&refusals);
-    }
-  }
-
-  /// Removes the lines of the entries that [Self::hold] keeps from
-  /// the file. The Swarm secret driver uses this function when it
-  /// writes the ready marker.
-  fn withhold(&self, shutting_down: impl FnOnce() -> bool) {
-    let mut refusals = self.refusals();
-    if !refusals.released {
-      return;
-    }
-    refusals.released = false;
-    if !refusals.held.is_empty() && !shutting_down() {
-      self.write(&refusals);
-    }
-  }
-
-  /// Gets the names of the entries that [Self::hold] keeps. The
-  /// result does not have the number that [Token::key] adds to the
-  /// label of a mount.
-  fn held(&self) -> Vec<String> {
-    self
-      .refusals()
-      .held
-      .iter()
-      .map(|(what, _)| label_of(what))
-      .collect()
   }
 
   /// `what` is refused no longer: the marker goes with the last of
   /// them. Unless `shutting_down`, as for [Self::refused].
   fn lifted(&self, what: &str, shutting_down: impl FnOnce() -> bool) {
     let mut refusals = self.refusals();
-    let told = refusals.lines().len();
-    refusals.held.retain(|(refused, _)| refused != what);
-    refusals.told.retain(|(refused, _)| refused != what);
-    if refusals.lines().len() != told && !shutting_down() {
+    let before = refusals.len();
+    refusals.retain(|(refused, _)| refused != what);
+    if refusals.len() != before && !shutting_down() {
       self.write(&refusals);
     }
   }
@@ -578,9 +362,8 @@ impl RefusedMarker {
   /// The file as `refusals` have it: their reasons, or no file
   /// without one. Under the lock on them, so the file never holds
   /// an older state than they do.
-  fn write(&self, refusals: &Refusals) {
+  fn write(&self, refusals: &[(String, String)]) {
     let path = &self.path;
-    let refusals = refusals.lines();
     if refusals.is_empty() {
       return clear_marker_at("refused", path);
     }
@@ -604,12 +387,12 @@ const DEVICE: &str = "device";
 
 /// `what` is refused, `why`, and waiting does not change it: the
 /// refused marker holds the reason until [lifted].
-pub fn refused(what: &str, why: &str) {
+fn refused(what: &str, why: &str) {
   READINESS.refused.refused(what, why, crate::should_shutdown);
 }
 
 /// `what` is refused no longer.
-pub fn lifted(what: &str) {
+fn lifted(what: &str) {
   READINESS.refused.lifted(what, crate::should_shutdown);
 }
 
@@ -635,51 +418,21 @@ pub async fn follow_device(
 /// cleared it for good, the mounts are being cleared, so a first
 /// sync finishing after that never reports them ready. Whether it
 /// got past that (the write itself may still fail, warned about).
-///
-/// `rejected` gives the mounts that Core rejects. `failed` gives the
-/// mounts with a first sync that stopped with an error. The ready
-/// marker did not wait for these mounts. Only a Swarm secret driver
-/// has such mounts, and the log lines tell them.
+/// `ready` is the start of the log line.
 fn write_marker_unless(
   path: &Path,
   shutting_down: bool,
-  rejected: &[String],
-  failed: &[String],
+  ready: &str,
 ) -> bool {
   if shutting_down {
     return false;
   }
   if let Err(e) = write_marker_at(path, "") {
     warn!("Failed to write ready marker {path:?} | {e}");
-  } else if rejected.is_empty() && failed.is_empty() {
-    info!("All mounts are ready | wrote ready marker {path:?}");
   } else {
-    if !rejected.is_empty() {
-      warn!(
-        "The Swarm secret driver is ready without {} mount(s) that Core refuses: {} | only their secrets are refused | wrote ready marker {path:?}",
-        rejected.len(),
-        rejected.join(", ")
-      );
-    }
-    if !failed.is_empty() {
-      warn!(
-        "The Swarm secret driver is ready without {} mount(s) whose first sync failed: {} | only their secrets are refused, and Periphery tries these mounts again | wrote ready marker {path:?}",
-        failed.len(),
-        failed.join(", ")
-      );
-    }
+    info!("{ready} | wrote ready marker {path:?}");
   }
   true
-}
-
-/// Gets the label of a mount from the key of its token: the key
-/// without the number that [Token::key] adds. A name with no such
-/// number stays as it is.
-fn label_of(key: &str) -> String {
-  key
-    .rsplit_once(" #")
-    .map_or(key, |(label, _)| label)
-    .to_string()
 }
 
 /// Resolves once every configured mount has reported ready for the
@@ -713,11 +466,6 @@ pub struct Token {
   /// label (one filesystem, mounted twice).
   key: String,
   marked: AtomicBool,
-  /// `true` when the ready marker does not wait for the mount.
-  /// This starts at the first sync of the mount. For a Swarm secret
-  /// driver, it also starts when Core rejects the mount, or when
-  /// the first sync of the mount stops with an error.
-  counted: AtomicBool,
   /// Why Core refuses what the mount delivers, while it does
   /// ([Token::refused]).
   refused: Mutex<Option<String>>,
@@ -725,24 +473,154 @@ pub struct Token {
   /// completed a sync ([Token::failed]). The value is `None` after
   /// the mount completes a sync.
   failure: Mutex<Option<String>>,
+  /// `true` after [Token::stop]: the mount must stop, and the
+  /// process continues.
+  stop: AtomicBool,
+  /// `true` for the token of a declared mount ([Token::detached]).
+  declared: bool,
+  /// The trigger that wakes the sync loop of a declared mount
+  /// ([Token::woken_by]).
+  trigger: Mutex<Option<crate::ws::MountTrigger>>,
+  /// The number of results that the mount gave: each sync, each
+  /// refusal ([Token::refused]), and each error before the first
+  /// sync.
+  results: AtomicUsize,
+  /// `true` after [Token::retry_now], until the mount loop reads
+  /// it ([Token::take_retry]).
+  retry: AtomicBool,
+  /// The function that gets each change of the target of a
+  /// declared mount ([Token::changed]).
+  observer: Option<Observer>,
   /// The readiness which is told: this periphery's, or none for a
   /// test's token ([Token::reported]), which only keeps what it is
-  /// told.
+  /// told. A mount in the configuration of a Swarm secret driver
+  /// also has none ([Token::of]).
   reports_to: Option<&'static Readiness>,
 }
 
+/// The function that a declared mount gives to its token. It gets
+/// the changes that a sync made to the target of the mount. The
+/// first `bool` is `true` if the mount completed no sync before. The
+/// second `bool` is `true` if the mount is in the refused state at
+/// this time ([Token::refused]). The changes are then the clear of
+/// the target.
+pub type Observer =
+  Box<dyn Fn(&crate::hooks::SyncChanges, bool, bool) + Send + Sync>;
+
 impl Token {
-  /// Leaked to `'static`: the fuse session stores the token, and the
-  /// mount retry loop outlives any one mount attempt anyway.
-  pub fn new(label: String) -> &'static Self {
-    Box::leak(Box::new(Token {
+  /// Makes the token of a declared mount (refer to
+  /// [crate::declared]). The ready marker does not wait for such a
+  /// mount, and the refused marker does not tell it: the token
+  /// only keeps its state. `observer` gets each change of the
+  /// target of the mount.
+  pub fn detached(
+    label: String,
+    observer: Option<Observer>,
+  ) -> Token {
+    Token {
       key: Token::key(&label),
       label,
       marked: AtomicBool::new(false),
-      counted: AtomicBool::new(false),
       refused: Mutex::new(None),
       failure: Mutex::new(None),
-      reports_to: Some(LazyLock::force(&READINESS)),
+      stop: AtomicBool::new(false),
+      declared: true,
+      trigger: Mutex::new(None),
+      results: AtomicUsize::new(0),
+      retry: AtomicBool::new(false),
+      observer,
+      reports_to: None,
+    }
+  }
+
+  /// Tells the mount to stop. The sync loop of the mount ends in a
+  /// short time, and the mount clears its files as in the shutdown.
+  pub fn stop(&self) {
+    self.stop.store(true, Ordering::SeqCst);
+  }
+
+  /// Tells if the mount must stop: after [Token::stop], or in the
+  /// shutdown of the process.
+  pub fn stopped(&self) -> bool {
+    self.stop.load(Ordering::SeqCst) || crate::should_shutdown()
+  }
+
+  /// Tells if this is the token of a declared mount.
+  pub fn declared(&self) -> bool {
+    self.declared
+  }
+
+  /// Records the trigger that wakes the sync loop of the mount. Only
+  /// the token of a declared mount keeps the trigger.
+  pub fn woken_by(&self, trigger: &crate::ws::MountTrigger) {
+    if self.declared {
+      *self.trigger.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(trigger.clone());
+    }
+  }
+
+  /// Makes a declared mount try again immediately. Its sync loop
+  /// wakes, and a wait between two starts of the mount ends (refer to
+  /// [crate::mount::keep_mounted]).
+  pub fn retry_now(&self) {
+    self.retry.store(true, Ordering::SeqCst);
+    if let Some(trigger) =
+      &*self.trigger.lock().unwrap_or_else(|e| e.into_inner())
+    {
+      trigger.wake();
+    }
+  }
+
+  /// Tells if [Token::retry_now] was called after the last call of
+  /// this function.
+  pub fn take_retry(&self) -> bool {
+    self.retry.swap(false, Ordering::SeqCst)
+  }
+
+  /// The number of results that the mount gave. A function that
+  /// waits for the next result of the mount compares two values.
+  pub fn results(&self) -> usize {
+    self.results.load(Ordering::SeqCst)
+  }
+
+  /// Tells the observer of a declared mount that a sync changed the
+  /// target (`changes`). `first` is `true` if the mount completed
+  /// no sync before. A mount from the configuration has no
+  /// observer.
+  pub fn changed(
+    &self,
+    changes: &crate::hooks::SyncChanges,
+    first: bool,
+  ) {
+    if let Some(observer) = &self.observer {
+      observer(changes, first, self.refusal().is_some());
+    }
+  }
+
+  /// Leaked to `'static`: the fuse session stores the token, and the
+  /// mount retry loop outlives any one mount attempt anyway.
+  pub fn new(label: String) -> &'static Self {
+    Token::of(&label, LazyLock::force(&READINESS))
+  }
+
+  /// Makes the token of a mount of the configuration, for the
+  /// Periphery of `readiness`. The markers of a Swarm secret driver
+  /// do not follow its mounts. The token of such a mount reports to
+  /// no [Readiness], and only keeps its state.
+  fn of(label: &str, readiness: &'static Readiness) -> &'static Self {
+    Box::leak(Box::new(Token {
+      label: label.to_string(),
+      key: Token::key(label),
+      marked: AtomicBool::new(false),
+      refused: Mutex::new(None),
+      failure: Mutex::new(None),
+      stop: AtomicBool::new(false),
+      declared: false,
+      trigger: Mutex::new(None),
+      results: AtomicUsize::new(0),
+      retry: AtomicBool::new(false),
+      observer: None,
+      reports_to: readiness.follows_mounts.then_some(readiness),
     }))
   }
 
@@ -763,9 +641,14 @@ impl Token {
       label: label.to_string(),
       key: Token::key(label),
       marked: AtomicBool::new(true),
-      counted: AtomicBool::new(true),
       refused: Mutex::new(None),
       failure: Mutex::new(None),
+      stop: AtomicBool::new(false),
+      declared: false,
+      trigger: Mutex::new(None),
+      results: AtomicUsize::new(0),
+      retry: AtomicBool::new(false),
+      observer: None,
       reports_to: None,
     }))
   }
@@ -779,28 +662,15 @@ impl Token {
       label: label.to_string(),
       key: Token::key(label),
       marked: AtomicBool::new(false),
-      counted: AtomicBool::new(false),
       refused: Mutex::new(None),
       failure: Mutex::new(None),
+      stop: AtomicBool::new(false),
+      declared: false,
+      trigger: Mutex::new(None),
+      results: AtomicUsize::new(0),
+      retry: AtomicBool::new(false),
+      observer: None,
       reports_to: None,
-    }))
-  }
-
-  /// A token of a mount that reports to `readiness`, for the tests
-  /// of the count and of the markers.
-  #[cfg(test)]
-  fn reporting_to(
-    label: &str,
-    readiness: &'static Readiness,
-  ) -> &'static Self {
-    Box::leak(Box::new(Token {
-      label: label.to_string(),
-      key: Token::key(label),
-      marked: AtomicBool::new(false),
-      counted: AtomicBool::new(false),
-      refused: Mutex::new(None),
-      failure: Mutex::new(None),
-      reports_to: Some(readiness),
     }))
   }
 
@@ -819,31 +689,21 @@ impl Token {
   /// environments, its filesystem, or its `remote=` path in that
   /// filesystem.
   ///
-  /// For a Swarm secret driver, the refused marker does not tell
-  /// the mount, and the ready marker does not wait for it. The
-  /// marker tells the mount only if Core rejects all the mounts.
+  /// An environment mount with `keys=` also gets this state if its
+  /// environments do not have a secret that `keys=` names. A mount
+  /// gets it before its first sync if Core cannot read a request of
+  /// the mount ([crate::mount::CORE_CANNOT_READ]).
   pub fn refused(&self, why: &str) {
-    let newly = self
-      .refused
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
-      .replace(why.to_string())
-      .is_none();
-    let Some(readiness) = self.reports_to else {
-      return;
-    };
-    if readiness.isolate {
-      readiness
-        .refused
-        .hold(&self.key, why, readiness.shutting_down);
-    } else {
+    self.results.fetch_add(1, Ordering::SeqCst);
+    *self.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+      Some(why.to_string());
+    if let Some(readiness) = self.reports_to {
       readiness.refused.refused(
         &self.key,
         why,
         readiness.shutting_down,
       );
     }
-    readiness.rejected(self, newly);
   }
 
   /// Tells if the mount completed a sync after this Periphery
@@ -855,17 +715,16 @@ impl Token {
   /// Records that a sync of the mount stopped with the error `why`,
   /// and that the mount did not complete a sync before. Core did
   /// not reject the mount ([Token::refused]), and Periphery tries
-  /// the mount again.
+  /// the mount again. The markers do not change: the ready marker
+  /// continues to wait for the mount.
   ///
-  /// For a Swarm secret driver, the ready marker does not wait for
-  /// such a mount. The driver rejects the secrets of the mount with
-  /// this error until the mount completes a sync.
+  /// If the mount is the mount of a secret, the Swarm secret driver
+  /// rejects the secret with this error until the mount completes a
+  /// sync.
   pub fn failed(&self, why: &str) {
+    self.results.fetch_add(1, Ordering::SeqCst);
     *self.failure.lock().unwrap_or_else(|e| e.into_inner()) =
       Some(why.to_string());
-    if let Some(readiness) = self.reports_to {
-      readiness.failed(self);
-    }
   }
 
   /// Gets the error of the last sync that stopped before the mount
@@ -879,6 +738,7 @@ impl Token {
   }
 
   pub fn ready(&self) {
+    self.results.fetch_add(1, Ordering::SeqCst);
     self
       .failure
       .lock()
@@ -893,14 +753,11 @@ impl Token {
     if was_refused && let Some(readiness) = self.reports_to {
       readiness.refused.lifted(&self.key, readiness.shutting_down);
     }
-    let first = !self.marked.swap(true, Ordering::SeqCst);
-    let Some(readiness) = self.reports_to else {
+    if self.marked.swap(true, Ordering::SeqCst) {
       return;
-    };
-    if first {
+    }
+    if let Some(readiness) = self.reports_to {
       readiness.synced(self);
-    } else if was_refused {
-      readiness.resumed();
     }
   }
 }
@@ -909,13 +766,13 @@ impl Token {
 mod tests {
   use super::*;
 
-  /// The [Readiness] of a test, with its markers in `dir`.
-  /// `isolate` is `true` for a Swarm secret driver.
-  fn readiness(dir: &Path, isolate: bool) -> &'static Readiness {
+  /// The [Readiness] of a test, with its markers in `dir`. `driver`
+  /// is `true` for a Swarm secret driver.
+  fn readiness(dir: &Path, driver: bool) -> &'static Readiness {
     Box::leak(Box::new(Readiness::at(
       dir.join("ready"),
       dir.join("refused"),
-      isolate,
+      !driver,
       || false,
     )))
   }
@@ -955,9 +812,9 @@ mod tests {
   fn never_writes_once_shutdown_began() {
     let dir = crate::tests::util::temp_root("ready-shutdown");
     let path = dir.join("ready");
-    assert!(!write_marker_unless(&path, true, &[], &[]));
+    assert!(!write_marker_unless(&path, true, "ready"));
     assert!(!path.exists());
-    assert!(write_marker_unless(&path, false, &[], &[]));
+    assert!(write_marker_unless(&path, false, "ready"));
     assert!(path.is_file());
     std::fs::remove_dir_all(&dir).unwrap();
   }
@@ -1035,99 +892,6 @@ mod tests {
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
-  /// The refused marker keeps the entry of a mount that Core
-  /// rejects for a Swarm secret driver. The file tells such entries
-  /// only between [RefusedMarker::release] and
-  /// [RefusedMarker::withhold].
-  #[test]
-  fn the_refused_marker_tells_a_kept_entry_only_after_its_release() {
-    let dir = crate::tests::util::temp_root("refused-held");
-    let path = dir.join("refused");
-    let marker = RefusedMarker::at(path.clone());
-    let file = || std::fs::read_to_string(&path).ok();
-    let running = || false;
-
-    marker.hold(
-      "secret directory app #3",
-      "app: not\ngranted",
-      running,
-    );
-    marker.hold("filesystem spec conf", "conf: not listed", running);
-    assert_eq!(file(), None);
-    assert_eq!(
-      marker.held(),
-      ["secret directory app", "filesystem spec conf"]
-    );
-    // The file tells a different entry immediately, and without
-    // the kept entries.
-    marker.refused(DEVICE, "disabled", running);
-    assert_eq!(file().as_deref(), Some("disabled\n"));
-    marker.lifted(DEVICE, running);
-    assert_eq!(file(), None);
-
-    // The marker does not keep the entry of a mount that completes
-    // a sync.
-    marker.lifted("filesystem spec conf", running);
-    assert_eq!(marker.held(), ["secret directory app"]);
-    assert_eq!(file(), None);
-
-    marker.hold("filesystem spec conf", "conf: not listed", running);
-    marker.release(running);
-    assert_eq!(
-      file().as_deref(),
-      Some("app: not granted\nconf: not listed\n")
-    );
-    assert_eq!(
-      marker.held(),
-      ["secret directory app", "filesystem spec conf"]
-    );
-    // After the release, the file tells a new entry and a new cause
-    // immediately. The kept entries come after the other entries.
-    marker.hold("environment file db #4", "db: gone", running);
-    marker.hold("filesystem spec conf", "conf: gone", running);
-    assert_eq!(
-      file().as_deref(),
-      Some("app: not granted\nconf: gone\ndb: gone\n")
-    );
-    marker.refused(DEVICE, "disabled", running);
-    assert_eq!(
-      file().as_deref(),
-      Some("disabled\napp: not granted\nconf: gone\ndb: gone\n")
-    );
-    marker.lifted("environment file db #4", running);
-    assert_eq!(
-      file().as_deref(),
-      Some("disabled\napp: not granted\nconf: gone\n")
-    );
-
-    // The marker withholds the kept entries again: the file tells
-    // only the other entries.
-    marker.withhold(running);
-    assert_eq!(file().as_deref(), Some("disabled\n"));
-    marker.hold("environment file db #4", "db: gone", running);
-    assert_eq!(file().as_deref(), Some("disabled\n"));
-    marker.lifted(DEVICE, running);
-    assert_eq!(file(), None);
-    assert_eq!(marker.held().len(), 3);
-    marker.release(running);
-    assert_eq!(
-      file().as_deref(),
-      Some("app: not granted\nconf: gone\ndb: gone\n")
-    );
-    marker.lifted("secret directory app #3", running);
-    marker.lifted("filesystem spec conf", running);
-    marker.lifted("environment file db #4", running);
-    assert_eq!(file(), None);
-
-    // The shutdown writes no file.
-    let stopped = RefusedMarker::at(path.clone());
-    stopped.hold("secret directory app #3", "not granted", running);
-    stopped.release(|| true);
-    assert_eq!(file(), None);
-
-    std::fs::remove_dir_all(&dir).unwrap();
-  }
-
   /// A mount tells its own refusal, which its next sync lifts, and
   /// no other's: two mounts of one filesystem share a label.
   #[test]
@@ -1136,8 +900,8 @@ mod tests {
     let path = dir.join("refused");
     let readiness = readiness(&dir, false);
     let file = || std::fs::read_to_string(&path).ok();
-    let one = Token::reporting_to("filesystem app", readiness);
-    let other = Token::reporting_to("filesystem app", readiness);
+    let one = Token::of("filesystem app", readiness);
+    let other = Token::of("filesystem app", readiness);
     readiness.init(2);
 
     assert_eq!(one.refusal(), None);
@@ -1172,9 +936,13 @@ mod tests {
   }
 
   /// A Periphery that is not a Swarm secret driver writes the ready
-  /// marker only after each mount completed a sync. A mount that
-  /// Core rejects, a spec that Core rejected at the start, and a
-  /// mount that Periphery gave up stop the ready marker.
+  /// marker only after each mount completed a sync. Each of these
+  /// stops the ready marker:
+  ///
+  /// * a mount that Core rejects
+  /// * a spec that Periphery cannot use
+  /// * a mount with a first sync that stopped with an error
+  /// * a mount that Periphery gave up
   #[test]
   fn each_mount_must_sync_for_the_ready_marker() {
     let dir = crate::tests::util::temp_root("ready-count");
@@ -1191,8 +959,8 @@ mod tests {
     let two = readiness(&dir.join("two"), false);
     two.init(2);
     let (app, db) = (
-      Token::reporting_to("environment file app", two),
-      Token::reporting_to("environment file db", two),
+      Token::of("environment file app", two),
+      Token::of("environment file db", two),
     );
     app.ready();
     app.ready();
@@ -1214,8 +982,8 @@ mod tests {
     let revoked = readiness(&dir.join("revoked"), false);
     revoked.init(2);
     let (app, db) = (
-      Token::reporting_to("environment file app", revoked),
-      Token::reporting_to("environment file db", revoked),
+      Token::of("environment file app", revoked),
+      Token::of("environment file db", revoked),
     );
     app.ready();
     app.refused("app: not granted");
@@ -1227,26 +995,43 @@ mod tests {
       Some("app: not granted\n")
     );
 
-    // A spec that Core rejected at the start has no mount.
+    // A spec that Periphery cannot use has no mount.
     let unlisted = readiness(&dir.join("unlisted"), false);
-    unlisted
-      .rejected_at_start("filesystem spec conf", "conf: not listed");
+    unlisted.spec_refused("filesystem spec conf", "conf: not listed");
     unlisted.init(2);
-    Token::reporting_to("environment file app", unlisted).ready();
+    Token::of("environment file app", unlisted).ready();
     assert!(!ready("unlisted"));
     assert_eq!(
       refused("unlisted").as_deref(),
       Some("conf: not listed\n")
     );
 
+    // A first sync that stopped with an error: the ready marker
+    // waits for the mount, and the refused marker does not tell it.
+    // Periphery tries the mount again.
+    let failed = readiness(&dir.join("failed"), false);
+    failed.init(2);
+    let (app, metrics) = (
+      Token::of("environment file app", failed),
+      Token::of("environment file metrics", failed),
+    );
+    app.ready();
+    metrics.failed("metrics: 409");
+    assert!(!ready("failed"));
+    assert_eq!(refused("failed"), None);
+    assert_eq!(metrics.failure().as_deref(), Some("metrics: 409"));
+    metrics.ready();
+    assert_eq!(metrics.failure(), None);
+    assert!(ready("failed"));
+
     // A mount that Periphery gave up removes the ready marker, and
     // no sync writes it again.
     let gone = readiness(&dir.join("gone"), false);
     gone.init(1);
-    let app = Token::reporting_to("environment file app", gone);
+    let app = Token::of("environment file app", gone);
     app.ready();
     assert!(ready("gone"));
-    gone.given_up("environment file app", "app: gave up");
+    gone.mount_given_up("environment file app", "app: gave up");
     assert!(!ready("gone"));
     assert_eq!(refused("gone").as_deref(), Some("app: gave up\n"));
     app.ready();
@@ -1255,328 +1040,98 @@ mod tests {
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
-  /// For a Swarm secret driver, the ready marker does not wait for
-  /// a mount that Core rejects. The refused marker does not tell
-  /// that mount. The refused marker tells a device that Core
-  /// rejects immediately. A spec with an error and a mount that
-  /// Periphery gave up stop the ready marker, the same as for each
-  /// Periphery.
+  /// The markers of a Swarm secret driver do not follow the mounts
+  /// of its configuration. The driver writes the ready marker when
+  /// the count starts, with no mount in sync. The refused marker
+  /// tells a device that Core rejects. None of these changes a
+  /// marker:
+  ///
+  /// * a spec that Periphery cannot use
+  /// * a mount that Core rejects
+  /// * a first sync that stopped with an error
+  /// * a mount that Periphery gave up
   #[test]
-  fn a_swarm_secret_driver_is_ready_without_a_rejected_mount() {
+  fn the_markers_of_a_swarm_secret_driver_do_not_follow_its_mounts() {
     let dir = crate::tests::util::temp_root("ready-driver");
     let ready = |name: &str| dir.join(name).join("ready").is_file();
     let refused = |name: &str| {
       std::fs::read_to_string(dir.join(name).join("refused")).ok()
     };
 
-    // One mount in sync, one mount that Core rejects, and one spec
-    // that Core rejected at the start: ready, in each sequence.
+    // Periphery reads the specs before the count starts.
     let driver = readiness(&dir.join("driver"), true);
     driver
-      .rejected_at_start("filesystem spec conf", "conf: not listed");
-    driver.init(3);
-    let (app, billing) = (
-      Token::reporting_to("secret directory app", driver),
-      Token::reporting_to("secret directory billing", driver),
-    );
-    billing.refused("billing: not granted");
+      .spec_refused("environment spec app|kind=dri", "app: bad kind");
     assert!(!ready("driver"));
-    assert_eq!(refused("driver"), None);
-    app.ready();
+    driver.init(4);
     assert!(ready("driver"));
     assert_eq!(refused("driver"), None);
-    assert_eq!(
-      driver.refused.held(),
-      ["filesystem spec conf", "secret directory billing"]
+
+    // Each result of a mount stays in its token.
+    let (billing, metrics) = (
+      Token::of("secret directory billing", driver),
+      Token::of("secret directory metrics", driver),
     );
+    billing.refused("billing: not granted");
+    metrics.failed("metrics: 409");
+    driver.mount_given_up("filesystem conf", "conf: gave up");
+    assert!(ready("driver"));
+    assert_eq!(refused("driver"), None);
     assert_eq!(
       billing.refusal().as_deref(),
       Some("billing: not granted")
     );
-    // The grant comes subsequently: the mount is in sync, and the
-    // driver does not keep its entry.
+    assert_eq!(metrics.failure().as_deref(), Some("metrics: 409"));
     billing.ready();
+    metrics.ready();
+    assert!(billing.synced() && metrics.synced());
     assert_eq!(billing.refusal(), None);
-    assert_eq!(driver.refused.held(), ["filesystem spec conf"]);
-    // Core rejects a mount of a driver that is ready: the markers
-    // do not change.
-    app.refused("app: not granted");
-    billing.refused("billing: not granted");
+    billing.refused("billing: revoked");
     assert!(ready("driver"));
     assert_eq!(refused("driver"), None);
 
-    let late = readiness(&dir.join("late"), true);
-    late.init(2);
-    let (app, billing) = (
-      Token::reporting_to("secret directory app", late),
-      Token::reporting_to("secret directory billing", late),
-    );
-    app.ready();
-    assert!(!ready("late"));
-    billing.refused("billing: not granted");
-    billing.refused("billing: not granted");
-    assert!(ready("late"));
-    assert_eq!(refused("late"), None);
-
-    // A device that Core rejects is not a mount: the refused marker
-    // tells it immediately.
-    late.refused.refused(DEVICE, "disabled", late.shutting_down);
-    assert_eq!(refused("late").as_deref(), Some("disabled\n"));
-    // The same before the driver is ready, and without the mount
-    // that Core rejects.
-    let device = readiness(&dir.join("device"), true);
-    device.init(2);
-    Token::reporting_to("secret directory billing", device)
-      .refused("billing: not granted");
-    device
+    // A device that Core rejects is not a mount. The ready marker
+    // stays: the images' healthcheck reads it first.
+    driver
       .refused
-      .refused(DEVICE, "disabled", device.shutting_down);
-    assert!(!ready("device"));
-    assert_eq!(refused("device").as_deref(), Some("disabled\n"));
+      .refused(DEVICE, "disabled", driver.shutting_down);
+    assert_eq!(refused("driver").as_deref(), Some("disabled\n"));
+    assert!(ready("driver"));
+    driver.refused.lifted(DEVICE, driver.shutting_down);
+    assert_eq!(refused("driver"), None);
 
-    // A spec that Core rejects after the count started counts the
-    // same as a spec that Core rejected before.
-    let after = readiness(&dir.join("after"), true);
-    after.init(2);
-    Token::reporting_to("secret directory app", after).ready();
-    assert!(!ready("after"));
-    after
-      .rejected_at_start("filesystem spec conf", "conf: not listed");
-    assert!(ready("after"));
-    assert_eq!(refused("after"), None);
-
-    // A spec with an error stops the ready marker: no token reports
-    // for it.
-    let typo = readiness(&dir.join("typo"), true);
-    typo.refused.refused(
-      "environment spec app|kind=dri",
-      "app: unknown kind",
-      typo.shutting_down,
-    );
-    typo.init(2);
-    Token::reporting_to("secret directory app", typo).ready();
-    assert!(!ready("typo"));
-    assert_eq!(
-      refused("typo").as_deref(),
-      Some("app: unknown kind\n")
-    );
-
-    // A mount that Periphery gave up stops the ready marker.
-    let gone = readiness(&dir.join("gone"), true);
-    gone.init(2);
-    let (app, billing) = (
-      Token::reporting_to("secret directory app", gone),
-      Token::reporting_to("secret directory billing", gone),
-    );
-    billing.refused("billing: not granted");
-    gone.given_up("secret directory app", "app: gave up");
-    app.ready();
-    assert!(!ready("gone"));
-    assert_eq!(refused("gone").as_deref(), Some("app: gave up\n"));
-
-    std::fs::remove_dir_all(&dir).unwrap();
-  }
-
-  /// If Core rejects all the mounts of a Swarm secret driver, the
-  /// refused marker tells them, and the driver does not write the
-  /// ready marker. When one mount then completes a sync, the driver
-  /// writes the ready marker.
-  #[test]
-  fn a_swarm_secret_driver_is_not_ready_with_all_mounts_rejected() {
-    let dir = crate::tests::util::temp_root("ready-driver-all");
-    let ready = |name: &str| dir.join(name).join("ready").is_file();
-    let refused = |name: &str| {
-      std::fs::read_to_string(dir.join(name).join("refused")).ok()
-    };
-
-    let all = readiness(&dir.join("all"), true);
-    all.rejected_at_start("filesystem spec conf", "conf: not listed");
-    all.init(3);
-    let (app, billing) = (
-      Token::reporting_to("secret directory app", all),
-      Token::reporting_to("secret directory billing", all),
-    );
-    app.refused("app: not granted");
-    assert_eq!(refused("all"), None);
-    billing.refused("billing: not granted");
-    assert!(!ready("all"));
-    assert_eq!(
-      refused("all").as_deref(),
-      Some(
-        "conf: not listed\napp: not granted\nbilling: not granted\n"
-      )
-    );
-    // A new cause changes the line.
-    app.refused("app: gone");
-    assert_eq!(
-      refused("all").as_deref(),
-      Some("conf: not listed\napp: gone\nbilling: not granted\n")
-    );
-    // One grant: the driver is ready, and the refused marker does
-    // not tell the other mounts.
-    app.ready();
-    assert!(ready("all"));
-    assert_eq!(refused("all"), None);
-    assert_eq!(
-      all.refused.held(),
-      ["filesystem spec conf", "secret directory billing"]
-    );
-    // A device that Core rejects is not a mount.
-    all.refused.refused(DEVICE, "disabled", all.shutting_down);
-    billing.refused("billing: gone");
-    assert_eq!(refused("all").as_deref(), Some("disabled\n"));
-
-    // A mount that Core rejects after its sync is not in sync. When
-    // Core then rejects the other mount too, Core rejects all the
-    // mounts.
-    let revoked = readiness(&dir.join("revoked"), true);
-    revoked.init(2);
-    let (app, billing) = (
-      Token::reporting_to("secret directory app", revoked),
-      Token::reporting_to("secret directory billing", revoked),
-    );
-    app.ready();
-    app.refused("app: not granted");
-    app.refused("app: not granted");
-    assert!(!ready("revoked"));
-    assert_eq!(refused("revoked"), None);
-    billing.refused("billing: not granted");
-    assert!(!ready("revoked"));
-    assert_eq!(
-      refused("revoked").as_deref(),
-      Some("app: not granted\nbilling: not granted\n")
-    );
-    // The first mount is in sync again: the driver is ready.
-    app.ready();
-    assert!(ready("revoked"));
-    assert_eq!(refused("revoked"), None);
-
-    // The specs that Core rejected at the start are all the mounts.
-    let specs = readiness(&dir.join("specs"), true);
-    specs
-      .rejected_at_start("filesystem spec conf", "conf: not listed");
-    specs.init(1);
-    assert!(!ready("specs"));
-    assert_eq!(
-      refused("specs").as_deref(),
-      Some("conf: not listed\n")
-    );
-
-    // A driver with no mounts is ready.
+    // A driver with no mount in its configuration is the same.
     let none = readiness(&dir.join("none"), true);
     none.init(0);
     assert!(ready("none"));
 
-    std::fs::remove_dir_all(&dir).unwrap();
-  }
-
-  /// For a Swarm secret driver, the ready marker does not wait for
-  /// a mount with a first sync that stopped with an error. The
-  /// driver writes the ready marker when one mount is in sync. With
-  /// no mount in sync, the driver writes no marker, because
-  /// Periphery tries the mount again. A Periphery that is not a
-  /// driver waits for such a mount.
-  #[test]
-  fn a_swarm_secret_driver_is_ready_without_a_failed_mount() {
-    let dir = crate::tests::util::temp_root("ready-driver-failed");
-    let ready = |name: &str| dir.join(name).join("ready").is_file();
-    let refused = |name: &str| {
-      std::fs::read_to_string(dir.join(name).join("refused")).ok()
-    };
-    let tokens = |readiness: &'static Readiness| {
-      (
-        Token::reporting_to("secret directory app", readiness),
-        Token::reporting_to("secret directory metrics", readiness),
-      )
-    };
-
-    // One mount in sync, and one mount with a first sync that
-    // failed: ready, in each sequence.
-    let driver = readiness(&dir.join("driver"), true);
-    driver.init(2);
-    let (app, metrics) = tokens(driver);
-    metrics.failed("metrics: 409");
-    assert!(!ready("driver"));
-    app.ready();
-    assert!(ready("driver"));
-    assert_eq!(refused("driver"), None);
-    assert_eq!(metrics.failure().as_deref(), Some("metrics: 409"));
-    assert_eq!(driver.count().failed.len(), 1);
-    // Periphery tries the mount again. A sync removes the cause.
-    metrics.failed("metrics: 409 again");
-    assert_eq!(driver.count().failed.len(), 1);
-    metrics.ready();
-    assert_eq!(metrics.failure(), None);
-    assert!(driver.count().failed.is_empty());
-
-    let late = readiness(&dir.join("late"), true);
-    late.init(2);
-    let (app, metrics) = tokens(late);
-    app.ready();
-    assert!(!ready("late"));
-    metrics.failed("metrics: 409");
-    assert!(ready("late"));
-    assert_eq!(refused("late"), None);
-
-    // No mount in sync: the driver writes no marker. One sync
-    // then makes the driver ready.
-    let none = readiness(&dir.join("none"), true);
-    none.init(2);
-    let (app, metrics) = tokens(none);
-    app.failed("app: Core is unreachable");
-    metrics.failed("metrics: 409");
-    assert!(!ready("none"));
-    assert_eq!(refused("none"), None);
-    app.ready();
-    assert!(ready("none"));
-
-    // A mount with a first sync that failed, and mounts that Core
-    // rejects: Core does not reject all the mounts, and the refused
-    // marker tells none. When Core then rejects that mount too, the
-    // refused marker tells all the mounts.
-    let mixed = readiness(&dir.join("mixed"), true);
-    mixed
-      .rejected_at_start("filesystem spec conf", "conf: not listed");
-    mixed.init(3);
-    let (billing, metrics) = tokens(mixed);
-    billing.refused("billing: not granted");
-    metrics.failed("metrics: 409");
-    assert!(!ready("mixed"));
-    assert_eq!(refused("mixed"), None);
-    metrics.refused("metrics: not granted");
-    assert!(!ready("mixed"));
-    assert_eq!(
-      refused("mixed").as_deref(),
-      Some(
-        "conf: not listed\nbilling: not granted\nmetrics: not granted\n"
-      )
-    );
-    assert!(mixed.count().failed.is_empty());
-
-    // A sync that fails after the first sync, and a failure of a
-    // mount that Core rejects, are not in the count.
-    let later = readiness(&dir.join("later"), true);
-    later.init(2);
-    let (app, billing) = tokens(later);
-    app.ready();
-    app.failed("app: 500");
-    billing.refused("billing: not granted");
-    billing.failed("billing: Core is unreachable");
-    assert!(later.count().failed.is_empty());
-    assert!(ready("later"));
-
-    // A Periphery that is not a driver waits for the mount.
+    // The same steps for a Periphery that is not a driver: no ready
+    // marker, and the refused marker tells each cause.
     let plain = readiness(&dir.join("plain"), false);
-    plain.init(2);
-    let (app, metrics) = tokens(plain);
-    app.ready();
+    plain
+      .spec_refused("environment spec app|kind=dri", "app: bad kind");
+    plain.init(4);
+    let (billing, metrics) = (
+      Token::of("secret directory billing", plain),
+      Token::of("secret directory metrics", plain),
+    );
+    billing.refused("billing: not granted");
     metrics.failed("metrics: 409");
+    plain.mount_given_up("filesystem conf", "conf: gave up");
     assert!(!ready("plain"));
-    assert_eq!(refused("plain"), None);
-    assert_eq!(metrics.failure().as_deref(), Some("metrics: 409"));
-    assert!(plain.count().failed.is_empty());
-    metrics.ready();
-    assert!(ready("plain"));
+    assert_eq!(
+      refused("plain").as_deref(),
+      Some("app: bad kind\nbilling: not granted\nconf: gave up\n")
+    );
+
+    // Something that is not a mount of the configuration stops the
+    // ready marker of a driver also ([given_up]).
+    driver.given_up("kubernetes_discover", "no Kubernetes API");
+    assert!(!ready("driver"));
+    assert_eq!(
+      refused("driver").as_deref(),
+      Some("no Kubernetes API\n")
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
   }
@@ -1586,33 +1141,26 @@ mod tests {
   #[test]
   fn the_count_writes_no_marker_in_the_shutdown() {
     let dir = crate::tests::util::temp_root("ready-count-shutdown");
-    let stopping =
-      |name: &str, isolate: bool| -> &'static Readiness {
-        Box::leak(Box::new(Readiness::at(
-          dir.join(name).join("ready"),
-          dir.join(name).join("refused"),
-          isolate,
-          || true,
-        )))
-      };
+    let stopping = |name: &str, driver: bool| -> &'static Readiness {
+      Box::leak(Box::new(Readiness::at(
+        dir.join(name).join("ready"),
+        dir.join(name).join("refused"),
+        !driver,
+        || true,
+      )))
+    };
 
     let plain = stopping("plain", false);
     plain.init(1);
-    let app = Token::reporting_to("environment file app", plain);
+    let app = Token::of("environment file app", plain);
     app.refused("app: not granted");
     app.ready();
     assert!(!plain.is_ready.load(Ordering::SeqCst));
 
-    // Core rejects all the mounts of a driver: no refused marker.
+    // A Swarm secret driver writes no ready marker when the count
+    // starts.
     let driver = stopping("driver", true);
-    driver
-      .rejected_at_start("filesystem spec conf", "conf: not listed");
     driver.init(2);
-    let billing =
-      Token::reporting_to("secret directory billing", driver);
-    billing.refused("billing: not granted");
-    // One mount is in sync subsequently: no ready marker.
-    billing.ready();
     assert!(!driver.is_ready.load(Ordering::SeqCst));
 
     // The markers have no file, and no directory.

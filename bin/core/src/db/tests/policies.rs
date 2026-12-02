@@ -1106,6 +1106,7 @@ pub(super) async fn permissions_suite() {
         .map(|environment| environment.to_string())
         .collect(),
       local_only: false,
+      keys: Vec::new(),
     };
     let client = user.clone();
     async move {

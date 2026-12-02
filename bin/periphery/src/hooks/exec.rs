@@ -48,7 +48,7 @@ impl ExecAction {
     }
     Ok(ExecAction {
       argv,
-      timeout: params.duration("timeout", DEFAULT_TIMEOUT),
+      timeout: params.duration("timeout", DEFAULT_TIMEOUT)?,
     })
   }
 
@@ -271,7 +271,7 @@ mod tests {
   }
 
   fn action(target: &str, rest: &str) -> ExecAction {
-    let mut params = HookParams::new(rest);
+    let mut params = HookParams::new(rest).unwrap();
     ExecAction::parse(target, &mut params).unwrap()
   }
 

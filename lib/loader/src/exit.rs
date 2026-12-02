@@ -214,9 +214,13 @@ impl Process for ThisProcess {
       warn!("{message}");
     } else {
       // Not `eprintln!`, which panics on a closed stderr: what was
-      // announced follows whether or not it could be written.
-      let _ =
-        writeln!(std::io::stderr(), "WARN: cicada_loader: {message}");
+      // announced follows whether or not it could be written. The
+      // line goes out in one write. Stderr has no buffer, so the
+      // parts of a formatted write are separate writes, and a line
+      // that the application prints at that moment lands between
+      // them.
+      let line = format!("WARN: cicada_loader: {message}\n");
+      let _ = std::io::stderr().write_all(line.as_bytes());
     }
   }
 

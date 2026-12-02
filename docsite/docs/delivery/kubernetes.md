@@ -246,7 +246,7 @@ A Cicada provider on another Cicada works the same way. The remote Cicada trusts
 
 ## Periphery writing Secrets and ConfigMaps
 
-One Periphery Deployment holds the websocket to Cicada and writes each mount into a Secret or ConfigMap. It does so through the cluster's API with its own service account. The pods consume these objects using `envFrom` and volumes, and a `rollout=` hook restarts them when the contents change.
+One Periphery Deployment manages the Secrets and the ConfigMaps of many applications through the API of the cluster, and keeps them in sync afterward. Each workload gives the files and secrets that it needs from Cicada in its metadata annotations.
 
 ```mermaid
 sequenceDiagram
@@ -254,8 +254,11 @@ sequenceDiagram
   participant Periphery as Periphery pod
   participant API as Kubernetes API
   participant App as app pods
-  Core-->>Periphery: secret changed (websocket push)
+  API-->>Periphery: new Deployment with annotations (watch)
   Periphery->>Core: fetch the environment
+  Periphery->>API: create Secret
+  API-->>App: the pods start with the Secret
+  Core-->>Periphery: secret changed (websocket push)
   Periphery->>API: patch Secret
   Periphery->>API: roll Deployment
   API-->>App: rolling restart with the updated Secret
@@ -263,7 +266,7 @@ sequenceDiagram
 
 ### 1. Create the service account and Role
 
-Periphery must be able to read, create, and patch the objects it manages, as well as patch any workloads rolled by the hooks. A Role in a specific namespace (rather than a ClusterRole) limits Periphery's access to only that namespace.
+Periphery reads the workloads, makes and updates their objects, and restarts the workloads. A Role in one namespace gives Periphery access only to that namespace.
 
 ```yaml title="periphery-rbac.yaml"
 apiVersion: v1
@@ -280,10 +283,21 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["secrets", "configmaps"]
-    verbs: ["get", "create", "patch"]
+    verbs: ["get", "create", "patch", "delete"]
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets", "daemonsets"]
-    verbs: ["patch"]
+    verbs: ["list", "watch", "patch"]
+  # Optional: start the pods that waited for a new object.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+  # Optional: read the annotations of CronJobs and Jobs.
+  - apiGroups: ["batch"]
+    resources: ["cronjobs", "jobs"]
+    verbs: ["list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -299,6 +313,9 @@ roleRef:
   name: cicada-periphery
   apiGroup: rbac.authorization.k8s.io
 ```
+
+- The rules for the pods and the events are optional. They let Periphery start a pod that waited for a new object immediately. If the pod uses the object as environment variables, Periphery changes an annotation of the pod, and the kubelet starts the pod. If the pod uses the object as a volume, Periphery deletes the pod, and its workload makes a new pod to replace it. Periphery deletes a pod only if its events show that the kubelet could not mount the object. Without the optional rules, the pod waits until the kubelet tries to start it again, which may take some time, as the kubelet tries only at polling intervals.
+- The rule for the CronJobs and the Jobs is also optional. Without it, Periphery does not read the annotations of [CronJobs and Jobs](#cronjobs-and-jobs).
 
 ### 2. Create the onboarding key and grants
 
@@ -349,7 +366,7 @@ resource "cicada_policy" "apps" {
 
 ### 3. Create the Periphery Deployment
 
-The Periphery pod gets a projected token for Cicada's audience, which Periphery uses [to onboard](../setup/connect-devices.mdx#onboard-with-a-platform-token) as a device. The mounts name the Secret and the ConfigMap to write, and the hook the Deployment to roll. When running Periphery inside a pod, the cluster's API, the namespace, and the service account's token require no additional configuration.
+The Periphery pod gets a projected token for Cicada's audience, which Periphery uses [to onboard](../setup/connect-devices.mdx#onboard-with-a-platform-token) as a device. `CICADA_KUBERNETES_DISCOVER` gives the namespaces in which Periphery reads the annotations of the workloads. When running Periphery inside a pod, the cluster's API, the namespace, and the service account's token require no additional configuration.
 
 ```yaml title="periphery.yaml"
 apiVersion: apps/v1
@@ -376,15 +393,9 @@ spec:
               value: file:/var/run/secrets/cicada/token
             - name: CICADA_DEVICE_NAME
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
-            # The environment app/prod as the Secret apps/app, one key per secret.
-            - name: CICADA_ENVIRONMENTS
-              value: "app/prod|kind=kubernetes|secret=app"
-            # The files of app-config, interpolated with app/prod, as the ConfigMap apps/app-config.
-            - name: CICADA_FILESYSTEMS
-              value: "app-config|kind=kubernetes|configmap=app-config|env=app/prod"
-            # One rolling restart of the Deployment per change wave over both.
-            - name: CICADA_HOOKS
-              value: "app/prod,app-config|rollout=deployment/app"
+            # Make the Secrets and ConfigMaps that the workloads of this namespace declare.
+            - name: CICADA_KUBERNETES_DISCOVER
+              value: apps
           readinessProbe:
             exec: { command: ["test", "-f", "/run/cperiphery/ready"] }
             periodSeconds: 5
@@ -408,7 +419,7 @@ spec:
 
 ### 4. Deploy the application
 
-The application reads the Secret and the ConfigMap like any other. The Periphery [change hook](./change-hooks.md#rollout-restart-a-kubernetes-workload) rolls it when these are changed.
+Add [mount specs](./mounts.md) as annotations of the Deployment, and use the associated objects in the application `envFrom` and `volumes`. Periphery makes one object for each spec, in the namespace of the Deployment. The pods wait for the objects to be ready before starting up.
 
 ```yaml title="app.yaml"
 apiVersion: apps/v1
@@ -416,6 +427,13 @@ kind: Deployment
 metadata:
   name: app
   namespace: apps
+  annotations:
+    # The Secret `app`: one key for each secret of app/prod.
+    cicada.moghtech.com/environments: "app/prod|secret=app"
+    # The ConfigMap `app-config`: one key for each file, with app/prod for the templates.
+    cicada.moghtech.com/filesystems: "app-config|configmap=app-config|env=app/prod"
+    # Restart this Deployment when the contents of the two objects change.
+    cicada.moghtech.com/restart: "true"
 spec:
   replicas: 2
   selector:
@@ -428,7 +446,7 @@ spec:
         - name: app
           image: ghcr.io/example/app
           envFrom:
-            - secretRef: { name: app } # DB_PASSWORD, and every other secret app/prod sees
+            - secretRef: { name: app } # eg DB_PASSWORD and every other secret in app/prod
           volumeMounts:
             - name: config
               mountPath: /etc/app
@@ -438,14 +456,76 @@ spec:
           configMap: { name: app-config } # /etc/app/config.yaml, interpolated
 ```
 
-```bash
-kubectl -n apps get secret app -o jsonpath='{.metadata.labels}'          # app.kubernetes.io/managed-by: cicada-periphery
-kubectl -n apps get configmap app-config -o jsonpath='{.data.config\.yaml}'
-kubectl -n apps rollout history deployment/app                           # one revision per change wave
-```
+#### Annotations
+
+The application specifies these metadata annotations, which are created and filled by the Periphery Deployment on the cluster before the application pods start up.
+
+| Annotation                         | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cicada.moghtech.com/environments` | Environment mount specs, with `;` between two specs. Each spec is one Kubernetes Secret: `app/prod\|secret=app`. Without `secret=`, the Secret name comes from the environments (`app-prod`). With `keys=`, the Secret gets only the secrets that you name: `app/prod\|secret=db\|keys=DB_PASSWORD,DB_USER`. If the environment does not have one of them, Periphery deletes the Secret until the secret is there. A change of a different secret does not change the Secret, and does not restart the workload. Optional [mount options](./mounts.md#kubernetes-secret-mounts): `keys=`, `secret_type=`, `sync=`, and `transport=`. |
+| `cicada.moghtech.com/filesystems`  | Filesystem mount specs. Each spec is one Secret (`secret=`) or one ConfigMap (`configmap=`): `app-config\|configmap=app-config\|env=app/prod`. Optional [mount options](./mounts.md#kubernetes-mounts): `remote=`, `env=`, `interpolated=`, `secret_type=`, `sync=`, and `transport=`.                                                                                                                                                                                                                                                                                                                                               |
+| `cicada.moghtech.com/restart`      | `"true"`: Periphery restarts this workload each time the contents of its objects change. Optional hook options after `true`: [`debounce=`, `retries=`](./change-hooks.md#common-parameters), and [`timeout=`](./change-hooks.md#rollout-restart-a-kubernetes-workload). Example: `"true\|debounce=30s"`.                                                                                                                                                                                                                                                                                                                             |
 
 - The device shows on Cicada's **Devices** page under the pod's name, with its mounts, and is deleted fifteen minutes after its pod is gone. A replaced pod onboards as a new device, so the `keys` volume does not need to be persisted. A persistent volume keeps one device identity across restarts instead.
-- The Secret and the ConfigMap are labeled `app.kubernetes.io/managed-by=cicada-periphery` and left in place when Periphery stops.
+- A pod starts only after Periphery creates its required object (Secret or ConfigMap). If Cicada rejects a source, Periphery deletes the object. The events of that pod show the name of the object, and `kubectl -n apps logs deploy/cicada-periphery` shows the cause.
+- If workloads shouldn't read the same data, use different namespaces with one Periphery for each. A workload can read all that its namespace's Periphery device has permission to read in Cicada.
+
+#### CronJobs and Jobs
+
+A CronJob or a Job gives its objects in the same annotations in its `metadata`. Periphery then creates the objects before the first Job starts.
+
+```yaml title="report.yaml"
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: report
+  namespace: apps
+  annotations:
+    # Declare the Secret `report`: one key for each secret of app/prod.
+    cicada.moghtech.com/environments: "app/prod|secret=report"
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: report
+              image: ghcr.io/example/report
+              envFrom:
+                - secretRef: { name: report }
+```
+
+Periphery keeps the objects of Jobs in sync until the Job is deleted, so set `ttlSecondsAfterFinished`:
+
+```yaml title="migrate.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  namespace: apps
+  annotations:
+    # Declare the Secret `migrate`.
+    cicada.moghtech.com/environments: "app/prod|secret=migrate"
+spec:
+  # Kubernetes deletes the Job 10 minutes after it is complete.
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: ghcr.io/example/migrate
+          envFrom:
+            - secretRef: { name: migrate }
+```
+
+- The Role used by Periphery must have the [rule for the CronJobs and the Jobs](#1-create-the-service-account-and-role).
+
+#### Mounts in the configuration of Periphery
+
+Periphery can also declare [mounts](./mounts.md#kubernetes-secret-mounts) for the Secrets / ConfigMaps in its configuration with `kind=kubernetes`: `CICADA_ENVIRONMENTS: "app/prod|kind=kubernetes|secret=app"` and `CICADA_FILESYSTEMS: "app-config|kind=kubernetes|configmap=app-config|env=app/prod"`. A hook restarts the workloads: `CICADA_HOOKS: "app/prod,app-config|rollout=deployment/app"`. Periphery reads the annotations of Deployments, StatefulSets, DaemonSets, CronJobs, and Jobs only. Use this procedure for an object that these workloads do not declare, for example the TLS Secret of an Ingress.
 
 See [Kubernetes Secret mounts](./mounts.md#kubernetes-secret-mounts), [Kubernetes mounts](./mounts.md#kubernetes-mounts), and the [`rollout=` hook](./change-hooks.md#rollout-restart-a-kubernetes-workload) for more information.
 
@@ -469,7 +549,7 @@ spec:
         - name: CICADA_DEVICE_NAME
           valueFrom: { fieldRef: { fieldPath: metadata.name } }
         - name: CICADA_ENVIRONMENTS
-          value: "app/prod|kind=dir|uid=1000" # /run/cicada/app/prod/<SECRET_NAME>
+          value: "app/prod|uid=1000" # /run/cicada/app/prod/<SECRET_NAME>
         - name: CICADA_FILESYSTEMS
           value: "app-config|env=app/prod|uid=1000" # /run/cicada/app-config/config.yaml
         - name: CICADA_HOOKS
@@ -569,6 +649,16 @@ spec:
 ## Secrets Store CSI driver
 
 The [Secrets Store CSI driver](https://secrets-store-csi-driver.sigs.k8s.io/) with HashiCorp's Vault provider mounts secrets as files into a pod. The contents are fetched when the pod starts and refreshed by the driver's rotation poll. The provider logs in with the **pod's own** service account token, so each service account still gets a trusted issuer rule of its own (or a single rule matching the namespace), with each given [groups](../access-control/index.md) to read the required environments.
+
+```hcl title="main.tf"
+# The group of the rule `CSI readers` reads the secrets of app/prod.
+resource "cicada_policy" "app" {
+  name         = "app"
+  groups       = ["app"]
+  roles        = ["reader"]
+  environments = [cicada_environment.prod.id]
+}
+```
 
 ```bash
 helm upgrade --install csi-secrets-store secrets-store-csi-driver \

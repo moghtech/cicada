@@ -21,8 +21,9 @@ use std::{
 };
 
 use anyhow::anyhow;
-use cicada_client::entities::config::{
-  REDACTED, periphery::sanitize_hook_spec,
+use cicada_client::{
+  entities::config::{REDACTED, periphery::sanitize_hook_spec},
+  reqwest::header::HeaderName,
 };
 
 use super::{
@@ -31,7 +32,9 @@ use super::{
   service::ServiceAction, signal::KillAction,
 };
 use crate::options::{
-  parse_bool_value, parse_duration, parse_kv_pairs, reads_as_key,
+  SEPARATORS, cause, names_for_an_error, parameter_in_a_value,
+  parse_bool_value, parse_duration, parse_kv_pairs, reads_as_a_url,
+  reads_as_key, second_parameter_error, shown, shown_in_a_label,
 };
 
 /// What parsing a spec needs from the periphery config.
@@ -141,6 +144,138 @@ const SPEC_KEYS: [&str; 22] = [
   "retries",
 ];
 
+/// Finds a second parameter in the value of the parameter `key` of
+/// a hook spec. A second parameter is a parameter of a hook at the
+/// start of a word after the first word ([parameter_in_a_value]).
+/// Each value that is not free text is examined.
+///
+/// * A command (`exec=`), the body of a request and the value of a
+///   header are free text. Only the path of `file:` is examined
+///   there.
+/// * The url of `http=` is examined only after a space and after
+///   `\`: a url can have `,` and `;`. Its query is not examined: a
+///   text in a query can have a space and `=`.
+/// * A content type has its parameters after `;`
+///   (`text/plain; charset=utf-8`). Each part between two `;` is
+///   examined.
+/// * A label of a container (`label:<key>=<value>`) is examined
+///   after `label:`. Its key can have the name of a parameter.
+fn second_parameter(key: &str, value: &str) -> Option<&'static str> {
+  let known = |text: &str, separators: &[char]| {
+    parameter_in_a_value(text, &SPEC_KEYS, separators)
+  };
+  let of_a_file = |value: &str| {
+    value
+      .trim()
+      .strip_prefix("file:")
+      .and_then(|path| known(path.trim(), &SEPARATORS))
+  };
+  match key {
+    "exec" => None,
+    "body" => of_a_file(value),
+    "header" => of_a_file(value.split_once(':')?.1),
+    "http" if !value.starts_with("file:") => known(
+      value.find(['?', '#']).map_or(value, |at| &value[..at]),
+      &['\\'],
+    ),
+    "content_type" => value
+      .split(';')
+      .find_map(|part| known(part.trim(), &SEPARATORS)),
+    "container" => known(
+      value.strip_prefix("label:").map_or(value, str::trim),
+      &SEPARATORS,
+    ),
+    _ => known(value, &SEPARATORS),
+  }
+}
+
+/// Tells if the label of a hook spec does not show the value of the
+/// parameter `key` ([hook_label]). The label shows a value only when
+/// the value reads as a value of its parameter. A different text
+/// possibly has a credential in it, for example from a spec with no
+/// `|` before its next parameter (`timeout=5s bearer=...`).
+///
+/// * No value with a second parameter in it is shown
+///   ([second_parameter]). The parser rejects such a spec, and its
+///   label goes to the log and to the refused marker.
+/// * A command and the body of a request are the text of the
+///   operator: they are shown. [sanitize_hook_spec] hides the value
+///   of `bearer=`.
+/// * A header is shown only when its name is the name of a header.
+///   [sanitize_hook_spec] then hides its value.
+/// * A path can have a space. It is shown only when it has no `=`:
+///   the value of `ca=`, `unix=` and `process=`, and the path of
+///   `file:`.
+/// * A url (`http=`, `host=`) is shown only when it reads as one url
+///   ([reads_as_a_url]).
+/// * The target of `rollout=` and the name of a container are shown
+///   only when they read as one value ([shown_in_a_label]). Such a
+///   name can be long. A label of a container
+///   (`label:<key>=<value>`) can have a space in its value. It has
+///   one `=`, and no space in its key.
+/// * A part of a content type has no space in it, and one `=` at
+///   most. Its first part has no `=`.
+/// * The value of each other parameter is one short word: a time, a
+///   number, `true` or `false`, or a name. It is shown only when it
+///   reads as one value ([shown]).
+fn hidden_in_a_label(key: &str, value: &str) -> bool {
+  if second_parameter(key, value).is_some() {
+    return true;
+  }
+  let a_path =
+    |path: &str| !path.contains(|c: char| c == '=' || c.is_control());
+  // A value that is the path of a file, and that does not read as a
+  // path.
+  let not_a_file = |value: &str| {
+    value
+      .trim()
+      .strip_prefix("file:")
+      .is_some_and(|path| !a_path(path))
+  };
+  match key {
+    "exec" => false,
+    "body" | "bearer" => not_a_file(value),
+    "header" => match value.split_once(':') {
+      Some((name, value)) => {
+        HeaderName::from_bytes(name.trim().as_bytes()).is_err()
+          || not_a_file(value)
+      }
+      None => true,
+    },
+    "http" => match value.strip_prefix("file:") {
+      Some(path) => !a_path(path),
+      None => !reads_as_a_url(value),
+    },
+    "host" => !reads_as_a_url(value),
+    "rollout" => shown_in_a_label(value) != value,
+    "container" => match value.strip_prefix("label:") {
+      Some(label) => {
+        let (name, value) =
+          label.split_once('=').unwrap_or((label, ""));
+        value.contains('=')
+          || label.contains(char::is_control)
+          || name.trim().contains(|c: char| {
+            c.is_whitespace() || SEPARATORS.contains(&c)
+          })
+      }
+      None => shown_in_a_label(value) != value,
+    },
+    "process" | "ca" | "unix" => !a_path(value),
+    "content_type" => {
+      let mut parts = value.split(';').map(str::trim);
+      let media_type = parts.next().unwrap_or_default();
+      value.contains(char::is_control)
+        || media_type
+          .contains(|c: char| c.is_whitespace() || c == '=')
+        || parts.any(|part| {
+          part.contains(char::is_whitespace)
+            || part.matches('=').count() > 1
+        })
+    }
+    _ => shown(value) != value,
+  }
+}
+
 /// A hook spec as every log line and span shows it (the hook's
 /// label, the startup config, a parse failure):
 /// [sanitize_hook_spec], which redacts the values of the keys
@@ -150,12 +285,30 @@ const SPEC_KEYS: [&str; 22] = [
 /// a credential that lost its key (`Authorization: Bearer ...`
 /// without `header=`): its value is never shown, nor its key unless
 /// it reads as a parameter name ([reads_as_key]).
+///
+/// A text with no `|` is not a hook spec, and a first segment with
+/// `=` is not a list of mounts. Such a text is possibly a part of a
+/// value that `;` cut in `CICADA_HOOKS` (`header=Cookie: a=1; b=2`):
+/// it is not shown. The value of a parameter is not shown when it
+/// possibly has the next parameter in it ([hidden_in_a_label]).
 pub fn hook_label(spec: &str) -> String {
-  let mut segments = spec.trim().split('|');
-  let selectors = segments.next().unwrap_or_default().to_string();
-  let segments = segments.map(|segment| {
+  let Some((selectors, rest)) = spec.trim().split_once('|') else {
+    return REDACTED.to_string();
+  };
+  let selectors = if selectors.contains('=') {
+    REDACTED.to_string()
+  } else {
+    selectors.to_string()
+  };
+  let segments = rest.split('|').map(|segment| {
     let segment = segment.trim();
     match segment.split_once('=') {
+      Some((key, value))
+        if SPEC_KEYS.contains(&key.trim())
+          && hidden_in_a_label(key.trim(), value.trim()) =>
+      {
+        format!("{}={REDACTED}", key.trim())
+      }
       Some((key, _)) if SPEC_KEYS.contains(&key.trim()) => {
         segment.to_string()
       }
@@ -253,7 +406,8 @@ impl ActionSpec {
     }
   }
 
-  /// The parameters the action takes, for the unknown-key warning.
+  /// The parameters of the action, for the error of an unknown
+  /// parameter.
   fn params_hint(&self) -> &'static str {
     match self {
       ActionSpec::Container(_) => {
@@ -286,38 +440,73 @@ impl fmt::Debug for ActionSpec {
   }
 }
 
-/// A spec's parameters, as the action parsers consume them: a key
-/// is fetched once ([HookParams::one], the last of repeated values
-/// wins with a warning, values never logged) or as every value
-/// ([HookParams::all], for `header=`); whatever was never fetched is
-/// unknown and warned about at the end.
+/// The parameter of a hook spec that can be in the spec more than
+/// one time ([HookParams::all]).
+const REPEATABLE: &str = "header";
+
+/// The parameters of a hook spec, as the parsers of the actions read
+/// them. A parser reads a parameter with [HookParams::one], or each
+/// value of `header=` with [HookParams::all]. An error shows a value
+/// only when the value reads as one value ([shown]). A parameter that
+/// no parser read is an error at the end ([HookParams::finish]).
 pub(super) struct HookParams<'a> {
   pairs: Vec<(&'a str, &'a str)>,
   used: Vec<&'a str>,
 }
 
 impl<'a> HookParams<'a> {
-  pub(super) fn new(rest: &'a str) -> HookParams<'a> {
-    HookParams {
-      pairs: parse_kv_pairs(rest),
-      used: Vec::new(),
+  /// Reads the parameters of a hook spec (`rest`). A parameter with
+  /// no `=` is an error ([parse_kv_pairs]). A value with a second
+  /// parameter in it is also an error: the `|` before that parameter
+  /// is not there ([second_parameter]). A parameter that is in the
+  /// spec two times is also an error, but not `header=`
+  /// ([REPEATABLE]). Only one of the two values can have an effect.
+  pub(super) fn new(rest: &'a str) -> anyhow::Result<HookParams<'a>> {
+    let pairs = parse_kv_pairs(rest)?;
+    for (key, value) in &pairs {
+      if let Some(found) = second_parameter(key, value) {
+        let e = second_parameter_error(key, found);
+        // A url with a space is a url: the error tells how to write
+        // the space, if the text is one url.
+        return Err(
+          if *key == "http" && !value.starts_with("file:") {
+            anyhow!("{e} (write %20 for a space in a url)")
+          } else {
+            e
+          },
+        );
+      }
     }
+    for (index, (key, _)) in pairs.iter().enumerate() {
+      if *key != REPEATABLE
+        && pairs[..index].iter().any(|(known, _)| known == key)
+      {
+        return Err(if reads_as_key(key) {
+          anyhow!(
+            "Invalid hook spec | it gives {key}= more than one time: give it one time"
+          )
+        } else {
+          anyhow!(
+            "Invalid hook spec | it gives a parameter more than one time (not shown: it does not read as a parameter name)"
+          )
+        });
+      }
+    }
+    Ok(HookParams {
+      pairs,
+      used: Vec::new(),
+    })
   }
 
   pub(super) fn has(&self, key: &str) -> bool {
     self.pairs.iter().any(|(k, _)| *k == key)
   }
 
-  /// The value of `key`, the last one when repeated.
+  /// The value of `key`. A spec gives a parameter one time
+  /// ([HookParams::new]).
   pub(super) fn one(&mut self, key: &'a str) -> Option<&'a str> {
     self.used.push(key);
-    let values = self.values_of(key);
-    if values.len() > 1 {
-      warn!(
-        "Hook spec parameter '{key}' is set more than once | using the last one"
-      );
-    }
-    values.last().copied()
+    self.values_of(key).last().copied()
   }
 
   /// Every value of `key`, in order.
@@ -335,48 +524,55 @@ impl<'a> HookParams<'a> {
       .collect()
   }
 
-  /// A boolean parameter, like the mount specs' (a typo warns and
-  /// keeps the default).
-  pub(super) fn bool(&mut self, key: &'a str, default: bool) -> bool {
+  /// Reads a boolean parameter, as the mount specs do: a value that
+  /// is not `true` or `false` is an error.
+  pub(super) fn bool(
+    &mut self,
+    key: &'a str,
+    default: bool,
+  ) -> anyhow::Result<bool> {
     parse_bool_value(key, self.one(key), default)
   }
 
-  /// A duration parameter (see [parse_hook_duration]), a typo
-  /// warns and keeps the default.
+  /// Reads a parameter that gives a time ([parse_hook_duration]).
+  /// The result is `default` for a spec with no such parameter. A
+  /// value that is not a time is an error.
   pub(super) fn duration(
     &mut self,
     key: &'a str,
     default: Duration,
-  ) -> Duration {
+  ) -> anyhow::Result<Duration> {
     match self.one(key) {
-      None => default,
-      Some(value) => parse_hook_duration(value).unwrap_or_else(|e| {
-        warn!(
-          "Invalid hook spec parameter {key}={value}, using {default:?} | {e:#}"
-        );
-        default
+      None => Ok(default),
+      Some(value) => parse_hook_duration(value).map_err(|e| {
+        anyhow!(
+          "Invalid hook spec parameter {key}={} | {}",
+          shown(value),
+          cause(value, &e, "expected a time like 500ms, 30s or 5m")
+        )
       }),
     }
   }
 
-  /// Warns about every parameter nothing consumed, by its key, and
-  /// only when that reads as a parameter name ([reads_as_key]).
-  pub(super) fn finish(self, hint: &str) {
-    let mut warned = Vec::new();
+  /// Rejects a spec that has a parameter that no parser read. An
+  /// error in the spelling of a parameter (`signl=HUP`) must not
+  /// give a hook with a different effect. The error shows a
+  /// parameter only when it reads as a parameter name
+  /// ([reads_as_key]). `hint` tells the parameters of the action.
+  pub(super) fn finish(self, hint: &str) -> anyhow::Result<()> {
+    let mut unknown = Vec::new();
     for (key, _) in &self.pairs {
-      if !self.used.contains(key) && !warned.contains(key) {
-        if reads_as_key(key) {
-          warn!(
-            "Ignoring unknown hook spec parameter '{key}=' | {hint}"
-          );
-        } else {
-          warn!(
-            "Ignoring an unknown hook spec parameter (its key is not shown: it does not read as a parameter name) | {hint}"
-          );
-        }
-        warned.push(key);
+      if !self.used.contains(key) && !unknown.contains(key) {
+        unknown.push(*key);
       }
     }
+    if unknown.is_empty() {
+      return Ok(());
+    }
+    Err(anyhow!(
+      "The hook does not take the spec parameter(s) {} | {hint}",
+      names_for_an_error(&unknown)
+    ))
   }
 }
 
@@ -384,7 +580,9 @@ impl<'a> HookParams<'a> {
 /// `exec=`): the mount specs' syntax (`90` = seconds, `30s`, `5m`,
 /// `2h`, `1d`) plus milliseconds (`500ms`), since the global
 /// `hook_debounce_ms` goes below a second too.
-fn parse_hook_duration(value: &str) -> anyhow::Result<Duration> {
+pub(crate) fn parse_hook_duration(
+  value: &str,
+) -> anyhow::Result<Duration> {
   let value = value.trim();
   if let Some(ms) = value.strip_suffix("ms") {
     return ms
@@ -418,7 +616,7 @@ impl Hook {
     let selectors =
       parse_selectors(selectors, ctx.default_mount_root)?;
 
-    let mut params = HookParams::new(rest.trim());
+    let mut params = HookParams::new(rest.trim())?;
     let actions = ACTION_KEYS
       .iter()
       .copied()
@@ -472,27 +670,30 @@ impl Hook {
       _ => unreachable!("every action key is matched"),
     };
 
-    let debounce = params.one("debounce").and_then(|value| {
-      parse_hook_duration(value)
-        .inspect_err(|e| {
-          warn!(
-            "Invalid hook spec parameter debounce={value}, using hook_debounce_ms | {e:#}"
+    let debounce = params
+      .one("debounce")
+      .map(|value| {
+        parse_hook_duration(value).map_err(|e| {
+          anyhow!(
+            "Invalid hook spec parameter debounce={} | {}",
+            shown(value),
+            cause(value, &e, "expected a time like 500ms, 30s or 5m")
           )
         })
-        .ok()
-    });
-    let retries = params.one("retries").and_then(|value| {
-      value
-        .trim()
-        .parse::<u32>()
-        .inspect_err(|e| {
-          warn!(
-            "Invalid hook spec parameter retries={value}, using the default | {e}"
+      })
+      .transpose()?;
+    let retries = params
+      .one("retries")
+      .map(|value| {
+        value.trim().parse::<u32>().map_err(|e| {
+          anyhow!(
+            "Invalid hook spec parameter retries={} | {e}",
+            shown(value)
           )
         })
-        .ok()
-    });
-    params.finish(action.params_hint());
+      })
+      .transpose()?;
+    params.finish(action.params_hint())?;
 
     Ok(Hook {
       label: hook_label(spec),
@@ -899,12 +1100,9 @@ mod tests {
       http.action.describe(),
       "POST https://prom:9090/-/reload (insecure)"
     );
-    // The default method, and a repeated single-value key keeps
-    // the last value.
+    // A method in small letters, and the default method.
     let ActionSpec::Http(action) =
-      parse("app|http=http://x/|method=PUT|method=patch")
-        .unwrap()
-        .action
+      parse("app|http=http://x/|method=patch").unwrap().action
     else {
       unreachable!();
     };
@@ -997,13 +1195,136 @@ mod tests {
     assert!(parse("app|process=pid:4242|signal=99").is_err());
     assert!(parse("app|process=pidfile:|signal=HUP").is_err());
     assert!(parse("app|process=|signal=HUP").is_err());
+  }
 
-    // Unknown and invalid common params warn but parse.
-    let lenient =
-      parse("app|exec=true|bogus=1|debounce=soon|retries=many")
-        .unwrap();
-    assert_eq!(lenient.debounce, None);
-    assert_eq!(lenient.retries, None);
+  /// Periphery rejects a hook spec that it cannot read in full.
+  /// Such a spec has an unknown parameter, a parameter with no `=`,
+  /// a parameter two times, or a value that is not correct. If
+  /// Periphery only gave a warning, the hook has an effect that the
+  /// spec does not give: `signl=HUP` restarts the container.
+  #[test]
+  fn a_hook_spec_that_periphery_cannot_read_is_an_error() {
+    for (spec, words) in [
+      (
+        "app|container=web|signl=HUP",
+        "The hook does not take the spec parameter(s) 'signl=' | container= hooks take",
+      ),
+      ("app|exec=true|bogus=1|other=2", "'bogus=', 'other='"),
+      ("app|exec=true|method=PUT", "'method=' | exec= hooks take"),
+      (
+        "app|process=nginx|signal=HUP|timeout=5s",
+        "'timeout=' | process= hooks take",
+      ),
+      (
+        "app|rollout=deployment/app|all=true",
+        "'all=' | rollout= hooks take",
+      ),
+      (
+        "app|service=stack_app|all=true",
+        "'all=' | service= hooks take",
+      ),
+      (
+        "app|http=http://x/|signal=HUP",
+        "'signal=' | http= hooks take",
+      ),
+      (
+        "app|exec=true|retries",
+        "Invalid spec parameter 'retries' | it has no value",
+      ),
+      (
+        "app|http=http://x/|method=PUT|method=patch",
+        "it gives method= more than one time",
+      ),
+      (
+        "app|exec=true|debounce=1s|debounce=2s",
+        "it gives debounce= more than one time",
+      ),
+      (
+        "app|exec=true|debounce=soon",
+        "Invalid hook spec parameter debounce=soon |",
+      ),
+      (
+        "app|exec=true|debounce=1.5s",
+        "Invalid hook spec parameter debounce=1.5s |",
+      ),
+      (
+        "app|exec=true|debounce=ms",
+        "Invalid hook spec parameter debounce=ms |",
+      ),
+      (
+        "app|exec=true|retries=many",
+        "Invalid hook spec parameter retries=many |",
+      ),
+      (
+        "app|exec=true|retries=-1",
+        "Invalid hook spec parameter retries=-1 |",
+      ),
+      (
+        "app|exec=true|timeout=soon",
+        "Invalid hook spec parameter timeout=soon |",
+      ),
+      (
+        "app|http=http://x/|timeout=1x",
+        "Invalid hook spec parameter timeout=1x |",
+      ),
+      (
+        "app|http=http://x/|insecure=yes",
+        "Invalid insecure=yes | expected true or false",
+      ),
+      ("app|container=web|all=1", "Invalid all=1 |"),
+      (
+        "app|container=web|timeout=soon",
+        "Invalid hook spec parameter timeout=soon |",
+      ),
+      (
+        "app|container=web|t=soon",
+        "Invalid hook spec parameter t=soon |",
+      ),
+      (
+        "app|container=web|timeout=5|t=6",
+        "timeout= and t= are two names of one parameter",
+      ),
+      (
+        "app|rollout=deployment/app|timeout=x",
+        "Invalid hook spec parameter timeout=x |",
+      ),
+      (
+        "app|service=stack_app|timeout=x",
+        "Invalid hook spec parameter timeout=x |",
+      ),
+    ] {
+      let e = parse(spec).unwrap_err();
+      assert!(format!("{e:#}").contains(words), "{spec}: {e:#}");
+    }
+    // `header=` is the one parameter that a spec gives more than one
+    // time.
+    assert!(
+      parse("app|http=http://x/|header=A: 1|header=B: 2").is_ok()
+    );
+    // A parameter that does not read as a parameter name is not in
+    // the error: it is possibly a credential.
+    for spec in [
+      "app|http=http://x/|Authorization: Bearer eyJhbGciOi.p.s",
+      "app|http=http://x/|dGhpcyBpcyBhIHRva2VuIQ==",
+      "app|http=http://x/|dGhpcyBp=1|dGhpcyBp=2",
+    ] {
+      let message = format!("{:#}", parse(spec).unwrap_err());
+      assert!(
+        message.contains("not shown")
+          && !message.contains("eyJ")
+          && !message.contains("dGhp"),
+        "{spec}: {message}"
+      );
+    }
+    // Each correct value is read as before.
+    let hook = parse(
+      "app|container=web|signal=HUP|all=TRUE|t=30|debounce=5s|retries=0",
+    )
+    .unwrap();
+    assert_eq!(hook.debounce, Some(Duration::from_secs(5)));
+    assert_eq!(hook.retries, Some(0));
+    let hook = parse("app|container=web|timeout=30").unwrap();
+    assert_eq!((hook.debounce, hook.retries), (None, None));
   }
 
   #[test]
@@ -1027,18 +1348,8 @@ mod tests {
       debounce("app|exec=true|debounce=1m"),
       Duration::from_secs(60)
     );
-    assert!(
-      parse("app|exec=true|debounce=1.5s")
-        .unwrap()
-        .debounce
-        .is_none()
-    );
-    assert!(
-      parse("app|exec=true|debounce=ms")
-        .unwrap()
-        .debounce
-        .is_none()
-    );
+    assert!(parse("app|exec=true|debounce=1.5s").is_err());
+    assert!(parse("app|exec=true|debounce=ms").is_err());
     let ActionSpec::Exec(action) =
       parse("app|exec=true|timeout=500ms").unwrap().action
     else {
@@ -1134,11 +1445,370 @@ mod tests {
         "dGhp",
       ),
     ] {
-      let hook = parse(spec).unwrap();
-      assert_eq!(hook.label, shown);
-      assert!(!hook.label.contains(hidden), "{}", hook.label);
-      assert_eq!(hook_label(spec), shown);
+      // The parser refuses the spec. Its error and the label of the
+      // spec go to the log and to the refused marker: the two do not
+      // show the segment.
+      let error = format!("{:#}", parse(spec).unwrap_err());
+      assert!(!error.contains(hidden), "{error}");
+      let label = hook_label(spec);
+      assert_eq!(label, shown);
+      assert!(!label.contains(hidden), "{label}");
     }
+    // A value that has the next parameter in it, with no `|` between
+    // them: the label and the error do not show it.
+    let merged = "app|http=https://x/|timeout=5s bearer=tok3n";
+    assert_eq!(
+      hook_label(merged),
+      format!("app|http=https://x/|timeout={REDACTED}")
+    );
+    let error = format!("{:#}", parse(merged).unwrap_err());
+    assert!(
+      error.contains(
+        "Invalid spec parameter timeout= | its value has 'bearer=' in it: put '|' before bearer="
+      ) && !error.contains("tok3n"),
+      "{error}"
+    );
+    // A space before `=`, a name with capital letters, and `\` in
+    // the position of `|`.
+    for (spec, words) in [
+      (
+        "app|rollout=deployment/app  namespace = tok3n",
+        "rollout= | its value has 'namespace=' in it",
+      ),
+      (
+        "app|http=https://x/hook bearer=tok3n",
+        "http= | its value has 'bearer=' in it: put '|' before bearer= (write %20 for a space in a url)",
+      ),
+      (
+        "app|http=/-/reload|unix=/run/x.sock\\bearer=tok3n",
+        "unix= | its value has 'bearer=' in it",
+      ),
+      (
+        "app|http=https://x/hook\\bearer=tok3n",
+        "http= | its value has 'bearer=' in it",
+      ),
+    ] {
+      let error = format!("{:#}", parse(spec).unwrap_err());
+      let label = hook_label(spec);
+      assert!(
+        error.contains(words)
+          && !error.contains("tok3n")
+          && !label.contains("tok3n"),
+        "{spec}: {error} | {label}"
+      );
+    }
+    // A word with `=` that is not a parameter of a hook is a part of
+    // the value. A url can have a space in its query, a label of a
+    // container can have spaces at its `=`, and a path can have `=`.
+    let telegram = "app|http=https://api.example/bot1/send?chat_id=42&text=config changed&parse_mode=HTML";
+    assert!(parse(telegram).is_ok());
+    assert_eq!(
+      hook_label(telegram),
+      format!("app|http=https://api.example/bot1/send?{REDACTED}")
+    );
+    for spec in [
+      "app|container=label: cicada.reload=true",
+      "app|container=label:cicada.reload = true",
+      "app|container=label: host=web",
+      "app|http=http://x/|body=file: /run/a=b.json",
+    ] {
+      assert!(parse(spec).is_ok(), "{spec}");
+    }
+    assert_eq!(
+      second_parameter(
+        "ca",
+        "/etc/ssl/CN=Internal Root CA,O=Example.pem"
+      ),
+      None
+    );
+    // The label does not show a path or a host with `=`, a label of
+    // a container with a second `=`, and a url with `=` before its
+    // query: Periphery cannot tell such a text from two values.
+    for (spec, key) in [
+      ("app|http=http://x/|ca=/etc/ca.pem&bearer=tok3n", "ca"),
+      ("app|http=http://x/|unix=/run/x.sock token=tok3n", "unix"),
+      (
+        "app|container=web|host=tcp://proxy:2375&bearer=tok3n",
+        "host",
+      ),
+      ("app|container=label:role=web token=tok3n", "container"),
+      ("app|http=https://x/hook&token=tok3n", "http"),
+      ("app|http=https://x/hook#token=tok3n", "http"),
+      ("app|http=https://x/hook?a=1#token=tok3n", "http"),
+      ("app|http=http://x/|body=file:/run/a=b.json", "body"),
+      (
+        "app|http=http://x/|content_type=application/json,token=tok3n",
+        "content_type",
+      ),
+      (
+        "app|http=http://x/|content_type=application/json&bearer=tok3n",
+        "content_type",
+      ),
+      ("app|container=label:cicada.reload token=tok3n", "container"),
+      // A name with capital letters is not a parameter: the parser
+      // accepts the spec.
+      ("app|http=https://x/hook Bearer=tok3n", "http"),
+    ] {
+      let label = hook_label(spec);
+      assert!(
+        label.ends_with(&format!("|{key}={REDACTED}")),
+        "{spec}: {label}"
+      );
+      if let Err(e) = parse(spec) {
+        assert!(!format!("{e:#}").contains("tok3n"), "{spec}: {e:#}");
+      }
+    }
+    // The query of a url is not examined: a text in it can have a
+    // space and `=`. The label does not show the query.
+    for url in [
+      "app|http=https://ntfy.example/ops?title=Cicada&message=reloaded service=nginx",
+      "app|http=https://x/hook?a=1 bearer=tok3n",
+    ] {
+      assert!(parse(url).is_ok(), "{url}");
+      assert!(
+        hook_label(url).ends_with(&format!("?{REDACTED}")),
+        "{url}: {}",
+        hook_label(url)
+      );
+    }
+    // A url can have `,`, `;` and `=`: a second parameter is found
+    // in it only after a space.
+    for url in [
+      "app|http=http://x/a,method=b",
+      "app|http=http://x/a?b=c;method=d",
+    ] {
+      assert!(parse(url).is_ok(), "{url}");
+    }
+    assert_eq!(
+      hook_label("app|http=http://x/a,b;c"),
+      "app|http=http://x/a,b;c"
+    );
+    // A content type has its parameters after `;`.
+    for spec in [
+      "app|http=http://x/|content_type=text/plain; charset=utf-8",
+      "app|http=http://x/|content_type=text/calendar; method=REQUEST;charset=utf-8",
+    ] {
+      assert!(parse(spec).is_ok(), "{spec}");
+      assert_eq!(hook_label(spec), spec);
+    }
+    // A label of a container can have `=` and a space. The name of
+    // a container is one word.
+    let labelled = "app|container=label:role=web server|signal=HUP";
+    assert!(parse(labelled).is_ok());
+    assert_eq!(hook_label(labelled), labelled);
+    let merged = "app|container=label:role=web,all=tok3n";
+    assert!(parse(merged).is_err());
+    assert_eq!(
+      hook_label(merged),
+      format!("app|container={REDACTED}")
+    );
+    // The name of a workload and the name of a container can be
+    // longer than a value that an error shows.
+    for spec in [
+      format!("app|rollout=daemonset/{}", "n".repeat(60)),
+      format!("app|container={}", "c".repeat(70)),
+    ] {
+      assert!(parse(&spec).is_ok(), "{spec}");
+      assert_eq!(hook_label(&spec), spec);
+    }
+    // The value of each other parameter with one word is short: the
+    // label does not show a long word, as the error does not.
+    for (spec, key) in [
+      (
+        format!(
+          "app|rollout=deployment/app|namespace={}",
+          "t".repeat(125)
+        ),
+        "namespace",
+      ),
+      (format!("app|service={}", "t".repeat(125)), "service"),
+      (
+        format!("app|http=http://x/|method={}@", "T".repeat(125)),
+        "method",
+      ),
+      (
+        format!("app|container=web|signal={}", "T".repeat(65)),
+        "signal",
+      ),
+    ] {
+      let error = format!("{:#}", parse(&spec).unwrap_err());
+      assert!(
+        error.contains("<not shown: ")
+          && hook_label(&spec)
+            .ends_with(&format!("|{key}={REDACTED}")),
+        "{spec}: {error}"
+      );
+    }
+    // The label shows a command and the body of a request as they
+    // are.
+    for spec in [
+      "app|exec=env timeout=5 true",
+      "app|http=http://x/|body=a timeout=5",
+    ] {
+      assert_eq!(hook_label(spec), spec);
+    }
+    // A command, the body of a request and the value of a header are
+    // free text.
+    for spec in [
+      "app|exec=env timeout=5 true",
+      "app|http=http://x/|body=a timeout=5",
+      "app|http=http://x/|header=X-A: v timeout=5",
+    ] {
+      assert!(parse(spec).is_ok(), "{spec}");
+    }
+    // The path of `file:` is not free text, and a token is not.
+    for (spec, words) in [
+      (
+        "app|http=http://x/|body=file:/run/body timeout=tok3n",
+        "body= | its value has 'timeout=' in it",
+      ),
+      (
+        "app|http=http://x/|header=X-A: file:/run/a,bearer=tok3n",
+        "header= | its value has 'bearer=' in it",
+      ),
+      (
+        "app|http=http://x/|bearer=file:/run/token method=tok3n",
+        "bearer= | its value has 'method=' in it",
+      ),
+      (
+        "app|http=file:/run/url,bearer=tok3n",
+        "http= | its value has 'bearer=' in it",
+      ),
+      (
+        "app|http=http://x/|bearer=tok3n timeout=5s",
+        "bearer= | its value has 'timeout=' in it",
+      ),
+    ] {
+      let error = format!("{:#}", parse(spec).unwrap_err());
+      let label = hook_label(spec);
+      assert!(
+        error.contains(words)
+          && !error.contains("tok3n")
+          && !label.contains("tok3n"),
+        "{spec}: {error} | {label}"
+      );
+    }
+    // A second word with no `=`: the errors that show a value show
+    // it only when it reads as one value.
+    for (spec, key) in [
+      ("app|exec=true|debounce=1s tok3n", "debounce"),
+      ("app|exec=true|retries=2 tok3n", "retries"),
+      ("app|container=web|t=5 tok3n", "t"),
+      ("app|container=web|all=true tok3n", "all"),
+      ("app|container=web|signal=HUP tok3n", "signal"),
+      ("app|http=http://x/|method=POST tok3n", "method"),
+      ("app|http=http://x/|insecure=true tok3n", "insecure"),
+      ("app|container=web tok3n", "container"),
+      ("app|service=stack_app tok3n", "service"),
+      ("app|rollout=deployment/app tok3n", "rollout"),
+      ("app|rollout=job/app tok3n", "rollout"),
+      (
+        "app|rollout=deployment/app|namespace=apps tok3n",
+        "namespace",
+      ),
+      ("app|container=web|host=tcp://proxy:2375 tok3n", "host"),
+      ("app|container=web|host=ftp://proxy tok3n", "host"),
+      ("app|container=web|host=tcp:// tok3n", "host"),
+      ("app|http=x/hook tok3n", "http"),
+    ] {
+      let error = format!("{:#}", parse(spec).unwrap_err());
+      let label = hook_label(spec);
+      assert!(
+        error.contains("<not shown: ")
+          && !error.contains("tok3n")
+          && label.ends_with(&format!("|{key}={REDACTED}")),
+        "{spec}: {error} | {label}"
+      );
+    }
+    // A pid, the path of a certificate file, the name of a header
+    // and a content type that are not correct. The label does not
+    // show the name of a header that is not the name of a header,
+    // and not a content type with a second word.
+    for (spec, hidden) in [
+      ("app|process=pid:12 tok3n|signal=HUP", false),
+      ("app|http=http://x/|ca=/nonexistent/ca tok3n", false),
+      ("app|http=http://x/|header=Bad Name tok3n: v", true),
+      ("app|http=http://x/|content_type=a\u{7f} tok3n", true),
+    ] {
+      let error = format!("{:#}", parse(spec).unwrap_err());
+      assert!(
+        error.contains("<not shown: ") && !error.contains("tok3n"),
+        "{spec:?}: {error}"
+      );
+      assert_eq!(
+        !hook_label(spec).contains("tok3n"),
+        hidden,
+        "{spec:?}"
+      );
+    }
+    assert_eq!(
+      hook_label("app|http=http://x/|content_type=text/plain tok3n"),
+      format!("app|http=http://x/|content_type={REDACTED}")
+    );
+    // A value with a second parameter in it is not shown, also when
+    // it reads as a value of its parameter in each other way.
+    for (spec, key) in [
+      (
+        "app|http=http://x/|content_type=text/plain; x,bearer=tok3n",
+        "content_type",
+      ),
+      (
+        "app|container=web|host=tcp://proxy:2375?x bearer=tok3n",
+        "host",
+      ),
+    ] {
+      assert!(parse(spec).is_err(), "{spec}");
+      assert!(
+        hook_label(spec).ends_with(&format!("|{key}={REDACTED}")),
+        "{spec}: {}",
+        hook_label(spec)
+      );
+    }
+    // The label shows no value with a control character.
+    for (spec, key) in [
+      ("app|http=http://x/|unix=/run/x\u{7}.sock", "unix"),
+      (
+        "app|http=http://x/|content_type=text/plain\u{7}",
+        "content_type",
+      ),
+      ("app|http=file:/run/x\u{7}.url", "http"),
+      ("app|http=http://x/\u{7}", "http"),
+      ("app|container=label:a\u{7}b", "container"),
+      // `\` is the key of `|`: a url with it is not shown.
+      ("app|http=https://x/hook\\tok3n", "http"),
+    ] {
+      assert!(
+        hook_label(spec).ends_with(&format!("|{key}={REDACTED}")),
+        "{spec:?}: {}",
+        hook_label(spec)
+      );
+    }
+    // A text that is not a hook spec is possibly a part of a value
+    // that `;` cut in CICADA_HOOKS: the label shows nothing of it.
+    for text in ["b=2", "HttpOnly", ""] {
+      assert_eq!(hook_label(text), REDACTED, "{text:?}");
+    }
+    // The label of a correct spec has each value.
+    for spec in [
+      "app|container=label:cicada.reload=true|signal=HUP|all=true",
+      "app|service=stack_app|timeout=30s",
+      "app|rollout=statefulset/db|namespace=apps|debounce=500ms",
+    ] {
+      assert_eq!(hook_label(spec), spec);
+    }
+    assert_eq!(
+      hook_label("a=1|container=web"),
+      format!("{REDACTED}|container=web")
+    );
+    // The label of a hook is the label of its spec.
+    assert_eq!(
+      parse("app|process=pidfile:/run/app.pid|signal=HUP|retries=2")
+        .unwrap()
+        .label,
+      hook_label(
+        "app|process=pidfile:/run/app.pid|signal=HUP|retries=2"
+      )
+    );
     // Known parameters are shown as before.
     assert_eq!(
       hook_label(
@@ -1146,6 +1816,177 @@ mod tests {
       ),
       "app|process=pidfile:/run/app.pid|signal=HUP|retries=2"
     );
+  }
+
+  /// A correct value of each parameter of a hook spec. Each sample
+  /// also has the other parameters that a spec with this parameter
+  /// must have. `body=`, `header=`, `bearer=` and `http=` are there
+  /// two times: with a text, and with the path of a file.
+  const SAMPLES: [(&str, &str, &str); 29] = [
+    ("container", "web", ""),
+    ("container", "label:role=web", ""),
+    ("container", "label:cicada.reload", ""),
+    ("content_type", "application/json", "http=http://x/"),
+    ("service", "stack_app", ""),
+    ("http", "https://x/hook", ""),
+    ("http", "file:/run/webhook.url", ""),
+    ("exec", "true", ""),
+    ("process", "nginx", "signal=HUP"),
+    ("rollout", "deployment/app", ""),
+    ("namespace", "apps", "rollout=deployment/app"),
+    ("signal", "HUP", "container=web"),
+    ("timeout", "5s", "exec=true"),
+    ("t", "5", "container=web"),
+    ("host", "tcp://proxy:2375", "container=web"),
+    ("all", "true", "container=web"),
+    ("method", "PUT", "http=http://x/"),
+    ("header", "X-A: v", "http=http://x/"),
+    ("header", "X-A: file:/run/a", "http=http://x/"),
+    ("bearer", "s3cret", "http=http://x/"),
+    ("bearer", "file:/run/token", "http=http://x/"),
+    ("body", "a", "http=http://x/"),
+    ("body", "file:/run/body", "http=http://x/"),
+    (
+      "content_type",
+      "text/plain; charset=utf-8",
+      "http=http://x/",
+    ),
+    ("insecure", "true", "http=http://x/"),
+    ("ca", "/etc/ca.pem", "http=http://x/"),
+    ("unix", "/run/x.sock", "http=http://x/"),
+    ("debounce", "1s", "exec=true"),
+    ("retries", "2", "exec=true"),
+  ];
+
+  /// No value of a hook spec has a second parameter of a hook in it,
+  /// after a space, `,`, `;` or `\`. The parser rejects the spec,
+  /// and the error and the label do not show the text. A word with
+  /// `=` that is not a parameter is not always an error, but no
+  /// label and no error shows it. The test tells each value that is
+  /// not examined: the text of the operator, and a text that
+  /// Periphery cannot tell from a correct value.
+  #[test]
+  fn no_value_of_a_hook_spec_has_a_second_parameter() {
+    for key in SPEC_KEYS {
+      assert!(
+        SAMPLES.iter().any(|(sample, _, _)| *sample == key),
+        "{key} has no sample"
+      );
+    }
+    for (key, value, rest) in SAMPLES {
+      let spec = |value: &str| match rest {
+        "" => format!("app|{key}={value}"),
+        rest => format!("app|{rest}|{key}={value}"),
+      };
+      // The label of a correct spec shows each value: only the
+      // credentials are hidden.
+      let correct = spec(value);
+      assert_eq!(
+        hook_label(&correct),
+        sanitize_hook_spec(&correct),
+        "{correct}"
+      );
+      let a_file = value.contains("file:");
+      let a_url = key == "http" && !a_file;
+      // A command, the body of a request and the value of a header
+      // are the text of the operator.
+      let free = key == "exec"
+        || (matches!(key, "body" | "header") && !a_file);
+      for separator in [" ", ",", ";", "\t", "\\", " , "] {
+        // A parameter of a hook. A url can have `,` and `;`, and a
+        // content type has its parameters after `;`.
+        let known = spec(&format!("{value}{separator}bearer=tok3n"));
+        let as_a_correct_value = (a_url
+          && matches!(separator, "," | ";"))
+          || (key == "content_type" && separator == ";");
+        if free || as_a_correct_value {
+          assert!(parse(&known).is_ok(), "{known:?}");
+        } else {
+          let error = format!("{:#}", parse(&known).unwrap_err());
+          assert!(
+            error.contains(&format!(
+              "Invalid spec parameter {key}= | its value has 'bearer=' in it: put '|' before bearer="
+            )) && !error.contains("tok3n"),
+            "{known:?}: {error}"
+          );
+        }
+        // A word with `=` that is not a parameter. The parser can
+        // accept it.
+        let other = spec(&format!("{value}{separator}x=tok3n"));
+        if let Err(e) = parse(&other) {
+          assert!(
+            !format!("{e:#}").contains("tok3n"),
+            "{other:?}: {e:#}"
+          );
+        }
+        // The label shows the two texts only as free text, and as
+        // a parameter of a content type.
+        let shows = (key == "exec" || (key == "body" && !a_file))
+          || (key == "content_type" && separator == ";");
+        for spec in [&known, &other] {
+          assert_eq!(
+            hook_label(spec).contains("tok3n"),
+            shows,
+            "{spec:?}: {}",
+            hook_label(spec)
+          );
+        }
+      }
+      // A second word with no `=`. An error does not show it. The
+      // label shows it only where a value can have a space: free
+      // text, a path, and a label of a container.
+      let spec = spec(&format!("{value} tok3n"));
+      if let Err(e) = parse(&spec) {
+        assert!(
+          !format!("{e:#}").contains("tok3n"),
+          "{spec:?}: {e:#}"
+        );
+      }
+      let with_a_space =
+        matches!(key, "exec" | "process" | "ca" | "unix")
+          || (key == "body" && !a_file)
+          || a_file
+          || (value.starts_with("label:") && value.contains('='));
+      assert_eq!(
+        hook_label(&spec).contains("tok3n"),
+        with_a_space,
+        "{spec:?}: {}",
+        hook_label(&spec)
+      );
+    }
+  }
+
+  /// An error of the parser does not show the path of a url file
+  /// with `=`: it is possibly a path and a second text.
+  #[test]
+  fn the_path_of_a_url_file_with_an_equals_sign_is_not_shown() {
+    let dir = crate::tests::util::temp_root("hook-spec-odd-url");
+    let file = dir.join("hook token=tok3n.url");
+    std::fs::write(&file, "not a url").unwrap();
+    let spec = format!("app|http=file:{}", file.display());
+    let error = format!("{:#}", parse(&spec).unwrap_err());
+    assert!(
+      error.contains("Invalid url in http=file:<not shown: ")
+        && !error.contains("tok3n"),
+      "{error}"
+    );
+    assert!(!hook_label(&spec).contains("tok3n"));
+    // A path with no `=` is in the error.
+    let plain = dir.join("hook.url");
+    std::fs::write(&plain, "not a url").unwrap();
+    let error = format!(
+      "{:#}",
+      parse(&format!("app|http=file:{}", plain.display()))
+        .unwrap_err()
+    );
+    assert!(
+      error.contains(&format!(
+        "Invalid url in http=file:{}",
+        plain.display()
+      )),
+      "{error}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   #[test]

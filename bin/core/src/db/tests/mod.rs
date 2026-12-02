@@ -692,8 +692,9 @@ macro_rules! suite {
 async fn full_db_suite(pool: PgPool) {
   use crate::api::{
     read::suites::{
-      environment_list_suite, grant_resolution_suite,
-      node_info_suite, node_lookup_suite, read_bounds_suite,
+      environment_keys_suite, environment_list_suite,
+      grant_resolution_suite, node_info_suite, node_lookup_suite,
+      read_bounds_suite,
     },
     vault_auth_suite, vault_capability_suite, vault_kv_suite,
     vault_retention_suite,
@@ -845,6 +846,7 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, read_audit_suite());
   suite!(suites, read_bounds_suite());
   suite!(suites, environment_list_suite());
+  suite!(suites, environment_keys_suite());
   suite!(suites, node_lookup_suite());
   suite!(suites, grant_resolution_suite());
   suite!(suites, node_info_suite());

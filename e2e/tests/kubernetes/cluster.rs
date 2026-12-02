@@ -4,7 +4,9 @@
 //! issuer and key set (`kubectl get --raw`), service account tokens
 //! for Core's audience, the cluster CA for a Periphery on the host,
 //! and a locally built Periphery image imported for the in-cluster
-//! tests. Removed with its container when dropped.
+//! tests. Removed with its container when dropped. A test can also
+//! get the audit log of the API server for the requests of an
+//! account ([Cluster::up_audited]).
 
 #![allow(dead_code)]
 
@@ -25,6 +27,10 @@ use serde_json::{Value, json};
 pub const NAMESPACE: &str = "cicada-e2e";
 const IMAGE: &str = "rancher/k3s:v1.31.6-k3s1";
 const CONTAINER: &str = "cicada-e2e-k3s";
+/// The audit policy and the audit log of a cluster from
+/// [Cluster::up_audited], as paths in the container.
+const AUDIT_POLICY: &str = "/etc/cicada-e2e-audit-policy.yaml";
+const AUDIT_LOG: &str = "/tmp/cicada-e2e-audit.log";
 
 /// One cluster at a time: the tests share the container's name. The
 /// mutex makes this process's tests wait for each other; the
@@ -49,22 +55,63 @@ impl Cluster {
   /// Brings a cluster up (a leftover of the name is removed first)
   /// and waits for its API.
   pub fn up(scratch: &Path) -> anyhow::Result<Cluster> {
+    Cluster::start(scratch, &[])
+  }
+
+  /// [Cluster::up] with an audit log. The API server records each
+  /// request of `users`, with its metadata only. The name of a
+  /// service account is `system:serviceaccount:<namespace>:<name>`.
+  /// A test reads the records ([Cluster::audit]) to find the verbs
+  /// that an account used, and the status of each response.
+  pub fn up_audited(
+    scratch: &Path,
+    users: &[&str],
+  ) -> anyhow::Result<Cluster> {
+    Cluster::start(scratch, users)
+  }
+
+  fn start(
+    scratch: &Path,
+    audited: &[&str],
+  ) -> anyhow::Result<Cluster> {
     let one_at_a_time = ONE_AT_A_TIME
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner());
     let host_lock = HostLock::acquire("k3s")?;
-    let container = Container::run(
-      CONTAINER,
-      IMAGE,
-      &["--privileged", "-p", "127.0.0.1:0:6443"],
-      &[
-        "server",
-        "--disable",
-        "traefik,servicelb,metrics-server",
-        "--tls-san",
-        "127.0.0.1",
-      ],
-    )?;
+    let mut docker_args =
+      vec!["--privileged", "-p", "127.0.0.1:0:6443"];
+    let mut args = vec![
+      "server",
+      "--disable",
+      "traefik,servicelb,metrics-server",
+      "--tls-san",
+      "127.0.0.1",
+    ];
+    // The policy is a file of the run's scratch directory, mounted
+    // read only: the API server reads it when it starts. The log
+    // stays in the container (the API server writes it as root).
+    let policy_mount;
+    let policy_arg = format!(
+      "--kube-apiserver-arg=audit-policy-file={AUDIT_POLICY}"
+    );
+    let log_arg =
+      format!("--kube-apiserver-arg=audit-log-path={AUDIT_LOG}");
+    if !audited.is_empty() {
+      let policy = scratch.join("audit-policy.yaml");
+      std::fs::write(
+        &policy,
+        format!(
+          "apiVersion: audit.k8s.io/v1\nkind: Policy\nomitStages: [\"RequestReceived\"]\nrules:\n  - level: Metadata\n    users: {}\n  - level: None\n",
+          serde_json::to_string(audited)?
+        ),
+      )?;
+      policy_mount =
+        format!("{}:{AUDIT_POLICY}:ro", policy.display());
+      docker_args.extend_from_slice(&["-v", &policy_mount]);
+      args.extend_from_slice(&[&policy_arg, &log_arg]);
+    }
+    let container =
+      Container::run(CONTAINER, IMAGE, &docker_args, &args)?;
     // A CSI driver needs the kubelet's directories on a shared mount,
     // which a container's root is not by default.
     container.exec(&["mount", "--make-rshared", "/"])?;
@@ -362,6 +409,43 @@ impl Cluster {
         ],
       )
       .is_ok()
+  }
+
+  /// Reads the audit log of a cluster from [Cluster::up_audited].
+  /// The result has one record for each request of the users. A
+  /// record has the fields `verb`, `objectRef`,
+  /// `responseStatus.code`, `userAgent`, and
+  /// `requestReceivedTimestamp`. A watch has one record when its
+  /// response starts and one when it stops: the result has the last
+  /// one.
+  pub fn audit(&self) -> anyhow::Result<Vec<Value>> {
+    let log = self.container.exec(&["cat", AUDIT_LOG])?;
+    let lines = log
+      .lines()
+      .filter(|line| !line.trim().is_empty())
+      .collect::<Vec<_>>();
+    let mut events = Vec::<Value>::new();
+    let mut by_id = BTreeMap::<String, usize>::new();
+    for (i, line) in lines.iter().enumerate() {
+      let event = match serde_json::from_str::<Value>(line) {
+        Ok(event) => event,
+        // The API server is writing the last line.
+        Err(_) if i + 1 == lines.len() => break,
+        Err(e) => {
+          return Err(e).context("an audit event is not json");
+        }
+      };
+      let id =
+        event["auditID"].as_str().unwrap_or_default().to_string();
+      match by_id.get(&id) {
+        Some(at) => events[*at] = event,
+        None => {
+          by_id.insert(id, events.len());
+          events.push(event);
+        }
+      }
+    }
+    Ok(events)
   }
 }
 

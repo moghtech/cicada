@@ -78,6 +78,29 @@ struct PersistedNode {
 
 const PERSISTED_BASE_VERSION: u32 = 1;
 
+/// Tells if the sync state `name` is in `dir`. The sync state is a
+/// regular file of the user of Periphery, as a previous start wrote
+/// it ([save_base]). With this file, a target that is not in the
+/// mount root is the target of its mount. The record of ownership has
+/// the same effect ([crate::filesystem::owned]).
+///
+/// A file of a different user is not the sync state. In a directory
+/// that a different user can write, that user then cannot make the
+/// directory the directory of a mount. A symbolic link is not the
+/// sync state.
+pub(crate) fn has_base(dir: &Dir, name: &OsStr) -> bool {
+  use std::os::unix::fs::MetadataExt as _;
+  let Ok(file) = dir.open_file(Path::new(name), libc::O_RDONLY, 0)
+  else {
+    return false;
+  };
+  // SAFETY: geteuid has no conditions, and it gives no error.
+  let periphery = unsafe { libc::geteuid() };
+  file
+    .metadata()
+    .is_ok_and(|file| file.is_file() && file.uid() == periphery)
+}
+
 /// Persists `base` as `name` in `dir` (see [base_file_name]): the
 /// directory a sync pass reached the target through, never a path
 /// resolved again.

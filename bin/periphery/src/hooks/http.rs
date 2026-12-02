@@ -278,6 +278,14 @@ fn check_url(url: &str, authorization: bool) -> anyhow::Result<Url> {
   Ok(url)
 }
 
+/// Writes the path of a `file:` value for an error and a warning of
+/// the parser. A path with `=` is not shown
+/// ([crate::options::shown_name]): it is possibly a path and a
+/// second text (`file:/run/token x=...`).
+fn shown_path(path: &Path) -> String {
+  crate::options::shown_name(&path.display().to_string())
+}
+
 /// [check_url] for the (trimmed) contents of an `http=file:` url
 /// file, the error naming the file only.
 fn check_file_url(
@@ -289,11 +297,11 @@ fn check_file_url(
   if contents.is_empty() {
     return Err(anyhow!(
       "The url file http=file:{} holds no url",
-      path.display()
+      shown_path(path)
     ));
   }
   check_target(contents, authorization, unix).map_err(|e| {
-    anyhow!("Invalid url in http=file:{} | {e}", path.display())
+    anyhow!("Invalid url in http=file:{} | {e}", shown_path(path))
   })
 }
 
@@ -326,7 +334,9 @@ impl HttpAction {
       Some(method) => Method::from_bytes(
         method.trim().to_ascii_uppercase().as_bytes(),
       )
-      .map_err(|_| anyhow!("Invalid method={method}"))?,
+      .map_err(|_| {
+        anyhow!("Invalid method={}", crate::options::shown(method))
+      })?,
       None => Method::POST,
     };
     let mut headers = Vec::new();
@@ -338,7 +348,10 @@ impl HttpAction {
       };
       let name = HeaderName::from_bytes(name.trim().as_bytes())
         .map_err(|e| {
-          anyhow!("Invalid header name {:?} | {e}", name.trim())
+          anyhow!(
+            "Invalid header name \"{}\" | {e}",
+            crate::options::shown(name.trim())
+          )
         })?;
       let value = ValueSource::parse(value.trim());
       if let ValueSource::Literal(literal) = &value {
@@ -373,20 +386,21 @@ impl HttpAction {
       if !local.is_empty() && in_a_mount(path, ctx) {
         warn!(
           "[HOOK] The url file http=file:{} is inside a mount, so whoever may write that Cicada filesystem chooses the url the hook calls with {} | fine when they are trusted with it, as with a bearer= file in the same mount",
-          path.display(),
+          shown_path(path),
           local.join(" / ")
         );
       }
     }
     let url = match url_file {
       // Errors carry the url with its credentials and query
-      // redacted: the refusal is logged.
+      // redacted: the refusal is logged. A text with a space is not
+      // shown (crate::options::shown_url).
       None => UrlSource::Literal(
         check_target(target, authorization, unix.is_some()).map_err(
           |e| {
             anyhow!(
               "Invalid http= url {:?} | {e}",
-              redact_url_credentials(target)
+              crate::options::shown_url(target)
             )
           },
         )?,
@@ -408,11 +422,11 @@ impl HttpAction {
           }
           Ok(_) => warn!(
             "[HOOK] The url file http=file:{} is empty | the hook fails until it holds a url",
-            path.display()
+            shown_path(&path)
           ),
           Err(e) => warn!(
             "[HOOK] Cannot read the url file http=file:{} | the hook fails until it holds a url | {e}",
-            path.display()
+            shown_path(&path)
           ),
         }
         UrlSource::File(path)
@@ -422,7 +436,10 @@ impl HttpAction {
       .one("content_type")
       .map(|content_type| {
         HeaderValue::from_str(content_type.trim()).map_err(|e| {
-          anyhow!("Invalid content_type={content_type} | {e}")
+          anyhow!(
+            "Invalid content_type={} | {e}",
+            crate::options::shown(content_type)
+          )
         })
       })
       .transpose()?;
@@ -447,24 +464,24 @@ impl HttpAction {
       if let Err(e) = read_value_file(path, BODY_FILE_LIMIT) {
         warn!(
           "[HOOK] Cannot read the body file body=file:{} | the hook fails until it can be read | {e}",
-          path.display()
+          shown_path(path)
         );
       }
       if in_a_mount(path, ctx) {
         warn!(
           "[HOOK] The body file body=file:{} is inside a mount, so whoever may write that Cicada filesystem chooses what the hook posts to {} | fine when they are trusted with it, as with a config they write for the application anyway",
-          path.display(),
+          shown_path(path),
           match &url {
             UrlSource::Literal(url) =>
               redact_url_credentials(url.as_str()),
             UrlSource::File(path) =>
-              format!("file:{}", path.display()),
+              format!("file:{}", shown_path(path)),
           }
         );
       }
     }
-    let timeout = params.duration("timeout", DEFAULT_TIMEOUT);
-    let insecure = params.bool("insecure", false);
+    let timeout = params.duration("timeout", DEFAULT_TIMEOUT)?;
+    let insecure = params.bool("insecure", false)?;
     let ca = params.one("ca").map(|ca| PathBuf::from(ca.trim()));
     let mut builder = Client::builder()
       .timeout(timeout)
@@ -475,12 +492,15 @@ impl HttpAction {
     if let Some(ca) = &ca {
       // Read now: a missing file is a startup error with a clear
       // message, not a failure the first time the hook fires.
+      // The path is in an error only when it reads as one value:
+      // a different text possibly has the next parameter in it.
+      let path = crate::options::shown(&ca.display().to_string());
       let pem = std::fs::read(ca)
-        .with_context(|| format!("Failed to read ca={ca:?}"))?;
+        .with_context(|| format!("Failed to read ca=\"{path}\""))?;
       let certificates = Certificate::from_pem_bundle(&pem)
-        .with_context(|| format!("Invalid PEM in ca={ca:?}"))?;
+        .with_context(|| format!("Invalid PEM in ca=\"{path}\""))?;
       if certificates.is_empty() {
-        return Err(anyhow!("No certificate in ca={ca:?}"));
+        return Err(anyhow!("No certificate in ca=\"{path}\""));
       }
       // Extra roots, trusted next to the platform's: what ca=
       // promises (unlike kubernetes_ca_path, the only root of the
@@ -849,7 +869,7 @@ mod tests {
   };
 
   fn action(url: &str, rest: &str) -> HttpAction {
-    let mut params = HookParams::new(rest);
+    let mut params = HookParams::new(rest).unwrap();
     let ctx = ParseContext {
       default_mount_root: Path::new("/run/cicada"),
       container_host: "unix:///var/run/docker.sock",
@@ -1216,7 +1236,7 @@ mod tests {
     assert_eq!(requests.recv().await.unwrap().body, "respond ok\n");
     std::fs::remove_file(&config).unwrap();
     assert!(action.run(&change(), &RunOutput::new()).await.is_err());
-    let mut params = HookParams::new("body=file:");
+    let mut params = HookParams::new("body=file:").unwrap();
     let ctx = ParseContext {
       default_mount_root: Path::new("/run/cicada"),
       container_host: "unix:///var/run/docker.sock",

@@ -2,7 +2,7 @@ use std::{
   collections::BTreeSet,
   os::unix::ffi::OsStrExt as _,
   path::{Path, PathBuf},
-  sync::{Mutex, OnceLock},
+  sync::{Mutex, OnceLock, TryLockError},
   time::{Duration, Instant},
 };
 
@@ -35,9 +35,7 @@ impl Mount {
       Mount::Filesystem(options) => {
         format!("filesystem {}", options.name)
       }
-      Mount::Environment(options) => {
-        format!("{} {}", options.format.label(), options.name)
-      }
+      Mount::Environment(options) => options.label(),
     }
   }
 
@@ -91,6 +89,24 @@ impl Mount {
     }
   }
 
+  /// Tells if a previous start of Periphery made the target of the
+  /// mount, with files that a clear can change. Only a tmpfs
+  /// filesystem mount and an environment mount on the device have
+  /// such files.
+  fn left_by_a_previous_start(&self) -> bool {
+    match self {
+      Mount::Filesystem(options) => {
+        matches!(options.kind, crate::options::MountKind::Tmpfs)
+          && crate::filesystem::tmpfs::clear::left_by_a_previous_start(
+            &options.local_mountpoint,
+          )
+      }
+      Mount::Environment(options) => {
+        crate::environment::left_by_a_previous_start(options)
+      }
+    }
+  }
+
   /// Mounts and blocks until unmounted (fuse) or shutdown
   /// (tmpfs, environment files). The token is marked ready on the
   /// first successful sync (tmpfs, environment files) or once the
@@ -140,7 +156,9 @@ pub struct Revocation<P, C, F> {
   /// nothing to empty (a mount refused from its start, a target
   /// cleared before) is as it was, and the clear records nothing.
   /// An `Err` (the object could not be written) leaves the clear to
-  /// the next refused pass. A record that cannot be written is
+  /// the next refused pass. With [Kept], an `Err` tells that the
+  /// clear changed nothing on purpose. The loop does not try the
+  /// clear again for this refusal. A record that cannot be written is
   /// logged, and the clear goes on: it only decides the hooks of a
   /// refill after a restart.
   pub clear: C,
@@ -196,6 +214,11 @@ pub struct Revocation<P, C, F> {
 /// unreachable Core and every other failure keep the last synced
 /// contents, as before.
 ///
+/// An environment mount with `keys=` gets the same clear if its
+/// environments do not have a secret that `keys=` names
+/// ([MissingSecrets](crate::environment::MissingSecrets)). The loop
+/// then waits for a change of the environments.
+///
 /// A clear with nothing to empty changes nothing: a mount Core
 /// refuses from its start (its target fresh, or cleared by the
 /// shutdown before) runs no hook for it and keeps no record, and
@@ -230,8 +253,14 @@ pub fn run_sync_loop(
     sync,
     on_synced,
     revocation,
-    || crate::hooks::changed(mount),
-    crate::should_shutdown,
+    || {
+      // The change hooks of the configuration select its mounts. A
+      // declared mount has its own restarts (see crate::declared).
+      if !ready.declared() {
+        crate::hooks::changed(mount)
+      }
+    },
+    || ready.stopped(),
   )
 }
 
@@ -270,8 +299,13 @@ fn sync_loop(
   // (see after_pass).
   let mut answered = false;
   // Whether the target was cleared for a refusal since the last
-  // successful pass: one clear (and one hook run) per refusal.
+  // successful pass: one clear (and one hook run) per refusal. A
+  // pass that possibly wrote before its error ends this too (see
+  // possibly_wrote): the refusal after it clears again.
   let mut revoked = false;
+  // Whether the clear of that refusal left the target as it was on
+  // purpose (see Kept), for the words of the passes that follow.
+  let mut kept = false;
   // Whether the record of a revocation clear is there (see
   // Revocation::cleared): the refill is a change for the hooks even
   // as the first sync, and the record goes once a pass synced.
@@ -296,6 +330,7 @@ fn sync_loop(
     // write) nest under it, and the Core requests the pass makes
     // carry its trace context, so Core's own spans join it. Scoped
     // to the pass: the wait below must not count into it.
+    let changed_before = pending.changed();
     let result = {
       let span = info_span!(
         "MountSync",
@@ -331,9 +366,8 @@ fn sync_loop(
         // nothing of it from the moment Core's refusal stands, not
         // from the end of the clear. A Swarm secret driver asked
         // for a file in between would hand it out.
-        let refusal = format!(
-          "{desc}: Core refuses what the mount delivers (not granted, or gone) | {error:#}"
-        );
+        let refusal =
+          format!("{desc}: {} | {error:#}", refusal_words(error).0);
         revocation(
           error,
           &mut revoked,
@@ -347,20 +381,37 @@ fn sync_loop(
       Ok(()) => Revoked::No,
     };
     if !matches!(revoked_now, Revoked::No) {
+      let (refuses, serves) = result
+        .as_ref()
+        .err()
+        .map(refusal_words)
+        .unwrap_or(CORE_REFUSES);
       let error = result.as_ref().err().map(|e| format!("{e:#}"));
       let error = error.unwrap_or_default();
       let changed = match revoked_now {
         Revoked::Cleared(changed) => {
-          warn!(
-            "{desc}: Core no longer serves what the mount delivers (not granted, or gone), cleared the target | {error}"
-          );
+          warn!("{desc}: {serves}, cleared the target | {error}");
           Some(changed)
         }
         Revoked::ClearFailed(changed, e) => {
           error!(
-            "{desc}: Core no longer serves what the mount delivers (not granted, or gone), and clearing the target failed, trying again on the next pass | {error} | {e:#}"
+            "{desc}: {serves}, and clearing the target failed, trying again on the next pass | {error} | {e:#}"
           );
           Some(changed)
+        }
+        // The target is as it was: booked as a clear which emptied
+        // nothing, and told once for this refusal.
+        Revoked::Kept(e) => {
+          warn!(
+            "{desc}: {serves}, and the target is not cleared | {error} | {}",
+            e.root_cause()
+          );
+          kept = true;
+          Some(SyncChanges::default())
+        }
+        _ if kept => {
+          debug!("{desc}: still refused, the target is not cleared");
+          None
         }
         _ => {
           debug!("{desc}: still refused, the target stays cleared");
@@ -369,9 +420,7 @@ fn sync_loop(
       };
       // Waiting does not bring a grant back: who waits for the
       // mounts is told (the refused marker), until a pass syncs.
-      ready.refused(&format!(
-        "{desc}: Core refuses what the mount delivers (not granted, or gone) | {error}"
-      ));
+      ready.refused(&format!("{desc}: {refuses} | {error}"));
       match changed {
         // What the clear emptied, also part way. Its record stands
         // (written first, also when emptying the target failed
@@ -379,10 +428,14 @@ fn sync_loop(
         // this process or the next. The hooks run by the rule of a
         // sync's changes: once the mount synced the apps restart
         // into the emptied target, before that only when it held
-        // contents (left by an earlier run), never for a key
-        // without a value.
+        // contents (left by an earlier run, or by a pass of this
+        // one that stopped with an error), never for a key without
+        // a value.
         Some(changed) if changed.changed() > 0 => {
           recorded = true;
+          if !crate::should_shutdown() {
+            ready.changed(&changed, !synced);
+          }
           if changed.fires(!synced) && !crate::should_shutdown() {
             notify();
           }
@@ -410,7 +463,7 @@ fn sync_loop(
       // pass synced before. It waits for the grant to come back: a
       // change event, or the reconcile interval.
       answered = true;
-      wake = match trigger.wait(sync_interval) {
+      wake = match trigger.wait_unless(sync_interval, &stop) {
         crate::ws::WakeReason::Shutdown => break,
         crate::ws::WakeReason::Triggered => {
           crate::sleep_unless_shutdown(crate::ws::sync_debounce());
@@ -450,7 +503,23 @@ fn sync_loop(
       Pass::Failed {
         error, retry_soon, ..
       } => {
-        error!("{desc}: Failed to sync | {error:#}");
+        // The mount keeps the contents of its last sync. The line
+        // tells the cause if Core cannot read the request.
+        if crate::api::not_understood(&error) {
+          error!(
+            "{desc}: Failed to sync | {CORE_CANNOT_READ} | {error:#}"
+          );
+        } else {
+          error!("{desc}: Failed to sync | {error:#}");
+        }
+        tell_unrecoverable(ready, desc, &error);
+        // The target is possibly not as the clear of a refusal left
+        // it: a refusal after this pass clears it again.
+        if possibly_wrote(&error, pending.changed() > changed_before)
+        {
+          revoked = false;
+          kept = false;
+        }
         retry_soon
       }
       Pass::Synced {
@@ -459,7 +528,15 @@ fn sync_loop(
         notify: notifies,
       } => {
         revoked = false;
+        kept = false;
         ready.ready();
+        // A declared mount has its own rule for what follows a
+        // change (see crate::declared).
+        if (changes.changed() > 0 || changes.made())
+          && !crate::should_shutdown()
+        {
+          ready.changed(&changes, first);
+        }
         // Outside the pass's span on purpose: a hook run is
         // coalesced over several mounts and has no single parent.
         if notifies {
@@ -496,7 +573,7 @@ fn sync_loop(
     } else {
       sync_interval
     };
-    wake = match trigger.wait(max_wait) {
+    wake = match trigger.wait_unless(max_wait, &stop) {
       crate::ws::WakeReason::Shutdown => break,
       crate::ws::WakeReason::Triggered => {
         // Let a burst of events settle, then collapse it into
@@ -512,6 +589,65 @@ fn sync_loop(
   Ok(())
 }
 
+/// The words for a refusal of Core ([refusal_words]). The first
+/// text is for the token of the mount. The second text is for the
+/// log line of the clear.
+const CORE_REFUSES: (&str, &str) = (
+  "Core refuses what the mount delivers (not granted, or gone)",
+  "Core no longer serves what the mount delivers (not granted, or gone)",
+);
+
+/// The words for a mount with `keys=`, if its environments do not
+/// have a secret that `keys=` names ([refusal_words]). The token of
+/// such a mount has these words in its refusal.
+pub(crate) const MISSING_SECRET: &str =
+  "a secret that keys= names is missing";
+
+/// The words for a request of a mount that Core cannot read
+/// ([crate::api::not_understood]). The token of such a mount has
+/// these words in its refusal, and the refused marker has them. A
+/// new try does not help until Cicada or Periphery has a different
+/// version.
+pub(crate) const CORE_CANNOT_READ: &str = "Cicada cannot read a request of this Periphery (the two have different versions: upgrade Cicada, or use the Periphery of its version)";
+
+/// Tells if the refusal `why` of a token is for a request that Core
+/// cannot read ([CORE_CANNOT_READ]). Core refuses nothing in that
+/// condition. Periphery makes the part of the refusal with these
+/// words, and the answer of Core comes after it.
+pub(crate) fn tells_cannot_read(why: &str) -> bool {
+  why.split(" | ").any(|part| part == CORE_CANNOT_READ)
+}
+
+/// Tells if the refusal `why` of a token is for a secret that
+/// `keys=` names and the environments do not have
+/// ([MISSING_SECRET]).
+///
+/// The first part of the refusal, before the first ` | `, is the
+/// description of the mount and the words of [refusal_words].
+/// Periphery makes that part. The answer of Core comes after it.
+pub(crate) fn tells_missing_secret(why: &str) -> bool {
+  why.split(" | ").next().is_some_and(|first| {
+    first.ends_with(&format!(": {MISSING_SECRET}"))
+  })
+}
+
+/// Gets the words that tell the refusal `error` ([revoked_by_core]).
+/// The first text is for the token of the mount and the refused
+/// marker. The second text is for the log line of the clear.
+///
+/// Core refuses the mount, or the environments do not have a secret
+/// that `keys=` of the mount names. In the second condition Core
+/// refuses nothing, and the spec is possibly not correct.
+fn refusal_words(
+  error: &anyhow::Error,
+) -> (&'static str, &'static str) {
+  if crate::environment::lacks_secrets(error) {
+    (MISSING_SECRET, MISSING_SECRET)
+  } else {
+    CORE_REFUSES
+  }
+}
+
 /// Whether a failed pass's `error` is Core refusing what the mount
 /// delivers ([crate::api::refused]: 403 not granted, 404 gone, the
 /// device itself not refused), confirmed by `probe` (see
@@ -519,12 +655,34 @@ fn sync_loop(
 /// `remote=` path is among what it delivers: Core refuses the lookup
 /// of one it does not serve the same way
 /// ([NoRemotePath](crate::filesystem::NoRemotePath)).
+///
+/// For an environment mount with `keys=`, each secret that `keys=`
+/// names is necessary. If the environments do not have one of them
+/// ([MissingSecrets](crate::environment::MissingSecrets)), the
+/// result is `true` with no call of `probe`: Core gave the full list
+/// of the secrets for that error.
 fn revoked_by_core(
   error: &anyhow::Error,
   probe: impl FnOnce() -> anyhow::Result<()>,
 ) -> bool {
-  crate::api::refused(error)
-    && probe().is_err_and(|e| crate::api::refused(&e))
+  crate::environment::lacks_secrets(error)
+    || (crate::api::refused(error)
+      && probe().is_err_and(|e| crate::api::refused(&e)))
+}
+
+/// Context marker for the error of a clear ([Revocation::clear])
+/// that changed nothing on purpose. The target is possibly not the
+/// target of the mount (refer to [crate::filesystem::owned]). The
+/// loop tells the cause one time for a refusal, as a warning. It
+/// does not try the clear again for that refusal, until a pass
+/// possibly wrote to the target ([possibly_wrote]).
+#[derive(Debug)]
+pub(crate) struct Kept;
+
+impl std::fmt::Display for Kept {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("Not cleared")
+  }
 }
 
 /// What a failed pass meant for the target, see [revocation].
@@ -535,6 +693,9 @@ enum Revoked {
   No,
   /// Revoked, and the target cleared now, with what that changed.
   Cleared(SyncChanges),
+  /// Revoked, and the clear changed nothing on purpose ([Kept]),
+  /// with its cause. The target is as it was.
+  Kept(anyhow::Error),
   /// Revoked, and the clear failed (what it changed before, and
   /// why): the next refused pass tries again.
   ClearFailed(SyncChanges, anyhow::Error),
@@ -544,7 +705,8 @@ enum Revoked {
 
 /// A failed pass's `error`, as [run_sync_loop] first looks at it:
 /// a revocation clears the target once ([Revocation]), `revoked`
-/// remembering it until a pass succeeds.
+/// remembering it until a pass succeeds, or until a pass possibly
+/// wrote to the target before its error ([possibly_wrote]).
 fn revocation(
   error: &anyhow::Error,
   revoked: &mut bool,
@@ -563,8 +725,73 @@ fn revocation(
       *revoked = true;
       Revoked::Cleared(cleared)
     }
+    Err(e) if e.downcast_ref::<Kept>().is_some() => {
+      *revoked = true;
+      Revoked::Kept(e)
+    }
     Err(e) => Revoked::ClearFailed(cleared, e),
   }
+}
+
+/// Gives the refused marker the cause of a pass that stopped with an
+/// error that a new try does not correct
+/// ([crate::filesystem::Unrecoverable]). The function does this only
+/// if the marker has a refusal of Cicada for the mount.
+///
+/// Before the first sync, such an error stops the mount, and
+/// [keep_mounted] tells the cause. After a refusal of Cicada, the
+/// loop tries a pass with an error again, and the marker keeps the
+/// refusal as its cause. From this error on, the error is the cause,
+/// and the refusal is not. An example is a directory with the files
+/// of a different application, which a mount examines in the first
+/// sync after Cicada gives the access.
+///
+/// The cause has the words [TARGET_UNUSABLE]: Core refuses nothing in
+/// this condition.
+fn tell_unrecoverable(
+  ready: &crate::ready::Token,
+  desc: &str,
+  error: &anyhow::Error,
+) {
+  if error
+    .downcast_ref::<crate::filesystem::Unrecoverable>()
+    .is_some()
+    && ready.refusal().is_some()
+  {
+    ready.refused(&format!("{desc}: {TARGET_UNUSABLE} | {error:#}"));
+  }
+}
+
+/// The words in the refusal of a token for a target that the mount
+/// cannot use ([tell_unrecoverable]). Core gives the access, and the
+/// error is at the target: on the device, or in the cluster for a
+/// Kubernetes object.
+pub(crate) const TARGET_UNUSABLE: &str =
+  "the mount cannot use its target";
+
+/// Tells if the refusal `why` of a token is for a target that the
+/// mount cannot use ([TARGET_UNUSABLE]). Core refuses nothing in that
+/// condition. The first part of the refusal, before the first ` | `,
+/// has these words at its end.
+pub(crate) fn tells_unusable_target(why: &str) -> bool {
+  why.split(" | ").next().is_some_and(|first| {
+    first.ends_with(&format!(": {TARGET_UNUSABLE}"))
+  })
+}
+
+/// Tells if a pass with the error `error` possibly wrote to the
+/// target before it stopped. `changed` is TRUE if the pass recorded
+/// a change. An error that is not the answer to a request is
+/// possibly the error of a write. For example, a write that cannot
+/// set the owner of its file stops after it wrote the contents. Some
+/// errors of this type come before a write, for example a response
+/// that Periphery cannot read. The clear after such an error finds
+/// nothing to remove.
+fn possibly_wrote(error: &anyhow::Error, changed: bool) -> bool {
+  changed
+    || error
+      .downcast_ref::<cicada_client::reqwest::StatusCode>()
+      .is_none()
 }
 
 /// How a sync pass went, as [run_sync_loop] acts on it.
@@ -612,6 +839,12 @@ fn after_pass(
   shutting_down: bool,
   revoked: bool,
 ) -> anyhow::Result<Pass> {
+  if result.is_err() {
+    // The pods that waited for a new object get their help in the
+    // pass that made the object, or not at all (see
+    // crate::kubernetes::Kubernetes::start_waiting_pods).
+    pending.forget_made();
+  }
   match result {
     Err(e) if !*synced && !answered => Err(e),
     Err(error) => {
@@ -635,6 +868,68 @@ fn after_pass(
       })
     }
   }
+}
+
+/// Makes sure that Periphery can read the settings of the mount root:
+/// `default_mount_root`, `default_mount_root_perm`,
+/// `default_mount_root_user`, and `default_mount_root_group`.
+/// Periphery calls this function when it starts, before it sets up
+/// its device. An error stops the start: Periphery does not connect
+/// to Cicada with a mount root that it cannot set up.
+pub fn check_config() -> anyhow::Result<()> {
+  let config = periphery_config();
+  check_root_settings(
+    &config.default_mount_root,
+    &config.default_mount_root_perm,
+    &config.default_mount_root_user,
+    &config.default_mount_root_group,
+  )
+}
+
+/// [check_config], with the values of the settings.
+fn check_root_settings(
+  root: &Path,
+  perm: &str,
+  user: &str,
+  group: &str,
+) -> anyhow::Result<()> {
+  check_mount_root(root)?;
+  parse_root_perm(perm)?;
+  root_owner(user, group)?;
+  Ok(())
+}
+
+/// Reads `default_mount_root_perm` (`configured`). The result is
+/// `None` for an empty value: Periphery then uses its default mode.
+fn parse_root_perm(configured: &str) -> anyhow::Result<Option<u32>> {
+  match configured.trim() {
+    "" => Ok(None),
+    configured => {
+      u32::from_str_radix(configured.trim_start_matches("0o"), 8)
+        .map(Some)
+        .with_context(|| {
+          format!(
+            "Invalid default_mount_root_perm {configured:?}, expected an octal mode like 0700"
+          )
+        })
+    }
+  }
+}
+
+/// Gets the owner of the mount root that `default_mount_root_user`
+/// (`user`) and `default_mount_root_group` (`group`) give: a uid and
+/// a gid, each `None` for an empty value. With no group, the group is
+/// the primary group of the user.
+fn root_owner(
+  user: &str,
+  group: &str,
+) -> anyhow::Result<(Option<u32>, Option<u32>)> {
+  let user = resolve_user(user)?;
+  let gid = match group.trim() {
+    "" => user.map(|(_, primary_gid)| primary_gid),
+    group => Some(resolve_group(group)?),
+  };
+  Ok((user.map(|(uid, _)| uid), gid))
 }
 
 /// Refuses a `default_mount_root` that is not an absolute path (a
@@ -669,24 +964,14 @@ fn ensure_mount_root(
   let needs_traversal =
     needs_traversal(all_options, environment_options, root, own_uid);
 
-  let perm = match config.default_mount_root_perm.trim() {
-    "" => RootPerm::Default { needs_traversal },
-    configured => RootPerm::Explicit(
-      u32::from_str_radix(configured.trim_start_matches("0o"), 8)
-        .with_context(|| {
-          format!(
-            "Invalid default_mount_root_perm {configured:?}, expected an octal mode like 0700"
-          )
-        })?,
-    ),
+  let perm = match parse_root_perm(&config.default_mount_root_perm)? {
+    None => RootPerm::Default { needs_traversal },
+    Some(mode) => RootPerm::Explicit(mode),
   };
-
-  let user = resolve_user(&config.default_mount_root_user)?;
-  let gid = match config.default_mount_root_group.trim() {
-    "" => user.map(|(_, primary_gid)| primary_gid),
-    group => Some(resolve_group(group)?),
-  };
-  let uid = user.map(|(uid, _)| uid);
+  let (uid, gid) = root_owner(
+    &config.default_mount_root_user,
+    &config.default_mount_root_group,
+  )?;
 
   let mode = apply_mount_root(root, perm, uid, gid, own_uid)?;
 
@@ -705,8 +990,9 @@ fn ensure_mount_root(
 /// access, which then needs to traverse the root. Configuring a uid
 /// means the user intends exactly that, so without an explicit perm
 /// the root opens up just enough (execute only, no listing) when any
-/// mount needs it. A FUSE mount's `allow=` grants too; a tmpfs mount
-/// ignores it (warned about), so it opens nothing.
+/// mount needs it. A FUSE mount's `allow=` grants too. A tmpfs mount
+/// has no `allow=` (its parser refuses the parameter), and it opens
+/// nothing.
 fn needs_traversal(
   all_options: &[FilesystemMountOptions],
   environment_options: &[EnvironmentMountOptions],
@@ -941,31 +1227,56 @@ fn resolve_group(group: &str) -> anyhow::Result<u32> {
   })
 }
 
-/// [crate::sleep_unless_shutdown] that also ends early (with
-/// `false`) once the websocket link is connected, so a mount whose
-/// setup failed on a disconnected link retries on the reconnect
-/// instead of sitting out a backoff of up to [MAX_BACKOFF]. Only
-/// for websocket transport mounts: with http, a connected link
-/// says nothing about the failure, and the plain backoff applies.
-fn sleep_unless_shutdown_or_connected(duration: Duration) -> bool {
+/// Sleeps for `duration`, in short steps. The function ends before
+/// that time, with the result `true`, when `stop` gives `true`. This
+/// occurs in the shutdown, or when the one mount must stop (refer to
+/// [crate::ready::Token::stopped]).
+///
+/// With `connected`, the function also ends before that time, with
+/// the result `false`, when the websocket link connects. `connected`
+/// tells if the link is connected. A mount that could not start
+/// without the link then tries again immediately. It does not wait
+/// for the full time (up to [MAX_BACKOFF]). Give `connected` only
+/// for a mount with the websocket transport: with http, the link
+/// tells nothing about the error.
+///
+/// The function also ends before that time, with the result `false`,
+/// when `retry` gives `true`. A task then gets a secret of the mount
+/// at this time (refer to [crate::ready::Token::retry_now]).
+fn sleep_unless_stopped(
+  duration: Duration,
+  stop: &dyn Fn() -> bool,
+  retry: &dyn Fn() -> bool,
+  connected: Option<&dyn Fn() -> bool>,
+) -> bool {
   let deadline = Instant::now() + duration;
   // Only a false -> true transition cuts the wait short: the link
   // flag can still read connected for a moment after the
   // connection that just failed the mount went away, and
-  // returning on that would skip the backoff entirely.
-  let mut was_connected = crate::ws::is_connected();
-  while Instant::now() < deadline {
-    if crate::should_shutdown() {
+  // returning on that would skip the backoff entirely. A mount
+  // with a request that Core cannot read waits with the link
+  // connected for the full time.
+  let mut was_connected =
+    connected.is_some_and(|connected| connected());
+  loop {
+    if stop() {
       return true;
     }
-    let connected = crate::ws::is_connected();
-    if connected && !was_connected {
+    let now = Instant::now();
+    if now >= deadline || retry() {
       return false;
     }
-    was_connected = connected;
-    std::thread::sleep(Duration::from_millis(250));
+    if let Some(connected) = connected {
+      let connected = connected();
+      if connected && !was_connected {
+        return false;
+      }
+      was_connected = connected;
+    }
+    std::thread::sleep(
+      (deadline - now).min(Duration::from_millis(250)),
+    );
   }
-  crate::should_shutdown()
 }
 
 /// Whether a mount at `mountpoint` sits inside (or exactly at) the
@@ -974,9 +1285,11 @@ fn sleep_unless_shutdown_or_connected(duration: Duration) -> bool {
 /// directory both prune everything in their directory. The check
 /// is component-wise, and the mountpoint of an env file mount is
 /// the file itself, so the default files of an environment and its
-/// child (`<root>/app/.env` and `<root>/app/prod/.env`) do not
-/// nest, while a directory mount at `<root>/app` (a filesystem
-/// named `app`, or `app|kind=dir`) does contain the child's file.
+/// child (`<root>/app/.env` and `<root>/app/prod/.env`, each with
+/// `kind=file`) do not nest, while a directory mount at `<root>/app`
+/// (a filesystem named `app`, or the secret directory of the
+/// environment `app`) does contain the child's file, and the
+/// child's default directory `<root>/app/prod`.
 fn nests(mountpoint: &Path, other: &Path) -> bool {
   mountpoint.starts_with(other)
 }
@@ -997,6 +1310,38 @@ fn collide(mount: &Mount, other: &Mount) -> bool {
   nests(mount.mountpoint(), other.mountpoint())
 }
 
+/// Gets the cause for which Periphery does not start the mount at
+/// `index` of `mounts`. The cause is the message for the log and for
+/// the refused marker. The result is `None` for a mount that
+/// Periphery can start.
+///
+/// Periphery does not start a mount in the mountpoint of a different
+/// mount ([collide]). That mount is the one to move: the directory of
+/// the other mount stays, also after a change of its spec. A
+/// relative `local=` of a filesystem mount is in the directory with
+/// the name of the filesystem. Because of this, the cause tells the
+/// operator to give a `local=` that is not in the mountpoint. Of two
+/// mounts with the same mountpoint, the first one of `mounts` stays.
+/// The filesystem mounts are before the environment mounts in
+/// `mounts`, each in the sequence of the configuration.
+fn refusal(index: usize, mounts: &[Mount]) -> Option<String> {
+  let mount = &mounts[index];
+  let (_, other) =
+    mounts.iter().enumerate().find(|(other_index, other)| {
+      *other_index != index
+        && collide(mount, other)
+        && (mount.mountpoint() != other.mountpoint()
+          || *other_index < index)
+    })?;
+  Some(format!(
+    "Refusing to mount {} at {:?} | It is nested inside (or duplicates) the mountpoint {:?} of {} | give this mount a local= outside that mountpoint (a different secret= or configmap= for a Kubernetes object)",
+    mount.label(),
+    mount.mountpoint(),
+    other.mountpoint(),
+    other.label()
+  ))
+}
+
 /// Whether a mount failed because Core does not serve its `remote=`
 /// path ([NoRemotePath](crate::filesystem::NoRemotePath)): not in
 /// the filesystem, or not granted to the device.
@@ -1008,8 +1353,13 @@ fn not_served(e: &anyhow::Error) -> bool {
 /// Logs the error `e` that stopped the mount `label`, and tells the
 /// result to the token of the mount (`ready`). The error is not
 /// [crate::filesystem::Unrecoverable]: Periphery tries the mount
-/// again. The result is `true` if Periphery could not connect to
-/// Core.
+/// again.
+///
+/// The result is `true` if a new connection to Core can correct the
+/// error. This is so when Periphery could not connect to Core. It is
+/// also so when Core could not read a request of the mount
+/// ([crate::api::not_understood]). A Core with a different version
+/// comes with a new connection.
 fn stopped(
   ready: &crate::ready::Token,
   label: &str,
@@ -1020,24 +1370,32 @@ fn stopped(
       format!("Core is unreachable, cannot mount {label} | {e:#}");
     warn!("{unreachable}");
     // The mount has its first result, a failure: a Swarm secret
-    // driver does not wait for it any more (see
+    // driver gives this cause for a secret of the mount (see
     // crate::ready::Token::failed).
     ready.failed(&unreachable);
     return true;
   }
-  let failed = format!("Failed to mount {label} | {e:#}");
+  // Core cannot read a request of the mount: a new try gets the
+  // same answer. Who waits for the mounts is told with the cause
+  // (the refused marker), until the mount is up.
+  let cannot_read = crate::api::not_understood(e);
+  let failed = if cannot_read {
+    format!("Failed to mount {label} | {CORE_CANNOT_READ} | {e:#}")
+  } else {
+    format!("Failed to mount {label} | {e:#}")
+  };
   error!("{failed}");
   // A `remote=` path Core does not serve: who waits for the mounts
   // is told (the refused marker) until the mount is up, as waiting
   // brings neither the grant nor the path. A FUSE mount keeps
   // looking for it from here. The synced kinds tell it from their
   // sync loop, and wait there (see run_sync_loop).
-  if not_served(e) {
+  if not_served(e) || cannot_read {
     ready.refused(&failed);
   } else {
     ready.failed(&failed);
   }
-  false
+  cannot_read
 }
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -1045,6 +1403,106 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// A mount that stays up at least this long is considered healthy,
 /// so the next failure starts back at INITIAL_BACKOFF.
 const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(15);
+
+/// Keeps one mount in operation until it must stop
+/// ([crate::ready::Token::stopped]). `run` starts the mount one time,
+/// and ends only after the mount stopped. `pending` has the changes
+/// that `run` made and that no sync reported (refer to
+/// [run_sync_loop]). If `run` stops with an error, the function waits
+/// and then calls `run` again. The wait increases each time.
+///
+/// The result is `true` if the function gave up on the mount: `run`
+/// stopped with an error that a new start cannot correct
+/// ([crate::filesystem::Unrecoverable]). `give_up` then gets the
+/// message.
+pub(crate) fn keep_mounted(
+  label: &str,
+  transport: crate::options::Transport,
+  ready: &crate::ready::Token,
+  run: impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
+  give_up: impl FnOnce(&str),
+) -> bool {
+  keep_mounted_with(
+    label,
+    transport,
+    ready,
+    run,
+    give_up,
+    &crate::ws::is_connected,
+  )
+}
+
+/// [keep_mounted] with the function that tells if the websocket link
+/// is connected (`connected`). A test gives a link of its own.
+fn keep_mounted_with(
+  label: &str,
+  transport: crate::options::Transport,
+  ready: &crate::ready::Token,
+  mut run: impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
+  give_up: impl FnOnce(&str),
+  connected: &dyn Fn() -> bool,
+) -> bool {
+  let stop = || ready.stopped();
+  let mut backoff = INITIAL_BACKOFF;
+  // What failed attempts changed on disk, for the attempt that
+  // syncs to report (see run_sync_loop).
+  let mut pending = SyncChanges::default();
+  loop {
+    let mounted_at = Instant::now();
+
+    // A mount that failed because Core was unreachable over the
+    // websocket (before its first sync: afterwards the sync loop
+    // rides out disconnections itself) is retried as soon as the
+    // supervisor reconnects, not after the full backoff. The same
+    // for a mount with a request that Core cannot read: a Core with
+    // a different version comes with a new connection (see stopped).
+    let mut wait_for_link = false;
+    if let Err(e) = run(&mut pending) {
+      if e
+        .downcast_ref::<crate::filesystem::Unrecoverable>()
+        .is_some()
+      {
+        let giving_up = format!("Giving up on {label} | {e:#}");
+        error!("{giving_up}");
+        give_up(&giving_up);
+        return true;
+      }
+      wait_for_link = stopped(ready, label, &e)
+        && transport == crate::options::Transport::Ws;
+    } else if !stop() {
+      warn!("Mount of {label} has finished unexpectedly")
+    }
+
+    if stop() {
+      return false;
+    }
+
+    // A mount that survived for a while *was* healthy, so its next
+    // failure gets a fresh backoff instead of the escalated one.
+    if mounted_at.elapsed() >= BACKOFF_RESET_AFTER {
+      backoff = INITIAL_BACKOFF;
+    }
+
+    if wait_for_link {
+      info!(
+        "Remounting {label} at the next connection to Core (or in {}s)",
+        backoff.as_secs()
+      );
+    } else {
+      info!("Remounting {label} in {}s", backoff.as_secs());
+    }
+    if sleep_unless_stopped(
+      backoff,
+      &stop,
+      &|| ready.take_retry(),
+      wait_for_link.then_some(connected),
+    ) {
+      return false;
+    }
+
+    backoff = (backoff * 2).min(MAX_BACKOFF);
+  }
+}
 
 pub async fn mounts() -> anyhow::Result<()> {
   // Each task resolves to whether it gave up on its mount.
@@ -1062,23 +1520,43 @@ pub async fn mounts() -> anyhow::Result<()> {
     .collect::<Vec<_>>();
 
   // Replace the preliminary Hello declaration with the resolved
-  // mounts (Core re-resolves the event subscriptions from it).
-  crate::ws::set_mounts(
-    all_options
-      .iter()
-      .map(FilesystemMountOptions::mount_info)
-      .chain(
-        environment_options
-          .iter()
-          .map(EnvironmentMountOptions::mount_info),
-      )
-      .collect(),
-  );
+  // mounts (Core re-resolves the event subscriptions from it). The
+  // declared mounts, which start later, are added to these (see
+  // crate::declared::redeclare).
+  CONFIGURED
+    .set(
+      all_options
+        .iter()
+        .map(FilesystemMountOptions::mount_info)
+        .chain(
+          environment_options
+            .iter()
+            .map(EnvironmentMountOptions::mount_info),
+        )
+        .collect(),
+    )
+    .ok();
+  crate::declared::redeclare();
 
-  tokio::task::spawn_blocking(move || {
+  if let Err(e) = tokio::task::spawn_blocking(move || {
     ensure_mount_root(all_options, environment_options)
   })
-  .await??;
+  .await?
+  {
+    // The clear of the mounts that did not start examines no mount
+    // after this error (see clear_not_started).
+    MOUNT_ROOT_FAILED
+      .store(true, std::sync::atomic::Ordering::SeqCst);
+    return Err(e);
+  }
+
+  // The hooks of the configuration are read before the count of the
+  // ready marker, off the runtime: a hook spec can name a certificate
+  // file to read. A hook spec that Periphery cannot read holds the
+  // marker back, as a mount spec does: without the hook, a change
+  // does not get to the application.
+  tokio::task::spawn_blocking(crate::config::hook_options).await?;
+  let refused_hooks = crate::config::refused_hook_specs();
 
   // Readiness counts the configured specs, not the parsed mounts:
   // a spec that failed to parse (or is refused below) means files a
@@ -1086,7 +1564,20 @@ pub async fn mounts() -> anyhow::Result<()> {
   // withheld.
   let configured_specs = crate::config::filesystem_specs().count()
     + crate::config::environment_specs().count();
-  crate::ready::init(configured_specs);
+  crate::ready::init(configured_specs + refused_hooks);
+
+  // The secrets of a Swarm secret driver give their sources in
+  // their labels. A mount of its configuration gives no secret, and
+  // the markers of the driver do not follow it (see crate::ready):
+  // told at each start, for who expects a secret from such a mount.
+  if configured_specs > 0 && crate::swarm::is_driver() {
+    warn!(
+      "This Periphery is a Swarm secret driver, and its configuration has {configured_specs} mount spec(s) | these mounts give no secrets: a secret gives its source in its labels ({}, {}), and the label {} restarts its services | the health of the driver does not follow these mounts: the ready marker does not wait for them | remove them if nothing else reads their files",
+      crate::declared::swarm::ENVIRONMENT_LABEL,
+      crate::declared::swarm::FILESYSTEM_LABEL,
+      crate::declared::swarm::RESTART_LABEL
+    );
+  }
 
   // Mounts refused below are counted with the ones that give up
   // while running. The process must report them the same way.
@@ -1094,34 +1585,18 @@ pub async fn mounts() -> anyhow::Result<()> {
   // bad option) starts the count: its files will never appear
   // either, and exiting 0 for it would keep `restart: on-failure`
   // from ever retrying. The parse step already logged which spec,
-  // and told the refused marker (a filesystem Core does not list is
-  // a mount Core refuses for a Swarm secret driver, which is ready
-  // without it: see crate::ready::rejected_at_start).
+  // and told the refused marker (see crate::ready::spec_refused).
   let mut given_up = configured_specs.saturating_sub(mounts.len());
   let mut accepted = Vec::new();
   for (i, mount) in mounts.iter().enumerate() {
-    if let Some((_, other)) =
-      mounts.iter().enumerate().find(|(other_i, other)| {
-        *other_i != i
-          && collide(mount, other)
-          && (mount.mountpoint() != other.mountpoint()
-            || *other_i < i)
-      })
-    {
-      let refusing = format!(
-        "Refusing to mount {} at {:?} | It is nested inside (or duplicates) the mountpoint {:?} of {}",
-        mount.label(),
-        mount.mountpoint(),
-        other.mountpoint(),
-        other.label()
-      );
+    if let Some(refusing) = refusal(i, &mounts) {
       error!("{refusing}");
       // Nothing will ever appear at this mountpoint, so it counts
       // as a mount given up for good. The ready marker is dropped
       // (a consumer waiting on it must not be told it is ready,
       // and is told why by the refused marker) and the process
       // reports it when the others stop.
-      crate::ready::given_up(
+      crate::ready::mount_given_up(
         &format!("{} at {:?}", mount.label(), mount.mountpoint()),
         &refusing,
       );
@@ -1131,27 +1606,14 @@ pub async fn mounts() -> anyhow::Result<()> {
     accepted.push(*mount);
   }
 
-  // A filesystem Core did not list has no mount, and a Swarm secret
-  // driver is ready without it. Its spec still says where its mount
-  // goes once Core lists the filesystem: a place which collides
-  // with another spec's is a mistake in the specs whatever Core
-  // lists. It is told now, like the collision of two mounts, and
-  // not at the restart which follows the grant. (Any other
-  // periphery is told of the unlisted filesystem itself.)
-  if crate::swarm::is_driver() {
-    let unlisted = crate::config::unlisted_filesystem_mounts();
-    for (what, refusing) in unlisted_collisions(&mounts, &unlisted) {
-      error!("{refusing}");
-      crate::ready::given_up(&what, &refusing);
-    }
-  }
+  // Before a declared mount can start (see crate::declared::ensure).
+  tokio::task::spawn_blocking(crate::declared::prepare).await?;
 
   ACCEPTED.set(accepted.clone()).ok();
 
   // The change hooks learn which mounts exist (the refused ones
   // never sync) before any mount thread can report a change. Their
-  // config is parsed off the runtime: it may read certificate files.
-  tokio::task::spawn_blocking(crate::config::hook_options).await?;
+  // config was parsed above, before the count of the ready marker.
   crate::hooks::init(
     accepted.iter().filter_map(|mount| match mount {
       Mount::Filesystem(options) => Some(*options),
@@ -1165,72 +1627,30 @@ pub async fn mounts() -> anyhow::Result<()> {
 
   for mount in accepted {
     let ready = crate::ready::Token::new(mount.label());
-    TOKENS
-      .lock()
-      .expect("mount tokens lock poisoned")
-      .push((mount.mountpoint(), ready));
     handles.push(tokio::task::spawn_blocking(move || {
       let label = mount.label();
-      let mut backoff = INITIAL_BACKOFF;
-      // What failed attempts changed on disk, for the attempt that
-      // syncs to report (see run_sync_loop).
-      let mut pending = SyncChanges::default();
-      loop {
-        let mounted_at = Instant::now();
-
-        // A mount that failed because Core was unreachable over the
-        // websocket (before its first sync: afterwards the sync loop
-        // rides out disconnections itself) is retried as soon as the
-        // supervisor reconnects, not after the full backoff.
-        let mut wait_for_link = false;
-        if let Err(e) = mount.run(ready, &mut pending) {
-          if e
-            .downcast_ref::<crate::filesystem::Unrecoverable>()
-            .is_some()
-          {
-            let giving_up = format!("Giving up on {label} | {e:#}");
-            error!("{giving_up}");
-            crate::ready::given_up(
-              &format!("{label} at {:?}", mount.mountpoint()),
-              &giving_up,
-            );
-            return true;
-          }
-          wait_for_link = stopped(ready, &label, &e)
-            && mount.transport() == crate::options::Transport::Ws;
-        } else if !crate::should_shutdown() {
-          warn!("Mount of {label} has finished unexpectedly")
-        }
-
-        if crate::should_shutdown() {
-          return false;
-        }
-
-        // A mount that survived for a while *was* healthy, so its next
-        // failure gets a fresh backoff instead of the escalated one.
-        if mounted_at.elapsed() >= BACKOFF_RESET_AFTER {
-          backoff = INITIAL_BACKOFF;
-        }
-
-        if wait_for_link {
-          info!(
-            "Remounting {label} once Core is reachable again (or in {}s)",
-            backoff.as_secs()
-          );
-          if sleep_unless_shutdown_or_connected(backoff) {
-            return false;
-          }
-        } else {
-          info!("Remounting {label} in {}s", backoff.as_secs());
-          if crate::sleep_unless_shutdown(backoff) {
-            return false;
-          }
-        }
-
-        backoff = (backoff * 2).min(MAX_BACKOFF);
-      }
+      // Told when the thread ends, also with a panic: a mount that
+      // ended with no cleanup of its own is cleared before the
+      // process stops (see clear_unfinished).
+      let unfinished = Unfinished::of(mount.mountpoint());
+      keep_mounted(
+        &label,
+        mount.transport(),
+        ready,
+        |pending| unfinished.run(|| mount.run(ready, pending)),
+        |giving_up| {
+          crate::ready::mount_given_up(
+            &format!("{label} at {:?}", mount.mountpoint()),
+            giving_up,
+          )
+        },
+      )
     }));
   }
+
+  // The mounts that Swarm secrets and Kubernetes objects declare
+  // start from here (see crate::declared).
+  crate::declared::start();
 
   // A single purpose periphery (such as the token reviewer a
   // TokenReview issuer names with `review_device`) has nothing to
@@ -1238,7 +1658,10 @@ pub async fn mounts() -> anyhow::Result<()> {
   // instead of exiting with nothing to do. Only with no mount specs
   // at all — a spec that failed to parse exits as before, with the
   // ready marker withheld. Zero specs wrote the marker already, so
-  // the container healthcheck passes.
+  // the container healthcheck passes. A hook spec that Periphery
+  // cannot read holds the marker back here too (see
+  // crate::config::refused_hook_specs): the configuration has an
+  // error, and the refused marker tells it.
   if configured_specs == 0
     && crate::config::periphery_config().run_without_mounts
   {
@@ -1246,6 +1669,21 @@ pub async fn mounts() -> anyhow::Result<()> {
       "No mounts are configured | staying connected for Core requests (run_without_mounts)"
     );
     crate::device::SHUTDOWN.triggered().await;
+    crate::declared::shutdown().await;
+    info!("Shutdown requested, exiting");
+    return Ok(());
+  }
+
+  // A Swarm secret driver, or a Periphery that finds Kubernetes
+  // objects, gets its mounts from the secrets and the objects: it
+  // operates with no mount in its configuration.
+  if configured_specs == 0 && crate::declared::enabled() {
+    info!(
+      "No mounts are configured | the mounts come from what declares them ({})",
+      crate::declared::sources()
+    );
+    crate::device::SHUTDOWN.triggered().await;
+    crate::declared::shutdown().await;
     info!("Shutdown requested, exiting");
     return Ok(());
   }
@@ -1259,7 +1697,29 @@ pub async fn mounts() -> anyhow::Result<()> {
     }
   }
 
+  // A Swarm secret driver gives its secrets until the shutdown
+  // starts: the mounts of its configuration do not end the process.
+  if crate::swarm::is_driver() && !crate::should_shutdown() {
+    warn!(
+      "No mount of the configuration is in operation ({given_up} could not be set up) | the Swarm secret driver continues to give its secrets"
+    );
+    crate::device::SHUTDOWN.triggered().await;
+  }
+
+  // Each thread of a mount of the configuration ended. A mount that
+  // ended with no cleanup of its own completed no sync, or it gave
+  // up, or its thread stopped with a panic. With clear=true, its
+  // target must not keep the secrets of a previous start, or what a
+  // pass wrote before its error.
+  if let Err(e) = tokio::task::spawn_blocking(clear_unfinished).await
+  {
+    error!(
+      "Task failure in the clear of the mounts that ended with no cleanup: {e:?}"
+    );
+  }
+
   if crate::should_shutdown() {
+    crate::declared::shutdown().await;
     info!("All mount tasks have stopped");
     Ok(())
   } else if given_up > 0 {
@@ -1272,71 +1732,100 @@ pub async fn mounts() -> anyhow::Result<()> {
   }
 }
 
-/// Finds the specs in `unlisted` with a mountpoint that is in the
-/// mountpoint of a different spec, or that contains it. `unlisted`
-/// has the filesystem mount specs with a filesystem that Core did
-/// not list. Each spec comes with the options that it gives
-/// ([crate::config::unlisted_filesystem_mounts]). `mounts` has the
-/// mounts of the other specs.
-///
-/// The result has one entry for each such spec: the name of the
-/// entry for the refused marker, and the message. Such a spec is
-/// incorrect, also after Core lists its filesystem.
-fn unlisted_collisions(
-  mounts: &[Mount],
-  unlisted: &[(String, &'static FilesystemMountOptions)],
-) -> Vec<(String, String)> {
-  unlisted
-    .iter()
-    .enumerate()
-    .filter_map(|(i, (spec, options))| {
-      let later = Mount::Filesystem(options);
-      let other = mounts
-        .iter()
-        .copied()
-        .chain(
-          unlisted
-            .iter()
-            .enumerate()
-            .filter(|(other_i, _)| *other_i != i)
-            .map(|(_, (_, options))| Mount::Filesystem(options)),
-        )
-        .find(|other| {
-          collide(&later, other) || collide(other, &later)
-        })?;
-      Some((
-        format!("filesystem spec {spec} mountpoint"),
-        format!(
-          "Refusing the filesystem spec '{spec}' | Core does not list its filesystem, and its mountpoint {:?} is nested with (or duplicates) the mountpoint {:?} of {}",
-          later.mountpoint(),
-          other.mountpoint(),
-          other.label()
-        ),
-      ))
-    })
-    .collect()
-}
+/// TRUE if an error stopped the setup of the mount root in [mounts].
+/// Periphery read the specs, and an error of the configuration or of
+/// the file system stopped the start. Refer to [not_started_scope].
+static MOUNT_ROOT_FAILED: std::sync::atomic::AtomicBool =
+  std::sync::atomic::AtomicBool::new(false);
 
 /// The mounts accepted at startup ([mounts]): the only ones that
 /// run. Not the ones refused there, nested in (or duplicating)
 /// another.
 static ACCEPTED: OnceLock<Vec<Mount>> = OnceLock::new();
 
+/// The declaration of the mounts of the configuration, as Core gets
+/// it ([mounts]).
+static CONFIGURED: OnceLock<Vec<cicada_client::api::ws::MountInfo>> =
+  OnceLock::new();
+
+/// Gets the declaration of the mounts of the configuration. The
+/// result is `None` before the mounts start.
+pub(crate) fn configured_mount_infos()
+-> Option<Vec<cicada_client::api::ws::MountInfo>> {
+  CONFIGURED.get().cloned()
+}
+
+/// Tells if the mounts of the configuration started. A declared
+/// mount starts only after them.
+pub(crate) fn started() -> bool {
+  ACCEPTED.get().is_some()
+}
+
+/// Finds the mount of the configuration that writes the Kubernetes
+/// object `kind` `namespace`/`name`. The result is the label of the
+/// mount.
+pub(crate) fn configured_object(
+  kind: crate::kubernetes::ObjectKind,
+  namespace: &str,
+  name: &str,
+) -> Option<String> {
+  let target = |mount: &Mount| match mount {
+    Mount::Filesystem(options) => options.kubernetes.as_ref(),
+    Mount::Environment(options) => options.kubernetes.as_ref(),
+  };
+  ACCEPTED.get()?.iter().find_map(|mount| {
+    let target = target(mount)?;
+    (target.kind == kind
+      && target.namespace == namespace
+      && target.name == name)
+      .then(|| mount.label())
+  })
+}
+
+/// Finds the mount of the configuration with a mountpoint that
+/// contains `mountpoint`, or that is in it. The result is the label
+/// of the mount.
+pub(crate) fn configured_at(mountpoint: &Path) -> Option<String> {
+  ACCEPTED.get()?.iter().find_map(|mount| {
+    (mount.object_kind().is_none()
+      && (nests(mountpoint, mount.mountpoint())
+        || nests(mount.mountpoint(), mountpoint)))
+    .then(|| mount.label())
+  })
+}
+
 /// The mountpoints whose mount set up its target, see
 /// [target_set_up].
 static SET_UP: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 /// Records that the mount at `mountpoint` set up its target (its
-/// ensure step succeeded): from here on what is there is the
-/// mount's own, which the shutdown-budget fallback ([clear_all])
-/// may clear. Never called for a mount that refused its target (a
-/// foreign directory, a path through someone else's directory) or
-/// gave up before reaching it.
+/// ensure step succeeded): from here on the shutdown-budget
+/// fallback ([clear_all]) may clear it. Never called for a mount
+/// that refused its target (a foreign directory, a path through
+/// someone else's directory) or gave up before reaching it. A
+/// target that is not in the mount root has one more condition for
+/// a clear (refer to [crate::filesystem::owned]).
+///
+/// The clear of a mount that ended with no cleanup has the same
+/// condition ([clear_unfinished]). A tmpfs filesystem mount also
+/// calls this function at its start, before an ensure step. It does
+/// this only if a previous start made the target that is there
+/// (`set_up_from_a_previous_start` in [crate::filesystem::tmpfs]).
 pub fn target_set_up(mountpoint: &Path) {
   SET_UP
     .lock()
     .expect("set up mounts lock poisoned")
     .insert(mountpoint.to_path_buf());
+}
+
+/// Tells if the mount at `mountpoint` set up its target
+/// ([target_set_up]).
+#[cfg(test)]
+pub(crate) fn is_set_up(mountpoint: &Path) -> bool {
+  SET_UP
+    .lock()
+    .expect("set up mounts lock poisoned")
+    .contains(mountpoint)
 }
 
 /// Best-effort clear of every mount configured to clear on
@@ -1347,16 +1836,325 @@ pub fn target_set_up(mountpoint: &Path) {
 /// final push is accepted here. The process exits immediately
 /// after.
 ///
-/// Only the mounts that run and set up their target are cleared
-/// (see [target_set_up]): one refused at startup never owned what
-/// is at its mountpoint, which is exactly what its refusal
+/// Of the mounts that run, only those that set up their target are
+/// cleared (see [target_set_up]): one refused at startup never owned
+/// what is at its mountpoint, which is exactly what its refusal
 /// protected (a `kind=dir|local=/etc/nginx` would otherwise be
 /// emptied here after all).
+///
+/// Periphery does not always clear a target that is not in the
+/// mount root. The clear changes such a target only if it is the
+/// target of its mount. This is so when a sync of this start wrote
+/// it, or when the record of a previous start names it. Refer to
+/// [crate::filesystem::owned].
+///
+/// The function also clears the mounts that did not start
+/// ([clear_not_started]). It does not wait for a call of that clear
+/// that operates at this time: such a call possibly does not
+/// complete. It reads the mounts that started one time, for the two
+/// clears.
 #[instrument("ClearAllMounts")]
 pub fn clear_all() {
-  if let Some(accepted) = ACCEPTED.get() {
+  let accepted = ACCEPTED.get();
+  if let Some(accepted) = accepted {
     clear_set_up(accepted);
   }
+  crate::declared::clear_all();
+  clear_not_started_once(false, accepted);
+}
+
+/// The mountpoints of the mounts of the configuration that ended
+/// with no cleanup of their own ([Unfinished]).
+static UNFINISHED: Mutex<BTreeSet<PathBuf>> =
+  Mutex::new(BTreeSet::new());
+
+/// The record that the thread of a mount ended with no cleanup of
+/// the mount. When the value is dropped, the mountpoint of such a
+/// mount goes into [UNFINISHED].
+///
+/// A run of a mount with no error ends with the cleanup of the mount.
+/// The mount then clears its files, or it keeps them with
+/// `clear=false`. A run with an error has no cleanup. Such a mount
+/// completed no sync, or it gave up ([keep_mounted]). A thread that
+/// stops with a panic in a run has no cleanup too.
+struct Unfinished {
+  mountpoint: &'static Path,
+  /// TRUE while the last run of the mount has no cleanup.
+  open: std::cell::Cell<bool>,
+}
+
+impl Unfinished {
+  /// Makes the record for the mount at `mountpoint`. A mount with
+  /// no run that ended has no cleanup.
+  fn of(mountpoint: &'static Path) -> Unfinished {
+    Unfinished {
+      mountpoint,
+      open: std::cell::Cell::new(true),
+    }
+  }
+
+  /// Does one run of the mount (`run`), and gives its result. The
+  /// mount has no cleanup while the run operates. A run with no
+  /// error ended with the cleanup of the mount.
+  fn run(
+    &self,
+    run: impl FnOnce() -> anyhow::Result<()>,
+  ) -> anyhow::Result<()> {
+    self.open.set(true);
+    let result = run();
+    self.open.set(result.is_err());
+    result
+  }
+}
+
+impl Drop for Unfinished {
+  fn drop(&mut self) {
+    if self.open.get() {
+      UNFINISHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(self.mountpoint.to_path_buf());
+    }
+  }
+}
+
+/// Clears the mounts of the configuration that ended with no cleanup
+/// of their own ([Unfinished]). The function [mounts] calls it when
+/// each thread of a mount ended, before the process stops.
+///
+/// The target of such a mount can have the secrets of a previous
+/// start, and the contents that a pass wrote before its error. A
+/// mount with `clear=false` keeps them. The conditions are the same
+/// as for [clear_all]. The mount set up its target
+/// ([target_set_up]). A target that is not in the mount root is the
+/// target of its mount ([crate::filesystem::owned]).
+#[instrument("ClearUnfinishedMounts")]
+fn clear_unfinished() {
+  let unfinished = std::mem::take(
+    &mut *UNFINISHED.lock().unwrap_or_else(|e| e.into_inner()),
+  );
+  if let Some(accepted) = ACCEPTED.get() {
+    clear_unfinished_of(accepted, &unfinished);
+  }
+}
+
+/// [clear_unfinished] of `mounts`, for the mountpoints `unfinished`.
+fn clear_unfinished_of(
+  mounts: &[Mount],
+  unfinished: &BTreeSet<PathBuf>,
+) {
+  let set_up =
+    SET_UP.lock().expect("set up mounts lock poisoned").clone();
+  for mount in mounts {
+    if unfinished.contains(mount.mountpoint())
+      && mount.clear_on_shutdown()
+      && set_up.contains(mount.mountpoint())
+    {
+      info!(
+        "{} ended with no cleanup of its own | the clear of its target {:?} follows",
+        mount.label(),
+        mount.mountpoint()
+      );
+      mount.clear();
+    }
+  }
+}
+
+/// Clears the targets of the mounts of the configuration that did not
+/// start in this run of Periphery. A previous start possibly left the
+/// secrets of such a mount in its target. That start stopped with no
+/// clean shutdown, or the mount had `clear=false` at that time.
+///
+/// A mount does not start in these conditions:
+///
+/// - Periphery stops before it starts the mounts. For example, it did
+///   not connect to Cicada.
+/// - Cicada does not list the filesystem of a filesystem mount spec.
+///
+/// For the first condition, Periphery must have a device that it set
+/// up ([crate::device::try_device]). This is so when Periphery did not
+/// connect to Cicada. A start does not clear a target when it stops
+/// because of an error. Such an error comes from
+/// [crate::device::init], from an earlier check, or from the setup of
+/// the mount root. This is also so when a different Periphery of the
+/// node has the name of the Swarm secret driver. Refer to
+/// [not_started_scope].
+///
+/// Without the list from Cicada, Periphery reads the first part of a
+/// filesystem spec as the name of the filesystem
+/// ([FilesystemMountOptions::parse_unlisted]). For a spec that gives
+/// the id of the filesystem and no absolute `local=`, the clear does
+/// not find the target.
+///
+/// The function clears a mount only with `clear=true`, and only if a
+/// previous start made its target ([Mount::left_by_a_previous_start]).
+/// It does not clear a mount that a start does not start
+/// ([refusal]). Such a mount is in the mountpoint of a different
+/// mount, or it is the second mount of a mountpoint. It also does not
+/// clear a mount that collides with a mount that started ([collide]).
+/// When the function examines each spec, it also removes what the
+/// declared mounts of a previous run left ([crate::declared::prepare]).
+///
+/// The function does its work one time. A second call waits until
+/// the first call is complete, and then does nothing.
+pub fn clear_not_started() {
+  clear_not_started_once(true, ACCEPTED.get());
+}
+
+/// What [clear_not_started] examines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotStarted {
+  /// No mount.
+  Nothing,
+  /// The filesystem specs with a filesystem that Cicada did not list.
+  /// Periphery started the mounts.
+  Unlisted,
+  /// Each spec of the configuration. No mount started.
+  All,
+}
+
+/// Gets what [clear_not_started] examines. The inputs:
+///
+/// - `started`: Periphery started the mounts.
+/// - `root_failed`: an error stopped the setup of the mount root
+///   ([MOUNT_ROOT_FAILED]).
+/// - `device`: Periphery set up its device.
+///
+/// An error of the configuration stops a start before the device
+/// ([check_config], [crate::device::init]). The setup of the mount
+/// root finds a different error of the configuration, after Periphery
+/// read the specs. In these conditions, the clear does not examine a
+/// mount.
+fn not_started_scope(
+  started: bool,
+  root_failed: bool,
+  device: bool,
+) -> NotStarted {
+  if started {
+    NotStarted::Unlisted
+  } else if root_failed || !device {
+    NotStarted::Nothing
+  } else {
+    NotStarted::All
+  }
+}
+
+/// [clear_not_started], with the mounts that started (`accepted`).
+/// With `wait` set to `false`, the function does nothing while a
+/// different call operates.
+#[instrument("ClearMountsNotStarted", skip_all)]
+fn clear_not_started_once(wait: bool, accepted: Option<&Vec<Mount>>) {
+  static DONE: Mutex<bool> = Mutex::new(false);
+  let mut done = if wait {
+    DONE.lock().unwrap_or_else(|e| e.into_inner())
+  } else {
+    match DONE.try_lock() {
+      Ok(done) => done,
+      Err(TryLockError::Poisoned(e)) => e.into_inner(),
+      Err(TryLockError::WouldBlock) => return,
+    }
+  };
+  if *done {
+    return;
+  }
+  *done = true;
+  let scope = not_started_scope(
+    accepted.is_some(),
+    MOUNT_ROOT_FAILED.load(std::sync::atomic::Ordering::SeqCst),
+    crate::device::try_device().is_some(),
+  );
+  let unlisted = crate::config::unlisted_filesystem_specs();
+  if scope == NotStarted::All {
+    // No declared mount started.
+    crate::declared::prepare();
+  }
+  let candidates = not_started(
+    scope,
+    unlisted.unwrap_or_default(),
+    crate::config::filesystem_specs(),
+    crate::config::environment_specs(),
+  );
+  clear_not_started_of(
+    &candidates,
+    accepted.map(Vec::as_slice).unwrap_or_default(),
+  );
+}
+
+/// Gets the mounts that [clear_not_started] examines (`scope`), in the
+/// sequence of a start ([mounts]): the filesystem mounts, then the
+/// environment mounts. Periphery reads the specs again, and writes no
+/// log line and no marker for them. A spec that it cannot read gives
+/// no mount.
+///
+/// The inputs:
+///
+/// - `unlisted`: the filesystem specs with a filesystem that Cicada
+///   did not list.
+/// - `filesystem_specs` and `environment_specs`: the specs of the
+///   configuration.
+fn not_started(
+  scope: NotStarted,
+  unlisted: &[&str],
+  filesystem_specs: impl Iterator<Item = &'static str>,
+  environment_specs: impl Iterator<Item = &'static str>,
+) -> Vec<Mount> {
+  fn leak<T>(value: T) -> &'static T {
+    Box::leak(Box::new(value))
+  }
+  let as_unlisted = |spec: &str| {
+    FilesystemMountOptions::parse_unlisted(spec)
+      .ok()
+      .map(|options| Mount::Filesystem(leak(options)))
+  };
+  match scope {
+    NotStarted::Nothing => Vec::new(),
+    NotStarted::Unlisted => unlisted
+      .iter()
+      .filter_map(|spec| as_unlisted(spec))
+      .collect(),
+    NotStarted::All => filesystem_specs
+      .filter_map(as_unlisted)
+      .chain(environment_specs.filter_map(|spec| {
+        EnvironmentMountOptions::parse(spec)
+          .ok()
+          .map(|options| Mount::Environment(leak(options)))
+      }))
+      .collect(),
+  }
+}
+
+/// [clear_not_started] of the mounts `mounts`, with the mounts that
+/// started (`accepted`). The result has the mountpoints of the mounts
+/// that the function cleared.
+fn clear_not_started_of(
+  mounts: &[Mount],
+  accepted: &[Mount],
+) -> Vec<&'static Path> {
+  let mut cleared = Vec::new();
+  for (index, mount) in mounts.iter().enumerate() {
+    // The rule of a start: a mount in the mountpoint of a different
+    // mount does not start, and the second mount of a mountpoint does
+    // not start.
+    if refusal(index, mounts).is_some()
+      || accepted
+        .iter()
+        .any(|other| collide(mount, other) || collide(other, mount))
+    {
+      continue;
+    }
+    if !mount.clear_on_shutdown() || !mount.left_by_a_previous_start()
+    {
+      continue;
+    }
+    info!(
+      "{} did not start in this run | the clear of what a previous start left at {:?} follows",
+      mount.label(),
+      mount.mountpoint()
+    );
+    mount.clear();
+    cleared.push(mount.mountpoint());
+  }
+  cleared
 }
 
 /// [clear_all] of `mounts`.
@@ -1372,382 +2170,11 @@ fn clear_set_up(mounts: &[Mount]) {
   }
 }
 
-/// The result of [mount_of] for a path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MountOf {
-  /// The mounts did not start: Periphery does not know them at
-  /// this time.
-  NotStarted,
-  /// No mount writes at this path.
-  NoMount,
-  /// The mount with this label contains the path, but it writes no
-  /// files that Periphery can read. It is a FUSE mount, or a mount
-  /// that writes a Kubernetes object.
-  NoFiles(String),
-  /// The mount with this label contains the path, but Core rejects
-  /// the mount at this time. The value after the label is the cause
-  /// that the mount gave ([crate::ready::Token::refusal]). The
-  /// mount keeps no files while Core rejects it.
-  Rejected(String, String),
-  /// The mount with this label contains the path, but it did not
-  /// complete a sync after this Periphery started. The files at its
-  /// mountpoint are possibly not the files of the mount. The mount
-  /// did not make its target, or a previous Periphery wrote the
-  /// files. The value after the label is the error, if a sync of
-  /// the mount stopped with one ([crate::ready::Token::failure]).
-  NotSynced(String, Option<String>),
-  /// The mount with this label writes its files at this
-  /// mountpoint, and the path is the mountpoint or is below it.
-  Files {
-    label: String,
-    mountpoint: &'static Path,
-  },
-}
-
-/// The token of each mount that operates ([crate::ready::Token]),
-/// with the mountpoint of the mount. The function [mount_of] uses
-/// the tokens to tell if a mount completed a sync.
-static TOKENS: Mutex<
-  Vec<(&'static Path, &'static crate::ready::Token)>,
-> = Mutex::new(Vec::new());
-
-/// The state of the sync of a mount, for [mount_of_in].
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Synced {
-  /// The mount did not complete a sync after this Periphery
-  /// started. The value is the error, if a sync of the mount
-  /// stopped with one.
-  No(Option<String>),
-  /// Core rejects the mount at this time, with this cause.
-  Rejected(String),
-  /// The mount completed a sync, and Core does not reject it.
-  Yes,
-}
-
-impl Synced {
-  /// Gets the state of the mount of `token`. A mount that Core
-  /// rejects is [Synced::Rejected], also after it completed a sync.
-  fn of(token: &crate::ready::Token) -> Synced {
-    match token.refusal() {
-      Some(why) => Synced::Rejected(why),
-      None if token.synced() => Synced::Yes,
-      None => Synced::No(token.failure()),
-    }
-  }
-}
-
-/// Finds the mount that contains `path`, for the Swarm secret
-/// driver (refer to [crate::swarm]). The function examines only
-/// the mounts that started. A mount that Periphery rejected when it
-/// started writes no files. A mount gives its files only after it
-/// completed a sync, and not while Core rejects it.
-pub(crate) fn mount_of(path: &Path) -> MountOf {
-  mount_of_in(ACCEPTED.get().map(Vec::as_slice), path, |mountpoint| {
-    TOKENS
-      .lock()
-      .expect("mount tokens lock poisoned")
-      .iter()
-      .find(|(of, _)| *of == mountpoint)
-      .map_or(Synced::No(None), |(_, token)| Synced::of(token))
-  })
-}
-
-/// [mount_of] for a list of mounts. `None` is the list before the
-/// mounts start. `synced` gives the state of the sync of the mount
-/// at a mountpoint.
-fn mount_of_in(
-  mounts: Option<&[Mount]>,
-  path: &Path,
-  synced: impl Fn(&Path) -> Synced,
-) -> MountOf {
-  let Some(mounts) = mounts else {
-    return MountOf::NotStarted;
-  };
-  // Mounts do not nest (a nested one is refused at startup), so at
-  // most one holds the path.
-  let Some(mount) = mounts
-    .iter()
-    .find(|mount| path.starts_with(mount.mountpoint()))
-  else {
-    return MountOf::NoMount;
-  };
-  let files = match mount {
-    Mount::Filesystem(options) => {
-      matches!(options.kind, crate::options::MountKind::Tmpfs)
-    }
-    Mount::Environment(options) => options.kubernetes.is_none(),
-  };
-  if !files {
-    return MountOf::NoFiles(mount.label());
-  }
-  match synced(mount.mountpoint()) {
-    Synced::Rejected(why) => MountOf::Rejected(mount.label(), why),
-    Synced::No(why) => MountOf::NotSynced(mount.label(), why),
-    Synced::Yes => MountOf::Files {
-      label: mount.label(),
-      mountpoint: mount.mountpoint(),
-    },
-  }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
   use super::*;
 
   use crate::{filesystem::safe::WriteOutcome, options::Transport};
-
-  /// The Swarm secret driver gets the files of a mount only from a
-  /// mount that started, that writes files, and that completed a
-  /// sync. A mount that Core rejects gives its cause, and not its
-  /// files.
-  #[test]
-  fn a_path_is_in_a_mount_which_writes_files() {
-    let environment =
-      |spec: &str| -> &'static EnvironmentMountOptions {
-        Box::leak(Box::new(
-          EnvironmentMountOptions::parse(spec).unwrap(),
-        ))
-      };
-    let filesystem =
-      |mountpoint: &str, kind| -> &'static FilesystemMountOptions {
-        Box::leak(Box::new(FilesystemMountOptions {
-          kind,
-          ..crate::tests::util::filesystem_options(PathBuf::from(
-            mountpoint,
-          ))
-        }))
-      };
-    let mounts = [
-      Mount::Environment(environment(
-        "app/prod|kind=dir|mount=/mounts/app/prod",
-      )),
-      Mount::Environment(environment("db|mount=/mounts/db/.env")),
-      Mount::Environment(environment(
-        "api|kind=kubernetes|namespace=apps",
-      )),
-      Mount::Filesystem(filesystem(
-        "/mounts/app-config",
-        crate::options::MountKind::Tmpfs,
-      )),
-      Mount::Filesystem(filesystem(
-        "/mounts/served",
-        crate::options::MountKind::Fuse,
-      )),
-      // A mount which did not sync: given up before it made its
-      // target (the directory of something else), or not yet there.
-      Mount::Environment(environment(
-        "web|kind=dir|mount=/etc/nginx",
-      )),
-      // A mount Core refuses: from its start, or after a sync.
-      Mount::Environment(environment(
-        "billing|kind=dir|mount=/mounts/billing",
-      )),
-      // A mount whose first sync failed, and is tried again.
-      Mount::Environment(environment(
-        "metrics|kind=dir|mount=/mounts/metrics",
-      )),
-    ];
-    let of = |path: &str| {
-      mount_of_in(Some(&mounts), Path::new(path), |mountpoint| {
-        if mountpoint == Path::new("/etc/nginx") {
-          Synced::No(None)
-        } else if mountpoint == Path::new("/mounts/metrics") {
-          Synced::No(Some("Core gave an error".to_string()))
-        } else if mountpoint == Path::new("/mounts/billing") {
-          Synced::Rejected("not granted".to_string())
-        } else {
-          Synced::Yes
-        }
-      })
-    };
-    let files =
-      |label: &str, mountpoint: &'static str| MountOf::Files {
-        label: label.to_string(),
-        mountpoint: Path::new(mountpoint),
-      };
-
-    assert_eq!(
-      of("/mounts/app/prod/DB_PASSWORD"),
-      files("secret directory app/prod", "/mounts/app/prod")
-    );
-    // The file of an environment file mount is its mountpoint.
-    assert_eq!(
-      of("/mounts/db/.env"),
-      files("environment file db", "/mounts/db/.env")
-    );
-    assert_eq!(
-      of("/mounts/app-config/nested/config.yaml"),
-      files("filesystem test", "/mounts/app-config")
-    );
-    assert_eq!(
-      of("/mounts/served/config.yaml"),
-      MountOf::NoFiles("filesystem test".to_string())
-    );
-    // The "mountpoint" of a Kubernetes mount names its object.
-    assert_eq!(
-      of("apps/api"),
-      MountOf::NoFiles("kubernetes secret api".to_string())
-    );
-    // Whole components: `app-config2` is not in `app-config`.
-    assert_eq!(
-      of("/mounts/app-config2/config.yaml"),
-      MountOf::NoMount
-    );
-    assert_eq!(of("/mounts/app"), MountOf::NoMount);
-    assert_eq!(of("/etc/shadow"), MountOf::NoMount);
-    assert_eq!(
-      of("/etc/nginx/nginx.conf"),
-      MountOf::NotSynced("secret directory web".to_string(), None)
-    );
-    assert_eq!(
-      of("/mounts/metrics/TOKEN"),
-      MountOf::NotSynced(
-        "secret directory metrics".to_string(),
-        Some("Core gave an error".to_string())
-      )
-    );
-    assert_eq!(
-      of("/mounts/billing/API_KEY"),
-      MountOf::Rejected(
-        "secret directory billing".to_string(),
-        "not granted".to_string()
-      )
-    );
-    assert_eq!(
-      mount_of_in(
-        None,
-        Path::new("/mounts/app/prod/DB_PASSWORD"),
-        |_| Synced::Yes
-      ),
-      MountOf::NotStarted
-    );
-  }
-
-  /// The Swarm secret driver reads the state of a mount from its
-  /// token. A mount gives its files after its first sync. A mount
-  /// that Core rejects gives the cause, also after a sync, until it
-  /// completes one more sync.
-  #[test]
-  fn the_token_gives_the_state_of_the_sync() {
-    let token =
-      crate::ready::Token::unreported("secret directory app");
-    assert_eq!(Synced::of(token), Synced::No(None));
-    // A sync that failed gives its cause, until the mount has a
-    // different result.
-    token.failed("Core gave an error");
-    assert_eq!(
-      Synced::of(token),
-      Synced::No(Some("Core gave an error".to_string()))
-    );
-    token.refused("not granted");
-    assert_eq!(
-      Synced::of(token),
-      Synced::Rejected("not granted".to_string())
-    );
-    token.ready();
-    assert_eq!(Synced::of(token), Synced::Yes);
-    token.refused("gone");
-    assert_eq!(
-      Synced::of(token),
-      Synced::Rejected("gone".to_string())
-    );
-    token.ready();
-    assert_eq!(Synced::of(token), Synced::Yes);
-  }
-
-  /// A filesystem that Core did not list has no mount, but its spec
-  /// gives the mountpoint of the mount. A mountpoint that is in the
-  /// mountpoint of a different spec, or that contains it, is an
-  /// error of the specs.
-  #[test]
-  fn the_mountpoint_of_an_unlisted_filesystem_must_not_collide() {
-    let environment =
-      |spec: &str| -> &'static EnvironmentMountOptions {
-        Box::leak(Box::new(
-          EnvironmentMountOptions::parse(spec).unwrap(),
-        ))
-      };
-    let filesystem =
-      |mountpoint: &str| -> &'static FilesystemMountOptions {
-        Box::leak(Box::new(crate::tests::util::filesystem_options(
-          PathBuf::from(mountpoint),
-        )))
-      };
-    let mounts = [
-      Mount::Environment(environment(
-        "app/prod|kind=dir|mount=/mounts/app/prod",
-      )),
-      Mount::Filesystem(filesystem("/mounts/app-config")),
-    ];
-    let unlisted = |entries: &[(&str, &str)]| {
-      entries
-        .iter()
-        .map(|(spec, mountpoint)| {
-          (spec.to_string(), filesystem(mountpoint))
-        })
-        .collect::<Vec<_>>()
-    };
-    let refused = |entries: &[(&str, &str)]| {
-      unlisted_collisions(&mounts, &unlisted(entries))
-        .into_iter()
-        .map(|(what, _)| what)
-        .collect::<Vec<_>>()
-    };
-
-    // A place of its own.
-    assert!(refused(&[("billing", "/mounts/billing")]).is_empty());
-    assert!(
-      refused(&[
-        ("billing", "/mounts/billing"),
-        ("certs", "/mounts/certs")
-      ])
-      .is_empty()
-    );
-    // In the mountpoint of a mount, at it, or around it.
-    for mountpoint in [
-      "/mounts/app-config/billing",
-      "/mounts/app-config",
-      "/mounts",
-    ] {
-      assert_eq!(
-        refused(&[("billing", mountpoint)]),
-        ["filesystem spec billing mountpoint"],
-        "{mountpoint}"
-      );
-    }
-    assert_eq!(
-      refused(&[("billing", "/mounts/app")]),
-      ["filesystem spec billing mountpoint"]
-    );
-    // Two filesystems that Core did not list, at one place: each of
-    // the two specs is told.
-    assert_eq!(
-      refused(&[
-        ("billing", "/mounts/billing"),
-        ("certs", "/mounts/billing/certs"),
-        ("other", "/mounts/other")
-      ]),
-      [
-        "filesystem spec billing mountpoint",
-        "filesystem spec certs mountpoint"
-      ]
-    );
-    let told = unlisted_collisions(
-      &mounts,
-      &unlisted(&[(
-        "billing|local=/mounts/app-config/b",
-        "/mounts/app-config/b",
-      )]),
-    );
-    assert_eq!(told.len(), 1);
-    assert!(
-      told[0].1.contains("Refusing the filesystem spec 'billing|local=/mounts/app-config/b'")
-        && told[0].1.contains("\"/mounts/app-config/b\"")
-        && told[0].1.contains("the mountpoint \"/mounts/app-config\" of filesystem test"),
-      "{}",
-      told[0].1
-    );
-  }
 
   /// One pass of a scripted mount: what its sync does.
   pub(crate) type ScriptedPass<'a> =
@@ -1826,6 +2253,177 @@ pub(crate) mod tests {
       cicada_client::reqwest::StatusCode::FORBIDDEN,
       "Permission denied: this needs the 'secret:read' capability",
     )
+  }
+
+  /// After a refusal of Cicada, the refused marker gets the cause of
+  /// a pass with an error that a new try does not correct. The loop
+  /// tells it, for each kind of mount. Before a refusal,
+  /// [keep_mounted] tells that error, and the marker of the token
+  /// does not change. An error that a new try can correct does not
+  /// change it.
+  #[test]
+  fn an_error_that_no_try_corrects_replaces_the_refusal_of_cicada() {
+    let unrecoverable = || {
+      anyhow::anyhow!("holds \"default.conf\"")
+        .context(crate::filesystem::Unrecoverable)
+    };
+    let desc = "[ENV] Secret directory app/prod";
+
+    // No refusal before: the token does not change.
+    let token = crate::ready::Token::unreported("fresh");
+    tell_unrecoverable(token, desc, &unrecoverable());
+    assert_eq!(token.refusal(), None);
+
+    // After a refusal of Cicada: the error is the cause.
+    let token = crate::ready::Token::unreported("refused");
+    token.refused("Core refuses what the mount delivers");
+    tell_unrecoverable(token, desc, &anyhow::anyhow!("timeout"));
+    assert_eq!(
+      token.refusal().as_deref(),
+      Some("Core refuses what the mount delivers")
+    );
+    tell_unrecoverable(token, desc, &unrecoverable());
+    let cause = token.refusal().unwrap();
+    assert!(
+      cause.starts_with("[ENV] Secret directory app/prod: ")
+        && cause.contains("holds \"default.conf\""),
+      "{cause}"
+    );
+    // The words tell that Core refuses nothing: the error is on the
+    // device. A refusal of Core does not have them.
+    assert!(tells_unusable_target(&cause), "{cause}");
+    assert!(!tells_unusable_target(
+      "[ENV] Secret directory app/prod: Core refuses what the mount delivers (not granted, or gone) | 403"
+    ));
+    // The words count only at the end of the first part, which
+    // Periphery makes: an answer of Core can have each text.
+    assert!(!tells_unusable_target(&format!(
+      "[ENV] Secret directory app/prod: Core refuses what the mount delivers (not granted, or gone) | 404: {TARGET_UNUSABLE}"
+    )));
+    assert!(!tells_unusable_target(&format!(
+      "[ENV] Secret directory {TARGET_UNUSABLE}: Core refuses what the mount delivers (not granted, or gone) | 403"
+    )));
+
+    // In the loop: Cicada rejects the mount from its start, and
+    // gives the access afterwards. The first sync then stops with
+    // the error, and the loop tries again.
+    let ready = crate::ready::Token::unreported("late");
+    hook_runs_of(
+      ready,
+      vec![
+        Box::new(|_| Err(not_granted())),
+        Box::new(|_| {
+          let why = ready.refusal().expect("told of the refusal");
+          assert!(!why.contains("default.conf"), "{why}");
+          Err(unrecoverable())
+        }),
+        Box::new(|_| {
+          let why = ready.refusal().expect("told of the error");
+          assert!(
+            why.starts_with("[TEST] scripted: ")
+              && why.contains("holds \"default.conf\""),
+            "{why}"
+          );
+          Err(unrecoverable())
+        }),
+      ],
+      Revocation {
+        probe: || Err(not_granted()),
+        clear: |_: &mut SyncChanges| Ok(()),
+        cleared: false,
+        forget: || Ok(()),
+      },
+    )
+    .unwrap();
+  }
+
+  /// A refusal clears the target one time. After a pass that
+  /// possibly wrote to the target and then stopped with an error, a
+  /// new refusal clears the target again. Such a pass recorded a
+  /// change, or its error is not the answer to a request. An answer
+  /// of Core with an error comes before a write: the target stays as
+  /// the clear left it.
+  #[test]
+  fn a_refusal_after_a_pass_that_possibly_wrote_clears_again() {
+    use cicada_client::reqwest::StatusCode;
+    let failed = || {
+      crate::api::tests::core_answer(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Request failed",
+      )
+    };
+    let refused = || -> ScriptedPass<'static> {
+      Box::new(|_| Err(not_granted()))
+    };
+    // The clears of a mount: Core rejects the first pass, and the
+    // passes of `rest` come after it.
+    let clears_of = |rest: Vec<ScriptedPass<'_>>| {
+      let clears = std::cell::Cell::new(0);
+      let mut passes: Vec<ScriptedPass<'_>> = vec![refused()];
+      passes.extend(rest);
+      hook_runs(
+        passes,
+        Revocation {
+          probe: || Err(not_granted()),
+          clear: |_: &mut SyncChanges| {
+            clears.set(clears.get() + 1);
+            Ok(())
+          },
+          cleared: false,
+          forget: || Ok(()),
+        },
+      )
+      .unwrap();
+      clears.get()
+    };
+
+    // One more refusal: the target stays cleared.
+    assert_eq!(clears_of(vec![refused(), refused()]), 1);
+    // An answer of Core with an error.
+    assert_eq!(
+      clears_of(vec![Box::new(|_| Err(failed())), refused()]),
+      1
+    );
+    // An error on the device: the owner of a file cannot be set,
+    // and the file has the contents.
+    assert_eq!(
+      clears_of(vec![
+        Box::new(|_| Err(anyhow::anyhow!(
+          "Failed to set owner / mode of \".env\""
+        ))),
+        refused()
+      ]),
+      2
+    );
+    // An answer of Core with an error, after a write.
+    assert_eq!(
+      clears_of(vec![
+        Box::new(|changes| {
+          refill(changes)?;
+          Err(failed())
+        }),
+        refused()
+      ]),
+      2
+    );
+    // The change of that pass stays with the loop until a pass
+    // syncs. A subsequent pass with an answer of Core and no write
+    // does not count it again.
+    assert_eq!(
+      clears_of(vec![
+        Box::new(|changes| {
+          refill(changes)?;
+          Err(failed())
+        }),
+        refused(),
+        Box::new(|_| Err(failed())),
+        refused()
+      ]),
+      2
+    );
+    assert!(possibly_wrote(&anyhow::anyhow!("local"), false));
+    assert!(possibly_wrote(&failed(), true));
+    assert!(!possibly_wrote(&failed(), false));
   }
 
   /// A refill of an emptied target: its file written again.
@@ -2057,6 +2655,105 @@ pub(crate) mod tests {
     ));
   }
 
+  /// The environments of an environment mount do not have a
+  /// secret that `keys=` names. This is a revocation, as for a
+  /// `remote=` path that is not in its filesystem. The mount clears
+  /// its target one time, and the hooks run. The token of the mount
+  /// gets the cause. The mount fills the target again when the
+  /// secret is there. Core gave the full list of the secrets for the
+  /// error: the loop sends no second request to Core.
+  #[test]
+  fn a_secret_that_keys_names_and_cicada_does_not_have_clears_the_mount()
+   {
+    use std::cell::Cell;
+    let missing = || {
+      anyhow::Error::new(crate::environment::MissingSecrets::new(
+        "app/prod",
+        &["DB_USER".to_string()],
+      ))
+    };
+    assert!(!crate::api::refused(&missing()));
+    let (probes, clears) = (Cell::new(0), Cell::new(0));
+    let revocation = || Revocation {
+      probe: || {
+        probes.set(probes.get() + 1);
+        Ok(())
+      },
+      clear: |changes: &mut SyncChanges| {
+        clears.set(clears.get() + 1);
+        changes.remove_entry(Path::new(""), true);
+        Ok(())
+      },
+      cleared: false,
+      forget: || Ok(()),
+    };
+
+    let runs = hook_runs(
+      vec![
+        // The first sync of a new target: no hook.
+        Box::new(refill),
+        Box::new(|_| Err(missing())),
+        Box::new(|_| Err(missing())),
+        Box::new(refill),
+      ],
+      revocation(),
+    )
+    .unwrap();
+    assert_eq!(runs, 2, "the clear and the refill");
+    assert_eq!(clears.get(), 1, "one clear for the two passes");
+    assert_eq!(probes.get(), 0, "no second request to Core");
+
+    // Who waits for the mounts gets the cause, with the name.
+    let token = crate::ready::Token::reported("keys");
+    hook_runs_of(
+      token,
+      vec![Box::new(refill), Box::new(|_| Err(missing()))],
+      revocation(),
+    )
+    .unwrap();
+    let why = token.refusal().expect("the mount has a refusal");
+    assert!(
+      why.contains(
+        "the environments app/prod have no secret \"DB_USER\""
+      ),
+      "{why}"
+    );
+    // Core refuses nothing here: the words do not tell that it does.
+    assert!(
+      why.starts_with(
+        "[TEST] scripted: a secret that keys= names is missing | "
+      ),
+      "{why}"
+    );
+    assert_eq!(
+      refusal_words(&not_granted()).0,
+      "Core refuses what the mount delivers (not granted, or gone)"
+    );
+    assert_eq!(clears.get(), 2);
+    assert_eq!(probes.get(), 0);
+    // The refusal of the token tells the missing secret. A refusal
+    // of Core does not, also with the same words in its answer.
+    assert!(tells_missing_secret(&why));
+    assert!(!tells_missing_secret(&format!(
+      "[ENV] Environment file app: {} | 404 | {MISSING_SECRET}",
+      CORE_REFUSES.0
+    )));
+    assert!(!tells_missing_secret(MISSING_SECRET));
+
+    // A different error is not a revocation without the answer of
+    // Core.
+    let mut revoked = false;
+    assert!(matches!(
+      super::revocation(
+        &anyhow::anyhow!("boom"),
+        &mut revoked,
+        || Ok(()),
+        |_: &mut SyncChanges| Ok(()),
+      ),
+      Revoked::No
+    ));
+  }
+
   /// A mount's `remote=` path Core no longer serves (the grant on it
   /// went, the folder was deleted or renamed) is a revocation like
   /// its filesystem's: the target is cleared, the hooks run, and who
@@ -2156,7 +2853,9 @@ pub(crate) mod tests {
   /// token of the mount. If Periphery could not connect to Core, or
   /// if Core gave an error, the first sync of the mount stopped
   /// with an error. If Core does not have the `remote=` path, Core
-  /// rejects the mount.
+  /// rejects the mount. If Core cannot read a request of the mount,
+  /// the token has the cause as a refusal: a new try gets the same
+  /// answer.
   #[test]
   fn a_run_that_stopped_tells_its_result() {
     let token = || crate::ready::Token::unreported("billing");
@@ -2206,6 +2905,157 @@ pub(crate) mod tests {
       ),
       "{why}"
     );
+    assert!(!tells_cannot_read(&why));
+
+    // Core cannot read a request of the mount. The mount tries again
+    // when the link connects: a Core with a different version comes
+    // with a new connection.
+    use cicada_client::reqwest::StatusCode;
+    let unread = token();
+    assert!(stopped(
+      unread,
+      label,
+      &crate::api::tests::core_answer(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Unknown request type \"FindNodeMetadataWithPath\""
+      )
+    ));
+    assert_eq!(unread.failure(), None);
+    let why = unread.refusal().expect("Core cannot read the request");
+    assert!(
+      why.starts_with(&format!(
+        "Failed to mount filesystem billing | {CORE_CANNOT_READ} | "
+      )) && why.contains("FindNodeMetadataWithPath"),
+      "{why}"
+    );
+    assert!(tells_cannot_read(&why));
+    // The 422 of a proxy tells nothing of Core.
+    let proxy = token();
+    assert!(!stopped(
+      proxy,
+      label,
+      &cicada_client::answer_error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        b"unprocessable"
+      )
+    ));
+    assert_eq!(proxy.refusal(), None);
+    assert!(proxy.failure().is_some());
+  }
+
+  /// A mount that could not start waits before its next start. With
+  /// the websocket transport, the wait ends when the link connects
+  /// again, if a new connection can correct the error. A mount with
+  /// a request that Core cannot read has the link connected during
+  /// its full wait. The wait does not end before its time then.
+  #[test]
+  fn a_mount_waits_for_its_time_or_for_a_new_connection() {
+    use cicada_client::reqwest::StatusCode;
+    use std::cell::Cell;
+    let never = || false;
+    let always = || true;
+    // The wait itself. The link stays connected: the full time.
+    let started = Instant::now();
+    assert!(!sleep_unless_stopped(
+      Duration::from_millis(300),
+      &never,
+      &never,
+      Some(&always),
+    ));
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    // The link drops and connects again: the wait ends then.
+    let polls = Cell::new(0);
+    let reconnects = || {
+      polls.set(polls.get() + 1);
+      polls.get() != 2
+    };
+    let started = Instant::now();
+    assert!(!sleep_unless_stopped(
+      Duration::from_secs(30),
+      &never,
+      &never,
+      Some(&reconnects),
+    ));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // A mount that must stop ends the wait.
+    assert!(sleep_unless_stopped(
+      Duration::from_secs(30),
+      &always,
+      &never,
+      None,
+    ));
+
+    // The time between the first start of a mount and its second
+    // start. The first start stops with `error`.
+    let second_start_after =
+      |transport: Transport,
+       error: fn() -> anyhow::Error,
+       connected: &dyn Fn() -> bool| {
+        let token = crate::ready::Token::unreported("billing");
+        let first = Cell::new(None::<Instant>);
+        let between = Cell::new(None::<Duration>);
+        let gave_up = keep_mounted_with(
+          "filesystem billing",
+          transport,
+          token,
+          |_| match first.get() {
+            None => {
+              first.set(Some(Instant::now()));
+              Err(error())
+            }
+            Some(first) => {
+              between.set(Some(first.elapsed()));
+              token.stop();
+              Ok(())
+            }
+          },
+          |_| {},
+          connected,
+        );
+        assert!(!gave_up);
+        between.get().expect("the mount started two times")
+      };
+    let cannot_read = || {
+      crate::api::tests::core_answer(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Unknown request type \"FindNodeMetadataWithPath\"",
+      )
+    };
+    let other = || anyhow::anyhow!("409 Conflict");
+    // Core cannot read a request, and the link stays connected: the
+    // mount waits for its time (INITIAL_BACKOFF).
+    assert!(
+      second_start_after(Transport::Ws, cannot_read, &always)
+        >= INITIAL_BACKOFF
+    );
+    // The link connects again (a Core with a different version): the
+    // mount starts again then.
+    let polls = Cell::new(0);
+    let reconnects = || {
+      polls.set(polls.get() + 1);
+      polls.get() != 2
+    };
+    assert!(
+      second_start_after(Transport::Ws, cannot_read, &reconnects)
+        < INITIAL_BACKOFF
+    );
+    // A new connection does not correct a different error, and it
+    // tells nothing to a mount with the http transport.
+    for (transport, error) in [
+      (Transport::Ws, other as fn() -> anyhow::Error),
+      (Transport::Http, cannot_read),
+    ] {
+      let polls = Cell::new(0);
+      let reconnects = || {
+        polls.set(polls.get() + 1);
+        polls.get() != 2
+      };
+      assert!(
+        second_start_after(transport, error, &reconnects)
+          >= INITIAL_BACKOFF,
+        "{transport:?}"
+      );
+    }
   }
 
   /// The sync loop tells that Core rejects a mount before it clears
@@ -2444,6 +3294,31 @@ pub(crate) mod tests {
     assert!(synced);
     assert_eq!(pending, SyncChanges::default());
 
+    // A pass that made its target and did not complete: the changes
+    // stay for the next pass, without the record of the made target.
+    created(&mut pending, "c");
+    pending.made_target();
+    assert!(matches!(
+      pass(
+        &mut synced,
+        &mut pending,
+        Err(anyhow::anyhow!("boom")),
+        Transport::Ws,
+        false
+      ),
+      Pass::Failed { .. }
+    ));
+    assert_eq!(pending.written, 1);
+    assert!(!pending.made());
+    pending.made_target();
+    let Pass::Synced { changes, .. } =
+      pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false)
+    else {
+      panic!("expected a synced pass");
+    };
+    assert!(changes.made());
+    assert!(!pending.made());
+
     // Later passes: a change notifies, nothing changed does not.
     pending.record(
       Path::new("a"),
@@ -2608,9 +3483,10 @@ pub(crate) mod tests {
     ));
   }
 
-  /// Only a grant to another uid opens the root for traversal: a
-  /// tmpfs mount's `allow=` grants nothing (the kind ignores it), and
-  /// used to turn the root from 0700 to 0711 for no consumer.
+  /// Only a grant to a different uid opens the root for traversal. A
+  /// tmpfs mount with `allow=` gives no such grant: the parser
+  /// refuses the parameter there. Before, such a mount changed the
+  /// root from 0700 to 0711 for no consumer.
   #[test]
   fn only_real_grants_open_the_root() {
     use crate::options::MountKind;
@@ -2648,7 +3524,7 @@ pub(crate) mod tests {
     let env = |uid| EnvironmentMountOptions {
       uid,
       ..EnvironmentMountOptions::parse(&format!(
-        "app/prod|mount={}",
+        "app/prod|kind=file|mount={}",
         root.join("app/.env").display()
       ))
       .unwrap()
@@ -2801,6 +3677,78 @@ pub(crate) mod tests {
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
+  /// Periphery does not start a mount in the mountpoint of a
+  /// different mount, in each sequence of the two specs. The default
+  /// directory of an environment contains the default targets of its
+  /// child. Of two mounts with the same mountpoint, the first one of
+  /// the list stays. The cause names the two mounts and the
+  /// correction.
+  #[test]
+  fn a_mount_in_a_different_mount_is_refused() {
+    let environment = |spec: &str| {
+      Mount::Environment(Box::leak(Box::new(
+        EnvironmentMountOptions::parse(spec).unwrap(),
+      )))
+    };
+    let (parent, child) =
+      (environment("app"), environment("app/prod"));
+    for mounts in [[parent, child], [child, parent]] {
+      let nested = mounts
+        .iter()
+        .position(|mount| {
+          mount.label() == "secret directory app/prod"
+        })
+        .unwrap();
+      let cause = refusal(nested, &mounts).unwrap();
+      assert!(
+        cause.starts_with(
+          "Refusing to mount secret directory app/prod at "
+        ) && cause.ends_with(
+          " of secret directory app | give this mount a local= outside that mountpoint (a different secret= or configmap= for a Kubernetes object)"
+        ),
+        "{cause}"
+      );
+      assert_eq!(refusal(1 - nested, &mounts), None);
+    }
+    // The env file of the child is in the directory of the parent
+    // too.
+    let child_file = environment("app/prod|kind=file");
+    assert!(refusal(1, &[parent, child_file]).is_some());
+    assert!(refusal(0, &[child_file, parent]).is_some());
+    assert_eq!(refusal(0, &[parent, child_file]), None);
+    // The env file of the parent is a file: the targets of the child
+    // are not in it.
+    let parent_file = environment("app|kind=file");
+    for other in [child, child_file] {
+      for mounts in [[parent_file, other], [other, parent_file]] {
+        assert_eq!(refusal(0, &mounts), None);
+        assert_eq!(refusal(1, &mounts), None);
+      }
+    }
+    // The same mountpoint: the first one of the list stays.
+    let again = environment("app|uid=1000");
+    assert_eq!(refusal(0, &[parent, again]), None);
+    assert!(
+      refusal(1, &[parent, again])
+        .unwrap()
+        .starts_with("Refusing to mount secret directory app at ")
+    );
+    // A `local=` on the spec of the child is the correction.
+    let moved = environment("app/prod|local=app-prod");
+    assert_eq!(refusal(0, &[parent, moved]), None);
+    assert_eq!(refusal(1, &[parent, moved]), None);
+    // A filesystem with the name of the environment: its `remote=`
+    // folder is in the directory of the environment.
+    let folder = Mount::Filesystem(Box::leak(Box::new(
+      crate::tests::util::filesystem_options(
+        periphery_config().default_mount_root.join("app/conf"),
+      ),
+    )));
+    assert!(refusal(1, &[parent, folder]).is_some());
+    assert_eq!(refusal(0, &[parent_file, folder]), None);
+    assert_eq!(refusal(1, &[parent_file, folder]), None);
+  }
+
   /// The default env file of an environment and of its child sit
   /// in nested directories, but the mountpoints are the files, so
   /// neither contains the other. A directory mount does contain
@@ -2813,11 +3761,18 @@ pub(crate) mod tests {
     assert!(!nests(&parent_file, &child_file));
     assert!(!nests(&child_file, &parent_file));
 
-    // A filesystem named app1, or app1|kind=dir.
+    // A filesystem named app1, or the secret directory of the
+    // environment app1.
     let parent_dir = root.join("app1");
     assert!(nests(&child_file, &parent_dir));
     assert!(nests(&parent_file, &parent_dir));
     assert!(!nests(&parent_dir, &child_file));
+
+    // The default directory of the child is in the directory of
+    // its parent: the mount of the child is the nested one.
+    let child_dir = root.join("app1/prod");
+    assert!(nests(&child_dir, &parent_dir));
+    assert!(!nests(&parent_dir, &child_dir));
 
     // Duplicates nest too; the caller keeps the earlier one.
     assert!(nests(&child_file, &child_file));
@@ -2844,6 +3799,7 @@ pub(crate) mod tests {
         name: "app".into(),
         secret_type: "Opaque".into(),
         annotations: Vec::new(),
+        owners: Vec::new(),
       });
       Mount::Filesystem(Box::leak(Box::new(options)))
     };
@@ -2986,6 +3942,416 @@ pub(crate) mod tests {
       revocation(&not_granted(), &mut revoked, refused, clear),
       Revoked::Cleared(_)
     ));
+
+    // A clear that changed nothing on purpose (a directory that is
+    // possibly not the mount's own) is no failure: told with its
+    // cause, and not tried again for this refusal.
+    revoked = false;
+    let kept = |_: &mut SyncChanges| -> anyhow::Result<()> {
+      Err(anyhow::anyhow!("Not clearing \"/srv/app\"").context(Kept))
+    };
+    match revocation(&not_granted(), &mut revoked, refused, kept) {
+      Revoked::Kept(cause) => assert_eq!(
+        cause.root_cause().to_string(),
+        "Not clearing \"/srv/app\""
+      ),
+      other => panic!("{other:?}"),
+    }
+    assert!(revoked);
+    assert!(matches!(
+      revocation(&not_granted(), &mut revoked, refused, kept),
+      Revoked::AlreadyCleared
+    ));
+  }
+
+  /// A mount that ended with no cleanup of its own is cleared before
+  /// the process stops. Such a mount completed no sync, or it gave
+  /// up. The conditions are those of the clear after the time limit
+  /// of a shutdown: `clear=true`, a target that the mount set up,
+  /// and a target that is the mount's own if it is not in the mount
+  /// root. A mount that ended with its cleanup is not in the list.
+  #[test]
+  fn a_mount_that_ended_with_no_cleanup_is_cleared() {
+    let root =
+      crate::tests::util::temp_root("mount-clear-unfinished");
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    // A secret directory with a secret in it, as the mount of a
+    // previous start left it.
+    let made =
+      |name: &str, options: &str, set_up: bool, own: bool| {
+        let dir = root.join(name);
+        let mount: &'static EnvironmentMountOptions =
+          Box::leak(Box::new(
+            EnvironmentMountOptions::parse(&format!(
+              "app/prod|kind=dir|mount={}{options}",
+              dir.display()
+            ))
+            .unwrap(),
+          ));
+        if set_up {
+          crate::environment::ensure_target(mount).unwrap();
+        } else {
+          std::fs::create_dir_all(&dir).unwrap();
+        }
+        if own {
+          crate::environment::adopted_by_a_sync(&dir);
+        }
+        let secret = dir.join("DB_PASSWORD");
+        std::fs::write(&secret, "hunter2").unwrap();
+        (Mount::Environment(mount), secret)
+      };
+    // It completed no sync, or it gave up.
+    let stuck = made("stuck", "", true, true);
+    // It ended with its cleanup: not in the list.
+    let finished = made("finished", "", true, true);
+    // `clear=false` keeps the secrets.
+    let kept = made("kept", "|clear=false", true, true);
+    // It stopped before it set up its target.
+    let idle = made("idle", "", false, true);
+    // The directory of something else, with no record.
+    let foreign = made("foreign", "", true, false);
+
+    let unfinished = [&stuck, &kept, &idle, &foreign]
+      .map(|(mount, _)| mount.mountpoint().to_path_buf())
+      .into_iter()
+      .collect::<BTreeSet<_>>();
+    clear_unfinished_of(
+      &[stuck.0, finished.0, kept.0, idle.0, foreign.0],
+      &unfinished,
+    );
+    assert_eq!(read(&stuck.1), "");
+    assert_eq!(read(&finished.1), "hunter2");
+    assert_eq!(read(&kept.1), "hunter2");
+    assert_eq!(read(&idle.1), "hunter2");
+    assert_eq!(read(&foreign.1), "hunter2");
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// The stop clears a mount that did not start, if a previous start
+  /// made its target. The conditions: `clear=true`, and the mount
+  /// does not collide with a different mount. Of two mounts that
+  /// collide, the clear selects the same mount as a start. A mount
+  /// that collides with a mount that started is not cleared.
+  #[test]
+  fn a_mount_that_did_not_start_is_cleared() {
+    let root = crate::tests::util::temp_root("mount-not-started");
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    // A target that a previous start made, with a secret in it.
+    let left = |name: &str| {
+      let dir = root.join(name);
+      std::fs::create_dir_all(&dir).unwrap();
+      std::fs::write(dir.join("DB_PASSWORD"), "hunter2").unwrap();
+      crate::environment::adopted_by_a_sync(&dir);
+      dir.join("DB_PASSWORD")
+    };
+    let environment = |path: &Path, options: &str| {
+      Mount::Environment(Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&format!(
+          "app/prod|mount={}{options}",
+          path.display()
+        ))
+        .unwrap(),
+      )))
+    };
+    let filesystem = |path: &Path| {
+      Mount::Filesystem(Box::leak(Box::new(
+        FilesystemMountOptions::parse_unlisted(&format!(
+          "site|local={}",
+          path.display()
+        ))
+        .unwrap(),
+      )))
+    };
+
+    let cleared = left("cleared");
+    let site = left("site");
+    let kept = left("kept");
+    let started = left("started");
+    let started_sub = left("started/sub");
+    let outer = left("outer");
+    let inner = left("outer/inner");
+    let around = left("around");
+    let around_inner = left("around/inner");
+    let fuse = left("fuse");
+    // The directories of something else, with no record.
+    let foreign = root.join("foreign/app.conf");
+    std::fs::create_dir_all(root.join("foreign")).unwrap();
+    std::fs::write(&foreign, "theirs").unwrap();
+    let foreign_site = root.join("foreign-site/nginx.pid");
+    std::fs::create_dir_all(root.join("foreign-site")).unwrap();
+    std::fs::write(&foreign_site, "4242").unwrap();
+
+    let mounts = [
+      environment(&root.join("cleared"), ""),
+      filesystem(&root.join("site")),
+      environment(&root.join("kept"), "|clear=false"),
+      environment(&root.join("foreign"), ""),
+      // In the directory of a mount that started.
+      environment(&root.join("started/sub"), ""),
+      // The second mount of a mountpoint.
+      environment(&root.join("cleared"), "|clear=false"),
+      // Nested in a mount that keeps its files.
+      environment(&root.join("outer"), "|clear=false"),
+      environment(&root.join("outer/inner"), ""),
+      // A mount that started is in its directory.
+      environment(&root.join("around"), ""),
+      // A FUSE mount has no files to clear.
+      Mount::Filesystem(Box::leak(Box::new(
+        FilesystemMountOptions::parse_unlisted(&format!(
+          "site|kind=fuse|local={}",
+          root.join("fuse").display()
+        ))
+        .unwrap(),
+      ))),
+      // A tmpfs filesystem mount with a target that is not there, and
+      // one with the directory of something else.
+      filesystem(&root.join("missing")),
+      filesystem(&root.join("foreign-site")),
+    ];
+    let accepted = [
+      environment(&root.join("started"), ""),
+      environment(&root.join("around/inner"), ""),
+    ];
+    let selected = clear_not_started_of(&mounts, &accepted);
+    assert_eq!(
+      selected,
+      [root.join("cleared").as_path(), root.join("site").as_path()]
+    );
+    assert_eq!(read(&cleared), "");
+    assert_eq!(read(&site), "");
+    for file in [
+      &kept,
+      &started,
+      &started_sub,
+      &outer,
+      &inner,
+      &around,
+      &around_inner,
+      &fuse,
+    ] {
+      assert_eq!(read(file), "hunter2", "{file:?}");
+    }
+    assert_eq!(read(&foreign), "theirs");
+    assert_eq!(read(&foreign_site), "4242");
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// The clear of the mounts that did not start examines the
+  /// filesystem specs that Cicada did not list after a start of the
+  /// mounts. When no mount started, it examines each spec if
+  /// Periphery has a device. It examines nothing after an error of the
+  /// configuration, or of the mount root.
+  #[test]
+  fn the_clear_of_the_mounts_that_did_not_start_has_a_scope() {
+    use NotStarted::*;
+    // (started, root_failed, device)
+    for (inputs, scope) in [
+      ((true, false, true), Unlisted),
+      ((false, false, true), All),
+      // An error of the mount root.
+      ((false, true, true), Nothing),
+      // An error of the configuration, before the device.
+      ((false, false, false), Nothing),
+    ] {
+      let (started, root_failed, device) = inputs;
+      assert_eq!(
+        not_started_scope(started, root_failed, device),
+        scope,
+        "{inputs:?}"
+      );
+    }
+  }
+
+  /// Periphery reads the settings of the mount root when it starts.
+  /// A mode that is not an octal mode, a user that is not there, and
+  /// a group that is not there are errors. Empty values are the
+  /// defaults.
+  #[test]
+  fn the_settings_of_the_mount_root_are_read_at_the_start() {
+    assert_eq!(parse_root_perm("").unwrap(), None);
+    assert_eq!(parse_root_perm(" 0711 ").unwrap(), Some(0o711));
+    assert_eq!(parse_root_perm("0o750").unwrap(), Some(0o750));
+    for perm in ["rwx", "0799", "-1"] {
+      let e = parse_root_perm(perm).unwrap_err();
+      assert!(
+        format!("{e:#}").contains("Invalid default_mount_root_perm"),
+        "{perm}: {e:#}"
+      );
+    }
+    assert_eq!(root_owner("", "").unwrap(), (None, None));
+    assert_eq!(root_owner("root", "").unwrap(), (Some(0), Some(0)));
+    assert_eq!(
+      root_owner("root", "12345").unwrap(),
+      (Some(0), Some(12345))
+    );
+    assert_eq!(root_owner("", "root").unwrap(), (None, Some(0)));
+    assert!(root_owner("no-such-user-cicada", "").is_err());
+    assert!(root_owner("", "no-such-group-cicada").is_err());
+
+    // The check of the start finds each error.
+    let root = Path::new("/run/cicada");
+    check_root_settings(root, "0711", "root", "").unwrap();
+    for (root, perm, user, group) in [
+      (Path::new("run/cicada"), "", "", ""),
+      (root, "rwx", "", ""),
+      (root, "", "no-such-user-cicada", ""),
+      (root, "", "", "no-such-group-cicada"),
+    ] {
+      assert!(
+        check_root_settings(root, perm, user, group).is_err(),
+        "{root:?} {perm:?} {user:?} {group:?}"
+      );
+    }
+  }
+
+  /// The mounts that did not start, in the sequence of a start. When
+  /// Periphery stopped before it read the specs, these are each mount
+  /// of the configuration. After a start of the mounts, these are only
+  /// the filesystem specs with a filesystem that Cicada did not list.
+  /// A filesystem spec is read with the name that it gives. A spec
+  /// that Periphery cannot read gives no mount.
+  #[test]
+  fn the_mounts_that_did_not_start_are_the_mounts_with_no_thread() {
+    let root = &periphery_config().default_mount_root;
+    let filesystems = ["app", "gone|local=certs", "app|kind=nfs"];
+    let environments = ["app/prod", "app/prod|kind=file|mount=x.env"];
+    let paths = |mounts: Vec<Mount>| {
+      mounts
+        .iter()
+        .map(|mount| {
+          mount
+            .mountpoint()
+            .strip_prefix(root)
+            .unwrap()
+            .display()
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+    };
+    let unlisted: &[&str] = &["gone|local=certs"];
+
+    // The mounts started: only the spec of the filesystem that Cicada
+    // did not list.
+    assert_eq!(
+      paths(not_started(
+        NotStarted::Unlisted,
+        unlisted,
+        filesystems.into_iter(),
+        environments.into_iter(),
+      )),
+      ["gone/certs"]
+    );
+    // Periphery stopped before it read the specs.
+    assert_eq!(
+      paths(not_started(
+        NotStarted::All,
+        &[],
+        filesystems.into_iter(),
+        environments.into_iter(),
+      )),
+      ["app", "gone/certs", "app/prod", "x.env"]
+    );
+    assert!(
+      not_started(
+        NotStarted::Nothing,
+        unlisted,
+        filesystems.into_iter(),
+        environments.into_iter(),
+      )
+      .is_empty()
+    );
+  }
+
+  /// The thread of a mount tells if the mount ended with no cleanup
+  /// of its own. A mount with no run that ended has no cleanup, and a
+  /// run with an error has none. A run with no error ended with the
+  /// cleanup. The thread tells it also when it stops with a panic.
+  #[test]
+  fn the_thread_of_a_mount_tells_a_run_with_no_cleanup() {
+    let listed = |path: &Path| {
+      UNFINISHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(path)
+    };
+    let path = |name: &str| -> &'static Path {
+      Box::leak(
+        PathBuf::from(format!(
+          "/nonexistent/unfinished-{}/{name}",
+          std::process::id()
+        ))
+        .into_boxed_path(),
+      )
+    };
+    let failed = || -> anyhow::Result<()> {
+      Err(anyhow::anyhow!("Failed to set owner"))
+    };
+
+    // The record by itself.
+    let (started, stuck, ended, again) =
+      (path("started"), path("stuck"), path("ended"), path("again"));
+    drop(Unfinished::of(started));
+    {
+      let record = Unfinished::of(stuck);
+      assert!(record.run(|| Ok(())).is_ok());
+      assert!(record.run(failed).is_err());
+    }
+    {
+      let record = Unfinished::of(ended);
+      assert!(record.run(failed).is_err());
+      assert!(record.run(|| Ok(())).is_ok());
+    }
+    assert!(listed(started) && listed(stuck) && !listed(ended));
+    // A panic in a run that comes after a run with no error.
+    let unwound = std::panic::catch_unwind(|| {
+      let record = Unfinished::of(again);
+      let _ = record.run(|| Ok(()));
+      let _ = record.run(|| std::panic::resume_unwind(Box::new(())));
+    });
+    assert!(unwound.is_err() && listed(again));
+
+    // In the thread of a mount: the stop comes while the first sync
+    // has an error on each try, and after a run with no error.
+    let supervised =
+      |name: &str, result: fn() -> anyhow::Result<()>| {
+        let mountpoint = path(name);
+        let token = crate::ready::Token::unreported(name);
+        let record = Unfinished::of(mountpoint);
+        let gave_up = keep_mounted_with(
+          name,
+          Transport::Ws,
+          token,
+          |_| {
+            record.run(|| {
+              token.stop();
+              result()
+            })
+          },
+          |_| {},
+          &|| true,
+        );
+        drop(record);
+        (gave_up, listed(mountpoint))
+      };
+    assert_eq!(supervised("in-backoff", failed), (false, true));
+    assert_eq!(supervised("synced", || Ok(())), (false, false));
+    // A mount that gave up.
+    assert_eq!(
+      supervised("gave-up", || Err(
+        anyhow::anyhow!("is not a path inside the filesystem")
+          .context(crate::filesystem::Unrecoverable)
+      )),
+      (true, true)
+    );
+
+    let mut unfinished =
+      UNFINISHED.lock().unwrap_or_else(|e| e.into_inner());
+    for name in ["started", "stuck", "again", "in-backoff", "gave-up"]
+    {
+      unfinished.remove(path(name));
+    }
   }
 
   /// The shutdown-budget fallback used to clear every configured
@@ -3029,17 +4395,29 @@ pub(crate) mod tests {
     let own = root.join("secrets");
     let owned = spec(&own);
     crate::environment::ensure_target(owned).unwrap();
+    crate::environment::adopted_by_a_sync(&own);
     std::fs::write(own.join("DB_PASSWORD"), "hunter2").unwrap();
+
+    // A directory of something else that has files only: its ensure
+    // accepts it. No sync of this start wrote it, so it is not the
+    // mount's own.
+    let shared = root.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("app.conf"), "keep").unwrap();
+    let unexamined = spec(&shared);
+    crate::environment::ensure_target(unexamined).unwrap();
 
     clear_set_up(&[
       Mount::Environment(refused),
       Mount::Environment(spec(&idle)),
       Mount::Environment(owned),
+      Mount::Environment(unexamined),
     ]);
     assert_eq!(read(&foreign.join("nginx.conf")), "keep");
     assert_eq!(read(&foreign.join("conf.d/site.conf")), "keep");
     assert_eq!(read(&idle.join("A")), "keep");
     assert_eq!(read(&own.join("DB_PASSWORD")), "");
+    assert_eq!(read(&shared.join("app.conf")), "keep");
 
     std::fs::remove_dir_all(&root).unwrap();
   }

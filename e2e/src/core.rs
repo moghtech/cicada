@@ -60,6 +60,10 @@ pub struct CoreOptions {
   pub reachable_from_containers: bool,
   /// Appended to the config file (TOML), after the generated part.
   pub config_tail: String,
+  /// A Core binary that the harness runs, and not the binary of the
+  /// tree: an older Core, for a test of a device against it. `None`
+  /// runs the binary of the tree ([crate::binary]).
+  pub binary: Option<PathBuf>,
 }
 
 impl CoreOptions {
@@ -69,6 +73,7 @@ impl CoreOptions {
       port,
       reachable_from_containers: false,
       config_tail: String::new(),
+      binary: None,
     }
   }
 }
@@ -121,6 +126,9 @@ pub struct Core {
   database: String,
   http: Client,
   child: Child,
+  /// The Core binary, if it is not the binary of the tree
+  /// ([CoreOptions::binary]).
+  binary: Option<PathBuf>,
   /// The host-wide lock of the module, released after the database
   /// is dropped (fields drop after [Drop::drop]).
   _lock: HostLock,
@@ -148,6 +156,17 @@ impl Core {
       })
       .with_context(|| format!("clearing {}", scratch.display()))?;
     std::fs::create_dir_all(&scratch)?;
+    // The mount roots of the module's Peripheries, which are on a
+    // tmpfs and not in the scratch directory.
+    let roots = crate::periphery::mount_roots(&scratch);
+    make_removable(&roots);
+    std::fs::remove_dir_all(&roots)
+      .or_else(|e| {
+        (e.kind() == std::io::ErrorKind::NotFound)
+          .then_some(())
+          .ok_or(e)
+      })
+      .with_context(|| format!("clearing {}", roots.display()))?;
     let database = format!("cicada_e2e_{}", options.module);
     recreate_database(&database)?;
     let (bind_ip, address, container_address) =
@@ -182,7 +201,7 @@ impl Core {
     let config_path = scratch.join("core.config.toml");
     std::fs::write(&config_path, config)?;
     let log = std::fs::File::create(scratch.join("core.log"))?;
-    let child = spawn(&config_path, log)?;
+    let child = spawn(&config_path, log, options.binary.as_deref())?;
     let http =
       Client::builder().timeout(Duration::from_secs(30)).build()?;
     let mut core = Core {
@@ -193,6 +212,7 @@ impl Core {
       database,
       http,
       child,
+      binary: options.binary,
       _lock: lock,
     };
     let jwt = crate::wait::until(
@@ -208,6 +228,17 @@ impl Core {
     Ok(core)
   }
 
+  /// [Core::restart] with a different binary: `None` is the binary
+  /// of the tree. An older Core then becomes the Core of the tree on
+  /// the same config and database, as an upgrade does.
+  pub fn restart_with(
+    &mut self,
+    binary: Option<PathBuf>,
+  ) -> anyhow::Result<()> {
+    self.binary = binary;
+    self.restart()
+  }
+
   /// Stops Core and starts it again on the same config and
   /// database, as an upgrade or a restart does to the devices, and
   /// logs in again.
@@ -217,7 +248,11 @@ impl Core {
       .append(true)
       .create(true)
       .open(self.scratch.join("core.log"))?;
-    self.child = spawn(&self.scratch.join("core.config.toml"), log)?;
+    self.child = spawn(
+      &self.scratch.join("core.config.toml"),
+      log,
+      self.binary.as_deref(),
+    )?;
     let jwt = crate::wait::until(
       Duration::from_secs(60),
       Duration::from_millis(250),
@@ -448,8 +483,13 @@ fn tail(log: &str) -> String {
 fn spawn(
   config_path: &Path,
   log: std::fs::File,
+  binary: Option<&Path>,
 ) -> anyhow::Result<Child> {
-  let mut command = Command::new(crate::binary("ccore"));
+  let mut command = Command::new(
+    binary
+      .map(Path::to_path_buf)
+      .unwrap_or_else(|| crate::binary("ccore")),
+  );
   command.env_clear();
   command.envs(
     std::env::vars().filter(|(k, _)| !k.starts_with("CICADA_")),

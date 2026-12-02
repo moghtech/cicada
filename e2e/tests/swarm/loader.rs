@@ -29,10 +29,10 @@ services:
     image: {image}
     command: [".env", "--env", "app/prod"]
     secrets:
-      - cicada_onboarding_key
+      - app_onboarding_key
     environment:
       CICADA_ADDRESS: {address}
-      CICADA_ONBOARDING_KEY_FILE: /run/secrets/cicada_onboarding_key
+      CICADA_ONBOARDING_KEY_FILE: /run/secrets/app_onboarding_key
       CICADA_DEVICE_NAME: "app-{{{{.Task.ID}}}}"
       CICADA_EXIT_ON_CHANGE: "true"
       CICADA_LOGGING_ANSI: "false"
@@ -40,7 +40,7 @@ services:
       replicas: 2
 
 secrets:
-  cicada_onboarding_key:
+  app_onboarding_key:
     external: true
 "#
   )
@@ -131,7 +131,7 @@ fn loader_tasks_are_devices_of_their_own() {
     .manager
     .container
     .exec_with_stdin(
-      &["docker", "secret", "create", "cicada_onboarding_key", "-"],
+      &["docker", "secret", "create", "app_onboarding_key", "-"],
       onboarding_key.as_bytes(),
     )
     .unwrap();

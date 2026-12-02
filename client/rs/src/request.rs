@@ -1983,6 +1983,7 @@ pub(crate) mod tests {
       .read(crate::api::read::GetEnvironmentEnvFile {
         environments: vec![String::from("app")],
         local_only: false,
+        keys: Vec::new(),
       })
       .await
       .unwrap();

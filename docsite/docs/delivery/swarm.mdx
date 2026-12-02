@@ -6,22 +6,37 @@ Cicada can supply configuration and secrets to Swarm services with one of these 
 - [Files on a volume](#files-on-a-volume): The stack of an application contains a Periphery service. Periphery writes the files to a tmpfs volume on each node of the stack. Use this method if the application must read a change without a restart.
 - [Application loader](#application-loader): An application that contains the loader loads its configuration directly from the Cicada API.
 
-| Procedure          | Configuration on a node                                                                                                                        | How a change gets to the tasks                                                |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| Swarm secrets      | The manager nodes hold the mounts in memory. Other nodes get only the secrets needed by their tasks through Swarm's secret delivery mechanism. | A change hook restarts the service.                                           |
-| Files on a volume  | Each node where a task of the stack can start holds the mounts of the stack.                                                                   | Periphery updates the files. A change hook can send a signal or do a restart. |
-| Application loader | Each task holds its configuration in memory.                                                                                                   | The task stops, and Swarm starts a new task.                                  |
+| Procedure          | Devices in Cicada                                                                       | Configuration on a node                                                                                                                     | How a change gets to the tasks                                                                   |
+| ------------------ | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Swarm secrets      | One device for each manager node. These devices read the mounts of all the stacks.      | The manager nodes hold the mounts in memory. Other nodes get only the data needed by their tasks through Swarm's secret delivery mechanism. | Periphery restarts the services of a secret that has the label `cicada.restart`.                 |
+| Files on a volume  | One device for each node of a stack. These devices read only the mounts of that stack.  | Each node where a task of the stack can start holds the mounts of the stack.                                                                | Periphery updates the files on the local tmpfs. A change hook can send a signal or do a restart. |
+| Application loader | One device for each task. These devices read only the configuration of the application. | Each task holds its configuration in memory.                                                                                                | The task stops, and Swarm starts a new task.                                                     |
 
 Cicada Core can be run [on the swarm](../setup/index.mdx#deploy-on-docker-swarm) or externally.
 
-## Make the onboarding key and give access
+## Swarm secrets
 
-Make an [onboarding key](../setup/connect-devices.mdx#onboard-with-an-onboarding-key). The [groups](../access-control/index.md) of the key must give access to the environments and filesystems of the mounts. The examples on this page use the environment `app/prod` and the filesystem `app-config`.
+A Swarm secret with the `cicada` driver gives its source in its labels: an environment or a filesystem of Cicada. When a task starts, the manager gets the value from Periphery, and Swarm writes it to `/run/secrets` in the task.
+
+```mermaid
+flowchart LR
+  Core["Cicada Core"]
+  subgraph Swarm
+    P["Periphery secret driver\n(manager node)"]
+    P -->|secrets| T1["app task\n(node 1)"]
+    P -->|secrets| T2["app task\n(node 2)"]
+  end
+  Core <-->|websocket| P
+```
+
+### 1. Make the onboarding key and give access
+
+The Periphery of each manager node is one device. These devices read the sources of the secrets for all the stacks of the swarm. Make one [onboarding key](../setup/connect-devices.mdx#onboard-with-an-onboarding-key) for the manager nodes. The [groups](../access-control/index.md) of the key must give access to each environment and each filesystem that is the source of a secret. The examples on this page use the environment `app/prod` and the filesystem `app-config`.
 
 ```hcl title="main.tf"
 resource "cicada_onboarding_key" "swarm" {
-  name   = "swarm-nodes"
-  groups = ["apps"] # the devices of the nodes are in this group
+  name   = "swarm-managers"
+  groups = ["swarm"] # the devices of the manager nodes are in this group
 }
 
 resource "cicada_environment" "app" {
@@ -50,9 +65,10 @@ resource "cicada_filesystem_folder" "app_config" {
   }
 }
 
-resource "cicada_policy" "apps" {
-  name         = "apps"
-  groups       = ["apps"]
+# The sources of all the secrets that have the `cicada` driver.
+resource "cicada_policy" "swarm" {
+  name         = "swarm"
+  groups       = ["swarm"]
   roles        = ["reader"]
   environments = [cicada_environment.prod.id]
   filesystems  = [cicada_filesystem.app_config.id]
@@ -70,26 +86,12 @@ Then put the key in a swarm secret.
 printf '%s' 'O_..._O' | docker secret create cicada_onboarding_key -
 ```
 
-A node that you add to the swarm subsequently onboards with the same key. The key must not be expired at that time.
+- Each stack of the swarm can get all that these devices can read in Cicada. Give the group access only to the sources of these secrets.
+- A manager node that you add to the swarm subsequently onboards with the same key. The key must not be expired at that time.
 
-## Swarm secrets
+### 2. Deploy the secret driver
 
-Swarm services depend on secrets with the `cicada` driver plus a [mounted file path](./mounts.md). When a task starts, the manager gets the contents of the file from Periphery, and Swarm writes them to `/run/secrets` in the task. [`service=` change hook](./change-hooks.md#service-restart-or-signal-a-swarm-service) can restart services when the files change.
-
-```mermaid
-flowchart LR
-  Core["Cicada Core"]
-  subgraph Swarm
-    P["Periphery, the secret driver (manager node)"] --> M["Swarm manager"]
-    M -->|secrets| T1["app task\n(node 1)"]
-    M -->|secrets| T2["app task\n(node 2)"]
-  end
-  Core <-->|websocket| P
-```
-
-### 1. Deploy the secret driver
-
-Get the stack file. Set `CICADA_ADDRESS`, the [mounts](./mounts.md), and the hooks. Then deploy the stack.
+Get the stack file and set `CICADA_ADDRESS`. Periphery reads the onboarding key from the swarm secret of step 1. Then deploy the stack.
 
 ```bash
 wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/periphery.stack.yaml
@@ -100,12 +102,10 @@ services:
   cperiphery:
     environment:
       CICADA_ADDRESS: https://cicada.example.com
-      CICADA_ENVIRONMENTS: "app/prod|kind=dir"
-      CICADA_FILESYSTEMS: "app-config|env=app/prod"
-      # Restart the service 'app' of the stack 'my-stack' when the two mounts change.
-      CICADA_HOOKS: "app/prod,app-config|service=my-stack_app"
       # This Periphery acts as a swarm secret driver
       CICADA_SWARM_SECRET_DRIVER: cicada
+      # The onboarding key, from the swarm secret of step 1
+      CICADA_ONBOARDING_KEY_FILE: /run/secrets/cicada_onboarding_key
 ```
 
 ```bash
@@ -122,9 +122,9 @@ import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
 />
 ```
 
-### 2. Use the secrets in a stack
+### 3. Use the secrets in a stack
 
-In the stack of an application, give each secret the name of the driver and the label `cicada.file: <mounted path>` (see below). A relative path starts at `/run/cicada`. With `kind=dir`, each secret of an environment is one file. Without `kind=dir`, the environment is one file (`app/prod/.env`).
+In the stack of an application, give each secret the name of the driver and the labels of its source.
 
 ```yaml title="app.stack.yaml"
 services:
@@ -145,19 +145,32 @@ secrets:
   db_password:
     driver: cicada
     labels:
-      cicada.file: app/prod/DB_PASSWORD # /run/cicada/app/prod/DB_PASSWORD
+      cicada.environment: app/prod
+      cicada.secret: DB_PASSWORD
+      # Restart the services that use this secret when its value changes.
+      cicada.restart: "true"
   app_config:
     driver: cicada
     labels:
-      cicada.file: app-config/config.yaml # /run/cicada/app-config/config.yaml
+      cicada.filesystem: "app-config|env=app/prod"
+      cicada.file: config.yaml
+      cicada.restart: "true"
 ```
 
 ```bash
 docker stack deploy -c app.stack.yaml my-stack
 ```
 
+| Label                | Value                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cicada.environment` | The environments of the secret: `app/prod`, or `base,app/prod`. Optional [mount options](./mounts.md#environment-spec-parameters): `keys=`, `sync=`, and `transport=`. `keys=` is for the `.env` file, which then has only the secrets that you name: `app/prod\|keys=DB_PASSWORD,DB_USER`. If the environments do not have one of them, the driver gives no value for the secret until the secret is there. |
+| `cicada.secret`      | With `cicada.environment`: the name of one secret. Without this label, the value is the `.env` file of the environments. Do not give this label together with `keys=`.                                                                                                                                                                                                                                       |
+| `cicada.filesystem`  | The filesystem of the secret: `app-config\|env=app/prod`. Optional [mount options](./mounts.md#filesystem-spec-parameters): `remote=`, `env=`, `interpolated=`, `sync=`, and `transport=`.                                                                                                                                                                                                                   |
+| `cicada.file`        | With `cicada.filesystem`: the path of a file in the filesystem.                                                                                                                                                                                                                                                                                                                                              |
+| `cicada.restart`     | `"true"`: Periphery restarts each service that uses the secret when the secret gets a new value. Periphery uses the socket of the container engine, which the stack file gives to it. Optional hook options after `true`: [`debounce=`, `retries=`](./change-hooks.md#common-parameters), and [`timeout=`](./change-hooks.md#service-restart-or-signal-a-swarm-service). Example: `"true\|debounce=30s"`.    |
+
 :::warning
-Deploy the stack of the secret driver before the stacks that use it. Swarm makes a secret only if the engine of the manager can find its driver. If Periphery did not start on the manager, `docker stack deploy` gives the error `plugin "cicada" not found`.
+Deploy the stack of the secret driver before the stacks that use it. Swarm makes a secret only if the engine of the manager can find its driver. If Periphery did not start on a manager node, `docker stack deploy` gives the error `plugin "cicada" not found`.
 :::
 
 ```mermaid
@@ -178,19 +191,15 @@ sequenceDiagram
 
 #### Additional notes
 
-- If a task does not start, `docker service ps --no-trunc` shows `unable to get secret from secret store` for the task. `docker service logs cicada_cperiphery` shows the cause.
-- Each service of the swarm can use each file of the driver. The driver is not an access control.
-- Swarm sets the owner and the mode of the file in the task. Set `uid`, `gid`, and `mode` in the `secrets` entry of the service.
+- If a task does not start, `docker service ps --no-trunc` shows `unable to get secret from secret store` for the task. `docker service logs cicada_cperiphery` shows the cause. This log also has a warning for each secret with labels that are not correct.
+- Swarm is responsible for handing the file to the task. Set `uid`, `gid`, and `mode` in the `secrets` entry of the service to make it available to the container user.
 - A task in operation keeps its secrets until it stops, also after you remove the access in Cicada.
 
 #### Availability
 
-A task with such a secret can start only if the Periphery of the leader gives the secret.
-
-- Periphery must operate on each manager node. A manager with the availability `drain` gets no task of the stack. On such a manager, start Periphery with [Docker Compose](../setup/connect-devices.mdx#run-periphery-with-docker-compose) or as the [binary](../setup/connect-devices.mdx#run-the-binary-directly), with the same settings given in the stack file.
-- If Cicada is not available, Periphery continues to give the contents that it has already synced. But a Periphery task that _starts_ during this time has not synced any files, so new tasks for the applications cannot start. Stagger rollouts of Cicada Core and Periphery to prevent this.
-- A mount with an error stops only the secrets of that mount. The Periphery task is unhealthy if Cicada rejects the device, if a mount option is incorrect, or if no mount gets its files. Swarm then restarts the task. `docker service logs cicada_cperiphery` shows the cause.
-- Periphery tries a mount with an error again, but it looks for a filesystem only when it starts. After you give access to a filesystem, do `docker service update --force cicada_cperiphery`.
+- Periphery must operate on each manager node. A manager with the availability `drain` gets no task of the stack. On such a manager, start Periphery with [Docker Compose](../setup/connect-devices.mdx#run-periphery-with-docker-compose) or as the [binary](../setup/connect-devices.mdx#run-the-binary-directly), with the same settings given in the stack file. Set the onboarding key in `CICADA_ONBOARDING_KEY`, because this Periphery cannot read the swarm secret.
+- If Cicada Core is not available, Periphery continues to give the contents that it has already synced. But a Periphery task that _starts_ during this time has not synced any files, so new tasks for the applications cannot start. Stagger rollouts of Cicada Core and Periphery to prevent this.
+- If a secret gets a new value while no Periphery operates in the swarm, the services do not restart.
 
 ## Files on a volume
 
@@ -217,9 +226,43 @@ flowchart LR
 
 With `mode: global`, each node of the swarm gets a Periphery task and the files of the stack. To keep the stack on a group of nodes, give the application and Periphery the same placement constraints. Only the nodes of the group then get a Periphery task, a device in Cicada, and the files.
 
+### Make the onboarding key and give access
+
+The Periphery of each node of a stack is one device. Make one [onboarding key](../setup/connect-devices.mdx#onboard-with-an-onboarding-key) for each stack. The [groups](../access-control/index.md) of the key must give access only to the mounts of the stack. A node of the stack then has a device key that can read only these mounts. The example uses the environment and the filesystem of the [first example](#1-make-the-onboarding-key-and-give-access).
+
+```hcl title="main.tf"
+resource "cicada_onboarding_key" "my_stack" {
+  name   = "my-stack"
+  groups = ["my-stack"] # the devices of the nodes of this stack are in this group
+}
+
+# Only the environments and the filesystems of the mounts of this stack.
+resource "cicada_policy" "my_stack" {
+  name         = "my-stack"
+  groups       = ["my-stack"]
+  roles        = ["reader"]
+  environments = [cicada_environment.prod.id]
+  filesystems  = [cicada_filesystem.app_config.id]
+}
+
+output "my_stack_onboarding_key" {
+  value     = cicada_onboarding_key.my_stack.private_key
+  sensitive = true
+}
+```
+
+Then put the key in the swarm secret `my-stack_onboarding_key`. The stack file reads the key from this secret. For a stack with a different name, replace `my-stack` with that name.
+
+```bash
+printf '%s' 'O_..._O' | docker secret create my-stack_onboarding_key -
+```
+
+- Do not use the onboarding key of the [secret driver](#1-make-the-onboarding-key-and-give-access) for a stack. Each node of the stack then gets the access of the manager nodes.
+- A node that you add to the stack subsequently onboards with the same key. The key must not be expired at that time.
+
 ### Deploy Periphery to each node
 
-The stack file contains the application and Periphery. It starts one Periphery task on each node of the stack. Each task writes the mounts to a tmpfs volume on its node. Each node onboards as a different device with an onboarding key from a swarm secret.
+The stack file contains the application and Periphery. It starts one Periphery task on each node of the stack. Each task writes the mounts to a tmpfs volume on its node. Each node onboards as a different device with the onboarding key of the stack.
 
 Get the stack file. Set `CICADA_ADDRESS` and the [mounts](./mounts.md). Replace the `app` service with the services of the stack. Then deploy the stack with the name `my-stack`. If you use a different name, change each `my-stack` in the file.
 
@@ -232,7 +275,7 @@ services:
   cperiphery:
     environment:
       CICADA_ADDRESS: https://cicada.example.com
-      CICADA_ENVIRONMENTS: "app/prod|kind=dir|clear=false"
+      CICADA_ENVIRONMENTS: "app/prod|clear=false"
       CICADA_FILESYSTEMS: "app-config|env=app/prod|clear=false"
 ```
 
@@ -251,7 +294,7 @@ docker stack deploy -c cicada/periphery.volume.stack.yaml my-stack
 #### Additional notes
 
 - Keep `clear=false` on each mount. The files then stay available while Swarm replaces a Periphery task.
-- A Periphery task is [healthy](../setup/connect-devices.mdx#healthcheck) after each mount completes its first sync. If Cicada rejects the device or one of the mounts, the task stays unhealthy, and Swarm restarts it. `docker service logs my-stack_cperiphery` shows the cause.
+- A Periphery task is [healthy](../setup/connect-devices.mdx#healthcheck) after each mount completes its first sync. If Cicada rejects the device or one of the mounts, the task stays unhealthy, and Swarm restarts it. The same occurs if a secret that `keys=` names is missing. `docker service logs my-stack_cperiphery` shows the cause.
 - Each node is a different device in Cicada, and the key of the device is in the `keys` volume of the node. If you remove a node or its volume, delete the device in Cicada.
 
 ### Supply the mounts to services
@@ -293,7 +336,7 @@ services:
       - default
       - swarm-proxy
     environment:
-      CICADA_ENVIRONMENTS: "app/prod|kind=dir|clear=false"
+      CICADA_ENVIRONMENTS: "app/prod|clear=false"
       CICADA_FILESYSTEMS: "app-config|env=app/prod|clear=false"
       # One restart of the service 'app' of the stack 'my-stack' for each group of changes to the two mounts.
       CICADA_HOOKS: "app/prod,app-config|service=my-stack_app"
@@ -356,15 +399,43 @@ services:
 
 An application that contains the [loader](./application-loader.md) loads its configuration directly from Cicada. Periphery and a volume are not necessary. With [`CICADA_EXIT_ON_CHANGE`](./application-loader.md#change-notifications), the application stops when its configuration changes. Swarm then starts a new task with the new configuration.
 
+Each task is one device. Make one [onboarding key](../setup/connect-devices.mdx#onboard-with-an-onboarding-key) for the application, and put it in a swarm secret. The [groups](../access-control/index.md) of the key must give access only to the configuration that the application loads. The example uses the environment of the [first example](#1-make-the-onboarding-key-and-give-access).
+
+```hcl title="main.tf"
+resource "cicada_onboarding_key" "app" {
+  name   = "app-tasks"
+  groups = ["app-tasks"] # the devices of the tasks are in this group
+  # Each task is a new device. Cicada deletes the device of a task that stopped.
+  device_delete_after_disconnect_secs = 15 * 60
+}
+
+# Only the configuration that the application loads.
+resource "cicada_policy" "app_tasks" {
+  name         = "app-tasks"
+  groups       = ["app-tasks"]
+  roles        = ["reader"]
+  environments = [cicada_environment.prod.id]
+}
+
+output "app_onboarding_key" {
+  value     = cicada_onboarding_key.app.private_key
+  sensitive = true
+}
+```
+
+```bash
+printf '%s' 'O_..._O' | docker secret create app_onboarding_key -
+```
+
 ```yaml title="app.stack.yaml"
 services:
   app:
     image: your-org/app
     secrets:
-      - cicada_onboarding_key
+      - app_onboarding_key
     environment:
       CICADA_ADDRESS: https://cicada.example.com
-      CICADA_ONBOARDING_KEY_FILE: /run/secrets/cicada_onboarding_key
+      CICADA_ONBOARDING_KEY_FILE: /run/secrets/app_onboarding_key
       # Each task is a different device.
       CICADA_DEVICE_NAME: "app-{{.Task.ID}}"
       # Stop when the configuration changes. Swarm then starts a task with the new configuration.
@@ -373,9 +444,10 @@ services:
       replicas: 2
 
 secrets:
-  cicada_onboarding_key:
+  app_onboarding_key:
     external: true
 ```
 
-- Each task onboards as a new device, the same as a pod [on Kubernetes](./kubernetes.md#application-loader). The device of the previous task stays in Cicada. Set [delete after disconnect](../setup/connect-devices.mdx#ephemeral-devices) on the onboarding key to remove these devices.
+- Each task onboards as a new device, the same as a pod [on Kubernetes](./kubernetes.md#application-loader). The onboarding key must not be expired when a task starts.
+- Without [delete after disconnect](../setup/connect-devices.mdx#ephemeral-devices) on the onboarding key, the device of each previous task stays in Cicada.
 - All tasks receive a change at the same time. As a result, all replicas of a service stop at the same time.

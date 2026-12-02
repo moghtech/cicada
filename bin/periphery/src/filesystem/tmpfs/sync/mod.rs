@@ -33,9 +33,10 @@ mod push;
 
 use crate::filesystem::{
   safe::{Dir, Hashed, Kind, MOVE_TMP_PREFIX, read_file},
-  target::Target,
+  target::{Target, on_tmpfs},
 };
 pub use base::base_file_name;
+pub(crate) use base::has_base;
 
 use fetch::ContentCache;
 
@@ -486,6 +487,13 @@ impl<'a> Syncer<'a> {
           mount_root,
           self.uid,
           self.gid,
+          // A file that the pass writes. The pass does not write
+          // a file that Core could not send.
+          &|rel| {
+            tree.nodes.get(rel).is_some_and(|remote| {
+              remote.node.kind == NodeKind::File && !remote.unfetched
+            })
+          },
         )?;
         self.restore_base(fresh, Reached::Tree(&root));
         let base = match &self.base {
@@ -600,6 +608,12 @@ impl<'a> Syncer<'a> {
         // A kept file (the app's own edit) is no change for the
         // hooks either: the app made it.
         if !keep {
+          // The spec names this file, so the pass writes it also
+          // when it had contents of the operator. From here on the
+          // file is the file of the mount: a write that stops with
+          // an error (the owner cannot be set) leaves the contents
+          // in the file, and a clear must remove them.
+          crate::filesystem::owned::claim(&target);
           let outcome = apply::apply_file(
             self.options,
             &target,
@@ -627,6 +641,9 @@ impl<'a> Syncer<'a> {
 
         self.base = Some(Remote::File(node));
         self.persist_base(Reached::File(&target));
+        // Each pass makes sure of the record: the write can make a
+        // new file.
+        crate::filesystem::owned::adopt(&target);
       }
     }
 
@@ -642,21 +659,30 @@ impl<'a> Syncer<'a> {
     fields(filesystem = self.options.name)
   )]
   pub fn flush(&mut self) -> anyhow::Result<()> {
+    self.flush_with(&mut Core)
+  }
+
+  /// [Syncer::flush] against `cicada`.
+  fn flush_with(
+    &mut self,
+    cicada: &mut dyn Cicada,
+  ) -> anyhow::Result<()> {
     if !self.options.rw {
       return Ok(());
     }
-    match (&self.base, Core.fetch(self.options, &mut self.cache)?) {
+    let options = self.options;
+    let mountpoint = &options.local_mountpoint;
+    match (&self.base, cicada.fetch(options, &mut self.cache)?) {
       (Some(Remote::Tree(base)), Some(Remote::Tree(remote))) => {
-        let root = super::resolve_target(self.options)?
-          .open_dir()
-          .with_context(|| {
-            format!(
-              "Failed to open mountpoint {:?}",
-              self.options.local_mountpoint
-            )
-          })?;
+        let root =
+          super::resolve_target(options)?.open_dir().with_context(
+            || format!("Failed to open mountpoint {mountpoint:?}"),
+          )?;
+        if !flushes(&root, mountpoint)? {
+          return Ok(());
+        }
         self.push_tree(
-          &mut Core,
+          cicada,
           &root,
           Some(&base.nodes),
           &remote,
@@ -664,8 +690,11 @@ impl<'a> Syncer<'a> {
         )?;
       }
       (Some(Remote::File(base)), Some(Remote::File(remote))) => {
-        let target = super::resolve_target(self.options)?;
-        self.push_file(&mut Core, Some(base), &remote, &target)?;
+        let target = super::resolve_target(options)?;
+        if !flushes(&target.parent, mountpoint)? {
+          return Ok(());
+        }
+        self.push_file(cicada, Some(base), &remote, &target)?;
       }
       _ => {}
     }
@@ -774,6 +803,22 @@ impl<'a> Syncer<'a> {
     );
     cicada.push(self.options, remote, ops, read)
   }
+}
+
+/// Tells if the last push can read the target in (or at) `dir`:
+/// only on a tmpfs, the same as a clear. When the tmpfs of a mount is
+/// gone, the directory below it has files that are not the files of
+/// the mount. The push must not send them to Cicada, and it must not
+/// delete the files of the mount in Cicada.
+fn flushes(dir: &Dir, mountpoint: &Path) -> anyhow::Result<bool> {
+  let ram = on_tmpfs(dir.as_file())
+    .with_context(|| format!("Failed to statfs {mountpoint:?}"))?;
+  if !ram {
+    warn!(
+      "[TMPFS] {mountpoint:?} is not on a tmpfs, skipping the final push of local changes | the tmpfs of the mount is gone, and what is at its path is not the mount's"
+    );
+  }
+  Ok(ram)
 }
 
 /// What a pass asks of Cicada: the tree, fetched ([fetch::fetch]),
@@ -915,6 +960,346 @@ mod tests {
     }
   }
 
+  /// A Cicada with one file, for a mount of that file. It keeps what
+  /// a pass pushes.
+  struct ServedFile<'a>(&'a dyn Fn() -> RemoteNode, Vec<String>);
+
+  impl Cicada for ServedFile<'_> {
+    fn fetch(
+      &mut self,
+      _: &FilesystemMountOptions,
+      _: &mut ContentCache,
+    ) -> anyhow::Result<Option<Remote>> {
+      Ok(Some(Remote::File((self.0)())))
+    }
+
+    fn push(
+      &mut self,
+      _: &FilesystemMountOptions,
+      _: &RemoteTree,
+      ops: Vec<Op>,
+      _: push::ReadLocal,
+    ) -> anyhow::Result<push::PushOutcome> {
+      self.1.extend(ops.iter().map(|op| format!("{op:?}")));
+      Ok(push::PushOutcome::default())
+    }
+  }
+
+  /// The first pass on a directory that is not the directory of the
+  /// mount examines it with the files of the filesystem. The files of
+  /// a previous start are files of the filesystem, and the pass
+  /// writes them. A file with contents that the filesystem does not
+  /// have stops the pass before it changes the directory. A file
+  /// that Core could not send is not a file that the pass writes.
+  #[test]
+  fn the_first_pass_examines_a_directory_with_the_files_of_the_filesystem()
+   {
+    let base = temp_root("examined");
+    if !on_tmpfs(Dir::open(&base).unwrap().as_file()).unwrap() {
+      eprintln!("the temp dir is no tmpfs, which the mount needs");
+      std::fs::remove_dir_all(&base).unwrap();
+      return;
+    }
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let tree = || RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("a.txt"), remote(file(0o600, "secret a"), 2)),
+        (PathBuf::from("sub"), remote(folder(), 3)),
+        (
+          PathBuf::from("sub/b.txt"),
+          remote(file(0o600, "secret b"), 4),
+        ),
+      ]),
+    };
+    let pass = |mountpoint: &Path, tree: &dyn Fn() -> RemoteTree| {
+      let options = FilesystemMountOptions {
+        rw: false,
+        ..options(mountpoint.to_path_buf())
+      };
+      let mut cicada = Served {
+        tree,
+        pushed: Vec::new(),
+      };
+      Syncer::new(&options, uid, gid)
+        .sync_with(&mut cicada, &mut SyncChanges::default())
+        .map(|_| ())
+    };
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+
+    // The files of a previous start, with no record: Periphery
+    // could not write one.
+    let previous = base.join("previous");
+    std::fs::create_dir_all(previous.join("sub")).unwrap();
+    std::fs::write(previous.join("a.txt"), "old a").unwrap();
+    std::fs::write(previous.join("sub/b.txt"), "old b").unwrap();
+    pass(&previous, &tree).unwrap();
+    assert_eq!(read(previous.join("a.txt")), "secret a");
+    assert_eq!(read(previous.join("sub/b.txt")), "secret b");
+    assert!(base.join(".previous.cicada-mount").is_file());
+
+    // One file more, which the filesystem does not have.
+    let foreign = base.join("foreign");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join("a.txt"), "old a").unwrap();
+    std::fs::write(foreign.join("nginx.pid"), "4242").unwrap();
+    let err = pass(&foreign, &tree).unwrap_err();
+    assert!(
+      err
+        .downcast_ref::<crate::filesystem::Unrecoverable>()
+        .is_some()
+        && format!("{err:#}").contains(
+          "holds \"nginx.pid\", a file with contents that the filesystem does not have"
+        ),
+      "{err:#}"
+    );
+    assert_eq!(read(foreign.join("a.txt")), "old a");
+    assert_eq!(read(foreign.join("nginx.pid")), "4242");
+    assert!(!base.join(".foreign.cicada-mount").exists());
+
+    // A file that Core could not send: the pass does not write it,
+    // so a file with contents at its path is not a file of the
+    // mount.
+    let large = base.join("large");
+    std::fs::create_dir_all(&large).unwrap();
+    std::fs::write(large.join("big.bin"), "theirs").unwrap();
+    let unsent = || RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([(
+        PathBuf::from("big.bin"),
+        unfetched(0o600, 2),
+      )]),
+    };
+    assert!(pass(&large, &unsent).is_err());
+    assert_eq!(read(large.join("big.bin")), "theirs");
+
+    crate::tests::util::remove_tree(&base).unwrap();
+  }
+
+  /// A file target that is not in the mount root is the file of the
+  /// mount from the write of its first sync. Before that, a clear
+  /// does not change a file that the operator made. After that, a
+  /// clear removes the contents, also in the next start of
+  /// Periphery. A write that stops after it wrote the contents makes
+  /// the file the file of the mount all the same.
+  #[test]
+  fn a_file_target_is_cleared_only_when_it_is_the_mounts_own() {
+    let base = temp_root("own-file-target");
+    if !on_tmpfs(Dir::open(&base).unwrap().as_file()).unwrap() {
+      eprintln!(
+        "the temp dir is no tmpfs, which a file target needs"
+      );
+      std::fs::remove_dir_all(&base).unwrap();
+      return;
+    }
+    let mountpoint = base.join("leaf.pem");
+    std::fs::write(&mountpoint, "HAND").unwrap();
+    let options = FilesystemMountOptions {
+      rw: false,
+      ..options(mountpoint.clone())
+    };
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let node = || remote(file(0o600, "from cicada"), 2);
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    let target = || {
+      Target::resolve(
+        &mountpoint,
+        &periphery_config().default_mount_root,
+      )
+      .unwrap()
+    };
+    let syncer =
+      std::cell::RefCell::new(Syncer::new(&options, uid, gid));
+
+    // Cicada rejects the mount from its start: no clear changes the
+    // file of the operator.
+    let mut changes = SyncChanges::default();
+    let kept = super::super::clear_revoked(
+      &options,
+      &syncer,
+      uid,
+      gid,
+      &mut changes,
+    )
+    .unwrap_err();
+    assert!(
+      kept.downcast_ref::<crate::mount::Kept>().is_some(),
+      "{kept:#}"
+    );
+    assert!(!super::super::clear::clear(&mountpoint));
+    assert_eq!(read(&mountpoint), "HAND");
+
+    // The sync writes the file that the spec names, and the record
+    // is adjacent to the file.
+    syncer
+      .borrow_mut()
+      .sync_with(
+        &mut ServedFile(&node, Vec::new()),
+        &mut SyncChanges::default(),
+      )
+      .unwrap();
+    assert_eq!(read(&mountpoint), "from cicada");
+    assert!(base.join(".leaf.pem.cicada-mount").is_file());
+
+    // The next start: the record names the file, and the clear of a
+    // refusal removes the contents.
+    crate::filesystem::owned::restarted(&target());
+    let mut changes = SyncChanges::default();
+    super::super::clear_revoked(
+      &options,
+      &syncer,
+      uid,
+      gid,
+      &mut changes,
+    )
+    .unwrap();
+    assert!(changes.changed() > 0);
+    assert_eq!(read(&mountpoint), "");
+
+    // A write that stops after it wrote the contents: Periphery is
+    // not root, and it cannot give the file to a different user.
+    if !crate::filesystem::safe::is_root() {
+      let second = base.join("second.pem");
+      std::fs::write(&second, "HAND").unwrap();
+      let options = FilesystemMountOptions {
+        rw: false,
+        ..crate::tests::util::filesystem_options(second.clone())
+      };
+      let mut syncer = Syncer::new(&options, uid + 1, gid);
+      let err = syncer
+        .sync_with(
+          &mut ServedFile(&node, Vec::new()),
+          &mut SyncChanges::default(),
+        )
+        .err()
+        .expect("the owner of the file was set");
+      assert!(format!("{err:#}").contains("owner"), "{err:#}");
+      assert_eq!(read(&second), "from cicada");
+      assert!(super::super::clear::clear(&second));
+      assert_eq!(read(&second), "");
+    }
+
+    crate::tests::util::remove_tree(&base).unwrap();
+  }
+
+  /// Root or `CAP_SYS_ADMIN` is necessary: run the test as root, or
+  /// in a user namespace
+  /// (`unshare -rm <test binary> --ignored --exact ...`). The last
+  /// push of a writable mount reads a target only on a tmpfs. When
+  /// the tmpfs of the mount is gone, the directory below it has the
+  /// files of a different application. The push then sends nothing,
+  /// and it deletes nothing in Cicada. The directory is adjacent to
+  /// the test binary, which is on a disk.
+  #[test]
+  #[ignore]
+  fn the_final_push_reads_no_directory_below_a_tmpfs_that_is_gone() {
+    let base = std::env::current_exe()
+      .unwrap()
+      .parent()
+      .unwrap()
+      .join(format!("cicada-tmpfs-flush-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mountpoint = base.join("etc-app");
+    std::fs::create_dir_all(&mountpoint).unwrap();
+    std::fs::write(mountpoint.join("theirs.conf"), "theirs").unwrap();
+    assert!(
+      !on_tmpfs(Dir::open(&mountpoint).unwrap().as_file()).unwrap(),
+      "the test binary's directory is on a tmpfs"
+    );
+    let options = options(mountpoint.clone());
+    let (uid, gid) = crate::options::owner(None, None);
+    let tree = || RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([(
+        PathBuf::from("a.txt"),
+        remote(file(0o600, "secret a"), 2),
+      )]),
+    };
+    let mut cicada = Served {
+      tree: &tree,
+      pushed: Vec::new(),
+    };
+    let mut syncer = Syncer::new(&options, uid, gid);
+
+    // Synced twice: filled, then a pass with a base to diff against.
+    for _ in 0..2 {
+      syncer
+        .sync_with(&mut cicada, &mut SyncChanges::default())
+        .unwrap();
+    }
+    assert_eq!(
+      std::fs::read(mountpoint.join("a.txt")).unwrap(),
+      b"secret a"
+    );
+    assert!(!mountpoint.join("theirs.conf").exists());
+    assert!(cicada.pushed.is_empty(), "{:?}", cicada.pushed);
+
+    // On the tmpfs, the final push sends an edit.
+    std::fs::write(mountpoint.join("a.txt"), "edited").unwrap();
+    syncer.flush_with(&mut cicada).unwrap();
+    assert_eq!(cicada.pushed.len(), 1, "{:?}", cicada.pushed);
+    cicada.pushed.clear();
+
+    // The operator unmounts the tmpfs: the directory has the file
+    // of the application, and no file of the mount.
+    let path = std::ffi::CString::new(
+      mountpoint.clone().into_os_string().into_encoded_bytes(),
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::umount(path.as_ptr()) }, 0);
+    assert!(mountpoint.join("theirs.conf").is_file());
+    syncer.flush_with(&mut cicada).unwrap();
+    assert!(cicada.pushed.is_empty(), "{:?}", cicada.pushed);
+
+    // The same for a file target. Its directory is a tmpfs of the
+    // system, which the test mounts. Below that tmpfs, the directory
+    // has a file of an application with the same name.
+    let run = base.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let leaf = run.join("leaf.pem");
+    std::fs::write(&leaf, "theirs").unwrap();
+    let run_path = std::ffi::CString::new(
+      run.clone().into_os_string().into_encoded_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+      unsafe {
+        libc::mount(
+          c"tmpfs".as_ptr(),
+          run_path.as_ptr(),
+          c"tmpfs".as_ptr(),
+          0,
+          std::ptr::null(),
+        )
+      },
+      0
+    );
+    let options =
+      crate::tests::util::filesystem_options(leaf.clone());
+    let node = || remote(file(0o600, "secret"), 2);
+    let mut cicada = ServedFile(&node, Vec::new());
+    let mut syncer = Syncer::new(&options, uid, gid);
+    for _ in 0..2 {
+      syncer
+        .sync_with(&mut cicada, &mut SyncChanges::default())
+        .unwrap();
+    }
+    assert_eq!(std::fs::read(&leaf).unwrap(), b"secret");
+    assert!(cicada.1.is_empty(), "{:?}", cicada.1);
+    std::fs::write(&leaf, "edited").unwrap();
+    syncer.flush_with(&mut cicada).unwrap();
+    assert_eq!(cicada.1.len(), 1, "{:?}", cicada.1);
+    cicada.1.clear();
+    assert_eq!(unsafe { libc::umount(run_path.as_ptr()) }, 0);
+    assert_eq!(std::fs::read(&leaf).unwrap(), b"theirs");
+    syncer.flush_with(&mut cicada).unwrap();
+    assert!(cicada.1.is_empty(), "{:?}", cicada.1);
+
+    std::fs::remove_dir_all(&base).unwrap();
+  }
+
   /// The revocation clear of an rw mount truncates every file and
   /// removes the persisted base. Its refill, once the grant is back,
   /// pulls Cicada's contents, unchanged, and pushes nothing: the
@@ -982,7 +1367,8 @@ mod tests {
       uid,
       gid,
       &mut cleared,
-    );
+    )
+    .unwrap();
     assert!(cleared.changed() > 0);
     assert_eq!(read("a.txt"), b"");
     assert_eq!(read("sub/b.txt"), b"");

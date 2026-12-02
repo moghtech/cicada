@@ -3,9 +3,8 @@
 //! Docker Swarm can get the value of a secret from a secret driver
 //! at the time when a task starts. The driver is a plugin of the
 //! container engine. With `swarm_secret_driver`, Periphery is such
-//! a plugin: the files of its mounts are the values of the secrets.
-//! Swarm sends a value only to the node of the task that uses the
-//! secret.
+//! a plugin: it gets the values of the secrets from Cicada. Swarm
+//! sends a value only to the node of the task that uses the secret.
 //!
 //! The engine finds a plugin through a socket with the name of the
 //! plugin in its plugin directory (`swarm_plugin_directory`). The
@@ -18,17 +17,20 @@
 //!   secret for one task. The response contains the value, or an
 //!   error.
 //!
-//! A secret gives its file in the label [FILE_LABEL]: the path of a
-//! file that a mount of this Periphery writes. A relative path
-//! starts at the mount root. Only the files of tmpfs mounts and of
-//! environment mounts are available. The internal files that the
-//! sync keeps in a mount are not available.
+//! A secret gives its source in its labels: an environment or a
+//! filesystem of Cicada (refer to [crate::declared::swarm]). The
+//! driver starts the mount of that source when the first task gets
+//! the secret. The value of the secret is one file of that mount.
+//! The internal files that the sync keeps in a mount are not
+//! available. A mount in the configuration of Periphery gives no
+//! secrets.
 //!
 //! Swarm does not accept an empty value, or a value of more than
 //! [MAX_SECRET_SIZE] bytes. The driver gives an error for such a
 //! file. Each response is for one task only (`DoNotReuse`). As a
 //! result, a task that starts after a change gets the new contents.
-//! A `service=` change hook restarts the tasks after a change.
+//! With the label `cicada.restart`, Periphery restarts the services
+//! that use the secret after a change.
 //!
 //! The driver gives a file only from a mount that completed a sync
 //! after this Periphery started. The server accepts no connection
@@ -37,10 +39,10 @@
 //! shutdown.
 //!
 //! One driver gives the secrets of many services. Because of this,
-//! a mount that Core rejects stops only the secrets of that mount:
-//! the driver rejects them and gives the cause. The ready marker
-//! does not wait for such a mount (refer to [crate::ready]), and
-//! the Periphery task stays healthy for the other mounts.
+//! a source that Core rejects stops only the secrets of that source:
+//! the driver rejects them and gives the cause. The markers of a
+//! driver do not follow mounts (refer to [crate::ready]). As a
+//! result, the Periphery task stays healthy for the other sources.
 
 use std::{
   collections::HashMap,
@@ -54,7 +56,7 @@ use std::{
       PermissionsExt as _,
     },
   },
-  path::{Component, Path, PathBuf},
+  path::{Path, PathBuf},
   sync::Arc,
   time::Duration,
 };
@@ -74,15 +76,12 @@ use zeroize::Zeroizing;
 
 use crate::{
   config::periphery_config,
+  declared::swarm::{Asked, Source},
   filesystem::{
     safe::{self, FileRead},
     target::{self, Target},
   },
-  mount::MountOf,
 };
-
-/// The label of a Swarm secret that gives the path of its file.
-pub const FILE_LABEL: &str = "cicada.file";
 
 /// The largest value that Swarm accepts for a secret, in bytes.
 /// Swarm rejects a value of `500 * 1024` bytes or more.
@@ -132,11 +131,13 @@ const LIMITS: Limits = Limits {
 /// The media type of the plugin protocol.
 const MEDIA_TYPE: &str = "application/vnd.docker.plugins.v1+json";
 
-/// Reads the file that the label of a secret gives. The result is
-/// the contents of the file, or a message with the cause if the
-/// driver rejects the file.
-type Files =
-  dyn Fn(&str) -> Result<Zeroizing<Vec<u8>>, String> + Send + Sync;
+/// Reads the file of a secret. The function gets the labels of the
+/// secret ([Asked]), and the source that the labels give
+/// ([Source]). The result is the contents of the file, or a message
+/// with the cause if the driver rejects the file.
+type Files = dyn Fn(&Asked, &Source) -> Result<Zeroizing<Vec<u8>>, String>
+  + Send
+  + Sync;
 
 /// The secret driver that the configuration gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,8 +266,9 @@ pub fn is_driver() -> bool {
 }
 
 /// Starts the secret driver of this Periphery, if the configuration
-/// has one. The server reads the files of the mounts, and stops
-/// when the shutdown of the process starts.
+/// has one. The server reads the files of the mounts that the
+/// secrets declare, and stops when the shutdown of the process
+/// starts.
 pub fn start() -> anyhow::Result<Option<Serving>> {
   let Some(driver) = Driver::from_config(periphery_config())? else {
     return Ok(None);
@@ -731,10 +733,11 @@ impl GetSecret {
 }
 
 /// Makes the response to a `GetSecret` request: the contents of
-/// the file that the label [FILE_LABEL] of the secret gives. If the
-/// driver rejects the secret, the response has the status 200 and
-/// the field `Err`. Swarm then sends the task to its node without
-/// the secret, the task does not start, and Swarm tries again.
+/// the file of the source that the labels of the secret give
+/// ([Source::of]). If the driver rejects the secret, the response
+/// has the status 200 and the field `Err`. Swarm then sends the task
+/// to its node without the secret, the task does not start, and
+/// Swarm tries again.
 ///
 /// The read of the file keeps `permit` until it completes, also
 /// when the request does not wait for it.
@@ -769,182 +772,80 @@ async fn get_secret(
     );
     (200, error_body(&why))
   };
-  let Some(file) = request
-    .labels
-    .as_ref()
-    .and_then(|labels| labels.get(FILE_LABEL))
-    .map(|file| file.trim())
-    .filter(|file| !file.is_empty())
-  else {
-    return refuse(format!(
-      "the secret has no label {FILE_LABEL}, which gives the path of its file"
-    ));
+  let labels = Asked::of(request.labels.as_ref())
+    .and_then(|asked| Ok((Source::of(&asked)?, asked)));
+  let (source, asked) = match labels {
+    Ok(labels) => labels,
+    Err(why) => return refuse(why),
   };
   let read = {
-    let (files, file) = (files.clone(), file.to_string());
+    let (files, asked) = (files.clone(), asked.clone());
     tokio::task::spawn_blocking(move || {
       let _permit = permit;
-      files(&file)
+      files(&asked, &source)
     })
     .await
   };
   match read {
     Ok(Ok(data)) => {
       info!(
-        "[SWARM] Secret {secret} given to {} | file {file:?}, {} bytes",
+        "[SWARM] Secret {secret} given to {} | {}, {} bytes",
         request.task(),
+        asked.describe(),
         data.len()
       );
       (200, value_body(&data))
     }
     Ok(Err(why)) => refuse(why),
-    Err(e) => refuse(format!("the read of {file:?} failed: {e}")),
-  }
-}
-
-/// Gets the full path of the file that `label` gives. A relative
-/// path starts at `root`, the mount root. The path can only go
-/// down, and it cannot give an internal file of the sync
-/// ([internal]).
-fn file_path(label: &str, root: &Path) -> Result<PathBuf, String> {
-  let given = Path::new(label);
-  let mut components = given.components().peekable();
-  if matches!(components.peek(), Some(Component::RootDir)) {
-    components.next();
-  }
-  for component in components {
-    match component {
-      Component::Normal(name)
-        if internal(&name.to_string_lossy()) =>
-      {
-        return Err(format!(
-          "{label:?} is a file that Periphery keeps for its own use"
-        ));
-      }
-      Component::Normal(_) => {}
-      _ => {
-        return Err(format!(
-          "{label:?} is not a plain path: no '.' or '..' components"
-        ));
-      }
+    Err(e) => {
+      refuse(format!("the read of {} failed: {e}", asked.describe()))
     }
   }
-  if given.file_name().is_none() {
-    return Err(format!("{label:?} gives no file"));
-  }
-  Ok(if given.is_absolute() {
-    given.to_path_buf()
-  } else {
-    root.join(given)
-  })
 }
 
 /// Tells if `name` is one of the names that the sync and the
 /// markers use in a mount: `.cicada-base`, `.<file>.cicada-sync`,
 /// `.cicada-move-<n>`, `.<file>.cicada-revoked`, `.cicada-ready`.
-fn internal(name: &str) -> bool {
+pub(crate) fn internal(name: &str) -> bool {
   name.starts_with('.') && name.contains(".cicada-")
 }
 
-/// Reads the file that `label` gives from the mounts of this
-/// Periphery. The driver gives a file only from a mount that
-/// completed a sync after this Periphery started, and not after the
-/// shutdown starts. The driver gives no file from a mount that Core
-/// rejects.
-fn mount_file(label: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+/// Reads the file of a secret from the mount of its source
+/// ([crate::declared::swarm::file]). `asked` has the labels of the
+/// secret. The driver gives a file only from a mount that completed
+/// a sync after this Periphery started, and not after the shutdown
+/// starts. The driver gives no file from a mount that Core rejects.
+fn mount_file(
+  asked: &Asked,
+  source: &Source,
+) -> Result<Zeroizing<Vec<u8>>, String> {
   if crate::should_shutdown() {
     return Err("this Periphery is in its shutdown".to_string());
   }
-  let root = &periphery_config().default_mount_root;
-  let path = file_path(label, root)?;
-  checked_read(
-    &path,
-    crate::mount::mount_of,
-    |mountpoint| read_in(&path, mountpoint, root),
-    |found| {
-      no_file(
-        found,
-        &path,
-        &crate::config::unlisted_filesystem_specs(),
-      )
-    },
-  )
+  crate::declared::swarm::warn_if_no_restart(asked);
+  crate::declared::swarm::file(source)
 }
 
-/// Reads the file at `path` with `read`, if the mount of the path
-/// gives files (`mount_of`). `read` gets the mountpoint of that
-/// mount. If the mount gives no files, the result is the message
-/// that `refuse` makes.
+/// Reads a file with `read`, if the mount of the file gives files
+/// at this time. `refused` tells the state of that mount: `None`
+/// for a mount that gives files, and the cause for each other
+/// mount. The result is then that cause.
 ///
-/// The function finds the mount again after the read. Core can
+/// The function gets the state again after the read. Core can
 /// reject a mount while the read operates, and the mount then
 /// clears its files. The state of the mount after the read tells if
 /// the driver gives the contents.
-fn checked_read(
-  path: &Path,
-  mount_of: impl Fn(&Path) -> MountOf,
-  read: impl FnOnce(&Path) -> Result<Zeroizing<Vec<u8>>, String>,
-  refuse: impl Fn(MountOf) -> String,
+pub(crate) fn checked_read(
+  refused: impl Fn() -> Option<String>,
+  read: impl FnOnce() -> Result<Zeroizing<Vec<u8>>, String>,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-  let mountpoint = match mount_of(path) {
-    MountOf::Files { mountpoint, .. } => mountpoint,
-    found => return Err(refuse(found)),
-  };
-  let contents = read(mountpoint);
-  match mount_of(path) {
-    MountOf::Files { .. } => contents,
-    found => Err(refuse(found)),
+  if let Some(why) = refused() {
+    return Err(why);
   }
-}
-
-/// Makes the message for a path that has no file to give: `found`
-/// is the result of the search for its mount, which is not
-/// [MountOf::Files]. `unlisted` gives the filesystem mount specs
-/// with a filesystem that Core did not list when Periphery started.
-/// Such a spec has no mount, and the message for a path in no mount
-/// tells these specs.
-fn no_file(
-  found: MountOf,
-  path: &Path,
-  unlisted: &[String],
-) -> String {
-  match found {
-    MountOf::Rejected(mount, why) => {
-      format!("Core refuses {mount}, and {path:?} is in it | {why}")
-    }
-    MountOf::NotSynced(mount, None) => format!(
-      "{mount} did not complete its first sync, and {path:?} is in it"
-    ),
-    MountOf::NotSynced(mount, Some(why)) => format!(
-      "{mount} did not complete its first sync, and {path:?} is in it | {why}"
-    ),
-    MountOf::NoFiles(mount) => format!(
-      "{mount} writes no files on this device, and {path:?} is in it"
-    ),
-    MountOf::NoMount if unlisted.is_empty() => {
-      format!("no mount of this Periphery writes {path:?}")
-    }
-    MountOf::NoMount => {
-      let (filesystems, specs) = if unlisted.len() == 1 {
-        ("the filesystem", "the mount spec")
-      } else {
-        ("the filesystems", "the mount specs")
-      };
-      let unlisted = unlisted
-        .iter()
-        .map(|spec| format!("'{spec}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-      format!(
-        "no mount of this Periphery writes {path:?} | Core did not list {filesystems} of {specs} {unlisted} when this Periphery started (not granted, or not there), and a filesystem that comes later needs a restart of Periphery"
-      )
-    }
-    MountOf::NotStarted => {
-      "the mounts of this Periphery did not start".to_string()
-    }
-    MountOf::Files { label, .. } => {
-      format!("{label} gave no file at {path:?}")
-    }
+  let contents = read();
+  match refused() {
+    Some(why) => Err(why),
+    None => contents,
   }
 }
 
@@ -953,7 +854,7 @@ fn no_file(
 /// file) or is below it. The read does not follow a symbolic link,
 /// and does not see a file while the sync rewrites it
 /// ([safe::read_file_whole]).
-fn read_in(
+pub(crate) fn read_in(
   path: &Path,
   mountpoint: &Path,
   root: &Path,
@@ -1139,7 +1040,12 @@ mod tests {
   }
 
   fn no_files() -> Arc<Files> {
-    Arc::new(|file: &str| Err(format!("no file {file}")))
+    Arc::new(|asked: &Asked, _: &Source| {
+      Err(format!(
+        "no file {}",
+        asked.file.as_deref().unwrap_or_default()
+      ))
+    })
   }
 
   /// The engine activates a plugin before its first request: the
@@ -1166,20 +1072,25 @@ mod tests {
     std::fs::remove_dir_all(directory).unwrap();
   }
 
-  /// The value of a secret is the contents of the file that its
-  /// label gives, in base64, for one task only. Each request reads
-  /// the file again.
+  /// The value of a secret is the contents of the file of the
+  /// source that its labels give, in base64, for one task only.
+  /// Each request reads the file again.
   #[tokio::test]
-  async fn a_secret_is_the_file_of_its_label() {
+  async fn a_secret_is_the_file_of_its_labels() {
     static READS: AtomicUsize = AtomicUsize::new(0);
-    let files: Arc<Files> = Arc::new(|file: &str| {
-      assert_eq!(file, "app/prod/DB_PASSWORD");
-      let read = READS.fetch_add(1, Ordering::SeqCst) + 1;
-      Ok(Zeroizing::new(format!("pw{read}\n").into_bytes()))
-    });
+    let files: Arc<Files> =
+      Arc::new(|asked: &Asked, source: &Source| {
+        assert_eq!(asked.environment.as_deref(), Some("app/prod"));
+        assert_eq!(asked.secret.as_deref(), Some("DB_PASSWORD"));
+        assert_eq!((&asked.filesystem, &asked.file), (&None, &None));
+        assert_eq!(source.key(), "swarm:dir:app/prod");
+        let read = READS.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(Zeroizing::new(format!("pw{read}\n").into_bytes()))
+      });
     let (directory, serving) = serving("value", files);
     let request = get_secret_request(serde_json::json!({
-      "cicada.file": " app/prod/DB_PASSWORD ",
+      "cicada.environment": " app/prod ",
+      "cicada.secret": "DB_PASSWORD",
       "com.docker.stack.namespace": "site",
     }));
     for expected in ["pw1\n", "pw2\n"] {
@@ -1198,22 +1109,40 @@ mod tests {
   }
 
   /// If the driver cannot give a secret, the response has `Err`
-  /// and no value. The test uses a secret without the label, and a
-  /// file that the driver rejects.
+  /// and no value. The test uses a secret without a source in its
+  /// labels, and a secret with only the path of a file. It also uses
+  /// labels that are not correct, and a file that the driver rejects.
+  /// The function that reads the files gets only a secret with a
+  /// source.
   #[tokio::test]
   async fn a_refusal_is_an_error_without_a_value() {
     let (directory, serving) = serving("refusal", no_files());
     for (labels, expected) in [
       (
         serde_json::json!({ "com.docker.stack.namespace": "site" }),
-        "the secret has no label cicada.file, which gives the path of its file",
+        "the secret has no label cicada.environment or cicada.filesystem",
       ),
       (
-        serde_json::json!({ "cicada.file": "  " }),
+        serde_json::json!({ "cicada.environment": "  " }),
         "the secret has no label",
       ),
       (serde_json::Value::Null, "the secret has no label"),
-      (serde_json::json!({ "cicada.file": "a/b" }), "no file a/b"),
+      // No mount of the configuration gives a secret.
+      (
+        serde_json::json!({ "cicada.file": "app/prod/DB_PASSWORD" }),
+        "the secret has no label cicada.filesystem",
+      ),
+      (
+        serde_json::json!({ "cicada.environment": "app|uid=1000" }),
+        "the option 'uid'",
+      ),
+      (
+        serde_json::json!({
+          "cicada.filesystem": "app-config",
+          "cicada.file": "a/b",
+        }),
+        "no file a/b",
+      ),
     ] {
       let (status, _, body) =
         send(&serving.socket, &get_secret_request(labels)).await;
@@ -1335,154 +1264,28 @@ mod tests {
     }
   }
 
-  /// A label gives a path below the mount root, or an absolute
-  /// path. The driver rejects a path that goes up, and an internal
-  /// file of the sync.
-  #[test]
-  fn a_label_gives_a_plain_path() {
-    let root = Path::new("/run/cicada");
-    let path = |label: &str| file_path(label, root);
-    assert_eq!(
-      path("app/prod/DB_PASSWORD"),
-      Ok(PathBuf::from("/run/cicada/app/prod/DB_PASSWORD"))
-    );
-    assert_eq!(
-      path("app/prod/.env"),
-      Ok(PathBuf::from("/run/cicada/app/prod/.env"))
-    );
-    assert_eq!(
-      path("/etc/app/config.yaml"),
-      Ok(PathBuf::from("/etc/app/config.yaml"))
-    );
-    for label in
-      ["../etc/shadow", "app/../../etc/shadow", "/run/cicada/../x"]
-    {
-      assert!(
-        path(label).unwrap_err().contains("plain path"),
-        "{label}"
-      );
-    }
-    for label in [
-      "app-config/.cicada-base",
-      "app-config/.config.yaml.cicada-base",
-      "app/prod/.DB_PASSWORD.cicada-sync",
-      "app-config/.cicada-move-1/config.yaml",
-      "app/prod/..env.cicada-revoked",
-      ".cicada-ready",
-      "/run/cicada/.cicada-refused",
-    ] {
-      assert!(
-        path(label).unwrap_err().contains("own use"),
-        "{label}"
-      );
-    }
-    for label in ["", "/", "app/.."] {
-      assert!(path(label).is_err(), "{label}");
-    }
-  }
-
-  /// The driver gives the cause when a path has no file to give.
-  /// For a mount that Core rejects, the message has the cause from
-  /// the mount. For a path in no mount, the message tells the
-  /// filesystems that Core did not list when Periphery started.
-  #[test]
-  fn a_path_without_a_file_gives_the_cause() {
-    let path = Path::new("/run/cicada/billing/API_KEY");
-    let message = |found: MountOf, unlisted: &[&str]| -> String {
-      let unlisted = unlisted
-        .iter()
-        .map(|spec| spec.to_string())
-        .collect::<Vec<_>>();
-      no_file(found, path, &unlisted)
-    };
-    assert_eq!(
-      message(
-        MountOf::Rejected(
-          "secret directory billing".to_string(),
-          "[ENV] Secret directory billing: Core refuses what the mount delivers (not granted, or gone) | 403".to_string(),
-        ),
-        &["conf"],
-      ),
-      "Core refuses secret directory billing, and \"/run/cicada/billing/API_KEY\" is in it | [ENV] Secret directory billing: Core refuses what the mount delivers (not granted, or gone) | 403"
-    );
-    assert_eq!(
-      message(
-        MountOf::NotSynced(
-          "secret directory billing".to_string(),
-          None
-        ),
-        &[]
-      ),
-      "secret directory billing did not complete its first sync, and \"/run/cicada/billing/API_KEY\" is in it"
-    );
-    assert_eq!(
-      message(
-        MountOf::NotSynced(
-          "secret directory billing".to_string(),
-          Some(
-            "Failed to mount secret directory billing | 409 Conflict"
-              .to_string()
-          )
-        ),
-        &[]
-      ),
-      "secret directory billing did not complete its first sync, and \"/run/cicada/billing/API_KEY\" is in it | Failed to mount secret directory billing | 409 Conflict"
-    );
-    assert_eq!(
-      message(MountOf::NoFiles("filesystem served".to_string()), &[]),
-      "filesystem served writes no files on this device, and \"/run/cicada/billing/API_KEY\" is in it"
-    );
-    assert_eq!(
-      message(MountOf::NotStarted, &["conf"]),
-      "the mounts of this Periphery did not start"
-    );
-    // A path in no mount: possibly a path in the mount of a
-    // filesystem that Core did not list.
-    assert_eq!(
-      message(MountOf::NoMount, &[]),
-      "no mount of this Periphery writes \"/run/cicada/billing/API_KEY\""
-    );
-    assert_eq!(
-      message(MountOf::NoMount, &["billing-config"]),
-      "no mount of this Periphery writes \"/run/cicada/billing/API_KEY\" | Core did not list the filesystem of the mount spec 'billing-config' when this Periphery started (not granted, or not there), and a filesystem that comes later needs a restart of Periphery"
-    );
-    assert_eq!(
-      message(MountOf::NoMount, &["billing-config", "conf|uid=1000"]),
-      "no mount of this Periphery writes \"/run/cicada/billing/API_KEY\" | Core did not list the filesystems of the mount specs 'billing-config', 'conf|uid=1000' when this Periphery started (not granted, or not there), and a filesystem that comes later needs a restart of Periphery"
-    );
-  }
-
   /// The driver gives the contents of a file only if the mount
   /// gives files before the read and after the read. If Core
   /// rejects the mount while the read operates, the driver gives
   /// the cause, and not the contents.
   #[test]
   fn the_state_of_the_mount_after_the_read_decides() {
-    let path = Path::new("/run/cicada/billing/API_KEY");
-    let files = || MountOf::Files {
-      label: "secret directory billing".to_string(),
-      mountpoint: Path::new("/run/cicada/billing"),
-    };
     let rejected = || {
-      MountOf::Rejected(
-        "secret directory billing".to_string(),
-        "not granted".to_string(),
+      Some(
+        "Core refuses secret directory billing | not granted"
+          .to_string(),
       )
     };
-    let refuse = |found: MountOf| format!("{found:?}");
     let key = || Ok(Zeroizing::new(b"key1".to_vec()));
 
     // The mount gives files before the read and after the read.
     let reads = std::cell::Cell::new(0);
     let read = checked_read(
-      path,
-      |_| files(),
-      |mountpoint| {
+      || None,
+      || {
         reads.set(reads.get() + 1);
-        assert_eq!(mountpoint, Path::new("/run/cicada/billing"));
         key()
       },
-      refuse,
     );
     assert_eq!(read.unwrap().as_slice(), b"key1");
     assert_eq!(reads.get(), 1);
@@ -1492,38 +1295,25 @@ mod tests {
     for contents in [key(), Err("there is no file".to_string())] {
       let asked = std::cell::Cell::new(0);
       let read = checked_read(
-        path,
-        |_| {
+        || {
           asked.set(asked.get() + 1);
-          if asked.get() == 1 {
-            files()
-          } else {
-            rejected()
-          }
+          if asked.get() == 1 { None } else { rejected() }
         },
-        |_| contents,
-        refuse,
+        || contents,
       );
-      assert_eq!(read.unwrap_err(), format!("{:?}", rejected()));
+      assert_eq!(read.unwrap_err(), rejected().unwrap());
       assert_eq!(asked.get(), 2);
     }
 
     // A mount that gives no files: the function does no read.
-    let read = checked_read(
-      path,
-      |_| rejected(),
-      |_| panic!("a read of a mount that gives no files"),
-      refuse,
-    );
-    assert_eq!(read.unwrap_err(), format!("{:?}", rejected()));
+    let read = checked_read(rejected, || {
+      panic!("a read of a mount that gives no files")
+    });
+    assert_eq!(read.unwrap_err(), rejected().unwrap());
 
     // An error of the read stays, if the mount gives files.
-    let read = checked_read(
-      path,
-      |_| files(),
-      |_| Err("there is no file".to_string()),
-      refuse,
-    );
+    let read =
+      checked_read(|| None, || Err("there is no file".to_string()));
     assert_eq!(read.unwrap_err(), "there is no file");
   }
 
@@ -1646,6 +1436,25 @@ mod tests {
     let cause = |result: anyhow::Result<Serving>| {
       format!("{:#}", result.err().expect("the start must fail"))
     };
+    // A start after the stop of a server of this test. A different
+    // test of this process can start a child process at that time.
+    // The child has a copy of the lock file until it starts its
+    // program, and the lock of the name is not free in that time.
+    let start_after_stop = || {
+      let mut tries = 0;
+      loop {
+        let result = start();
+        let taken = result.as_ref().err().is_some_and(|e| {
+          format!("{e:#}")
+            .contains("a different Periphery on this node")
+        });
+        if !taken || tries == 100 {
+          return result;
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(10));
+      }
+    };
 
     // A socket nobody listens on: left by a run which was killed.
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
@@ -1681,7 +1490,7 @@ mod tests {
 
     // A server which stops later does not remove the socket of the
     // one which replaced it.
-    let old = start().unwrap();
+    let old = start_after_stop().unwrap();
     std::fs::remove_file(&socket).unwrap();
     let replacement =
       std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -1691,7 +1500,7 @@ mod tests {
     std::fs::remove_file(&socket).unwrap();
 
     std::fs::write(&socket, "not a socket").unwrap();
-    assert!(cause(start()).contains("is not a socket"));
+    assert!(cause(start_after_stop()).contains("is not a socket"));
     assert_eq!(
       std::fs::read_to_string(&socket).unwrap(),
       "not a socket"
@@ -1744,7 +1553,7 @@ mod tests {
   async fn a_request_over_the_limit_waits_for_its_turn() {
     static AT_THE_SAME_TIME: AtomicUsize = AtomicUsize::new(0);
     static MOST: AtomicUsize = AtomicUsize::new(0);
-    let files: Arc<Files> = Arc::new(|_: &str| {
+    let files: Arc<Files> = Arc::new(|_: &Asked, _: &Source| {
       let now = AT_THE_SAME_TIME.fetch_add(1, Ordering::SeqCst) + 1;
       MOST.fetch_max(now, Ordering::SeqCst);
       std::thread::sleep(Duration::from_millis(150));
@@ -1766,8 +1575,9 @@ mod tests {
       },
     )
     .unwrap();
-    let request =
-      get_secret_request(serde_json::json!({ "cicada.file": "a" }));
+    let request = get_secret_request(
+      serde_json::json!({ "cicada.environment": "a" }),
+    );
     let responses = tokio::join!(
       send(&socket, &request),
       send(&socket, &request),
@@ -1792,7 +1602,7 @@ mod tests {
   /// engine sends such a request when it tries again.
   #[tokio::test]
   async fn a_slow_read_and_an_empty_body_get_a_response() {
-    let files: Arc<Files> = Arc::new(|_: &str| {
+    let files: Arc<Files> = Arc::new(|_: &Asked, _: &Source| {
       std::thread::sleep(Duration::from_millis(600));
       Ok(Zeroizing::new(b"late".to_vec()))
     });
@@ -1813,7 +1623,9 @@ mod tests {
     .unwrap();
     let (status, _, body) = send(
       &socket,
-      &get_secret_request(serde_json::json!({ "cicada.file": "a" })),
+      &get_secret_request(
+        serde_json::json!({ "cicada.environment": "a" }),
+      ),
     )
     .await;
     assert_eq!(status, 200);

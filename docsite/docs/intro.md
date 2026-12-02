@@ -80,7 +80,7 @@ services:
       CICADA_ADDRESS: https://cicada.example.com
       # Syncs one file per secret under /run/cicada/grafana,
       # owned by the image's uid 472 and readable by it alone.
-      CICADA_ENVIRONMENTS: "grafana|kind=dir|uid=472"
+      CICADA_ENVIRONMENTS: "grafana|uid=472"
 
 volumes:
   keys:
@@ -204,7 +204,7 @@ services:
     environment:
       CICADA_ADDRESS: https://cicada.example.com
       # The DNS token, one file under /run/cicada/lego
-      CICADA_ENVIRONMENTS: "lego|kind=dir"
+      CICADA_ENVIRONMENTS: "lego"
       # Writable, so whatever lego writes lands back in the Cicada filesystem
       # and syncs immediately to other devices (such as proxies) using the certificates.
       CICADA_FILESYSTEMS: "certificates|rw=true"

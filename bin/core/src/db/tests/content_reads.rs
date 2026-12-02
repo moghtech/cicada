@@ -864,6 +864,7 @@ pub(super) async fn read_audit_suite() {
     ReadRequest::GetEnvironmentsFingerprint(
       GetEnvironmentsFingerprint {
         environments: vec![String::from("raudit-a")],
+        keys: Vec::new(),
       },
     ),
   ] {
@@ -895,6 +896,7 @@ pub(super) async fn read_audit_suite() {
     ReadRequest::GetEnvironmentEnvFile(GetEnvironmentEnvFile {
       environments: environments.clone(),
       local_only: false,
+      keys: Vec::new(),
     }),
     &admin,
   )
@@ -904,6 +906,7 @@ pub(super) async fn read_audit_suite() {
     ReadRequest::GetEnvironmentSecrets(GetEnvironmentSecrets {
       environments,
       local_only: false,
+      keys: Vec::new(),
     }),
     &admin,
   )

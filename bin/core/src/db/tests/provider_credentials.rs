@@ -302,6 +302,7 @@ pub(super) async fn provider_credentials_suite() {
     let exported = cicada_client::api::read::GetEnvironmentEnvFile {
       environments: environments.clone(),
       local_only: false,
+      keys: Vec::new(),
     }
     .resolve(&read_args(exporter.clone()))
     .await
@@ -320,6 +321,7 @@ pub(super) async fn provider_credentials_suite() {
       cicada_client::api::read::GetEnvironmentSecrets {
         environments,
         local_only: false,
+        keys: Vec::new(),
       }
       .resolve(&read_args(exporter.clone()))
       .await

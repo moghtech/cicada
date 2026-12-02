@@ -3,10 +3,11 @@
 //! one of three layouts (see the `environments` field of the
 //! periphery config):
 //!
-//! - an environment file (`kind=env`, the default): one file in
+//! - an environment file (`kind=file`): one file in
 //!   `.env` syntax, fetched rendered from Core
 //!   (GetEnvironmentEnvFile);
-//! - a secret directory (`kind=dir`): one file per secret, named
+//! - a secret directory (`kind=dir`, the default): one file per
+//!   secret, named
 //!   after the secret (a `/` in the name written `_`, see
 //!   [secret_file_name]) and holding its value verbatim — the
 //!   layout docker secrets and Kubernetes secret volumes use —
@@ -16,6 +17,13 @@
 //!   takes no key for folded the same way, see [secret_key_name])
 //!   through the cluster's API (see [crate::kubernetes]), nothing
 //!   on the device.
+//!
+//! A mount with `keys=` gets only the secrets that `keys=` names.
+//! For such a mount, Periphery reads the entries of these secrets
+//! from Core, in each layout, and writes the env file itself
+//! ([env_file_of]). The fingerprint of the mount is for these
+//! local secrets and for the secret mappings of the environments. A
+//! change of a different local secret gives no read.
 //!
 //! Core does the merging either way: the environments apply in
 //! order, later ones winning on secret name collisions, and
@@ -34,17 +42,19 @@ use cicada_client::api::read::{
   EnvironmentSecretEntry, GetEnvironmentEnvFile,
   GetEnvironmentSecrets,
 };
+use mogh_env_parser::EnvFileEntry;
 use zeroize::Zeroizing;
 
 use crate::{
   config::periphery_config,
   filesystem::{
-    revoked,
+    owned, revoked,
     safe::{
       Dir, Kind, WriteHold, set_owner_perm, truncate_file,
       write_preserving_inode,
     },
     target::{Target, missing, on_tmpfs, truncate_files},
+    tmpfs,
   },
   hooks::SyncChanges,
   options::{EnvironmentFormat, EnvironmentMountOptions},
@@ -62,6 +72,62 @@ enum Content {
   EnvFile(Zeroizing<String>),
   Dir(Vec<SecretFile>),
   Kubernetes(Vec<crate::kubernetes::ObjectEntry>),
+  /// The environments do not have these secrets, and `keys=` of the
+  /// mount names them ([select]). The mount then has no contents.
+  /// The names are not secret values.
+  Lacking(Vec<String>),
+}
+
+/// The error of a sync of an environment mount: the environments do
+/// not have a secret that `keys=` of the mount names.
+///
+/// For this error, the mount does the same as for a `remote=` path
+/// that is not in its filesystem. It clears its target and waits for
+/// a change of the environments (refer to
+/// [crate::mount::run_sync_loop]). It does not write a target with
+/// only some of the secrets, and it does not keep a secret that
+/// Cicada has no more.
+#[derive(Debug)]
+pub struct MissingSecrets {
+  /// The environments of the mount, as its spec gives them.
+  environments: String,
+  /// The names that have no secret.
+  names: Vec<String>,
+}
+
+impl MissingSecrets {
+  /// Makes the error for the mount of `environments`: `names` have
+  /// no secret.
+  pub(crate) fn new(environments: &str, names: &[String]) -> Self {
+    MissingSecrets {
+      environments: environments.to_string(),
+      names: names.to_vec(),
+    }
+  }
+}
+
+impl std::fmt::Display for MissingSecrets {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(
+      f,
+      "the environments {} have no secret {} | add the secret in Cicada, or correct keys=",
+      self.environments,
+      self
+        .names
+        .iter()
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+    )
+  }
+}
+
+impl std::error::Error for MissingSecrets {}
+
+/// Tells if a sync stopped because the environments of its mount do
+/// not have a secret that `keys=` names ([MissingSecrets]).
+pub(crate) fn lacks_secrets(e: &anyhow::Error) -> bool {
+  e.downcast_ref::<MissingSecrets>().is_some()
 }
 
 /// The contents as last fetched, with the fingerprint they were
@@ -76,7 +142,8 @@ enum Content {
 /// sync of a process fetches. The copy is every secret of the
 /// mounted environments for the life of the process, so its
 /// values are zeroized when replaced by a refresh and when the
-/// mount shuts down.
+/// mount shuts down. With `keys=`, the fetch and the copy have only
+/// the secrets that the mount gets.
 #[derive(Default)]
 struct Cache {
   /// None until the first fetch — and with a volatile
@@ -108,12 +175,13 @@ pub fn mount(
   let label = options.format.label();
 
   info!(
-    "[ENV] Mounting {label} {} to {:?} as {uid}:{gid} with mode={:04o}, sync={}s, clear_on_shutdown={}",
+    "[ENV] Mounting {label} {} to {:?} as {uid}:{gid} with mode={:04o}, sync={}s, clear_on_shutdown={}{}",
     options.name,
     options.local_mountpoint,
     options.file_mode,
     options.sync_interval.as_secs(),
-    options.clear_on_shutdown
+    options.clear_on_shutdown,
+    only_the_secrets(options),
   );
 
   ensure_target(options)?;
@@ -122,18 +190,21 @@ pub fn mount(
   // wake the trigger; `sync_interval` is the reconcile bound when
   // no event arrives.
   let trigger = crate::ws::register_trigger(None, true);
+  ready.woken_by(&trigger);
 
   // Shared by the sync and the revocation's clear, which run in
   // turn on this thread.
   let cache = std::cell::RefCell::new(Cache::default());
   let mount_ref = crate::hooks::MountRef::environment(options);
+  let desc = format!(
+    "[ENV] {} {}{}",
+    options.format.title(),
+    options.name,
+    options.selection()
+  );
   crate::mount::run_sync_loop(
     crate::mount::SyncLabel {
-      desc: &format!(
-        "[ENV] {} {}",
-        options.format.title(),
-        options.name
-      ),
+      desc: &desc,
       kind: options.format.label(),
       name: &options.name,
       mount: &mount_ref,
@@ -152,9 +223,8 @@ pub fn mount(
       clear: |changes: &mut SyncChanges| {
         // The secrets held in memory go with the target (zeroized
         // as dropped): the refill fetches again.
-        *cache.borrow_mut() = Cache::default();
-        clear_revoked(options, changes);
-        Ok(())
+        forget_secrets(&mut cache.borrow_mut());
+        clear_revoked(options, changes)
       },
       cleared: revoked::recorded(&options.local_mountpoint),
       forget: || revoked::forget(&options.local_mountpoint),
@@ -180,6 +250,7 @@ fn probe(options: &EnvironmentMountOptions) -> anyhow::Result<()> {
   crate::secrets::fingerprint(
     options.transport,
     &options.environments,
+    options.keys.as_deref().unwrap_or_default(),
   )
   .map(|_| ())
 }
@@ -193,13 +264,69 @@ fn probe(options: &EnvironmentMountOptions) -> anyhow::Result<()> {
 /// change hooks run. One which found none to empty (a mount refused
 /// from its start, a target cleared before) records nothing: the
 /// target is as it was.
+///
+/// The result is an error for a target that the clear does not
+/// change ([kept_from_a_clear]). The function then writes no record.
+/// The error has the context [crate::mount::Kept]: the loop tells it
+/// one time for the refusal, as a warning.
 fn clear_revoked(
   options: &EnvironmentMountOptions,
   changes: &mut SyncChanges,
-) {
+) -> anyhow::Result<()> {
+  if let Some(why) = kept_from_a_clear(options) {
+    return Err(anyhow::anyhow!(why).context(crate::mount::Kept));
+  }
   revoked::record_logged(&options.local_mountpoint);
   if clear(options) {
     changes.remove_entry(Path::new(""), true);
+  }
+  Ok(())
+}
+
+/// Gets the cause for which a clear does not change the target of
+/// the mount. The target is not the target of its mount
+/// ([owned::own]), and it has contents. No sync of this start wrote
+/// them, and no record of a previous start names the target. They
+/// are possibly the files of a different application. The result is
+/// `None` for a target that a clear can change, and for a target
+/// with no contents.
+fn kept_from_a_clear(
+  options: &EnvironmentMountOptions,
+) -> Option<String> {
+  let mountpoint = &options.local_mountpoint;
+  let target = Target::resolve(
+    mountpoint,
+    &periphery_config().default_mount_root,
+  )
+  .ok()?;
+  if owned::own(&target) {
+    return None;
+  }
+  // A target that cannot be read is not changed.
+  let held = match options.format {
+    EnvironmentFormat::EnvFile => std::fs::metadata(mountpoint)
+      .is_ok_and(|file| file.is_file() && file.len() > 0),
+    EnvironmentFormat::Dir => {
+      holds_contents(&target.open_dir().ok()?).unwrap_or(true)
+    }
+    EnvironmentFormat::Kubernetes => false,
+  };
+  held.then(|| {
+    format!(
+      "[ENV] Not clearing {mountpoint:?} | it is outside the mount root and has contents that no sync of this start wrote, and no record of a previous start is beside it: the contents are possibly not the mount's own | if a previous start of Periphery left them, remove them"
+    )
+  })
+}
+
+/// Tells in the log that a clear does not change a target that is
+/// not the target of its mount ([kept_from_a_clear]).
+fn tell_kept(options: &EnvironmentMountOptions) {
+  match kept_from_a_clear(options) {
+    Some(why) => warn!("{why}"),
+    None => debug!(
+      "[ENV] Nothing of this start to clear at {:?}",
+      options.local_mountpoint
+    ),
   }
 }
 
@@ -229,25 +356,49 @@ pub fn clear(options: &EnvironmentMountOptions) -> bool {
     );
     return false;
   }
-  info!("[ENV] Clearing contents of {mountpoint:?}");
   let root = &periphery_config().default_mount_root;
   let mut held = false;
-  let result =
-    Target::resolve(mountpoint, root).and_then(
-      |target| match options.format {
-        EnvironmentFormat::EnvFile => {
-          truncate_file(&target.parent, &target.name)
-            .map(|was_held| held = was_held)
-        }
-        EnvironmentFormat::Dir => {
-          let dir = target.open_dir().with_context(|| {
-            format!("Failed to open directory {mountpoint:?}")
-          })?;
+  let result = Target::resolve(mountpoint, root).and_then(|target| {
+    match options.format {
+      // The directory of the file is not on a tmpfs: nothing of
+      // the mount is there.
+      EnvironmentFormat::EnvFile
+        if !clears(&target.parent, mountpoint) =>
+      {
+        Ok(())
+      }
+      // A file that no sync of this start wrote, with no record
+      // of a previous start: possibly a file that the operator
+      // made by hand.
+      EnvironmentFormat::EnvFile if !owned::own(&target) => {
+        tell_kept(options);
+        Ok(())
+      }
+      EnvironmentFormat::EnvFile => {
+        info!("[ENV] Clearing contents of {mountpoint:?}");
+        truncate_file(&target.parent, &target.name)
+          .map(|was_held| held = was_held)
+      }
+      EnvironmentFormat::Dir => {
+        let dir = target.open_dir().with_context(|| {
+          format!("Failed to open directory {mountpoint:?}")
+        })?;
+        if !clears(&dir, mountpoint) {
+          Ok(())
+        } else if owned::own(&target) {
+          info!("[ENV] Clearing contents of {mountpoint:?}");
           truncate_files(&dir, mountpoint, &mut held)
+        } else {
+          // No sync of this start wrote the directory, and no
+          // record of a previous start names it: its files are
+          // possibly not the mount's.
+          tell_kept(options);
+          Ok(())
         }
-        EnvironmentFormat::Kubernetes => Ok(()),
-      },
-    );
+      }
+      EnvironmentFormat::Kubernetes => Ok(()),
+    }
+  });
   match result {
     Ok(()) => {}
     // No sync ever wrote the target (a mount Core refused from its
@@ -265,13 +416,18 @@ pub fn clear(options: &EnvironmentMountOptions) -> bool {
 /// itself of a directory target. Stale entries of a wrong kind
 /// left inside the mount root by an earlier configuration are
 /// cleared, and the target is reached without following a symlink
-/// below the root (see [crate::filesystem::target]). Unlike single
-/// file filesystem targets, a target outside a tmpfs is allowed (it
-/// may deliberately be placed on disk), but it is flagged: secrets
-/// are then written to persistent storage.
+/// below the root (see [crate::filesystem::target]).
 ///
-/// On success the target is the mount's own (see
-/// [crate::mount::target_set_up]).
+/// The target is RAM backed, the same as the target of a tmpfs
+/// filesystem mount. A secret directory that is not on a tmpfs gets
+/// a tmpfs of its own ([tmpfs::ensure_ram_dir]). An env file must
+/// be in a directory on a tmpfs ([tmpfs::ensure_ram_parent]).
+/// Periphery writes no secret to a disk.
+///
+/// On success the mount set up its target (see
+/// [crate::mount::target_set_up]). A target that is not in the mount
+/// root is the target of the mount only after its first sync. The
+/// record of a previous start has the same effect ([owned::own]).
 #[instrument(
   "EnvironmentEnsureTarget",
   skip_all,
@@ -294,35 +450,79 @@ fn ensure_target_below(
   root: &Path,
 ) -> anyhow::Result<()> {
   let mountpoint = &options.local_mountpoint;
-  let target = Target::ensure(mountpoint, root)?;
-  let (dir, desc) = match options.format {
+  match options.format {
     EnvironmentFormat::EnvFile => {
+      let target = Target::ensure(mountpoint, root)?;
       target.clear_conflict(false)?;
-      (None, mountpoint.parent().unwrap_or(mountpoint))
+      tmpfs::ensure_ram_parent(&target, mountpoint)?;
     }
     EnvironmentFormat::Dir => {
-      target.ensure_dir()?;
-      let dir = target.open_dir().with_context(|| {
-        format!("Failed to open directory {mountpoint:?}")
-      })?;
-      if !target.below_root() {
-        refuse_foreign_entries(&dir, mountpoint)?;
+      let (uid, gid) =
+        crate::options::owner(options.uid, options.gid);
+      let ram = tmpfs::ensure_ram_dir(
+        mountpoint,
+        root,
+        &options.name,
+        dir_mode(options.file_mode),
+        uid,
+        gid,
+      )?;
+      if ram.mounted {
+        // A tmpfs that Periphery mounted now has nothing of a
+        // different application.
+        owned::adopt(&ram.target);
+      } else if !owned::own(&ram.target) {
+        refuse_foreign_entries(&ram.dir, mountpoint)?;
       }
-      (Some(dir), mountpoint.as_path())
     }
     // Nothing on the device, see [mount_kubernetes].
-    EnvironmentFormat::Kubernetes => return Ok(()),
-  };
-  match on_tmpfs(dir.as_ref().unwrap_or(&target.parent).as_file()) {
-    Ok(true) => {}
-    Ok(false) => warn!(
-      "[ENV] {desc:?} is not on a tmpfs | the secrets in {mountpoint:?} are written to persistent storage"
-    ),
-    Err(e) => warn!(
-      "[ENV] Failed to check whether {desc:?} is on a tmpfs | {e}"
-    ),
+    EnvironmentFormat::Kubernetes => {}
   }
   Ok(())
+}
+
+/// Tells if a previous start of Periphery made the target of the
+/// mount. The target is there, it is a directory or a file as the
+/// layout tells, and it is the target of its mount ([owned::own]). A
+/// Kubernetes Secret has no target on the device.
+pub(crate) fn left_by_a_previous_start(
+  options: &EnvironmentMountOptions,
+) -> bool {
+  let wanted = match options.format {
+    EnvironmentFormat::Dir => Kind::Dir,
+    EnvironmentFormat::EnvFile => Kind::File,
+    EnvironmentFormat::Kubernetes => return false,
+  };
+  Target::resolve(
+    &options.local_mountpoint,
+    &periphery_config().default_mount_root,
+  )
+  .is_ok_and(|target| {
+    target.kind().is_ok_and(|kind| kind == Some(wanted))
+      && owned::own(&target)
+  })
+}
+
+/// Tells if a clear can change the target in (or at) `dir`. Only a
+/// target on a tmpfs has the contents of a mount ([ensure_target]).
+/// A directory on a disk has nothing of the mount, and a clear must
+/// not change it.
+fn clears(dir: &Dir, mountpoint: &Path) -> bool {
+  match on_tmpfs(dir.as_file()) {
+    Ok(true) => true,
+    Ok(false) => {
+      debug!(
+        "[ENV] {mountpoint:?} is not on a tmpfs, nothing to clear"
+      );
+      false
+    }
+    Err(e) => {
+      warn!(
+        "[ENV] Failed to check whether {mountpoint:?} is on a tmpfs, not clearing | {e}"
+      );
+      false
+    }
+  }
 }
 
 /// A secret directory is brought to hold exactly the secrets on
@@ -330,9 +530,10 @@ fn ensure_target_below(
 /// holds entries this mount never creates — subdirectories,
 /// symlinks, special files — is almost certainly a misconfigured
 /// `local=` (a directory belonging to something else): refused for
-/// good, rather than emptied. Regular files are left to the sync
-/// (an earlier run's secrets kept with `clear=false`, or stale
-/// ones to prune). Inside the mount root, everything is
+/// good, rather than emptied. Regular files are left to the first
+/// sync, which examines them with the names of the secrets
+/// ([refuse_foreign_files]): they can be an earlier run's secrets
+/// kept with `clear=false`. Inside the mount root, everything is
 /// periphery's to remove.
 fn refuse_foreign_entries(
   dir: &Dir,
@@ -368,6 +569,101 @@ fn refuse_foreign_entries(
   Ok(())
 }
 
+/// Records that the target at `mountpoint` is the target of its
+/// mount, as the first sync of a start does ([owned::adopt]). The
+/// tests use it for a target that a sync wrote.
+#[cfg(test)]
+pub(crate) fn adopted_by_a_sync(mountpoint: &Path) {
+  owned::adopt(
+    &Target::resolve(
+      mountpoint,
+      &periphery_config().default_mount_root,
+    )
+    .unwrap(),
+  );
+}
+
+/// Tells if the directory has a file with contents.
+fn holds_contents(dir: &Dir) -> std::io::Result<bool> {
+  for name in dir.entries()? {
+    match dir.stat(&name) {
+      Ok(stat) if stat.kind == Kind::File && stat.size > 0 => {
+        return Ok(true);
+      }
+      Ok(_) => {}
+      // Gone since the listing.
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+      Err(e) => return Err(e),
+    }
+  }
+  Ok(false)
+}
+
+/// Examines a secret directory that is not the directory of its
+/// mount ([owned::own]), before the first sync changes it. `files`
+/// are the secret files that the sync writes.
+///
+/// The directory can have the secret files of the previous start:
+/// Periphery keeps them with `clear=false`, and a Periphery that
+/// stopped with no shutdown does not clear them. It can also have
+/// the files of a different application. Periphery cannot tell the
+/// two apart by the files. Because of this, each file with contents
+/// must have the name of a secret of the mount. An empty file and a
+/// staging file of the sync ([is_reserved]) are not a problem. An
+/// entry that is not a file is an error, the same as in
+/// [refuse_foreign_entries].
+///
+/// The error is [Unrecoverable](crate::filesystem::Unrecoverable):
+/// the sync changes nothing, and a new try does not correct it.
+fn refuse_foreign_files(
+  dir: &Dir,
+  mountpoint: &Path,
+  files: &[SecretFile],
+) -> anyhow::Result<()> {
+  let wanted = files
+    .iter()
+    .map(|file| file.name.as_os_str())
+    .collect::<HashSet<&OsStr>>();
+  let entries = dir.entries().with_context(|| {
+    format!("Failed to read directory {mountpoint:?}")
+  })?;
+  for name in entries {
+    let stat = match dir.stat(&name) {
+      Ok(stat) => stat,
+      // Gone since the listing.
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+      Err(e) => {
+        return Err(e).with_context(|| {
+          format!(
+            "Failed to read metadata of {:?}",
+            mountpoint.join(&name)
+          )
+        });
+      }
+    };
+    if stat.kind != Kind::File {
+      return Err(
+        anyhow::anyhow!(
+          "[ENV] {mountpoint:?} holds {name:?}, which a secret directory never creates | refusing to empty a directory that is not the mount's own: use an empty directory or one holding only a previous run's secret files, then restart Periphery"
+        )
+        .context(crate::filesystem::Unrecoverable),
+      );
+    }
+    let own_file = wanted.contains(name.as_os_str())
+      || stat.size == 0
+      || name.to_str().is_some_and(is_reserved);
+    if !own_file {
+      return Err(
+        anyhow::anyhow!(
+          "[ENV] {mountpoint:?} holds {name:?}, a file with contents that is not a secret of the mount | refusing to empty a directory that is not the mount's own: remove the file if a previous start of Periphery left it, or use an empty directory, then restart Periphery"
+        )
+        .context(crate::filesystem::Unrecoverable),
+      );
+    }
+  }
+  Ok(())
+}
+
 /// One fetch + write pass: fetches only when the fingerprint
 /// moved, and skips the write when the contents are already
 /// current, so an unchanged file keeps its mtime. Records what
@@ -380,13 +676,28 @@ fn sync(
   cache: &mut Cache,
   changes: &mut SyncChanges,
 ) -> anyhow::Result<()> {
-  let content = refresh(options, cache)?;
+  let content = present(refresh(options, cache)?, options)?;
+  write(options, content, uid, gid, changes)
+}
 
+/// Writes the contents of the mount (`content`) to its target: the
+/// write of [sync], after the fetch. Records what changed on disk
+/// into `changes`.
+fn write(
+  options: &EnvironmentMountOptions,
+  content: &Content,
+  uid: u32,
+  gid: u32,
+  changes: &mut SyncChanges,
+) -> anyhow::Result<()> {
   let mountpoint = &options.local_mountpoint;
-  let target = Target::resolve(
-    mountpoint,
-    &periphery_config().default_mount_root,
-  )?;
+  let root = &periphery_config().default_mount_root;
+  // Each pass makes sure that the target is RAM backed, as a pass of
+  // a tmpfs filesystem mount does: a tmpfs that is gone since the
+  // start is mounted again, and no secret goes to the directory
+  // below it.
+  ensure_target_below(options, root)?;
+  let target = Target::resolve(mountpoint, root)?;
   match content {
     Content::EnvFile(env_file) => {
       // In place when the file exists (truncate + rewrite), so the
@@ -396,6 +707,13 @@ fn sync(
       // into place otherwise. Skipped when the contents are already
       // current, so an unchanged file keeps its mtime. Never
       // through a symlink.
+      //
+      // The spec names this file, so the sync writes it also when
+      // it had contents of the operator. From here on the file is
+      // the file of the mount: a write that stops with an error
+      // (the owner cannot be set) leaves the secrets in the file,
+      // and a clear must remove them.
+      owned::claim(&target);
       let outcome = write_preserving_inode(
         &target.parent,
         &target.name,
@@ -406,6 +724,9 @@ fn sync(
       )
       .with_context(|| format!("Failed to write {mountpoint:?}"))?;
       changes.record(Path::new(""), outcome, env_file.len());
+      // Each sync makes sure of the record: the write can make a
+      // new file.
+      owned::adopt(&target);
       if outcome.changed() {
         info!(
           "[ENV] Wrote environment file {} to {mountpoint:?} ({} bytes)",
@@ -415,20 +736,15 @@ fn sync(
       }
     }
     Content::Dir(files) => {
-      let dir = target.open_dir().with_context(|| {
-        format!("Failed to open directory {mountpoint:?}")
-      })?;
       let (written, removed) = (changes.written, changes.removed);
-      write_dir_into(
-        &dir,
-        mountpoint,
+      write_secret_dir(
+        &target,
         files,
         uid,
         gid,
         options.file_mode,
         changes,
-      )
-      .with_context(|| format!("Failed to write {mountpoint:?}"))?;
+      )?;
       let (written, removed) =
         (changes.written - written, changes.removed - removed);
       if written + removed > 0 {
@@ -442,9 +758,45 @@ fn sync(
     Content::Kubernetes(_) => anyhow::bail!(
       "A Kubernetes Secret mount is synced through the cluster's API, not written to the device"
     ),
+    // [present] gives no [Content::Lacking].
+    Content::Lacking(_) => {
+      anyhow::bail!("The mount has no contents to write")
+    }
   }
 
   Ok(())
+}
+
+/// Writes the secret files `files` into the secret directory of
+/// `target` ([write_dir_into]). The function first examines a
+/// directory that is not the directory of its mount ([owned::own],
+/// [refuse_foreign_files]). If the directory has a file of a
+/// different application, the result is an error and the function
+/// changes nothing. If not, the directory is the directory of the
+/// mount from here on, and a record tells the subsequent starts
+/// ([owned::adopt]).
+fn write_secret_dir(
+  target: &Target,
+  files: &[SecretFile],
+  uid: u32,
+  gid: u32,
+  file_mode: u32,
+  changes: &mut SyncChanges,
+) -> anyhow::Result<()> {
+  let mountpoint = target.path();
+  let dir = target.open_dir().with_context(|| {
+    format!("Failed to open directory {mountpoint:?}")
+  })?;
+  if !owned::own(target) {
+    refuse_foreign_files(&dir, mountpoint, files)?;
+  }
+  // Each sync makes sure of the record: the directory is possibly a
+  // new one since the last sync.
+  owned::adopt(target);
+  write_dir_into(
+    &dir, mountpoint, files, uid, gid, file_mode, changes,
+  )
+  .with_context(|| format!("Failed to write {mountpoint:?}"))
 }
 
 /// The mount's contents, fetched again only when Core's
@@ -459,6 +811,7 @@ fn refresh<'a>(
   let (fingerprint, volatile) = crate::secrets::fingerprint(
     options.transport,
     &options.environments,
+    options.keys.as_deref().unwrap_or_default(),
   )?;
   if volatile && !cache.volatile {
     info!(
@@ -495,12 +848,13 @@ fn mount_kubernetes(
   pending: &mut SyncChanges,
 ) -> anyhow::Result<()> {
   info!(
-    "[ENV] Syncing environments {} to the Kubernetes Secret {}/{} (type {}), sync={}s",
+    "[ENV] Syncing environments {} to the Kubernetes Secret {}/{} (type {}), sync={}s{}",
     options.name,
     target.namespace,
     target.name,
     target.secret_type,
     options.sync_interval.as_secs(),
+    only_the_secrets(options),
   );
   // The client is configuration: what cannot be built now never
   // will be.
@@ -511,6 +865,7 @@ fn mount_kubernetes(
   crate::mount::target_set_up(&options.local_mountpoint);
 
   let trigger = crate::ws::register_trigger(None, true);
+  ready.woken_by(&trigger);
   let cache = std::cell::RefCell::new(Cache::default());
   let mount_ref = crate::hooks::MountRef::environment(options);
   crate::mount::run_sync_loop(
@@ -535,14 +890,23 @@ fn mount_kubernetes(
         kubernetes,
         &mut cache.borrow_mut(),
         changes,
+        ready,
       )
     },
     || {},
     crate::mount::Revocation {
       probe: || probe(options),
       clear: |changes: &mut SyncChanges| {
-        *cache.borrow_mut() = Cache::default();
-        crate::kubernetes::clear_revoked(kubernetes, target, changes)
+        forget_secrets(&mut cache.borrow_mut());
+        // The names of the missing secrets stay in the cache: the
+        // cause of the clear is then not a refusal of Core.
+        let cause = match cache.borrow().content {
+          Some(Content::Lacking(_)) => crate::mount::MISSING_SECRET,
+          _ => crate::kubernetes::CORE_REJECTS,
+        };
+        crate::kubernetes::clear_refused(
+          kubernetes, target, changes, ready, cause,
+        )
       },
       cleared,
       // The record is an annotation of the object, which the sync
@@ -569,14 +933,17 @@ fn sync_kubernetes(
   kubernetes: &crate::kubernetes::Kubernetes,
   cache: &mut Cache,
   changes: &mut SyncChanges,
+  ready: &crate::ready::Token,
 ) -> anyhow::Result<()> {
-  let Content::Kubernetes(entries) = refresh(options, cache)? else {
+  let Content::Kubernetes(entries) =
+    present(refresh(options, cache)?, options)?
+  else {
     anyhow::bail!(
       "A Kubernetes Secret mount fetched its contents in another layout"
     );
   };
   let written = crate::kubernetes::block_on(
-    kubernetes.sync_object(target, entries, changes),
+    kubernetes.sync_object(target, entries, changes, ready),
   )?;
   if written {
     info!(
@@ -602,57 +969,191 @@ fn sync_kubernetes(
 fn fetch(
   options: &EnvironmentMountOptions,
 ) -> anyhow::Result<Content> {
+  // Each read of the secrets has a line: Core records each of them
+  // as a read of contents.
+  debug!(
+    "[ENV] Reading the secrets of environments {} for {:?}",
+    options.name, options.local_mountpoint
+  );
   let api = crate::api(options.transport);
-  match options.format {
+  // Core writes the env file of a mount that gets each secret. A
+  // mount with keys= gets the secrets as entries, and selects.
+  if options.format == EnvironmentFormat::EnvFile
+    && options.keys.is_none()
+  {
+    return Ok(Content::EnvFile(Zeroizing::new(
+      api
+        .read(GetEnvironmentEnvFile {
+          environments: options.environments.clone(),
+          // Mapping-resolved entries belong in the mounted file.
+          local_only: false,
+          keys: Vec::new(),
+        })
+        .with_context(|| {
+          format!(
+            "Failed to fetch env file for environments {}",
+            options.name
+          )
+        })?
+        .env_file,
+    )));
+  }
+  let entries =
+    api.read(secrets_request(options)).with_context(|| {
+      format!(
+        "Failed to fetch secrets for environments {}",
+        options.name
+      )
+    })?;
+  content_of(entries, options)
+}
+
+/// Makes the request for the entries of a mount. The request names
+/// the secrets of `keys=`, and Core gives only their entries. For a
+/// mount with no `keys=`, Core gives each entry.
+///
+/// A Core that does not know `keys` always gives each entry: the
+/// mount then selects ([select]).
+fn secrets_request(
+  options: &EnvironmentMountOptions,
+) -> GetEnvironmentSecrets {
+  GetEnvironmentSecrets {
+    environments: options.environments.clone(),
+    local_only: false,
+    keys: options.keys.clone().unwrap_or_default(),
+  }
+}
+
+/// Makes the contents of a mount from the merged `entries` of its
+/// environments, in the layout of the mount. The mount gets the
+/// secrets that `keys=` of its spec names ([select]).
+///
+/// Each name of `keys=` has a file or a key of its own. The parser
+/// of the spec refuses a list in which two names get the same file
+/// or the same key.
+fn content_of(
+  entries: Vec<EnvironmentSecretEntry>,
+  options: &EnvironmentMountOptions,
+) -> anyhow::Result<Content> {
+  let entries = match select(entries, options.keys.as_deref()) {
+    Ok(entries) => entries,
+    Err(lacking) => return Ok(Content::Lacking(lacking)),
+  };
+  Ok(match options.format {
     EnvironmentFormat::EnvFile => {
-      Ok(Content::EnvFile(Zeroizing::new(
-        api
-          .read(GetEnvironmentEnvFile {
-            environments: options.environments.clone(),
-            // Mapping-resolved entries belong in the mounted file.
-            local_only: false,
-          })
-          .with_context(|| {
-            format!(
-              "Failed to fetch env file for environments {}",
-              options.name
-            )
-          })?
-          .env_file,
-      )))
+      Content::EnvFile(env_file_of(entries)?)
     }
     EnvironmentFormat::Dir => {
-      let entries = api
-        .read(GetEnvironmentSecrets {
-          environments: options.environments.clone(),
-          local_only: false,
-        })
-        .with_context(|| {
-          format!(
-            "Failed to fetch secrets for environments {}",
-            options.name
-          )
-        })?;
-      Ok(Content::Dir(dir_files(entries, &options.name)))
+      Content::Dir(dir_files(entries, &options.name))
     }
     EnvironmentFormat::Kubernetes => {
-      let entries = api
-        .read(GetEnvironmentSecrets {
-          environments: options.environments.clone(),
-          local_only: false,
-        })
-        .with_context(|| {
-          format!(
-            "Failed to fetch secrets for environments {}",
-            options.name
-          )
-        })?;
-      Ok(Content::Kubernetes(kubernetes_entries(
-        entries,
-        &options.name,
-      )))
+      Content::Kubernetes(kubernetes_entries(entries, &options.name))
+    }
+  })
+}
+
+/// Writes `entries` as an env file. Core writes the env file of the
+/// environments with the same function
+/// ([mogh_env_parser::serialize_env_file]). The description of a
+/// secret is a `#` comment above its line. The function clears the
+/// values from memory after it wrote them.
+fn env_file_of(
+  entries: Vec<EnvironmentSecretEntry>,
+) -> anyhow::Result<Zeroizing<String>> {
+  let mut entries = entries
+    .into_iter()
+    .map(|entry| EnvFileEntry {
+      name: entry.name,
+      value: entry.value,
+      description: entry.description,
+      ..Default::default()
+    })
+    .collect::<Vec<_>>();
+  let written =
+    mogh_env_parser::serialize_env_file(&entries).map(Zeroizing::new);
+  for entry in &mut entries {
+    drop(Zeroizing::new(std::mem::take(&mut entry.value)));
+  }
+  written.context("The secrets cannot be written as an env file")
+}
+
+/// Gets the contents that a mount writes to its target from
+/// `content`. The result is the error [MissingSecrets] if the
+/// environments do not have a secret that `keys=` names.
+fn present<'a>(
+  content: &'a Content,
+  options: &EnvironmentMountOptions,
+) -> anyhow::Result<&'a Content> {
+  match content {
+    Content::Lacking(names) => Err(anyhow::Error::new(
+      MissingSecrets::new(&options.name, names),
+    )),
+    content => Ok(content),
+  }
+}
+
+/// The end of the line that a mount writes at its start: the names
+/// of `keys=`, if the spec has them.
+fn only_the_secrets(options: &EnvironmentMountOptions) -> String {
+  match &options.keys {
+    Some(keys) => format!(", only the secrets {}", keys.join(", ")),
+    None => String::new(),
+  }
+}
+
+/// Clears the secrets that a mount has in memory, before the mount
+/// clears its target for a revocation.
+///
+/// The names of the secrets that the environments do not have
+/// ([Content::Lacking]) are not secret values. They stay with their
+/// fingerprint, and the mount does not fetch again before the
+/// environments change.
+fn forget_secrets(cache: &mut Cache) {
+  if !matches!(cache.content, Some(Content::Lacking(_))) {
+    *cache = Cache::default();
+  }
+}
+
+/// Selects the secrets that `keys=` of a mount names from the merged
+/// `entries` of its environments. With no `keys`, the result has
+/// each entry. If a name has no entry, the result is the list of
+/// those names, and no entry.
+///
+/// Core gives only the entries that the request names, and the
+/// function then finds the names with no entry. A Core that does
+/// not know `keys` gives each entry: the function then also does
+/// the selection.
+///
+/// The function clears from memory each value that the mount does
+/// not use.
+fn select(
+  entries: Vec<EnvironmentSecretEntry>,
+  keys: Option<&[String]>,
+) -> Result<Vec<EnvironmentSecretEntry>, Vec<String>> {
+  let Some(keys) = keys else {
+    return Ok(entries);
+  };
+  let mut selected = Vec::with_capacity(keys.len());
+  for entry in entries {
+    if keys.contains(&entry.name) {
+      selected.push(entry);
+    } else {
+      // The wrapper gets the value, and clears it.
+      drop(Zeroizing::new(entry.value));
     }
   }
+  let lacking = keys
+    .iter()
+    .filter(|key| !selected.iter().any(|entry| entry.name == **key))
+    .cloned()
+    .collect::<Vec<_>>();
+  if lacking.is_empty() {
+    return Ok(selected);
+  }
+  for entry in selected {
+    drop(Zeroizing::new(entry.value));
+  }
+  Err(lacking)
 }
 
 /// A secret's name as a layout can write it, a file name or a
@@ -660,6 +1161,23 @@ fn fetch(
 struct Folded {
   name: String,
   substituted: bool,
+}
+
+/// Gets the name of the file that a secret directory writes for
+/// the secret `name` ([secret_file_name]). The result is `None` for
+/// a name that no file can have. Two secrets can get the same file
+/// name: the directory then does not have one of them
+/// ([fold_entries]).
+pub(crate) fn file_name_of_secret(name: &str) -> Option<String> {
+  secret_file_name(name).map(|file| file.name)
+}
+
+/// Gets the key that a Kubernetes Secret has for the secret `name`
+/// ([secret_key_name]). The result is `None` for a name that no key
+/// can have. Two secrets can get the same key: the parser of `keys=`
+/// refuses a list with two such names.
+pub(crate) fn key_of_secret(name: &str) -> Option<String> {
+  secret_key_name(name).map(|key| key.name)
 }
 
 /// The file name a secret is written under in a directory mount:
@@ -697,20 +1215,28 @@ fn secret_file_name(name: &str) -> Option<Folded> {
 /// `..` written `_` and `__`, so `app/db` lands at `app_db` as it
 /// does in a secret directory. None for a name too long for a key
 /// even then, which the caller skips.
+///
+/// The API rejects a key that starts with `..`. For such a name,
+/// the two dots become `__`: `..x` is `__x`.
 fn secret_key_name(name: &str) -> Option<Folded> {
   let key = match name {
     "." => "_".to_string(),
-    ".." => "__".to_string(),
-    _ => name
-      .chars()
-      .map(|c| {
-        if crate::kubernetes::is_key_char(c) {
-          c
-        } else {
-          '_'
-        }
-      })
-      .collect(),
+    _ => {
+      let key = name
+        .chars()
+        .map(|c| {
+          if crate::kubernetes::is_key_char(c) {
+            c
+          } else {
+            '_'
+          }
+        })
+        .collect::<String>();
+      match key.strip_prefix("..") {
+        Some(rest) => format!("__{rest}"),
+        None => key,
+      }
+    }
   };
   crate::kubernetes::secret_key(&key).map(|key| Folded {
     substituted: key != name,
@@ -1125,6 +1651,12 @@ mod tests {
     assert_eq!(folded("\u{fc}ber"), "_ber");
     assert_eq!(folded("."), "_");
     assert_eq!(folded(".."), "__");
+    // The API rejects a key that starts with two dots.
+    assert_eq!(folded("..x"), "__x");
+    assert_eq!(folded("..."), "__.");
+    assert_eq!(folded("../x"), "___x");
+    assert_eq!(exact(".x"), ".x");
+    assert_eq!(exact("x..y"), "x..y");
     assert!(secret_key_name("").is_none());
     assert!(secret_key_name(&"k".repeat(253)).is_some());
     assert!(secret_key_name(&"k".repeat(254)).is_none());
@@ -1159,6 +1691,273 @@ mod tests {
     );
   }
 
+  fn secrets(names: &[&str]) -> Vec<EnvironmentSecretEntry> {
+    names
+      .iter()
+      .map(|name| EnvironmentSecretEntry {
+        name: name.to_string(),
+        value: format!("v:{name}"),
+        description: String::new(),
+      })
+      .collect()
+  }
+
+  /// `keys=` selects the secrets of a mount by their names in
+  /// Cicada. Without `keys=`, the mount gets each secret. A name
+  /// with no secret gives no entries: the result is the list of
+  /// those names.
+  #[test]
+  fn keys_select_the_secrets_of_a_mount() {
+    let names = |entries: Vec<EnvironmentSecretEntry>| {
+      entries
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect::<Vec<_>>()
+    };
+    let keys = |names: &[&str]| {
+      names
+        .iter()
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>()
+    };
+    let all = ["API_KEY", "DB_PASSWORD", "app/db"];
+
+    assert_eq!(names(select(secrets(&all), None).unwrap()), all);
+
+    // The selection has the sequence of the entries of Core.
+    let selected =
+      select(secrets(&all), Some(&keys(&["app/db", "API_KEY"])))
+        .unwrap();
+    assert_eq!(
+      selected
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.value.as_str()))
+        .collect::<Vec<_>>(),
+      [("API_KEY", "v:API_KEY"), ("app/db", "v:app/db")]
+    );
+    // The object gets the key that the name gives.
+    assert_eq!(
+      kubernetes_entries(selected, "env")
+        .into_iter()
+        .map(|entry| entry.key)
+        .collect::<Vec<_>>(),
+      ["API_KEY", "app_db"]
+    );
+
+    // Names with no secret: the list has them in the sequence of
+    // the spec, and the mount gets no entry.
+    assert_eq!(
+      select(
+        secrets(&all),
+        Some(&keys(&["DB_USER", "API_KEY", "TOKEN"]))
+      )
+      .unwrap_err(),
+      ["DB_USER", "TOKEN"]
+    );
+    // A name is the name of the secret in Cicada, and not the key of
+    // the object.
+    assert_eq!(
+      select(secrets(&all), Some(&keys(&["app_db"]))).unwrap_err(),
+      ["app_db"]
+    );
+    // The names are exact.
+    assert_eq!(
+      select(secrets(&all), Some(&keys(&["api_key"]))).unwrap_err(),
+      ["api_key"]
+    );
+  }
+
+  /// The contents of an environment mount follow `keys=` of its spec,
+  /// in each layout. If the environments do not have a secret that
+  /// `keys=` names, the mount has no contents. Its sync then stops
+  /// with the error for the missing secret. The names of the missing
+  /// secrets stay in memory after the clear of the target, and the
+  /// secret values do not.
+  #[test]
+  fn the_contents_of_a_mount_follow_keys() {
+    let options =
+      |spec: &str| EnvironmentMountOptions::parse(spec).unwrap();
+    let of_cicada = || {
+      let mut entries =
+        secrets(&["API_KEY", "DB_PASSWORD", "app/db"]);
+      entries[1].description = "the password".to_string();
+      entries
+    };
+
+    // A Kubernetes Secret.
+    let (all, picked, lacking) = (
+      options("app/prod|kind=kubernetes|namespace=apps"),
+      options(
+        "app/prod|kind=kubernetes|namespace=apps|keys=DB_PASSWORD",
+      ),
+      options(
+        "app/prod|kind=kubernetes|namespace=apps|keys=DB_PASSWORD,DB_USER",
+      ),
+    );
+    let keys = |content: &Content,
+                options: &EnvironmentMountOptions| {
+      present(content, options).map(|content| match content {
+        Content::Kubernetes(entries) => entries
+          .iter()
+          .map(|entry| entry.key.clone())
+          .collect::<Vec<_>>(),
+        _ => panic!("not the entries of a Secret"),
+      })
+    };
+    let each = content_of(of_cicada(), &all).unwrap();
+    assert_eq!(
+      keys(&each, &all).unwrap(),
+      ["API_KEY", "DB_PASSWORD", "app_db"]
+    );
+    let selected = content_of(of_cicada(), &picked).unwrap();
+    assert_eq!(keys(&selected, &picked).unwrap(), ["DB_PASSWORD"]);
+    let none = content_of(of_cicada(), &lacking).unwrap();
+    assert!(matches!(
+      &none,
+      Content::Lacking(names) if *names == ["DB_USER".to_string()]
+    ));
+    let e = keys(&none, &lacking).unwrap_err();
+    assert!(lacks_secrets(&e));
+    assert!(
+      format!("{e:#}").contains(
+        "the environments app/prod have no secret \"DB_USER\""
+      ),
+      "{e:#}"
+    );
+
+    // An env file: the lines of the secrets that the spec names, as
+    // Core writes them. The description of a secret is a comment.
+    let env = options(
+      "app/prod|kind=file|keys=app/db,DB_PASSWORD|mount=picked.env",
+    );
+    let Content::EnvFile(text) =
+      content_of(of_cicada(), &env).unwrap()
+    else {
+      panic!("not an env file");
+    };
+    let lines = mogh_env_parser::parse_env_file(&text).unwrap();
+    assert_eq!(
+      lines
+        .iter()
+        .map(|line| (
+          line.name.as_str(),
+          line.value.as_str(),
+          line.description.as_str()
+        ))
+        .collect::<Vec<_>>(),
+      [
+        ("DB_PASSWORD", "v:DB_PASSWORD", "the password"),
+        ("app/db", "v:app/db", ""),
+      ]
+    );
+    assert!(!text.contains("API_KEY"), "an unselected secret");
+    // The request of a mount names the secrets of keys=: Core gives
+    // only their entries. With no keys=, the request names none.
+    let request = secrets_request(&env);
+    assert_eq!(request.keys, ["app/db", "DB_PASSWORD"]);
+    assert_eq!(request.environments, ["app/prod"]);
+    assert!(!request.local_only);
+    assert!(secrets_request(&all).keys.is_empty());
+    // The text is the text of the function that Core uses, for the
+    // two entries in the sequence of Cicada.
+    let entry = |name: &str, description: &str| EnvFileEntry {
+      name: name.to_string(),
+      value: format!("v:{name}"),
+      description: description.to_string(),
+      ..Default::default()
+    };
+    assert_eq!(
+      *text,
+      mogh_env_parser::serialize_env_file([
+        entry("DB_PASSWORD", "the password"),
+        entry("app/db", ""),
+      ])
+      .unwrap()
+    );
+    let env_lacking =
+      options("app/prod|kind=file|keys=DB_USER|mount=picked.env");
+    let none_env = content_of(of_cicada(), &env_lacking).unwrap();
+    assert!(lacks_secrets(
+      &present(&none_env, &env_lacking).err().unwrap()
+    ));
+
+    // A secret directory: the files of the secrets that the spec
+    // names.
+    let dir = options(
+      "app/prod|kind=dir|keys=app/db,API_KEY|mount=picked-dir",
+    );
+    let Content::Dir(files) = content_of(of_cicada(), &dir).unwrap()
+    else {
+      panic!("not a secret directory");
+    };
+    assert_eq!(
+      files
+        .iter()
+        .map(|file| file.name.to_string_lossy().to_string())
+        .collect::<Vec<_>>(),
+      ["API_KEY", "app_db"]
+    );
+    let dir_lacking = options(
+      "app/prod|kind=dir|keys=API_KEY,TOKEN|mount=picked-dir",
+    );
+    assert!(matches!(
+      content_of(of_cicada(), &dir_lacking).unwrap(),
+      Content::Lacking(names) if names == ["TOKEN".to_string()]
+    ));
+    // With no keys=, a mount has each secret. A spec with no `kind=`
+    // is a secret directory.
+    let Content::Dir(files) =
+      content_of(of_cicada(), &options("app/prod|mount=each-dir"))
+        .unwrap()
+    else {
+      panic!("not a secret directory");
+    };
+    assert_eq!(files.len(), 3);
+
+    // The clear of the target: the names of the missing secrets stay
+    // with their fingerprint, and the mount does not fetch again.
+    let mut cache = Cache {
+      fingerprint: Some("f1".to_string()),
+      content: Some(none),
+      volatile: false,
+    };
+    forget_secrets(&mut cache);
+    assert!(matches!(cache.content, Some(Content::Lacking(_))));
+    assert_eq!(cache.fingerprint.as_deref(), Some("f1"));
+    // The secret values go away, and the next sync fetches.
+    let mut cache = Cache {
+      fingerprint: Some("f1".to_string()),
+      content: Some(each),
+      volatile: false,
+    };
+    forget_secrets(&mut cache);
+    assert!(cache.content.is_none());
+    assert!(cache.fingerprint.is_none());
+  }
+
+  /// The error of a secret that `keys=` names and the environments
+  /// do not have tells the environments and the names. The sync loop
+  /// finds this error also when the error has a context.
+  #[test]
+  fn a_missing_secret_is_told_with_its_name() {
+    let e = anyhow::Error::new(MissingSecrets::new(
+      "base,app/prod",
+      &["DB_USER".to_string(), "x y".to_string()],
+    ))
+    .context("the pass");
+    assert!(lacks_secrets(&e));
+    assert!(!lacks_secrets(&anyhow::anyhow!("boom")));
+    let text = format!("{e:#}");
+    assert!(
+      text.contains(
+        "the environments base,app/prod have no secret \"DB_USER\", \"x y\""
+      ),
+      "{text}"
+    );
+    // The error is not an answer of Core.
+    assert!(!crate::api::refused(&e));
+  }
+
   #[test]
   fn foreign_entries_are_refused_files_are_not() {
     let root = temp_root("foreign");
@@ -1186,6 +1985,636 @@ mod tests {
     std::os::unix::fs::symlink(mount.join("A"), mount.join("B"))
       .unwrap();
     assert!(refuse().is_err());
+
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
+  /// A directory that is not in the mount root can have the files of
+  /// something else. The first sync examines it with the names of
+  /// the secrets. A file with contents that is not a secret of the
+  /// mount is an error that a new try does not correct. The files
+  /// that an earlier start of Periphery left are not an error.
+  #[test]
+  fn a_file_of_something_else_is_refused_before_the_first_write() {
+    let root = temp_root("foreign-files");
+    let mount = root.join("conf.d");
+    std::fs::create_dir_all(&mount).unwrap();
+    let secrets = files(&[("DB_PASSWORD", "pw"), ("API_KEY", "k")]);
+    let examine = || {
+      refuse_foreign_files(
+        &Dir::open(&mount).unwrap(),
+        &mount,
+        &secrets,
+      )
+    };
+    examine().unwrap();
+
+    // What an earlier start left: a secret of the mount with its
+    // previous value, the empty file of a secret that is gone, and
+    // a staging file of a sync that stopped part way.
+    std::fs::write(mount.join("DB_PASSWORD"), "old").unwrap();
+    std::fs::write(mount.join("GONE"), "").unwrap();
+    std::fs::write(mount.join(".API_KEY.cicada-sync"), "k").unwrap();
+    examine().unwrap();
+
+    // A file with contents that is not a secret of the mount.
+    std::fs::write(mount.join("default.conf"), "server {}").unwrap();
+    let err = examine().unwrap_err();
+    assert!(
+      err
+        .downcast_ref::<crate::filesystem::Unrecoverable>()
+        .is_some()
+    );
+    let text = format!("{err:#}");
+    assert!(
+      text.contains(
+        "holds \"default.conf\", a file with contents that is not a secret of the mount | refusing to empty a directory that is not the mount's own"
+      ),
+      "{text}"
+    );
+    // A secret that is gone, with its contents: the same error.
+    std::fs::remove_file(mount.join("default.conf")).unwrap();
+    std::fs::write(mount.join("GONE"), "value").unwrap();
+    let text = format!("{:#}", examine().unwrap_err());
+    assert!(text.contains("holds \"GONE\", a file"), "{text}");
+    std::fs::remove_file(mount.join("GONE")).unwrap();
+    examine().unwrap();
+
+    // An entry that is not a file, also with the name of a secret.
+    std::fs::remove_file(mount.join("DB_PASSWORD")).unwrap();
+    std::fs::create_dir(mount.join("DB_PASSWORD")).unwrap();
+    let err = examine().unwrap_err();
+    assert!(
+      err
+        .downcast_ref::<crate::filesystem::Unrecoverable>()
+        .is_some()
+        && format!("{err:#}")
+          .contains("which a secret directory never creates"),
+      "{err:#}"
+    );
+
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
+  /// Periphery changes no file in a directory that is not in the
+  /// mount root before the first sync examined the directory. A
+  /// clear before that sync does not change the files. This is so
+  /// for the clear of a mount that Cicada rejects from its start,
+  /// and for the clear of the shutdown. After the sync, the
+  /// directory is the directory of the mount. A sync then removes
+  /// the file of a secret that is gone, and a clear empties the
+  /// files.
+  #[test]
+  fn a_directory_with_contents_is_the_mounts_own_after_its_first_sync()
+   {
+    let root = temp_root("own-after-sync");
+    let mount = root.join("conf.d");
+    std::fs::create_dir_all(&mount).unwrap();
+    std::fs::write(mount.join("default.conf"), "server {}").unwrap();
+    let options: &'static EnvironmentMountOptions =
+      Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&format!(
+          "app/prod|mount={}",
+          mount.display()
+        ))
+        .unwrap(),
+      ));
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let target = || {
+      Target::resolve(&mount, &periphery_config().default_mount_root)
+        .unwrap()
+    };
+    let read =
+      |name: &str| std::fs::read_to_string(mount.join(name)).unwrap();
+    // The write of a sync, after its fetch.
+    let sync = |secrets: &[(&str, &str)]| {
+      let mut changes = SyncChanges::default();
+      write(
+        options,
+        &Content::Dir(files(secrets)),
+        uid,
+        gid,
+        &mut changes,
+      )
+      .map(|()| changes)
+    };
+    let record = root.join(".conf.d.cicada-revoked");
+
+    // The directory has no entry that is not a file, so the mount
+    // starts. No sync wrote it: it is not the mount's own.
+    ensure_target(options).unwrap();
+    assert!(!owned::own(&target()));
+    // In the mount root, the same directory is the mount's own.
+    assert!(owned::own(&Target::resolve(&mount, &root).unwrap()));
+
+    // A clear before the first sync changes nothing. The clear of a
+    // refusal is an error with the cause, and it writes no record.
+    let mut changes = SyncChanges::default();
+    let kept = clear_revoked(options, &mut changes).unwrap_err();
+    assert!(
+      kept.downcast_ref::<crate::mount::Kept>().is_some()
+        && format!("{kept:#}").contains("Not clearing")
+        && format!("{kept:#}")
+          .contains("that no sync of this start wrote"),
+      "{kept:#}"
+    );
+    assert_eq!(changes, SyncChanges::default());
+    assert!(!record.exists());
+    assert!(!clear(options));
+    assert_eq!(read("default.conf"), "server {}");
+
+    // The first sync: an error, and no change.
+    let err = sync(&[("DB_PASSWORD", "pw")]).unwrap_err();
+    assert!(
+      err
+        .downcast_ref::<crate::filesystem::Unrecoverable>()
+        .is_some()
+        && format!("{err:#}").contains("then restart Periphery"),
+      "{err:#}"
+    );
+    assert_eq!(read("default.conf"), "server {}");
+    assert!(!mount.join("DB_PASSWORD").exists());
+    assert!(!owned::own(&target()));
+    assert!(!clear(options));
+    assert_eq!(read("default.conf"), "server {}");
+
+    // The file is moved away. What a previous start left stays: a
+    // secret with its previous value, and an empty file.
+    std::fs::remove_file(mount.join("default.conf")).unwrap();
+    std::fs::write(mount.join("DB_PASSWORD"), "old").unwrap();
+    std::fs::write(mount.join("GONE"), "").unwrap();
+    let changes =
+      sync(&[("DB_PASSWORD", "pw"), ("API_KEY", "k")]).unwrap();
+    assert!(changes.changed() > 0);
+    assert!(owned::own(&target()));
+    assert_eq!(read("DB_PASSWORD"), "pw");
+    assert_eq!(read("API_KEY"), "k");
+    assert!(!mount.join("GONE").exists());
+
+    // The directory of the mount: a sync removes the file of a
+    // secret that is gone, with its contents.
+    sync(&[("DB_PASSWORD", "pw")]).unwrap();
+    assert!(!mount.join("API_KEY").exists());
+    // The clear of a refusal empties the files, with its record.
+    let mut changes = SyncChanges::default();
+    clear_revoked(options, &mut changes).unwrap();
+    assert!(changes.changed() > 0 && record.is_file());
+    assert_eq!(read("DB_PASSWORD"), "");
+
+    // A directory with no contents is not the mount's own before its
+    // first sync. A clear has nothing to change there, and the clear
+    // of a refusal is no error. A file that a different application
+    // writes after the start is examined by the first sync too.
+    let fresh = root.join("fresh");
+    let options: &'static EnvironmentMountOptions =
+      Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&format!(
+          "app/prod|mount={}",
+          fresh.display()
+        ))
+        .unwrap(),
+      ));
+    ensure_target(options).unwrap();
+    let fresh_target = || {
+      Target::resolve(&fresh, &periphery_config().default_mount_root)
+        .unwrap()
+    };
+    assert!(!owned::own(&fresh_target()));
+    let mut changes = SyncChanges::default();
+    clear_revoked(options, &mut changes).unwrap();
+    assert_eq!(changes, SyncChanges::default());
+    std::fs::write(fresh.join("cache.db"), "data").unwrap();
+    assert!(!clear(options));
+    let mut changes = SyncChanges::default();
+    let err = write(
+      options,
+      &Content::Dir(files(&[("DB_PASSWORD", "pw")])),
+      uid,
+      gid,
+      &mut changes,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("holds \"cache.db\""));
+    assert_eq!(
+      std::fs::read_to_string(fresh.join("cache.db")).unwrap(),
+      "data"
+    );
+
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
+  /// The record of a directory keeps the owner for the next start of
+  /// Periphery ([owned]). With it, the first sync of that start
+  /// removes the file of a deleted secret. A clear removes the
+  /// contents of the files when Cicada rejects the mount from its
+  /// start. A different directory at the path has no such record:
+  /// the first sync examines it.
+  #[test]
+  fn the_record_of_a_previous_start_makes_the_directory_the_mounts_own()
+   {
+    let root = temp_root("own-by-record");
+    let mount = root.join("secrets");
+    let options: &'static EnvironmentMountOptions =
+      Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&format!(
+          "app/prod|mount={}|clear=false",
+          mount.display()
+        ))
+        .unwrap(),
+      ));
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let target = || {
+      Target::resolve(&mount, &periphery_config().default_mount_root)
+        .unwrap()
+    };
+    let read =
+      |name: &str| std::fs::read_to_string(mount.join(name)).unwrap();
+    let sync = |secrets: &[(&str, &str)]| {
+      let mut changes = SyncChanges::default();
+      write(
+        options,
+        &Content::Dir(files(secrets)),
+        uid,
+        gid,
+        &mut changes,
+      )
+      .map(|()| changes)
+    };
+    // A start of Periphery: the memory of the start before is gone.
+    let restart = || owned::restarted(&target());
+
+    // The first start: the mount takes the directory at its first
+    // sync, and the record is beside the directory.
+    ensure_target(options).unwrap();
+    sync(&[("DB_PASSWORD", "pw"), ("OLD", "value")]).unwrap();
+    assert!(root.join(".secrets.cicada-mount").is_file());
+    assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 2);
+
+    // The next start, with `clear=false`: the files have their
+    // contents. The secret `OLD` is gone from Cicada meanwhile. The
+    // sync removes its file, and it is no error.
+    restart();
+    ensure_target(options).unwrap();
+    assert!(owned::own(&target()));
+    sync(&[("DB_PASSWORD", "pw")]).unwrap();
+    assert!(!mount.join("OLD").exists());
+    assert_eq!(read("DB_PASSWORD"), "pw");
+
+    // The next start: Cicada rejects the mount from its start. The
+    // clear empties the files of the start before.
+    restart();
+    ensure_target(options).unwrap();
+    let mut changes = SyncChanges::default();
+    clear_revoked(options, &mut changes).unwrap();
+    assert!(changes.changed() > 0);
+    assert_eq!(read("DB_PASSWORD"), "");
+    revoked::forget(&mount).unwrap();
+
+    // A different directory at the path, with the file of a
+    // different application: the record does not name it.
+    restart();
+    std::fs::rename(&mount, root.join("moved")).unwrap();
+    std::fs::create_dir(&mount).unwrap();
+    std::fs::write(mount.join("default.conf"), "server {}").unwrap();
+    ensure_target(options).unwrap();
+    assert!(!owned::own(&target()));
+    assert!(clear_revoked(options, &mut changes).is_err());
+    let err = sync(&[("DB_PASSWORD", "pw")]).unwrap_err();
+    assert!(
+      format!("{err:#}").contains("holds \"default.conf\""),
+      "{err:#}"
+    );
+    assert_eq!(read("default.conf"), "server {}");
+
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
+  /// An env file that is not in the mount root is the file of the
+  /// mount after a sync wrote it. The record of a previous start has
+  /// the same effect. Before that, a clear does not change the file:
+  /// it is possibly a file that the operator made manually. The sync
+  /// writes the file that the spec names.
+  #[test]
+  fn an_env_file_is_cleared_only_when_it_is_the_mounts_own() {
+    let root = temp_root("own-env-file");
+    let file = root.join("app.env");
+    std::fs::write(&file, "HAND=written\n").unwrap();
+    let options: &'static EnvironmentMountOptions =
+      Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&format!(
+          "app/prod|kind=file|mount={}|clear=false",
+          file.display()
+        ))
+        .unwrap(),
+      ));
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let target = || {
+      Target::resolve(&file, &periphery_config().default_mount_root)
+        .unwrap()
+    };
+    let read = || std::fs::read_to_string(&file).unwrap();
+    let record = root.join(".app.env.cicada-mount");
+    let revocation_record = root.join(".app.env.cicada-revoked");
+
+    // Cicada rejects the mount from its start: the clear does not
+    // change the file, and it writes no record of a revocation.
+    ensure_target(options).unwrap();
+    let mut changes = SyncChanges::default();
+    let kept = clear_revoked(options, &mut changes).unwrap_err();
+    assert!(
+      kept.downcast_ref::<crate::mount::Kept>().is_some(),
+      "{kept:#}"
+    );
+    assert_eq!(changes, SyncChanges::default());
+    assert!(!revocation_record.exists());
+    assert!(!clear(options));
+    assert_eq!(read(), "HAND=written\n");
+
+    // The sync writes the file that the spec names, and the file is
+    // the file of the mount from here on.
+    let mut changes = SyncChanges::default();
+    write(
+      options,
+      &Content::EnvFile(Zeroizing::new(String::from("A=1\n"))),
+      uid,
+      gid,
+      &mut changes,
+    )
+    .unwrap();
+    assert_eq!(read(), "A=1\n");
+    assert!(owned::own(&target()) && record.is_file());
+
+    // The next start: the record names the file, and the clear of a
+    // refusal empties it.
+    owned::restarted(&target());
+    ensure_target(options).unwrap();
+    let mut changes = SyncChanges::default();
+    clear_revoked(options, &mut changes).unwrap();
+    assert!(changes.changed() > 0);
+    assert_eq!(read(), "");
+
+    // An empty file with no record has nothing to lose: the clear
+    // of a refusal is no error.
+    owned::restarted(&target());
+    std::fs::remove_file(&record).unwrap();
+    let mut changes = SyncChanges::default();
+    clear_revoked(options, &mut changes).unwrap();
+    assert_eq!(changes, SyncChanges::default());
+
+    // A write that stops after it wrote the secrets: Periphery is
+    // not root, and it cannot give the file to a different user.
+    // The file is the file of the mount all the same, and a clear
+    // removes the secrets.
+    if !crate::filesystem::safe::is_root() {
+      let second = root.join("second.env");
+      std::fs::write(&second, "HAND=written\n").unwrap();
+      let options: &'static EnvironmentMountOptions =
+        Box::leak(Box::new(
+          EnvironmentMountOptions::parse(&format!(
+            "app/prod|kind=file|mount={}",
+            second.display()
+          ))
+          .unwrap(),
+        ));
+      let err = write(
+        options,
+        &Content::EnvFile(Zeroizing::new(String::from("A=1\n"))),
+        uid + 1,
+        gid,
+        &mut SyncChanges::default(),
+      )
+      .unwrap_err();
+      assert!(format!("{err:#}").contains("owner"), "{err:#}");
+      assert_eq!(std::fs::read_to_string(&second).unwrap(), "A=1\n");
+      assert!(clear(options));
+      assert_eq!(std::fs::read_to_string(&second).unwrap(), "");
+    }
+
+    crate::tests::util::remove_tree(&root).unwrap();
+  }
+
+  /// The target of an environment mount is RAM backed, the same as
+  /// the target of a tmpfs filesystem mount. An env file must be in
+  /// a directory on a tmpfs. A secret directory that is not on a
+  /// tmpfs gets a tmpfs of its own, and a Periphery that cannot mount
+  /// one stops the mount. Periphery writes nothing to the disk, and
+  /// a clear changes nothing there.
+  #[test]
+  fn a_target_on_a_disk_is_not_written() {
+    let base = PathBuf::from("/var/tmp")
+      .join(format!("cicada-env-disk-{}", std::process::id()));
+    let _ = crate::tests::util::remove_tree(&base);
+    if std::fs::create_dir_all(base.join("secrets")).is_err() {
+      eprintln!("no /var/tmp for a directory on a disk");
+      return;
+    }
+    if on_tmpfs(Dir::open(&base).unwrap().as_file()).unwrap() {
+      eprintln!("/var/tmp is a tmpfs: no directory on a disk");
+      crate::tests::util::remove_tree(&base).unwrap();
+      return;
+    }
+    let spec =
+      |kind: &str, rel: &str| -> &'static EnvironmentMountOptions {
+        Box::leak(Box::new(
+          EnvironmentMountOptions::parse(&format!(
+            "app/prod|kind={kind}|mount={}",
+            base.join(rel).display()
+          ))
+          .unwrap(),
+        ))
+      };
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let unrecoverable = |e: &anyhow::Error| {
+      e.downcast_ref::<crate::filesystem::Unrecoverable>()
+        .is_some()
+    };
+
+    // An env file: the directory is not on a tmpfs.
+    let file = spec("env", "app.env");
+    let err = ensure_target(file).unwrap_err();
+    assert!(
+      unrecoverable(&err)
+        && format!("{err:#}").contains(
+          "is not on a tmpfs | a single file target must be under an existing tmpfs"
+        ),
+      "{err:#}"
+    );
+    // Each pass makes sure of it: no write.
+    let mut changes = SyncChanges::default();
+    let content =
+      Content::EnvFile(Zeroizing::new(String::from("A=1\n")));
+    assert!(write(file, &content, uid, gid, &mut changes).is_err());
+    assert!(!base.join("app.env").exists());
+    assert!(!clear(file));
+    // A clear changes no file on a disk, also a file that is the
+    // file of the mount.
+    std::fs::write(base.join("app.env"), "keep").unwrap();
+    adopted_by_a_sync(&base.join("app.env"));
+    assert!(!clear(file));
+    assert_eq!(
+      std::fs::read_to_string(base.join("app.env")).unwrap(),
+      "keep"
+    );
+
+    // A secret directory: Periphery mounts a tmpfs on it. Root can,
+    // and the test does not mount one.
+    if !crate::filesystem::safe::is_root() {
+      let dir = spec("dir", "secrets");
+      let err = ensure_target(dir).unwrap_err();
+      assert!(
+        unrecoverable(&err)
+          && format!("{err:#}").contains(
+            "mounting tmpfs requires root or CAP_SYS_ADMIN"
+          ),
+        "{err:#}"
+      );
+      let content = Content::Dir(files(&[("DB_PASSWORD", "pw")]));
+      assert!(write(dir, &content, uid, gid, &mut changes).is_err());
+      assert_eq!(
+        std::fs::read_dir(base.join("secrets")).unwrap().count(),
+        0
+      );
+      // A clear changes nothing on a disk.
+      let notes = base.join("secrets/notes.txt");
+      std::fs::write(&notes, "keep").unwrap();
+      assert!(!clear(dir));
+      assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep");
+      // This is so also for a directory that is the mount's own.
+      // When the tmpfs of a mount is gone, the directory below it
+      // has the files that the tmpfs was on top of.
+      adopted_by_a_sync(&base.join("secrets"));
+      assert!(!clear(dir));
+      assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep");
+    }
+
+    crate::tests::util::remove_tree(&base).unwrap();
+  }
+
+  /// Root or `CAP_SYS_ADMIN` is necessary: run the test as root, or
+  /// in a user namespace
+  /// (`unshare -rm <test binary> --ignored --exact ...`). A secret
+  /// directory that is not on a tmpfs gets a tmpfs of its own. The
+  /// directory of the test is not in the mount root, and it has the
+  /// file of a different application. The tmpfs is on top of this
+  /// file: no sync and no clear changes it, and it is there again
+  /// after an unmount. The directory is adjacent to the test binary,
+  /// which is on a disk.
+  #[test]
+  #[ignore]
+  fn a_secret_directory_on_a_disk_gets_a_tmpfs() {
+    let base = std::env::current_exe()
+      .unwrap()
+      .parent()
+      .unwrap()
+      .join(format!("cicada-env-tmpfs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mount = base.join("conf.d");
+    std::fs::create_dir_all(&mount).unwrap();
+    let site = mount.join("default.conf");
+    std::fs::write(&site, "server {}").unwrap();
+    let ram =
+      || on_tmpfs(Dir::open(&mount).unwrap().as_file()).unwrap();
+    assert!(!ram(), "the test binary's directory is on a tmpfs");
+    let options: &'static EnvironmentMountOptions =
+      Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&format!(
+          "app/prod|mount={}",
+          mount.display()
+        ))
+        .unwrap(),
+      ));
+    let (uid, gid) = crate::options::owner(None, None);
+    let target = || {
+      Target::resolve(&mount, &periphery_config().default_mount_root)
+        .unwrap()
+    };
+
+    // The tmpfs is new: it has nothing of the directory, and it is
+    // the directory of the mount with no examination.
+    ensure_target(options).unwrap();
+    assert!(ram());
+    assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 0);
+    assert!(owned::own(&target()));
+    assert!(base.join(".conf.d.cicada-mount").is_file());
+    let mut changes = SyncChanges::default();
+    let content = Content::Dir(files(&[("DB_PASSWORD", "pw")]));
+    write(options, &content, uid, gid, &mut changes).unwrap();
+    let secret = mount.join("DB_PASSWORD");
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "pw");
+    // The next start uses the tmpfs that is there. Its first sync
+    // makes the path the directory of the mount in the memory of
+    // that start.
+    owned::restarted(&target());
+    ensure_target(options).unwrap();
+    assert!(owned::own(&target()));
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "pw");
+    write(options, &content, uid, gid, &mut changes).unwrap();
+
+    // The operator unmounts the tmpfs: the file of the application
+    // is there again. A clear does not change it, although the path
+    // is the directory of the mount in this start.
+    let path = std::ffi::CString::new(
+      mount.clone().into_os_string().into_encoded_bytes(),
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::umount(path.as_ptr()) }, 0);
+    assert!(!ram());
+    assert!(!clear(options));
+    assert_eq!(std::fs::read_to_string(&site).unwrap(), "server {}");
+    // The next sync mounts a tmpfs again before it writes.
+    write(options, &content, uid, gid, &mut changes).unwrap();
+    assert!(ram());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "pw");
+    assert!(clear(options));
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "");
+
+    assert_eq!(unsafe { libc::umount(path.as_ptr()) }, 0);
+    assert_eq!(std::fs::read_to_string(&site).unwrap(), "server {}");
+    assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 1);
+    std::fs::remove_dir_all(&base).unwrap();
+  }
+
+  /// A previous start made the target of a mount in these three
+  /// conditions. The target is there, it is a directory or a file as
+  /// the layout tells, and it is the target of its mount. A
+  /// Kubernetes Secret has no target on the device.
+  #[test]
+  fn a_target_of_a_previous_start_has_the_kind_of_the_layout() {
+    let root = temp_root("previous-start");
+    let spec = |rest: &str| -> EnvironmentMountOptions {
+      EnvironmentMountOptions::parse(&format!("app/prod|{rest}"))
+        .unwrap()
+    };
+    let at = |name: &str, kind: &str| {
+      spec(&format!(
+        "kind={kind}|mount={}",
+        root.join(name).display()
+      ))
+    };
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
+    std::fs::write(root.join("app.env"), "A=1\n").unwrap();
+
+    // Not the target of the mount: no record, and not in the mount
+    // root.
+    assert!(!left_by_a_previous_start(&at("secrets", "dir")));
+    assert!(!left_by_a_previous_start(&at("app.env", "env")));
+    // With the record of ownership.
+    adopted_by_a_sync(&root.join("secrets"));
+    adopted_by_a_sync(&root.join("app.env"));
+    assert!(left_by_a_previous_start(&at("secrets", "dir")));
+    assert!(left_by_a_previous_start(&at("app.env", "env")));
+    // A target of a different kind, and a target that is not there.
+    assert!(!left_by_a_previous_start(&at("secrets", "env")));
+    assert!(!left_by_a_previous_start(&at("app.env", "dir")));
+    assert!(!left_by_a_previous_start(&at("missing", "dir")));
+    // A Kubernetes Secret.
+    assert!(!left_by_a_previous_start(&spec(
+      "kind=kubernetes|namespace=apps"
+    )));
 
     crate::tests::util::remove_tree(&root).unwrap();
   }
@@ -1498,9 +2927,11 @@ mod tests {
     ensure_target(env_file).unwrap();
     std::fs::write(root.join("app.env"), "DB_PASSWORD=hunter2\n")
       .unwrap();
+    // The file of the mount: a sync of this start wrote it.
+    adopted_by_a_sync(&env_file.local_mountpoint);
     let ino = std::fs::metadata(root.join("app.env")).unwrap().ino();
     let mut changes = SyncChanges::default();
-    clear_revoked(env_file, &mut changes);
+    clear_revoked(env_file, &mut changes).unwrap();
     assert_eq!(std::fs::read(root.join("app.env")).unwrap(), b"");
     assert_eq!(
       std::fs::metadata(root.join("app.env")).unwrap().ino(),
@@ -1510,13 +2941,15 @@ mod tests {
 
     let dir = spec("dir", "secrets");
     ensure_target(dir).unwrap();
+    // The directory of the mount: a sync of this start wrote it.
+    adopted_by_a_sync(&dir.local_mountpoint);
     std::fs::write(root.join("secrets/DB_PASSWORD"), "hunter2")
       .unwrap();
     let ino = std::fs::metadata(root.join("secrets/DB_PASSWORD"))
       .unwrap()
       .ino();
     let mut changes = SyncChanges::default();
-    clear_revoked(dir, &mut changes);
+    clear_revoked(dir, &mut changes).unwrap();
     assert_eq!(
       std::fs::read(root.join("secrets/DB_PASSWORD")).unwrap(),
       b""
@@ -1554,7 +2987,7 @@ mod tests {
     };
     let cleared = |options: &EnvironmentMountOptions| {
       let mut changes = SyncChanges::default();
-      clear_revoked(options, &mut changes);
+      clear_revoked(options, &mut changes).unwrap();
       changes
     };
 
@@ -1565,6 +2998,8 @@ mod tests {
     assert!(!root.join("app.env").exists(), "and not made");
     std::fs::write(root.join("app.env"), "").unwrap();
     assert_eq!(cleared(env_file), SyncChanges::default(), "empty");
+    // The file of the mount: a sync of this start wrote it.
+    adopted_by_a_sync(&env_file.local_mountpoint);
     std::fs::write(root.join("app.env"), "DB_PASSWORD=pw\n").unwrap();
     assert!(cleared(env_file).fires(true), "contents an app read");
     assert_eq!(cleared(env_file), SyncChanges::default(), "cleared");
@@ -1572,6 +3007,8 @@ mod tests {
     let dir = spec("dir", "secrets");
     ensure_target(dir).unwrap();
     assert_eq!(cleared(dir), SyncChanges::default(), "an empty dir");
+    // The directory of the mount: a sync of this start wrote it.
+    adopted_by_a_sync(&dir.local_mountpoint);
     std::fs::write(root.join("secrets/DB_PASSWORD"), "").unwrap();
     assert_eq!(cleared(dir), SyncChanges::default(), "empty files");
     std::fs::write(root.join("secrets/DB_PASSWORD"), "pw").unwrap();
@@ -1616,42 +3053,24 @@ mod tests {
           _ => mountpoint.clone(),
         }
       };
-      let write = || -> ScriptedPass<'_> {
+      // The write of a sync, after its fetch.
+      let fill = || -> ScriptedPass<'_> {
         Box::new(move |changes| {
-          let target = Target::resolve(
-            mountpoint,
-            &periphery_config().default_mount_root,
-          )?;
-          if options.format == EnvironmentFormat::Dir {
-            write_dir_into(
-              &target.open_dir()?,
-              mountpoint,
-              &files(&[("DB_PASSWORD", "pw")]),
-              uid,
-              gid,
-              options.file_mode,
-              changes,
-            )
+          let content = if options.format == EnvironmentFormat::Dir {
+            Content::Dir(files(&[("DB_PASSWORD", "pw")]))
           } else {
-            let outcome = write_preserving_inode(
-              &target.parent,
-              &target.name,
-              b"DB_PASSWORD=pw\n",
-              uid,
-              gid,
-              options.file_mode,
-            )?;
-            changes.record(Path::new(""), outcome, 15);
-            Ok(())
-          }
+            Content::EnvFile(Zeroizing::new(String::from(
+              "DB_PASSWORD=pw\n",
+            )))
+          };
+          write(options, &content, uid, gid, changes)
         })
       };
       // Read as the mount reads it before its loop starts.
       let revocation = || Revocation {
         probe: || Err(not_granted()),
         clear: |changes: &mut SyncChanges| {
-          clear_revoked(options, changes);
-          Ok(())
+          clear_revoked(options, changes)
         },
         cleared: revoked::recorded(mountpoint),
         forget: || revoked::forget(mountpoint),
@@ -1662,7 +3081,7 @@ mod tests {
       // empty, so no hook, and no record stays. The grant's sync
       // fills the target as the mount's first sync: no hook.
       let runs = hook_runs(
-        vec![Box::new(|_| Err(not_granted())), write()],
+        vec![Box::new(|_| Err(not_granted())), fill()],
         revocation(),
       )
       .unwrap();
@@ -1673,7 +3092,7 @@ mod tests {
       // Filled (a fresh target: no hook), then refused: cleared in
       // place, the hooks told, the record beside the target.
       let runs = hook_runs(
-        vec![write(), Box::new(|_| Err(not_granted()))],
+        vec![fill(), Box::new(|_| Err(not_granted()))],
         revocation(),
       )
       .unwrap();
@@ -1701,7 +3120,7 @@ mod tests {
 
       // Restarted with the grant back: the refill runs the hooks,
       // and the record goes.
-      let runs = hook_runs(vec![write()], revocation()).unwrap();
+      let runs = hook_runs(vec![fill()], revocation()).unwrap();
       assert_eq!(runs, 1, "{kind}: the refill after a revocation");
       assert_ne!(std::fs::read(secret()).unwrap(), b"", "{kind}");
       assert!(!record.exists(), "{kind}");
@@ -1710,7 +3129,7 @@ mod tests {
       // hook.
       clear(options);
       assert_eq!(std::fs::read(secret()).unwrap(), b"", "{kind}");
-      let runs = hook_runs(vec![write()], revocation()).unwrap();
+      let runs = hook_runs(vec![fill()], revocation()).unwrap();
       assert_eq!(runs, 0, "{kind}: the refill after a shutdown");
       assert!(!record.exists(), "{kind}");
 
@@ -1718,7 +3137,7 @@ mod tests {
       // are there, empty): as a fresh target, no hook and no record.
       clear(options);
       let runs = hook_runs(
-        vec![Box::new(|_| Err(not_granted())), write()],
+        vec![Box::new(|_| Err(not_granted())), fill()],
         revocation(),
       )
       .unwrap();

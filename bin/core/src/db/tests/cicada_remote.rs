@@ -315,6 +315,7 @@ async fn secrets(
   GetEnvironmentSecrets {
     environments: vec![String::from(environment)],
     local_only,
+    keys: Vec::new(),
   }
   .resolve(&read_args(client.clone()))
   .await
@@ -339,6 +340,7 @@ async fn fingerprint(
 ) -> cicada_client::api::read::GetEnvironmentsFingerprintResponse {
   GetEnvironmentsFingerprint {
     environments: vec![String::from(environment)],
+    keys: Vec::new(),
   }
   .resolve(&read_args(client.clone()))
   .await
@@ -1366,6 +1368,7 @@ async fn remote_secrets(
   let env_file = GetEnvironmentEnvFile {
     environments: vec![String::from("crs-local")],
     local_only: false,
+    keys: Vec::new(),
   }
   .resolve(&read_args(admin_client.clone()))
   .await

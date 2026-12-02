@@ -122,6 +122,15 @@ impl LinkHooks for PeripheryHooks {
     }
   }
 
+  /// Core sends the change events of a declared mount only after it
+  /// applied a declaration with that mount. A change that came
+  /// between the first sync of the mount and this time has no
+  /// event. One more sync of each new mount in `mounts` finds such
+  /// a change (refer to [crate::declared::acknowledged]).
+  fn on_hello(&self, mounts: &[MountInfo]) {
+    crate::declared::acknowledged(mounts);
+  }
+
   /// Core's own requests: the token review of a TokenReview
   /// trusted issuer naming this device, served with this
   /// periphery's Kubernetes api and its own service account.
@@ -259,12 +268,25 @@ impl MountTrigger {
   /// Blocks until an event marks this mount dirty, `max` elapses,
   /// or shutdown. Waits in short increments so a shutdown racing
   /// registration can never hang the thread.
+  #[cfg(test)]
   pub fn wait(&self, max: Duration) -> WakeReason {
+    self.wait_unless(max, &crate::should_shutdown)
+  }
+
+  /// [MountTrigger::wait] for a mount that can stop while the
+  /// process continues. `stop` tells if the mount must stop (refer
+  /// to [crate::ready::Token::stopped]), and the result is then
+  /// [WakeReason::Shutdown].
+  pub fn wait_unless(
+    &self,
+    max: Duration,
+    stop: &dyn Fn() -> bool,
+  ) -> WakeReason {
     let deadline = Instant::now() + max;
     let mut dirty =
       self.0.dirty.lock().expect("trigger lock poisoned");
     loop {
-      if crate::should_shutdown() {
+      if stop() {
         return WakeReason::Shutdown;
       }
       if *dirty {
@@ -345,6 +367,9 @@ fn for_each_trigger(f: impl Fn(&TriggerInner)) {
 /// hear only from [route_event] and the sync passes.
 pub fn wake_all() {
   for_each_trigger(wake);
+  // The access of the device possibly changed with what woke the
+  // mounts (see crate::declared::access_changed).
+  crate::declared::access_changed();
 }
 
 /// Wakes the mount loops the event concerns, and tells the change

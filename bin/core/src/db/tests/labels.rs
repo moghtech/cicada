@@ -442,6 +442,7 @@ pub(super) async fn labels_suite() {
     let exported = GetEnvironmentEnvFile {
       environments: vec![String::from("labels-names-env")],
       local_only: true,
+      keys: Vec::new(),
     }
     .resolve(&read_args(admin.client.clone()))
     .await

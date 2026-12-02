@@ -16,6 +16,7 @@ cicada_client = { workspace = true, features = ["periphery"] }
 # comes from Cicada. A workspace build unifies Core's feature into
 # it, so the config loader refuses a `cicada:` source itself.
 mogh_config.workspace = true
+mogh_env_parser.workspace = true
 mogh_logger = { workspace = true, features = ["init", "custom_ca"] }
 # EXTERNAL
 futures-util.workspace = true

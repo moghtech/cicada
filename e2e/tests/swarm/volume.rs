@@ -50,6 +50,12 @@ const VOLUME: &str = "my-stack_cicada";
 /// The node label of the placement constraint that the stack file
 /// shows.
 const LABEL: &str = "my-stack=true";
+/// The swarm secret from which the stack file reads the onboarding
+/// key of the stack.
+const KEY_SECRET: &str = "my-stack_onboarding_key";
+/// The swarm secret from which the stack of the secret driver reads
+/// its onboarding key. This stack must not read it.
+const DRIVER_KEY_SECRET: &str = "cicada_onboarding_key";
 
 /// The shipped stack file with its optional proxy service switched
 /// on, as an operator does it: the `# ` taken off the block's lines.
@@ -142,7 +148,7 @@ services:
     image: {image}
     environment:
       CICADA_ADDRESS: {address}
-      CICADA_ENVIRONMENTS: "app/prod|kind=dir|clear=false"
+      CICADA_ENVIRONMENTS: "app/prod|clear=false"
       CICADA_FILESYSTEMS: "app-config|env=app/prod|clear=false"
       CICADA_HOOKS: "app/prod,app-config|service={APP}"
       CICADA_CONTAINER_HOST: tcp://swarm-proxy:2375
@@ -161,8 +167,29 @@ services:
     .manager
     .container
     .exec_with_stdin(
-      &["docker", "secret", "create", "cicada_onboarding_key", "-"],
+      &["docker", "secret", "create", KEY_SECRET, "-"],
       onboarding_key.as_bytes(),
+    )
+    .unwrap();
+  // The swarm has the secret of the secret driver's stack too, with
+  // the key of another group, which no policy names: a stack which
+  // onboarded with it would get none of its mounts.
+  let managers_key = core
+    .write_raw(
+      "CreateOnboardingKey",
+      json!({ "name": "managers", "private_key": null, "enabled": true, "expires": 0, "device_key_max_age_secs": 0,
+              "groups": ["managers"], "cidr_whitelist": null }),
+    )
+    .unwrap()["private_key"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  swarm
+    .manager
+    .container
+    .exec_with_stdin(
+      &["docker", "secret", "create", DRIVER_KEY_SECRET, "-"],
+      managers_key.as_bytes(),
     )
     .unwrap();
 
@@ -270,7 +297,7 @@ services:
       .then_some(devices)
   });
   checks.check(
-    "each node onboarded as a device named after the stack and the node, with the key from the swarm secret, and connected",
+    "each node onboarded as a device named after the stack and the node, with the key from the swarm secret of the stack and not with the one of the secret driver's stack, and connected",
     devices.as_ref().is_some_and(|devices| {
       devices.iter().all(|device| {
         device.as_ref().is_some_and(|d| d["groups"] == json!(["swarm"]))
@@ -536,7 +563,7 @@ services:
       "-q",
       "-d",
       "--env-add",
-      "CICADA_ENVIRONMENTS=app/nowhere|kind=dir",
+      "CICADA_ENVIRONMENTS=app/nowhere",
       PERIPHERY,
     ])
     .unwrap();

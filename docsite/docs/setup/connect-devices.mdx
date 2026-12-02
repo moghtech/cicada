@@ -80,7 +80,8 @@ Set the environment in the compose file. Every variable here is also a field of 
 | `CICADA_FILESYSTEMS`                                   | Optional. [Filesystem mounts](../delivery/mounts.md), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                                                         |
 | `CICADA_HOOKS`, `CICADA_CONTAINER_HOST`                | Optional. Set [change hooks](../delivery/change-hooks.md) for the containers reading the above mounts. `container=` and `service=` actions need the container engine's socket (Docker's or Podman's) bound into the container, or `CICADA_CONTAINER_HOST` pointing at a socket proxy. `CICADA_DOCKER_HOST` is accepted as an alias.                                                                                                         |
 | `CICADA_KUBERNETES_API`, `CICADA_KUBERNETES_NAMESPACE` | Optional. The cluster API that [Kubernetes mounts](../delivery/kubernetes.md#3-create-the-periphery-deployment) and `rollout=` hooks connect to, and the default namespace of the Secrets, ConfigMaps, and workloads they name without a `namespace=` of their own. Inside a pod, both default to the pod's own cluster and namespace, with the token and CA mounted into it (`CICADA_KUBERNETES_TOKEN_PATH`, `CICADA_KUBERNETES_CA_PATH`). |
-| `CICADA_SWARM_SECRET_DRIVER`                           | Optional. The name of the [Docker Swarm secret driver](../delivery/swarm.mdx#swarm-secrets) that Periphery is. With a name, the files of the mounts are the values of Swarm secrets.                                                                                                                                                                                                                                                        |
+| `CICADA_KUBERNETES_DISCOVER`                           | Optional. The namespaces in which Periphery makes the [Secrets and ConfigMaps that workloads declare](../delivery/kubernetes.md#periphery-writing-secrets-and-configmaps) in their annotations, or `*` for all namespaces.                                                                                                                                                                                                                  |
+| `CICADA_SWARM_SECRET_DRIVER`                           | Optional. The name of the [Docker Swarm secret driver](../delivery/swarm.mdx#swarm-secrets) that Periphery acts as.                                                                                                                                                                                                                                                                                                                         |
 | `CICADA_SWARM_PLUGIN_DIRECTORY`                        | Optional. The directory where the container engine looks for the sockets of its plugins. The default is `/run/docker/plugins`.                                                                                                                                                                                                                                                                                                              |
 | `CICADA_AUTO_SHUTDOWN`                                 | Optional. Take Periphery down after a fixed period of time, starting when every mount reports ready. See [Auto Shutdown](#auto-shutdown).                                                                                                                                                                                                                                                                                                   |
 | `CICADA_RUN_WITHOUT_MOUNTS`                            | Optional. Keep running with no mounts configured instead of exiting with nothing to do. For a dedicated [token review](../delivery/kubernetes.md#token-review) Periphery.                                                                                                                                                                                                                                                                   |
@@ -124,6 +125,8 @@ Periphery signs each request specifically for the Cicada address (`CICADA_ADDRES
 
 The Periphery images include a built-in healthcheck. The container reports healthy once every configured mount has completed its first successful sync. Services should add a `depends_on` so they start only once Periphery has finished writing their config files.
 
+If Periphery cannot read a mount spec or a hook spec, the container is not healthy. The log of Periphery gives the cause.
+
 ```yaml
 services:
   my-app:
@@ -136,7 +139,7 @@ services:
 Services / containers with `read_only: true` need to give the marker directory a writable tmpfs (`tmpfs: [/run/cperiphery]`) for the healthcheck to work.
 :::
 
-Docker Swarm restarts an unhealthy task. It does not start services in a sequence. Refer to [Docker Swarm](../delivery/swarm.mdx) for the function of the healthcheck in a swarm. A Periphery that is configured as a [Swarm secret driver](../delivery/swarm.mdx#availability) is healthy even if Cicada rejects one of its mounts so it can continue to serve other tasks.
+Docker Swarm restarts an unhealthy task. It does not start services in a sequence. Refer to [Docker Swarm](../delivery/swarm.mdx) for the function of the healthcheck in a swarm. The healthcheck of a [Swarm secret driver](../delivery/swarm.mdx#availability) waits for no mount. The task is healthy after Periphery connects to Cicada. If Cicada rejects a source, the task stays healthy and continues to give the other secrets.
 
 ### Auto Shutdown
 
@@ -262,7 +265,7 @@ Some workloads run best on bare metal or VMs, and may have no containerization d
 [Unit]
 Description=Cicada Periphery
 Wants=network-online.target
-After=network-online.target
+After=network-online.target time-sync.target
 
 [Service]
 Type=exec
@@ -294,6 +297,7 @@ Apart from running outside of a container, Periphery in systemd behaves the same
 - Enable it with `systemctl enable --now cperiphery`, and follow the logs with `journalctl -u cperiphery -f`.
 - Services reading the mounted files add `Wants=cperiphery.service` and `After=cperiphery.service` to their `[Unit]` section, so they start once their files are in place, like the [healthcheck](#healthcheck) with `depends_on`. A mount that never gets ready fails the start after `TimeoutStartSec`, and the unit restarts.
 - The refused marker fails the start immediately when Cicada refuses the device or a mount due to some misconfiguration. The unit restarts after `RestartSec`. Keep it at 15 or more, as faster restarts of a refused device can trigger the rate limiter.
+- The unit starts after `time-sync.target`, when the host has set its clock. If the host gets its time from the network at boot, also use the service that waits for the time (`systemd-time-wait-sync.service`). Cicada rejects the requests of a device with a different clock.
 - Periphery runs as root, since mounting a tmpfs and handing files to another `uid=` both need it. Leave out systemd's filesystem sandboxing (`ProtectSystem=`, `PrivateTmp=`, `ReadWritePaths=`, and the like). These give the service its own mount namespace, and tmpfs or FUSE mounts made inside it never reach the applications.
 - The private key file is generated on first run if missing. `private_key` defaults to `file:/etc/cicada/keys/cperiphery.key`. The Docker images use `file:/config/keys/cperiphery.key`.
 - `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`.
@@ -321,13 +325,13 @@ Bind mounting a FUSE mount into a container is fragile: a Periphery restart recr
 
 Devices are managed on the UI's Devices page by clients holding the `device:` [capabilities](../access-control/roles-and-capabilities.md#devices). Disabling one instantly cuts off all file access and closes its live connection. Its groups can be edited to change its [access grants](../access-control/index.md#implied-access). A deleted device must re-onboard before connecting again.
 
-| Cicada status code       | Meaning                                                                                                                                                                  | Periphery behavior                                                                    |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
-| `401`, unknown device    | Deleted, or never registered                                                                                                                                             | Onboards with its onboarding key or platform token                                    |
-| `403`, device disabled   | A device manager disabled it (`device:update`)                                                                                                                           | Logs the reason and retries with backoff, re-enabling it in the UI brings it back     |
-| `403`, key expired       | The key passed its [max age](#key-expiry)                                                                                                                                | Needs a [recovery key](#recovery-keys), or the key max age changed on the device page |
-| `401`, timestamp refused | The device's clock sync is outside of [the request tolerance](./advanced.mdx#signed-request-timestamps) (a second by default) and needs to be synced with Cicada's clock | Logs that the clocks differ, retries with backoff                                     |
-| `401`, host refused      | Cicada is not configured with the [address](#core-address) the device uses                                                                                               | Logs it, retries with backoff, never onboards                                         |
+| Cicada status code       | Meaning                                                                                                                                                                  | Periphery behavior                                                                                                                               |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `401`, unknown device    | Deleted, or never registered                                                                                                                                             | Onboards with its onboarding key or platform token                                                                                               |
+| `403`, device disabled   | A device manager disabled it (`device:update`)                                                                                                                           | Logs the reason and retries with backoff, re-enabling it in the UI brings it back                                                                |
+| `403`, key expired       | The key passed its [max age](#key-expiry)                                                                                                                                | Needs a [recovery key](#recovery-keys), or the key max age changed on the device page                                                            |
+| `401`, timestamp refused | The device's clock sync is outside of [the request tolerance](./advanced.mdx#signed-request-timestamps) (a second by default) and needs to be synced with Cicada's clock | Logs that the clocks differ, retries with backoff. If the clocks stay out of sync, Periphery does not report healthy and gives this as the cause |
+| `401`, host refused      | Cicada is not configured with the [address](#core-address) the device uses                                                                                               | Logs it, retries with backoff, never onboards                                                                                                    |
 
 Cicada refuses a timestamp or host before it looks at the key, so nothing is registered and no recovery key is used up.
 

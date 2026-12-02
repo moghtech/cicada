@@ -57,6 +57,18 @@ const REFUSAL_STANDS: Duration = Duration::from_secs(5);
 /// without a backoff of its own (a loader's next load). The backoff
 /// of the others is never shorter.
 const ATTEMPT_STANDS: Duration = REFUSED_BACKOFF;
+/// How long the device waits for different clocks to agree, before
+/// it tells the answer of Core as a refusal ([Device::refusal]). At
+/// boot, the clock of a host is possibly not set when the device
+/// starts, and the host sets it a short time after that. A clock
+/// that is not set after this time stays as it is until a person
+/// sets it.
+///
+/// The value is the time for which the device keeps an answer of
+/// Core ([`ATTEMPT_STANDS`]). As a result, Core gave the answer to
+/// two tries of the device before the answer is told
+/// ([Device::clocks_stay_apart]).
+const CLOCKS_MAY_AGREE: Duration = ATTEMPT_STANDS;
 /// How long a request waits for the one which is asking Core
 /// whether it still refuses the device ([Device::request]): about
 /// what an answer takes. Longer, and Core is slow or can't be
@@ -330,6 +342,9 @@ impl Denied {
   /// the device's is set (at boot it may not be yet). Who waits for
   /// the device may get it by waiting, so they are not told of a
   /// refusal ([Device::refusal]).
+  ///
+  /// Clocks that stay different are told as a refusal
+  /// ([Device::clocks_stay_apart]).
   fn may_pass(&self) -> bool {
     matches!(self, Denied::RateLimited | Denied::ClockSkew(_))
   }
@@ -426,6 +441,11 @@ pub(crate) struct AccessState {
   /// ago: who asks next learns nothing by asking again
   /// ([Device::note_refusal], [Device::regain_access]).
   standing: Mutex<Option<Standing>>,
+  /// The time when Core first gave the answer that the clocks are
+  /// different, with no different answer after it
+  /// ([Device::clocks_stay_apart]). The value is `None` when the last
+  /// answer of Core about the device was a different one.
+  clocks_differ_since: Mutex<Option<Instant>>,
   /// How the last attempt to regain access ended, where Core's
   /// answer ended it, for whoever follows [Device::refusal]. Changed
   /// together with `refused`: there is none while that is false.
@@ -476,6 +496,10 @@ impl Device {
   /// answer (it can't be reached, or fails), is rate limiting, or
   /// goes by another time. For an owner which tells the two apart
   /// to others, as Periphery's refused marker does.
+  ///
+  /// Clocks that are different are told as a refusal after
+  /// [`CLOCKS_MAY_AGREE`]. The device waits only for a clock that
+  /// the host did not set at boot ([Self::clocks_stay_apart]).
   pub fn refusal(&self) -> watch::Receiver<Option<Arc<str>>> {
     self.access.refusal.subscribe()
   }
@@ -503,10 +527,62 @@ impl Device {
   /// Core refuses the device no longer, as far as known: whoever
   /// follows [Self::refusal] is told.
   fn not_refused(&self) {
+    // Core took the device: its clock answers are not in a row with
+    // a later one (see Self::clocks_stay_apart).
+    *self.clocks_differ_since() = None;
     self.access.refusal.send_if_modified(|refusal| {
       self.access.refused.store(false, Ordering::SeqCst);
       refusal.take().is_some()
     });
+  }
+
+  fn clocks_differ_since(&self) -> MutexGuard<'_, Option<Instant>> {
+    self
+      .access
+      .clocks_differ_since
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+  }
+
+  /// Notes the answer `said` of Core in the row of its answers that
+  /// the clocks are different. The result is `true` if the clocks
+  /// stay different: Core gave this answer [`CLOCKS_MAY_AGREE`] or
+  /// longer after the first answer of the row. A different answer of
+  /// Core that ends a try to get access ends the row. A request that
+  /// Core accepts also ends it ([Self::not_refused]). An error that
+  /// is no answer of Core makes no change. An answer of Core about
+  /// the key also makes no change: Core does not know the key, or
+  /// the key is expired. The try that comes after such an answer
+  /// gives the result ([Self::regain_access]).
+  ///
+  /// The device waits for different clocks when it starts: at boot,
+  /// the clock of the host is possibly not set. After
+  /// [`CLOCKS_MAY_AGREE`], the clock stays as it is until a person
+  /// sets it. The answer is then a refusal for who follows
+  /// [Self::refusal], as each other answer for which an operator is
+  /// necessary.
+  fn clocks_stay_apart(&self, said: &Denied) -> bool {
+    if !said.is_answer() {
+      return false;
+    }
+    let mut first = self.clocks_differ_since();
+    if !matches!(said, Denied::ClockSkew(_)) {
+      *first = None;
+      return false;
+    }
+    // The time when Core gave the answer. The answer that stands is
+    // this answer, or the same answer from a moment before: a caller
+    // that gets it from memory has no new answer of Core.
+    let given = self
+      .standing_lock()
+      .as_ref()
+      .filter(|standing| {
+        matches!(standing.denied, Denied::ClockSkew(_))
+      })
+      .map(|standing| standing.since)
+      .unwrap_or_else(|| self.now());
+    given.saturating_duration_since(*first.get_or_insert(given))
+      >= CLOCKS_MAY_AGREE
   }
 
   /// Core took the device as it is (it welcomed the websocket, or a
@@ -1106,7 +1182,10 @@ impl Device {
         // it stands on, for a caller which doesn't wait by itself.
         // Unless it is about a key the device signed with before.
         if denied.is_answer() && epoch == self.access_epoch() {
-          if denied.may_pass() {
+          // Clocks that continue to differ are told, as each other
+          // answer that needs an operator.
+          let stays = self.clocks_stay_apart(&denied);
+          if denied.may_pass() && !stays {
             self.access.refused.store(true, Ordering::SeqCst);
           } else {
             self.refused_with(epoch, &denied.to_string());
@@ -1116,6 +1195,11 @@ impl Device {
         return Err(denied.into());
       }
     };
+    // An answer of Core about the key does not end the row of the
+    // clock answers (see Self::clocks_stay_apart). The device now
+    // tries to get access, and the result of that try tells if the
+    // clocks are the cause: the request of the try can get the clock
+    // answer where the question about the key did not.
     let _one_at_a_time = self.access_lock();
     // Whoever held the lock before may have regained access (the
     // http probe and the websocket supervisor both get here): what
@@ -1175,9 +1259,21 @@ impl Device {
         // request of the attempt got it. An onboarding token file
         // which can't be read, or is empty, is told like a refusal:
         // nothing brings the token but whoever configured the file.
-        let waited_out = e.is::<MayHaveGoneThrough>()
-          || e.downcast_ref::<Denied>().is_some_and(Denied::may_pass)
-          || Denied::answer(e).is_some_and(|said| said.may_pass());
+        // The answer of Core that ended the attempt, if one did.
+        // Clocks that continue to differ are not waited out (see
+        // Self::clocks_stay_apart).
+        let said = match e.downcast_ref::<Denied>() {
+          Some(said) => Some(said.again()),
+          None => Denied::answer(e),
+        };
+        let stays = said
+          .as_ref()
+          .is_some_and(|said| self.clocks_stay_apart(said));
+        let may_pass =
+          e.downcast_ref::<Denied>().is_some_and(Denied::may_pass)
+            || Denied::answer(e).is_some_and(|said| said.may_pass());
+        let waited_out =
+          e.is::<MayHaveGoneThrough>() || (may_pass && !stays);
         if !waited_out {
           self.refused_with(epoch, &failure);
         }
@@ -1727,6 +1823,118 @@ mod tests {
         told(&unwritten)
       );
     }
+  }
+
+  /// Clocks that are different are waited out one time. The row of
+  /// the clock answers starts when Core gave its first answer, also
+  /// if the device examined that answer a time after it. A different
+  /// answer of Core ends the row. An error that is no answer of Core
+  /// makes no change.
+  #[test]
+  fn clocks_that_stay_different_are_told_after_their_time() {
+    let told = |device: &Device| {
+      device.refusal().borrow().as_deref().map(String::from)
+    };
+    let at_another_time = || {
+      anyhow!(SIGNED_AT_ANOTHER_TIME)
+        .context(StatusCode::UNAUTHORIZED)
+    };
+    let clocks = || Denied::ClockSkew(anyhow!("4000ms"));
+    let device = device(
+      &unreachable_core(),
+      generate().private.into_inner(),
+      None,
+    );
+    let epoch = device.access_epoch();
+
+    // Core gives the answer to the upgrade of the websocket. The
+    // device examines it three seconds after that: it waits.
+    device.note_refused_upgrade(epoch, &at_another_time());
+    device.time_moves(Duration::from_secs(3));
+    let _ = device.regain_access(clocks(), epoch);
+    assert_eq!(told(&device), None);
+    // The same answer from memory, 13 seconds after Core gave it, is
+    // no new answer of Core.
+    device.time_moves(Duration::from_secs(10));
+    let _ = device.regain_access(clocks(), epoch);
+    assert_eq!(told(&device), None);
+    // Core gives the answer again, 16 seconds after its first
+    // answer and 13 seconds after the device examined that one.
+    device.time_moves(Duration::from_secs(3));
+    device.note_refused_upgrade(epoch, &at_another_time());
+    let _ = device.regain_access(clocks(), epoch);
+    assert!(
+      told(&device).is_some_and(|why| why.contains("NTP")),
+      "{:?}",
+      told(&device)
+    );
+
+    // A different answer of Core ends the row: the next clock answer
+    // starts a new row.
+    let other = super::tests::device(
+      &unreachable_core(),
+      generate().private.into_inner(),
+      None,
+    );
+    let epoch = other.access_epoch();
+    let _ = other.regain_access(clocks(), epoch);
+    other.time_passes();
+    let _ = other.regain_access(Denied::RateLimited, epoch);
+    assert_eq!(told(&other), None);
+    let _ = other.regain_access(clocks(), epoch);
+    assert_eq!(told(&other), None);
+    // An error that is no answer of Core makes no change to the row.
+    other.time_passes();
+    let _ = other
+      .regain_access(Denied::Unreachable(anyhow!("down")), epoch);
+    assert_eq!(told(&other), None);
+    let _ = other.regain_access(clocks(), epoch);
+    assert!(told(&other).is_some());
+
+    // The row itself: an error that is no answer of Core does not
+    // end it, and does not start it.
+    let third = super::tests::device(
+      &unreachable_core(),
+      generate().private.into_inner(),
+      None,
+    );
+    assert!(
+      !third.clocks_stay_apart(&Denied::Unreachable(anyhow!("down")))
+    );
+    assert!(third.clocks_differ_since().is_none());
+    assert!(!third.clocks_stay_apart(&clocks()));
+    third.time_passes();
+    for no_answer in [
+      Denied::Unreachable(anyhow!("down")),
+      Denied::Other(anyhow!("boom")),
+    ] {
+      assert!(!third.clocks_stay_apart(&no_answer));
+    }
+    assert!(third.clocks_stay_apart(&clocks()));
+
+    // An answer of Core about the key does not end the row. The try
+    // to get access comes after it, and the result of that try tells
+    // if the clocks are the cause. Here the try stops before a
+    // request (the device has no onboarding key): no change.
+    let fourth = super::tests::device(
+      &unreachable_core(),
+      generate().private.into_inner(),
+      None,
+    );
+    let epoch = fourth.access_epoch();
+    let _ = fourth.regain_access(clocks(), epoch);
+    assert!(fourth.clocks_differ_since().is_some());
+    fourth.time_passes();
+    for about_the_key in [Denied::Unknown, Denied::KeyExpired] {
+      let _ = fourth.regain_access(about_the_key, epoch);
+      assert!(fourth.clocks_differ_since().is_some());
+    }
+    let _ = fourth.regain_access(clocks(), epoch);
+    assert!(
+      told(&fourth).is_some_and(|why| why.contains("NTP")),
+      "{:?}",
+      told(&fourth)
+    );
   }
 
   /// The waits between attempts to regain access are never shorter

@@ -130,7 +130,7 @@ struct State {
   hellos: Vec<String>,
 }
 
-const WORLDS: usize = 65;
+const WORLDS: usize = 68;
 
 static WORLD: LazyLock<Vec<World>> = LazyLock::new(|| {
   (0..WORLDS)
@@ -949,6 +949,190 @@ fn clocks_which_differ_are_not_a_refused_key() {
       "Device GetVersion 200",
     ]
   );
+}
+
+/// Clocks that stay different are a refusal for who follows the
+/// device. The device waits for them one time: at boot, the clock of
+/// a host is possibly not set when the device starts. If the clock
+/// is not set a short time after that, it stays as it is, and the
+/// cause is told.
+#[test]
+fn clocks_which_stay_apart_are_told() {
+  const N: usize = 65;
+  let address = serve::<N>(None);
+  {
+    let mut state = state::<N>();
+    state.recovery_key = Some(public_key(RECOVERY_KEY));
+    state.clock_offset_ms = 60_000;
+  }
+  let (device, _) =
+    device("core-clock-stays", &address, Some(RECOVERY_KEY), None);
+  let differ = |device: &Device| {
+    let e = device.ensure_access().unwrap_err();
+    assert!(
+      matches!(e.downcast_ref(), Some(Denied::ClockSkew(_))),
+      "{e:#}"
+    );
+  };
+
+  // The first answer of Core: the device waits.
+  differ(&device);
+  assert!(!requests::<N>().is_empty());
+  assert_eq!(refusal(&device), None);
+  // The same answer from memory is no new answer of Core: the device
+  // asks nothing, and waits.
+  differ(&device);
+  assert!(requests::<N>().is_empty());
+  assert_eq!(refusal(&device), None);
+
+  // Core gives the answer again after the first one stood its time:
+  // the clocks stay apart, and who follows the device is told.
+  device.time_passes();
+  differ(&device);
+  assert!(!requests::<N>().is_empty());
+  let told = refusal(&device).expect("the clocks stay apart");
+  assert!(
+    told.contains(
+      "The clocks of this device and of Cicada Core differ"
+    ) && told.contains("NTP"),
+    "{told}"
+  );
+  // No key was presented for it.
+  assert!(state::<N>().recovery_key.is_some());
+  // The next answer keeps it told. The text has the difference that
+  // Core measured for that request.
+  device.time_passes();
+  differ(&device);
+  assert!(
+    refusal(&device).is_some_and(|told| told.contains("NTP")),
+    "{:?}",
+    refusal(&device)
+  );
+
+  // With the clocks in line Core takes the device: the refusal ends.
+  state::<N>().clock_offset_ms = 0;
+  device.time_passes();
+  device.ensure_access().unwrap();
+  assert_eq!(refusal(&device), None);
+
+  // Clocks that differ again start a new row: the device waits.
+  state::<N>().clock_offset_ms = 60_000;
+  device.time_passes();
+  differ(&device);
+  assert_eq!(refusal(&device), None);
+  device.time_passes();
+  differ(&device);
+  assert!(refusal(&device).is_some());
+}
+
+/// Core can end a try to get access with a different answer. That
+/// answer ends the row of the clock answers: the clocks are not the
+/// cause then. The next clock answer is the first answer of a new
+/// row, and the device waits again.
+#[test]
+fn a_different_answer_to_a_try_ends_the_row_of_the_clock_answers() {
+  const N: usize = 67;
+  let address = serve::<N>(None);
+  state::<N>().clock_offset_ms = 60_000;
+  // Core does not know the key of the device, and it does not know
+  // the onboarding key of the device.
+  let (device, _) =
+    device("core-clock-row", &address, None, Some(ONBOARDING_KEY));
+  let differ = |device: &Device| {
+    let e = device.ensure_access().unwrap_err();
+    assert!(
+      matches!(e.downcast_ref(), Some(Denied::ClockSkew(_))),
+      "{e:#}"
+    );
+  };
+
+  // The first answer of the row: the device waits.
+  differ(&device);
+  assert_eq!(refusal(&device), None);
+
+  // The clocks agree. The try to get access ends with a different
+  // answer of Core: it refuses the onboarding key.
+  state::<N>().clock_offset_ms = 0;
+  device.time_passes();
+  let e = device.ensure_access().unwrap_err();
+  assert!(
+    !matches!(e.downcast_ref(), Some(Denied::ClockSkew(_))),
+    "{e:#}"
+  );
+  let told =
+    refusal(&device).expect("Core refuses the onboarding key");
+  assert!(!told.contains("NTP"), "{told}");
+
+  // The clocks are different again, a long time after the first
+  // clock answer: the first answer of a new row.
+  state::<N>().clock_offset_ms = 60_000;
+  device.time_passes();
+  differ(&device);
+  assert_eq!(refusal(&device), Some(told));
+  // The next answer of that row is told.
+  device.time_passes();
+  differ(&device);
+  assert!(
+    refusal(&device).is_some_and(|told| told.contains("NTP")),
+    "{:?}",
+    refusal(&device)
+  );
+}
+
+/// The same for a new device, which sends no request before it
+/// onboards: its onboarding request gets the answer that the clocks
+/// are different.
+#[test]
+fn a_new_device_tells_clocks_which_stay_apart() {
+  const N: usize = 66;
+  let address = serve::<N>(None);
+  {
+    let mut state = state::<N>();
+    state.onboarding_key = Some(public_key(ONBOARDING_KEY));
+    state.clock_offset_ms = 60_000;
+  }
+  let (device, _) = new_device(
+    "core-clock-new",
+    &address,
+    None,
+    Some(ONBOARDING_KEY),
+  );
+  let differ = |device: &Device| {
+    let e = device.ensure_access().unwrap_err();
+    assert!(
+      matches!(e.downcast_ref(), Some(Denied::ClockSkew(_))),
+      "{e:#}"
+    );
+  };
+
+  // The first answer of Core: the device waits.
+  differ(&device);
+  assert_eq!(refusal(&device), None);
+  // The outcome of that attempt stands: nothing is asked, and the
+  // device waits.
+  requests::<N>();
+  let _ = device.ensure_access().unwrap_err();
+  assert!(requests::<N>().is_empty());
+  assert_eq!(refusal(&device), None);
+
+  // The next attempt gets the answer again: it is told.
+  device.time_passes();
+  differ(&device);
+  let told = refusal(&device).expect("the clocks stay apart");
+  assert!(
+    told.contains(
+      "The clocks of this device and of Cicada Core differ"
+    ),
+    "{told}"
+  );
+  assert!(state::<N>().device_keys.is_empty());
+
+  // With the clocks in line the device onboards: the refusal ends.
+  state::<N>().clock_offset_ms = 0;
+  device.time_passes();
+  device.ensure_access().unwrap();
+  assert_eq!(refusal(&device), None);
+  assert_eq!(state::<N>().device_keys, [live_key(&device)]);
 }
 
 /// A device Core is rate limiting waits: nothing it could present
@@ -2533,6 +2717,7 @@ fn a_request_for_what_a_device_may_not_read_refuses_no_device() {
     .request(|client| {
       client.read(GetEnvironmentsFingerprint {
         environments: vec![String::from("production")],
+        keys: Vec::new(),
       })
     })
     .unwrap_err();

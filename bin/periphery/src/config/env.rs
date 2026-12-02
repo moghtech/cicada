@@ -32,7 +32,7 @@ pub(super) fn loader_env() -> LoaderEnv {
 /// and the path, uppercased (`logging.level` is
 /// `CICADA_LOGGING_LEVEL`). Listed rather than derived from the
 /// config type, which doesn't serialize.
-const FIELDS: [&str; 47] = [
+const FIELDS: [&str; 48] = [
   "address",
   "tls_insecure_skip_verify",
   "connect_timeout_secs",
@@ -67,6 +67,7 @@ const FIELDS: [&str; 47] = [
   "kubernetes_token_path",
   "kubernetes_ca_path",
   "kubernetes_namespace",
+  "kubernetes_discover",
   "swarm_secret_driver",
   "swarm_plugin_directory",
   "logging.level",
@@ -189,6 +190,7 @@ mod tests {
       kubernetes_token_path,
       kubernetes_ca_path,
       kubernetes_namespace,
+      kubernetes_discover,
       swarm_secret_driver,
       swarm_plugin_directory,
       default_sync_interval,
@@ -318,8 +320,8 @@ mod tests {
     "CICADA_DEVICE_NAME" = "env-device" => |c| c.device_name == "env-device";
     "CICADA_DEVICE_CIDR_WHITELIST" = " 192.168.0.1 , ,10.1.0.0/16" => |c| c.device_cidr_whitelist == ["192.168.0.1", "10.1.0.0/16"];
     "CICADA_KEY_ROTATION_INTERVAL" = "30d" => |c| c.key_rotation_interval == "30d";
-    "CICADA_FILESYSTEMS" = "app1|env=base,prod; app2|allow=1001:rw,1002\napp3;" => |c| c.filesystems == ["app1|env=base,prod", "app2|allow=1001:rw,1002", "app3"];
-    "CICADA_ENVIRONMENTS" = "prod|mount=app.env; base,dev|mount=dev.env|uid=1000" => |c| c.environments == ["prod|mount=app.env", "base,dev|mount=dev.env|uid=1000"];
+    "CICADA_FILESYSTEMS" = "app1|env=base,prod; app2|kind=fuse|allow=1001:rw,1002\napp3;" => |c| c.filesystems == ["app1|env=base,prod", "app2|kind=fuse|allow=1001:rw,1002", "app3"];
+    "CICADA_ENVIRONMENTS" = "prod|kind=file|mount=app.env; base,dev|mount=dev|uid=1000" => |c| c.environments == ["prod|kind=file|mount=app.env", "base,dev|mount=dev|uid=1000"];
     "CICADA_HOOKS" = "app+prod|container=app|signal=HUP; prometheus|http=http://prometheus:9090/-/reload\n*|exec=true" => |c| c.hooks == ["app+prod|container=app|signal=HUP", "prometheus|http=http://prometheus:9090/-/reload", "*|exec=true"];
     "CICADA_DISABLE_HOOK_REPORTS" = "true" => |c| c.disable_hook_reports;
     "CICADA_DEFAULT_SYNC_INTERVAL" = "60s" => |c| c.default_sync_interval == "60s";
@@ -336,6 +338,7 @@ mod tests {
     "CICADA_KUBERNETES_TOKEN_PATH" = "/var/run/token" => |c| c.kubernetes_token_path == Path::new("/var/run/token");
     "CICADA_KUBERNETES_CA_PATH" = "/var/run/ca.crt" => |c| c.kubernetes_ca_path == Path::new("/var/run/ca.crt");
     "CICADA_KUBERNETES_NAMESPACE" = "apps" => |c| c.kubernetes_namespace == "apps";
+    "CICADA_KUBERNETES_DISCOVER" = "apps, team-a" => |c| c.kubernetes_discover == ["apps", "team-a"];
     "CICADA_SWARM_SECRET_DRIVER" = "cicada-app" => |c| c.swarm_secret_driver == "cicada-app";
     "CICADA_SWARM_PLUGIN_DIRECTORY" = "/env/plugins" => |c| c.swarm_plugin_directory == Path::new("/env/plugins");
     "CICADA_LOGGING_LEVEL" = "debug" => |c| c.logging.level == LogLevel::Debug;
@@ -354,7 +357,7 @@ mod tests {
   /// The other names, still read.
   const OLD_NAME_ROWS: &[Row] = rows! {
     "CICADA_FILESYSTEM" = "app1|env=base,prod;app2" => |c| c.filesystems == ["app1|env=base,prod", "app2"];
-    "CICADA_ENVIRONMENT" = "base,dev|mount=dev.env" => |c| c.environments == ["base,dev|mount=dev.env"];
+    "CICADA_ENVIRONMENT" = "base,dev|mount=dev" => |c| c.environments == ["base,dev|mount=dev"];
     "CICADA_HOOK" = "app|container=app" => |c| c.hooks == ["app|container=app"];
     "CICADA_DOCKER_HOST" = "tcp://old-proxy:2375" => |c| c.container_host == "tcp://old-proxy:2375";
   };
@@ -534,7 +537,7 @@ mod tests {
     let toml = TestDir::new("specs-toml");
     dir.write(
       "periphery.config.env",
-      "FILESYSTEMS=\"app1|env=base,prod; app2|allow=1001:rw,1002\"\n\
+      "FILESYSTEMS=\"app1|env=base,prod; app2|kind=fuse|allow=1001:rw,1002\"\n\
        HOOKS=app|container=app\n",
     );
     let config = load(&[
@@ -544,7 +547,7 @@ mod tests {
     .unwrap();
     assert_eq!(
       config.filesystems,
-      ["app1|env=base,prod", "app2|allow=1001:rw,1002"]
+      ["app1|env=base,prod", "app2|kind=fuse|allow=1001:rw,1002"]
     );
     assert_eq!(config.hooks, ["app|container=app"]);
     toml.write(

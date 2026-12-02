@@ -16,6 +16,7 @@ pub use crate::device::device;
 mod api;
 mod bounded;
 mod config;
+mod declared;
 mod device;
 mod environment;
 mod filesystem;
@@ -52,6 +53,12 @@ fn sleep_unless_shutdown(duration: Duration) -> bool {
 async fn app() -> anyhow::Result<()> {
   let startup_span = info_span!("PeripheryStartup");
 
+  // The Swarm secret driver, when one is configured. It holds the
+  // name of the driver until the clears at the end are complete: a
+  // different Periphery of the node does not start with that name
+  // while this one changes the mounts of the node.
+  let mut driver = None;
+
   let startup = async {
     info!("Cicada Periphery version: v{}", env!("CARGO_PKG_VERSION"));
     config::warn_unknown_config_keys();
@@ -59,9 +66,20 @@ async fn app() -> anyhow::Result<()> {
     let config = periphery_config();
 
     // The hooks as their labels show them (see hooks::hook_label):
-    // a mistyped segment may be a credential that lost its key.
+    // a mistyped segment may be a credential that lost its key. The
+    // same for the mount specs (see options::spec_label).
     let sanitized = || PeripheryConfig {
       hooks: config.hooks.iter().map(|spec| hooks::hook_label(spec)).collect(),
+      filesystems: config
+        .filesystems
+        .iter()
+        .map(|spec| options::spec_label(spec))
+        .collect(),
+      environments: config
+        .environments
+        .iter()
+        .map(|spec| options::spec_label(spec))
+        .collect(),
       ..config.sanitized()
     };
     match (
@@ -74,6 +92,17 @@ async fn app() -> anyhow::Result<()> {
       (false, false) => info!("{:?}", sanitized()),
     }
 
+    // An incorrect namespace in `kubernetes_discover` stops the
+    // start, as each other setting that is not correct.
+    declared::kubernetes::check_config()?;
+    // The same for the two defaults of the mount specs: with a
+    // fallback, each mount gets a transport or an interval that the
+    // configuration does not give.
+    options::check_config()?;
+    // The same for the settings of the mount root: Periphery does not
+    // connect to Cicada with a mount root that it cannot set up.
+    mount::check_config()?;
+
     // A marker left by a previous run (an unclean exit included)
     // must not report ready, or refused, while this run is still
     // starting up, so clear both before anything below can fail.
@@ -84,7 +113,7 @@ async fn app() -> anyhow::Result<()> {
     // there, or a name another periphery of the node serves, fails
     // the start at once. What it is asked for before the mounts
     // hold their files is refused, and the engine asks again.
-    let driver = swarm::start()?;
+    driver = swarm::start()?;
 
     // Init the device + log its public key. Crashes here on an
     // invalid private key, address or
@@ -144,23 +173,34 @@ async fn app() -> anyhow::Result<()> {
       key_max_age,
     ));
 
-    anyhow::Ok(driver)
+    anyhow::Ok(())
   }
   .instrument(startup_span)
   .await;
 
   // Mount the configured filesystems and environment files
   let res = match startup {
-    Ok(driver) => {
-      let res = mount::mounts().await;
-      // The driver stopped answering when the shutdown began,
-      // before the mounts cleared their files. Its socket goes
-      // here on every other way out too.
-      drop(driver);
-      res
-    }
+    Ok(()) => mount::mounts().await,
     Err(e) => Err(e),
   };
+
+  // A mount of the configuration that did not start in this run (no
+  // connection to Core, a filesystem that Core does not list) can
+  // have the files that a previous start left in its target. They
+  // are cleared before the process stops.
+  if let Err(e) =
+    tokio::task::spawn_blocking(mount::clear_not_started).await
+  {
+    error!(
+      "Task failure in the clear of the mounts that did not start: {e:?}"
+    );
+  }
+
+  // The driver stopped answering when the shutdown began, before the
+  // mounts cleared their files, and its socket went then. The lock of
+  // its name goes here, after the clears. With no shutdown (a start
+  // that failed), the socket goes here too.
+  drop(driver);
 
   // The change hooks: waves still settling are dropped (the mounts
   // just cleared themselves), runs in flight finish, within the
@@ -234,6 +274,11 @@ fn main() -> anyhow::Result<()> {
 
   tokio::runtime::Builder::new_multi_thread()
     .enable_all()
+    // Each mount has one blocking thread while it operates. The
+    // default limit of the runtime is for the mounts of the
+    // configuration and the short tasks. The declared mounts add
+    // their maximum number to it.
+    .max_blocking_threads(512 + declared::MAX_MOUNTS)
     .build()?
     .block_on(run(config, non_dumpable))
 }

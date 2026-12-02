@@ -46,6 +46,23 @@ pub fn refused(e: &anyhow::Error) -> bool {
   }
 }
 
+/// Tells if Core could not read the request: its answer is a `422`.
+/// Core gives this answer for a request type that it does not know,
+/// and for a request body that it cannot read. The cause is a Core
+/// with a different version than this Periphery, for example an
+/// older Core that does not have the request. A new try gets the
+/// same answer until one of the two has a different version.
+///
+/// Only the answer of Core itself tells this
+/// ([answered_by_core](cicada_client::answered_by_core)). A `422`
+/// from a proxy tells nothing of Core.
+pub fn not_understood(e: &anyhow::Error) -> bool {
+  use cicada_client::reqwest::StatusCode;
+  cicada_client::answered_by_core(e)
+    && e.downcast_ref::<StatusCode>()
+      == Some(&StatusCode::UNPROCESSABLE_ENTITY)
+}
+
 /// Whether Core refused to send the response because it does not
 /// fit in one websocket message (413 in its place, see
 /// [MAX_MESSAGE_BYTES]): the content, typically a file's, is too
@@ -216,6 +233,36 @@ pub(crate) mod tests {
       b"404 page not found"
     )));
     assert!(!super::refused(&anyhow::anyhow!("unreachable")));
+  }
+
+  /// Only the 422 of Core itself tells that Core cannot read the
+  /// request: not a different status, and not the 422 of a proxy.
+  /// Such an answer is not a refusal of the source of the mount: the
+  /// target of the mount stays as it is.
+  #[test]
+  fn a_422_of_core_is_a_request_that_core_cannot_read() {
+    let unread = core_answer(
+      StatusCode::UNPROCESSABLE_ENTITY,
+      "Unknown request type \"FindNodeMetadataWithPath\"",
+    );
+    assert!(super::not_understood(&unread));
+    assert!(!super::refused(&unread));
+    for status in [
+      StatusCode::BAD_REQUEST,
+      StatusCode::FORBIDDEN,
+      StatusCode::NOT_FOUND,
+      StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+      assert!(
+        !super::not_understood(&core_answer(status, "no")),
+        "{status}"
+      );
+    }
+    assert!(!super::not_understood(&cicada_client::answer_error(
+      StatusCode::UNPROCESSABLE_ENTITY,
+      b"unprocessable"
+    )));
+    assert!(!super::not_understood(&anyhow::anyhow!("unreachable")));
   }
 
   #[test]

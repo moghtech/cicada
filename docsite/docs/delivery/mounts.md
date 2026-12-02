@@ -1,12 +1,12 @@
 # Mounting on Devices
 
-The Periphery agent delivers [environments](../environments.md) and [filesystems](../filesystems.md) to a device as **mounts**. An [environment mount](#environment-mounts) writes the secrets of one or more environments to either a `.env` file, a directory of secret files, or as a Kubernetes Secret. A [filesystem mount](#filesystem-mounts) delivers a filesystem's files to either a tmpfs, a FUSE mount, or a Kubernetes Secret / ConfigMap. Mounts are declared in the Periphery config through [mount specs](#common-spec-parameters). [Change hooks](./change-hooks.md) reload or restart the applications when a mount changes.
+The Periphery agent delivers [environments](../environments.md) and [filesystems](../filesystems.md) to a device as **mounts**. An [environment mount](#environment-mounts) writes the secrets of one or more environments to either a directory of secret files, a `.env` file, or as a Kubernetes Secret. A [filesystem mount](#filesystem-mounts) delivers a filesystem's files to either a tmpfs, a FUSE mount, or a Kubernetes Secret / ConfigMap. Mounts are declared in the Periphery config through [mount specs](#common-spec-parameters). [Change hooks](./change-hooks.md) reload or restart the applications when a mount changes.
 
 ```toml title="periphery.config.toml"
 default_mount_root = "/run/cicada"
 environments = [
-  "app/prod",                                  # app/prod's secrets (app's included) as the file /run/cicada/app/prod/.env
-  "grafana|kind=dir|uid=472",                  # one file per secret under /run/cicada/grafana/, owned by the grafana user
+  "grafana|uid=472",                           # one file per secret under /run/cicada/grafana/, owned by the grafana user
+  "app/prod|kind=file",                        # app/prod's secrets (app's included) as the file /run/cicada/app/prod/.env
 ]
 filesystems = [
   "app1|env=app/prod",                         # the filesystem app1 on a tmpfs at /run/cicada/app1, interpolated with app/prod's secrets
@@ -17,7 +17,7 @@ filesystems = [
 When passing specs through the environment, separate them with `;` or newlines.
 
 ```bash
-CICADA_ENVIRONMENTS="app/prod; grafana|kind=dir|uid=472"
+CICADA_ENVIRONMENTS="grafana|uid=472; app/prod|kind=file"
 CICADA_FILESYSTEMS="app1|env=app/prod; netbird|remote=conf/config.yaml|uid=1000"
 ```
 
@@ -28,6 +28,8 @@ If the application reading the files runs as a non-root user, make sure to set a
 ## Common spec parameters
 
 A mount spec begins with **the source to mount**. For filesystems, this is just the filesystem name. For environments, multiple can be [combined](../environments.md#combining-environments) with `+` (eg. `shared+app/prod`). The source is then followed by `|`-separated `key=value` parameters in any order. Parameters with fixed choices (eg. `kind=tmpfs`, `transport=HTTP`) match case-insensitively.
+
+Periphery rejects a spec that it cannot read. Such a spec has a parameter that is not for its mount, a parameter with no `=`, a parameter two times, or an incorrect value. The mount then does not start, the log gives the cause, and Periphery is not [healthy](../setup/connect-devices.mdx#healthcheck).
 
 The following parameters are the same on an environment and a filesystem mount. Each variant also has additional parameters, listed under [Environment mounts](#environment-mounts) and [Filesystem mounts](#filesystem-mounts).
 
@@ -49,17 +51,19 @@ An environment mount syncs the secrets of one or more [environments](../environm
 
 | Kind                 | Written as                                                       |
 | -------------------- | ---------------------------------------------------------------- |
-| `kind=env` (default) | A single [`.env` file](#environment-file-mounts)                 |
-| `kind=dir`           | A directory with [one file per secret](#secret-directory-mounts) |
+| `kind=dir` (default) | A directory with [one file per secret](#secret-directory-mounts) |
+| `kind=file`          | A single [`.env` file](#environment-file-mounts)                 |
 | `kind=kubernetes`    | A [Kubernetes Secret](#kubernetes-secret-mounts)                 |
 
 They are declared in the `environments` config field, or `CICADA_ENVIRONMENTS`:
 
 ```toml title="periphery.config.toml"
 environments = [
-  "app/prod",                 # app/prod's secrets (app's included) as the file /run/cicada/app/prod/.env
-  "env2,env3|local=app2.env", # env2 and env3 merged, env3 winning collisions, at /run/cicada/app2.env
-  "db|kind=dir|uid=999",      # one file per secret under /run/cicada/db/, owned by uid 999
+  "app/prod",                 # app/prod's secrets (app's included), one file per secret under /run/cicada/app/prod/
+  "db|uid=999",               # one file per secret under /run/cicada/db/, owned by uid 999
+  "env2,env3|local=app2",     # env2 and env3 merged, env3 winning collisions, under /run/cicada/app2/
+  "app/prod|keys=DB_PASSWORD,DB_USER|local=db-secrets", # only these two secrets of app/prod, under /run/cicada/db-secrets/
+  "app/prod|kind=file|local=app.env",                   # app/prod's secrets (app's included) as the file /run/cicada/app.env
   "api|kind=kubernetes",      # the Kubernetes Secret 'api' in the pod's own namespace
 ]
 ```
@@ -68,11 +72,12 @@ environments = [
 
 On top of the [common parameters](#common-spec-parameters), environment mounts accept:
 
-| Parameter | Aliases   | Default  | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| --------- | --------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kind=`   | `format=` | `env`    | The delivered layout. `env` for a single `.env` file, `dir` for a [secret directory](#secret-directory-mounts), or `kubernetes` / `k8s` for a [Kubernetes Secret](#kubernetes-secret-mounts).                                                                                                                                                                                                                                                              |
-| `local=`  | `mount=`  | per kind | `env`: the `.env` file to write, by default `$default_mount_root/<path>/.env`.<br />`dir`: the directory to fill, by default `$default_mount_root/<path>/`.<br />`kubernetes`: refused.<br />Given as absolute path, or relative to `$default_mount_root`. When several environments are combined, the default mount is their paths joined by `-` (`shared+app2/prod` → `shared-app2-prod`), so its better to specify something simpler like `mount=app2`. |
-| `mode=`   | `perm=`   | `0400`   | Octal mode of the file(s), e.g. `0444` for docker-secrets style files. The default lets only the owner read, since an environment mount never syncs an edit back (see [Local file permissions](#local-file-permissions)).                                                                                                                                                                                                                                  |
+| Parameter | Aliases   | Default     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------- | --------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kind=`   | `format=` | `dir`       | The delivered layout. `dir` for a [secret directory](#secret-directory-mounts), `file` for a single [`.env` file](#environment-file-mounts), or `kubernetes` / `k8s` for a [Kubernetes Secret](#kubernetes-secret-mounts).                                                                                                                                                                                                                                                                                                                                                 |
+| `local=`  | `mount=`  | per kind    | **`dir`**: the directory to fill, by default `$default_mount_root/<path>/`. Periphery removes each file in it that is not a secret of the mount.<br /><br />**`file`**: the path of the `.env` file to write, by default `$default_mount_root/<path>/.env`.<br /><br />**`kubernetes`**: refused.<br /><br />Given as absolute path, or relative to `$default_mount_root`. When several environments are combined, the default mount is their paths joined by `-` (`shared+app2/prod` → `shared-app2-prod`), so its better to specify something simpler like `local=app2`. |
+| `mode=`   | `perm=`   | `0400`      | Octal mode of the file(s), e.g. `0444` for docker-secrets style files. The default lets only the owner read, since an environment mount never syncs an edit back (see [Local file permissions](#local-file-permissions)).                                                                                                                                                                                                                                                                                                                                                  |
+| `keys=`   | `key=`    | each secret | The names of the secrets that the mount gets, separated by `,`. For example, `keys=DB_PASSWORD,DB_USER`. Periphery reads only these secrets from Cicada. Only changes to secrets within this list will trigger [change hooks](./change-hooks.md#limit-a-hook-to-some-secrets). If the environments do not have one of the secrets, Periphery rejects the mount and does not become [healthy](../setup/connect-devices.mdx#healthcheck).                                                                                                                                    |
 
 #### Additional notes
 
@@ -80,37 +85,17 @@ On top of the [common parameters](#common-spec-parameters), environment mounts a
 - The device must have [read access](../access-control/index.md) to every listed environment.
 - An integrated application can load typesafe environments directly through the [loader](./application-loader.md).
 - Changes are pushed over the websocket and new values generally land within a second, triggering any configured [change hooks](./change-hooks.md).
-- Make sure to keep the mount under a tmpfs. Periphery warns when it isn't, since the secrets would land on persistent storage.
-
-### Environment file mounts
-
-The default `kind=env` writes one **`.env` file** for the mount. This file can be mounted into containers and loaded by entrypoint scripts, or by applications themselves which support the common `dotenv` file syntax. It can also be used with Docker Compose's `env_file:` service option, but be aware that the variables become clearly visible by anyone that can inspect the container when passed this way.
-
-```toml title="periphery.config.toml"
-environments = [
-  "app/prod",                 # app/prod's secrets at /run/cicada/app/prod/.env
-  "env1|local=app1.env",      # env1's secrets at /run/cicada/app1.env
-  "env2,env3|local=app2.env", # env2 and env3 merged at /run/cicada/app2.env
-  "env4|uid=1000|sync=30",    # /run/cicada/env4/.env owned by 1000:1000, re-fetched every 30s
-]
-```
-
-#### Additional notes
-
-- Secret descriptions become `#` comments above their entries.
-- A value containing `$` is written single quoted (`DB_PASSWORD='pa$$word'`) when it holds no `'` and no line break. Compose's `env_file:`, systemd, and many `dotenv` libraries read a single quoted value literally, where compose and the dotenv libraries that expand variables would again substitute `$word` if it was unquoted or double quoted.
-- Cicada writes some line break characters (for example U+2028) as a `\uXXXX` escape in a double quoted value. A parser which splits lines on these characters then does not read the rest of the value as another entry. Cicada's own readers give back the character, and other dotenv parsers read the escape text.
-- Once created, the file is rewritten in place through the same inode, so a bind mount of it into a container keeps seeing updates. A reader may briefly see the file truncated during a rewrite.
+- The mount path must be in a directory on a tmpfs. For containers, mount an existing tmpfs.
 
 ### Secret directory mounts
 
-`kind=dir` writes the full secret set as a **directory with one file per secret**. Each file is named after the secret and holds its value exactly. This is the same layout that docker secrets (`/run/secrets/<name>`) and Kubernetes secret volumes use, and is likewise compatible with applications which support those solutions by reading secrets from files (eg. `*_FILE` env vars, `POSTGRES_PASSWORD_FILE=/run/cicada/app/POSTGRES_PASSWORD`).
+The default `kind=dir` writes the full secret set as a **directory with one file per secret**. Each file is named after the secret and holds its value exactly. This is the same layout that docker secrets (`/run/secrets/<name>`) and Kubernetes secret volumes use, and is likewise compatible with applications which support those solutions by reading secrets from files (eg. `*_FILE` env vars, `POSTGRES_PASSWORD_FILE=/run/cicada/app/POSTGRES_PASSWORD`).
 
 ```toml title="periphery.config.toml"
 environments = [
-  "app|kind=dir",                              # /run/cicada/app/<SECRET_NAME>, one file per secret
-  "app/prod|kind=dir|local=/run/secrets",      # app/prod (app's secrets included) at docker's default path
-  "app|kind=dir|local=app|uid=1000|mode=0444", # readable by anyone (docker-secrets style), owned by 1000
+  "app",                                      # /run/cicada/app/<SECRET_NAME>, one file per secret
+  "app/prod|local=/run/secrets",              # app/prod (app's secrets included) at docker's default path
+  "web|local=web-secrets|uid=1000|mode=0444", # readable by anyone (docker-secrets style), owned by 1000
 ]
 ```
 
@@ -119,14 +104,30 @@ environments = [
 - Every sync brings the directory to exactly the current secrets. Removed secrets have their files deleted, as are stale entries of another kind (directories, symlinks).
 - Files are rewritten in place through their inode, so a container bind mounting one file (`-v /run/cicada/app/DB_PASSWORD:/run/secrets/db_password:ro`) keeps seeing updates. Usually it is better to mount the whole directory anyways if there are multiple secrets.
 - A rotation touching several secrets is not atomic across files, so a reader can briefly see one updated and another not.
-- Secret names are written with each `/` replaced by `_`, so a Vault-style name `app/db` lands at `app_db`. The names `.` and `..` become `_` and `__`. If this new name collides with another secret, it is skipped with a warning.
+- Secret names are written with each `/` replaced by `_`, so a Vault-style name `app/db` lands at `app_db`. If this new name collides with another secret, it is skipped with a warning.
 - Any secret name longer than 255 bytes is skipped, as this is the maximum length of file names.
 - The directory is `0500`, opened to `0550` / `0555` when `mode=` (which applies to the files) lets the group / other users read. Periphery lifts its own write bit on it only while it adds or removes a file.
 - On shutdown the files are truncated in place with `clear=true` (the default).
 
-:::info
-Since the directory is emptied of anything that is not a current secret, an absolute `local=` outside `default_mount_root` is refused at startup if it already holds any subdirectories or symlinks, as the path most likely belongs to something else. Point it at an empty directory, or one only containing a previous run's secret files.
-:::
+### Environment file mounts
+
+`kind=file` writes one **`.env` file** for the mount. This file can be mounted into containers and loaded by entrypoint scripts, or by applications themselves which support the common `dotenv` file syntax. It can also be used with Docker Compose's `env_file:` service option, but be aware that the variables become clearly visible by anyone that can inspect the container when passed this way.
+
+```toml title="periphery.config.toml"
+environments = [
+  "app/prod|kind=file",                 # app/prod's secrets at /run/cicada/app/prod/.env
+  "env1|kind=file|local=app1.env",      # env1's secrets at /run/cicada/app1.env
+  "env2,env3|kind=file|local=app2.env", # env2 and env3 merged at /run/cicada/app2.env
+  "env4|kind=file|uid=1000|sync=30",    # /run/cicada/env4/.env owned by 1000:1000, re-fetched every 30s
+]
+```
+
+#### Additional notes
+
+- Once created, the file is rewritten in place through the same inode, so a bind mount of it into a container keeps seeing updates. A reader may briefly see the file truncated during a rewrite.
+- Secret descriptions become `#` comments above their entries.
+- A value containing `$` is written single quoted (`DB_PASSWORD='pa$$word'`) when it holds no `'` and no line break.
+- Cicada writes some line break characters (for example U+2028) as a `\uXXXX` escape in a double quoted value.
 
 ### Kubernetes Secret mounts
 
@@ -134,9 +135,11 @@ Since the directory is emptied of anything that is not a current secret, an abso
 
 A single Periphery Deployment can serve the entire cluster. Example manifests are available on the [Kubernetes page](./kubernetes.md#periphery-writing-secrets-and-configmaps).
 
+A workload can also give this mount spec in its annotations: refer to [Deploy the application](./kubernetes.md#4-deploy-the-application).
+
 1. [**Create a service account**](./kubernetes.md#1-create-the-service-account-and-role) for Periphery, with a Role allowing it to manage the Secrets of one namespace, or a ClusterRole for every namespace.
 2. [**Create an onboarding key**](./kubernetes.md#2-create-the-onboarding-key-and-grants) bound to the cluster's [trusted issuer](../setup/authentication.mdx#trusted-issuers). This allows the pod to onboard with its service account token. Periphery must have a read grant on all the mounted environments, so make sure to add the necessary groups to the onboarding key.
-3. [**Create the Periphery Deployment**](./kubernetes.md#3-create-the-periphery-deployment), with mount specs naming the environments to write, and [`rollout=` hooks](./change-hooks.md#rollout-restart-a-kubernetes-workload) naming which workload(s) to restart for each mount.
+3. [**Create the Periphery Deployment**](./kubernetes.md#mounts-in-the-configuration-of-periphery), with mount specs naming the environments to write, and [`rollout=` hooks](./change-hooks.md#rollout-restart-a-kubernetes-workload) naming which workload(s) to restart for each mount.
 
 From then on, changes arrive over the websocket and land in the Secret within a second, and the hook restarts the relevant pods.
 
@@ -145,6 +148,7 @@ environments = [
   "app/prod|kind=kubernetes",                           # the Secret app-prod, named after the environment, in the pod's own namespace
   "db/prod|kind=kubernetes|secret=db|namespace=data",   # the Secret db in the namespace data
   "auth|kind=k8s|secret_type=kubernetes.io/basic-auth", # a typed Secret, from an environment holding username and password
+  "app/prod|kind=kubernetes|secret=db-creds|keys=DB_PASSWORD,DB_USER", # the Secret db-creds, with these two secrets only
 ]
 hooks = [
   "app/prod|rollout=deployment/app",               # roll the app when the app-prod Secret changes
@@ -162,9 +166,9 @@ On top of the [environment spec parameters](#environment-spec-parameters), envir
 
 #### Additional notes
 
-- `local=` is refused, and `uid=`, `gid=`, `mode=`, and `clear=` are ignored
+- `local=`, `uid=`, `gid=`, `mode=`, and `clear=` are refused
 - The Kubernetes Secret is labeled `app.kubernetes.io/managed-by=cicada-periphery` and annotated with its environments. A Secret that exists without the label belongs to something else and is never rewritten.
-- Key names are taken from the environment secret names. Each character that is not a letter, a digit, `-`, `_` or `.` is replaced by `_`, so a Vault-style name `app/db` lands at `app_db`. The names `.` and `..` become `_` and `__`. If this new name collides with another key, it is skipped with a warning.
+- Key names are taken from the environment secret names. Each character that is not a letter, a digit, `-`, `_` or `.` is replaced by `_`, so a Vault-style name `app/db` lands at `app_db`. The names `.` and `..` become `_` and `__`. If this new name collides with another key, it is skipped with a warning. With `keys=`, two names that get the same key are an error of the spec.
 - On Periphery shutdown, the Secret is left in place in the cluster secret store. This is unlike the `tmpfs` options, which clear the files on shutdown. If the Secret _was_ cleared on every restart, it would turn routine operations that happen to restart Periphery (like moving it to another node) into a potential outage for applications reading the Secret.
 
 ## Filesystem mounts
@@ -220,7 +224,7 @@ filesystems = [
 ```
 
 - A mountpoint already on a tmpfs is used as-is with no special privileges. The default mount root `/run/cicada` sits under `/run`, a tmpfs on any systemd distro, so the default setup needs no extra capabilities.
-- Otherwise, Periphery mounts a new tmpfs at the mountpoint itself. This requires root, `CAP_SYS_ADMIN`, and `:rshared` / `mountPropagation: Bidirectional` on the host bind mount.
+- Otherwise, Periphery mounts a new tmpfs at the mountpoint itself. This requires root, `CAP_SYS_ADMIN`, and `:rshared` / `mountPropagation: Bidirectional` on the host bind mount. If the mountpoint is not empty, the log prints a warning.
 - Single-file delivery (when `remote=` names a file) requires the mountpoint to already be under an existing tmpfs.
 - Nothing nested deeper than 256 folders is synced in either direction. Periphery warns and leaves it out.
 
@@ -241,6 +245,8 @@ With `rw=true`, Periphery watches the files for local changes and pushes them ba
 
 `kind=kubernetes` on a filesystem mount writes the files into a Kubernetes **Secret** or **ConfigMap** through the cluster API. Pods then consume the objects as normal, and a [`rollout=` hook](./change-hooks.md#rollout-restart-a-kubernetes-workload) rolls them when the files change. The API and the service account are the same as for [Kubernetes Secret mounts](#kubernetes-secret-mounts), with example manifests available on the [Kubernetes page](./kubernetes.md#periphery-writing-secrets-and-configmaps).
 
+A workload can also give this mount spec in its annotations. The configuration of Periphery then has no mount spec for it: refer to [Deploy the application](./kubernetes.md#4-deploy-the-application).
+
 ```toml title="periphery.config.toml"
 filesystems = [
   "app-config|kind=kubernetes|configmap=app-config|env=app/prod",            # every file at the root of app-config as the ConfigMap app-config
@@ -259,7 +265,7 @@ On top of the [filesystem spec parameters](#filesystem-spec-parameters), filesys
 | `remote=`                | `path=`, `folder=`, `file=` | the filesystem root                                                                | A path to a specific folder or file inside the Cicada filesystem. A path that does not exist or is not granted clears the object until the path is available to the device again. See [Syncing](#syncing).                                                             |
 | `secret_type=`           |                             | `Opaque`                                                                           | A Secret's `type`, with the [required keys](#kubernetes-secret-mounts) a typed Secret has.                                                                                                                                                                             |
 
-- `local=` and `rw=` are refused, and `uid=`, `gid=`, `allow=`, and `clear=` are ignored.
+- `local=`, `rw=true`, `uid=`, `gid=`, `allow=`, and `clear=` are refused.
 - A key is a file name made of alphanumerics, `-`, `_`, and `.`. A file with an incompatible name is skipped with a warning.
 - A folder below the path cannot be carried by a flat object and is skipped with a warning. Mount it as an object of its own with `remote=`.
 - An object holds 1 MiB at most. A sync which would fail by exceeding this limit is cancelled.
@@ -267,6 +273,8 @@ On top of the [filesystem spec parameters](#filesystem-spec-parameters), filesys
 ### FUSE mounts
 
 `kind=fuse` routes filesystem operations directly to the Cicada API over [FUSE](https://www.kernel.org/doc/html/next/filesystems/fuse.html). Apart from a short caching period, every read of a file becomes an API request to Cicada Core through the Periphery FUSE driver. With `rw=true`, writes also go straight to Cicada, with one request per chunk as the kernel hands it to the FUSE driver. FUSE mounts are served by Periphery running as a [binary on the host](../setup/connect-devices.mdx#fuse-mounts), not from the container images.
+
+Periphery rejects `sync=` and `clear=` on a FUSE mount. A FUSE mount gets each file from Cicada when an application opens it. It has no sync interval, and it has no file contents to clear.
 
 :::note
 FUSE mode is not recommended to use with any container mounts due to node stability. For example, Periphery restarts recreate the FUSE filesystem, breaking any active container mounts. The application inside then fails to read anything over the mount paths until its container is also recreated.
@@ -296,7 +304,7 @@ services:
 
 - Because the tmpfs survives Periphery restarts, the container's view of the file stays stable.
 - The Periphery images ship a healthcheck that reports healthy once **every** configured mount has completed its first successful sync, so dependent containers gate startup with `depends_on: condition: service_healthy`.
-- Docker Swarm services get the files as [Swarm secrets](./swarm.mdx#swarm-secrets), or read them from a [volume on their node](./swarm.mdx#files-on-a-volume).
+- A Docker Swarm service can the files from a [volume on its node](./swarm.mdx#files-on-a-volume), but services mainly get their configuration through [Swarm secrets](./swarm.mdx#swarm-secrets).
 
 ## Syncing
 
@@ -317,5 +325,5 @@ sequenceDiagram
 ```
 
 - While the Cicada connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff.
-- If Cicada cuts off access to the environment, filesystem, or `remote=` path of a mount (eg. by changing permissions or deletion), Periphery clears the mount and triggers any [change hooks](./change-hooks.md). When the access comes back, the files are refilled and any change hooks are again triggered.
+- If Cicada cuts off access to the environment, filesystem, `remote=` path, or a `keys=` secret of a mount (eg. by changing permissions or deletion), Periphery clears the mount and triggers any [change hooks](./change-hooks.md). When the access comes back, the files are refilled and any change hooks are again triggered.
 - On connection, Periphery always runs a full reconciliatory sync.

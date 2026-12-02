@@ -379,6 +379,9 @@ fn mounts_of(active: &str) -> Vec<(String, String)> {
 ///   application then starts with empty files, and a change during
 ///   this time starts no hook.
 /// - The application mounts the folder of one mount with `subpath`.
+/// - The onboarding key is in a swarm secret with the name of the
+///   stack. The stack of the secret driver has a different secret,
+///   because its key gives the access of the manager nodes.
 /// - The proxy for `service=` hooks is an option in the file. The
 ///   proxy is only on the managers, gives only the service API,
 ///   and is on a network that only Periphery is on. A client of
@@ -424,6 +427,18 @@ fn the_volume_stack_file_fits_a_swarm() {
     active.contains("        source: cicada\n")
       && mounts.iter().any(|(name, _)| name == subpath),
     "the application must mount the folder of a mount: {subpath}"
+  );
+
+  // The key of the stack: a swarm secret of its own, and not the
+  // one of the secret driver's stack.
+  let driver_stack =
+    std::fs::read_to_string(repo("compose/periphery.stack.yaml"))
+      .unwrap();
+  assert!(
+    active.contains(
+      "  cicada_onboarding_key:\n    external: true\n    name: my-stack_onboarding_key\n"
+    ) && !driver_stack.contains("my-stack_onboarding_key"),
+    "{file}: the stack has a swarm secret of its own for its onboarding key"
   );
 
   // The proxy a `service=` hook restarts a service through is
@@ -478,9 +493,12 @@ fn the_volume_stack_file_fits_a_swarm() {
 /// - The plugin directory of the node is in the container: the
 ///   engine finds the driver through a socket in this directory.
 /// - The mounts are on a tmpfs of the task, and not on a volume.
-/// - Periphery has a driver name, and the socket of the manager
-///   for the hook that restarts a service. A task gets the contents
-///   of a file only when it starts.
+/// - Periphery has a driver name, and the socket of the manager to
+///   restart a service. A task gets the value of a secret only when
+///   it starts.
+/// - The file has no mount and no hook, also not as an option in a
+///   comment. Each secret gives its source in its labels, and a
+///   mount of the configuration gives no secrets.
 /// - The file contains no secret with a driver. Swarm makes such a
 ///   secret only if its driver operates (seen on an engine: `plugin
 ///   "cicada" not found`), and `docker stack deploy` makes the
@@ -510,7 +528,7 @@ fn the_secret_stack_file_fits_a_swarm() {
     ),
     (
       "      - /var/run/docker.sock:/var/run/docker.sock:ro\n",
-      "the engine of the manager for the hook",
+      "the engine of the manager for the restarts",
     ),
   ] {
     assert!(active.contains(needs), "{file} lost {why}");
@@ -530,24 +548,22 @@ fn the_secret_stack_file_fits_a_swarm() {
     })
     .expect("Periphery has a driver name");
 
-  // The hook the file shows restarts a service for each mount.
+  // The secrets give their sources: the file has no mount and no
+  // hook, also not in a comment. A mount of the configuration gives
+  // no secrets.
   let mounts = mounts_of(&active);
-  assert_eq!(mounts.len(), 2, "{mounts:?}");
-  let hook = format!(
-    "      # CICADA_HOOKS: \"{}|service=my-stack_my-app\"\n",
-    mounts
-      .iter()
-      .map(|(mount, _)| mount.as_str())
-      .collect::<Vec<_>>()
-      .join(",")
-  );
-  assert!(
-    stack.contains(&hook),
-    "{file} must show the hook that restarts a service: {hook}"
-  );
+  assert!(mounts.is_empty(), "{mounts:?}");
+  for setting in
+    ["CICADA_ENVIRONMENTS", "CICADA_FILESYSTEMS", "CICADA_HOOKS"]
+  {
+    assert!(
+      !stack.contains(setting),
+      "{file}: {setting} has no function for the secrets of a driver"
+    );
+  }
 
   // The docs page shows the two files, and the stack of an
-  // application whose secrets name this driver and their files.
+  // application whose secrets name this driver and their sources.
   let docs =
     std::fs::read_to_string(repo("docsite/docs/delivery/swarm.mdx"))
       .unwrap();
@@ -557,16 +573,25 @@ fn the_secret_stack_file_fits_a_swarm() {
   ] {
     assert!(docs.contains(shown), "the docs page must show {shown}");
   }
-  let label = format!("      {}: ", crate::swarm::FILE_LABEL);
   let drivers = docs
     .lines()
     .filter_map(|line| line.strip_prefix("    driver: "))
     .collect::<Vec<_>>();
+  let sources = docs
+    .lines()
+    .filter(|line| {
+      [
+        crate::declared::swarm::ENVIRONMENT_LABEL,
+        crate::declared::swarm::FILESYSTEM_LABEL,
+      ]
+      .iter()
+      .any(|label| line.starts_with(&format!("      {label}: ")))
+    })
+    .count();
   assert!(
     !drivers.is_empty()
       && drivers.iter().all(|name| *name == driver)
-      && docs.lines().filter(|line| line.starts_with(&label)).count()
-        == drivers.len(),
-    "the secrets of the docs page must name the driver {driver} and a file each: {drivers:?}"
+      && sources == drivers.len(),
+    "the secrets of the docs page must name the driver {driver} and a source each: {drivers:?}"
   );
 }

@@ -419,6 +419,7 @@ impl Resolve<ReadArgs> for GetEnvironmentEnvFile {
       client,
       &self.environments,
       self.local_only,
+      &self.keys,
     )
     .await?;
     Ok(GetEnvironmentEnvFileResponse {
@@ -443,6 +444,7 @@ impl Resolve<ReadArgs> for GetEnvironmentSecrets {
         client,
         &self.environments,
         self.local_only,
+        &self.keys,
       )
       .await?
       .into_iter()
@@ -470,10 +472,14 @@ impl Resolve<ReadArgs> for GetEnvironmentSecrets {
 /// reads the requested environments alone: it feeds the import
 /// round trips, which must never copy a parent's value into the
 /// child.
+///
+/// With `keys`, the result has only the entries with these names
+/// ([resolved_environment_entries]).
 async fn merged_environment_entries(
   client: &Client,
   references: &[String],
   local_only: bool,
+  keys: &[String],
 ) -> mogh_error::Result<Vec<EnvFileEntry>> {
   if references.is_empty() {
     return Err(
@@ -483,7 +489,7 @@ async fn merged_environment_entries(
   }
   let requested =
     resolve_permitted_environments(client, references).await?;
-  resolved_environment_entries(requested, local_only).await
+  resolved_environment_entries(requested, local_only, keys).await
 }
 
 /// [merged_environment_entries] after the permission checks: the
@@ -491,9 +497,16 @@ async fn merged_environment_entries(
 /// granted, sorted by name. Shared with the Vault compatible API's
 /// environment map read, which serves one environment exactly as
 /// its env file export resolves it.
+///
+/// With `keys`, the result has only the entries with these names.
+/// Core does not read the other local secrets from the database,
+/// and does not decrypt them. An entry of a secret mapping with a
+/// different name is not in the result. If `keys` is empty, the
+/// result has each entry.
 pub(crate) async fn resolved_environment_entries(
   requested: Vec<EnvironmentRecord>,
   local_only: bool,
+  keys: &[String],
 ) -> mogh_error::Result<Vec<EnvFileEntry>> {
   let environments = if local_only {
     first_places(requested)
@@ -504,6 +517,12 @@ pub(crate) async fn resolved_environment_entries(
     // Each environment (and ancestor) once, at its first place.
     expand_requested(requested).await?
   };
+  // The names that the request selects, for the entries of the
+  // mappings: the query has the filter for the local secrets.
+  let selected = keys
+    .iter()
+    .map(String::as_str)
+    .collect::<std::collections::HashSet<_>>();
   let chains = if local_only {
     HashMap::new()
   } else {
@@ -522,6 +541,7 @@ pub(crate) async fn resolved_environment_entries(
         .iter()
         .map(|(environment, _)| environment.id.clone())
         .collect::<Vec<_>>(),
+      keys,
     )
     .await?;
   let mut sources = Vec::with_capacity(environments.len());
@@ -563,6 +583,11 @@ pub(crate) async fn resolved_environment_entries(
         })?;
         let mut entries = Vec::with_capacity(values.len());
         for (name, value) in values {
+          // A name that the request does not select.
+          if !selected.is_empty() && !selected.contains(name.as_str())
+          {
+            continue;
+          }
           // Remote stores allow names env syntax cannot round
           // trip; one such name must not fail the whole export.
           if !crate::env_file::representable_env_name(&name) {
@@ -680,16 +705,17 @@ impl Resolve<ReadArgs> for GetEnvironmentsFingerprint {
       .into_iter()
       .map(|(environment, _)| environment)
       .collect::<Vec<_>>();
-    environments_fingerprint(&environments).await
+    Ok(environments_state(&environments, &self.keys).await?.0)
   }
 }
 
 /// The fingerprint body, after permission checks: hash everything
 /// serving the environments' secret material depends on.
+#[cfg(test)]
 pub(crate) async fn environments_fingerprint(
   environments: &[EnvironmentRecord],
 ) -> mogh_error::Result<GetEnvironmentsFingerprintResponse> {
-  Ok(environments_state(environments).await?.0)
+  Ok(environments_state(environments, &[]).await?.0)
 }
 
 /// [environments_fingerprint], with the latest change among the
@@ -697,8 +723,15 @@ pub(crate) async fn environments_fingerprint(
 /// without any: nothing serves the environments). The Vault
 /// compatible API reports an environment through both, its
 /// version derived from the fingerprint and timed by the change.
+///
+/// With `keys`, only the local secrets with these names are a part
+/// of the fingerprint and of the latest change. The fingerprint is
+/// then for an export with the same `keys`. The mappings and their
+/// remote state are a part of each fingerprint: a mapping can give
+/// each name. If `keys` is empty, each local secret is a part.
 pub(crate) async fn environments_state(
   environments: &[EnvironmentRecord],
+  keys: &[String],
 ) -> mogh_error::Result<(
   GetEnvironmentsFingerprintResponse,
   Option<Iso8601Timestamp>,
@@ -717,7 +750,7 @@ pub(crate) async fn environments_state(
     }
     // list_secrets with no environments would list every secret;
     // the fingerprint of no environments covers none.
-    if !ids.is_empty() {
+    if !ids.is_empty() && keys.is_empty() {
       for secret in query::secret::list_secrets(
         &ids,
         &[],
@@ -733,6 +766,23 @@ pub(crate) async fn environments_state(
           secret.environment.0, secret.id.0, secret.updated_at
         )
         .ok();
+      }
+    } else if !ids.is_empty() {
+      // Only the secrets with these names: the query has the
+      // filter. The lines are in the sequence of the environments,
+      // and in the sequence of the names in each environment.
+      let mut named =
+        query::secret::list_environments_secrets(&ids, keys).await?;
+      for id in &ids {
+        for secret in named.remove(&id.0).unwrap_or_default() {
+          updated_at = updated_at.max(Some(secret.updated_at));
+          writeln!(
+            input,
+            "secret {} {} {}",
+            secret.environment.0, secret.id.0, secret.updated_at
+          )
+          .ok();
+        }
       }
     }
     let chains =

@@ -210,7 +210,7 @@ pub(super) async fn environment_state(
   )
   .await?;
   let (fingerprint, updated_at) =
-    crate::api::read::secret::environments_state(&environments)
+    crate::api::read::secret::environments_state(&environments, &[])
       .await?;
   let input = format!("fingerprint {}\n", fingerprint.fingerprint);
   let version = if fingerprint.volatile {

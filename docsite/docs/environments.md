@@ -125,7 +125,7 @@ resource "cicada_environment_env_file" "prod" {
 
 ### Change detection
 
-Devices consume environments directly using [environment mounts](./delivery/mounts.md#environment-mounts) and need to know when any values are updated. To this end, they use `GetEnvironmentsFingerprint` for a cheap opaque hash over an environment set's secret material. Mounts compare that instead of the values themselves to drive change detection. When a change is detected, it arrives on the downstream tmpfs in realtime, and triggers any configured [change hooks](./delivery/change-hooks.md).
+Devices consume environments directly using [environment mounts](./delivery/mounts.md#environment-mounts) and need to know when any values are updated. To this end, they use `GetEnvironmentsFingerprint` for a cheap opaque hash over an environment set's secret material. Mounts compare that instead of the values themselves to drive change detection. A mount with [`keys=`](./delivery/mounts.md#environment-spec-parameters) uses a fingerprint including only the named keys, so a change of a secret outside of the list is not considered. When a change is detected, the new contents arrive on the downstream tmpfs mount in realtime and triggers any configured [change hooks](./delivery/change-hooks.md).
 
 :::info
 Some external mappings cannot provide a fingerprint, so those secrets only update at the reconcile interval rather than realtime. This can be because the external credential is missing the required permissions, see [Credential permissions](#credential-permissions).

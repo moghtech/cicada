@@ -100,6 +100,8 @@ Names that end up in a filesystem path or an env file are checked on write. A na
 | **Secret mappings, encryption keys, providers** | 255 bytes for mappings (providers and keys: the index limit) | Empty, any control character (line break, tab, escape)                                            |
 | **Secrets**                                     | 1024 bytes                                                   | Empty, `=`, any control character, a leading `#`, `export `, or byte order mark (U+FEFF); and `:` |
 
+A secret name can have a `/`, and it can have more than the 255 bytes of a file name. A [secret directory](../delivery/mounts.md#secret-directory-mounts) and a [Kubernetes Secret](../delivery/mounts.md#kubernetes-secret-mounts) then write the secret with a different name (`/` become `_`). An env file keeps each secret name as it comes in.
+
 ## Client libraries
 
 ### Rust

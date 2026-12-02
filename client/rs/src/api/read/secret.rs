@@ -275,10 +275,10 @@ pub type FindSecretResponse = SecretEntity;
   request_body(content = GetEnvironmentEnvFile),
   responses(
     (status = 200, description = "The env file", body = GetEnvironmentEnvFileResponse),
-    (status = 400, description = "More than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
+    (status = 400, description = "More than 64 environments, or one over 4096 bytes. More than 1024 keys, or one over 1024 bytes", body = mogh_error::Serror),
     (status = 403, description = "Needs secret:read on every environment (a client scoped to some sees a name it is not granted refused alike, whether or not it exists)", body = mogh_error::Serror),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
-    (status = 409, description = "A secret, or the credential of a secret mapping's provider, rests under an encryption key awaiting initialization", body = mogh_error::Serror),
+    (status = 409, description = "A secret, or the credential of a secret mapping's provider, rests under an encryption key awaiting initialization. With keys, only a secret that the keys name", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -331,6 +331,12 @@ pub struct GetEnvironmentEnvFile {
   /// environment env file resource). Default: `false`.
   #[serde(default)]
   pub local_only: bool,
+  /// The names of the secrets to export. A name that the
+  /// environments do not have gives no line, and no error. If the
+  /// list is empty, the file has each secret. Default: empty.
+  /// At most 1024 names, of at most 1024 bytes each: more is a 400.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub keys: Vec<String>,
 }
 
 /// Response for [GetEnvironmentEnvFile].
@@ -356,10 +362,10 @@ crate::redact::debug_redacting!(GetEnvironmentEnvFileResponse {
   request_body(content = GetEnvironmentSecrets),
   responses(
     (status = 200, description = "The merged entries", body = [EnvironmentSecretEntry]),
-    (status = 400, description = "More than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
+    (status = 400, description = "More than 64 environments, or one over 4096 bytes. More than 1024 keys, or one over 1024 bytes", body = mogh_error::Serror),
     (status = 403, description = "Needs secret:read on every environment (a client scoped to some sees a name it is not granted refused alike, whether or not it exists)", body = mogh_error::Serror),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
-    (status = 409, description = "A secret, or the credential of a secret mapping's provider, rests under an encryption key awaiting initialization", body = mogh_error::Serror),
+    (status = 409, description = "A secret, or the credential of a secret mapping's provider, rests under an encryption key awaiting initialization. With keys, only a secret that the keys name", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -397,6 +403,12 @@ pub struct GetEnvironmentSecrets {
   /// Default: `false`.
   #[serde(default)]
   pub local_only: bool,
+  /// The names of the secrets to export. A name that the
+  /// environments do not have gives no entry, and no error. If the
+  /// list is empty, the result has each secret. Default: empty.
+  /// At most 1024 names, of at most 1024 bytes each: more is a 400.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub keys: Vec<String>,
 }
 
 /// Response for [GetEnvironmentSecrets].
@@ -433,7 +445,7 @@ crate::redact::debug_redacting!(EnvironmentSecretEntry {
   request_body(content = GetEnvironmentsFingerprint),
   responses(
     (status = 200, description = "The fingerprint", body = GetEnvironmentsFingerprintResponse),
-    (status = 400, description = "More than 64 environments, or one over 4096 bytes", body = mogh_error::Serror),
+    (status = 400, description = "More than 64 environments, or one over 4096 bytes. More than 1024 keys, or one over 1024 bytes", body = mogh_error::Serror),
     (status = 403, description = "Needs secret:read on every environment (a client scoped to some sees a name it is not granted refused alike, whether or not it exists)", body = mogh_error::Serror),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
@@ -449,7 +461,8 @@ pub fn get_environments_fingerprint() {}
 /// a content read). Any change that can alter what
 /// GetEnvironmentEnvFile or interpolation would serve moves the
 /// fingerprint, so pollers (periphery mounts) skip content reads
-/// while it holds still.
+/// while it holds still. With `keys`, the fingerprint is only for
+/// an export with the same `keys`.
 /// Remote state is cached per mapping for the provider's
 /// `cache_ttl_secs`, the same freshness content reads have.
 /// Response: [GetEnvironmentsFingerprintResponse].
@@ -466,6 +479,15 @@ pub struct GetEnvironmentsFingerprint {
   /// At most 64, of at most 4096 bytes each: more is a 400.
   #[serde(default)]
   pub environments: Vec<String>,
+  /// The names of the local secrets that are a part of the
+  /// fingerprint. The fingerprint is then for an export with the
+  /// same `keys`: a change of a different local secret does not
+  /// move it. The secret mappings and their remote state are a part
+  /// of each fingerprint. If the list is empty, each local secret
+  /// is a part of the fingerprint. Default: empty.
+  /// At most 1024 names, of at most 1024 bytes each: more is a 400.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub keys: Vec<String>,
 }
 
 /// Response for [GetEnvironmentsFingerprint].

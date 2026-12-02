@@ -16,6 +16,7 @@
 //! rollout restart one patch.
 
 use std::{
+  collections::HashMap,
   path::{Path, PathBuf},
   sync::OnceLock,
   time::Duration,
@@ -34,6 +35,7 @@ use crate::{
   config::periphery_config,
   filesystem::{Unrecoverable, safe::WriteOutcome},
   hooks::SyncChanges,
+  ready::Token,
 };
 
 const DEFAULT_TOKEN_PATH: &str =
@@ -57,6 +59,10 @@ pub const ENVIRONMENTS_ANNOTATION: &str =
 pub const FILESYSTEM_ANNOTATION: &str =
   "cicada.moghtech.com/filesystem";
 pub const PATH_ANNOTATION: &str = "cicada.moghtech.com/path";
+/// The annotation with the names of the secrets that a Secret of
+/// Periphery gets, if its mount spec gives them (`keys=`). Without
+/// this annotation, the Secret gets each secret of its environments.
+pub const KEYS_ANNOTATION: &str = "cicada.moghtech.com/keys";
 /// The annotation of an object a revocation emptied ([clear_revoked]):
 /// the record that tells the refill after a Periphery restart from
 /// the first sync of an object nobody reads yet, so the refill runs
@@ -71,6 +77,47 @@ pub const REVOKED_ANNOTATION: &str = "cicada.moghtech.com/revoked";
 /// carries that its mount no longer sets (a dropped `remote=`) is
 /// removed along with a sync.
 const ANNOTATION_PREFIX: &str = "cicada.moghtech.com/";
+/// The number of workloads that one request of a list gets.
+const LIST_PAGE: usize = 100;
+/// The largest answer of a list request that Periphery reads, in
+/// bytes.
+const LIST_LIMIT: usize = 32 << 20;
+/// The time after which the API server ends a watch. Periphery then
+/// reads the list again.
+const WATCH_SECONDS: u64 = 300;
+/// The largest event of a watch that Periphery reads, in bytes.
+const WATCH_EVENT_LIMIT: usize = 4 << 20;
+/// The annotation that Periphery writes to a pod that waited for an
+/// object in its environment. The kubelet tries a pod again after a
+/// change of the pod. The value is the time of the write, with its
+/// microseconds: a write of the value that the pod has changes
+/// nothing.
+const READY_ANNOTATION: &str = "cicada.moghtech.com/objects-ready";
+/// The types of volume that each node gives to a pod without an
+/// attach step. A new pod on a different node gets these volumes as
+/// fast as the pod that Periphery deletes.
+const LOCAL_VOLUMES: [&str; 6] = [
+  "configMap",
+  "secret",
+  "projected",
+  "emptyDir",
+  "downwardAPI",
+  "hostPath",
+];
+/// Periphery deletes a pod that waits for a volume only after the
+/// pod was on its node for this time. Before that time, the next try
+/// of the kubelet comes as fast as a new pod. The kubelet tries a
+/// volume again after 0.5 seconds. Each subsequent interval is two
+/// times as long. On k3s v1.31, a pod that waited 75 seconds started
+/// 61 seconds after its ConfigMap was made, and a new pod started
+/// after 2 seconds.
+const VOLUME_WAIT: Duration = Duration::from_secs(5);
+/// The media type of an object with its metadata only.
+const METADATA_ONLY: &str =
+  "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1";
+/// The media type of a list of objects with their metadata only.
+const METADATA_LIST_ONLY: &str =
+  "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
 /// The most an object's values may hold together: the API's limit
 /// on a Secret or ConfigMap (`MaxSecretSize`, which its validation
 /// sums the decoded values against, keys not counted, a Secret's
@@ -80,6 +127,19 @@ pub const MAX_OBJECT_BYTES: usize = 1 << 20;
 /// pod template, which makes the workload roll its pods.
 const RESTARTED_AT_ANNOTATION: &str =
   "kubectl.kubernetes.io/restartedAt";
+
+/// The waits before the tries to make an object that the sync
+/// deleted ([Kubernetes::make_again]). The first try has no wait.
+#[cfg(not(test))]
+const MAKE_AGAIN_WAITS: [Duration; 4] = [
+  Duration::from_millis(250),
+  Duration::from_millis(500),
+  Duration::from_secs(1),
+  Duration::from_secs(2),
+];
+/// The tests do not wait.
+#[cfg(test)]
+const MAKE_AGAIN_WAITS: [Duration; 4] = [Duration::from_millis(1); 4];
 
 /// Every request's timeout, unless the caller sets one.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -454,11 +514,34 @@ impl Kubernetes {
   /// mount's label and annotations as they are now gets them, a
   /// write that changes no key. Returns whether the object was
   /// written.
+  ///
+  /// The sync adds an owner to an object only if each owner that the
+  /// object has is in the cluster ([ObjectTarget::adds_owner]). If
+  /// one of them is gone, the sync deletes the object and makes it
+  /// again ([Self::make_again]). The new object has only the label,
+  /// the annotations, and the owners of the mount.
+  ///
+  /// `mount` is the token of the mount. A mount that was told to
+  /// stop ([Token::stopped]) starts no write, and the result is
+  /// `false`. When the workloads declare an object differently, the
+  /// mount of the object stops, and a new mount starts. At that time,
+  /// a sync of the first mount is possibly not complete. It must not
+  /// write after the new mount, and it must not delete the object
+  /// that the new mount made.
+  ///
+  /// The sync reads the token after it read the object, and again
+  /// after it read the owners of the object. If the object that it
+  /// read has a write of the new mount, the first mount was told to
+  /// stop before that read. A change of an object that the sync read
+  /// has the version of that read as its condition. After its own
+  /// write, the sync does not read the token: it completes its work
+  /// on the object that it wrote.
   pub async fn sync_object(
     &self,
     target: &ObjectTarget,
     entries: &[ObjectEntry],
     changes: &mut SyncChanges,
+    mount: &Token,
   ) -> anyhow::Result<bool> {
     let what = format!("sync of the {target}");
     let mut data = Map::with_capacity(entries.len());
@@ -480,111 +563,161 @@ impl Kubernetes {
       ));
     }
     let current = self.get_object(target).await?;
-    let (plan, method, path, content_type, body) = match &current {
-      None => {
-        let mut body = json!({
-          "apiVersion": "v1",
-          "kind": target.kind.api_kind(),
-          "metadata": target.metadata(None, None),
-          "data": data,
-        });
-        if target.kind == ObjectKind::Secret {
-          body["type"] = Value::String(target.secret_type.clone());
-        }
-        (
-          Plan::create(entries),
-          Method::POST,
-          target.collection_path(),
-          "application/json",
-          body,
-        )
+    // The object as the sync makes it with a `POST`.
+    let as_new = || {
+      let mut body = json!({
+        "apiVersion": "v1",
+        "kind": target.kind.api_kind(),
+        "metadata": target.metadata(None, None),
+        "data": &data,
+      });
+      if target.kind == ObjectKind::Secret {
+        body["type"] = Value::String(target.secret_type.clone());
       }
-      Some(current) => {
-        ensure_managed(current, target)?;
-        if target.kind == ObjectKind::Secret
-          && let Some(secret_type) = &current.secret_type
-          && *secret_type != target.secret_type
-        {
-          return Err(anyhow!(
-            "{what}: the Secret has type {secret_type:?} and the mount is configured with secret_type={:?} | a Secret's type cannot change: match it, or delete the Secret and let the mount create it",
-            target.secret_type
-          ).context(Unrecoverable));
-        }
-        let plan = Plan::replace(
+      body
+    };
+    let stops = || {
+      let stops = mount.stopped();
+      if stops {
+        debug!(
+          "The mount of the {target} was told to stop: no write"
+        );
+      }
+      stops
+    };
+    // Each plan is recorded before its request goes out: an answer
+    // lost on the way (a timeout past a write the API applied) would
+    // otherwise leave a change the hooks never hear of, since the
+    // next pass finds the object already as wanted. A write refused
+    // outright keeps the record pending for the pass that lands it
+    // (see [crate::mount::run_sync_loop]): a hook may then run once
+    // too often, never too rarely.
+    let Some(current) = &current else {
+      if stops() {
+        return Ok(false);
+      }
+      Plan::create(entries).record(changes);
+      let (status, answer) = self
+        .send(
+          Method::POST,
+          &target.collection_path(),
+          Some(("application/json", as_new().to_string())),
+          DEFAULT_TIMEOUT,
+          &what,
+        )
+        .await?;
+      if !status.is_success() {
+        return Err(refusal(&what, status, &answer));
+      }
+      // The pods that use the object waited for it (see
+      // [Self::start_waiting_pods]). Recorded only after the API
+      // made the object, unlike the keys: the pods get their help
+      // in this pass, while none of them can have the object.
+      changes.made_target();
+      return Ok(true);
+    };
+    ensure_managed(current, target)?;
+    let owners = &current.metadata.owner_references;
+    // The sync adds an owner to the object. If an owner that the
+    // object has is gone, Kubernetes possibly deletes the object,
+    // also after the write of the new owner. A new object has a new
+    // id. An object with no owners has no owner that is gone.
+    let adds = target.adds_owner(&current.metadata);
+    if adds {
+      if stops() {
+        return Ok(false);
+      }
+      let missing =
+        self.missing_owner(&target.namespace, owners).await?;
+      // The read of the owners takes time: the mount was possibly
+      // told to stop in that time.
+      if stops() {
+        return Ok(false);
+      }
+      if let Some(why) = missing {
+        Plan::replace(
           entries,
           &data,
           &current.data,
           &current.binary_data,
-        );
-        // Stale metadata alone (the mount's remote= or env= changed,
-        // the files did not) is brought current by a write that
-        // runs no hook, nothing in it having changed.
-        if plan.is_empty()
-          && target.metadata_current(&current.metadata)
-        {
-          plan.record(changes);
-          return Ok(false);
-        }
-        // An immutable object's keys never change again: the API
-        // refuses every attempt, so the mount gives up rather than
-        // retry for good. Its metadata still takes a write.
-        if current.immutable && !plan.is_empty() {
-          return Err(anyhow!(
-            "{what}: the {} is immutable and holds other entries than the mount's | delete it and let the mount create it again, or leave it be and drop the mount",
-            target.kind
-          ).context(Unrecoverable));
-        }
-        // The keys the object holds and the mount does not: a
-        // merge patch removes a key by setting it null. A
-        // ConfigMap's `binaryData` holds no key of the mount's (its
-        // files are text), and a key may not be in both maps, so
-        // every binary key goes.
-        for key in current.data.keys() {
-          if !data.contains_key(key) {
-            data.insert(key.clone(), Value::Null);
-          }
-        }
-        let mut body = json!({
-          "metadata": target.metadata(
-            current.metadata.resource_version.as_deref(),
-            Some(&current.metadata),
-          ),
-          "data": data,
-        });
-        if target.kind == ObjectKind::Secret {
-          body["type"] = Value::String(target.secret_type.clone());
-        }
-        if !current.binary_data.is_empty() {
-          body["binaryData"] = Value::Object(
-            current
-              .binary_data
-              .keys()
-              .map(|key| (key.clone(), Value::Null))
-              .collect(),
-          );
-        }
-        (
-          plan,
-          Method::PATCH,
-          target.path(),
-          "application/merge-patch+json",
-          body,
         )
+        .record(changes);
+        self
+          .make_again(target, &current.metadata, as_new(), &why)
+          .await?;
+        changes.made_target();
+        return Ok(true);
       }
-    };
-    // Recorded before the request goes out: an answer lost on the
-    // way (a timeout past a write the API applied) would otherwise
-    // leave a change the hooks never hear of, since the next pass
-    // finds the object already as wanted. A write refused outright
-    // keeps the record pending for the pass that lands it (see
-    // [crate::mount::run_sync_loop]): a hook may then run once too
-    // often, never too rarely.
+    }
+    if target.kind == ObjectKind::Secret
+      && let Some(secret_type) = &current.secret_type
+      && *secret_type != target.secret_type
+    {
+      return Err(anyhow!(
+        "{what}: the Secret has type {secret_type:?} and the mount is configured with secret_type={:?} | a Secret's type cannot change: match it, or delete the Secret and let the mount create it",
+        target.secret_type
+      ).context(Unrecoverable));
+    }
+    let plan = Plan::replace(
+      entries,
+      &data,
+      &current.data,
+      &current.binary_data,
+    );
+    // Stale metadata alone (the mount's remote= or env= changed,
+    // the files did not) is brought current by a write that
+    // runs no hook, nothing in it having changed.
+    if plan.is_empty() && target.metadata_current(&current.metadata) {
+      plan.record(changes);
+      return Ok(false);
+    }
+    // An immutable object's keys never change again: the API
+    // refuses every attempt, so the mount gives up rather than
+    // retry for good. Its metadata still takes a write.
+    if current.immutable && !plan.is_empty() {
+      return Err(anyhow!(
+        "{what}: the {} is immutable and holds other entries than the mount's | delete it and let the mount create it again, or leave it be and drop the mount",
+        target.kind
+      ).context(Unrecoverable));
+    }
+    if stops() {
+      return Ok(false);
+    }
+    let mut body = json!({
+      "metadata": target.metadata(
+        current.metadata.resource_version.as_deref(),
+        Some(&current.metadata),
+      ),
+      "data": &data,
+    });
+    // The keys the object holds and the mount does not: a
+    // merge patch removes a key by setting it null. A
+    // ConfigMap's `binaryData` holds no key of the mount's (its
+    // files are text), and a key may not be in both maps, so
+    // every binary key goes.
+    for key in current.data.keys() {
+      if !data.contains_key(key) {
+        body["data"][key.as_str()] = Value::Null;
+      }
+    }
+    if target.kind == ObjectKind::Secret {
+      body["type"] = Value::String(target.secret_type.clone());
+    }
+    if !current.binary_data.is_empty() {
+      body["binaryData"] = Value::Object(
+        current
+          .binary_data
+          .keys()
+          .map(|key| (key.clone(), Value::Null))
+          .collect(),
+      );
+    }
     plan.record(changes);
     let (status, answer) = self
       .send(
-        method,
-        &path,
-        Some((content_type, body.to_string())),
+        Method::PATCH,
+        &target.path(),
+        Some(("application/merge-patch+json", body.to_string())),
         DEFAULT_TIMEOUT,
         &what,
       )
@@ -592,7 +725,160 @@ impl Kubernetes {
     if !status.is_success() {
       return Err(refusal(&what, status, &answer));
     }
+    if adds {
+      // The write added an owner. If an owner that the object had
+      // before the write is gone after it, the garbage collector
+      // possibly read the object before the write: the sync makes
+      // the object again. An error of this read stops the sync, and
+      // the object stays: an error does not tell that an owner is
+      // gone. The sync does not read the token of the mount here
+      // (refer to the doc comment).
+      if let Some(why) =
+        self.missing_owner(&target.namespace, owners).await?
+      {
+        // The id of the object that the sync read, and the version
+        // that the write gave to it.
+        let written = ObjectMeta {
+          uid: current.metadata.uid.clone(),
+          resource_version: serde_json::from_str::<ObjectJson>(
+            &answer,
+          )
+          .ok()
+          .and_then(|object| object.metadata.resource_version),
+          ..Default::default()
+        };
+        self.make_again(target, &written, as_new(), &why).await?;
+        changes.made_target();
+      }
+    }
     Ok(true)
+  }
+
+  /// Deletes the object of `target` and makes it again with `body`
+  /// ([ObjectTarget::adds_owner]). `previous` has the id and the
+  /// version of the object, as the sync read it or wrote it. `why`
+  /// tells the cause for the log ([Self::missing_owner]).
+  ///
+  /// The object is not there between the two requests. If Kubernetes
+  /// rejects the new object, the function tries again after each
+  /// wait of [MAKE_AGAIN_WAITS]. A quota of the namespace can count
+  /// the deleted object for a short time. The function does not try
+  /// again if a subsequent try cannot have a different result
+  /// ([tries_again]). An object with the same name
+  /// ([exists_already]) also stops the tries, and the next sync
+  /// reads that object.
+  async fn make_again(
+    &self,
+    target: &ObjectTarget,
+    previous: &ObjectMeta,
+    body: Value,
+    why: &str,
+  ) -> anyhow::Result<()> {
+    self.delete_to_make_again(target, previous, why).await?;
+    let what = format!("sync of the {target}");
+    let body = body.to_string();
+    let gone = |error: anyhow::Error| {
+      error.context(format!(
+        "The {target} is not there, and Periphery cannot make it again"
+      ))
+    };
+    let mut waits = MAKE_AGAIN_WAITS.iter();
+    loop {
+      let error = match self
+        .send(
+          Method::POST,
+          &target.collection_path(),
+          Some(("application/json", body.clone())),
+          DEFAULT_TIMEOUT,
+          &what,
+        )
+        .await
+      {
+        Ok((status, _)) if status.is_success() => return Ok(()),
+        Ok((status, answer)) if exists_already(status, &answer) => {
+          return Err(refusal(&what, status, &answer));
+        }
+        Ok((status, answer)) if !tries_again(status, &answer) => {
+          return Err(gone(refusal(&what, status, &answer)));
+        }
+        Ok((status, answer)) => refusal(&what, status, &answer),
+        Err(e) => e,
+      };
+      let Some(wait) = waits.next() else {
+        return Err(gone(error));
+      };
+      info!(
+        "The create of the {target} failed after its delete: Periphery tries it again after {wait:?} | {error:#}"
+      );
+      tokio::time::sleep(*wait).await;
+    }
+  }
+
+  /// Deletes the object of `target` before the sync makes the object
+  /// again ([Self::make_again]). `previous` has the id and the
+  /// version of the object. They are the conditions of the delete:
+  /// it applies only to the object as the sync read it or wrote it.
+  /// An object that is not there is not an error: Kubernetes deleted
+  /// it.
+  ///
+  /// Kubernetes does not delete an object that has a finalizer. It
+  /// only starts the deletion, and the object stays until the
+  /// finalizer is removed. The result is then an error.
+  async fn delete_to_make_again(
+    &self,
+    target: &ObjectTarget,
+    previous: &ObjectMeta,
+    why: &str,
+  ) -> anyhow::Result<()> {
+    let what = format!("delete of the {target}");
+    let mut preconditions = Map::new();
+    if let Some(uid) = &previous.uid {
+      preconditions
+        .insert("uid".to_string(), Value::String(uid.clone()));
+    }
+    if let Some(version) = &previous.resource_version {
+      preconditions.insert(
+        "resourceVersion".to_string(),
+        Value::String(version.clone()),
+      );
+    }
+    let options = json!({
+      "kind": "DeleteOptions",
+      "apiVersion": "v1",
+      "preconditions": preconditions,
+    });
+    let (status, answer) = self
+      .send(
+        Method::DELETE,
+        &target.path(),
+        Some(("application/json", options.to_string())),
+        DEFAULT_TIMEOUT,
+        &what,
+      )
+      .await?;
+    if status.is_success() {
+      // The answer has the object if the object stays.
+      let held =
+        serde_json::from_str::<Value>(&answer).is_ok_and(|answer| {
+          answer["metadata"]["finalizers"]
+            .as_array()
+            .is_some_and(|finalizers| !finalizers.is_empty())
+        });
+      if held {
+        return Err(anyhow!(
+          "{what}: the object has a finalizer, and Kubernetes deletes it only after the finalizer is removed | Periphery makes the object again after that"
+        ));
+      }
+      info!(
+        "Deleted the {target} to make it again with the owners of its mount: {why}"
+      );
+      return Ok(());
+    }
+    if status == StatusCode::NOT_FOUND {
+      debug!("The {target} is not there: Kubernetes deleted it");
+      return Ok(());
+    }
+    Err(refusal(&what, status, &answer))
   }
 
   /// Empties the object of a mount Core no longer serves what it
@@ -608,11 +894,26 @@ impl Kubernetes {
   /// recorded. A mount refused from its start so makes no object:
   /// the pods naming it wait for it, as before any first sync,
   /// rather than start on an empty one.
-  pub async fn clear_revoked(
+  ///
+  /// `mount` is the token of the mount. A mount that was told to
+  /// stop does not change the object and does not delete it
+  /// ([Self::sync_object]).
+  ///
+  /// `cause` is the cause of the clear for the log: [CORE_REJECTS],
+  /// or the words for a secret that `keys=` names and the
+  /// environments do not have ([crate::mount::MISSING_SECRET]).
+  pub async fn clear_refused(
     &self,
     target: &ObjectTarget,
     changes: &mut SyncChanges,
+    mount: &Token,
+    cause: &str,
   ) -> anyhow::Result<()> {
+    if !target.owners.is_empty() {
+      return self
+        .delete_revoked(target, changes, mount, cause)
+        .await;
+    }
     let holds_keys =
       self.get_object(target).await?.is_some_and(|object| {
         !object.data.is_empty() || !object.binary_data.is_empty()
@@ -621,10 +922,75 @@ impl Kubernetes {
       debug!("Nothing to empty in the {target}");
       return Ok(());
     }
-    if self.sync_object(&revoked(target), &[], changes).await? {
+    if self
+      .sync_object(&revoked(target), &[], changes, mount)
+      .await?
+    {
       info!("Emptied the {target}");
     }
     Ok(())
+  }
+
+  /// Deletes the object of a mount that a workload declares. Core
+  /// rejected its source, or the environments do not have a secret
+  /// that `keys=` names (`cause`). Pods in operation keep the keys
+  /// that they have, and a new pod waits for the object. A pod does
+  /// not start on an object with no keys. Periphery makes the object
+  /// again when Core gives the source again.
+  ///
+  /// The function deletes only an object that Periphery made
+  /// ([MANAGED_BY_LABEL]), at the version that it read. It records
+  /// each key of the object as removed.
+  ///
+  /// `mount` is the token of the mount. A mount that was told to
+  /// stop does not delete the object: the mount that comes after it
+  /// possibly made the object.
+  async fn delete_revoked(
+    &self,
+    target: &ObjectTarget,
+    changes: &mut SyncChanges,
+    mount: &Token,
+    cause: &str,
+  ) -> anyhow::Result<()> {
+    let what = format!("delete of the {target}");
+    let Some(object) = self.get_object(target).await? else {
+      debug!("The {target} is not there: nothing to delete");
+      return Ok(());
+    };
+    ensure_managed(&object, target)?;
+    if mount.stopped() {
+      debug!("The mount of the {target} was told to stop: no delete");
+      return Ok(());
+    }
+    let mut options =
+      json!({ "kind": "DeleteOptions", "apiVersion": "v1" });
+    if let Some(version) = &object.metadata.resource_version {
+      options["preconditions"] =
+        json!({ "resourceVersion": version });
+    }
+    for (key, value) in &object.data {
+      changes.remove_entry(
+        Path::new(key),
+        value.as_str().is_some_and(|value| !value.is_empty()),
+      );
+    }
+    for key in object.binary_data.keys() {
+      changes.remove_entry(Path::new(key), true);
+    }
+    let (status, answer) = self
+      .send(
+        Method::DELETE,
+        &target.path(),
+        Some(("application/json", options.to_string())),
+        DEFAULT_TIMEOUT,
+        &what,
+      )
+      .await?;
+    if status.is_success() || status == StatusCode::NOT_FOUND {
+      info!("Deleted the {target}: {cause}");
+      return Ok(());
+    }
+    Err(refusal(&what, status, &answer))
   }
 
   /// Restarts the workload the way `kubectl rollout restart` does:
@@ -759,6 +1125,10 @@ pub struct ObjectTarget {
   /// ([ENVIRONMENTS_ANNOTATION], [FILESYSTEM_ANNOTATION],
   /// [PATH_ANNOTATION]).
   pub annotations: Vec<(&'static str, String)>,
+  /// The workloads that declare the object ([Owner]). A mount of the
+  /// configuration has no owners. Periphery adds these owners to the
+  /// object, and keeps the other owners that the object has.
+  pub owners: Vec<Owner>,
 }
 
 impl ObjectTarget {
@@ -804,11 +1174,55 @@ impl ObjectTarget {
       "labels": { MANAGED_BY_LABEL: MANAGED_BY },
       "annotations": annotations,
     });
+    if !self.owners.is_empty() {
+      // A merge patch replaces a list: the list has the owners that
+      // the object has, and the owners of the mount.
+      let mut references = current
+        .map(|current| current.owner_references.clone())
+        .unwrap_or_default();
+      for owner in &self.owners {
+        if !owner.is_in(&references) {
+          references.push(owner.reference());
+        }
+      }
+      metadata["ownerReferences"] = Value::Array(references);
+    }
     if let Some(resource_version) = resource_version {
       metadata["resourceVersion"] =
         Value::String(resource_version.to_string());
     }
     metadata
+  }
+
+  /// Tells if a sync of this mount adds an owner to the object
+  /// `current`: the mount has an owner that the object does not
+  /// have. A mount of the configuration has no owners, and the
+  /// result is `false` for it.
+  ///
+  /// Kubernetes deletes an object after all its owners are deleted.
+  /// After an owner is deleted, the garbage collector reads the
+  /// object, then reads each owner, and then deletes the object. The
+  /// id of the object is the only condition of that delete. An owner
+  /// that Periphery adds after the read of the object does not stop
+  /// the delete, and Periphery gets no message of the delete. A
+  /// workload that is deleted and made again with the same name
+  /// immediately gives this sequence.
+  ///
+  /// Because of this, the sync adds an owner to an object only if
+  /// each owner that the object has is in the cluster. The sync
+  /// reads those owners before the write and after it
+  /// ([Kubernetes::missing_owner]). An owner that is gone tells
+  /// that the garbage collector possibly examines the object at this
+  /// time.
+  ///
+  /// If an owner is gone, the sync deletes the object and makes it
+  /// again ([Kubernetes::make_again]). A new object has a new id,
+  /// and the delete of the garbage collector does not apply to it.
+  fn adds_owner(&self, current: &ObjectMeta) -> bool {
+    self
+      .owners
+      .iter()
+      .any(|owner| !owner.is_in(&current.owner_references))
   }
 
   /// Whether `current` carries the mount's annotations as they
@@ -826,6 +1240,10 @@ impl ObjectTarget {
       .keys()
       .filter(|key| key.starts_with(ANNOTATION_PREFIX))
       .all(|key| ours(key).is_some())
+      && self
+        .owners
+        .iter()
+        .all(|owner| owner.is_in(&current.owner_references))
   }
 }
 
@@ -868,8 +1286,14 @@ pub struct ObjectMeta {
   pub labels: Map<String, Value>,
   #[serde(default)]
   pub annotations: Map<String, Value>,
+  /// The id that the cluster gave to the object. A new object with
+  /// the same name has a different id.
+  #[serde(default)]
+  pub uid: Option<String>,
   #[serde(default, rename = "resourceVersion")]
   pub resource_version: Option<String>,
+  #[serde(default, rename = "ownerReferences")]
+  pub owner_references: Vec<Value>,
 }
 
 /// Refuses an object that is not Periphery's (see
@@ -1031,16 +1455,178 @@ impl std::fmt::Display for WorkloadKind {
   }
 }
 
+/// The types of workload that can declare an object in their
+/// annotations (refer to [crate::declared::kubernetes]). A workload
+/// that declares an object is an owner of it ([Owner]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerKind {
+  Deployment,
+  StatefulSet,
+  DaemonSet,
+  CronJob,
+  Job,
+}
+
+impl OwnerKind {
+  /// All the types. Periphery has one task for each of them.
+  pub const ALL: [OwnerKind; 5] = [
+    OwnerKind::Deployment,
+    OwnerKind::StatefulSet,
+    OwnerKind::DaemonSet,
+    OwnerKind::CronJob,
+    OwnerKind::Job,
+  ];
+
+  /// The type of the workload in an entry of `ownerReferences`. The
+  /// result is `None` for a type that Periphery does not read.
+  fn of(reference: &Value) -> Option<OwnerKind> {
+    OwnerKind::ALL.into_iter().find(|kind| {
+      reference["apiVersion"].as_str() == Some(kind.api_version())
+        && reference["kind"].as_str() == Some(kind.api_kind())
+    })
+  }
+
+  /// The API group of the workload, with its version.
+  fn api_version(self) -> &'static str {
+    match self {
+      OwnerKind::Deployment
+      | OwnerKind::StatefulSet
+      | OwnerKind::DaemonSet => "apps/v1",
+      OwnerKind::CronJob | OwnerKind::Job => "batch/v1",
+    }
+  }
+
+  /// The resource in the API path.
+  fn plural(self) -> &'static str {
+    match self {
+      OwnerKind::Deployment => "deployments",
+      OwnerKind::StatefulSet => "statefulsets",
+      OwnerKind::DaemonSet => "daemonsets",
+      OwnerKind::CronJob => "cronjobs",
+      OwnerKind::Job => "jobs",
+    }
+  }
+
+  /// The `kind` of the workload in the API.
+  fn api_kind(self) -> &'static str {
+    match self {
+      OwnerKind::Deployment => "Deployment",
+      OwnerKind::StatefulSet => "StatefulSet",
+      OwnerKind::DaemonSet => "DaemonSet",
+      OwnerKind::CronJob => "CronJob",
+      OwnerKind::Job => "Job",
+    }
+  }
+
+  /// The workload as a `rollout=` hook restarts it. The result is
+  /// `None` for a CronJob and a Job. They have no rollout: each new
+  /// pod of them reads the objects when it starts.
+  pub fn rollout(self) -> Option<WorkloadKind> {
+    match self {
+      OwnerKind::Deployment => Some(WorkloadKind::Deployment),
+      OwnerKind::StatefulSet => Some(WorkloadKind::StatefulSet),
+      OwnerKind::DaemonSet => Some(WorkloadKind::DaemonSet),
+      OwnerKind::CronJob | OwnerKind::Job => None,
+    }
+  }
+
+  /// Tells if the rule for this type is optional in the Role of
+  /// Periphery. Without the rule, Periphery does not read the
+  /// annotations of the type, and does all its other work.
+  pub fn optional(self) -> bool {
+    matches!(self, OwnerKind::CronJob | OwnerKind::Job)
+  }
+
+  /// Tells if `error` shows that the Role of Periphery has no rule
+  /// for this type, and the rule is optional ([Self::optional]).
+  /// `error` is the result of a list of the type.
+  pub fn not_permitted(self, error: &anyhow::Error) -> bool {
+    self.optional() && is_forbidden(error)
+  }
+}
+
+impl std::fmt::Display for OwnerKind {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(match self {
+      OwnerKind::Deployment => "deployment",
+      OwnerKind::StatefulSet => "statefulset",
+      OwnerKind::DaemonSet => "daemonset",
+      OwnerKind::CronJob => "cronjob",
+      OwnerKind::Job => "job",
+    })
+  }
+}
+
+/// Tells if Kubernetes rejected a new object because an object with
+/// the same name is there. Kubernetes then gives the status 409, and
+/// the value `AlreadyExists` in the field `reason` of its answer.
+/// The status 409 has other causes ([tries_again]).
+fn exists_already(status: StatusCode, answer: &str) -> bool {
+  status == StatusCode::CONFLICT
+    && serde_json::from_str::<Value>(answer)
+      .is_ok_and(|answer| answer["reason"] == "AlreadyExists")
+}
+
+/// Tells if a new try can have a different result, after Kubernetes
+/// rejected a new object with `status` ([Kubernetes::make_again]).
+/// This is so for an error of the API server and for too many
+/// requests. It is also so for a quota of the namespace that counts
+/// a deleted object. It is also so for the status 409 with a
+/// different cause: for example, the quota of the namespace changed
+/// at the same time. The caller examines [exists_already] first.
+fn tries_again(status: StatusCode, answer: &str) -> bool {
+  status.is_server_error()
+    || status == StatusCode::TOO_MANY_REQUESTS
+    || status == StatusCode::CONFLICT
+    || (status == StatusCode::FORBIDDEN
+      && answer.contains("exceeded quota"))
+}
+
 /// The error of a refused request, with the start of the answer.
 fn refusal(
   what: &str,
   status: StatusCode,
   body: &str,
 ) -> anyhow::Error {
-  anyhow!(
-    "{what}: the Kubernetes API answered {status} | {}",
-    excerpt(body)
-  )
+  anyhow::Error::new(Refusal {
+    status,
+    message: format!(
+      "{what}: the Kubernetes API answered {status} | {}",
+      excerpt(body)
+    ),
+  })
+}
+
+/// Makes the error of a request that the Kubernetes API rejected
+/// with `status`, for the tests of the code that reads the status.
+#[cfg(test)]
+pub(crate) fn rejected(status: u16) -> anyhow::Error {
+  refusal("list", StatusCode::from_u16(status).unwrap(), "{}")
+}
+
+/// A request that the Kubernetes API refused ([refusal]), with its
+/// status.
+#[derive(Debug)]
+struct Refusal {
+  status: StatusCode,
+  message: String,
+}
+
+impl std::fmt::Display for Refusal {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.message)
+  }
+}
+
+impl std::error::Error for Refusal {}
+
+/// Tells if `error` is a request that the Kubernetes API rejected
+/// with the status 403: the Role of Periphery does not give the
+/// verb.
+fn is_forbidden(error: &anyhow::Error) -> bool {
+  error
+    .downcast_ref::<Refusal>()
+    .is_some_and(|refusal| refusal.status == StatusCode::FORBIDDEN)
 }
 
 /// The start of `response`'s body, at most [BODY_READ_LIMIT] bytes
@@ -1090,11 +1676,15 @@ pub(crate) fn is_key_char(c: char) -> bool {
 /// most 253 characters; `.` and `..` cannot be keys). A file with
 /// another name is skipped by the caller; a secret's name is folded
 /// into a key instead (`secret_key_name` in `environment`).
+///
+/// The API also rejects a key that starts with `..` ("must not
+/// start with '..'", measured on k3s v1.31.6). One such key makes
+/// the API reject each write of the object.
 pub fn secret_key(name: &str) -> Option<String> {
   let valid = !name.is_empty()
     && name.len() <= 253
     && name != "."
-    && name != ".."
+    && !name.starts_with("..")
     && name.chars().all(is_key_char);
   valid.then(|| name.to_string())
 }
@@ -1116,16 +1706,33 @@ pub fn default_secret_name(
   valid_name(&name).then_some(name)
 }
 
+/// The cause of a clear in the log, for a source that Core rejects
+/// ([Kubernetes::clear_refused]).
+pub const CORE_REJECTS: &str = "Core rejects its source";
+
 /// The clear of a mount Core no longer serves what it delivers to
-/// (see [crate::mount::Revocation] and [Kubernetes::clear_revoked]).
+/// (see [crate::mount::Revocation] and [Kubernetes::clear_refused]).
 /// A failed read or write is the error, for the next refused pass
 /// to try again.
 pub fn clear_revoked(
   kubernetes: &Kubernetes,
   target: &ObjectTarget,
   changes: &mut SyncChanges,
+  mount: &Token,
 ) -> anyhow::Result<()> {
-  block_on(kubernetes.clear_revoked(target, changes))
+  clear_refused(kubernetes, target, changes, mount, CORE_REJECTS)
+}
+
+/// [clear_revoked], with the cause of the clear for the log
+/// ([Kubernetes::clear_refused]).
+pub fn clear_refused(
+  kubernetes: &Kubernetes,
+  target: &ObjectTarget,
+  changes: &mut SyncChanges,
+  mount: &Token,
+  cause: &str,
+) -> anyhow::Result<()> {
+  block_on(kubernetes.clear_refused(target, changes, mount, cause))
 }
 
 /// `target` as its revocation clear writes it: with
@@ -1141,6 +1748,937 @@ fn revoked(target: &ObjectTarget) -> ObjectTarget {
   revoked
 }
 
+/// A workload that owns a Secret or ConfigMap. Kubernetes deletes
+/// an object after all its owners are gone. Periphery makes each
+/// workload that declares an object an owner of it (refer to
+/// [crate::declared::kubernetes]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+  pub kind: OwnerKind,
+  pub name: String,
+  /// The id that the cluster gave to the workload.
+  pub uid: String,
+}
+
+impl Owner {
+  /// The owner as an entry of `ownerReferences`. The entry does not
+  /// stop the deletion of the workload.
+  fn reference(&self) -> Value {
+    json!({
+      "apiVersion": self.kind.api_version(),
+      "kind": self.kind.api_kind(),
+      "name": self.name,
+      "uid": self.uid,
+    })
+  }
+
+  /// Tells if `references` has an entry for this owner.
+  fn is_in(&self, references: &[Value]) -> bool {
+    references
+      .iter()
+      .any(|reference| reference["uid"].as_str() == Some(&self.uid))
+  }
+}
+
+/// A workload of one of the types of [OwnerKind], as a list or a
+/// watch gives it. Periphery gets only the metadata of the workloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadMeta {
+  pub kind: OwnerKind,
+  pub namespace: String,
+  pub name: String,
+  /// The id that the cluster gave to the workload.
+  pub uid: String,
+  pub annotations: HashMap<String, String>,
+}
+
+/// One event of a watch of workloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchEvent {
+  /// The workload is new, or it changed.
+  Present(WorkloadMeta),
+  /// The workload was deleted.
+  Gone(WorkloadMeta),
+}
+
+/// The metadata of a list.
+#[derive(Debug, Default, Deserialize)]
+struct ListMeta {
+  #[serde(default, rename = "resourceVersion")]
+  resource_version: Option<String>,
+  #[serde(default, rename = "continue")]
+  continue_token: Option<String>,
+}
+
+/// One object of a list, as far as Periphery reads its metadata.
+#[derive(Debug, Deserialize)]
+struct MetadataItem {
+  #[serde(default)]
+  metadata: ItemMeta,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ItemMeta {
+  #[serde(default)]
+  name: String,
+  #[serde(default)]
+  namespace: String,
+  #[serde(default)]
+  uid: String,
+  /// The time when the deletion of the object started.
+  #[serde(default, rename = "deletionTimestamp")]
+  deletion_timestamp: Option<String>,
+  #[serde(default)]
+  annotations: Option<HashMap<String, String>>,
+}
+
+impl MetadataItem {
+  fn workload(self, kind: OwnerKind) -> WorkloadMeta {
+    WorkloadMeta {
+      kind,
+      namespace: self.metadata.namespace,
+      name: self.metadata.name,
+      uid: self.metadata.uid,
+      annotations: self.metadata.annotations.unwrap_or_default(),
+    }
+  }
+}
+
+/// One page of a list, with its items as they come.
+#[derive(Debug, Deserialize)]
+struct ItemList {
+  #[serde(default)]
+  metadata: ListMeta,
+  /// The API server gives `null` for a list of metadata with no
+  /// items.
+  #[serde(default)]
+  items: Option<Vec<Value>>,
+}
+
+/// A list that Periphery read to its end ([Kubernetes::list_items]).
+struct Listed {
+  items: Vec<Value>,
+  /// The resource version of the list.
+  version: String,
+  /// The time of the API server at its answer ([server_time]).
+  at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Reads the time of the API server from the `Date` header of an
+/// answer. The times in the status of a pod come from the control
+/// plane, not from the clock of Periphery.
+fn server_time(
+  headers: &reqwest::header::HeaderMap,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+  let date = headers.get(reqwest::header::DATE)?.to_str().ok()?;
+  chrono::DateTime::parse_from_rfc2822(date)
+    .ok()
+    .map(|time| time.with_timezone(&chrono::Utc))
+}
+
+/// What Periphery does for a pod that waited for an object
+/// ([Kubernetes::start_waiting_pods]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+  /// The pod uses the object in the environment of a container. The
+  /// kubelet tries a pod again after a change of the pod: Periphery
+  /// changes one annotation of the pod.
+  Environment,
+  /// The pod waits for the object in a volume. The kubelet tries a
+  /// volume again at intervals that increase to a minute and more,
+  /// and a change of the pod does not help. Periphery deletes the
+  /// pod: its controller makes a new pod, which starts immediately.
+  Volume,
+}
+
+/// A pod that did not start and uses an object that Periphery made
+/// ([Kubernetes::waiting_pods]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingPod {
+  pub name: String,
+  /// The id that the cluster gave to the pod.
+  pub uid: String,
+  /// The pod uses the object in the environment of a container.
+  pub in_environment: bool,
+  /// The pod uses the object in a volume, and a new start is
+  /// possible by its status ([can_start_again]). The events of the
+  /// pod tell if the pod waits for the volume ([waits_for_volume]).
+  pub can_start_again: bool,
+}
+
+/// The pods that Periphery started after it made an object
+/// ([Kubernetes::start_waiting_pods]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Started {
+  /// The pods that Periphery changed.
+  pub changed: Vec<String>,
+  /// The pods that Periphery deleted.
+  pub deleted: Vec<String>,
+  /// The requests that the Kubernetes API rejected with the status
+  /// 403, each of them one time. The Role of Periphery does not give
+  /// the verb.
+  pub rejected: Vec<&'static str>,
+}
+
+impl Started {
+  fn reject(&mut self, request: &'static str) {
+    if !self.rejected.contains(&request) {
+      self.rejected.push(request);
+    }
+  }
+}
+
+/// The items of a JSON array. A value that is not an array has no
+/// items.
+fn items(value: &Value) -> &[Value] {
+  value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+/// Tells if `reference` refers to the object `name`, and the pod
+/// cannot start without the object. A pod starts without an object
+/// that it refers to with `optional: true`.
+fn is_necessary(reference: &Value, key: &str, name: &str) -> bool {
+  reference[key].as_str() == Some(name)
+    && reference["optional"].as_bool() != Some(true)
+}
+
+/// The containers and the init containers of the pod spec `pod`.
+fn containers(pod: &Value) -> impl Iterator<Item = &Value> {
+  ["containers", "initContainers"]
+    .iter()
+    .flat_map(|containers| items(&pod[*containers]))
+}
+
+/// Tells if the pod spec `pod` uses the Secret or the ConfigMap
+/// `name` in the environment of a container or of an init container.
+/// A container uses it with `envFrom`, or with the `valueFrom` of one
+/// variable.
+fn uses_in_environment(
+  pod: &Value,
+  kind: ObjectKind,
+  name: &str,
+) -> bool {
+  let (env_from, key_ref) = match kind {
+    ObjectKind::Secret => ("secretRef", "secretKeyRef"),
+    ObjectKind::ConfigMap => ("configMapRef", "configMapKeyRef"),
+  };
+  containers(pod).any(|container| {
+    items(&container["envFrom"])
+      .iter()
+      .any(|from| is_necessary(&from[env_from], "name", name))
+      || items(&container["env"]).iter().any(|variable| {
+        is_necessary(&variable["valueFrom"][key_ref], "name", name)
+      })
+  })
+}
+
+/// Tells if the pod spec `pod` uses the Secret or the ConfigMap
+/// `name` as a volume that a container mounts. The object can also
+/// be in a projected volume. The kubelet does not make a volume that
+/// no container mounts: the pod does not wait for it.
+fn uses_as_volume(pod: &Value, kind: ObjectKind, name: &str) -> bool {
+  let (volume, volume_name, projected) = match kind {
+    ObjectKind::Secret => ("secret", "secretName", "secret"),
+    ObjectKind::ConfigMap => ("configMap", "name", "configMap"),
+  };
+  let mounted = |entry: &Value| {
+    entry["name"].as_str().is_some_and(|volume| {
+      containers(pod)
+        .flat_map(|container| items(&container["volumeMounts"]))
+        .any(|mount| mount["name"].as_str() == Some(volume))
+    })
+  };
+  items(&pod["volumes"]).iter().any(|entry| {
+    (is_necessary(&entry[volume], volume_name, name)
+      || items(&entry["projected"]["sources"])
+        .iter()
+        .any(|source| is_necessary(&source[projected], "name", name)))
+      && mounted(entry)
+  })
+}
+
+/// The condition `name` in the status of a pod.
+fn condition<'a>(status: &'a Value, name: &str) -> Option<&'a Value> {
+  items(&status["conditions"])
+    .iter()
+    .find(|condition| condition["type"].as_str() == Some(name))
+}
+
+/// Finds the pods in `listed` that did not start and use the object
+/// `kind` `name`, which Periphery made a moment before. The time of
+/// the API server is the time of the list.
+fn waiting_in(
+  listed: &Listed,
+  kind: ObjectKind,
+  name: &str,
+) -> Vec<WaitingPod> {
+  let now = listed.at.unwrap_or_else(chrono::Utc::now);
+  listed
+    .items
+    .iter()
+    .filter_map(|pod| waiting_pod(pod, kind, name, now))
+    .collect()
+}
+
+/// Tells how the pod `pod` uses the object `kind` `name`, which
+/// Periphery made a moment before `now`. The result is `None` for a
+/// pod that does not use the object, and for a pod that Periphery
+/// cannot help:
+///
+/// * A pod that is not `Pending`, that has no node, or that
+///   Kubernetes deletes at this time. One container or more of a
+///   `Pending` pod did not start.
+/// * A pod with the object only in a volume, which Periphery must
+///   not delete ([can_start_again]).
+///
+/// The rule for the environment does not read the status of the
+/// containers: the kubelet tells late that it could not make a
+/// container. A change of a pod that does not wait has no effect.
+fn waiting_pod(
+  pod: &Value,
+  kind: ObjectKind,
+  name: &str,
+  now: chrono::DateTime<chrono::Utc>,
+) -> Option<WaitingPod> {
+  let (metadata, spec, status) =
+    (&pod["metadata"], &pod["spec"], &pod["status"]);
+  if !metadata["deletionTimestamp"].is_null()
+    || status["phase"].as_str() != Some("Pending")
+    || spec["nodeName"].as_str().is_none_or(str::is_empty)
+  {
+    return None;
+  }
+  let in_environment = uses_in_environment(spec, kind, name);
+  let can_start_again =
+    uses_as_volume(spec, kind, name) && can_start_again(pod, now);
+  if !in_environment && !can_start_again {
+    return None;
+  }
+  Some(WaitingPod {
+    name: metadata["name"].as_str()?.to_string(),
+    uid: metadata["uid"].as_str()?.to_string(),
+    in_environment,
+    can_start_again,
+  })
+}
+
+/// Tells if Periphery can delete the pod `pod` for a new start, as
+/// far as its status shows. The pod uses an object in a volume, and
+/// Periphery made the object a moment before `now`. All of these
+/// conditions are necessary:
+///
+/// * The status shows no container and no sandbox. The status is
+///   not sufficient: it shows the same while the kubelet makes the
+///   sandbox and pulls the first image. The events of the pod tell
+///   the two apart ([waits_for_volume]).
+/// * A ReplicaSet, a StatefulSet, or a DaemonSet makes the pod
+///   again. A deleted pod of a Job counts for the `backoffLimit` of
+///   the Job, and nothing makes a pod without a controller again.
+/// * A different node can give all the volumes of the pod
+///   immediately ([LOCAL_VOLUMES]). The node of the pod possibly has
+///   a disk for the pod, and the new pod can get a different node.
+/// * The pod was on its node for [VOLUME_WAIT] or longer.
+fn can_start_again(
+  pod: &Value,
+  now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+  let (metadata, spec, status) =
+    (&pod["metadata"], &pod["spec"], &pod["status"]);
+  let statuses = ["containerStatuses", "initContainerStatuses"]
+    .iter()
+    .flat_map(|statuses| items(&status[*statuses]))
+    .collect::<Vec<_>>();
+  let none_made = !statuses.is_empty()
+    && statuses.iter().all(|container| {
+      matches!(
+        container["state"]["waiting"]["reason"].as_str(),
+        Some("ContainerCreating" | "PodInitializing")
+      ) && container["restartCount"].as_u64().unwrap_or_default() == 0
+        && container["lastState"]
+          .as_object()
+          .is_none_or(Map::is_empty)
+    });
+  let has_sandbox = condition(status, "PodReadyToStartContainers")
+    .is_some_and(|condition| {
+      condition["status"].as_str() == Some("True")
+    });
+  let made_again =
+    items(&metadata["ownerReferences"]).iter().any(|owner| {
+      owner["controller"].as_bool() == Some(true)
+        && owner["apiVersion"]
+          .as_str()
+          .is_some_and(|version| version.starts_with("apps/"))
+        && matches!(
+          owner["kind"].as_str(),
+          Some("ReplicaSet" | "StatefulSet" | "DaemonSet")
+        )
+    });
+  let local = items(&spec["volumes"]).iter().all(|volume| {
+    volume.as_object().is_some_and(|fields| {
+      fields.keys().all(|field| {
+        field == "name" || LOCAL_VOLUMES.contains(&field.as_str())
+      })
+    })
+  });
+  let waited = condition(status, "PodScheduled")
+    .filter(|condition| condition["status"].as_str() == Some("True"))
+    .and_then(|condition| condition["lastTransitionTime"].as_str())
+    .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+    .and_then(|since| now.signed_duration_since(since).to_std().ok())
+    .is_some_and(|waited| waited >= VOLUME_WAIT);
+  none_made && !has_sandbox && made_again && local && waited
+}
+
+/// Tells if the events of a pod show that the pod waits for the
+/// object `kind` `name` in a volume. Two conditions are necessary:
+///
+/// * The kubelet reported that it could not mount the object for
+///   the pod: an event `FailedMount` with the name of the object.
+/// * No event is about a container or about the sandbox. The kubelet
+///   mounts the volumes before all other steps: an event of a
+///   container (`Pulling`) shows that the pod has its volumes. That
+///   pod does not wait, although Periphery made the object again a
+///   moment before.
+fn waits_for_volume(
+  events: &[Value],
+  kind: ObjectKind,
+  name: &str,
+) -> bool {
+  let resource = match kind {
+    ObjectKind::Secret => "secret",
+    ObjectKind::ConfigMap => "configmap",
+  };
+  // The kubelet names the resource in the singular, and the
+  // Kubernetes API names it in the plural.
+  let not_found = [
+    format!("{resource} \"{name}\" not found"),
+    format!("{resource}s \"{name}\" not found"),
+  ];
+  let could_not_mount = events.iter().any(|event| {
+    event["reason"].as_str() == Some("FailedMount")
+      && event["message"].as_str().is_some_and(|message| {
+        not_found.iter().any(|text| message.contains(text.as_str()))
+      })
+  });
+  let after_volumes = events.iter().any(|event| {
+    event["involvedObject"]["fieldPath"]
+      .as_str()
+      .is_some_and(|container| !container.is_empty())
+      || event["reason"].as_str().is_some_and(|reason| {
+        reason.to_ascii_lowercase().contains("sandbox")
+      })
+  });
+  could_not_mount && !after_volumes
+}
+
+/// One line of a watch.
+#[derive(Debug, Deserialize)]
+struct WatchLine {
+  #[serde(default, rename = "type")]
+  event: String,
+  #[serde(default)]
+  object: Value,
+}
+
+impl Kubernetes {
+  /// Sends a `GET` request for `path` with `query`, and gives the
+  /// response before its body is read. [Self::send] reads only a
+  /// small body, and it does not read a stream. A transport error
+  /// names `what` and not the url.
+  async fn get(
+    &self,
+    path: &str,
+    query: &[(&str, &str)],
+    accept: &str,
+    timeout: Duration,
+    what: &str,
+  ) -> anyhow::Result<reqwest::Response> {
+    let token = self.token().await?;
+    self
+      .client
+      .get(format!("{}{path}", self.api))
+      .query(query)
+      .timeout(timeout)
+      .header(AUTHORIZATION, format!("Bearer {}", token.as_str()))
+      .header(ACCEPT, accept)
+      .send()
+      .await
+      .map_err(|e| {
+        anyhow!(
+          "{what}: the Kubernetes API request failed | {}",
+          e.without_url()
+        )
+      })
+  }
+
+  /// The path of the workloads of `kind` in `namespace`, or in all
+  /// namespaces.
+  fn workloads_path(
+    namespace: Option<&str>,
+    kind: OwnerKind,
+  ) -> String {
+    let (group, resource) = (kind.api_version(), kind.plural());
+    match namespace {
+      Some(namespace) => {
+        format!("/apis/{group}/namespaces/{namespace}/{resource}")
+      }
+      None => format!("/apis/{group}/{resource}"),
+    }
+  }
+
+  /// Lists the workloads of `kind` in `namespace`, or in all
+  /// namespaces, page after page. The result has the workloads and
+  /// the resource version of the list, which a watch starts from
+  /// ([Self::watch_workloads]).
+  pub async fn list_workloads(
+    &self,
+    namespace: Option<&str>,
+    kind: OwnerKind,
+  ) -> anyhow::Result<(Vec<WorkloadMeta>, String)> {
+    let what = format!(
+      "list of the {kind}s in {}",
+      namespace.unwrap_or("all namespaces")
+    );
+    let listed = self
+      .list_items(
+        &Self::workloads_path(namespace, kind),
+        &[],
+        METADATA_LIST_ONLY,
+        &what,
+      )
+      .await?;
+    let workloads = listed
+      .items
+      .into_iter()
+      .filter_map(|item| {
+        serde_json::from_value::<MetadataItem>(item).ok()
+      })
+      .map(|item| item.workload(kind))
+      .collect();
+    Ok((workloads, listed.version))
+  }
+
+  /// Finds an owner of an object that is not a workload in the
+  /// cluster at this time. `references` are the owners of the object
+  /// in `namespace`. A workload in the cluster has the id of its
+  /// entry, and it is not in its deletion. The result is `None` if
+  /// each owner is such a workload, and for an object with no
+  /// owners. If the function finds an owner, the result tells which
+  /// owner it is, for the log.
+  ///
+  /// Periphery reads only the types of [OwnerKind]. The function
+  /// also finds an owner of a different type, and an owner of a type
+  /// that the Role of Periphery gives no list for. Periphery cannot
+  /// tell if such an owner is there.
+  ///
+  /// The function sends one request for each owner. A read can stop
+  /// with an error. The function then reads the other owners. The
+  /// result is the error only if the function found no owner: an
+  /// error does not tell that an owner is gone.
+  async fn missing_owner(
+    &self,
+    namespace: &str,
+    references: &[Value],
+  ) -> anyhow::Result<Option<String>> {
+    let mut failed = None;
+    for reference in references {
+      let (Some(kind), Some(name), Some(uid)) = (
+        OwnerKind::of(reference),
+        reference["name"].as_str(),
+        reference["uid"].as_str(),
+      ) else {
+        return Ok(Some(format!(
+          "Periphery does not read the type of its owner {} {}",
+          reference["kind"].as_str().unwrap_or_default(),
+          reference["name"].as_str().unwrap_or_default()
+        )));
+      };
+      let what = format!("read of the {kind} {namespace}/{name}");
+      let selector = format!("metadata.name={name}");
+      let listed = match self
+        .list_items(
+          &Self::workloads_path(Some(namespace), kind),
+          &[("fieldSelector", selector.as_str())],
+          METADATA_LIST_ONLY,
+          &what,
+        )
+        .await
+      {
+        Ok(listed) => listed,
+        Err(e) if is_forbidden(&e) => {
+          return Ok(Some(format!(
+            "the Role of Periphery gives no list of the {kind}s, and Periphery cannot tell if its owner {kind} {name} is there"
+          )));
+        }
+        Err(e) => {
+          failed.get_or_insert(e);
+          continue;
+        }
+      };
+      let found = listed
+        .items
+        .into_iter()
+        .filter_map(|item| {
+          serde_json::from_value::<MetadataItem>(item).ok()
+        })
+        .find(|item| {
+          item.metadata.name == name && item.metadata.uid == uid
+        });
+      match found {
+        Some(item) if item.metadata.deletion_timestamp.is_none() => {}
+        Some(_) => {
+          return Ok(Some(format!(
+            "its owner {kind} {name} is in its deletion"
+          )));
+        }
+        None => {
+          return Ok(Some(format!(
+            "its owner {kind} {name} is not in the cluster"
+          )));
+        }
+      }
+    }
+    match failed {
+      Some(e) => Err(e),
+      None => Ok(None),
+    }
+  }
+
+  /// Reads all the pages of the list at `path`.
+  async fn list_items(
+    &self,
+    path: &str,
+    query: &[(&str, &str)],
+    accept: &str,
+    what: &str,
+  ) -> anyhow::Result<Listed> {
+    let limit = LIST_PAGE.to_string();
+    let mut items = Vec::new();
+    let mut continue_token = None::<String>;
+    loop {
+      let mut query = query.to_vec();
+      query.push(("limit", limit.as_str()));
+      if let Some(token) = &continue_token {
+        query.push(("continue", token));
+      }
+      let response = self
+        .get(path, &query, accept, DEFAULT_TIMEOUT, what)
+        .await?;
+      let status = response.status();
+      let at = server_time(response.headers());
+      let body =
+        crate::bounded::body_start(response, LIST_LIMIT).await;
+      if !status.is_success() {
+        return Err(refusal(what, status, &body));
+      }
+      let list = serde_json::from_str::<ItemList>(&body)
+        .with_context(|| {
+          format!(
+            "{what}: the Kubernetes API answered an unexpected body ({} bytes)",
+            body.len()
+          )
+        })?;
+      items.extend(list.items.unwrap_or_default());
+      match list
+        .metadata
+        .continue_token
+        .filter(|token| !token.is_empty())
+      {
+        Some(token) => continue_token = Some(token),
+        None => {
+          return Ok(Listed {
+            items,
+            version: list
+              .metadata
+              .resource_version
+              .unwrap_or_default(),
+            at,
+          });
+        }
+      }
+    }
+  }
+
+  /// Finds the pods of `namespace` that did not start and use the
+  /// object `kind` `name` ([waiting_pod]). Periphery made the object
+  /// a moment before. The list has only the pods that are `Pending`.
+  pub async fn waiting_pods(
+    &self,
+    kind: ObjectKind,
+    namespace: &str,
+    name: &str,
+  ) -> anyhow::Result<Vec<WaitingPod>> {
+    let what = format!("list of the pods that wait in {namespace}");
+    let listed = self
+      .list_items(
+        &format!("/api/v1/namespaces/{namespace}/pods"),
+        &[("fieldSelector", "status.phase=Pending")],
+        "application/json",
+        &what,
+      )
+      .await?;
+    Ok(waiting_in(&listed, kind, name))
+  }
+
+  /// Reads the events of `pod`, and tells if they show that the pod
+  /// waits for the object of `target` in a volume
+  /// ([waits_for_volume]).
+  async fn pod_waits_for_volume(
+    &self,
+    pod: &WaitingPod,
+    target: &ObjectTarget,
+  ) -> anyhow::Result<bool> {
+    let selector = format!("involvedObject.uid={}", pod.uid);
+    let listed = self
+      .list_items(
+        &format!("/api/v1/namespaces/{}/events", target.namespace),
+        &[("fieldSelector", selector.as_str())],
+        "application/json",
+        &format!("list of the events of the pod {}", pod.name),
+      )
+      .await?;
+    Ok(waits_for_volume(&listed.items, target.kind, &target.name))
+  }
+
+  /// Makes the kubelet try `pod` again immediately: the kubelet
+  /// does this after each change of a pod, and Periphery changes
+  /// one annotation ([READY_ANNOTATION]). This starts a pod that
+  /// waited for an object in its environment. The kubelet does not
+  /// try the volumes of a pod again for it.
+  async fn try_pod_again(
+    &self,
+    namespace: &str,
+    pod: &WaitingPod,
+  ) -> anyhow::Result<StatusCode> {
+    let patch = json!({ "metadata": { "annotations": {
+      READY_ANNOTATION: chrono::Utc::now()
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    } } });
+    self
+      .send(
+        Method::PATCH,
+        &format!("/api/v1/namespaces/{namespace}/pods/{}", pod.name),
+        Some(("application/merge-patch+json", patch.to_string())),
+        DEFAULT_TIMEOUT,
+        &format!("change of the pod {}", pod.name),
+      )
+      .await
+      .map(|(status, _)| status)
+  }
+
+  /// Deletes `pod`, for which the kubelet made no container
+  /// ([can_start_again]). The controller of the pod makes a new
+  /// pod, which finds its volumes immediately. The delete applies
+  /// only to the pod that Periphery read, not to a new pod with the
+  /// same name.
+  async fn delete_pod(
+    &self,
+    namespace: &str,
+    pod: &WaitingPod,
+  ) -> anyhow::Result<StatusCode> {
+    let options = json!({
+      "kind": "DeleteOptions",
+      "apiVersion": "v1",
+      "preconditions": { "uid": pod.uid },
+    });
+    self
+      .send(
+        Method::DELETE,
+        &format!("/api/v1/namespaces/{namespace}/pods/{}", pod.name),
+        Some(("application/json", options.to_string())),
+        DEFAULT_TIMEOUT,
+        &format!("delete of the pod {}", pod.name),
+      )
+      .await
+      .map(|(status, _)| status)
+  }
+
+  /// Makes the pods that waited for the object of `target` start
+  /// immediately. Periphery made the object a moment before. Without
+  /// this, a pod starts at the next try of the kubelet. The kubelet
+  /// tries a container again after some seconds, and a volume at
+  /// intervals that increase to a minute and more.
+  ///
+  /// Periphery deletes a pod that waits for the object in a volume,
+  /// if the events of the pod show this
+  /// ([Self::pod_waits_for_volume]). It changes each other pod that
+  /// uses the object in its environment ([Wait]).
+  ///
+  /// The Role of Periphery gives the verbs for this or not. Without
+  /// a verb, the Kubernetes API rejects the request
+  /// ([Started::rejected]), and the pods start at the next try of
+  /// the kubelet. An error is only for the list of the pods.
+  pub async fn start_waiting_pods(
+    &self,
+    target: &ObjectTarget,
+  ) -> anyhow::Result<Started> {
+    let namespace = &target.namespace;
+    let pods = self
+      .waiting_pods(target.kind, namespace, &target.name)
+      .await?;
+    let mut started = Started::default();
+    for pod in pods {
+      let waits_for_volume = pod.can_start_again
+        && match self.pod_waits_for_volume(&pod, target).await {
+          Ok(waits) => waits,
+          Err(e) if is_forbidden(&e) => {
+            started.reject("the list of the events of a pod");
+            false
+          }
+          Err(e) => {
+            debug!(
+              "[K8S] No events of the pod {namespace}/{} | {e:#}",
+              pod.name
+            );
+            false
+          }
+        };
+      let (wait, done, request) = if waits_for_volume {
+        (
+          Wait::Volume,
+          self.delete_pod(namespace, &pod).await,
+          "the delete of a pod",
+        )
+      } else if pod.in_environment {
+        (
+          Wait::Environment,
+          self.try_pod_again(namespace, &pod).await,
+          "the change of a pod",
+        )
+      } else {
+        continue;
+      };
+      match done {
+        Ok(status) if status.is_success() => match wait {
+          Wait::Environment => {
+            info!(
+              "[K8S] Changed the pod {namespace}/{}: it did not start and uses the new {target}, and the kubelet tries it again",
+              pod.name
+            );
+            started.changed.push(pod.name);
+          }
+          Wait::Volume => {
+            info!(
+              "[K8S] Deleted the pod {namespace}/{}: it waited for the volume of the new {target}, and its controller makes it again",
+              pod.name
+            );
+            started.deleted.push(pod.name);
+          }
+        },
+        Ok(StatusCode::FORBIDDEN) => started.reject(request),
+        // The pod is not there, or it is a new pod with the name.
+        Ok(status) => debug!(
+          "[K8S] The pod {namespace}/{} uses the new {target}, and the Kubernetes API answered {status} to {request}",
+          pod.name
+        ),
+        Err(e) => debug!(
+          "[K8S] The pod {namespace}/{} uses the new {target} | {e:#}",
+          pod.name
+        ),
+      }
+    }
+    Ok(started)
+  }
+
+  /// Watches the workloads of `kind` in `namespace`, or in all
+  /// namespaces, from the resource version `version` of a list.
+  /// `on_event` gets each event. The function ends without an error
+  /// when the API server ends the watch, which it does after
+  /// [WATCH_SECONDS]. After each end, the caller reads the list
+  /// again: an error can tell that the resource version is expired.
+  pub async fn watch_workloads(
+    &self,
+    namespace: Option<&str>,
+    kind: OwnerKind,
+    version: &str,
+    mut on_event: impl AsyncFnMut(WatchEvent),
+  ) -> anyhow::Result<()> {
+    let what = format!(
+      "watch of the {kind}s in {}",
+      namespace.unwrap_or("all namespaces")
+    );
+    let seconds = WATCH_SECONDS.to_string();
+    let mut response = self
+      .get(
+        &Self::workloads_path(namespace, kind),
+        &[
+          ("watch", "1"),
+          ("resourceVersion", version),
+          ("timeoutSeconds", &seconds),
+        ],
+        METADATA_ONLY,
+        Duration::from_secs(WATCH_SECONDS + 30),
+        &what,
+      )
+      .await?;
+    let status = response.status();
+    if !status.is_success() {
+      let body = body_start(response).await;
+      return Err(refusal(&what, status, &body));
+    }
+    // The events come as lines of JSON.
+    let mut buffer = Vec::<u8>::new();
+    loop {
+      let chunk = response.chunk().await.map_err(|e| {
+        anyhow!("{what}: the stream stopped | {}", e.without_url())
+      })?;
+      let Some(chunk) = chunk else {
+        return Ok(());
+      };
+      buffer.extend_from_slice(&chunk);
+      while let Some(end) =
+        buffer.iter().position(|byte| *byte == b'\n')
+      {
+        let line = buffer.drain(..=end).collect::<Vec<_>>();
+        if line.iter().all(u8::is_ascii_whitespace) {
+          continue;
+        }
+        let line = serde_json::from_slice::<WatchLine>(&line)
+          .with_context(|| {
+            format!("{what}: an event is not valid JSON")
+          })?;
+        match watch_event(line, kind) {
+          Ok(Some(event)) => on_event(event).await,
+          Ok(None) => {}
+          Err(why) => return Err(anyhow!("{what}: {why}")),
+        }
+      }
+      if buffer.len() > WATCH_EVENT_LIMIT {
+        return Err(anyhow!(
+          "{what}: an event is larger than {WATCH_EVENT_LIMIT} bytes"
+        ));
+      }
+    }
+  }
+}
+
+/// Reads one line of a watch. The result is `None` for an event that
+/// Periphery does not use (a bookmark). An `ERROR` event is an
+/// error: the caller reads the list again.
+fn watch_event(
+  line: WatchLine,
+  kind: OwnerKind,
+) -> Result<Option<WatchEvent>, String> {
+  let workload = || {
+    serde_json::from_value::<MetadataItem>(line.object.clone())
+      .map(|item| item.workload(kind))
+      .map_err(|e| format!("an event has no object metadata | {e}"))
+  };
+  match line.event.as_str() {
+    "ADDED" | "MODIFIED" => {
+      workload().map(WatchEvent::Present).map(Some)
+    }
+    "DELETED" => workload().map(WatchEvent::Gone).map(Some),
+    "BOOKMARK" => Ok(None),
+    "ERROR" => Err(format!(
+      "the API server ended the watch with the status {} | {}",
+      line.object["code"],
+      excerpt(line.object["message"].as_str().unwrap_or_default())
+    )),
+    other => Err(format!("an event has the type {other:?}")),
+  }
+}
+
 /// Runs `fut` from a blocking thread (the mount loops run on tokio's
 /// blocking pool, where the runtime's handle is in scope).
 pub fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
@@ -1151,7 +2689,7 @@ pub fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
 mod tests {
   use super::*;
   use crate::{
-    hooks::testing::{serve, serve_tls},
+    hooks::testing::{received, serve, serve_tls},
     tests::util::tls::{
       PLATFORM_ROOT_B_CHILD, ROOT_A, ROOT_B, run_trusting_root_b,
     },
@@ -1165,6 +2703,38 @@ mod tests {
     path
   }
 
+  impl Kubernetes {
+    /// [Kubernetes::sync_object] for a mount that was not told to
+    /// stop.
+    async fn sync(
+      &self,
+      target: &ObjectTarget,
+      entries: &[ObjectEntry],
+      changes: &mut SyncChanges,
+    ) -> anyhow::Result<bool> {
+      self
+        .sync_object(target, entries, changes, operating())
+        .await
+    }
+
+    /// [Kubernetes::clear_refused] for a source that Core rejects.
+    async fn clear_revoked(
+      &self,
+      target: &ObjectTarget,
+      changes: &mut SyncChanges,
+      mount: &Token,
+    ) -> anyhow::Result<()> {
+      self
+        .clear_refused(target, changes, mount, CORE_REJECTS)
+        .await
+    }
+  }
+
+  /// The token of a mount that was not told to stop.
+  fn operating() -> &'static Token {
+    Token::reported("operates")
+  }
+
   fn target() -> ObjectTarget {
     ObjectTarget {
       kind: ObjectKind::Secret,
@@ -1175,6 +2745,7 @@ mod tests {
         ENVIRONMENTS_ANNOTATION,
         String::from("app/prod"),
       )],
+      owners: Vec::new(),
     }
   }
 
@@ -1188,6 +2759,7 @@ mod tests {
         (FILESYSTEM_ANNOTATION, String::from("app-config")),
         (PATH_ANNOTATION, String::from("conf")),
       ],
+      owners: Vec::new(),
     }
   }
 
@@ -1271,7 +2843,7 @@ mod tests {
     let kubernetes = client(&api, "create");
     let mut changes = SyncChanges::default();
     let written = kubernetes
-      .sync_object(
+      .sync(
         &target(),
         &entries(&[("DB_PASSWORD", "pw"), ("EMPTY", "")]),
         &mut changes,
@@ -1334,7 +2906,7 @@ mod tests {
 
     let mut changes = SyncChanges::default();
     let written = kubernetes
-      .sync_object(&target(), &wanted, &mut changes)
+      .sync(&target(), &wanted, &mut changes)
       .await
       .unwrap();
     assert!(!written);
@@ -1344,7 +2916,7 @@ mod tests {
 
     let mut changes = SyncChanges::default();
     let written = kubernetes
-      .sync_object(&target(), &wanted, &mut changes)
+      .sync(&target(), &wanted, &mut changes)
       .await
       .unwrap();
     assert!(written);
@@ -1408,7 +2980,7 @@ mod tests {
 
     let mut changes = SyncChanges::default();
     let e = kubernetes
-      .sync_object(&target(), &wanted, &mut changes)
+      .sync(&target(), &wanted, &mut changes)
       .await
       .unwrap_err();
     assert!(e.downcast_ref::<Unrecoverable>().is_none(), "{e:#}");
@@ -1420,7 +2992,7 @@ mod tests {
 
     let mut changes = SyncChanges::default();
     let e = kubernetes
-      .sync_object(&target(), &wanted, &mut changes)
+      .sync(&target(), &wanted, &mut changes)
       .await
       .unwrap_err();
     assert!(e.downcast_ref::<Unrecoverable>().is_some(), "{e:#}");
@@ -1483,7 +3055,7 @@ mod tests {
     let mut changes = SyncChanges::default();
     assert!(
       kubernetes
-        .sync_object(&revoked(&target()), &[], &mut changes)
+        .sync(&revoked(&target()), &[], &mut changes)
         .await
         .unwrap()
     );
@@ -1505,7 +3077,7 @@ mod tests {
     let mut changes = SyncChanges::default();
     assert!(
       kubernetes
-        .sync_object(
+        .sync(
           &target(),
           &entries(&[("DB_PASSWORD", "pw")]),
           &mut changes
@@ -1558,7 +3130,7 @@ mod tests {
     for what in ["no object", "no key"] {
       let mut changes = SyncChanges::default();
       kubernetes
-        .clear_revoked(&target(), &mut changes)
+        .clear_revoked(&target(), &mut changes, operating())
         .await
         .unwrap();
       assert_eq!(changes, SyncChanges::default(), "{what}");
@@ -1567,7 +3139,7 @@ mod tests {
     }
     let mut changes = SyncChanges::default();
     kubernetes
-      .clear_revoked(&target(), &mut changes)
+      .clear_revoked(&target(), &mut changes, operating())
       .await
       .unwrap();
     assert_eq!(changes.removed, 1);
@@ -1603,7 +3175,7 @@ mod tests {
     assert!(format!("{e:#}").contains(MANAGED_BY_LABEL));
     let mut changes = SyncChanges::default();
     let e = kubernetes
-      .sync_object(&target(), &entries(&[("A", "1")]), &mut changes)
+      .sync(&target(), &entries(&[("A", "1")]), &mut changes)
       .await
       .unwrap_err();
     assert!(e.downcast_ref::<Unrecoverable>().is_some(), "{e:#}");
@@ -1646,7 +3218,7 @@ mod tests {
     let mut changes = SyncChanges::default();
     assert!(
       kubernetes
-        .sync_object(&configmap(), &wanted, &mut changes)
+        .sync(&configmap(), &wanted, &mut changes)
         .await
         .unwrap()
     );
@@ -1676,7 +3248,7 @@ mod tests {
     let mut changes = SyncChanges::default();
     assert!(
       kubernetes
-        .sync_object(&configmap(), &wanted, &mut changes)
+        .sync(&configmap(), &wanted, &mut changes)
         .await
         .unwrap()
     );
@@ -1726,11 +3298,7 @@ mod tests {
         ]);
         assert!(
           kubernetes
-            .sync_object(
-              &target,
-              &wanted,
-              &mut SyncChanges::default()
-            )
+            .sync(&target, &wanted, &mut SyncChanges::default())
             .await
             .unwrap(),
           "{target} {size}"
@@ -1743,7 +3311,7 @@ mod tests {
         ("b", &"x".repeat(MAX_OBJECT_BYTES / 2 + 1)),
       ]);
       let e = kubernetes
-        .sync_object(&target, &over, &mut SyncChanges::default())
+        .sync(&target, &over, &mut SyncChanges::default())
         .await
         .unwrap_err();
       assert!(
@@ -1812,7 +3380,7 @@ mod tests {
 
     let mut changes = SyncChanges::default();
     let e = kubernetes
-      .sync_object(&target(), &wanted, &mut changes)
+      .sync(&target(), &wanted, &mut changes)
       .await
       .unwrap_err();
     assert!(e.downcast_ref::<Unrecoverable>().is_some(), "{e:#}");
@@ -1823,7 +3391,7 @@ mod tests {
     let mut changes = SyncChanges::default();
     assert!(
       kubernetes
-        .sync_object(&target(), &wanted, &mut changes)
+        .sync(&target(), &wanted, &mut changes)
         .await
         .unwrap()
     );
@@ -1843,7 +3411,7 @@ mod tests {
 
     let big = entries(&[("BIG", &"x".repeat(MAX_OBJECT_BYTES + 1))]);
     let e = kubernetes
-      .sync_object(&target(), &big, &mut changes)
+      .sync(&target(), &big, &mut changes)
       .await
       .unwrap_err();
     assert!(e.downcast_ref::<Unrecoverable>().is_none());
@@ -1855,10 +3423,7 @@ mod tests {
 
     let mut changes = SyncChanges::default();
     assert!(
-      kubernetes
-        .sync_object(&target(), &[], &mut changes)
-        .await
-        .unwrap()
+      kubernetes.sync(&target(), &[], &mut changes).await.unwrap()
     );
     seen.recv().await.unwrap();
     let post = seen.recv().await.unwrap();
@@ -1999,6 +3564,11 @@ mod tests {
     );
     assert_eq!(secret_key("a/b"), None);
     assert_eq!(secret_key(".."), None);
+    // The API rejects a key that starts with two dots.
+    assert_eq!(secret_key("..x"), None);
+    assert_eq!(secret_key("..."), None);
+    assert_eq!(secret_key(".x").as_deref(), Some(".x"));
+    assert_eq!(secret_key("x..y").as_deref(), Some("x..y"));
     assert_eq!(secret_key("a b"), None);
     assert_eq!(
       default_secret_name(&["app/prod".to_string()]).as_deref(),
@@ -2152,5 +3722,2191 @@ mod tests {
     let e = bundle_a.get_object(&target()).await.unwrap_err();
     assert!(format!("{e:#}").contains("request failed"), "{e:#}");
     assert!(seen.try_recv().is_err());
+  }
+
+  fn owner(name: &str, uid: &str) -> Owner {
+    Owner {
+      kind: OwnerKind::Deployment,
+      name: name.to_string(),
+      uid: uid.to_string(),
+    }
+  }
+
+  /// An entry of `ownerReferences` for a workload of the type `kind`.
+  fn reference(kind: &str, name: &str, uid: &str) -> Value {
+    let api_version = match kind {
+      "CronJob" | "Job" => "batch/v1",
+      _ => "apps/v1",
+    };
+    json!({ "apiVersion": api_version, "kind": kind, "name": name, "uid": uid })
+  }
+
+  /// A Secret of Periphery with the id `uid-secret`, the version
+  /// `42`, and `owners` as its owners.
+  fn owned_secret(owners: Value) -> Value {
+    let mut secret: Value = serde_json::from_str(secret_json(
+      true,
+      "Opaque",
+      &[("DB_PASSWORD", "hunter2")],
+    ))
+    .unwrap();
+    secret["metadata"]["uid"] = json!("uid-secret");
+    secret["metadata"]["ownerReferences"] = owners;
+    secret
+  }
+
+  /// The answer of a list of workloads that has their metadata only
+  /// ([Kubernetes::missing_owner]). `item` has the name and the id
+  /// of one workload, and the time of its deletion. The list has no
+  /// items for `None`.
+  fn listed(
+    item: Option<(&str, &str, Option<&str>)>,
+  ) -> &'static str {
+    let items = match item {
+      Some((name, uid, deleted)) => {
+        let mut item = json!({
+          "kind": "PartialObjectMetadata",
+          "apiVersion": "meta.k8s.io/v1",
+          "metadata": {
+            "name": name,
+            "namespace": "apps",
+            "uid": uid,
+            "resourceVersion": "5",
+          },
+        });
+        if let Some(deleted) = deleted {
+          item["metadata"]["deletionTimestamp"] = json!(deleted);
+        }
+        json!([item])
+      }
+      // The API server gives `null` for a list with no items.
+      None => Value::Null,
+    };
+    leak(
+      json!({
+        "kind": "PartialObjectMetadataList",
+        "apiVersion": "meta.k8s.io/v1",
+        "metadata": { "resourceVersion": "7" },
+        "items": items,
+      })
+      .to_string(),
+    )
+  }
+
+  /// The next `count` requests, each as its method and its path with
+  /// the query.
+  async fn requests(
+    seen: &mut tokio::sync::mpsc::UnboundedReceiver<
+      crate::hooks::testing::Captured,
+    >,
+    count: usize,
+  ) -> Vec<(String, String)> {
+    let mut requests = Vec::new();
+    for _ in 0..count {
+      let request = received(seen).await;
+      requests.push((request.method, request.path));
+    }
+    requests
+  }
+
+  /// The methods of the next `count` requests.
+  async fn methods(
+    seen: &mut tokio::sync::mpsc::UnboundedReceiver<
+      crate::hooks::testing::Captured,
+    >,
+    count: usize,
+  ) -> Vec<String> {
+    requests(seen, count)
+      .await
+      .into_iter()
+      .map(|(method, _)| method)
+      .collect()
+  }
+
+  const GONE: &str = r#"{"kind":"Status","code":404}"#;
+  const DELETED: &str = r#"{"kind":"Status","status":"Success"}"#;
+  const SECRET_PATH: &str =
+    "/api/v1/namespaces/apps/secrets/app-prod";
+
+  /// Periphery makes the object of a workload with the workload as
+  /// its owner: Kubernetes then deletes the object with the workload.
+  /// An object that has each owner of the mount keeps its other
+  /// owners, and gets no write. An object with no owners gets the
+  /// owners of the mount in one write.
+  #[tokio::test]
+  async fn the_workload_of_an_object_is_its_owner() {
+    let owned = ObjectTarget {
+      owners: vec![owner("app", "uid-app")],
+      ..target()
+    };
+    let with_both = leak(
+      owned_secret(json!([
+        reference("StatefulSet", "other", "uid-other"),
+        reference("Deployment", "app", "uid-app"),
+      ]))
+      .to_string(),
+    );
+    let no_owner = leak(owned_secret(json!([])).to_string());
+    let (api, mut seen) = serve(vec![
+      (404, GONE),
+      (201, "{}"),
+      (200, with_both),
+      (200, no_owner),
+      (200, "{}"),
+      (200, with_both),
+    ])
+    .await;
+    let kubernetes = client(&api, "owners");
+    let secret = entries(&[("DB_PASSWORD", "hunter2")]);
+
+    // The object is not there: Periphery makes it with its owner.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&owned, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    received(&mut seen).await;
+    let created = received(&mut seen).await;
+    assert_eq!(created.method, "POST");
+    let body: Value = serde_json::from_str(&created.body).unwrap();
+    assert_eq!(
+      body["metadata"]["ownerReferences"],
+      json!([reference("Deployment", "app", "uid-app")])
+    );
+
+    // The object was not there: the changes tell that the sync made
+    // it, for the pods that waited.
+    assert!(changes.made());
+
+    // The API did not make the object: no record for the pods, and
+    // no second try. The sync did not delete an object before.
+    let (failing, mut failed_requests) =
+      serve(vec![(404, GONE), (500, "{}"), (201, "{}")]).await;
+    let mut failed = SyncChanges::default();
+    client(&failing, "owner-create-fails")
+      .sync(&owned, &secret, &mut failed)
+      .await
+      .unwrap_err();
+    assert!(failed.changed() > 0);
+    assert!(!failed.made());
+    assert_eq!(
+      methods(&mut failed_requests, 2).await,
+      ["GET", "POST"]
+    );
+    assert!(failed_requests.try_recv().is_err());
+
+    // The object has the owner of the mount and a different owner:
+    // nothing to write, and no read of a workload.
+    let mut changes = SyncChanges::default();
+    assert!(
+      !kubernetes
+        .sync(&owned, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert_eq!(methods(&mut seen, 1).await, ["GET"]);
+
+    // An object with no owners: Kubernetes does not delete it. One
+    // write adds the owner of the mount, with no read of a workload.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&owned, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert!(!changes.made());
+    assert_eq!(received(&mut seen).await.method, "GET");
+    let patched = received(&mut seen).await;
+    assert_eq!(patched.method, "PATCH");
+    let body: Value = serde_json::from_str(&patched.body).unwrap();
+    assert_eq!(
+      body["metadata"]["ownerReferences"],
+      json!([reference("Deployment", "app", "uid-app")])
+    );
+
+    // A mount of the configuration has no owners: it adds no owner,
+    // and it does not read the owners that the object has.
+    let mut changes = SyncChanges::default();
+    assert!(
+      !kubernetes
+        .sync(&target(), &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert_eq!(methods(&mut seen, 1).await, ["GET"]);
+    assert!(seen.try_recv().is_err());
+  }
+
+  /// A second workload declares an object. The sync adds it to the
+  /// owners only if each owner that the object has is in the
+  /// cluster, before the write and after it. If an owner is gone
+  /// after the write, the sync makes the object again. An error of a
+  /// read does not tell that an owner is gone: the sync stops, and
+  /// the object stays.
+  #[tokio::test]
+  async fn an_object_gets_a_new_owner_if_each_owner_is_in_the_cluster()
+   {
+    let shared = ObjectTarget {
+      owners: vec![
+        owner("app", "uid-app"),
+        owner("twin", "uid-twin"),
+      ],
+      ..target()
+    };
+    let with_both = leak(
+      owned_secret(json!([
+        reference("StatefulSet", "other", "uid-other"),
+        reference("Deployment", "app", "uid-app"),
+      ]))
+      .to_string(),
+    );
+    let other = listed(Some(("other", "uid-other", None)));
+    let app = listed(Some(("app", "uid-app", None)));
+    let none = listed(None);
+    let written =
+      r#"{"metadata":{"uid":"uid-secret","resourceVersion":"43"}}"#;
+    let (api, mut seen) = serve(vec![
+      // Each owner of the object is in the cluster.
+      (200, with_both),
+      (200, other),
+      (200, app),
+      (200, written),
+      (200, other),
+      (200, app),
+      // An owner is gone after the write.
+      (200, with_both),
+      (200, other),
+      (200, app),
+      (200, written),
+      (200, other),
+      (200, none),
+      (200, DELETED),
+      (201, "{}"),
+      // No answer for an owner after the write.
+      (200, with_both),
+      (200, other),
+      (200, app),
+      (200, written),
+      (500, "{}"),
+      (200, app),
+      // No answer for an owner before the write.
+      (200, with_both),
+      (500, "{}"),
+      (200, app),
+      // No answer for an owner, and the second owner is gone.
+      (200, with_both),
+      (500, "{}"),
+      (200, none),
+      (200, DELETED),
+      (201, "{}"),
+    ])
+    .await;
+    let kubernetes = client(&api, "new-owner");
+    let secret = entries(&[("DB_PASSWORD", "hunter2")]);
+    let changed = entries(&[("DB_PASSWORD", "changed")]);
+    let statefulsets = "/apis/apps/v1/namespaces/apps/statefulsets?fieldSelector=metadata.name%3Dother&limit=100";
+    let deployments = "/apis/apps/v1/namespaces/apps/deployments?fieldSelector=metadata.name%3Dapp&limit=100";
+    let pair = |method: &str, path: &str| {
+      (method.to_string(), path.to_string())
+    };
+
+    // One write adds the workload to the owners, keeps the other
+    // owners, and changes no key. The sync reads each owner of the
+    // object before the write, and one more time after it.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&shared, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert_eq!(changes.changed(), 0);
+    assert!(!changes.made());
+    assert_eq!(
+      requests(&mut seen, 3).await,
+      [
+        pair("GET", SECRET_PATH),
+        pair("GET", statefulsets),
+        pair("GET", deployments),
+      ]
+    );
+    let patched = received(&mut seen).await;
+    assert_eq!(patched.method, "PATCH");
+    let body: Value = serde_json::from_str(&patched.body).unwrap();
+    let references =
+      body["metadata"]["ownerReferences"].as_array().unwrap();
+    assert_eq!(
+      references
+        .iter()
+        .map(|reference| reference["uid"].as_str().unwrap())
+        .collect::<Vec<_>>(),
+      ["uid-other", "uid-app", "uid-twin"]
+    );
+    assert_eq!(body["metadata"]["resourceVersion"], "42");
+    assert_eq!(
+      requests(&mut seen, 2).await,
+      [pair("GET", statefulsets), pair("GET", deployments)]
+    );
+
+    // Each owner was in the cluster before the write, and an owner is
+    // gone after it: Kubernetes possibly deletes the object. The
+    // sync deletes the object as its write made it, and makes it
+    // again with the owners of the mount only.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&shared, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert_eq!(changes.changed(), 0);
+    assert!(changes.made());
+    assert_eq!(
+      methods(&mut seen, 6).await,
+      ["GET", "GET", "GET", "PATCH", "GET", "GET"]
+    );
+    let deleted = received(&mut seen).await;
+    assert_eq!(deleted.method, "DELETE");
+    let options: Value = serde_json::from_str(&deleted.body).unwrap();
+    assert_eq!(
+      options["preconditions"],
+      json!({ "uid": "uid-secret", "resourceVersion": "43" })
+    );
+    let created = received(&mut seen).await;
+    assert_eq!(created.method, "POST");
+    let body: Value = serde_json::from_str(&created.body).unwrap();
+    assert_eq!(
+      body["metadata"]["ownerReferences"],
+      json!([
+        reference("Deployment", "app", "uid-app"),
+        reference("Deployment", "twin", "uid-twin"),
+      ])
+    );
+
+    // The read of an owner after the write has no answer, and the
+    // other owner is there. An error does not tell that an owner is
+    // gone: the sync stops with the error, and does not delete the
+    // object. The record has the change of the key from the write.
+    let mut changes = SyncChanges::default();
+    let e = kubernetes
+      .sync(&shared, &changed, &mut changes)
+      .await
+      .unwrap_err();
+    assert!(format!("{e:#}").contains("500"), "{e:#}");
+    assert_eq!(changes.changed(), 1);
+    assert!(!changes.made());
+    assert_eq!(
+      methods(&mut seen, 6).await,
+      ["GET", "GET", "GET", "PATCH", "GET", "GET"]
+    );
+
+    // The read of an owner before the write has no answer, and the
+    // other owner is there: the sync stops with the error, and
+    // writes nothing.
+    let mut changes = SyncChanges::default();
+    let e = kubernetes
+      .sync(&shared, &changed, &mut changes)
+      .await
+      .unwrap_err();
+    assert!(format!("{e:#}").contains("500"), "{e:#}");
+    assert_eq!(changes.changed(), 0);
+    assert!(!changes.made());
+    assert_eq!(methods(&mut seen, 3).await, ["GET", "GET", "GET"]);
+
+    // The read of an owner has no answer, and the other owner is
+    // gone: the sync makes the object again.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&shared, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert!(changes.made());
+    assert_eq!(
+      methods(&mut seen, 5).await,
+      ["GET", "GET", "GET", "DELETE", "POST"]
+    );
+    assert!(seen.try_recv().is_err());
+  }
+
+  /// A workload declares an object, and an owner that the object has
+  /// is gone: a workload that declared it before is deleted.
+  /// Kubernetes possibly deletes such an object, also after Periphery
+  /// adds an owner to it. The sync deletes the object as it read it,
+  /// and makes it again with the owners of the mount. The new object
+  /// has a new id.
+  #[tokio::test]
+  async fn an_object_with_an_owner_that_is_gone_is_made_again() {
+    let owned = ObjectTarget {
+      owners: vec![owner("app", "uid-new")],
+      ..target()
+    };
+    let previous = leak(
+      owned_secret(json!([reference(
+        "Deployment",
+        "app",
+        "uid-previous"
+      )]))
+      .to_string(),
+    );
+    // A second owner of the object is in the cluster.
+    let with_a_live_owner = leak(
+      owned_secret(json!([
+        reference("StatefulSet", "other", "uid-other"),
+        reference("Deployment", "app", "uid-previous"),
+      ]))
+      .to_string(),
+    );
+    let of_a_job = leak(
+      owned_secret(json!([
+        reference("Job", "migrate", "uid-job"),
+        reference("StatefulSet", "other", "uid-other"),
+      ]))
+      .to_string(),
+    );
+    let of_a_different_type = leak(
+      owned_secret(json!([
+        { "apiVersion": "example.com/v1", "kind": "Deployment", "name": "app", "uid": "uid-foreign" },
+        reference("StatefulSet", "other", "uid-other"),
+      ]))
+      .to_string(),
+    );
+    // An object that a sync cannot change to the object of the mount:
+    // its keys do not change, and it has a different type.
+    let mut fixed = owned_secret(json!([reference(
+      "Deployment",
+      "app",
+      "uid-previous"
+    )]));
+    fixed["immutable"] = json!(true);
+    fixed["type"] = json!("kubernetes.io/basic-auth");
+    fixed["data"] = json!({ "username": "YQ==" });
+    let fixed = leak(fixed.to_string());
+    let mut not_managed = owned_secret(json!([reference(
+      "Deployment",
+      "app",
+      "uid-previous"
+    )]));
+    not_managed["metadata"]["labels"] = json!({ "team": "a" });
+    let not_managed = leak(not_managed.to_string());
+    // A new workload has the name of the owner, with a different id.
+    let renewed = listed(Some(("app", "uid-new", None)));
+    let in_deletion = listed(Some((
+      "app",
+      "uid-previous",
+      Some("2026-11-29T10:00:00Z"),
+    )));
+    let other = listed(Some(("other", "uid-other", None)));
+    let none = listed(None);
+    let forbidden =
+      r#"{"kind":"Status","code":403,"message":"forbidden"}"#;
+    let (api, mut seen) = serve(vec![
+      (200, previous),
+      (200, renewed),
+      (200, DELETED),
+      (201, "{}"),
+      // Kubernetes deletes the object before Periphery.
+      (200, previous),
+      (200, none),
+      (404, GONE),
+      (201, "{}"),
+      // The object changed after the read.
+      (200, previous),
+      (200, none),
+      (409, r#"{"kind":"Status","code":409,"message":"the object has been modified"}"#),
+      // A new secret value at the same time.
+      (200, previous),
+      (200, none),
+      (200, DELETED),
+      (201, "{}"),
+      // The owner is in its deletion.
+      (200, previous),
+      (200, in_deletion),
+      (200, DELETED),
+      (201, "{}"),
+      // One owner is in the cluster, and one owner is gone.
+      (200, with_a_live_owner),
+      (200, other),
+      (200, none),
+      (200, DELETED),
+      (201, "{}"),
+      // The Role gives no list of the type of an owner.
+      (200, of_a_job),
+      (403, forbidden),
+      (200, DELETED),
+      (201, "{}"),
+      // An owner of a type that Periphery does not read.
+      (200, of_a_different_type),
+      (200, DELETED),
+      (201, "{}"),
+      // An object that a write cannot change.
+      (200, fixed),
+      (200, none),
+      (200, DELETED),
+      (201, "{}"),
+      // An object that Periphery did not make.
+      (200, not_managed),
+    ])
+    .await;
+    let kubernetes = client(&api, "previous-owners");
+    let secret = entries(&[("DB_PASSWORD", "hunter2")]);
+    let changed = entries(&[("DB_PASSWORD", "changed")]);
+
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&owned, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+      requests(&mut seen, 2).await,
+      [
+        ("GET".to_string(), SECRET_PATH.to_string()),
+        (
+          "GET".to_string(),
+          "/apis/apps/v1/namespaces/apps/deployments?fieldSelector=metadata.name%3Dapp&limit=100"
+            .to_string()
+        ),
+      ]
+    );
+    let deleted = received(&mut seen).await;
+    assert_eq!(deleted.method, "DELETE");
+    assert_eq!(deleted.path, SECRET_PATH);
+    let options: Value = serde_json::from_str(&deleted.body).unwrap();
+    assert_eq!(
+      options["preconditions"],
+      json!({ "uid": "uid-secret", "resourceVersion": "42" })
+    );
+    let created = received(&mut seen).await;
+    assert_eq!(created.method, "POST");
+    assert_eq!(created.path, "/api/v1/namespaces/apps/secrets");
+    let body: Value = serde_json::from_str(&created.body).unwrap();
+    assert_eq!(
+      body["metadata"]["ownerReferences"],
+      json!([reference("Deployment", "app", "uid-new")])
+    );
+    assert!(body["metadata"]["resourceVersion"].is_null());
+    assert_eq!(
+      body["data"]["DB_PASSWORD"],
+      data_encoding::BASE64.encode(b"hunter2")
+    );
+    // No key changed. The pods that waited get their help.
+    assert_eq!(changes.changed(), 0);
+    assert!(changes.made());
+
+    // Kubernetes deleted the object between the read and the delete
+    // of Periphery: this is not an error.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&owned, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+      methods(&mut seen, 4).await,
+      ["GET", "GET", "DELETE", "POST"]
+    );
+    assert!(changes.made());
+
+    // The object changed after the read: Periphery makes no object,
+    // and the next sync reads the object again. The record has the
+    // change of the key before the delete, as for a write.
+    let mut changes = SyncChanges::default();
+    let e = kubernetes
+      .sync(&owned, &changed, &mut changes)
+      .await
+      .unwrap_err();
+    assert!(format!("{e:#}").contains("409"), "{e:#}");
+    assert_eq!(changes.changed(), 1);
+    assert!(!changes.made());
+    assert_eq!(methods(&mut seen, 3).await, ["GET", "GET", "DELETE"]);
+
+    // The secret has a new value in the same sync: the change is in
+    // the record, as for a write to the object.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&owned, &changed, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert_eq!(changes.changed(), 1);
+    assert!(changes.made());
+    assert_eq!(
+      methods(&mut seen, 4).await,
+      ["GET", "GET", "DELETE", "POST"]
+    );
+
+    // The owner is in its deletion: Kubernetes deletes the object
+    // after that. Such an owner is not in the cluster for the sync.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&owned, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert!(changes.made());
+    assert_eq!(
+      methods(&mut seen, 4).await,
+      ["GET", "GET", "DELETE", "POST"]
+    );
+
+    // One owner of the object is in the cluster, and one owner is
+    // gone. The garbage collector possibly examines the object at
+    // this time: the sync adds no owner, and makes the object again.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&owned, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert!(changes.made());
+    assert_eq!(
+      methods(&mut seen, 5).await,
+      ["GET", "GET", "GET", "DELETE", "POST"]
+    );
+
+    // The Role of Periphery gives no list of the Jobs: Periphery
+    // cannot tell if the owner is there. The sync does not read the
+    // owner that comes after it, and makes the object again.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&owned, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert!(changes.made());
+    let read = requests(&mut seen, 4).await;
+    assert_eq!(
+      read[1],
+      (
+        "GET".to_string(),
+        "/apis/batch/v1/namespaces/apps/jobs?fieldSelector=metadata.name%3Dmigrate&limit=100"
+          .to_string()
+      )
+    );
+    assert_eq!(read[2].0, "DELETE");
+    assert_eq!(read[3].0, "POST");
+
+    // Periphery cannot tell if an owner of a type that it does not
+    // read is there. The kind `Deployment` of a different API group
+    // is such a type. The sync sends no request for an owner, and
+    // makes the object again.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&owned, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert!(changes.made());
+    assert_eq!(
+      methods(&mut seen, 3).await,
+      ["GET", "DELETE", "POST"]
+    );
+
+    // The object has a different type, and its keys cannot change. A
+    // write to it is an error, and a new object is not: the sync
+    // makes it with the type and the keys of the mount.
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync(&owned, &secret, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert!(changes.made());
+    assert_eq!(methods(&mut seen, 3).await, ["GET", "GET", "DELETE"]);
+    let created = received(&mut seen).await;
+    assert_eq!(created.method, "POST");
+    let body: Value = serde_json::from_str(&created.body).unwrap();
+    assert_eq!(body["type"], "Opaque");
+    assert!(body["immutable"].is_null());
+    assert_eq!(
+      body["data"],
+      json!({ "DB_PASSWORD": data_encoding::BASE64.encode(b"hunter2") })
+    );
+
+    // Periphery does not delete an object that it did not make.
+    let mut changes = SyncChanges::default();
+    let e = kubernetes
+      .sync(&owned, &secret, &mut changes)
+      .await
+      .unwrap_err();
+    assert!(format!("{e:#}").contains(MANAGED_BY_LABEL), "{e:#}");
+    assert_eq!(methods(&mut seen, 1).await, ["GET"]);
+    assert!(seen.try_recv().is_err());
+  }
+
+  /// The sync deletes an object and makes it again in two requests,
+  /// and the object is not there between them. If Kubernetes rejects
+  /// the new object, the sync tries again: a quota of the namespace
+  /// can count the deleted object for a short time. The sync does
+  /// not try again after an answer that a new try cannot change. An
+  /// object with a finalizer stays after the delete, and the sync
+  /// does not try to make it again.
+  #[tokio::test]
+  async fn a_create_after_a_delete_is_tried_again() {
+    let owned = ObjectTarget {
+      owners: vec![owner("app", "uid-new")],
+      ..target()
+    };
+    let previous = leak(
+      owned_secret(json!([reference(
+        "Deployment",
+        "app",
+        "uid-previous"
+      )]))
+      .to_string(),
+    );
+    let mut held = owned_secret(json!([reference(
+      "Deployment",
+      "app",
+      "uid-previous"
+    )]));
+    held["metadata"]["deletionTimestamp"] =
+      json!("2026-11-29T10:00:00Z");
+    held["metadata"]["finalizers"] = json!(["example.com/hold"]);
+    let held = leak(held.to_string());
+    let none = listed(None);
+    let quota = r#"{"kind":"Status","code":403,"message":"secrets \"app-prod\" is forbidden: exceeded quota: secrets, requested: secrets=1, used: secrets=2, limited: secrets=2"}"#;
+    let no_verb = r#"{"kind":"Status","code":403,"message":"secrets is forbidden: User cannot create resource"}"#;
+    let exists =
+      r#"{"kind":"Status","code":409,"reason":"AlreadyExists"}"#;
+    let changed_quota = r#"{"kind":"Status","code":409,"reason":"Conflict","message":"Operation cannot be fulfilled on resourcequotas \"secrets\": the object has been modified"}"#;
+    let mut answers = vec![
+      // The quota counts the deleted object at the first create.
+      (200, previous),
+      (200, none),
+      (200, DELETED),
+      (403, quota),
+      (201, "{}"),
+      // The answer to the first create is not an HTTP answer: the
+      // request has an error.
+      (200, previous),
+      (200, none),
+      (200, DELETED),
+      (0, ""),
+      (201, "{}"),
+      // The API server has too many requests at the first create.
+      (200, previous),
+      (200, none),
+      (200, DELETED),
+      (429, "{}"),
+      (201, "{}"),
+      // The quota of the namespace changed at the same time.
+      (200, previous),
+      (200, none),
+      (200, DELETED),
+      (409, changed_quota),
+      (201, "{}"),
+      // An object with the name is there.
+      (200, previous),
+      (200, none),
+      (200, DELETED),
+      (409, exists),
+      // A finalizer holds the object.
+      (200, previous),
+      (200, none),
+      (200, held),
+      // The Role does not give the create.
+      (200, previous),
+      (200, none),
+      (200, DELETED),
+      (403, no_verb),
+      // The API does not accept the object.
+      (200, previous),
+      (200, none),
+      (200, DELETED),
+      (422, "{}"),
+      // Each create has an error of the API server.
+      (200, previous),
+      (200, none),
+      (200, DELETED),
+    ];
+    let tries = MAKE_AGAIN_WAITS.len() + 1;
+    answers.extend(vec![(500, "{}"); tries]);
+    // One answer more than the sync takes.
+    answers.push((201, "{}"));
+    let (api, mut seen) = serve(answers).await;
+    let kubernetes = client(&api, "create-again");
+    let secret = entries(&[("DB_PASSWORD", "hunter2")]);
+    let changed = entries(&[("DB_PASSWORD", "changed")]);
+
+    // The quota, a request with an error, too many requests, and a
+    // conflict that is not about the object: one more try makes the
+    // object.
+    for _ in 0..4 {
+      let mut changes = SyncChanges::default();
+      assert!(
+        kubernetes
+          .sync(&owned, &secret, &mut changes)
+          .await
+          .unwrap()
+      );
+      assert!(changes.made());
+      assert_eq!(
+        methods(&mut seen, 5).await,
+        ["GET", "GET", "DELETE", "POST", "POST"]
+      );
+    }
+
+    // An object with the name is there: no second create, and the
+    // next sync reads that object.
+    let mut changes = SyncChanges::default();
+    let e = kubernetes
+      .sync(&owned, &secret, &mut changes)
+      .await
+      .unwrap_err();
+    let text = format!("{e:#}");
+    assert!(text.contains("409"), "{text}");
+    assert!(!text.contains("is not there"), "{text}");
+    assert!(!changes.made());
+    assert_eq!(
+      methods(&mut seen, 4).await,
+      ["GET", "GET", "DELETE", "POST"]
+    );
+
+    // Kubernetes does not delete an object that has a finalizer: the
+    // sync tells this, and sends no create.
+    let mut changes = SyncChanges::default();
+    let e = kubernetes
+      .sync(&owned, &secret, &mut changes)
+      .await
+      .unwrap_err();
+    assert!(format!("{e:#}").contains("finalizer"), "{e:#}");
+    assert!(!changes.made());
+    assert_eq!(methods(&mut seen, 3).await, ["GET", "GET", "DELETE"]);
+
+    // A new try cannot change these two answers: one create, and
+    // the error tells that the object is not there.
+    for status in ["403", "422"] {
+      let mut changes = SyncChanges::default();
+      let e = kubernetes
+        .sync(&owned, &secret, &mut changes)
+        .await
+        .unwrap_err();
+      let text = format!("{e:#}");
+      assert!(text.contains("is not there"), "{text}");
+      assert!(text.contains(status), "{text}");
+      assert!(!changes.made());
+      assert_eq!(
+        methods(&mut seen, 4).await,
+        ["GET", "GET", "DELETE", "POST"]
+      );
+    }
+
+    // Each create has an error of the API server: the error tells
+    // that the object is not there. The record keeps the change of
+    // the key for the sync that makes the object.
+    let mut changes = SyncChanges::default();
+    let e = kubernetes
+      .sync(&owned, &changed, &mut changes)
+      .await
+      .unwrap_err();
+    let text = format!("{e:#}");
+    assert!(text.contains("is not there"), "{text}");
+    assert!(text.contains("500"), "{text}");
+    assert_eq!(changes.changed(), 1);
+    assert!(!changes.made());
+    assert_eq!(
+      methods(&mut seen, 3 + tries).await,
+      [vec!["GET", "GET", "DELETE"], vec!["POST"; tries]].concat()
+    );
+    assert!(seen.try_recv().is_err());
+  }
+
+  /// A mount that was told to stop starts no write: the mount that
+  /// comes after it possibly wrote the object. It reads the object,
+  /// and sends no other request. A mount that is told to stop while
+  /// the sync reads the owners of the object sends no delete.
+  #[tokio::test]
+  async fn a_mount_that_was_told_to_stop_writes_nothing() {
+    let owned = ObjectTarget {
+      owners: vec![owner("app", "uid-new")],
+      ..target()
+    };
+    let previous = leak(
+      owned_secret(json!([reference(
+        "Deployment",
+        "app",
+        "uid-previous"
+      )]))
+      .to_string(),
+    );
+    let current = leak(
+      owned_secret(json!([reference(
+        "Deployment",
+        "app",
+        "uid-new"
+      )]))
+      .to_string(),
+    );
+    let (api, mut seen) = serve(vec![
+      (404, GONE),
+      (200, current),
+      (200, previous),
+      (200, current),
+      (200, current),
+      (200, current),
+      // One answer more than the mount takes.
+      (200, "{}"),
+    ])
+    .await;
+    let kubernetes = client(&api, "stops");
+    let secret = entries(&[("DB_PASSWORD", "hunter2")]);
+    let changed = entries(&[("DB_PASSWORD", "changed")]);
+    let stops = Token::reported("stops");
+    stops.stop();
+
+    // The object is not there: no create.
+    let mut changes = SyncChanges::default();
+    assert!(
+      !kubernetes
+        .sync_object(&owned, &secret, &mut changes, stops)
+        .await
+        .unwrap()
+    );
+    assert_eq!(changes.changed(), 0);
+    assert!(!changes.made());
+    assert_eq!(methods(&mut seen, 1).await, ["GET"]);
+
+    // The object has a different value: no write, and no record.
+    let mut changes = SyncChanges::default();
+    assert!(
+      !kubernetes
+        .sync_object(&owned, &changed, &mut changes, stops)
+        .await
+        .unwrap()
+    );
+    assert_eq!(changes.changed(), 0);
+    assert_eq!(methods(&mut seen, 1).await, ["GET"]);
+
+    // The object has a different owner: no read of that owner, and
+    // no delete.
+    let mut changes = SyncChanges::default();
+    assert!(
+      !kubernetes
+        .sync_object(&owned, &secret, &mut changes, stops)
+        .await
+        .unwrap()
+    );
+    assert_eq!(changes.changed(), 0);
+    assert!(!changes.made());
+    assert_eq!(methods(&mut seen, 1).await, ["GET"]);
+
+    // Core rejects the source: no delete of the object of a workload.
+    let mut changes = SyncChanges::default();
+    kubernetes
+      .clear_revoked(&owned, &mut changes, stops)
+      .await
+      .unwrap();
+    assert_eq!(changes.changed(), 0);
+    assert_eq!(methods(&mut seen, 1).await, ["GET"]);
+
+    // Core rejects the source: a mount of the configuration does not
+    // remove the keys of its object.
+    let mut changes = SyncChanges::default();
+    kubernetes
+      .clear_revoked(&target(), &mut changes, stops)
+      .await
+      .unwrap();
+    assert_eq!(changes.changed(), 0);
+    assert_eq!(methods(&mut seen, 2).await, ["GET", "GET"]);
+    assert!(seen.try_recv().is_err());
+
+    // The mount is told to stop while the sync reads the owner of
+    // the object. The owner is gone, and the sync sends no delete.
+    // Each answer of this API comes after a short time.
+    let (slow, mut slow_seen) = crate::hooks::testing::serve_after(
+      Duration::from_millis(100),
+      vec![
+        (200, previous),
+        (200, listed(None)),
+        // One answer more than the mount takes.
+        (200, "{}"),
+      ],
+    )
+    .await;
+    let slow = client(&slow, "stops-in-the-read");
+    let told = Token::reported("stops in the read");
+    let mut changes = SyncChanges::default();
+    let (written, ()) = tokio::join!(
+      slow.sync_object(&owned, &changed, &mut changes, told),
+      async {
+        // The read of the object, and then the read of the owner.
+        received(&mut slow_seen).await;
+        received(&mut slow_seen).await;
+        told.stop();
+      }
+    );
+    assert!(!written.unwrap());
+    assert_eq!(changes.changed(), 0);
+    assert!(!changes.made());
+    assert!(slow_seen.try_recv().is_err());
+  }
+
+  /// The sync finds an owner of an object that is not a workload in
+  /// the cluster ([Kubernetes::missing_owner]). It tells which owner
+  /// it is, and why. The log line of the delete has this text.
+  #[tokio::test]
+  async fn the_sync_tells_which_owner_is_not_in_the_cluster() {
+    let forbidden =
+      r#"{"kind":"Status","code":403,"message":"forbidden"}"#;
+    let (api, mut seen) = serve(vec![
+      (200, listed(Some(("app", "uid-app", None)))),
+      // A new workload has the name.
+      (200, listed(Some(("app", "uid-new", None)))),
+      (200, listed(None)),
+      (
+        200,
+        listed(Some((
+          "app",
+          "uid-app",
+          Some("2026-11-29T10:00:00Z"),
+        ))),
+      ),
+      (403, forbidden),
+    ])
+    .await;
+    let kubernetes = client(&api, "missing-owner");
+    let app = [reference("Deployment", "app", "uid-app")];
+    let missing = async |references: &[Value]| {
+      kubernetes.missing_owner("apps", references).await.unwrap()
+    };
+
+    assert_eq!(missing(&app).await, None);
+    for _ in 0..2 {
+      assert_eq!(
+        missing(&app).await.as_deref(),
+        Some("its owner deployment app is not in the cluster")
+      );
+    }
+    assert_eq!(
+      missing(&app).await.as_deref(),
+      Some("its owner deployment app is in its deletion")
+    );
+    assert_eq!(
+      missing(&[reference("Job", "migrate", "uid-job")])
+        .await
+        .as_deref(),
+      Some(
+        "the Role of Periphery gives no list of the jobs, and Periphery cannot tell if its owner job migrate is there"
+      )
+    );
+    // No request for an owner of a type that Periphery does not read,
+    // and none for an object with no owners.
+    assert_eq!(
+      missing(&[json!({ "apiVersion": "example.com/v1", "kind": "App", "name": "shop", "uid": "uid-shop" })])
+        .await
+        .as_deref(),
+      Some("Periphery does not read the type of its owner App shop")
+    );
+    assert_eq!(missing(&[]).await, None);
+    assert_eq!(methods(&mut seen, 5).await, ["GET"; 5]);
+    assert!(seen.try_recv().is_err());
+  }
+
+  fn workload_item(name: &str, annotations: Value) -> Value {
+    json!({
+      "kind": "PartialObjectMetadata",
+      "apiVersion": "meta.k8s.io/v1",
+      "metadata": {
+        "name": name,
+        "namespace": "apps",
+        "uid": format!("uid-{name}"),
+        "resourceVersion": "5",
+        "annotations": annotations,
+        "managedFields": [{ "manager": "kubectl" }],
+      },
+    })
+  }
+
+  fn leak(json: String) -> &'static str {
+    Box::leak(json.into_boxed_str())
+  }
+
+  /// The list gets the metadata of the workloads, page after page.
+  /// The watch starts at the version of the list and gives each
+  /// event. An `ERROR` event, and a line that is not an event, end
+  /// the watch with an error.
+  #[tokio::test]
+  async fn lists_and_watches_the_workloads() {
+    let first = leak(
+      json!({
+        "kind": "PartialObjectMetadataList",
+        "metadata": { "resourceVersion": "10", "continue": "next=" },
+        "items": [workload_item(
+          "app",
+          json!({ "cicada.moghtech.com/environments": "app/prod" }),
+        )],
+      })
+      .to_string(),
+    );
+    let second = leak(
+      json!({
+        "metadata": { "resourceVersion": "11", "continue": "" },
+        "items": [workload_item("bare", Value::Null)],
+      })
+      .to_string(),
+    );
+    let events = leak(format!(
+      "{}\n{}\n\n{}\n{}\n",
+      json!({ "type": "ADDED", "object": workload_item("new", json!({ "cicada.moghtech.com/filesystems": "app-config|configmap=app-config" })) }),
+      json!({ "type": "MODIFIED", "object": workload_item("app", json!({ "cicada.moghtech.com/environments": "app/staging" })) }),
+      json!({ "type": "BOOKMARK", "object": { "metadata": { "resourceVersion": "15" } } }),
+      json!({ "type": "DELETED", "object": workload_item("bare", Value::Null) }),
+    ));
+    let too_old = leak(format!(
+      "{}\n",
+      json!({ "type": "ERROR", "object": { "kind": "Status", "code": 410, "message": "too old resource version: 11 (20)" } }),
+    ));
+    let (api, mut seen) = serve(vec![
+      (200, first),
+      (200, second),
+      (200, events),
+      (200, too_old),
+      (200, "not json\n"),
+      (403, r#"{"kind":"Status","code":403,"message":"forbidden"}"#),
+    ])
+    .await;
+    let kubernetes = client(&api, "workloads-list");
+
+    let (workloads, version) = kubernetes
+      .list_workloads(Some("apps"), OwnerKind::Deployment)
+      .await
+      .unwrap();
+    assert_eq!(version, "11");
+    assert_eq!(
+      workloads
+        .iter()
+        .map(|workload| (
+          workload.name.as_str(),
+          workload.uid.as_str(),
+          workload.annotations.len()
+        ))
+        .collect::<Vec<_>>(),
+      [("app", "uid-app", 1), ("bare", "uid-bare", 0)]
+    );
+    assert_eq!(workloads[0].kind, OwnerKind::Deployment);
+    assert_eq!(workloads[0].namespace, "apps");
+    let listed = received(&mut seen).await;
+    assert_eq!(listed.method, "GET");
+    assert_eq!(
+      listed.path,
+      "/apis/apps/v1/namespaces/apps/deployments?limit=100"
+    );
+    assert!(
+      listed
+        .header("accept")
+        .unwrap()
+        .contains("PartialObjectMetadataList"),
+    );
+    assert_eq!(
+      listed.header("authorization"),
+      Some("Bearer sa-token")
+    );
+    let next = received(&mut seen).await;
+    assert!(
+      next.path.ends_with("&continue=next%3D"),
+      "{}",
+      next.path
+    );
+
+    let mut got = Vec::new();
+    kubernetes
+      .watch_workloads(
+        None,
+        OwnerKind::StatefulSet,
+        &version,
+        async |event| got.push(event),
+      )
+      .await
+      .unwrap();
+    let watched = received(&mut seen).await;
+    assert!(
+      watched.path.starts_with(
+        "/apis/apps/v1/statefulsets?watch=1&resourceVersion=11&timeoutSeconds="
+      ),
+      "{}",
+      watched.path
+    );
+    assert_eq!(got.len(), 3);
+    assert!(matches!(
+      &got[0],
+      WatchEvent::Present(workload)
+        if workload.name == "new" && workload.kind == OwnerKind::StatefulSet
+    ));
+    assert!(matches!(
+      &got[1],
+      WatchEvent::Present(workload)
+        if workload.annotations["cicada.moghtech.com/environments"] == "app/staging"
+    ));
+    assert!(matches!(
+      &got[2],
+      WatchEvent::Gone(workload) if workload.name == "bare"
+    ));
+
+    for want in ["410", "not valid JSON", "403"] {
+      let e = kubernetes
+        .watch_workloads(
+          None,
+          OwnerKind::Deployment,
+          "11",
+          async |_| panic!("an event"),
+        )
+        .await
+        .unwrap_err();
+      assert!(format!("{e:#}").contains(want), "{e:#}");
+    }
+  }
+
+  /// The CronJobs and the Jobs are in the API group `batch`. The
+  /// rule for them is optional in the Role. A list that the API
+  /// rejects with the status 403 tells that the Role has no rule
+  /// for them. The rule for the other types is necessary. A list
+  /// with no items is not an error. A CronJob and a Job have no
+  /// rollout.
+  #[tokio::test]
+  async fn cronjobs_and_jobs_are_in_the_batch_group() {
+    let list = leak(
+      json!({
+        "metadata": { "resourceVersion": "7", "continue": "" },
+        "items": [workload_item(
+          "report",
+          json!({ "cicada.moghtech.com/environments": "app/prod" }),
+        )],
+      })
+      .to_string(),
+    );
+    let forbidden = r#"{"kind":"Status","code":403,"message":"jobs.batch is forbidden"}"#;
+    // The API server gives this for a list of metadata with no items.
+    let no_items = r#"{"kind":"PartialObjectMetadataList","apiVersion":"meta.k8s.io/v1","metadata":{"resourceVersion":"9"},"items":null}"#;
+    let (api, mut seen) = serve(vec![
+      (200, list),
+      (403, forbidden),
+      (403, forbidden),
+      (500, "the server has a problem"),
+      (200, no_items),
+    ])
+    .await;
+    let kubernetes = client(&api, "workloads-batch");
+
+    let (workloads, version) = kubernetes
+      .list_workloads(Some("apps"), OwnerKind::CronJob)
+      .await
+      .unwrap();
+    assert_eq!(version, "7");
+    assert_eq!(workloads.len(), 1);
+    assert_eq!(workloads[0].kind, OwnerKind::CronJob);
+    assert_eq!(workloads[0].name, "report");
+    assert_eq!(
+      received(&mut seen).await.path,
+      "/apis/batch/v1/namespaces/apps/cronjobs?limit=100"
+    );
+
+    // Without the rule in the Role, the API rejects the list.
+    let rejected = kubernetes
+      .list_workloads(None, OwnerKind::Job)
+      .await
+      .unwrap_err();
+    assert_eq!(
+      received(&mut seen).await.path,
+      "/apis/batch/v1/jobs?limit=100"
+    );
+    assert!(OwnerKind::Job.not_permitted(&rejected), "{rejected:#}");
+    assert!(OwnerKind::CronJob.not_permitted(&rejected));
+    // The rule for the other types is necessary.
+    let rejected = kubernetes
+      .list_workloads(Some("apps"), OwnerKind::Deployment)
+      .await
+      .unwrap_err();
+    assert_eq!(
+      received(&mut seen).await.path,
+      "/apis/apps/v1/namespaces/apps/deployments?limit=100"
+    );
+    for kind in [
+      OwnerKind::Deployment,
+      OwnerKind::StatefulSet,
+      OwnerKind::DaemonSet,
+    ] {
+      assert!(!kind.not_permitted(&rejected), "{kind}");
+    }
+    // A different error does not come from the Role.
+    let failed = kubernetes
+      .list_workloads(Some("apps"), OwnerKind::Job)
+      .await
+      .unwrap_err();
+    assert!(!OwnerKind::Job.not_permitted(&failed), "{failed:#}");
+    received(&mut seen).await;
+
+    // A namespace with no workload of a type: the list has the
+    // version for the watch.
+    let (workloads, version) = kubernetes
+      .list_workloads(Some("apps"), OwnerKind::StatefulSet)
+      .await
+      .unwrap();
+    assert!(workloads.is_empty(), "{workloads:?}");
+    assert_eq!(version, "9");
+    assert_eq!(
+      received(&mut seen).await.path,
+      "/apis/apps/v1/namespaces/apps/statefulsets?limit=100"
+    );
+
+    // The owner of an object has the API group of its type.
+    let of = |kind| Owner {
+      kind,
+      name: "x".to_string(),
+      uid: "uid-x".to_string(),
+    };
+    assert_eq!(
+      of(OwnerKind::CronJob).reference(),
+      json!({ "apiVersion": "batch/v1", "kind": "CronJob", "name": "x", "uid": "uid-x" })
+    );
+    assert_eq!(
+      of(OwnerKind::Job).reference(),
+      json!({ "apiVersion": "batch/v1", "kind": "Job", "name": "x", "uid": "uid-x" })
+    );
+    assert_eq!(
+      of(OwnerKind::DaemonSet).reference(),
+      json!({ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "x", "uid": "uid-x" })
+    );
+
+    assert_eq!(
+      OwnerKind::ALL.map(|kind| (
+        kind.to_string(),
+        kind.rollout(),
+        kind.optional()
+      )),
+      [
+        (
+          "deployment".to_string(),
+          Some(WorkloadKind::Deployment),
+          false
+        ),
+        (
+          "statefulset".to_string(),
+          Some(WorkloadKind::StatefulSet),
+          false
+        ),
+        (
+          "daemonset".to_string(),
+          Some(WorkloadKind::DaemonSet),
+          false
+        ),
+        ("cronjob".to_string(), None, true),
+        ("job".to_string(), None, true),
+      ]
+    );
+  }
+
+  /// After Core rejected the source of an object that a workload
+  /// declares, Periphery deletes the object, at the version that it
+  /// read. A new pod then waits for the object. Periphery does not
+  /// delete an object that it did not make.
+  #[tokio::test]
+  async fn a_revocation_deletes_the_object_of_a_workload() {
+    let owned = ObjectTarget {
+      owners: vec![owner("app", "uid-app")],
+      ..target()
+    };
+    let (api, mut seen) = serve(vec![
+      (
+        200,
+        secret_json(
+          true,
+          "Opaque",
+          &[("DB_PASSWORD", "hunter2"), ("EMPTY", "")],
+        ),
+      ),
+      (200, r#"{"kind":"Status","status":"Success"}"#),
+      (404, r#"{"kind":"Status","code":404}"#),
+      (
+        200,
+        secret_json(false, "Opaque", &[("DB_PASSWORD", "theirs")]),
+      ),
+    ])
+    .await;
+    let kubernetes = client(&api, "owned-revoked");
+
+    let mut changes = SyncChanges::default();
+    kubernetes
+      .clear_revoked(&owned, &mut changes, operating())
+      .await
+      .unwrap();
+    assert_eq!(changes.removed, 2);
+    assert!(changes.held_contents);
+    assert_eq!(received(&mut seen).await.method, "GET");
+    let deleted = received(&mut seen).await;
+    assert_eq!(deleted.method, "DELETE");
+    assert_eq!(
+      deleted.path,
+      "/api/v1/namespaces/apps/secrets/app-prod"
+    );
+    let options: Value = serde_json::from_str(&deleted.body).unwrap();
+    assert_eq!(options["preconditions"]["resourceVersion"], "42");
+
+    // The object is not there: nothing to delete, nothing recorded.
+    let mut changes = SyncChanges::default();
+    kubernetes
+      .clear_revoked(&owned, &mut changes, operating())
+      .await
+      .unwrap();
+    assert_eq!(changes.changed(), 0);
+    assert_eq!(received(&mut seen).await.method, "GET");
+
+    // An object of something else stays.
+    let mut changes = SyncChanges::default();
+    let e = kubernetes
+      .clear_revoked(&owned, &mut changes, operating())
+      .await
+      .unwrap_err();
+    assert!(e.downcast_ref::<Unrecoverable>().is_some(), "{e:#}");
+    assert_eq!(changes.changed(), 0);
+    assert_eq!(received(&mut seen).await.method, "GET");
+  }
+
+  /// A pod as the API of a k3s gives it (v1.31). `spec` has the
+  /// containers and the volumes. The status shows no container and
+  /// no sandbox, and the pod got its node at `scheduled`.
+  fn pod(name: &str, spec: Value, scheduled: &str) -> Value {
+    let mut spec = spec;
+    spec["nodeName"] = json!("node1");
+    let waiting = |container: &Value| {
+      json!({
+        "name": container["name"],
+        "restartCount": 0,
+        "started": false,
+        "state": { "waiting": { "reason": "ContainerCreating" } },
+        "lastState": {},
+      })
+    };
+    let statuses = |containers: &Value| {
+      items(containers).iter().map(waiting).collect::<Vec<_>>()
+    };
+    json!({
+      "metadata": {
+        "name": name,
+        "uid": format!("uid-{name}"),
+        "ownerReferences": [{
+          "apiVersion": "apps/v1", "kind": "ReplicaSet",
+          "name": "app-5d8f", "controller": true,
+        }],
+      },
+      "status": {
+        "phase": "Pending",
+        "conditions": [
+          { "type": "PodReadyToStartContainers", "status": "False", "lastTransitionTime": scheduled },
+          { "type": "Initialized", "status": "True", "lastTransitionTime": scheduled },
+          { "type": "PodScheduled", "status": "True", "lastTransitionTime": scheduled },
+        ],
+        "containerStatuses": statuses(&spec["containers"]),
+        "initContainerStatuses": statuses(&spec["initContainers"]),
+      },
+      "spec": spec,
+    })
+  }
+
+  /// The kubelet could not make the container `index` of `pod`: an
+  /// object in its environment was not there. The pod has a sandbox.
+  fn refused(mut pod: Value, index: usize) -> Value {
+    pod["status"]["containerStatuses"][index]["state"] = json!({
+      "waiting": {
+        "reason": "CreateContainerConfigError",
+        "message": "secret \"app\" not found",
+      },
+    });
+    pod["status"]["conditions"][0]["status"] = json!("True");
+    pod
+  }
+
+  fn at(time: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(time)
+      .unwrap()
+      .with_timezone(&chrono::Utc)
+  }
+
+  const LONG_BEFORE: &str = "2026-11-27T10:00:00Z";
+  const A_MOMENT_BEFORE: &str = "2026-11-27T10:00:28Z";
+  const NOW: &str = "2026-11-27T10:00:30Z";
+
+  /// A pod spec with the Secret `name` in the environment of its
+  /// container.
+  fn env_from(name: &str) -> Value {
+    json!({ "containers": [
+      { "name": "app", "envFrom": [{ "secretRef": { "name": name } }] },
+    ] })
+  }
+
+  /// A pod spec with `volumes`, and a container that mounts the
+  /// volume `mounted`.
+  fn with_volumes(mounted: &str, volumes: Value) -> Value {
+    json!({
+      "containers": [{
+        "name": "app",
+        "volumeMounts": [{ "name": mounted, "mountPath": "/etc/app" }],
+      }],
+      "volumes": volumes,
+    })
+  }
+
+  /// A pod spec with the ConfigMap `name` in a volume that its
+  /// container mounts.
+  fn volume(name: &str) -> Value {
+    with_volumes(
+      "config",
+      json!([{ "name": "config", "configMap": { "name": name } }]),
+    )
+  }
+
+  /// What [waiting_pod] gives for `pod` at the time [NOW]. The first
+  /// value tells if the pod uses the object in its environment. The
+  /// second value tells if a new start is possible by its status.
+  fn uses(
+    pod: &Value,
+    kind: ObjectKind,
+    name: &str,
+  ) -> Option<(bool, bool)> {
+    waiting_pod(pod, kind, name, at(NOW))
+      .map(|pod| (pod.in_environment, pod.can_start_again))
+  }
+
+  const CHANGE: Option<(bool, bool)> = Some((true, false));
+  const NEW_START: Option<(bool, bool)> = Some((false, true));
+
+  /// A change helps each pod that uses a new object in its
+  /// environment and has a container that did not start. The status
+  /// of the containers is not important: the kubelet tells late
+  /// that it could not make a container.
+  #[test]
+  fn a_pod_with_the_object_in_its_environment_waits() {
+    let secret = |pod: &Value| uses(pod, ObjectKind::Secret, "app");
+
+    // A new pod, before the kubelet told of a problem, and after it.
+    let new = pod("app", env_from("app"), A_MOMENT_BEFORE);
+    assert_eq!(secret(&new), CHANGE);
+    assert_eq!(secret(&refused(new, 0)), CHANGE);
+    // The key of a Secret, in an init container.
+    let key = pod(
+      "app",
+      json!({
+        "containers": [{ "name": "app" }],
+        "initContainers": [{ "name": "init", "env": [
+          { "name": "PLAIN", "value": "1" },
+          { "name": "A", "valueFrom": { "secretKeyRef": { "name": "app", "key": "A" } } },
+        ] }],
+      }),
+      LONG_BEFORE,
+    );
+    assert_eq!(secret(&key), CHANGE);
+    // An init container ended, and the container that uses the
+    // Secret did not start: the pod is `Pending`.
+    let mut after_init = pod(
+      "app",
+      json!({
+        "containers": [{ "name": "app", "envFrom": [{ "secretRef": { "name": "app" } }] }],
+        "initContainers": [{ "name": "init" }],
+      }),
+      LONG_BEFORE,
+    );
+    after_init["status"]["initContainerStatuses"][0]["state"] = json!({ "terminated": { "exitCode": 0, "reason": "Completed" } });
+    assert_eq!(secret(&refused(after_init, 0)), CHANGE);
+    // One container operates, and the container that uses the
+    // Secret did not start: the pod is `Pending`.
+    let mut beside = pod(
+      "app",
+      json!({ "containers": [
+        { "name": "app", "envFrom": [{ "secretRef": { "name": "app" } }] },
+        { "name": "side" },
+      ] }),
+      LONG_BEFORE,
+    );
+    beside["status"]["containerStatuses"][1]["state"] =
+      json!({ "running": { "startedAt": LONG_BEFORE } });
+    assert_eq!(secret(&refused(beside, 0)), CHANGE);
+
+    // A different object, a different type of object, and an object
+    // that the pod starts without.
+    let other = pod("app", env_from("other"), LONG_BEFORE);
+    assert_eq!(secret(&other), None);
+    let used = pod("app", env_from("app"), LONG_BEFORE);
+    assert_eq!(uses(&used, ObjectKind::ConfigMap, "app"), None);
+    let optional = pod(
+      "app",
+      json!({ "containers": [{ "name": "app",
+        "envFrom": [{ "secretRef": { "name": "app", "optional": true } }],
+        "env": [{ "name": "A", "valueFrom": { "secretKeyRef": { "name": "app", "key": "A", "optional": true } } }],
+      }] }),
+      LONG_BEFORE,
+    );
+    assert_eq!(secret(&optional), None);
+
+    // A pod that operates, a pod that Kubernetes deletes, and a pod
+    // with no node.
+    let mut operates = used.clone();
+    operates["status"]["phase"] = json!("Running");
+    assert_eq!(secret(&operates), None);
+    let mut deleted = used.clone();
+    deleted["metadata"]["deletionTimestamp"] = json!(NOW);
+    assert_eq!(secret(&deleted), None);
+    let mut no_node = used.clone();
+    no_node["spec"]["nodeName"] = Value::Null;
+    assert_eq!(secret(&no_node), None);
+  }
+
+  /// Four conditions are necessary for a new start of a pod. The
+  /// status shows no container and no sandbox. The pod waited. A
+  /// controller of a workload makes the pod again. Each node can
+  /// give the volumes of the pod.
+  #[test]
+  fn the_status_of_a_pod_permits_a_new_start() {
+    let configmap =
+      |pod: &Value| uses(pod, ObjectKind::ConfigMap, "app-config");
+    let waits = pod("app", volume("app-config"), LONG_BEFORE);
+    assert_eq!(configmap(&waits), NEW_START);
+    // A Secret, also in a projected volume.
+    for volumes in [
+      json!([{ "name": "s", "secret": { "secretName": "app" } }]),
+      json!([{ "name": "s", "projected": { "sources": [
+        { "serviceAccountToken": { "path": "token" } },
+        { "secret": { "name": "app" } },
+      ] } }]),
+    ] {
+      let secret =
+        pod("app", with_volumes("s", volumes), LONG_BEFORE);
+      assert_eq!(uses(&secret, ObjectKind::Secret, "app"), NEW_START);
+      // The name of a Secret is not the name of a ConfigMap.
+      assert_eq!(uses(&secret, ObjectKind::ConfigMap, "app"), None);
+    }
+    // A StatefulSet and a DaemonSet make their pods again.
+    for kind in ["StatefulSet", "DaemonSet"] {
+      let mut owned = waits.clone();
+      owned["metadata"]["ownerReferences"][0]["kind"] = json!(kind);
+      assert_eq!(configmap(&owned), NEW_START);
+    }
+    // A pod with an init container: the kubelet gives a different
+    // cause for its containers. The init container mounts the volume.
+    let mut initializing = pod(
+      "app",
+      json!({
+        "containers": [{ "name": "app" }],
+        "initContainers": [{
+          "name": "init",
+          "volumeMounts": [{ "name": "config", "mountPath": "/etc/app" }],
+        }],
+        "volumes": [{ "name": "config", "configMap": { "name": "app-config" } }],
+      }),
+      LONG_BEFORE,
+    );
+    for statuses in ["containerStatuses", "initContainerStatuses"] {
+      initializing["status"][statuses][0]["state"] =
+        json!({ "waiting": { "reason": "PodInitializing" } });
+    }
+    assert_eq!(configmap(&initializing), NEW_START);
+    // The volumes that each node gives.
+    let mut local = volume("app-config");
+    local["volumes"] = json!([
+      { "name": "config", "configMap": { "name": "app-config" } },
+      { "name": "tmp", "emptyDir": {} },
+      { "name": "info", "downwardAPI": { "items": [] } },
+      { "name": "host", "hostPath": { "path": "/var/log" } },
+      { "name": "token", "projected": { "sources": [] } },
+      { "name": "other", "secret": { "secretName": "other" } },
+    ]);
+    assert_eq!(configmap(&pod("app", local, LONG_BEFORE)), NEW_START);
+
+    // The next try of the kubelet comes quickly for a new pod.
+    let new = pod("app", volume("app-config"), A_MOMENT_BEFORE);
+    assert_eq!(configmap(&new), None);
+    // The time of the pod is after the time of the API server.
+    let later =
+      pod("app", volume("app-config"), "2026-11-27T10:01:00Z");
+    assert_eq!(configmap(&later), None);
+    // A deleted pod of a Job counts for its `backoffLimit`. A
+    // controller with the same name from a different API is not
+    // known. Nothing makes a pod without a controller again.
+    let mut of_job = waits.clone();
+    of_job["metadata"]["ownerReferences"] = json!([{
+      "apiVersion": "batch/v1", "kind": "Job", "name": "job", "controller": true,
+    }]);
+    assert_eq!(configmap(&of_job), None);
+    let mut foreign = waits.clone();
+    foreign["metadata"]["ownerReferences"][0]["apiVersion"] =
+      json!("example.com/v1");
+    assert_eq!(configmap(&foreign), None);
+    let mut not_controlled = waits.clone();
+    not_controlled["metadata"]["ownerReferences"][0]["controller"] =
+      json!(false);
+    assert_eq!(configmap(&not_controlled), None);
+    let mut alone = waits.clone();
+    alone["metadata"]["ownerReferences"] = Value::Null;
+    assert_eq!(configmap(&alone), None);
+    // The pod starts without the volume.
+    let optional = pod(
+      "app",
+      with_volumes(
+        "config",
+        json!([{ "name": "config", "configMap": { "name": "app-config", "optional": true } }]),
+      ),
+      LONG_BEFORE,
+    );
+    assert_eq!(configmap(&optional), None);
+    // No container mounts the volume: the kubelet does not make it,
+    // and the pod does not wait for it.
+    let not_mounted = pod(
+      "app",
+      with_volumes(
+        "other",
+        json!([
+          { "name": "config", "configMap": { "name": "app-config" } },
+          { "name": "other", "emptyDir": {} },
+        ]),
+      ),
+      LONG_BEFORE,
+    );
+    assert_eq!(configmap(&not_mounted), None);
+    // The node possibly has a disk for the pod.
+    let mut with_claim = volume("app-config");
+    with_claim["volumes"].as_array_mut().unwrap().push(
+      json!({ "name": "data", "persistentVolumeClaim": { "claimName": "data" } }),
+    );
+    assert_eq!(configmap(&pod("app", with_claim, LONG_BEFORE)), None);
+    // The status shows a sandbox, or a container with a different
+    // problem: the volumes are there.
+    let mut has_sandbox = waits.clone();
+    has_sandbox["status"]["conditions"][0]["status"] = json!("True");
+    assert_eq!(configmap(&has_sandbox), None);
+    let mut no_image = waits.clone();
+    no_image["status"]["containerStatuses"][0]["state"] =
+      json!({ "waiting": { "reason": "ImagePullBackOff" } });
+    assert_eq!(configmap(&no_image), None);
+    // A container started before.
+    let mut restarted = waits.clone();
+    restarted["status"]["containerStatuses"][0]["restartCount"] =
+      json!(1);
+    assert_eq!(configmap(&restarted), None);
+    let mut ended = waits.clone();
+    ended["status"]["containerStatuses"][0]["lastState"] =
+      json!({ "terminated": { "exitCode": 1 } });
+    assert_eq!(configmap(&ended), None);
+    // The kubelet told nothing about the pod.
+    let mut silent = waits.clone();
+    silent["status"]["containerStatuses"] = json!([]);
+    silent["status"]["initContainerStatuses"] = json!([]);
+    assert_eq!(configmap(&silent), None);
+    // An older cluster does not have the condition of the sandbox.
+    let mut older = waits.clone();
+    older["status"]["conditions"]
+      .as_array_mut()
+      .unwrap()
+      .remove(0);
+    assert_eq!(configmap(&older), NEW_START);
+
+    // The Secret in the environment and the ConfigMap in a volume.
+    let mut both = volume("app-config");
+    both["containers"][0]["envFrom"] =
+      json!([{ "secretRef": { "name": "app" } }]);
+    let both = pod("app", both, LONG_BEFORE);
+    assert_eq!(uses(&both, ObjectKind::Secret, "app"), CHANGE);
+    assert_eq!(configmap(&both), NEW_START);
+    // One object in the environment and in a volume.
+    let mut twice = with_volumes(
+      "s",
+      json!([{ "name": "s", "secret": { "secretName": "app" } }]),
+    );
+    twice["containers"][0]["envFrom"] =
+      json!([{ "secretRef": { "name": "app" } }]);
+    let old = pod("app", twice.clone(), LONG_BEFORE);
+    assert_eq!(
+      uses(&old, ObjectKind::Secret, "app"),
+      Some((true, true))
+    );
+    let new = pod("app", twice, A_MOMENT_BEFORE);
+    assert_eq!(uses(&new, ObjectKind::Secret, "app"), CHANGE);
+  }
+
+  /// An event of the pod `app`, as the API of a k3s gives it. An
+  /// event about a container names the container.
+  fn event(reason: &str, container: &str, message: &str) -> Value {
+    let mut event = json!({
+      "reason": reason,
+      "message": message,
+      "involvedObject": { "kind": "Pod", "name": "app", "uid": "uid-app" },
+    });
+    if !container.is_empty() {
+      event["involvedObject"]["fieldPath"] =
+        json!(format!("spec.containers{{{container}}}"));
+    }
+    event
+  }
+
+  /// The event of the kubelet for an object that is not there for a
+  /// volume. `resource` is `secret` or `configmap`.
+  fn could_not_mount(resource: &str, name: &str) -> Value {
+    event(
+      "FailedMount",
+      "",
+      &format!(
+        "MountVolume.SetUp failed for volume \"v\" : {resource} \"{name}\" not found"
+      ),
+    )
+  }
+
+  /// The events of a pod tell that it waits for an object in a
+  /// volume. The kubelet could not mount the object, and it did no
+  /// work for a container or for the sandbox after that. A pod that
+  /// pulls its image has the same status, and different events.
+  #[test]
+  fn the_events_of_a_pod_tell_that_it_waits_for_a_volume() {
+    let scheduled = event(
+      "Scheduled",
+      "",
+      "Successfully assigned apps/app to node1",
+    );
+    let no_configmap = could_not_mount("configmap", "app-config");
+    let no_secret = could_not_mount("secret", "app");
+    let configmap = |events: &[Value]| {
+      waits_for_volume(events, ObjectKind::ConfigMap, "app-config")
+    };
+    assert!(configmap(&[scheduled.clone(), no_configmap.clone()]));
+    assert!(waits_for_volume(
+      std::slice::from_ref(&no_secret),
+      ObjectKind::Secret,
+      "app"
+    ));
+    // The Kubernetes API names the resource in the plural.
+    assert!(configmap(&[could_not_mount(
+      "configmaps",
+      "app-config"
+    )]));
+
+    // The kubelet reported nothing about the object.
+    assert!(!configmap(&[]));
+    assert!(!configmap(std::slice::from_ref(&scheduled)));
+    // A different object, an object of the other type with the same
+    // name, and a name that has the name of the object in it.
+    assert!(!configmap(std::slice::from_ref(&no_secret)));
+    assert!(!waits_for_volume(
+      std::slice::from_ref(&no_configmap),
+      ObjectKind::Secret,
+      "app-config"
+    ));
+    assert!(!waits_for_volume(
+      std::slice::from_ref(&no_configmap),
+      ObjectKind::ConfigMap,
+      "config"
+    ));
+    assert!(!configmap(&[could_not_mount(
+      "configmap",
+      "my-app-config"
+    )]));
+    // A different problem with a volume.
+    assert!(!configmap(&[event(
+      "FailedMount",
+      "",
+      "Unable to attach or mount volumes: unmounted volumes=[config]: timed out waiting for the condition",
+    )]));
+
+    // The kubelet pulls the image: the pod has its volumes.
+    assert!(!configmap(&[
+      scheduled.clone(),
+      no_configmap.clone(),
+      event("Pulling", "app", "Pulling image \"nginx:1.27\""),
+    ]));
+    // The kubelet could not make a container.
+    assert!(!configmap(&[
+      no_configmap.clone(),
+      event("Failed", "app", "Error: secret \"app\" not found"),
+    ]));
+    // The kubelet could not make the sandbox.
+    assert!(!configmap(&[
+      no_configmap.clone(),
+      event(
+        "FailedCreatePodSandBox",
+        "",
+        "Failed to create pod sandbox: rpc error",
+      ),
+    ]));
+  }
+
+  /// The time of the API server comes from the `Date` header of its
+  /// answer, and the time that a pod waited is from that time.
+  #[test]
+  fn reads_the_time_of_the_api_server() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    assert_eq!(server_time(&headers), None);
+    headers.insert(
+      reqwest::header::DATE,
+      "Fri, 27 Nov 2026 10:00:30 GMT".parse().unwrap(),
+    );
+    assert_eq!(server_time(&headers), Some(at(NOW)));
+    headers
+      .insert(reqwest::header::DATE, "not a date".parse().unwrap());
+    assert_eq!(server_time(&headers), None);
+
+    // The pod got its node at 10:00:00. The clock of this test is
+    // much later, and does not count.
+    let listed = |time: Option<&str>| Listed {
+      items: vec![pod("app", volume("app-config"), LONG_BEFORE)],
+      version: String::new(),
+      at: time.map(at),
+    };
+    let waiting = |time: Option<&str>| {
+      waiting_in(&listed(time), ObjectKind::ConfigMap, "app-config")
+        .len()
+    };
+    assert_eq!(waiting(Some("2026-11-27T10:00:03Z")), 0);
+    assert_eq!(waiting(Some("2026-11-27T10:00:05Z")), 1);
+    // Without the header, the clock of Periphery gives the time.
+    assert_eq!(waiting(None), 1);
+  }
+
+  fn list_of(kind: &str, items: Vec<Value>) -> &'static str {
+    leak(
+      json!({
+        "kind": kind,
+        "metadata": { "resourceVersion": "9" },
+        "items": items,
+      })
+      .to_string(),
+    )
+  }
+
+  const LONG_AGO: &str = "2020-01-01T00:00:00Z";
+
+  /// After Periphery made an object, it reads the pods that did not
+  /// start. It deletes a pod if the events of the pod show that it
+  /// waits for the object in a volume. It changes each other pod
+  /// that uses the object in its environment. The delete names the
+  /// pod that Periphery read.
+  #[tokio::test]
+  async fn starts_the_pods_that_waited_for_an_object() {
+    let in_volume = || {
+      with_volumes(
+        "s",
+        json!([{ "name": "s", "secret": { "secretName": "app-prod" } }]),
+      )
+    };
+    let twice = || {
+      let mut spec = in_volume();
+      spec["containers"][0]["envFrom"] =
+        json!([{ "secretRef": { "name": "app-prod" } }]);
+      spec
+    };
+    let pods = list_of(
+      "PodList",
+      vec![
+        refused(
+          pod("by-environment", env_from("app-prod"), LONG_AGO),
+          0,
+        ),
+        pod("other-secret", env_from("other"), LONG_AGO),
+        pod("by-volume", twice(), LONG_AGO),
+        pod("pulls", in_volume(), LONG_AGO),
+        pod("pulls-and-uses", twice(), LONG_AGO),
+      ],
+    );
+    let waits = list_of(
+      "EventList",
+      vec![could_not_mount("secret", "app-prod")],
+    );
+    let pulls = list_of(
+      "EventList",
+      vec![
+        could_not_mount("secret", "app-prod"),
+        event("Pulling", "app", "Pulling image \"nginx:1.27\""),
+      ],
+    );
+    let (api, mut seen) = serve(vec![
+      (200, pods),
+      (200, "{}"),
+      (200, waits),
+      (200, "{}"),
+      (200, pulls),
+      (200, pulls),
+      (200, "{}"),
+    ])
+    .await;
+    let kubernetes = client(&api, "waiting-pods");
+    let started =
+      kubernetes.start_waiting_pods(&target()).await.unwrap();
+    assert_eq!(
+      started,
+      Started {
+        changed: vec![
+          String::from("by-environment"),
+          String::from("pulls-and-uses"),
+        ],
+        deleted: vec![String::from("by-volume")],
+        rejected: Vec::new(),
+      }
+    );
+
+    let listed = received(&mut seen).await;
+    assert_eq!(listed.method, "GET");
+    assert_eq!(
+      listed.path,
+      "/api/v1/namespaces/apps/pods?fieldSelector=status.phase%3DPending&limit=100"
+    );
+    assert_eq!(
+      listed.header("authorization"),
+      Some("Bearer sa-token")
+    );
+
+    let changed = received(&mut seen).await;
+    assert_eq!(changed.method, "PATCH");
+    assert_eq!(
+      changed.path,
+      "/api/v1/namespaces/apps/pods/by-environment"
+    );
+    assert_eq!(
+      changed.header("content-type"),
+      Some("application/merge-patch+json")
+    );
+    let body: Value = serde_json::from_str(&changed.body).unwrap();
+    assert_eq!(body.as_object().unwrap().len(), 1);
+    let annotations =
+      body["metadata"]["annotations"].as_object().unwrap();
+    assert_eq!(
+      annotations.keys().collect::<Vec<_>>(),
+      [READY_ANNOTATION]
+    );
+    // The value has parts of a second: two changes of one pod in one
+    // second are different.
+    let value = annotations[READY_ANNOTATION].as_str().unwrap();
+    assert!(value.contains('.') && value.ends_with('Z'), "{value}");
+
+    let events = received(&mut seen).await;
+    assert_eq!(events.method, "GET");
+    assert_eq!(
+      events.path,
+      "/api/v1/namespaces/apps/events?fieldSelector=involvedObject.uid%3Duid-by-volume&limit=100"
+    );
+    let deleted = received(&mut seen).await;
+    assert_eq!(deleted.method, "DELETE");
+    assert_eq!(
+      deleted.path,
+      "/api/v1/namespaces/apps/pods/by-volume"
+    );
+    let options: Value = serde_json::from_str(&deleted.body).unwrap();
+    assert_eq!(options["preconditions"]["uid"], "uid-by-volume");
+
+    // The pod that pulls its image stays. The pod that pulls and
+    // uses the object in its environment gets a change.
+    let events = received(&mut seen).await;
+    assert!(
+      events.path.contains("uid%3Duid-pulls&"),
+      "{}",
+      events.path
+    );
+    let events = received(&mut seen).await;
+    assert!(
+      events.path.contains("uid%3Duid-pulls-and-uses&"),
+      "{}",
+      events.path
+    );
+    let changed = received(&mut seen).await;
+    assert_eq!(changed.method, "PATCH");
+    assert_eq!(
+      changed.path,
+      "/api/v1/namespaces/apps/pods/pulls-and-uses"
+    );
+  }
+
+  /// The Role of Periphery gives the verbs for the pods and the
+  /// events or not. Without the list of the pods, Periphery does
+  /// nothing more. Without a different verb, the result names the
+  /// request one time, and the other pods get their help.
+  #[tokio::test]
+  async fn starts_no_pod_without_the_verbs() {
+    let forbidden = r#"{"kind":"Status","code":403,"reason":"Forbidden","message":"pods is forbidden"}"#;
+    let (api, mut seen) = serve(vec![(403, forbidden)]).await;
+    let kubernetes = client(&api, "waiting-pods-no-list");
+    let error =
+      kubernetes.start_waiting_pods(&target()).await.unwrap_err();
+    assert!(is_forbidden(&error));
+    let error = format!("{error:#}");
+    assert!(
+      error.contains("list of the pods that wait in apps")
+        && error.contains("403 Forbidden"),
+      "{error}"
+    );
+    received(&mut seen).await;
+    // A different error is not about the Role.
+    let (api, _seen) = serve(vec![(500, "{}")]).await;
+    let error = client(&api, "waiting-pods-error")
+      .start_waiting_pods(&target())
+      .await
+      .unwrap_err();
+    assert!(!is_forbidden(&error));
+
+    let both = || {
+      let mut spec = volume("app-config");
+      spec["containers"][0]["envFrom"] =
+        json!([{ "configMapRef": { "name": "app-config" } }]);
+      spec
+    };
+    let only_environment = || {
+      let mut spec = env_from("x");
+      spec["containers"][0]["envFrom"] =
+        json!([{ "configMapRef": { "name": "app-config" } }]);
+      spec
+    };
+    let pods = list_of(
+      "PodList",
+      vec![
+        pod("volume-1", volume("app-config"), LONG_AGO),
+        pod("volume-2", both(), LONG_AGO),
+        pod("volume-3", volume("app-config"), LONG_AGO),
+        pod("environment", only_environment(), LONG_AGO),
+      ],
+    );
+    let waits = list_of(
+      "EventList",
+      vec![could_not_mount("configmap", "app-config")],
+    );
+    let (api, mut seen) = serve(vec![
+      (200, pods),
+      // No events of the first two pods: the second one uses the
+      // object in its environment too, and gets a change.
+      (403, forbidden),
+      (403, forbidden),
+      (200, "{}"),
+      // The third pod waits, and Periphery cannot delete it.
+      (200, waits),
+      (403, forbidden),
+      // Periphery cannot change the last pod.
+      (403, forbidden),
+    ])
+    .await;
+    let kubernetes = client(&api, "waiting-pods-no-verbs");
+    let started =
+      kubernetes.start_waiting_pods(&configmap()).await.unwrap();
+    assert_eq!(
+      started,
+      Started {
+        changed: vec![String::from("volume-2")],
+        deleted: Vec::new(),
+        rejected: vec![
+          "the list of the events of a pod",
+          "the delete of a pod",
+          "the change of a pod",
+        ],
+      }
+    );
+    let methods =
+      ["GET", "GET", "GET", "PATCH", "GET", "DELETE", "PATCH"];
+    for method in methods {
+      assert_eq!(received(&mut seen).await.method, method);
+    }
   }
 }

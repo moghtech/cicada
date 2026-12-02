@@ -4,7 +4,7 @@ A [mount](./mounts.md) keeps a file current, but the application reading it ofte
 
 ```toml title="periphery.config.toml"
 hooks = [
-  # Restart the container 'app' when the app+prod env file changes
+  # Restart the container 'app' when the app+prod mount changes
   "app+prod|container=app",
   # Send SIGHUP instead, once per change wave over both mounts
   "app+prod,app-config|container=app|signal=HUP",
@@ -42,12 +42,15 @@ A hook spec begins by selecting the **mounts** it applies to, using `,` to selec
 | `app+prod`                     | The environment mount merging `app` and `prod`, its environments joined with `+`. A single environment is just its path, `app/prod`. |
 | `/custom/app2`                 | The mount at that absolute mountpoint.                                                                                               |
 | `netbird/config.yaml`          | The mount at that local path, relative to `default_mount_root`, including single files.                                              |
+| `apps/db-creds`                | The Kubernetes Secret or ConfigMap `db-creds` in the namespace `apps`. In general, the object path of a `kind=kubernetes` mount.     |
 | `*`                            | Every mount.                                                                                                                         |
 | `app1, app+prod, /custom/app2` | Any of the three. The kinds mix freely and spaces around entries are ignored.                                                        |
 
 ## Hook spec parameters
 
 The mounts are then followed by `|`-separated `key=value` parameters in any order. Exactly one of them is the **action** to run on change, and each action's section below lists the parameters specific to it.
+
+Periphery rejects a hook spec that it cannot read, as it rejects a [mount spec](./mounts.md#common-spec-parameters). The hook then does not run, the log gives the cause, and Periphery does not report [healthy](../setup/connect-devices.mdx#healthcheck).
 
 ### Action parameters
 
@@ -94,13 +97,13 @@ hooks = [
 
 `body=` is sent with these placeholder variables replaced with references to what changed to trigger the sync. The request receiver, such as a notification webhook, can use these values to know what change lead to the hook being triggered. `exec=` commands also get the same placeholder variables through environment variables (`CICADA_HOOK_*`). Using `body=file:<path>` uses the file's contents as the body.
 
-| Placeholder        | Value                                                                                                                                                                                              | Example                                     |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `{{mounts}}`       | The changed mounts' names, comma separated, with the earliest changed mount listed first. A filesystem mount is named by its filesystem, an environment mount by its environments joined with `+`. | `app+prod,fs1`                              |
-| `{{mountpoints}}`  | Their mountpoints, given in the same order as above.                                                                                                                                               | `/run/cicada/app-prod/.env,/run/cicada/fs1` |
-| `{{environments}}` | Every environment the mounts use, deduped, in order.                                                                                                                                               | `app,prod`                                  |
-| `{{trigger}}`      | `sync` after a sync pass wrote different bytes, `event` for a FUSE mount.                                                                                                                          | `sync`                                      |
-| `{{now}}`          | When the request is sent, RFC 3339 in UTC up to seconds.                                                                                                                                           | `2026-10-17T12:34:56Z`                      |
+| Placeholder        | Value                                                                                                                                                                                              | Example                                |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `{{mounts}}`       | The changed mounts' names, comma separated, with the earliest changed mount listed first. A filesystem mount is named by its filesystem, an environment mount by its environments joined with `+`. | `app+prod,fs1`                         |
+| `{{mountpoints}}`  | Their mountpoints, given in the same order as above.                                                                                                                                               | `/run/cicada/app-prod,/run/cicada/fs1` |
+| `{{environments}}` | Every environment the mounts use, deduped, in order.                                                                                                                                               | `app,prod`                             |
+| `{{trigger}}`      | `sync` after a sync pass wrote different bytes, `event` for a FUSE mount.                                                                                                                          | `sync`                                 |
+| `{{now}}`          | When the request is sent, RFC 3339 in UTC up to seconds.                                                                                                                                           | `2026-10-17T12:34:56Z`                 |
 
 ### Example request body
 
@@ -113,7 +116,7 @@ hooks = [
 ```json title="Example request body"
 {
   "mounts": "app+prod,fs1",
-  "mountpoints": "/run/cicada/app-prod/.env,/run/cicada/fs1",
+  "mountpoints": "/run/cicada/app-prod,/run/cicada/fs1",
   "environments": "app,prod",
   "trigger": "sync",
   "at": "2026-10-17T12:34:56Z"
@@ -133,7 +136,7 @@ A url or other credential passed inline within a hook spec is logged verbatim. S
 You can keep the url or other value in a Cicada environment and mount it as a [secret directory](./mounts.md#secret-directory-mounts):
 
 ```toml title="periphery.config.toml"
-environments = ["hooks|kind=dir"] # Provides /run/cicada/hooks/SLACK_WEBHOOK_URL
+environments = ["hooks"] # Provides /run/cicada/hooks/SLACK_WEBHOOK_URL
 hooks = [
   'app+prod|http=file:/run/cicada/hooks/SLACK_WEBHOOK_URL|content_type=application/json|body={"text":"{{mounts}} changed"}',
 ]
@@ -157,7 +160,7 @@ For these reasons, Periphery logs a warning at startup when a url file inside a 
 
 ```toml title="periphery.config.toml"
 hooks = [
-  # Restart the container 'app' when the app+prod env file changes
+  # Restart the container 'app' when the app+prod mount changes
   "app+prod|container=app",
   # Send SIGHUP instead, once per change wave over both mounts
   "app+prod,app-config|container=app|signal=HUP",
@@ -261,6 +264,8 @@ hooks = [
 | `namespace=` | [`kubernetes_namespace`](./kubernetes.md#3-create-the-periphery-deployment), else the pod's own namespace | The namespace containing the workload.                  |
 | `timeout=`   | `10s`                                                                                                     | For the patch request, a duration like the `http=` one. |
 
+- Secrets and ConfigMaps that a [workload declares in its annotations](./kubernetes.md#4-deploy-the-application) don't use a hook. Instead, give the workload the annotation `cicada.moghtech.com/restart`, and Periphery restarts it when the contents of its objects change. The annotation also accepts `debounce=`, `retries=`, and `timeout=`.
+
 ## `process=`: Signal a process in a shared PID namespace
 
 `process=<target>|signal=<signal>` sends a signal (`HUP`, `USR1`, `TERM`, or a number) to a process Periphery shares a PID namespace with. This is possible for Periphery setups using a Kubernetes pod with `shareProcessNamespace: true`, or with a [containerless install](../setup/connect-devices.mdx#run-the-binary-directly). Compose setups generally don't work with this method. The target is named one of three ways:
@@ -297,7 +302,7 @@ hooks = [
 - A restart is only possible through a manager node. The engine of a worker rejects the restart. The hook then gives a warning and stops. Set `container_host` or `host=` to a manager. This can be the socket of the manager or a [socket proxy on the managers](./swarm.mdx#restart-and-reload-services). The proxy must have `SERVICES=1` and `POST=1`.
 - A service restarts one time for a change, also when Periphery operates on more than one node. Each Periphery starts the hook when the files of its node change. The first hook restarts the service. The other hooks find that the service restarted after their files changed, and do not restart it. If the files of a node change after the restart, the hook of that node restarts the service again. To prevent this, increase `debounce=`.
 - With `signal=`, each Periphery sends the signal only to the tasks on its node. These tasks read the files that this Periphery writes. The hook must use the engine of the node where Periphery operates, which does _not_ need to be a manager. If `host=` or `container_host` is the engine of a different node, the tasks of that node get the signal. A node with no task of the service sends no signal.
-- A task that gets its configuration as [Swarm secrets](./swarm.mdx#swarm-secrets) reads a file only when it starts. For such a service, the restart supplies each change to the tasks.
+- [Swarm secrets through the `cicada` driver](./swarm.mdx#swarm-secrets) don't need hooks. Instead, give the secret the label `cicada.restart`, and Periphery restarts the services on changes. The label also accepts `debounce=`, `retries=`, and `timeout=`.
 
 Refer to [Docker Swarm](./swarm.mdx) for a full example.
 
@@ -319,16 +324,16 @@ The command and its output are logged. Any credentials belong in files the comma
 
 The command is passed environment variables specific to the sync or event that triggered it:
 
-| Variable                   | Value                                                                                                                                                                                              | Example                                     |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `CICADA_HOOK_MOUNTS`       | The changed mounts' names, comma separated, with the earliest changed mount listed first. A filesystem mount is named by its filesystem, an environment mount by its environments joined with `+`. | `app+prod,fs1`                              |
-| `CICADA_HOOK_MOUNTPOINTS`  | Their mountpoints, given in the same order as above.                                                                                                                                               | `/run/cicada/app-prod/.env,/run/cicada/fs1` |
-| `CICADA_HOOK_ENVIRONMENTS` | Every environment the mounts use, deduped, in order.                                                                                                                                               | `app,prod`                                  |
-| `CICADA_HOOK_TRIGGER`      | `sync` after a sync pass wrote different bytes, `event` for a FUSE mount.                                                                                                                          | `sync`                                      |
+| Variable                   | Value                                                                                                                                                                                              | Example                                |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `CICADA_HOOK_MOUNTS`       | The changed mounts' names, comma separated, with the earliest changed mount listed first. A filesystem mount is named by its filesystem, an environment mount by its environments joined with `+`. | `app+prod,fs1`                         |
+| `CICADA_HOOK_MOUNTPOINTS`  | Their mountpoints, given in the same order as above.                                                                                                                                               | `/run/cicada/app-prod,/run/cicada/fs1` |
+| `CICADA_HOOK_ENVIRONMENTS` | Every environment the mounts use, deduped, in order.                                                                                                                                               | `app,prod`                             |
+| `CICADA_HOOK_TRIGGER`      | `sync` after a sync pass wrote different bytes, `event` for a FUSE mount.                                                                                                                          | `sync`                                 |
 
 ## When hooks run
 
-A hook runs when a there are changes to the data served through the mount. For **environment mounts**, this includes changes to any secret in the environment chain, including secrets which come from parent environments and external mappings. For **filesystem mounts**, both changes to the filesystem contents inline as well as rotations of any referenced secrets trigger a hook run. Any detected changes are coalesced per hook run with a debounce interval, so many changes made closely together won't trigger rapid fire hook runs. Failed hook runs are retried with backoff.
+A hook runs when a there are changes to the data served through the mount. For **environment mounts**, this includes changes to any secret in the environment chain, including secrets which come from parent environments and external mappings. A mount with `keys=` changes only for the secrets that `keys=` names: refer to [Limit a hook to some secrets](#limit-a-hook-to-some-secrets). For **filesystem mounts**, both changes to the filesystem contents inline as well as rotations of any referenced secrets trigger a hook run. Any detected changes are coalesced per hook run with a debounce interval, so many changes made closely together won't trigger rapid fire hook runs. Failed hook runs are retried with backoff.
 
 ```mermaid
 flowchart LR
@@ -346,6 +351,25 @@ flowchart LR
 - The first sync of a target which a revocation emptied runs the hooks. Periphery marks such a target with an empty `.<target>.cicada-revoked` file beside it, or with the `cicada.moghtech.com/revoked` annotation on a Kubernetes object.
 - A refusal after the first sync (eg. environment deleted, permission revoked) runs the hooks if contents are cleared. A mount refused from the start with an empty target does not trigger change hooks.
 - A Kubernetes Secret is left in place instead, so a restart finds it holding the current values and no hook runs.
+
+### Limit a hook to specific secrets
+
+An environment mount with [`keys=`](./mounts.md#environment-spec-parameters) gets only the specified key-value pairs delivered. A change of another secret in the environment does not update anything on the mount or trigger any hooks. For environments shared by multiple applications, use this to give each application a mount naming only the secrets they need:
+
+```toml title="periphery.config.toml"
+environments = [
+  "app/prod|keys=DB_PASSWORD,DB_USER|local=db-secrets", # the secrets that the database reads
+  "app/prod|keys=API_KEY|local=api-secrets",            # the secret that the API reads
+]
+hooks = [
+  "db-secrets|container=db",   # runs only for a change of DB_PASSWORD or DB_USER
+  "api-secrets|container=api", # runs only for a change of API_KEY
+]
+```
+
+- The two mounts have the same environment, and the selector `app/prod` would match both of them. Instead, each hook selects its mount by the [local path](#selecting-the-mounts).
+- Every named key must be available in the Cicada environment or delivery fails. If you delete a secret named in `keys=`, Periphery clears the whole mount and runs the hook. The hook runs again when the secret is back.
+- `keys=` has the same effect in the [annotation of a Kubernetes workload](./kubernetes.md#annotations) and in the [label of a Swarm secret](./swarm.mdx#3-use-the-secrets-in-a-stack). Periphery will restart the workload or the service only for changes to the secrets named in `keys=`.
 
 ## Run history
 

@@ -36,6 +36,9 @@ pub struct SyncChanges {
   /// rewriting it) sees periphery's own bytes, not what the target
   /// held before: its before state was recorded by the write.
   written_paths: HashSet<PathBuf>,
+  /// `true` if a sync made the target itself: a Kubernetes object
+  /// that was not there ([SyncChanges::made_target]).
+  made: bool,
 }
 
 impl SyncChanges {
@@ -95,6 +98,26 @@ impl SyncChanges {
     self.written_paths.contains(path)
   }
 
+  /// Records that the sync made the target itself: the Kubernetes
+  /// object was not there. A pod that uses the object waited for it.
+  pub fn made_target(&mut self) {
+    self.made = true;
+  }
+
+  /// Tells if a sync made the target itself
+  /// ([SyncChanges::made_target]).
+  pub fn made(&self) -> bool {
+    self.made
+  }
+
+  /// Removes the record of [SyncChanges::made_target]. The sync that
+  /// made the target did not complete. A subsequent sync must not
+  /// report the record: the pods that used the target started in the
+  /// time between.
+  pub fn forget_made(&mut self) {
+    self.made = false;
+  }
+
   /// `count` entries renamed.
   pub fn moved(&mut self, count: usize) {
     self.moved += count;
@@ -107,6 +130,7 @@ impl SyncChanges {
     self.removed += other.removed;
     self.moved += other.moved;
     self.held_contents |= other.held_contents;
+    self.made |= other.made;
     self.written_paths.extend(other.written_paths);
   }
 

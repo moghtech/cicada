@@ -77,7 +77,8 @@ pub fn parse_signal(signal: &str) -> anyhow::Result<Signal> {
     "PIPE" => libc::SIGPIPE,
     _ => {
       return Err(anyhow!(
-        "Unknown signal {raw:?} | use a name like HUP, USR1 or TERM, or a number"
+        "Unknown signal \"{}\" | use a name like HUP, USR1 or TERM, or a number",
+        crate::options::shown(raw)
       ));
     }
   };
@@ -137,9 +138,12 @@ impl KillAction {
     let target = target.trim();
     let target = if let Some(pid) = target.strip_prefix("pid:") {
       let pid = pid.trim();
-      let pid = pid
-        .parse::<i32>()
-        .map_err(|e| anyhow!("Invalid process=pid:{pid} | {e}"))?;
+      let pid = pid.parse::<i32>().map_err(|e| {
+        anyhow!(
+          "Invalid process=pid:{} | {e}",
+          crate::options::shown(pid)
+        )
+      })?;
       if pid <= 1 {
         return Err(anyhow!(
           "Invalid process=pid:{pid} | expected a pid above 1, PID 1 being the namespace's init"
@@ -170,9 +174,12 @@ impl KillAction {
         while !target.is_char_boundary(end) {
           end -= 1;
         }
+        // A name with `=` is not shown: it is possibly a name and a
+        // second text.
         warn!(
-          "Hook spec target process={target} is longer than the {COMM_LEN} bytes the kernel keeps | matching {:?}",
-          &target[..end]
+          "Hook spec target process={} is longer than the {COMM_LEN} bytes the kernel keeps | matching {:?}",
+          crate::options::shown_name(target),
+          crate::options::shown_name(&target[..end])
         );
         &target[..end]
       } else {

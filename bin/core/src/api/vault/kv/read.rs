@@ -455,9 +455,12 @@ async fn read_environment_map(
   // 200 with a secret silently omitted (an unreachable KMS or
   // store) or blanked (an uninitialized key) would read downstream
   // as a delete or an empty value.
-  let entries =
-    resolved_environment_entries(vec![environment.clone()], false)
-      .await?;
+  let entries = resolved_environment_entries(
+    vec![environment.clone()],
+    false,
+    &[],
+  )
+  .await?;
   if entries.is_empty() {
     return Err(
       anyhow!("No secrets in environment {}", environment.path)

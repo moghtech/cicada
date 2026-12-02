@@ -50,10 +50,17 @@ mod signal;
 mod spec;
 
 pub use change::SyncChanges;
+pub(crate) use container::ContainerHost;
 /// The hook tests' HTTP server, for the tests of other modules
 /// calling an API.
 #[cfg(test)]
 pub(crate) use http::testing;
+pub(crate) use rollout::RolloutAction;
+pub(crate) use schedule::{MAX_DEBOUNCE, MAX_WAIT_FACTOR};
+pub(crate) use service::{
+  DEFAULT_TIMEOUT as SERVICE_TIMEOUT, ServiceAction,
+};
+pub(crate) use spec::parse_hook_duration;
 pub use spec::{Hook, ParseContext, hook_label};
 
 use schedule::{Completion, Launch, Scheduler, SlotConfig};
@@ -298,6 +305,17 @@ fn report_to_core(report: ReportHookRun) {
       }
     }
   });
+}
+
+/// Sends the report of a run that no hook of the configuration made.
+/// The run is a restart that followed a change of a declared mount
+/// (refer to [crate::declared::restart]). The report goes to Core as
+/// the report of a hook run, unless `disable_hook_reports` is set.
+/// The caller is in the context of the runtime.
+pub(crate) fn report(report: ReportHookRun) {
+  if !crate::config::periphery_config().disable_hook_reports {
+    report_to_core(report);
+  }
 }
 
 // ==============

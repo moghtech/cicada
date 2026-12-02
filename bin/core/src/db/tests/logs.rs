@@ -1870,11 +1870,13 @@ pub(super) async fn audit_enrich_suite() {
         ReadRequest::GetEnvironmentSecrets(GetEnvironmentSecrets {
           environments,
           local_only,
+          keys: Vec::new(),
         })
       } else {
         ReadRequest::GetEnvironmentEnvFile(GetEnvironmentEnvFile {
           environments,
           local_only,
+          keys: Vec::new(),
         })
       };
       request.audit_targets().unwrap()

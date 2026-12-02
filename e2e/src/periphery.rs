@@ -1,7 +1,12 @@
 //! A Periphery process: the freshly built `target/debug/cperiphery`
-//! on a config the module writes, its key and mounts under the
-//! module's scratch directory, its log captured, stopped with
-//! SIGTERM when dropped (a clean stop: the mounts' shutdown path).
+//! on a config the module writes, its key under the module's
+//! scratch directory, its log captured, stopped with SIGTERM when
+//! dropped (a clean stop: the mounts' shutdown path).
+//!
+//! The mount root is not in the scratch directory: Periphery keeps
+//! each mount on a tmpfs, and a Periphery that is not root cannot
+//! mount one. The mount roots of a module are in a directory of
+//! their own on the tmpfs `/dev/shm` ([mount_roots]).
 
 use std::{
   path::{Path, PathBuf},
@@ -40,11 +45,25 @@ pub fn key_file(scratch: &Path, name: &str) -> PathBuf {
   scratch.join(name).join("keys").join("cperiphery.key")
 }
 
+/// The directory with the mount roots of the Peripheries of a
+/// module, from the scratch directory of the module (`scratch`). The
+/// directory is on the tmpfs `/dev/shm`. Its name has the name of
+/// the module, so a start of the module's Core can empty it.
+pub fn mount_roots(scratch: &Path) -> PathBuf {
+  let module = scratch
+    .file_name()
+    .and_then(|name| name.to_str())
+    .unwrap_or("module");
+  PathBuf::from("/dev/shm/cicada-e2e-roots").join(module)
+}
+
 /// A running Periphery, stopped when dropped.
 pub struct Periphery {
   pub name: String,
-  /// Where the config, key, mounts, markers and log are.
+  /// Where the config, key, markers and log are.
   pub scratch: PathBuf,
+  /// The mount root, on a tmpfs ([mount_roots]).
+  pub root: PathBuf,
   child: Child,
 }
 
@@ -57,9 +76,9 @@ impl Periphery {
     options: PeripheryOptions,
   ) -> anyhow::Result<Periphery> {
     let scratch = options.scratch.join(&options.name);
-    for dir in ["keys", "root"] {
-      std::fs::create_dir_all(scratch.join(dir))?;
-    }
+    std::fs::create_dir_all(scratch.join("keys"))?;
+    let root = mount_roots(&options.scratch).join(&options.name);
+    std::fs::create_dir_all(&root)?;
     let ready = scratch.join("ready");
     let refused = scratch.join("refused");
     let _ = std::fs::remove_file(&ready);
@@ -72,7 +91,7 @@ impl Periphery {
         "file:{}",
         key_file(&options.scratch, &options.name).display()
       ),
-      scratch.join("root").display().to_string(),
+      root.display().to_string(),
       ready.display().to_string(),
       refused.display().to_string(),
       options.config,
@@ -103,6 +122,7 @@ impl Periphery {
     Ok(Periphery {
       name: options.name,
       scratch,
+      root,
       child,
     })
   }
@@ -180,9 +200,8 @@ impl Periphery {
         }
       }
     }
-    let root = self.scratch.join("root");
     let mut files = Vec::new();
-    walk(&root, &root, &mut files);
+    walk(&self.root, &self.root, &mut files);
     files.sort();
     files
   }

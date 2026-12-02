@@ -50,6 +50,7 @@ pub fn probe(
       let (fingerprint, volatile) = crate::secrets::fingerprint(
         mount.transport,
         &mount.mount.environments,
+        &[],
       )?;
       Ok((!volatile).then(|| fingerprint.into_bytes()))
     }

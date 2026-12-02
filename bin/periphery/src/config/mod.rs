@@ -51,6 +51,20 @@ static FILESYSTEM_MOUNT_OPTIONS: OnceLock<
   Vec<FilesystemMountOptions>,
 > = OnceLock::new();
 
+/// The filesystem specs with a filesystem that Core did not list
+/// (refer to [unlisted_filesystem_specs]).
+static UNLISTED_FILESYSTEM_SPECS: OnceLock<Vec<&'static str>> =
+  OnceLock::new();
+
+/// Gets the filesystem specs with a filesystem that Core did not list
+/// ([crate::options::NotListed]) when Periphery read the specs
+/// ([filesystem_mount_options]). Such a spec gives no mount. The
+/// result is `None` before Periphery read the specs.
+pub fn unlisted_filesystem_specs() -> Option<&'static [&'static str]>
+{
+  UNLISTED_FILESYSTEM_SPECS.get().map(Vec::as_slice)
+}
+
 /// Loads the mount options, listing filesystems from Core
 /// on first call. Must be called from a blocking context.
 ///
@@ -80,6 +94,7 @@ fn resolve_filesystem_mount_options() -> Vec<FilesystemMountOptions> {
   // No filesystem mounts: nothing to resolve, never list
   // (env-file-only configs must not wait on this).
   if filesystem_specs().next().is_none() {
+    let _ = UNLISTED_FILESYSTEM_SPECS.set(Vec::new());
     return Vec::new();
   }
   let transport = crate::options::unbound_transport();
@@ -107,72 +122,53 @@ fn resolve_filesystem_mount_options() -> Vec<FilesystemMountOptions> {
       }
     }
   };
-  filesystem_specs()
-    .flat_map(|filesystem_spec| {
-      FilesystemMountOptions::parse(filesystem_spec, &filesystems)
-        .inspect_err(|e| unparsed("filesystem", filesystem_spec, e))
-        .ok()
-    })
-    .collect()
+  let mut options = Vec::new();
+  let mut unlisted = Vec::new();
+  for (index, filesystem_spec) in filesystem_specs().enumerate() {
+    match FilesystemMountOptions::parse(filesystem_spec, &filesystems)
+    {
+      Ok(parsed) => options.push(parsed),
+      Err(e) => {
+        // The target of such a spec is cleared at the stop when a
+        // previous start left it (see crate::mount::clear_not_started).
+        if e.downcast_ref::<crate::options::NotListed>().is_some() {
+          unlisted.push(filesystem_spec);
+        }
+        unparsed("filesystem", index + 1, filesystem_spec, &e);
+      }
+    }
+  }
+  let _ = UNLISTED_FILESYSTEM_SPECS.set(unlisted);
+  options
 }
 
 /// A mount spec which could not be parsed (a bad option, a
 /// filesystem Core does not list for this device): logged, and told
-/// to who waits for the mounts ([crate::ready::refused]). The specs
-/// are read once, at the start: its files never appear, whatever
-/// changes on Core, until Periphery starts again.
+/// to who waits for the mounts ([crate::ready::spec_refused]). The
+/// specs are read once, at the start: its files never appear,
+/// whatever changes on Core, until Periphery starts again.
 ///
-/// A filesystem that Core does not list is a mount that Core
-/// rejects ([crate::ready::rejected_at_start]). A Swarm secret
-/// driver writes the ready marker without such a mount, and rejects
-/// only the secrets of that mount ([unlisted_filesystem_specs]).
-fn unparsed(kind: &str, spec: &str, e: &anyhow::Error) {
+/// The log and the refused marker get the spec with its unknown
+/// parts cut down ([crate::options::spec_label]). A spec that
+/// Periphery cannot read possibly has a credential in an incorrect
+/// position. The entry of the refused marker has the position of
+/// the spec in its list as its name (`position`, from 1). Two specs
+/// can have the same text after the cut.
+fn unparsed(
+  kind: &str,
+  position: usize,
+  spec: &str,
+  e: &anyhow::Error,
+) {
+  let spec = crate::options::spec_label(spec);
   let failed = format!(
     "Failed to parse options from {kind} spec: '{spec}' | {e:#}"
   );
   warn!("{failed}");
-  let what = format!("{kind} spec {spec}");
-  match e.downcast_ref::<crate::options::NotListed>() {
-    Some(not_listed) => {
-      // Leaked to `'static`, as the options of the mounts are.
-      let options: &'static FilesystemMountOptions =
-        Box::leak(not_listed.options.clone());
-      NOT_LISTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((spec.to_string(), options));
-      crate::ready::rejected_at_start(&what, &failed);
-    }
-    None => crate::ready::refused(&what, &failed),
-  }
-}
-
-/// The filesystem mount specs with a filesystem that Core did not
-/// list when Periphery read the specs ([unparsed]). Each spec has
-/// the options that it gives for a filesystem of its name
-/// ([crate::options::NotListed]).
-static NOT_LISTED: std::sync::Mutex<
-  Vec<(String, &'static FilesystemMountOptions)>,
-> = std::sync::Mutex::new(Vec::new());
-
-/// Gets the filesystem mount specs with a filesystem that Core did
-/// not list for this device when Periphery started. Such a spec has
-/// no mount. Periphery reads the specs one time, and a filesystem
-/// that Core lists subsequently gets its mount only when Periphery
-/// starts again.
-pub fn unlisted_filesystem_specs() -> Vec<String> {
-  unlisted_filesystem_mounts()
-    .into_iter()
-    .map(|(spec, _)| spec)
-    .collect()
-}
-
-/// Gets the specs of [unlisted_filesystem_specs], each with the
-/// options of the mount that the spec gives after Core lists its
-/// filesystem.
-pub fn unlisted_filesystem_mounts()
--> Vec<(String, &'static FilesystemMountOptions)> {
-  NOT_LISTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+  crate::ready::spec_refused(
+    &format!("{kind} spec {position}"),
+    &failed,
+  );
 }
 
 /// The mount options, only if they have already been loaded.
@@ -195,10 +191,11 @@ pub fn environment_mount_options()
   ENVIRONMENT_MOUNT_OPTIONS
     .get_or_init(|| {
       environment_specs()
-        .flat_map(|environment_spec| {
+        .enumerate()
+        .flat_map(|(index, environment_spec)| {
           EnvironmentMountOptions::parse(environment_spec)
             .inspect_err(|e| {
-              unparsed("environment", environment_spec, e)
+              unparsed("environment", index + 1, environment_spec, e)
             })
             .ok()
         })
@@ -209,8 +206,13 @@ pub fn environment_mount_options()
 
 /// Parses the configured change hooks. Pure config parsing (a
 /// `ca=` file and an `http=file:` url file are read, nothing is
-/// contacted); a spec that fails to parse is skipped with a
-/// warning, like a mount spec.
+/// contacted).
+///
+/// A spec that Periphery cannot read gives no hook. Its error goes
+/// to the log and to the refused marker, as the error of a mount
+/// spec ([crate::ready::spec_refused]). Without the hook, a change
+/// does not get to the application: Periphery does not write the
+/// ready marker ([refused_hook_specs]).
 pub fn hook_options() -> &'static [Hook] {
   static HOOKS: OnceLock<Vec<Hook>> = OnceLock::new();
   HOOKS
@@ -231,20 +233,39 @@ pub fn hook_options() -> &'static [Hook] {
         container_host: &config.container_host,
         mountpoints: &mountpoints,
       };
+      let total = hook_specs().count();
       hook_specs()
-        .flat_map(|spec| {
+        .enumerate()
+        .flat_map(|(index, spec)| {
           Hook::parse(spec, &ctx)
             .inspect_err(|e| {
-              warn!(
-                "Failed to parse hook spec '{}' | {e:#}",
-                hook_label(spec)
-              )
+              // The label of the spec has no credentials (see
+              // crate::hooks::hook_label). The position tells which
+              // spec it is, also when the label shows nothing of it.
+              let label = hook_label(spec);
+              let position = index + 1;
+              let failed = format!(
+                "Failed to parse hook spec '{label}' ({position} of {total} in hooks) | {e:#}"
+              );
+              warn!("{failed}");
+              crate::ready::spec_refused(
+                &format!("hook spec {position}"),
+                &failed,
+              );
             })
             .ok()
         })
         .collect()
     })
     .as_slice()
+}
+
+/// Gets the number of the hook specs of the configuration that
+/// Periphery cannot read ([hook_options]). The ready marker waits
+/// for each of them, as for a mount spec with an error
+/// ([crate::ready::init]): it is not written.
+pub fn refused_hook_specs() -> usize {
+  hook_specs().count().saturating_sub(hook_options().len())
 }
 
 /// The configured `hook_debounce_ms`.

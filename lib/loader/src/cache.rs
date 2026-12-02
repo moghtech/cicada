@@ -444,6 +444,7 @@ impl Fetch for CicadaClient {
         .read(GetEnvironmentEnvFile {
           environments: environments.to_vec(),
           local_only: false,
+          keys: Vec::new(),
         })
         .context("Failed to get the environments' env file")?
         .env_file,
@@ -459,6 +460,7 @@ impl Fetch for CicadaClient {
         .read(GetEnvironmentSecrets {
           environments: environments.to_vec(),
           local_only: false,
+          keys: Vec::new(),
         })
         .context("Failed to get the environments' secrets")?
         .into_iter()
@@ -478,6 +480,7 @@ impl Fetch for CicadaClient {
     let res = self
       .read(GetEnvironmentsFingerprint {
         environments: environments.to_vec(),
+        keys: Vec::new(),
       })
       .context("Failed to get the environments' fingerprint")?;
     Ok((res.fingerprint, res.volatile))
