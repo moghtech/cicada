@@ -538,12 +538,14 @@ impl Refresher {
       let exit = loader.env.cicada_exit_on_change;
       let grace =
         Duration::from_secs(loader.env.cicada_exit_grace_secs);
-      // Callbacks may block (a load of a new key, a channel send):
-      // never on a runtime thread.
+      let changed = crate::exit::Changed::new(exit, &change);
+      let reports = (!loader.env.cicada_disable_hook_reports)
+        .then(|| loader.device.clone());
+      // Callbacks may block (a load of a new key, a channel send),
+      // and so does a report: never on a runtime thread.
       let delivered = tokio::task::spawn_blocking(move || {
-        let summary = change.to_string();
         publish(change, all);
-        crate::exit::on_change(exit, grace, &summary);
+        crate::exit::on_change(exit, grace, &changed, reports);
       })
       .await;
       if let Err(e) = delivered {

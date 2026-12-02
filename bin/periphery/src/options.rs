@@ -184,7 +184,7 @@ fn refuses_filesystem_spec(spec: &str) -> bool {
 }
 
 /// The transport for a request tied to no particular mount (the
-/// startup filesystem listing, hook run reports): the default,
+/// startup filesystem listing): the default,
 /// except that in an all-http configuration the websocket may
 /// never connect — such a request rides http with the mounts
 /// instead.

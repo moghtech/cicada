@@ -77,6 +77,29 @@ impl std::fmt::Display for Loaded {
   }
 }
 
+impl Loaded {
+  /// The mountpoint of the entry in the declaration to Cicada:
+  /// `<filesystem>/<path>` for a file, or `.env` for a stack of
+  /// environments. The device page shows the entry with this
+  /// mountpoint.
+  pub(crate) fn mountpoint(&self) -> String {
+    match self {
+      Loaded::File {
+        filesystem, path, ..
+      } => format!("{filesystem}/{}", path.display()),
+      Loaded::Environments { .. } => String::from(".env"),
+    }
+  }
+
+  /// The environments of the entry, in sequence.
+  pub(crate) fn environments(&self) -> &[String] {
+    match self {
+      Loaded::File { environments, .. }
+      | Loaded::Environments { environments } => environments,
+    }
+  }
+}
+
 /// What made the loader re-fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

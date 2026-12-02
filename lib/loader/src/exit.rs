@@ -24,17 +24,34 @@
 //! takes it, and goes to stderr when none does (no logger installed
 //! yet, one which leaves this crate's target out, an application
 //! without `tracing`): a process the loader exits always says why.
+//!
+//! Because of this, the loader also sends a report to Cicada before
+//! it sends a signal or exits the process ([Process::report]).
+//! Periphery sends the same report for each run of its change hooks.
+//! The device page shows the reports in the Hook Runs section. The
+//! loader sends one report for each change. It sends one more report
+//! if the application continues to operate at the end of the grace
+//! period. `CICADA_DISABLE_HOOK_REPORTS` stops the reports.
 
 use std::{
-  fmt,
   io::Write as _,
-  sync::atomic::{AtomicBool, Ordering},
+  sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+  },
   time::Duration,
 };
 
+use cicada_client::{
+  api::write::ReportHookRun, device::Device,
+  entities::hook_run::HookTrigger,
+};
 use tracing::warn;
 
-use crate::config::{ExitOnChange, Signal};
+use crate::{
+  Change, Loaded,
+  config::{ExitOnChange, Signal},
+};
 
 /// Whether this process was sent its shutdown signal already, see
 /// the module docs.
@@ -100,116 +117,287 @@ fn decide(
   Act::ShutDown(signal, code)
 }
 
+/// The change, with the names that the reports to Cicada use. The
+/// loader makes it before the callbacks get the change.
+#[derive(Debug, Clone)]
+pub(crate) struct Changed {
+  /// The change on one line, the same as in the log: the trigger
+  /// and the changed entries.
+  summary: String,
+  /// The name of the hook in the reports: the setting and its
+  /// value.
+  hook: String,
+  /// The changed entries, with the text of their `cicada://` paths
+  /// (no scheme).
+  mounts: Vec<String>,
+  /// The mountpoints of the changed entries in the declaration to
+  /// Cicada, in the same sequence as `mounts`. The device page shows
+  /// the entries with these mountpoints.
+  mountpoints: Vec<String>,
+  /// The environments of the changed entries, in sequence, each one
+  /// time.
+  environments: Vec<String>,
+}
+
+impl Changed {
+  pub(crate) fn new(exit: ExitOnChange, change: &Change) -> Changed {
+    let mut environments = Vec::<String>::new();
+    for environment in
+      change.loaded.iter().flat_map(Loaded::environments)
+    {
+      if !environments.contains(environment) {
+        environments.push(environment.clone());
+      }
+    }
+    Changed {
+      summary: change.to_string(),
+      hook: format!("CICADA_EXIT_ON_CHANGE={exit}"),
+      mounts: change.loaded.iter().map(ToString::to_string).collect(),
+      mountpoints: change
+        .loaded
+        .iter()
+        .map(Loaded::mountpoint)
+        .collect(),
+      environments,
+    }
+  }
+
+  /// Makes the report for the change, with `action` as the step that
+  /// the loader does. The output of the report is the text that the
+  /// loader wrote to the log. Set `error` if an error caused the
+  /// step.
+  fn report(
+    &self,
+    action: String,
+    said: String,
+    error: Option<String>,
+    duration: Duration,
+  ) -> ReportHookRun {
+    ReportHookRun {
+      hook: self.hook.clone(),
+      action,
+      // The loader found the change as a Periphery sync pass does:
+      // a fetch whose contents differ from the ones it holds.
+      trigger: HookTrigger::Sync,
+      mounts: self.mounts.clone(),
+      mountpoints: self.mountpoints.clone(),
+      environments: self.environments.clone(),
+      // Nothing is tried again: a signal or an exit has nothing to
+      // retry.
+      attempt: 1,
+      max_attempts: 1,
+      duration_ms: duration.as_millis().min(u64::MAX as u128) as u64,
+      error,
+      output: Some(said),
+    }
+  }
+}
+
 /// What the loader does to the process it runs in, apart from
 /// deciding it ([decide]): this process ([ThisProcess]), or a test
 /// which records the steps and their order.
 trait Process {
   /// Says what the loader does next, where the operator reads it.
-  fn say(&self, message: fmt::Arguments<'_>);
+  fn say(&self, message: &str);
+  /// Sends a report to Cicada about the next step of the loader, for
+  /// the Hook Runs section of the device page. Waits until Cicada
+  /// sends a response, or until the request gives an error. The
+  /// loader writes the error to the log, and does nothing more.
+  fn report(&self, report: ReportHookRun);
   /// Sends the signal to the process.
   fn send(&self, signal: Signal) -> std::io::Result<()>;
   /// Exits the process with the code. Returns only in a test.
   fn exit(&self, code: i32);
   /// Arms the exit with the code after `grace`, for a process still
-  /// running then (`signal` is the one it was sent).
+  /// running then (`signal` is the one it was sent), see
+  /// [backstop].
   fn exit_after(
     &self,
     grace: Duration,
     signal: Signal,
     code: i32,
+    changed: &Changed,
   ) -> std::io::Result<()>;
 }
 
-/// Acts on a change of the loaded configuration (`summary`) per
+/// Acts on a change of the loaded configuration (`changed`) per
 /// `exit`. Returns only when a signal was sent (or was before): the
 /// application then shuts down or reloads. For a shutdown signal a
 /// thread exits the process with the code should it still run after
 /// `grace`, and a zero grace skips the signal and exits at once.
-/// The shutdown signal is sent once, and each step is said before
-/// it is taken, see the module docs.
+/// The shutdown signal is sent once, and each step is said and
+/// reported (as the device, through `reports`, unless it is `None`)
+/// before it is taken, see the module docs.
 pub(crate) fn on_change(
   exit: ExitOnChange,
   grace: Duration,
-  summary: &str,
+  changed: &Changed,
+  reports: Option<Arc<Device>>,
 ) {
   let act = decide(exit, grace, handled, &SHUTTING_DOWN);
-  carry_out(act, grace, summary, &ThisProcess);
+  carry_out(act, grace, changed, &ThisProcess { reports });
 }
 
 /// Carries `act` out on `process`, for a change of the loaded
-/// configuration (`summary`). What is done is said first: nothing
-/// the loader writes after a shutdown signal (or an exit) is sure to
-/// be read.
+/// configuration (`changed`). What is done is said and reported
+/// first: nothing the loader does after a shutdown signal (or an
+/// exit) is sure to happen.
 fn carry_out(
   act: Act,
   grace: Duration,
-  summary: &str,
+  changed: &Changed,
   process: &impl Process,
 ) {
+  let summary = &changed.summary;
+  // A step taken as the change asks for it, not for a failure.
+  let step = |action: String, said: String| {
+    announce(process, changed, action, said, None, Duration::ZERO)
+  };
   match act {
     Act::Nothing => {}
     Act::Unhandled(code) => {
-      process.say(format_args!(
-        "Loaded Cicada configuration changed ({summary}) | exiting with code {code} for a restart, the application handles no signal to shut down by (CICADA_EXIT_ON_CHANGE)"
-      ));
+      step(
+        format!("exit {code}"),
+        format!(
+          "Loaded Cicada configuration changed ({summary}) | exiting with code {code} for a restart, the application handles no signal to shut down by (CICADA_EXIT_ON_CHANGE)"
+        ),
+      );
       process.exit(code);
     }
     Act::NoGrace(code) => {
-      process.say(format_args!(
-        "Loaded Cicada configuration changed ({summary}) | exiting with code {code} for a restart (CICADA_EXIT_ON_CHANGE, CICADA_EXIT_GRACE_SECS=0)"
-      ));
+      step(
+        format!("exit {code}"),
+        format!(
+          "Loaded Cicada configuration changed ({summary}) | exiting with code {code} for a restart (CICADA_EXIT_ON_CHANGE, CICADA_EXIT_GRACE_SECS=0)"
+        ),
+      );
       process.exit(code);
     }
-    Act::ShuttingDown(signal) => process.say(format_args!(
-      "Loaded Cicada configuration changed ({summary}) | {signal} went out for an earlier change, the application is shutting down: not sent again (CICADA_EXIT_ON_CHANGE)"
-    )),
+    Act::ShuttingDown(signal) => step(
+      format!("nothing, {signal} was sent for an earlier change"),
+      format!(
+        "Loaded Cicada configuration changed ({summary}) | {signal} went out for an earlier change, the application is shutting down: not sent again (CICADA_EXIT_ON_CHANGE)"
+      ),
+    ),
     Act::Reload(signal) => {
-      process.say(format_args!(
-        "Loaded Cicada configuration changed ({summary}) | sending {signal} for the application to reload (CICADA_EXIT_ON_CHANGE)"
-      ));
+      step(
+        format!("send {signal}"),
+        format!(
+          "Loaded Cicada configuration changed ({summary}) | sending {signal} for the application to reload (CICADA_EXIT_ON_CHANGE)"
+        ),
+      );
       if let Err(e) = process.send(signal) {
         let code = ExitOnChange::DEFAULT_CODE;
-        exit_unsignalled(process, signal, code, &e);
+        exit_unsignalled(process, changed, signal, code, &e);
       }
     }
     Act::ShutDown(signal, code) => {
-      process.say(format_args!(
-        "Loaded Cicada configuration changed ({summary}) | sending {signal} for a graceful shutdown (CICADA_EXIT_ON_CHANGE), exiting with code {code} if still running in {}s",
-        grace.as_secs()
-      ));
+      step(
+        format!(
+          "send {signal}, exit {code} if still running in {}s",
+          grace.as_secs()
+        ),
+        format!(
+          "Loaded Cicada configuration changed ({summary}) | sending {signal} for a graceful shutdown (CICADA_EXIT_ON_CHANGE), exiting with code {code} if still running in {}s",
+          grace.as_secs()
+        ),
+      );
       if let Err(e) = process.send(signal) {
-        exit_unsignalled(process, signal, code, &e);
+        exit_unsignalled(process, changed, signal, code, &e);
         return;
       }
-      if let Err(e) = process.exit_after(grace, signal, code) {
-        process.say(format_args!(
-          "Failed to arm the exit after {signal} ({e}), exiting with code {code} now"
-        ));
+      if let Err(e) = process.exit_after(grace, signal, code, changed)
+      {
+        let error =
+          format!("failed to arm the exit after {signal}: {e}");
+        announce(
+          process,
+          changed,
+          format!("exit {code}"),
+          format!(
+            "Failed to arm the exit after {signal} ({e}), exiting with code {code} now"
+          ),
+          Some(error),
+          Duration::ZERO,
+        );
         process.exit(code);
       }
     }
   }
 }
 
+/// Writes `said` to the log, then sends the report of `action` for
+/// the change. The log line comes first, because the operator must
+/// see it while the report waits for Cicada.
+fn announce(
+  process: &impl Process,
+  changed: &Changed,
+  action: String,
+  said: String,
+  error: Option<String>,
+  duration: Duration,
+) {
+  process.say(&said);
+  process.report(changed.report(action, said, error, duration));
+}
+
 /// The signal could not be sent: the exit with the code is what is
 /// left to bring the application back with the new configuration.
 fn exit_unsignalled(
   process: &impl Process,
+  changed: &Changed,
   signal: Signal,
   code: i32,
   e: &std::io::Error,
 ) {
-  process.say(format_args!(
-    "Failed to send {signal} to this process ({e}), exiting with code {code} for a restart (CICADA_EXIT_ON_CHANGE)"
-  ));
+  announce(
+    process,
+    changed,
+    format!("exit {code}"),
+    format!(
+      "Failed to send {signal} to this process ({e}), exiting with code {code} for a restart (CICADA_EXIT_ON_CHANGE)"
+    ),
+    Some(format!("failed to send {signal}: {e}")),
+    Duration::ZERO,
+  );
+  process.exit(code);
+}
+
+/// Exits the process with the code, because the application
+/// continues to operate at the end of `grace` after its shutdown
+/// signal. The report shows an error, because the graceful shutdown
+/// did not stop the process.
+fn backstop(
+  process: &impl Process,
+  grace: Duration,
+  signal: Signal,
+  code: i32,
+  changed: &Changed,
+) {
+  let secs = grace.as_secs();
+  announce(
+    process,
+    changed,
+    format!("exit {code}"),
+    format!(
+      "Still running {secs}s after {signal}, exiting with code {code} (CICADA_EXIT_GRACE_SECS)"
+    ),
+    Some(format!("still running {secs}s after {signal}")),
+    grace,
+  );
   process.exit(code);
 }
 
 /// The process the loader runs in.
-struct ThisProcess;
+#[derive(Clone)]
+struct ThisProcess {
+  /// The device that sends the reports to Cicada. `None` if
+  /// `CICADA_DISABLE_HOOK_REPORTS` is set.
+  reports: Option<Arc<Device>>,
+}
 
 impl Process for ThisProcess {
-  fn say(&self, message: fmt::Arguments<'_>) {
+  fn say(&self, message: &str) {
     if taken_by_tracing() {
       warn!("{message}");
     } else {
@@ -221,6 +409,13 @@ impl Process for ThisProcess {
       // them.
       let line = format!("WARN: cicada_loader: {message}\n");
       let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+  }
+
+  fn report(&self, report: ReportHookRun) {
+    // The request timeout bounds the wait.
+    if let Some(device) = &self.reports {
+      device.report_hook_run(report);
     }
   }
 
@@ -237,18 +432,17 @@ impl Process for ThisProcess {
     grace: Duration,
     signal: Signal,
     code: i32,
+    changed: &Changed,
   ) -> std::io::Result<()> {
+    let process = self.clone();
+    let changed = changed.clone();
     // A thread of its own: the application's shutdown may take the
     // runtime the loader runs on down with it.
     std::thread::Builder::new()
       .name("cicada-loader-exit".into())
       .spawn(move || {
         std::thread::sleep(grace);
-        ThisProcess.say(format_args!(
-          "Still running {}s after {signal}, exiting with code {code} (CICADA_EXIT_GRACE_SECS)",
-          grace.as_secs()
-        ));
-        std::process::exit(code);
+        backstop(&process, grace, signal, code, &changed);
       })
       .map(drop)
   }
@@ -379,6 +573,8 @@ mod tests {
   #[derive(Default)]
   struct Steps {
     taken: std::cell::RefCell<Vec<String>>,
+    /// The full reports.
+    reports: std::cell::RefCell<Vec<ReportHookRun>>,
     /// The signal can't be sent.
     send_fails: bool,
     /// The exit after the grace can't be armed.
@@ -392,8 +588,18 @@ mod tests {
   }
 
   impl Process for Steps {
-    fn say(&self, message: fmt::Arguments<'_>) {
+    fn say(&self, message: &str) {
       self.took(format!("say: {message}"));
+    }
+
+    fn report(&self, report: ReportHookRun) {
+      let failed = report
+        .error
+        .as_ref()
+        .map(|e| format!(" (failed: {e})"))
+        .unwrap_or_default();
+      self.took(format!("report: {}{failed}", report.action));
+      self.reports.borrow_mut().push(report);
     }
 
     fn send(&self, signal: Signal) -> std::io::Result<()> {
@@ -413,6 +619,7 @@ mod tests {
       grace: Duration,
       signal: Signal,
       code: i32,
+      _: &Changed,
     ) -> std::io::Result<()> {
       self.took(format!(
         "exit {code} in {}s after {signal}",
@@ -425,49 +632,77 @@ mod tests {
     }
   }
 
-  /// What the loader does to the process is said before it is done.
-  /// An application which is gone the moment `SIGTERM` arrives (one
-  /// which returns from main on it) takes a line written after the
-  /// signal with it, and the operator finds a restart nothing
-  /// explains.
+  /// A change of a file with two environments and of an environment
+  /// stack. The two entries use the same environment `app/prod`.
+  fn change(exit: ExitOnChange) -> Changed {
+    Changed::new(
+      exit,
+      &Change {
+        loaded: vec![
+          Loaded::Environments {
+            environments: vec!["app/prod".into()],
+          },
+          Loaded::File {
+            filesystem: "app".into(),
+            path: "config.yaml".into(),
+            environments: vec!["app/base".into(), "app/prod".into()],
+          },
+        ],
+        trigger: crate::Trigger::Event,
+      },
+    )
+  }
+
+  /// What the loader does to the process is said, then reported,
+  /// before it is done. An application which is gone the moment
+  /// `SIGTERM` arrives (one which returns from main on it) takes a
+  /// line or a report made after the signal with it, and the
+  /// operator finds a restart nothing explains.
   #[test]
-  fn each_step_is_said_before_it_is_taken() {
+  fn each_step_is_said_and_reported_before_it_is_taken() {
     let grace = Duration::from_secs(30);
+    let changed = change(ExitOnChange::Code(3));
     let steps = |act, process: Steps| {
-      carry_out(act, grace, "Event: app/config.yaml", &process);
+      carry_out(act, grace, &changed, &process);
       process.taken.into_inner()
     };
-    let changed = "say: Loaded Cicada configuration changed (Event: app/config.yaml) | ";
+    let said = "say: Loaded Cicada configuration changed (Event: .env?env=app/prod app/config.yaml?env=app/base+app/prod) | ";
 
-    // A graceful shutdown: the line, the signal, the backstop.
+    // A graceful shutdown: the line, the report, the signal, the
+    // backstop.
     assert_eq!(
       steps(Act::ShutDown(Signal::Term, 3), Steps::default()),
       [
         format!(
-          "{changed}sending SIGTERM for a graceful shutdown (CICADA_EXIT_ON_CHANGE), exiting with code 3 if still running in 30s"
+          "{said}sending SIGTERM for a graceful shutdown (CICADA_EXIT_ON_CHANGE), exiting with code 3 if still running in 30s"
+        ),
+        String::from(
+          "report: send SIGTERM, exit 3 if still running in 30s"
         ),
         String::from("send SIGTERM"),
         String::from("exit 3 in 30s after SIGTERM"),
       ]
     );
-    // A reload: the line, the signal, and the application carries
-    // on (no exit armed).
+    // A reload: the line, the report, the signal, and the
+    // application carries on (no exit armed).
     assert_eq!(
       steps(Act::Reload(Signal::Hup), Steps::default()),
       [
         format!(
-          "{changed}sending SIGHUP for the application to reload (CICADA_EXIT_ON_CHANGE)"
+          "{said}sending SIGHUP for the application to reload (CICADA_EXIT_ON_CHANGE)"
         ),
+        String::from("report: send SIGHUP"),
         String::from("send SIGHUP"),
       ]
     );
-    // The exits: the line, the exit.
+    // The exits: the line, the report, the exit.
     assert_eq!(
       steps(Act::Unhandled(75), Steps::default()),
       [
         format!(
-          "{changed}exiting with code 75 for a restart, the application handles no signal to shut down by (CICADA_EXIT_ON_CHANGE)"
+          "{said}exiting with code 75 for a restart, the application handles no signal to shut down by (CICADA_EXIT_ON_CHANGE)"
         ),
+        String::from("report: exit 75"),
         String::from("exit 75"),
       ]
     );
@@ -475,43 +710,51 @@ mod tests {
       steps(Act::NoGrace(3), Steps::default()),
       [
         format!(
-          "{changed}exiting with code 3 for a restart (CICADA_EXIT_ON_CHANGE, CICADA_EXIT_GRACE_SECS=0)"
+          "{said}exiting with code 3 for a restart (CICADA_EXIT_ON_CHANGE, CICADA_EXIT_GRACE_SECS=0)"
         ),
+        String::from("report: exit 3"),
         String::from("exit 3"),
       ]
     );
     // A change found while the application shuts down: the line
-    // only.
+    // and the report only.
     assert_eq!(
       steps(Act::ShuttingDown(Signal::Term), Steps::default()),
-      [format!(
-        "{changed}SIGTERM went out for an earlier change, the application is shutting down: not sent again (CICADA_EXIT_ON_CHANGE)"
-      )]
+      [
+        format!(
+          "{said}SIGTERM went out for an earlier change, the application is shutting down: not sent again (CICADA_EXIT_ON_CHANGE)"
+        ),
+        String::from(
+          "report: nothing, SIGTERM was sent for an earlier change"
+        ),
+      ]
     );
     assert!(steps(Act::Nothing, Steps::default()).is_empty());
 
     // A signal which can't be sent: the exit takes its place, with
     // the code of the shutdown, or the default one for a reload
-    // signal. No exit is armed after it.
+    // signal, reported as a failure. No exit is armed after it.
     let unsent = || Steps {
       send_fails: true,
       ..Default::default()
     };
     let taken = steps(Act::ShutDown(Signal::Term, 3), unsent());
     assert_eq!(
-      taken[1..],
+      taken[2..],
       [
         "send SIGTERM",
         "say: Failed to send SIGTERM to this process (no such process), exiting with code 3 for a restart (CICADA_EXIT_ON_CHANGE)",
+        "report: exit 3 (failed: failed to send SIGTERM: no such process)",
         "exit 3",
       ]
     );
     let taken = steps(Act::Reload(Signal::Usr1), unsent());
     assert_eq!(
-      taken[1..],
+      taken[2..],
       [
         "send SIGUSR1",
         "say: Failed to send SIGUSR1 to this process (no such process), exiting with code 75 for a restart (CICADA_EXIT_ON_CHANGE)",
+        "report: exit 75 (failed: failed to send SIGUSR1: no such process)",
         "exit 75",
       ]
     );
@@ -524,13 +767,81 @@ mod tests {
       },
     );
     assert_eq!(
-      taken[1..],
+      taken[2..],
       [
         "send SIGINT",
         "exit 3 in 30s after SIGINT",
         "say: Failed to arm the exit after SIGINT (no thread to spare), exiting with code 3 now",
+        "report: exit 3 (failed: failed to arm the exit after SIGINT: no thread to spare)",
         "exit 3",
       ]
+    );
+  }
+
+  /// The loader exits an application that continues to operate at
+  /// the end of its grace period. The report shows an error. As a
+  /// result, the device page shows an application that does not stop
+  /// when it gets its shutdown signal.
+  #[test]
+  fn the_backstop_exit_is_reported_as_a_failure() {
+    let process = Steps::default();
+    let changed = change(ExitOnChange::Code(3));
+    backstop(
+      &process,
+      Duration::from_secs(30),
+      Signal::Term,
+      3,
+      &changed,
+    );
+    assert_eq!(
+      process.taken.into_inner(),
+      [
+        "say: Still running 30s after SIGTERM, exiting with code 3 (CICADA_EXIT_GRACE_SECS)",
+        "report: exit 3 (failed: still running 30s after SIGTERM)",
+        "exit 3",
+      ]
+    );
+    let reports = process.reports.into_inner();
+    assert_eq!(reports[0].duration_ms, 30_000);
+  }
+
+  /// A report identifies the change with the same names as the
+  /// device page: the `cicada://` paths of the entries, their
+  /// mountpoints, and each environment one time. The output of the
+  /// report is the line that the loader wrote to the log.
+  #[test]
+  fn a_report_names_the_change() {
+    let process = Steps::default();
+    let changed = change(ExitOnChange::Signal(Signal::Hup));
+    carry_out(
+      Act::Reload(Signal::Hup),
+      Duration::from_secs(30),
+      &changed,
+      &process,
+    );
+    let reports = process.reports.into_inner();
+    let [report] = reports.as_slice() else {
+      panic!("one report: {reports:?}");
+    };
+    assert_eq!(report.hook, "CICADA_EXIT_ON_CHANGE=SIGHUP");
+    assert_eq!(report.action, "send SIGHUP");
+    assert_eq!(report.trigger, HookTrigger::Sync);
+    assert_eq!(
+      report.mounts,
+      [".env?env=app/prod", "app/config.yaml?env=app/base+app/prod"]
+    );
+    assert_eq!(report.mountpoints, [".env", "app/config.yaml"]);
+    assert_eq!(report.environments, ["app/prod", "app/base"]);
+    assert_eq!((report.attempt, report.max_attempts), (1, 1));
+    assert_eq!(report.duration_ms, 0);
+    assert_eq!(report.error, None);
+    let said = process.taken.into_inner()[0].clone();
+    assert_eq!(report.output.as_deref(), said.strip_prefix("say: "));
+    // The value as the variable spells it: `true` is the default
+    // code.
+    assert_eq!(
+      change(ExitOnChange::Code(ExitOnChange::DEFAULT_CODE)).hook,
+      "CICADA_EXIT_ON_CHANGE=75"
     );
   }
 

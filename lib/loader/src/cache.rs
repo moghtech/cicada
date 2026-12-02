@@ -105,25 +105,16 @@ impl Key {
   /// and Core subscribes the connection to its filesystem /
   /// environments' change events).
   pub(crate) fn mount_info(&self) -> MountInfo {
-    match self {
-      Key::File {
-        filesystem,
-        path,
-        environments,
-      } => MountInfo {
-        filesystem: Some(filesystem.clone()),
-        environments: environments.clone(),
-        kind: MountKind::Loader,
-        mountpoint: format!("{filesystem}/{}", path.display()),
-        rw: false,
-      },
-      Key::Env { environments } => MountInfo {
-        filesystem: None,
-        environments: environments.clone(),
-        kind: MountKind::Loader,
-        mountpoint: String::from(".env"),
-        rw: false,
-      },
+    let filesystem = match self {
+      Key::File { filesystem, .. } => Some(filesystem.clone()),
+      Key::Env { .. } => None,
+    };
+    MountInfo {
+      filesystem,
+      environments: self.environments().to_vec(),
+      kind: MountKind::Loader,
+      mountpoint: self.loaded().mountpoint(),
+      rw: false,
     }
   }
 }

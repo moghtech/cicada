@@ -1,6 +1,10 @@
 use cicada_client::{
   api::write::ReportHookRun,
-  entities::hook_run::{HookRunRecord, HookRunSortBy},
+  entities::hook_run::{
+    HookRunRecord, HookRunSortBy, MAX_HOOK_RUN_ERROR_BYTES,
+    MAX_HOOK_RUN_MOUNT_BYTES, MAX_HOOK_RUN_MOUNTS,
+    MAX_HOOK_RUN_OUTPUT_BYTES, MAX_HOOK_RUN_TEXT_BYTES,
+  },
 };
 use mogh_error::anyhow::Context as _;
 use uuid::Uuid;
@@ -14,25 +18,6 @@ use crate::db::{
     query_dyn, terms_clause,
   },
 };
-
-/// The longest `hook` and `action` a run row stores, in bytes: a
-/// spec can be long, but never needs more than this to recognize.
-/// Longer values are stored cut ([truncate_log_error]'s marker),
-/// never refused: a run report must not bounce on its size.
-pub const MAX_HOOK_RUN_TEXT_BYTES: usize = 2048;
-
-/// The longest `error` a run row stores, like the audit rows'.
-pub const MAX_HOOK_RUN_ERROR_BYTES: usize = 4096;
-
-/// The longest `output` a run row stores: room for an exec's two
-/// streams as the periphery bounds them (4 KiB each).
-pub const MAX_HOOK_RUN_OUTPUT_BYTES: usize = 8192;
-
-/// The most mount (mountpoint, environment) entries a run row
-/// keeps, and the longest entry: a wave never names more mounts
-/// than the device configures.
-pub const MAX_HOOK_RUN_MOUNTS: usize = 64;
-pub const MAX_HOOK_RUN_MOUNT_BYTES: usize = 1024;
 
 impl SortWhitelist for HookRunSortBy {
   fn sort_keys(self) -> SortKeys {
@@ -57,7 +42,9 @@ impl SortWhitelist for HookRunSortBy {
 }
 
 /// Records one hook run the device reported, every field cut to its
-/// bound (see the constants above): telemetry is stored as it fits,
+/// bound (the `MAX_HOOK_RUN_*` constants of
+/// [cicada_client::entities::hook_run], cut with
+/// [truncate_log_error]'s marker): telemetry is stored as it fits,
 /// never refused on its size. The insert then cuts the device's log
 /// to its `cap` newest rows (the `device_log_retention_cap` core
 /// config; 0 caps nothing), one index probe on the device's own

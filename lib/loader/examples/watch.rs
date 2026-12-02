@@ -27,6 +27,10 @@
 //! is. With `WATCH_NO_LOGGER=true` the example installs no logger,
 //! as an application without `tracing` (the loader then says on
 //! stderr why it exits the process).
+//!
+//! With `WATCH_TERM_IGNORE=true`, the example has a `SIGTERM` handler
+//! but does not stop when it gets the signal. The loader then exits
+//! the process at the end of `CICADA_EXIT_GRACE_SECS`.
 
 // An example links every dependency of the crate; the lint is per
 // target.
@@ -99,6 +103,8 @@ fn main() -> anyhow::Result<()> {
     .transpose()?;
   let reload_on_hup =
     std::env::var("WATCH_RELOAD_ON_HUP").is_ok_and(|v| v == "true");
+  let term_ignored =
+    std::env::var("WATCH_TERM_IGNORE").is_ok_and(|v| v == "true");
   if let Some(code) = term_exit_code
     && std::env::var("WATCH_TERM_EXIT_AT_ONCE")
       .is_ok_and(|v| v == "true")
@@ -108,7 +114,7 @@ fn main() -> anyhow::Result<()> {
   #[cfg(unix)]
   {
     // SAFETY: handlers that only set a flag.
-    if term_exit_code.is_some() {
+    if term_exit_code.is_some() || term_ignored {
       unsafe {
         libc::signal(
           libc::SIGTERM,
@@ -137,6 +143,10 @@ fn main() -> anyhow::Result<()> {
   println!("watching for changes...");
   loop {
     if TERM.swap(false, Ordering::SeqCst) {
+      if term_ignored {
+        println!("[signal] SIGTERM, ignored");
+        continue;
+      }
       let code = term_exit_code.unwrap_or(0);
       println!("[signal] SIGTERM, exiting with code {code}");
       std::process::exit(code);

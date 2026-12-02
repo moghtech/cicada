@@ -128,7 +128,7 @@ export function HookRunsTable({
               <Tooltip
                 label={
                   row.original.trigger === Types.HookTrigger.Sync
-                    ? "A sync pass wrote different bytes to the mount."
+                    ? "A sync pass found different contents for the mount."
                     : "Core pushed a change event for a FUSE mount."
                 }
                 openDelay={500}

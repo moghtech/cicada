@@ -197,6 +197,13 @@ CICADA_SIGNAL_ON_CHANGE=SIGHUP
 # process with the code itself. 0 skips the signal and exits at once.
 # Default: 30
 CICADA_EXIT_GRACE_SECS=30
+# The loader sends a report to Cicada about what CICADA_EXIT_ON_CHANGE
+# does for each change. The device page shows the reports in the Hook
+# Runs section. The report goes out before the signal or the exit. As
+# a result, the restart also waits for the response of Cicada. Set to
+# true to stop the reports.
+# Default: false
+CICADA_DISABLE_HOOK_REPORTS=false
 # How long a burst of change notifications settles before the loaded
 # entries are re-fetched, in milliseconds. Default: 500
 CICADA_SYNC_DEBOUNCE_MS=500

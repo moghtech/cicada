@@ -96,7 +96,9 @@
 //! for restart-managed containers, and logs why first: a warning,
 //! or a line on stderr when the application's `tracing` subscriber
 //! does not take it (none installed yet, this crate's target left
-//! out). Everything loaded stays cached for the process lifetime,
+//! out). Before the signal or the exit, the loader also sends a
+//! report to Cicada for the Hook Runs section of the device page.
+//! Everything loaded stays cached for the process lifetime,
 //! so the background can compare and declare it, unless Core
 //! refuses it on a refresh (see [load]).
 //!

@@ -30,6 +30,7 @@ mod core_tests;
 pub mod link;
 mod onboard;
 mod recover;
+mod report;
 pub mod rotation;
 mod shutdown;
 

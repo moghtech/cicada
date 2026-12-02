@@ -19,15 +19,17 @@ pub(super) async fn hook_runs_suite() {
       read::ListHookRuns,
       write::{CreateDevice, ReportHookRun},
     },
-    entities::hook_run::{HookRunSortBy, HookTrigger},
+    entities::hook_run::{
+      HookRunSortBy, HookTrigger, MAX_HOOK_RUN_MOUNT_BYTES,
+      MAX_HOOK_RUN_MOUNTS, MAX_HOOK_RUN_OUTPUT_BYTES,
+      MAX_HOOK_RUN_TEXT_BYTES,
+    },
   };
   use mogh_resolver::Resolve as _;
 
   use crate::api::write::WriteRequest;
   use crate::auth::middleware::Client;
   use crate::db::query::hook_run::{
-    MAX_HOOK_RUN_MOUNT_BYTES, MAX_HOOK_RUN_MOUNTS,
-    MAX_HOOK_RUN_OUTPUT_BYTES, MAX_HOOK_RUN_TEXT_BYTES,
     prune_hook_runs_before, prune_hook_runs_over_cap,
   };
 

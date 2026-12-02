@@ -43,6 +43,12 @@ struct WatchOptions {
   no_logger: bool,
   /// The example handles `SIGHUP` by loading every path again.
   reload_on_hup: bool,
+  /// The example handles `SIGTERM`, and keeps running.
+  term_ignored: bool,
+  /// `CICADA_EXIT_GRACE_SECS`.
+  exit_grace_secs: Option<u64>,
+  /// `CICADA_DISABLE_HOOK_REPORTS=true`.
+  disable_hook_reports: bool,
   /// The arguments of the example in place of the default ones
   /// (the file, the environment stack and the `cicada://` path).
   args: Option<&'static [&'static str]>,
@@ -105,6 +111,15 @@ impl Watch {
     }
     if options.reload_on_hup {
       command.env("WATCH_RELOAD_ON_HUP", "true");
+    }
+    if options.term_ignored {
+      command.env("WATCH_TERM_IGNORE", "true");
+    }
+    if let Some(secs) = options.exit_grace_secs {
+      command.env("CICADA_EXIT_GRACE_SECS", secs.to_string());
+    }
+    if options.disable_hook_reports {
+      command.env("CICADA_DISABLE_HOOK_REPORTS", "true");
     }
     process::die_with_parent(&mut command);
     Watch {
@@ -254,6 +269,27 @@ fn loads_and_follows_changes() {
       .find(|device| device["name"] == name)
       .cloned()
   };
+  // The hook runs the device reported, the newest first. The loader
+  // reports before it signals or exits: they are there when its
+  // effect is.
+  let hook_runs = |name: &str| -> Vec<Value> {
+    device(name)
+      .and_then(|d| {
+        core
+          .read_raw("ListHookRuns", json!({ "device": d["id"] }))
+          .ok()
+      })
+      .and_then(|runs| runs.as_array().cloned())
+      .unwrap_or_default()
+  };
+  let names = |run: &Value, field: &str| -> Vec<String> {
+    run[field]
+      .as_array()
+      .into_iter()
+      .flatten()
+      .filter_map(|name| name.as_str().map(String::from))
+      .collect()
+  };
 
   // ==== the first load ====
   let watch = Watch::start(
@@ -380,6 +416,24 @@ fn loads_and_follows_changes() {
     code == Some(75) && exiting.log().contains("handles no signal"),
     || format!("{code:?}\n{}", tail(exiting.log())),
   );
+  let runs = hook_runs("loader-exit");
+  checks.check(
+    "the loader reported the exit for the device page's hook runs, with the changed entries",
+    runs.len() == 1 && {
+      let run = &runs[0];
+      run["hook"] == "CICADA_EXIT_ON_CHANGE=75"
+        && run["action"] == "exit 75"
+        && run["trigger"] == "Sync"
+        && run["error"].is_null()
+        && run["output"]
+          .as_str()
+          .is_some_and(|output| output.contains("handles no signal"))
+        && names(run, "mounts").contains(&".env?env=app/prod".into())
+        && names(run, "mountpoints").contains(&".env".into())
+        && names(run, "environments") == ["app/prod"]
+    },
+    || format!("{runs:#?}"),
+  );
   drop(exiting);
 
   // ==== exit on change, gracefully: the app handles SIGTERM ====
@@ -418,6 +472,15 @@ fn loads_and_follows_changes() {
       && log.contains("[signal] SIGTERM")
       && log.contains("sending SIGTERM for a graceful shutdown"),
     || format!("{code:?}\n{}", tail(log.clone())),
+  );
+  let runs = hook_runs("loader-graceful");
+  checks.check(
+    "the loader reported the SIGTERM, and nothing more for a graceful shutdown",
+    runs.len() == 1
+      && runs[0]["action"]
+        == "send SIGTERM, exit 75 if still running in 30s"
+      && runs[0]["error"].is_null(),
+    || format!("{runs:#?}"),
   );
   drop(graceful);
 
@@ -468,6 +531,7 @@ fn loads_and_follows_changes() {
     WatchOptions {
       exit_on_change: Some("true"),
       no_logger: true,
+      disable_hook_reports: true,
       ..Default::default()
     },
   );
@@ -497,7 +561,64 @@ fn loads_and_follows_changes() {
       && log.contains("handles no signal"),
     || format!("{code:?}\n{}", tail(log.clone())),
   );
+  let runs = hook_runs("loader-unlogged");
+  checks.check(
+    "CICADA_DISABLE_HOOK_REPORTS=true: the loader reports nothing",
+    device("loader-unlogged").is_some() && runs.is_empty(),
+    || format!("{runs:#?}"),
+  );
   drop(unlogged);
+
+  // ==== exit on change, the app stays up after SIGTERM: the backstop ====
+  let mut stuck = Watch::start(
+    &core,
+    "loader-stuck",
+    &onboarding_key,
+    WatchOptions {
+      exit_on_change: Some("true"),
+      term_ignored: true,
+      exit_grace_secs: Some(2),
+      ..Default::default()
+    },
+  );
+  let loaded = wait::until(90 * SECS, SECS / 2, || {
+    stuck.log().contains("watching for changes").then_some(())
+  });
+  checks.check(
+    "the stuck run loads and watches",
+    loaded.is_some(),
+    || tail(stuck.log()),
+  );
+  core
+    .write_raw(
+      "UpdateSecretData",
+      json!({ "id": db_password, "data": "pw4d", "checkpoint_name": null, "checkpoint_description": null }),
+    )
+    .unwrap();
+  let code = stuck.wait_exit(60 * SECS);
+  let log = stuck.log();
+  checks.check(
+    "an application still running at the end of CICADA_EXIT_GRACE_SECS is exited with 75",
+    code == Some(75)
+      && log.contains("[signal] SIGTERM, ignored")
+      && log.contains("Still running 2s after SIGTERM"),
+    || format!("{code:?}\n{}", tail(log.clone())),
+  );
+  let runs = hook_runs("loader-stuck");
+  checks.check(
+    "the loader reported the SIGTERM, then the exit after the grace as an error",
+    runs.len() == 2 && {
+      // The newest first.
+      let (exit, signal) = (&runs[0], &runs[1]);
+      signal["action"] == "send SIGTERM, exit 75 if still running in 2s"
+        && signal["error"].is_null()
+        && exit["action"] == "exit 75"
+        && exit["error"] == "still running 2s after SIGTERM"
+        && exit["duration_ms"] == 2000
+    },
+    || format!("{runs:#?}"),
+  );
+  drop(stuck);
 
   // ==== a reload signal: the app reloads in place and keeps running ====
   let mut reloading = Watch::start(
@@ -541,6 +662,17 @@ fn loads_and_follows_changes() {
     }) && reloading.running()
       && reloading.log().contains("sending SIGHUP"),
     || tail(reloading.log()),
+  );
+  let runs = hook_runs("loader-reload");
+  checks.check(
+    "the loader reported the SIGHUP, and the application kept running",
+    !runs.is_empty()
+      && runs.iter().all(|run| {
+        run["hook"] == "CICADA_EXIT_ON_CHANGE=SIGHUP"
+          && run["action"] == "send SIGHUP"
+          && run["error"].is_null()
+      }),
+    || format!("{runs:#?}"),
   );
   drop(reloading);
 

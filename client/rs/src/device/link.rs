@@ -214,6 +214,23 @@ impl Link {
     self.block_on_request(conn.write(request))
   }
 
+  /// Does [Self::write] if a connection is stored. If no connection
+  /// is stored, gives back the request. The link did not send it,
+  /// and the caller can send it through HTTP.
+  pub(crate) fn write_connected<T>(
+    &self,
+    request: T,
+  ) -> Result<anyhow::Result<T::Response>, T>
+  where
+    T: Serialize + CicadaWriteRequest,
+    T::Response: DeserializeOwned,
+  {
+    match self.connection() {
+      Some(conn) => Ok(self.block_on_request(conn.write(request))),
+      None => Err(request),
+    }
+  }
+
   /// Runs the request future on the runtime from this (non-async)
   /// thread, bounded by the request timeout.
   fn block_on_request<R>(
@@ -283,9 +300,19 @@ impl Link {
   }
 
   /// Closes the live connection, if any. The supervisor reconnects
-  /// unless its shutdown was triggered.
+  /// unless its shutdown was triggered. The link removes the
+  /// connection immediately. Until a new connection comes, a request
+  /// after the close gives an error immediately. A request does not
+  /// wait on a closed connection. The runtime of that connection can
+  /// stop before the supervisor removes it.
   pub fn close(&self) {
-    if let Some(conn) = self.connection() {
+    let conn = self
+      .connection
+      .write()
+      .unwrap_or_else(|e| e.into_inner())
+      .take();
+    self.connected.send_replace(false);
+    if let Some(conn) = conn {
       conn.close();
     }
   }

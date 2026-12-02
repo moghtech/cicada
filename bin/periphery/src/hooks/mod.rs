@@ -28,7 +28,9 @@ use std::{
 use cicada_client::{
   api::{write::ReportHookRun, ws::MountKind},
   device::Shutdown,
-  entities::filesystem::FilesystemId,
+  entities::{
+    filesystem::FilesystemId, hook_run::MAX_HOOK_RUN_OUTPUT_BYTES,
+  },
 };
 use futures_util::FutureExt as _;
 use tokio::{sync::Notify, task::JoinSet, time::Instant};
@@ -246,8 +248,12 @@ struct OutputLines {
 
 impl RunOutput {
   /// How much output one run keeps: past it, lines are dropped
-  /// with a marker (Core bounds what it stores once more).
-  const LIMIT: usize = 8 * 1024;
+  /// with [Self::DROPPED]. The full text with the marker fits the
+  /// output limit of Cicada. As a result, Cicada does not cut a
+  /// report in the middle of a line.
+  const LIMIT: usize = MAX_HOOK_RUN_OUTPUT_BYTES;
+  /// The last line of an output that was cut.
+  const DROPPED: &str = "… (more output dropped)";
 
   pub fn new() -> RunOutput {
     RunOutput::default()
@@ -260,12 +266,15 @@ impl RunOutput {
     if output.truncated {
       return;
     }
-    if output.bytes + line.len() > Self::LIMIT {
+    // Each line costs its newline in the joined text too, and room
+    // stays for the marker.
+    let cost = line.len() + 1;
+    if output.bytes + cost > Self::LIMIT - Self::DROPPED.len() {
       output.truncated = true;
-      output.lines.push(String::from("… (more output dropped)"));
+      output.lines.push(String::from(Self::DROPPED));
       return;
     }
-    output.bytes += line.len();
+    output.bytes += cost;
     output.lines.push(line);
   }
 
@@ -286,24 +295,16 @@ impl RunOutput {
 type ReportFn = Arc<dyn Fn(ReportHookRun) + Send + Sync>;
 
 /// Ships one finished run to Core (`ReportHookRun`), for the device
-/// page's hook log: fire and forget on a blocking task (the Api
-/// calls block, and the dispatcher loop must not). A failed report
-/// is logged and dropped — the periphery's own log keeps the full
+/// page's hook log: fire and forget on a blocking task (the request
+/// blocks, and the dispatcher loop must not). A failed report is
+/// logged and dropped — the periphery's own log keeps the full
 /// story, and the next run reports again. An older Core that does
-/// not know the request fails the same, harmless way.
+/// not know the request fails the same, harmless way. The device
+/// picks the transport (refer to
+/// [cicada_client::device::Device::report_hook_run]).
 fn report_to_core(report: ReportHookRun) {
   tokio::task::spawn_blocking(move || {
-    let api =
-      crate::api::Api::new(crate::options::unbound_transport());
-    if let Err(e) = api.write_discarding(report) {
-      if crate::api::core_unreachable(&e) {
-        debug!(
-          "[HOOK] Failed to report the hook run to Core: Core is unreachable | {e:#}"
-        );
-      } else {
-        warn!("[HOOK] Failed to report the hook run to Core | {e:#}");
-      }
-    }
+    crate::device().report_hook_run(report);
   });
 }
 
@@ -1786,5 +1787,35 @@ mod tests {
       change.to_string(),
       "app (/run/cicada/app/.env), db (/run/cicada/db/.env)"
     );
+  }
+
+  /// The output of a run that prints too much stops at a full line
+  /// and ends with the marker. The full text with the marker fits
+  /// the limit of Cicada. As a result, Cicada does not cut it again
+  /// in the middle of a line.
+  #[test]
+  fn run_output_fits_what_core_stores() {
+    let output = RunOutput::new();
+    for _ in 0..1000 {
+      output.push("x".repeat(99));
+    }
+    let text = output.text().unwrap();
+    assert!(
+      text.len() <= MAX_HOOK_RUN_OUTPUT_BYTES,
+      "{}",
+      text.len()
+    );
+    assert!(text.ends_with(&format!("\n{}", RunOutput::DROPPED)));
+    assert!(text.lines().all(|line| {
+      line.len() == 99 || line == RunOutput::DROPPED
+    }));
+    // A line past the limit by itself: only the marker.
+    let output = RunOutput::new();
+    output.push("x".repeat(MAX_HOOK_RUN_OUTPUT_BYTES));
+    assert_eq!(output.text().as_deref(), Some(RunOutput::DROPPED));
+    // An output in the limit stays as it is.
+    let output = RunOutput::new();
+    output.push("exited 0");
+    assert_eq!(output.text().as_deref(), Some("exited 0"));
   }
 }

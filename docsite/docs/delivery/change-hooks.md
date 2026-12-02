@@ -375,6 +375,8 @@ hooks = [
 
 Periphery reports each hook run to Cicada Core immediately after it finishes. The device page lists the runs in its **Hook Runs** section, including the trigger, the changed mounts, and any outputs or errors. The reported text is redacted like Periphery's own log lines. The output of an `exec=` command is whatever the command printed, so a script that prints secret values shows them to every holder of `device:read`.
 
+An application using the [loader](./application-loader.md) also sends hook run reports for `CICADA_EXIT_ON_CHANGE`, one for each change. Refer to [Change notifications](./application-loader.md#change-notifications).
+
 :::warning
 The output of an `exec=` command is recorded here, so a script that prints secret values shows them to every holder of `device:read`. Set `disable_hook_reports = true` on Periphery (`CICADA_DISABLE_HOOK_REPORTS`) to turn the reports off.
 :::

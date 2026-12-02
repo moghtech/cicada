@@ -2997,7 +2997,11 @@ export type ListGroupsResponse = GroupEntity[];
 
 /** What reported the change a hook ran for. */
 export enum HookTrigger {
-	/** A sync pass wrote different bytes to the mount's target. */
+	/**
+	 * A sync pass found different contents. A periphery writes them
+	 * to the target of the mount. A loader keeps them for its
+	 * application.
+	 */
 	Sync = "Sync",
 	/**
 	 * Core pushed a change event for a FUSE mount, which serves its
@@ -3010,13 +3014,14 @@ export enum HookTrigger {
  * One run of a device's change hook: a periphery reports each
  * attempt to Core right after it finishes
  * ([crate::api::write::ReportHookRun]), and the device page lists
- * them ([crate::api::read::ListHookRuns]). The record carries what
- * the periphery's own log line says about the run: the hook (its
- * spec with credentials redacted), the action, the change it ran
- * for, how long it took, what it reported while it ran, and what
- * it failed with. Rows are deleted with their device, and pruned
- * to the Core config's `device_log_retention_cap` /
- * `device_log_retention_days`.
+ * them ([crate::api::read::ListHookRuns]). An application loader
+ * sends a report for each change before the signal or exit of
+ * `CICADA_EXIT_ON_CHANGE`. The record carries what the device's own
+ * log line says about the run: the hook (its spec with credentials
+ * redacted), the action, the change it ran for, how long it took,
+ * what it reported while it ran, and what it failed with. Rows are
+ * deleted with their device, and pruned to the Core config's
+ * `device_log_retention_cap` / `device_log_retention_days`.
  */
 export interface HookRunRecord {
 	/** The unique hook run id */
@@ -3025,14 +3030,19 @@ export interface HookRunRecord {
 	device: DeviceId;
 	/**
 	 * The hook, as the device's config spells it with credentials
-	 * redacted (the spec `mounts|action=target|...`).
+	 * redacted (the spec `mounts|action=target|...`). For a loader,
+	 * the hook is the setting, for example
+	 * `CICADA_EXIT_ON_CHANGE=SIGHUP`.
 	 */
 	hook: string;
 	/** What the action did, one line, eg. `container restart app`. */
 	action: string;
 	/** What reported the change the hook ran for. */
 	trigger: HookTrigger;
-	/** The changed mounts' names. */
+	/**
+	 * The changed mounts' names. For a loader, the names are the
+	 * `cicada://` paths of the changed entries, without the scheme.
+	 */
 	mounts: string[];
 	/** The changed mounts' mountpoints, parallel to `mounts`. */
 	mountpoints: string[];
@@ -8501,14 +8511,16 @@ export interface RenewApiTokenResponse {
 }
 
 /**
- * Record one finished change hook run of the calling device, which
- * the device page's hook log lists ([ListHookRuns]). A periphery
+ * Record one change hook run of the calling device, which the
+ * device page's hook log lists ([ListHookRuns]). A periphery
  * reports each attempt right after it finishes (its
- * `disable_hook_reports` config turns that off). Device clients
- * only; the run is recorded against the device the request
- * authenticated as, no id is taken. Over-long fields and lists are
- * stored cut rather than refused, telemetry never bouncing on its
- * size. The run is not recorded to the audit trail: the hook run
+ * `disable_hook_reports` config turns that off). An application
+ * loader sends a report for each change before the signal or exit
+ * of `CICADA_EXIT_ON_CHANGE` (`CICADA_DISABLE_HOOK_REPORTS` stops
+ * these reports). Device clients only; the run is recorded against
+ * the device the request authenticated as, no id is taken.
+ * Over-long fields and lists are stored cut rather than refused,
+ * telemetry never bouncing on its size. The run is not recorded to the audit trail: the hook run
  * log is its own record, pruned to the Core config's
  * `device_log_retention_cap` / `device_log_retention_days`.
  * Response: [ReportHookRunResponse].
@@ -8518,14 +8530,19 @@ export interface RenewApiTokenResponse {
 export interface ReportHookRun {
 	/**
 	 * The hook, as the device's config spells it with credentials
-	 * redacted (the spec `mounts|action=target|...`).
+	 * redacted (the spec `mounts|action=target|...`). For a loader,
+	 * the hook is the setting, for example
+	 * `CICADA_EXIT_ON_CHANGE=SIGHUP`.
 	 */
 	hook: string;
 	/** What the action did, one line, eg. `container restart app`. */
 	action: string;
 	/** What reported the change the hook ran for. */
 	trigger: HookTrigger;
-	/** The changed mounts' names. */
+	/**
+	 * The changed mounts' names. For a loader, the names are the
+	 * `cicada://` paths of the changed entries, without the scheme.
+	 */
 	mounts?: string[];
 	/** The changed mounts' mountpoints, parallel to `mounts`. */
 	mountpoints?: string[];

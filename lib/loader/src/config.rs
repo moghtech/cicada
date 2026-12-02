@@ -174,6 +174,15 @@ pub struct Env {
   /// skips the signal and exits at once. Default: `30`.
   #[serde(default = "default_exit_grace_secs")]
   pub cicada_exit_grace_secs: u64,
+  /// For each change, the loader sends a report to Cicada about what
+  /// [Self::cicada_exit_on_change] does. Periphery sends the same
+  /// reports for its change hooks. The device page shows the reports
+  /// in the Hook Runs section. The loader sends a report before the
+  /// signal or the exit. As a result, the restart also waits for the
+  /// response of Cicada. Set this to `true` to stop the reports.
+  /// Default: `false`.
+  #[serde(default, deserialize_with = "deserialize_flag")]
+  pub cicada_disable_hook_reports: bool,
   /// How long a burst of change notifications settles before the
   /// loaded entries are re-fetched. Default: `500`.
   #[serde(default = "default_sync_debounce_ms")]
@@ -551,6 +560,10 @@ impl std::fmt::Debug for Env {
       .field("cicada_exit_on_change", &self.cicada_exit_on_change)
       .field("cicada_signal_on_change", &self.cicada_signal_on_change)
       .field("cicada_exit_grace_secs", &self.cicada_exit_grace_secs)
+      .field(
+        "cicada_disable_hook_reports",
+        &self.cicada_disable_hook_reports,
+      )
       .field("cicada_sync_debounce_ms", &self.cicada_sync_debounce_ms)
       .field("cicada_sync_interval", &self.cicada_sync_interval)
       .finish()
@@ -743,6 +756,7 @@ mod tests {
     assert_eq!(env.cicada_sync_debounce_ms, 500);
     assert_eq!(env.cicada_exit_on_change, ExitOnChange::Off);
     assert_eq!(env.cicada_exit_grace_secs, 30);
+    assert!(!env.cicada_disable_hook_reports);
     assert!(!env.background_implied());
     assert_eq!(env.sync_interval().unwrap(), None);
     let config = env.device_config().unwrap();
@@ -881,6 +895,7 @@ mod tests {
       ("CICADA_TLS_INSECURE_SKIP_VERIFY", ""),
       ("CICADA_PRIVATE_KEY", ""),
       ("CICADA_EXIT_ON_CHANGE", ""),
+      ("CICADA_DISABLE_HOOK_REPORTS", ""),
     ]);
     assert_eq!(parsed.cicada_connect_timeout_secs, 5);
     assert_eq!(parsed.cicada_request_timeout_secs, 10);
@@ -890,6 +905,7 @@ mod tests {
     assert!(!parsed.cicada_tls_insecure_skip_verify);
     assert_eq!(parsed.cicada_private_key, default_private_key());
     assert_eq!(parsed.cicada_exit_on_change, ExitOnChange::Off);
+    assert!(!parsed.cicada_disable_hook_reports);
     // Lowercase names are read too (envy's rule), others ignored.
     let parsed = env(&[
       ("cicada_address", "https://cicada.example.com"),
@@ -917,10 +933,17 @@ mod tests {
       ("no", false),
       ("off", false),
     ] {
-      let parsed =
-        env(&[core, ("CICADA_TLS_INSECURE_SKIP_VERIFY", raw)]);
+      let parsed = env(&[
+        core,
+        ("CICADA_TLS_INSECURE_SKIP_VERIFY", raw),
+        ("CICADA_DISABLE_HOOK_REPORTS", raw),
+      ]);
       assert_eq!(
         parsed.cicada_tls_insecure_skip_verify, expected,
+        "{raw}"
+      );
+      assert_eq!(
+        parsed.cicada_disable_hook_reports, expected,
         "{raw}"
       );
     }

@@ -407,14 +407,16 @@ pub struct SendDeviceCommandResponse {
 )]
 pub fn report_hook_run() {}
 
-/// Record one finished change hook run of the calling device, which
-/// the device page's hook log lists ([ListHookRuns]). A periphery
+/// Record one change hook run of the calling device, which the
+/// device page's hook log lists ([ListHookRuns]). A periphery
 /// reports each attempt right after it finishes (its
-/// `disable_hook_reports` config turns that off). Device clients
-/// only; the run is recorded against the device the request
-/// authenticated as, no id is taken. Over-long fields and lists are
-/// stored cut rather than refused, telemetry never bouncing on its
-/// size. The run is not recorded to the audit trail: the hook run
+/// `disable_hook_reports` config turns that off). An application
+/// loader sends a report for each change before the signal or exit
+/// of `CICADA_EXIT_ON_CHANGE` (`CICADA_DISABLE_HOOK_REPORTS` stops
+/// these reports). Device clients only; the run is recorded against
+/// the device the request authenticated as, no id is taken.
+/// Over-long fields and lists are stored cut rather than refused,
+/// telemetry never bouncing on its size. The run is not recorded to the audit trail: the hook run
 /// log is its own record, pruned to the Core config's
 /// `device_log_retention_cap` / `device_log_retention_days`.
 /// Response: [ReportHookRunResponse].
@@ -428,13 +430,16 @@ pub fn report_hook_run() {}
 #[error(mogh_error::Error)]
 pub struct ReportHookRun {
   /// The hook, as the device's config spells it with credentials
-  /// redacted (the spec `mounts|action=target|...`).
+  /// redacted (the spec `mounts|action=target|...`). For a loader,
+  /// the hook is the setting, for example
+  /// `CICADA_EXIT_ON_CHANGE=SIGHUP`.
   pub hook: String,
   /// What the action did, one line, eg. `container restart app`.
   pub action: String,
   /// What reported the change the hook ran for.
   pub trigger: HookTrigger,
-  /// The changed mounts' names.
+  /// The changed mounts' names. For a loader, the names are the
+  /// `cicada://` paths of the changed entries, without the scheme.
   #[serde(default)]
   pub mounts: Vec<String>,
   /// The changed mounts' mountpoints, parallel to `mounts`.
