@@ -333,7 +333,7 @@ The command is passed environment variables specific to the sync or event that t
 
 ## When hooks run
 
-A hook runs when a there are changes to the data served through the mount. For **environment mounts**, this includes changes to any secret in the environment chain, including secrets which come from parent environments and external mappings. A mount with `keys=` changes only for the secrets that `keys=` names: refer to [Limit a hook to some secrets](#limit-a-hook-to-some-secrets). For **filesystem mounts**, both changes to the filesystem contents inline as well as rotations of any referenced secrets trigger a hook run. Any detected changes are coalesced per hook run with a debounce interval, so many changes made closely together won't trigger rapid fire hook runs. Failed hook runs are retried with backoff.
+A hook runs when a there are changes to the data served through the mount. For **environment mounts**, this includes changes to any secret in the environment chain, including secrets which come from parent environments and external mappings. A mount with `keys=` changes only for the secrets that `keys=` names: refer to [Limit a hook to specific secrets](#limit-a-hook-to-specific-secrets). For **filesystem mounts**, both changes to the filesystem contents inline as well as rotations of any referenced secrets trigger a hook run. Any detected changes are coalesced per hook run with a debounce interval, so many changes made closely together won't trigger rapid fire hook runs. Failed hook runs are retried with backoff.
 
 ```mermaid
 flowchart LR
