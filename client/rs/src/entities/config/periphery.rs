@@ -202,383 +202,98 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub key_rotation_interval: String,
 
-  /// Specify environment mounts: the secrets of one or more
-  /// environments written to a directory holding one file per
-  /// secret, or to a file in `.env` syntax, using
-  /// `environment_names|mount=/path/to/directory|uid=$UID|sync=60`
-  /// syntax.
-  ///
-  /// Before the first `|`, one or more environments (by id or path,
-  /// eg. `app/prod`) separated by `,`. They are merged by Core in
-  /// order, so when several hold the same secret name, the later
-  /// environment wins. A child environment inherits its parents
-  /// (`app/prod` already covers `app`), and entries resolved
-  /// through the environments' secret mappings are included, local
-  /// secrets taking priority. The device must be granted read on
-  /// every listed environment.
-  ///
-  /// After the environments, the order of the parameters does not
-  /// matter:
-  /// - `kind` (or `format`): the layout. `dir` (default) writes a
-  ///   directory with one file per secret, named after the secret
-  ///   and holding its value verbatim (no trailing newline,
-  ///   descriptions dropped): the layout of docker secrets and
-  ///   Kubernetes secret volumes. Secrets whose name is not a plain
-  ///   file name (contains `/`, is `.` or `..`) are folded with `_`
-  ///   (`app/db` lands at `app_db`); a folded name colliding with
-  ///   another secret's is skipped with a warning. `env` writes one
-  ///   file in `.env` syntax, secret descriptions as `#` comments
-  ///   above their entries. `kubernetes`
-  ///   writes the secrets into a Kubernetes `Secret` object through
-  ///   the cluster's API (the `kubernetes_*` fields), one key per
-  ///   secret: `secret=` names it (default: the environments,
-  ///   `app/prod` → `app-prod`), `namespace=` places it (default:
-  ///   `kubernetes_namespace`, else the pod's own), `secret_type=`
-  ///   sets its type (default `Opaque`). Such a mount takes no
-  ///   `mount`, `uid`, `gid`, `mode` or `clear`: the Secret is left
-  ///   in place on shutdown. A Secret that exists without the label
-  ///   `app.kubernetes.io/managed-by=cicada-periphery` is never
-  ///   rewritten, and secrets whose name is not a Secret key
-  ///   (alphanumerics, `-`, `_` and `.`) are folded with `_` the
-  ///   same way, a collision with another secret's skipped with a
-  ///   warning.
-  /// - `mount` (or `local`): the directory to fill, or with
-  ///   `kind=file` the file to write. Periphery removes each file in
-  ///   the directory that is not a secret of the mount. For a
-  ///   directory on a tmpfs that is not in `$default_mount_root`,
-  ///   the first sync examines the files with contents that are
-  ///   there. If one
-  ///   of them does not have the name of a secret of the mount,
-  ///   Periphery rejects the mount and removes no file. After a
-  ///   sync that finds no such file, Periphery writes the record
-  ///   `.<name>.cicada-mount` adjacent to the directory. With the
-  ///   record, a subsequent start does not examine the directory.
-  ///   It removes the file of a deleted secret, and it clears the
-  ///   files if Cicada rejects the mount. Periphery clears an env
-  ///   file (`kind=file`) that is not in `$default_mount_root` only
-  ///   after one of its syncs wrote the file. Relative
-  ///   paths are relative to `$default_mount_root`. When omitted,
-  ///   one environment nests
-  ///   by its path: the directory `$default_mount_root/app/prod/`,
-  ///   or the file `$default_mount_root/app/prod/.env` with
-  ///   `kind=file` (the env file lives in its own directory so it
-  ///   can be bind mounted without exposing the mount root).
-  ///   Several join their paths with `-`, each `/` becoming `-`
-  ///   (`app/prod,app2/prod` →
-  ///   `$default_mount_root/app-prod-app2-prod/`), so set `mount`
-  ///   for those. Periphery rejects a mount that is in the
-  ///   directory of a different mount. The default directory of
-  ///   `app/prod` is in the default directory of `app`: if a device
-  ///   mounts the two environments, set `mount` for `app/prod`.
-  ///   The
-  ///   mountpoint may not be the mount root itself or one of its
-  ///   parents, and an absolute one may not contain `..`. The
-  ///   target is RAM backed, the same as the target of a
-  ///   `kind=tmpfs` filesystem mount. Periphery mounts a tmpfs on
-  ///   a directory that is not on a tmpfs, for which root or
-  ///   `CAP_SYS_ADMIN` is necessary. Applications then do not see
-  ///   the files that the directory had. An env file (`kind=file`)
-  ///   must be in a directory on a tmpfs. Periphery writes no secret
-  ///   to a disk.
-  /// - `uid` / `gid`: owner of the file(s). Defaults to the
-  ///   periphery user, `gid` inherits `uid`.
-  /// - `mode` (or `perm`): octal mode of the file(s), default
-  ///   `0400`, read only for the owner as on a read-only filesystem
-  ///   mount. With `kind=dir` the directory gets `0500`, opened
-  ///   to `0550` / `0555` when the mode lets the group / others
-  ///   read the files (eg. `mode=0444` for docker-secrets-like
-  ///   files).
-  /// - `keys` (or `key`): the names of the secrets that the mount
-  ///   gets, with `,` between two names. Periphery reads only these
-  ///   secrets from Cicada. Without `keys`, the mount gets each
-  ///   secret of the environments. A change of a secret
-  ///   that `keys` does not name does not change the mount, and no
-  ///   change hook runs for it. If the environments do not have one
-  ///   of the secrets, Periphery clears the mount until the secret
-  ///   is there. A Periphery that starts in this condition does not
-  ///   write the ready marker. With `kind=dir` and
-  ///   `kind=kubernetes`, two names that get the same file or the
-  ///   same key are an error.
-  /// - `sync` (or `interval`): how often the secrets are
-  ///   re-fetched, like the filesystem `sync` parameter
-  ///   (default: `default_sync_interval`).
-  /// - `clear`: whether the file contents are cleared (truncated)
-  ///   on shutdown, like the filesystem `clear` parameter. Set
-  ///   `clear=false` to keep the secrets available across periphery
-  ///   restarts (default: `true`).
-  ///
-  /// Periphery rejects a spec that it cannot read. Such a spec has
-  /// a parameter that is not for its mount, a parameter with no `=`,
-  /// a parameter two times, or an incorrect value. The mount then does not
-  /// start. The cause goes to the log and to the refused marker, and
-  /// Periphery does not write the ready marker.
-  ///
-  /// When passing environment mounts through the
-  /// `CICADA_ENVIRONMENTS` env var, separate the specs with `;`
-  /// (or newlines).
+  /// Environment mounts. Periphery writes the secrets of one or more
+  /// environments on this device, and keeps them in sync. Each entry is a
+  /// mount spec: `<environments>|<parameter>=<value>|...`.
+  /// - Environments: by path or id, with `,` or `+` between them. A child
+  ///   environment includes the secrets of its parents.
+  /// - `kind`: `dir` (default) writes one file for each secret, `file`
+  ///   writes one `.env` file, `kubernetes` writes a Kubernetes Secret.
+  /// - Other parameters: `local`, `uid`, `gid`, `mode`, `keys`, `sync`,
+  ///   `transport` and `clear`. With `kind=kubernetes`, also `secret`,
+  ///   `namespace` and `secret_type`.
   ///
   /// Example:
   ///
   /// ```toml
   /// environments = [
-  ///   "app/prod",                 # app/prod's secrets (app's included), one file per secret under /run/cicada/app/prod/
-  ///   "env1|mount=app1",          # one file per secret under /run/cicada/app1/
-  ///   "env2,env3|mount=app2",     # env2 and env3 merged, env3 overrides env2, under /run/cicada/app2/
-  ///   "env4|uid=1000|sync=30",    # /run/cicada/env4/ owned by 1000:1000, re-fetched every 30s
-  ///   "env5|kind=file|mount=app5.env", # writes env5 secrets to the file /run/cicada/app5.env
-  ///   "app/prod|keys=DB_PASSWORD,DB_USER|mount=db-secrets", # only these two secrets, under /run/cicada/db-secrets/
-  ///   "app/prod|kind=kubernetes|secret=app|namespace=apps", # the Kubernetes Secret apps/app, one key per secret
+  ///   "app/prod",                                   # one file for each secret of app/prod (and app), in /run/cicada/app/prod/
+  ///   "env1,env2|local=app2|uid=1000",              # env1 and env2 merged (env2 wins), in /run/cicada/app2/, owned by uid 1000
+  ///   "app/prod|kind=file|local=app.env",           # the .env file /run/cicada/app.env
+  ///   "app/prod|keys=DB_PASSWORD,DB_USER|local=db", # only these two secrets, in /run/cicada/db/
+  ///   "app/prod|kind=kubernetes|secret=app",        # the Kubernetes Secret app, in the namespace of the pod
   /// ]
   /// ```
+  /// Docs: <https://mogh.tech/cicada/docs/delivery/mounts#environment-mounts>
+  ///
+  /// In `CICADA_ENVIRONMENTS`, separate the specs with `;` or newlines.
   #[serde(default, deserialize_with = "spec_list")]
   pub environments: Vec<String>,
 
-  /// Specify the filesystems to mount using `filesystem_name|mount=/path/to/mount|uid=$UID|gid=$GID|rw=true` syntax.
-  ///
-  /// After the `filesystem_name`, the order of the parameters does not matter.
-  /// Parameters taking a list (`allow=`, `env=`) use `,` as separator.
-  /// When passing filesystems through the `CICADA_FILESYSTEMS` env var,
-  /// separate the specs with `;` (or newlines).
-  ///
-  /// Periphery rejects a spec that it cannot read. Such a spec has
-  /// a parameter that is not for its mount, a parameter with no `=`,
-  /// a parameter two times, or an incorrect value. The mount then does not
-  /// start. The cause goes to the log and to the refused marker, and
-  /// Periphery does not write the ready marker.
-  ///
-  /// For the `mount` parameter, relative paths are relative to `$default_mount_root/$name`.
-  /// If omitted, mounts to `$default_mount_root/$name`, or when a remote `path` is given,
-  /// to `$default_mount_root/$name/<last component of path>`.
-  /// The resulting mountpoint may not be `$default_mount_root` itself or one of its
-  /// parents (it would put the shared mount root under one mount's control), an absolute
-  /// `mount` may not contain `..`, and a filesystem whose name is not a plain path
-  /// component is refused.
-  ///
-  /// The `kind` (or `type`) parameter selects the mount implementation:
-  /// - `tmpfs` (default): mounts a RAM backed tmpfs and keeps the source filesystem
-  ///   contents synced into it, initially and then every `sync` (or `interval`)
-  ///   duration, eg. `sync=90` (seconds), `sync=30s`, `sync=5m`, `sync=2h`, `sync=1d`
-  ///   (default: `default_sync_interval`). If the mountpoint is already on a tmpfs
-  ///   (eg. `default_mount_root = "/run/cicada"`) it is used as is, no privileges needed.
-  ///   Otherwise a tmpfs is mounted there, which requires root / CAP_SYS_ADMIN. If the
-  ///   mountpoint is not empty, applications do not see its files after that, and the
-  ///   log has a warning. In a
-  ///   container, a tmpfs mounted below a bound in mount root reaches the host only
-  ///   through shared propagation (`:rshared`, Kubernetes `mountPropagation:
-  ///   Bidirectional`): without it the mount is refused, since the applications would
-  ///   never see it. A mount root on a tmpfs the applications share (the host's
-  ///   `/run/cicada`) needs neither.
-  ///   A mountpoint on a tmpfs that is not in `$default_mount_root` must be a directory
-  ///   for the mount only. If it has a file with contents that is not a file of the
-  ///   filesystem, the first sync rejects the mount and changes nothing. After a
-  ///   first sync that finds no such file, the record `.<name>.cicada-mount` is
-  ///   adjacent to the directory. It tells a subsequent start that the directory is
-  ///   the directory of the mount.
-  ///   When `path` names a single file, the mount target is that file rather than a
-  ///   directory, eg. `netbird|path=config.yaml` syncs to `/run/cicada/netbird/config.yaml`.
-  ///   This requires the target to be under an existing tmpfs.
-  ///   What it delivers is its owner's alone (and root's): the mount directory and
-  ///   folders without a perm in Cicada are 0500, files 0400 (0700 and 0600 with
-  ///   `rw=true`), owned by `uid` (default: the periphery user) and `gid` (default:
-  ///   `uid`). Set `uid` to the user of the app reading the files.
-  ///   The tmpfs lifecycle is independent of periphery (so it can be mounted into
-  ///   containers): an existing tmpfs is reused on start, and on shutdown its contents
-  ///   are cleared (files truncated) while the mount itself is left in place. Set
-  ///   `clear=false` to keep the contents available across periphery restarts; the sync
-  ///   state is then kept alongside (in a `.cicada-base` file), so with `rw=true` edits
-  ///   made while periphery was not running are pushed on the next start.
-  ///   With `rw=true`, local changes are pushed back to Cicada on each sync. If a file
-  ///   changed both locally and in Cicada in between, the Cicada version wins. A local
-  ///   file larger than one Core request carries (2 MiB over http, 64 MiB over the
-  ///   websocket) stays on the device unread: never pushed, nor removed. With
-  ///   `clear=true` (the default), changes made while periphery is not running are lost.
-  ///   `rw=true` cannot be combined with `interpolated=true` (it would write resolved
-  ///   secrets back into the source).
-  /// - `kubernetes`: writes the files directly under `path` (the filesystem's
-  ///   root without it, or the one file `path` names) into a Kubernetes Secret
-  ///   (`secret=<name>`, default: one named after the filesystem) or ConfigMap
-  ///   (`configmap=<name>`) through the cluster's API (the `kubernetes_*`
-  ///   fields), one key per file, interpolated with `env` unless
-  ///   `interpolated=false`, in `namespace=` (default: `kubernetes_namespace`,
-  ///   else the pod's own), a Secret of `secret_type` (default `Opaque`). A
-  ///   folder below the path, and a file whose name is not a key
-  ///   (alphanumerics, `-`, `_` and `.`), are skipped with a warning. Takes no
-  ///   `mount`, `rw=true`, `uid`, `gid`, `allow` or `clear` (each is
-  ///   refused): nothing is on the device, and the object stays on shutdown.
-  ///   An object that exists without the label
-  ///   `app.kubernetes.io/managed-by=cicada-periphery` is never rewritten.
-  /// - `fuse`: serves the filesystem live over FUSE, opening a file hits Cicada Core
-  ///   (reads of an open file are served from the contents fetched at open, which
-  ///   further opens of the file share for 10 seconds at most, and until a write or a
-  ///   change event).
-  ///   Only the binary on the host serves it: the container images carry no FUSE.
-  ///
-  /// Secret environments: `env=app/prod` (also `environments=`) selects the secret
-  /// environments (by id or path) used for interpolation. A child environment
-  /// inherits its parents, so `app/prod` already covers `app`; several are applied
-  /// in order (`env=app/prod,app2/prod`), so when the same secret name exists in
-  /// several, the later environment wins (a child still wins over an ancestor
-  /// listed after it: the ancestor is already in place, before the child). The
-  /// device must be granted each listed environment. Without `env`,
-  /// no secrets are available to interpolate.
+  /// Filesystem mounts. Periphery writes the files of a Cicada filesystem
+  /// on this device, and keeps them in sync. Each entry is a mount spec:
+  /// `<filesystem>|<parameter>=<value>|...`.
+  /// - `kind`: `tmpfs` (default) writes the files to a directory in
+  ///   memory, `fuse` serves them live from Cicada (host binary only),
+  ///   `kubernetes` writes a Kubernetes Secret or ConfigMap.
+  /// - `env`: the environments that interpolate the templates, with `,`
+  ///   or `+` between them. Without `env`, the templates get no secrets.
+  /// - Other parameters: `local`, `remote`, `uid`, `gid`, `rw`,
+  ///   `interpolated`, `allow`, `sync`, `transport` and `clear`. With
+  ///   `kind=kubernetes`, also `secret`, `configmap`, `namespace` and
+  ///   `secret_type`.
   ///
   /// Example:
   ///
   /// ```toml
   /// filesystems = [
-  ///   "app1",                                      # mounts app1 to /run/cicada/app1
-  ///   "app2|mount=relative/path",                  # mounts app2 to /run/cicada/app2/relative/path
-  ///   "app3|mount=/custom/app3",                   # mounts app3 to /custom/app3
-  ///   "app4|mount=/custom/app4|uid=1000|rw=true",  # mounts app4 to /custom/app4 with files owned by UID 1000 and GID 1000 with rw
-  ///   "app5|mount=/custom/app5|uid=1000|gid=999",  # mounts app5 to /custom/app5 with files owned by UID 1000 and GID 999
-  ///   "app6|kind=fuse|mount=/custom/fuse",         # serves app6 over FUSE at /custom/fuse
-  ///   "app7|kind=tmpfs|sync=30",                   # tmpfs at /run/cicada/app7, resynced every 30s
-  ///   "app8|clear=false",                          # tmpfs at /run/cicada/app8, contents kept on shutdown
-  ///   "app9|env=app/prod",                         # tmpfs at /run/cicada/app9 with secrets from 'app/prod' (and 'app', which it inherits)
+  ///   "app1",                                             # tmpfs at /run/cicada/app1
+  ///   "app2|local=/custom/app2|uid=1000|rw=true",         # at /custom/app2, owned by uid 1000, local edits synced back to Cicada
+  ///   "app3|env=app/prod",                                # templates interpolated with the secrets of app/prod (and app)
+  ///   "netbird|remote=conf/config.yaml",                  # one file, at /run/cicada/netbird/config.yaml
+  ///   "app4|kind=fuse|local=/custom/app4",                # served live over FUSE at /custom/app4
+  ///   "app5|kind=kubernetes|configmap=app5|env=app/prod", # the Kubernetes ConfigMap app5
   /// ]
   /// ```
+  /// Docs: <https://mogh.tech/cicada/docs/delivery/mounts#filesystem-mounts>
+  ///
+  /// In `CICADA_FILESYSTEMS`, separate the specs with `;` or newlines.
   #[serde(default, deserialize_with = "spec_list")]
   pub filesystems: Vec<String>,
 
-  /// Change hooks: what to do once a mount's contents changed on
-  /// disk, so the application consuming it reloads or restarts.
-  /// Applications embedding `cicada_loader` learn of changes
-  /// themselves; hooks are for everything else. Each hook is a
-  /// spec `mounts|action=target|param=value|...`.
-  ///
-  /// Before the first `|`, the mounts the hook applies to,
-  /// separated by `,`: a filesystem name, an environment mount as
-  /// its environments joined with `+` (`app+prod`, or just
-  /// `app/prod`), an absolute mountpoint, a path relative to
-  /// `default_mount_root`, the object of a `kind=kubernetes` mount
-  /// as `<namespace>/<name>`, or `*` for every mount. The hook runs
-  /// once per change wave, however many of its mounts changed.
-  ///
-  /// Exactly one action, with its own parameters:
-  /// - `container=<container name>` or `container=label:<key>=<value>`
-  ///   (every container carrying the label; `label:<key>` for any
-  ///   value): restarts the container(s) through the container
-  ///   engine's API (Docker's, which Podman serves too) at
-  ///   `container_host`, or sends them a signal with `signal=HUP`.
-  ///   `timeout=` (whole seconds) is how long a restart waits for
-  ///   the container to stop before killing it; without it the
-  ///   container's own stop timeout applies (compose
-  ///   `stop_grace_period`, 10s when unset). Periphery waits for a
-  ///   restart up to that timeout plus 30s (5 minutes without
-  ///   `timeout=`), for label matches one container after another.
-  ///   `host=` overrides `container_host`, `all=true` lets a label
-  ///   match stopped containers too (a restart starts them). A
-  ///   container a label matches is not restarted when it is a task
-  ///   of a Docker Swarm service (the hook warns, and names
-  ///   `service=`): the engine would start it again beside the
-  ///   replacement Swarm starts. A signal reaches it like any
-  ///   container.
-  /// - `service=<service name>` (a stack's service is
-  ///   `<stack>_<service>`): restarts a Docker Swarm service the
-  ///   way `docker service update --force` does, through the
-  ///   engine's API at `container_host`, which has to be a Swarm
-  ///   manager's. Swarm replaces the tasks as the service's own
-  ///   `update_config` says. Every node's Periphery may run the
-  ///   hook: a run leaves the service alone when a restart was
-  ///   asked for since its own node's files changed, so nodes
-  ///   whose files change together restart the service once. With
-  ///   `signal=HUP` the service's tasks are signaled instead: the
-  ///   ones on the node of the engine asked, which has to be the
-  ///   hook's own node's, and no manager. `timeout=` bounds each
-  ///   request (default `10s`), `host=` overrides `container_host`.
-  /// - `http=<url>`: a request, `POST` unless `method=` says
-  ///   otherwise. `header=Name: value` (repeatable), `bearer=` for
-  ///   an `Authorization: Bearer` header, `body=`, `content_type=`,
-  ///   `timeout=` (default `10s`), `insecure=true` to skip TLS
-  ///   verification, `ca=<pem file>` to trust extra roots, and
-  ///   `unix=<socket>` to send over a unix socket. A `bearer=` or
-  ///   header value of `file:<path>` is read from the file each
-  ///   time the hook fires, and so is the url of `http=file:<path>`
-  ///   (checked at startup when the file exists), for a webhook
-  ///   whose token is part of the url's path (Slack, Discord,
-  ///   Portainer): logs show only the file's path. A url file can be
-  ///   in a mount, or in the mount root. The persons who can write
-  ///   the source of that mount in Cicada then select the url. The
-  ///   request goes to that url with its `body=` and with the credentials of
-  ///   `bearer=` and `header=`, or to the local API of `unix=`.
-  ///   Periphery accepts such a hook. If the hook has `bearer=`,
-  ///   `header=`, or `unix=`, Periphery writes a warning when it
-  ///   starts. The body may
-  ///   hold `{{now}}` (RFC 3339, UTC), `{{mounts}}`,
-  ///   `{{mountpoints}}`, `{{environments}}` and `{{trigger}}`,
-  ///   replaced literally.
-  /// - `rollout=<kind>/<name>` (`deployment`, `statefulset` or
-  ///   `daemonset`; a bare name is a deployment): restarts the
-  ///   workload through the Kubernetes API the way `kubectl rollout
-  ///   restart` does, in `namespace=` (default: `kubernetes_namespace`,
-  ///   else the pod's own), with `timeout=` for the request
-  ///   (default `10s`). The API is reached as `kind=kubernetes`
-  ///   environment mounts reach it (the `kubernetes_*` fields),
-  ///   with a service account allowed to `patch` the workload.
-  /// - `exec=<command line>`: a command, split like a shell would
-  ///   (quotes honored) but run without one, its process group
-  ///   killed when it has not exited after `timeout=` (default
-  ///   `60s`). The run ends when the command exits, whatever it
-  ///   left running in the background. It inherits periphery's
-  ///   environment minus every `CICADA_*` variable, plus
-  ///   `CICADA_HOOK_MOUNTS`, `CICADA_HOOK_MOUNTPOINTS`,
-  ///   `CICADA_HOOK_ENVIRONMENTS` and `CICADA_HOOK_TRIGGER`.
-  /// - `process=<target>` with `signal=` (`HUP`, `USR1`, `TERM`, or
-  ///   a number): a signal to a process periphery shares a PID
-  ///   namespace with, the target a command name (every process
-  ///   with that name whose parent is not named the same, so a
-  ///   master and not its workers), `pid:<pid>` or `pidfile:<path>`
-  ///   (read when the hook fires). PID 1 is never a target. A pid
-  ///   file must be a regular file (a symlink at its name is
-  ///   refused), and the process it names must run as the file's
-  ///   owner or as a `uid=` of the hook's mounts, or it is not
-  ///   signaled.
-  ///
-  /// Common parameters: `debounce=` (a duration: `500ms`, `2s`,
-  /// `1m`; a bare number is seconds) overrides `hook_debounce_ms`
-  /// for the hook, `retries=` how often a failed run is retried
-  /// (default 3, with backoff). The `timeout=` of `service=`,
-  /// `http=`, `exec=` and `rollout=` takes the same durations.
-  ///
-  /// A hook fires when a sync pass wrote different bytes, and for
-  /// FUSE mounts (which write nothing) once what the mount serves
-  /// moved, as the change events Core pushes tell: its environments'
-  /// fingerprint for an environments change, the listing of its
-  /// `path=` folder for a filesystem change, any change for a whole
-  /// filesystem mount. On a mount's first sync after a start it fires only
-  /// when the target already held different, non-empty contents:
-  /// with the default `clear=true` the shutdown truncated every
-  /// file, so a periphery restart never restarts the applications;
-  /// with `clear=false` a change made while periphery was down
-  /// does. Values may not contain `|`; in `CICADA_HOOKS` they may
-  /// not contain `;` either. The startup config log and the hook
-  /// log lines redact `bearer=` and `header=` values, and the
-  /// credentials and query of the `http=` url and of `host=` (see
-  /// [sanitize_hook_spec]). A literal url's path is logged, and
-  /// traced, verbatim.
-  ///
-  /// Periphery rejects a hook spec that it cannot read. Such a spec
-  /// has a parameter that is not for its action, a parameter with no
-  /// `=`, a parameter two times, or an incorrect value. Only `header=` can
-  /// be in a spec more than one time. The hook then does not run.
-  /// The cause goes to the log and to the refused marker, and
-  /// Periphery does not write the ready marker.
+  /// Change hooks. Periphery runs a hook after the contents of a mount
+  /// change, so that the application that reads the mount reloads or
+  /// restarts. An application that embeds `cicada_loader` gets the changes
+  /// itself. Each entry is a hook spec:
+  /// `<mounts>|<action>=<target>|<parameter>=<value>|...`.
+  /// - Mounts: a filesystem name, an environment mount (`app/prod`, or
+  ///   `app+prod` for several environments), a local path, a Kubernetes
+  ///   object (`<namespace>/<name>`), or `*` for all. Use `,` between
+  ///   two of them.
+  /// - Action, exactly one: `container=` (a container), `service=` (a
+  ///   Docker Swarm service), `rollout=` (a Kubernetes workload), `http=`
+  ///   (a request), `exec=` (a command), or `process=` (a signal to a
+  ///   process).
+  /// - Common parameters: `debounce=` (default: `hook_debounce_ms`) and
+  ///   `retries=` (default: 3).
   ///
   /// Example:
   ///
   /// ```toml
   /// hooks = [
-  ///   "app+prod|container=app",                              # restart the container 'app' when the app+prod mount changes
-  ///   "app+prod,app-config|container=app|signal=HUP",        # send it SIGHUP instead, once per wave over both mounts
-  ///   "*|container=label:cicada.reload=true|signal=HUP",     # every container with that label, on any change
-  ///   "app+prod|service=mystack_app",                        # restart the Swarm service 'app' of the stack 'mystack', task by task
-  ///   "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
-  ///   "app|http=file:/etc/cicada/portainer-webhook.url",  # a webhook whose token is in its path (a Portainer stack redeploy)
-  ///   "nginx|exec=systemctl reload nginx",                # on a bare host
-  ///   "app|process=app|signal=HUP",                       # a sidecar sharing the PID namespace
-  ///   "app/prod|rollout=deployment/app",                  # roll the Deployment reading the Secret or volume
+  ///   "app+prod|container=app",                          # restart the container 'app' when the app+prod mount changes
+  ///   "app+prod,app-config|container=app|signal=HUP",    # send it SIGHUP instead, when one of the two mounts changes
+  ///   "*|container=label:cicada.reload=true|signal=HUP", # each container with that label, when a mount changes
+  ///   "app+prod|service=mystack_app",                    # restart the Swarm service 'app' of the stack 'mystack'
+  ///   "prometheus|http=http://prometheus:9090/-/reload", # a reload endpoint
+  ///   "nginx|exec=systemctl reload nginx",               # on a host, with no container
+  ///   "app|process=app|signal=HUP",                      # a sidecar in the PID namespace of the app
+  ///   "app/prod|rollout=deployment/app",                 # roll the Deployment that reads the Secret or volume
   /// ]
   /// ```
+  /// Docs: <https://mogh.tech/cicada/docs/delivery/change-hooks>
+  ///
+  /// In `CICADA_HOOKS`, separate the specs with `;` or newlines.
   #[serde(default, deserialize_with = "spec_list")]
   pub hooks: Vec<String>,
 
@@ -592,34 +307,21 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub disable_hook_reports: bool,
 
-  /// Where the container engine's API is for `container=` and
-  /// `service=` hooks: the
-  /// Docker Engine API, which Docker serves and Podman serves as its
-  /// compatibility API (`podman.socket`). In `DOCKER_HOST` /
-  /// `CONTAINER_HOST` syntax: `unix:///var/run/docker.sock` or
-  /// `unix:///run/podman/podman.sock` (bind the socket into the
-  /// periphery container; anything that can talk to it can start a
-  /// privileged container, so this is root equivalent),
-  /// `tcp://host:2375` or `http://host:2375` (a socket proxy such
-  /// as tecnativa/docker-socket-proxy with `POST=1
-  /// ALLOW_RESTARTS=1`, which permits exactly stop, restart and
-  /// kill by name; `label:` targets also need `CONTAINERS=1`). A
-  /// `service=` restart is asked of a Docker Swarm manager: the
-  /// socket of a manager node, or such a proxy placed on the
-  /// managers with `SERVICES=1 POST=1`.
-  /// Individual hooks override it with `host=`. The engine takes
-  /// no credentials: any in the url are dropped with a warning,
-  /// and the startup config log hides them.
+  /// Where the container engine's API is for `container=` and `service=`
+  /// hooks. Docker serves this API, and Podman serves it as its
+  /// compatibility API (`podman.socket`). In DOCKER_HOST / CONTAINER_HOST
+  /// syntax: `unix:///var/run/docker.sock`,
+  /// `unix:///run/podman/podman.sock`, or `tcp://socket-proxy:2375`.
+  /// Access to the engine socket is the same as root access on the host.
+  /// A socket proxy can permit only the restarts. A `service=` hook must
+  /// get to a Swarm manager. Individual hooks override this with `host=`.
+  /// Also read as `docker_host`.
+  /// Docs: <https://mogh.tech/cicada/docs/delivery/change-hooks#reach-the-docker-api>
   ///
-  /// Unset, Periphery reads `CONTAINER_HOST` then `DOCKER_HOST` from
-  /// its own environment, else uses the first socket it finds of
-  /// `/var/run/docker.sock`, `/run/podman/podman.sock` and the
-  /// rootless Podman socket under `$XDG_RUNTIME_DIR`
-  /// (`/run/user/<uid>`), else the Docker socket. Also read as
-  /// `docker_host` / `CICADA_DOCKER_HOST`, its name from when the
-  /// hooks were spelled for Docker alone.
-  ///
-  /// Default: empty, the engine socket found as above
+  /// Default: empty. Periphery reads `CONTAINER_HOST`, then
+  /// `DOCKER_HOST`, then uses the first socket it finds:
+  /// `/var/run/docker.sock`, `/run/podman/podman.sock`, or the rootless
+  /// Podman socket.
   #[serde(default, alias = "docker_host")]
   pub container_host: String,
 
@@ -657,113 +359,36 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub kubernetes_namespace: String,
 
-  /// The namespaces in which Periphery reads the annotations of the
-  /// workloads: Deployments, StatefulSets, DaemonSets, CronJobs and
-  /// Jobs. A workload gives the Secrets and the ConfigMaps that it
-  /// uses as mount specs in its annotations. No mount spec is
-  /// necessary in this configuration for them:
-  ///
-  /// - `cicada.moghtech.com/environments`: environment mount specs,
-  ///   with `;` between two specs (`app/prod|secret=app`). Each spec
-  ///   is one Secret, with one key for each secret.
-  /// - `cicada.moghtech.com/filesystems`: filesystem mount specs
-  ///   (`app-config|configmap=app-config|env=app/prod`). Each spec is
-  ///   one Secret (`secret=`) or one ConfigMap (`configmap=`), with
-  ///   one key for each file.
-  ///
-  /// Periphery makes each object in the namespace of its workload,
-  /// with the workload as its owner, and keeps it in sync. A pod
-  /// starts only after its objects are there, and Kubernetes deletes
-  /// an object with its workload. If Cicada rejects the source of an
-  /// object, Periphery deletes the object: the pods in operation keep
-  /// their keys, and a new pod waits. With the annotation
-  /// `cicada.moghtech.com/restart: "true"`, Periphery restarts the
-  /// workload each time the contents of its objects change. After
-  /// `true`, the annotation can give the options `debounce=`,
-  /// `retries=` and `timeout=` of a `rollout=` change hook
-  /// (`true|debounce=30s`). A CronJob and a Job do not restart: each
-  /// new pod of them reads the objects when it starts.
-  ///
-  /// A pod that waited for an object starts immediately after
-  /// Periphery made the object. For this, the Role of Periphery must
-  /// have the verbs `list`, `patch` and `delete` for pods, and the
-  /// verb `list` for events. If the pod uses the object as
-  /// environment variables, Periphery changes an annotation of the
-  /// pod, and the kubelet starts the pod. If the pod uses the object
-  /// as a volume, Periphery deletes the pod, and its workload makes a
-  /// new pod to replace it. Periphery deletes a pod only if its
-  /// events show that the kubelet could not mount the object. Without
-  /// the verbs, the pod waits until the kubelet tries to start it
-  /// again, and the kubelet tries only at intervals.
-  ///
-  /// The rule for the CronJobs and the Jobs is optional in the Role
-  /// of Periphery. The rule gives the verbs `list` and `watch` for
-  /// them, in the API group `batch`. Without the rule, Periphery does
-  /// not read their annotations. It tells this one time in its log,
-  /// and it tries again at intervals. Periphery does not delete the
-  /// pod of a Job.
-  ///
-  /// `*` is all namespaces. A workload can get all that this device
-  /// can read in Cicada. Give the device access only to the data of
-  /// these namespaces.
+  /// The namespaces in which Periphery reads the annotations of
+  /// Deployments, StatefulSets, DaemonSets, CronJobs and Jobs. A workload
+  /// gives the mount specs of its Secrets and ConfigMaps in the annotations
+  /// `cicada.moghtech.com/environments` and
+  /// `cicada.moghtech.com/filesystems`. Periphery makes these objects and
+  /// keeps them in sync. No mount spec is necessary in this configuration
+  /// for them. With `cicada.moghtech.com/restart: "true"`, Periphery also
+  /// restarts the workload when its objects change.
+  /// `*` is all namespaces. A workload can get all that this device can
+  /// read in Cicada. Give the device access only to the data of these
+  /// namespaces.
+  /// Docs: <https://mogh.tech/cicada/docs/delivery/kubernetes#periphery-writing-secrets-and-configmaps>
   ///
   /// Default: empty (Periphery reads no workloads)
   #[serde(default)]
   pub kubernetes_discover: Vec<String>,
 
-  /// The name of the Docker Swarm secret driver that this Periphery
-  /// is. With a name, Periphery opens the socket
-  /// `<swarm_plugin_directory>/<name>.sock`, and the container engine
-  /// of the node finds the driver through this socket. A Swarm secret
-  /// with `driver: <name>` has no value in the swarm. When a task
-  /// starts, the engine of the manager gets the value from Periphery.
-  /// Swarm sends the value only to the node of that task.
-  ///
-  /// A secret gives its source in its labels, and the configuration
-  /// of Periphery has no mount spec for it. The label
-  /// `cicada.environment` gives the environments of the secret
-  /// (`app/prod`). With it, the label `cicada.secret` gives the name
-  /// of one secret, and without `cicada.secret` the value is the
-  /// `.env` file of the environments. The label `cicada.filesystem`
-  /// gives a filesystem (`app-config|env=app/prod`), and
-  /// `cicada.file` gives the path of a file in it. The label
-  /// `cicada.environment` accepts the mount options `keys=`, `sync=`
-  /// and `transport=`. `keys=` gives the names of the secrets of the
-  /// `.env` file. The label `cicada.filesystem` accepts `sync=`,
-  /// `transport=`, `remote=`, `env=` and `interpolated=`. The other
-  /// mount options set the files of a mount on a device, and the
-  /// driver rejects a secret that gives one of them. Swarm does not
-  /// accept an empty file, or a file of 512000 bytes or more.
-  ///
-  /// Periphery starts the mount of a source when a task gets a secret
-  /// of it for the first time. Periphery also starts the mount when
-  /// it finds such a secret in the swarm. Periphery keeps the mount
-  /// in sync. If it finds a secret with labels that are not correct,
-  /// it writes a warning to its log. With the label `cicada.restart:
-  /// "true"`, Periphery restarts the services that use the secret
-  /// each time the secret gets a new value. After `true`, the label
-  /// can give the options `debounce=`, `retries=` and `timeout=` of a
-  /// `service=` change hook (`true|debounce=30s`). Periphery finds
-  /// the secrets and restarts the services through the API of the
-  /// container engine (`container_host`).
-  ///
-  /// Periphery must operate on each manager node, because the manager
-  /// that is the leader gets the values. Mount the plugin directory
-  /// of the node into the container. Each Periphery on a node must
-  /// have a different name. A task gets the contents that the file
-  /// has when the task starts.
-  ///
-  /// One driver gives the secrets of many services. Because of this,
-  /// a source that Cicada rejects stops only the secrets of that
-  /// source. The driver rejects them until Cicada gives access to the
-  /// source. The ready marker and the refused marker of a driver do
-  /// not follow mounts (refer to `ready_marker` and
-  /// `refused_marker`). A mount in the configuration of a driver
-  /// gives no secrets.
-  ///
-  /// The name can contain ASCII letters, digits, `-`, `_`, and `.`.
-  /// The first character must be a letter or a digit. The maximum
-  /// length is 64 characters.
+  /// The name of the Docker Swarm secret driver that this Periphery is.
+  /// Periphery opens the socket `<swarm_plugin_directory>/<name>.sock`. A
+  /// Swarm secret with `driver: <name>` then gets its value from Periphery.
+  /// The labels of the secret give its source: `cicada.environment` and
+  /// `cicada.secret`, or `cicada.filesystem` and `cicada.file`. No mount
+  /// spec is necessary in this configuration. With the label
+  /// `cicada.restart: "true"`, Periphery restarts the services that use
+  /// the secret when its value changes.
+  /// Operate Periphery on each manager node. Each Periphery on a node must
+  /// have a different name.
+  /// The name has ASCII letters, digits, `-`, `_` and `.`. It starts with a
+  /// letter or a digit, and has 64 characters at most.
+  /// Docs: <https://mogh.tech/cicada/docs/delivery/swarm#swarm-secrets>
   ///
   /// Default: empty (Periphery is not a secret driver)
   #[serde(default)]
